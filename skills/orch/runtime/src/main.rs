@@ -862,9 +862,9 @@ enum LaneOp {
     /// on the start brief, closed by the interrupted sentence where no
     /// handoff stands, admitted before the close, with the tmux server and
     /// session the launch opens on resolved there too; then both applied in
-    /// order on the controller record's `server_socket`, where a server gone
-    /// from it is started again and one standing without the fleet's
-    /// session has it made. Exit 0 prints `resumed item=ITEM
+    /// order on the lane's resolved server. A restart on the controller's
+    /// recorded socket can start the server and make the fleet session.
+    /// Exit 0 prints `resumed item=ITEM
     /// route=resume|fresh account=DIR|-`. A close that failed is
     /// `close-failed` on stderr at exit 3, one still open `close-unconfirmed`
     /// at 75, with nothing launched; a launch that failed or was refused
@@ -4216,8 +4216,8 @@ fn applied_live(
     Ok(settled)
 }
 
-/// The local lane `item` relaunched from its record on the controller
-/// record's server: both requests composed and admitted, and the tmux
+/// The local lane `item` relaunched on its recorded server: both requests
+/// composed and admitted, and the tmux
 /// server and session the launch opens on resolved, before the close, so
 /// every refusal at exit 1 leaves the lane as it stood; then the close,
 /// and only after a confirmed close the launch. A lane an earlier
@@ -4228,12 +4228,12 @@ fn applied_live(
 fn relaunch_lane(
     path: &Path,
     item: &str,
-    settings: Settings,
+    mut settings: Settings,
     host: &ops::Host,
     now: u64,
     locking: Locking,
 ) -> Result<serde_json::Value> {
-    let settings = on_recorded_server(settings, path)?;
+    effects::relaunch::require_controller_socket(&settings, path)?;
     let relaunch = effects::relaunch::composed(&settings, path, item, host, now)?;
     let close = match relaunch.close {
         effects::relaunch::Close::Request(request) => {
@@ -4245,12 +4245,22 @@ fn relaunch_lane(
     let launch = admitted(path, read_request(&relaunch.launch)?, &settings)?;
     let close_id = match close {
         Retire::Send(close) => {
-            effects::relaunch::launch_server(&settings, path, locking)?;
-            relaunch_closed(path, item, *close, &settings, locking)?
+            let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
+            let mut close_settings = settings.clone();
+            close_settings.reach = Some(agent_runtime::effects::Reach {
+                socket: Some(server.socket.clone()),
+                ..effects::fleet_mailbox(&settings)
+            });
+            let id = relaunch_closed(path, item, *close, &close_settings, locking)?;
+            settings.lane_relaunch = Some(effects::relaunch::LaunchReach::Preflight(server));
+            id
         }
         // The lane is already closed: the launch resolves its own server and
         // session, so a refusal there is a failed launch naming that close.
-        Retire::Sent(id) => id,
+        Retire::Sent(id) => {
+            settings.lane_relaunch = Some(effects::relaunch::LaunchReach::AfterClose);
+            id
+        }
     };
     // The lane is closed: a refusal of its launch from here on is a failed
     // launch, never an exit 1 that reads as nothing done.

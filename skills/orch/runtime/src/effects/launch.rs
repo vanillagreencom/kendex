@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
+use crate::ops::lane::{TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
@@ -925,12 +926,13 @@ const LAUNCHER_READINGS: [&str; 4] = [
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
     let operation = super::lane_operation::open(run, intent)?;
-    let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
+    let snapshot = super::lane_snapshot_for_intent(run.engine.path, &intent.id)?;
+    let lane = &snapshot.lane;
     // A local window's fleet server is resolved before the route, which
     // reads a record with no home under the home that server hands its
     // panes; one that cannot be resolved fails before anything opens.
     let surface = match surface_of(r.host.as_deref()) {
-        Surface::Local(()) => match local_fleet(run, &operation, r) {
+        Surface::Local(()) => match local_fleet(run, &operation, r, &snapshot) {
             Ok(fleet) => Surface::Local(fleet),
             Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
         },
@@ -941,7 +943,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         Surface::Local(fleet) => fleet.served.as_deref(),
         Surface::Cloud | Surface::Hosted(_) => None,
     };
-    let mut route = relaunch_route(run, &operation, &lane, r, served)?;
+    let mut route = relaunch_route(run, &operation, lane, r, served)?;
     // A destination session store that could not be read, or a bound
     // session another directory owns, refuses before any window opens,
     // nothing recorded.
@@ -959,11 +961,11 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         .selection
         .is_some_and(|s| s.relaunch);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, &lane, fleet, &route)?,
+        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route)?,
         Surface::Hosted(provider) => {
             let mut sandbox = HostSandbox::default();
             let mut outcome =
-                hosted_launch(run, operation, r, &lane, provider, relaunch, &mut sandbox)?;
+                hosted_launch(run, operation, r, lane, provider, relaunch, &mut sandbox)?;
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
@@ -993,7 +995,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             }
             outcome
         }
-        Surface::Cloud => cloud_launch(run, operation, &lane, r)?,
+        Surface::Cloud => cloud_launch(run, operation, lane, r)?,
     };
     outcome.annotate("route", json!(route.word()));
     if let Some(cause) = route.cause() {
@@ -1150,9 +1152,46 @@ fn open_and_confirm(
 /// The fleet server a local lane's window opens on, and the home it hands
 /// an accountless Codex or Claude pane, read from the server's own
 /// environment.
-fn local_fleet(run: &Run, operation: &Operation, r: &LaunchLane) -> Result<Fleet> {
+fn local_fleet(
+    run: &Run,
+    operation: &Operation,
+    r: &LaunchLane,
+    snapshot: &super::LaneIntentSnapshot,
+) -> Result<Fleet> {
     let doc_session = fleet_tmux_session(run.engine.path)?;
-    let (server, session) = operation.fleet_server(None, doc_session.as_deref())?;
+    let exact = if snapshot.intent.transfer_socket().is_none() {
+        let route: Option<TmuxLaunchRoute> =
+            record::field(run.engine.path, &snapshot.intent.extra, TMUX_LAUNCH_ROUTE)?;
+        match route {
+            Some(route) => super::local_launch_endpoint(
+                run,
+                route,
+                snapshot.overseer.as_ref(),
+                matches!(
+                    run.settings.lane_relaunch,
+                    Some(super::relaunch::LaunchReach::AfterClose)
+                ),
+            )?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (server, session) = match exact {
+        Some(super::LaunchEndpoint::Exact {
+            server,
+            create_session,
+        }) => operation.live_fleet_server(server, doc_session.as_deref(), create_session)?,
+        Some(super::LaunchEndpoint::Restart {
+            previous,
+            controller,
+        }) => operation.restart_fleet_server(
+            &previous,
+            controller.as_ref(),
+            doc_session.as_deref(),
+        )?,
+        None => operation.fleet_server(None, doc_session.as_deref())?,
+    };
     let served = match (Harness::parse(&r.harness), &r.account) {
         (Some(harness @ (Harness::Codex | Harness::Claude)), None) => {
             agent_runtime::effects::server_home(&server, &session, harness)?

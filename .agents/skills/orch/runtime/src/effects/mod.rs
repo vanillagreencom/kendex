@@ -84,6 +84,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::error::{Error, Result};
+use crate::ops::lane::TmuxLaunchRoute;
 use crate::ops::{self, Applied, OutcomeRecorded, Report, Request};
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneMembers};
@@ -224,6 +225,115 @@ pub fn fleet_reach(settings: &Settings) -> Result<agent_runtime::effects::Reach>
         socket,
         ..fleet_mailbox(settings)
     })
+}
+
+enum LaunchEndpoint {
+    Exact {
+        server: agent_runtime::host::Server,
+        create_session: bool,
+    },
+    Restart {
+        previous: agent_runtime::host::Server,
+        controller: Option<agent_runtime::host::Server>,
+    },
+}
+
+fn controller_tmux_identity(overseer: &agent_runtime::controller::Overseer) -> Option<(u32, u64)> {
+    let number = |key| {
+        let value = overseer.extra.get(key)?;
+        value.as_u64().or_else(|| value.as_str()?.parse().ok())
+    };
+    Some((
+        u32::try_from(number("server")?).ok()?,
+        number("server_start")?,
+    ))
+}
+
+/// The exact endpoint a local launch was admitted to use. `None` keeps
+/// the run's original reach and its startup contract.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a legacy controller socket needs a read to distinguish an absent server from an unbound live one"
+)]
+fn local_launch_endpoint(
+    run: &Run<'_>,
+    route: TmuxLaunchRoute,
+    overseer: Option<&agent_runtime::controller::Overseer>,
+    restart: bool,
+) -> Result<Option<LaunchEndpoint>> {
+    if let Some(relaunch::LaunchReach::Preflight(server)) = &run.settings.lane_relaunch {
+        return Ok(Some(LaunchEndpoint::Exact {
+            server: server.clone(),
+            create_session: false,
+        }));
+    }
+    if run.settings.reach.is_some() {
+        return Ok(None);
+    }
+    use agent_runtime::effects::{Observed, fleet_sockets, overseer_socket, server_at};
+    use agent_runtime::host::Server;
+    let socket = overseer.and_then(overseer_socket);
+    let controller = overseer
+        .and_then(controller_tmux_identity)
+        .zip(socket.clone())
+        .map(|((pid, start), socket)| Server { socket, pid, start });
+    match route {
+        TmuxLaunchRoute::Recorded { server } => {
+            let on_controller = socket.as_ref() == Some(&server.socket);
+            Ok(Some(if restart && on_controller {
+                LaunchEndpoint::Restart {
+                    previous: server,
+                    controller,
+                }
+            } else {
+                LaunchEndpoint::Exact {
+                    server,
+                    create_session: on_controller,
+                }
+            }))
+        }
+        TmuxLaunchRoute::Legacy { pid, start } => {
+            if restart
+                && let Some(server) = controller.filter(|server| {
+                    u64::from(server.pid) == pid && start.is_none_or(|start| start == server.start)
+                })
+            {
+                return Ok(Some(LaunchEndpoint::Restart {
+                    previous: server.clone(),
+                    controller: Some(server),
+                }));
+            }
+            let candidates = fleet_sockets(socket.clone(), run.engine.reach.socket.clone());
+            match server_at(&candidates, pid, start) {
+                Observed::Present(server) => Ok(Some(LaunchEndpoint::Exact {
+                    create_session: socket.as_ref() == Some(&server.socket),
+                    server,
+                })),
+                Observed::Gone { cause } | Observed::Unobservable { cause } => {
+                    Err(refused(cause, &[("server", &pid.to_string())]))
+                }
+            }
+        }
+        TmuxLaunchRoute::Unread => Err(refused("lane-tmux-reach-unread", &[])),
+        TmuxLaunchRoute::Fresh => {
+            let Some(socket) =
+                socket.filter(|socket| run.engine.reach.socket.as_ref() != Some(socket))
+            else {
+                return Ok(None);
+            };
+            if let Some(server) = controller {
+                return Ok(Some(LaunchEndpoint::Exact {
+                    server,
+                    create_session: true,
+                }));
+            }
+            agent_runtime::host::server(&socket)?;
+            Err(refused(
+                "controller-tmux-reach-unread",
+                &[("socket", &socket.display().to_string())],
+            ))
+        }
+    }
 }
 
 /// orch's own `job` command for an intent's detached job, after the

@@ -277,6 +277,10 @@ fn tmux(client: &Client, socket: &Path, operation: &'static str, args: &[&str]) 
     let mut full: Vec<&str> = vec!["-S", &socket];
     full.extend_from_slice(args);
     let output = run(client, operation, &full, None)?;
+    tmux_answer(client, operation, &output)
+}
+
+fn tmux_answer(client: &Client, operation: &'static str, output: &Output) -> Result<String> {
     if output.status.code().is_none() {
         return Err(Error::External {
             program: "tmux",
@@ -285,9 +289,9 @@ fn tmux(client: &Client, socket: &Path, operation: &'static str, args: &[&str]) 
         });
     }
     if !output.status.success() {
-        return Err(refused(client, operation, &stderr_text(&output)));
+        return Err(refused(client, operation, &stderr_text(output)));
     }
-    Ok(stdout_text(&output))
+    Ok(stdout_text(output))
 }
 
 /// The socket tmux derives for this user when nothing names one, under
@@ -403,21 +407,92 @@ pub enum Started {
     /// making sets it on, so the server ends with its last session as one
     /// tmux starts for a client does.
     Here,
+    /// An explicit restart started this server. Guard the session and its
+    /// `exit-empty` option on the acting queue.
+    HereExact,
     /// Something else, such as the user's own tmux service: its options
     /// are its starter's, and the making leaves them as they stand.
     Elsewhere,
+    /// A redirected launch may create the session only while the exact
+    /// server is still live. Its server options belong to its starter.
+    ExistingExact,
 }
 
 /// Make `session` on `server`, its first window in `cwd`.
 pub fn new_session(server: &Server, session: &str, cwd: &Path, started: Started) -> Result<()> {
+    if matches!(started, Started::ExistingExact | Started::HereExact) {
+        return new_session_exact(&Client::of(server.pid), server, session, cwd, started);
+    }
     let client = confirm(server)?;
     let cwd = cwd.display().to_string();
     let mut args = vec!["new-session", "-d", "-s", session, "-c", &cwd];
-    match started {
-        Started::Here => args.extend([";", "set-option", "-s", "exit-empty", "on"]),
-        Started::Elsewhere => {}
+    if started == Started::Here {
+        args.extend([";", "set-option", "-s", "exit-empty", "on"]);
     }
     tmux(&client, &server.socket, "new-session", &args)?;
+    Ok(())
+}
+
+/// A format condition evaluated by the same server queue as the action.
+fn same_server_format(server: &Server) -> String {
+    format!(
+        "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{start_time}},{}}}}}",
+        server.pid, server.start
+    )
+}
+
+fn new_session_exact(
+    client: &Client,
+    server: &Server,
+    session: &str,
+    cwd: &Path,
+    started: Started,
+) -> Result<()> {
+    use crate::launch::shell_quote;
+
+    const OPERATION: &str = "new-session";
+    const REPLACED: &str = "server-replaced";
+    let socket = server.socket.display().to_string();
+    let mut create = format!(
+        "new-session -d -s {} -c {}",
+        shell_quote(session),
+        shell_quote(&literal(&cwd.display().to_string())),
+    );
+    let condition = same_server_format(server);
+    let mut args = Vec::new();
+    if started == Started::HereExact {
+        create.push_str(" ; set-option -s exit-empty on");
+    } else {
+        args.push("-N");
+    }
+    args.extend([
+        "-S",
+        &socket,
+        "if-shell",
+        "-F",
+        &condition,
+        &create,
+        "display-message -p server-replaced",
+    ]);
+    let output = run(client, OPERATION, &args, None)?;
+    let cause = stderr_text(&output);
+    if !output.status.success()
+        && cause.lines().next().is_some_and(|line| {
+            let line = line.strip_prefix("tmux: ").unwrap_or(line);
+            matches!(
+                line,
+                "unknown option -- N" | "illegal option -- N" | "invalid option -- 'N'"
+            )
+        })
+    {
+        return Err(Error::refused(
+            "tmux-client-no-start-unsupported",
+            &[("cause", &cause)],
+        ));
+    }
+    if tmux_answer(client, OPERATION, &output)?.trim() == REPLACED {
+        return Err(Error::refused(REPLACED, &[("socket", &socket)]));
+    }
     Ok(())
 }
 
@@ -1459,6 +1534,67 @@ impl Drop for Private {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirected_session_creation_refuses_a_server_lost_or_replaced_after_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = Private::start(dir.path());
+        let read = server(&original.0.socket).unwrap();
+        let departed = dir.path().join("departed.sock");
+        std::fs::rename(&read.socket, &departed).unwrap();
+        original.0.socket = departed;
+
+        let lost = new_session(&read, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(lost.key(), "tmux-server-absent", "{lost}");
+        assert!(
+            !read.socket.exists(),
+            "creating a session restarted the server"
+        );
+
+        let replacement = Private::start(dir.path());
+        assert_ne!(replacement.0.pid, read.pid);
+        let replaced = new_session(&read, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(replaced.key(), "server-replaced", "{replaced}");
+        assert_eq!(
+            replacement.ask(&["list-sessions", "-F", "#{session_name}"]),
+            "t"
+        );
+
+        let mut wrong_start = replacement.0.clone();
+        wrong_start.start = wrong_start.start.saturating_sub(1);
+        let reused =
+            new_session(&wrong_start, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(reused.key(), "server-replaced", "{reused}");
+        assert_eq!(
+            replacement.ask(&["list-sessions", "-F", "#{session_name}"]),
+            "t"
+        );
+    }
+
+    #[test]
+    fn redirected_session_creation_refuses_a_client_without_no_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tmux");
+        super::super::write_executable(
+            &fake,
+            "#!/bin/sh\n[ \"$1\" = '-N' ] || exit 2\nprintf '%s\\n' 'tmux: unknown option -- N' >&2\nexit 1\n",
+        );
+        let server = Server {
+            socket: dir.path().join("t.sock"),
+            pid: 1,
+            start: 1,
+        };
+        let error = new_session_exact(
+            &Client::Own(fake),
+            &server,
+            "fleet",
+            dir.path(),
+            Started::ExistingExact,
+        )
+        .unwrap_err();
+        assert_eq!(error.key(), "tmux-client-no-start-unsupported", "{error}");
+        assert!(!server.socket.exists());
+    }
 
     #[test]
     fn an_identity_timeout_remains_unavailable() {

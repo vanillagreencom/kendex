@@ -42,6 +42,276 @@ fn suite_runner(server: &Server, stub: &str) -> Runner {
     runner
 }
 
+/// A caller on a different tmux server can open a new lane beside the
+/// adopted controller.
+#[test]
+fn a_fresh_local_lane_opens_on_the_recorded_controller_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let pane = harness_held(&controller, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", controller.socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    assert_eq!(
+        runner.fleet()["controller"]["server_socket"],
+        json!(controller.socket)
+    );
+    let caller_panes = caller.panes();
+
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    let launch = &launched["lane"]["launch"];
+    assert_eq!(
+        launch["server"], controller.pid,
+        "fresh lane must confirm on the recorded controller server: {launch}"
+    );
+    assert_eq!(
+        launched["intent"]["phase"]["socket"],
+        json!(controller.socket)
+    );
+    assert_eq!(caller.panes(), caller_panes);
+}
+
+#[test]
+fn an_absent_controller_server_first_launch_retries_on_the_restored_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller_dir = dir.path().join("controller");
+    let original = Server::start(&controller_dir, "fleet");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let pane = harness_held(&original, &runner);
+    let socket = original.socket.clone();
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let original_pid = original.pid;
+    drop(original);
+    while live(original_pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the original controller stayed live"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if socket.exists() {
+        std::fs::remove_file(&socket).unwrap();
+    }
+
+    let request = launch_request("KEN-1", home);
+    let caller_panes = caller.panes();
+    let failed = effect_report(&runner.op_fleet(&request));
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    assert_eq!(
+        failed["intent"]["observation"]["cause"], "tmux-server-absent",
+        "{failed}"
+    );
+    assert!(failed["intent"]["phase"].is_null(), "{failed}");
+    assert!(failed["lane"]["tmux_reach"].is_null(), "{failed}");
+    assert!(!socket.exists(), "the absent socket was created");
+    assert!(!home.join("tmux-server.runner").exists());
+
+    let restored = Server::start(&controller_dir, "fleet");
+    let pane = harness_held(&restored, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let launched = effect_report(&runner.op_fleet(&request));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    assert_eq!(
+        launched["lane"]["tmux_reach"],
+        json!({
+            "socket": socket, "pid": restored.pid, "start": restored.start,
+        })
+    );
+    assert_eq!(
+        launched["intent"]["phase"]["socket"],
+        json!(restored.socket)
+    );
+    assert_eq!(launched["intent"]["phase"]["server"], restored.pid);
+    assert_eq!(launched["intent"]["phase"]["server_start"], restored.start);
+    assert_eq!(caller.panes(), caller_panes);
+}
+
+#[test]
+fn a_live_redirected_server_gets_one_fleet_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "personal");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let pane = harness_held(&controller, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", controller.socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let personal = controller.session_panes();
+    let caller_panes = caller.panes();
+    let exit_empty = tmux(&controller.socket, &["show-option", "-sv", "exit-empty"]);
+    assert!(exit_empty.status.success(), "{}", stderr(&exit_empty));
+
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    assert_eq!(launched["intent"]["phase"]["server"], controller.pid);
+    assert_eq!(
+        launched["intent"]["phase"]["server_start"],
+        controller.start
+    );
+    assert_eq!(
+        launched["intent"]["phase"]["socket"],
+        json!(controller.socket)
+    );
+    let sessions = tmux(
+        &controller.socket,
+        &["list-sessions", "-F", "#{session_name}"],
+    );
+    assert_eq!(
+        String::from_utf8(sessions.stdout).unwrap(),
+        "fleet\npersonal\n"
+    );
+    assert_eq!(controller.session_panes(), personal);
+    assert_eq!(caller.panes(), caller_panes);
+    assert_eq!(
+        tmux(&controller.socket, &["show-option", "-sv", "exit-empty"]).stdout,
+        exit_empty.stdout
+    );
+    assert!(!home.join("tmux-server.runner").exists());
+}
+
+/// A manual launch-lane of a stopped lane is a relaunch on the lane's
+/// server even after the controller is adopted on another server.
+#[test]
+fn a_manual_local_lane_relaunch_keeps_its_recorded_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let request = launch_request("KEN-1", home);
+    let first = effect_report(&runner.op_fleet(&request));
+    assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
+    assert_eq!(first["lane"]["launch"]["server"], caller.pid, "{first}");
+    let closed = effect_report(&runner.op_fleet(&json!({
+        "op": "close-owned-resources",
+        "item": "KEN-1",
+        "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+    })));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert_eq!(closed["lane"]["status"], "stopped", "{closed}");
+    let pane = harness_held(&controller, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", controller.socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let before = runner.fleet();
+    assert_eq!(
+        before["controller"]["server_socket"],
+        json!(controller.socket)
+    );
+    let intent_count = before["intents"].as_array().unwrap().len();
+    let controller_panes = controller.panes();
+
+    let relaunched = effect_report(&runner.op_fleet(&request));
+    assert_eq!(relaunched["intent"]["outcome"], "confirmed", "{relaunched}");
+    assert_eq!(
+        relaunched["lane"]["launch"]["server"], first["lane"]["launch"]["server"],
+        "manual relaunch must confirm on the lane's recorded server: {relaunched}"
+    );
+    assert_eq!(
+        relaunched["intent"]["phase"]["socket"],
+        first["intent"]["phase"]["socket"]
+    );
+    assert_eq!(controller.panes(), controller_panes);
+    let fleet = runner.fleet();
+    let intents = fleet["intents"].as_array().unwrap();
+    let [intent] = &intents[intent_count..] else {
+        panic!("manual relaunch persisted more than one effect: {intents:?}");
+    };
+    assert_eq!(intent["id"], relaunched["intent"]["id"]);
+    assert_eq!(intent["selection"]["relaunch"], true, "{intent}");
+}
+
+#[test]
+fn a_legacy_lane_keeps_its_confirmation_through_a_failed_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let lane_server = Server::start(&dir.path().join("lane"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let mut runner = suite_runner(&lane_server, "stub-confirm");
+    runner.init_fleet();
+    let request = launch_request("KEN-1", runner.state_dir());
+    let first = effect_report(&runner.op_fleet(&request));
+    assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
+    let closed = effect_report(&runner.op_fleet(&json!({
+        "op": "close-owned-resources",
+        "item": "KEN-1",
+        "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+    })));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+
+    let mut fleet = runner.fleet();
+    fleet["controller"] = json!({
+        "server_socket": controller.socket,
+        "server": controller.pid,
+        "server_start": controller.start,
+    });
+    // A legacy lane has no saved socket and may have pruned closed intents.
+    fleet["lanes"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("tmux_reach");
+    fleet["intents"] = json!([]);
+    assert!(fleet["lanes"][0]["running_at"].is_string());
+    runner.write_fleet(&fleet);
+    let controller_panes = controller.panes();
+
+    runner.session = "missing".to_owned();
+    let failed = effect_report(&runner.op_fleet(&request));
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    assert_eq!(
+        failed["intent"]["observation"]["cause"],
+        "tmux-session-missing"
+    );
+    assert!(failed["lane"]["launch"].is_null(), "{failed}");
+    assert!(failed["lane"]["running_at"].is_null(), "{failed}");
+
+    runner.session = "fleet".to_owned();
+    let relaunched = effect_report(&runner.op_fleet(&request));
+    assert_eq!(relaunched["intent"]["outcome"], "confirmed", "{relaunched}");
+    assert_eq!(
+        relaunched["lane"]["tmux_reach"],
+        json!({
+            "socket": lane_server.socket, "pid": lane_server.pid, "start": lane_server.start,
+        })
+    );
+    assert_eq!(controller.panes(), controller_panes);
+}
+
 /// Gate the runner's readiness on the stub holding its pane: the tmux shim
 /// answers the job's first pane-field read of a pane it opened only once
 /// `/proc/<pane pid>/comm` names the harness, so a short launch bound

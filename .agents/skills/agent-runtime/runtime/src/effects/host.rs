@@ -20,7 +20,9 @@ use crate::reading::Reading;
 use crate::session;
 use serde_json::{Value, json};
 
-use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ProcessEnd, Standing};
+use super::obligations::{
+    Discharge, JobHandle, Obligations, PaneEnd, PaneRef, ProcessEnd, SidecarRead, Standing,
+};
 use super::prepare::Kept;
 use super::{
     Close, Operation, POLL, Pane, Run, Server, Target, fleet_view, overseer_target_of, pid_value,
@@ -542,6 +544,24 @@ fn session_of(
         .ok_or_else(|| Error::refused("tmux-session-unresolved", &[]))
 }
 
+fn session_server_refusal(error: Error) -> Error {
+    if error.key() == "server-gone" {
+        Error::refused("tmux-server-absent", &[("cause", &error.to_string())])
+    } else {
+        error
+    }
+}
+
+fn missing_session(socket: &Path, session: &str) -> Error {
+    Error::refused(
+        "tmux-session-missing",
+        &[
+            ("session", session),
+            ("socket", &socket.display().to_string()),
+        ],
+    )
+}
+
 /// Whether `pane_id` on `server` is one tmux may name: `%` then digits.
 fn is_pane_id(id: &str) -> bool {
     id.strip_prefix('%')
@@ -585,22 +605,87 @@ impl Run<'_> {
                 if !host::server_absent(&e) || !self.recorded_socket(socket)? {
                     return Err(e);
                 }
-                self.started_server(socket, &session)?
+                self.started_server(socket, &session, false)?
             }
         };
         if !host::session_present(&server, &session)? {
             if !self.recorded_socket(socket)? {
-                return Err(crate::Error::refused(
-                    "tmux-session-missing",
-                    &[
-                        ("session", &session),
-                        ("socket", &socket.display().to_string()),
-                    ],
-                ));
+                return Err(missing_session(socket, &session));
             }
-            self.made_session(&server, &session)?;
+            self.made_session(&server, &session, host::Started::Elsewhere)?;
         }
         Ok((server, session))
+    }
+
+    /// Resolve a fleet session on an exact live server. Redirection
+    /// authorizes making the session there without starting a server.
+    pub fn live_fleet_server(
+        &self,
+        server: Server,
+        fallback: Option<&str>,
+        create_session: bool,
+    ) -> Result<(Server, String)> {
+        let session = session_of(None, self.settings.tmux_session.as_deref(), fallback)?;
+        if !host::session_present(&server, &session).map_err(session_server_refusal)? {
+            if !create_session {
+                return Err(missing_session(&server.socket, &session));
+            }
+            self.made_session(&server, &session, host::Started::ExistingExact)
+                .map_err(session_server_refusal)?;
+        }
+        Ok((server, session))
+    }
+
+    /// An explicit same-socket restart, following the predecessor while it
+    /// answers and requiring its end before accepting a replacement.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the manual restart first proves and selects the exact server for the launch operation"
+    )]
+    pub fn restart_fleet_server(
+        &self,
+        previous: &Server,
+        controller: Option<&Server>,
+        fallback: Option<&str>,
+    ) -> Result<(Server, String)> {
+        let live = match host::recorded_server(&previous.socket, u64::from(previous.pid)) {
+            Ok(server) if server == *previous => {
+                return self.live_fleet_server(server, fallback, true);
+            }
+            Ok(server) => Some(server),
+            Err(error) if host::server_absent(&error) => None,
+            Err(error) => return Err(error),
+        };
+        let reused = live
+            .as_ref()
+            .is_some_and(|server| server.pid == previous.pid);
+        if !reused && !matches!(process::identity(previous.pid), Reading::Gone) {
+            return Err(Error::refused(
+                "restart-predecessor-unproven",
+                &[
+                    ("socket", &previous.socket.display().to_string()),
+                    ("pid", &previous.pid.to_string()),
+                ],
+            ));
+        }
+        if !self.recorded_socket(&previous.socket)? {
+            return Err(Error::refused(
+                "server-socket-unrecorded",
+                &[("field", "server_socket")],
+            ));
+        }
+        let record = self.state_dir.join(SERVER_RECORD);
+        let server = match live {
+            Some(server) if controller == Some(&server) || server_job_owns(&record, &server) => {
+                server
+            }
+            Some(server) => return Err(replaced_server(&server)),
+            None => {
+                let session = session_of(None, self.settings.tmux_session.as_deref(), fallback)?;
+                self.started_server(&previous.socket, &session, true)?
+            }
+        };
+        self.live_fleet_server(server, fallback, true)
     }
 
     /// Whether `socket` is the one the fleet's controller record names, the
@@ -620,12 +705,30 @@ impl Run<'_> {
     /// fleet, such as a watch's recovery beside a person's resume, make it
     /// once. Its first window opens in the fleet state's directory, as a
     /// started server's does.
-    fn made_session(&self, server: &Server, session: &str) -> Result<()> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the engine alone makes a fleet session under its server lock"
+    )]
+    fn made_session(&self, server: &Server, session: &str, started: host::Started) -> Result<()> {
         crate::record::lock(&self.state_dir.join(SERVER_RECORD))?.with(|| {
-            if !host::session_present(server, session)? {
-                host::new_session(server, session, &self.state_dir, host::Started::Elsewhere)?;
+            if host::session_present(server, session)? {
+                return Ok(());
             }
-            Ok(())
+            let created = host::new_session(server, session, &self.state_dir, started);
+            if started != host::Started::ExistingExact
+                || created.as_ref().is_err_and(|e| {
+                    matches!(
+                        e.key(),
+                        "server-replaced" | "tmux-client-no-start-unsupported"
+                    )
+                })
+            {
+                return created;
+            }
+            if host::session_present(server, session)? {
+                return Ok(());
+            }
+            created.and(Err(missing_session(&server.socket, session)))
         })
     }
 
@@ -651,12 +754,13 @@ impl Run<'_> {
     /// the launcher's line, or its cause where it refused or did not answer.
     /// `cause` is the server's own last stderr line, else the last tmux
     /// error the wait read, else `unanswered`.
-    fn started_server(&self, socket: &Path, session: &str) -> Result<Server> {
+    fn started_server(&self, socket: &Path, session: &str, exact_job: bool) -> Result<Server> {
         let record = self.state_dir.join(SERVER_RECORD);
         let err = self.state_dir.join(SERVER_ERR);
         crate::record::lock(&record)?.with(|| {
             match host::server(socket) {
-                Ok(server) => return Ok(server),
+                Ok(server) if !exact_job || server_job_owns(&record, &server) => return Ok(server),
+                Ok(server) => return Err(replaced_server(&server)),
                 Err(e) if !host::server_absent(&e) => return Err(e),
                 Err(_) => {}
             }
@@ -722,12 +826,66 @@ impl Run<'_> {
                 Some(None) => return Err(unstarted("exited", runner, said(tmux_error))),
                 None => return Err(unstarted(launched, runner, said(tmux_error))),
             };
+            if exact_job && !server_job_owns(&record, &server) {
+                return Err(replaced_server(&server));
+            }
             // The session's first window opens in the fleet state's
             // directory, which stands for every opener; a detached job's
             // own directory is whatever started it.
-            host::new_session(&server, session, &self.state_dir, host::Started::Here)?;
+            let started = if exact_job {
+                host::Started::HereExact
+            } else {
+                host::Started::Here
+            };
+            host::new_session(&server, session, &self.state_dir, started)?;
             Ok(server)
         })
+    }
+}
+
+fn replaced_server(server: &Server) -> Error {
+    Error::refused(
+        "server-replaced",
+        &[
+            ("socket", &server.socket.display().to_string()),
+            ("pid", &server.pid.to_string()),
+        ],
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "same-socket restart proves the live server is the held launcher job before opening"
+)]
+fn server_job_owns(record: &Path, server: &Server) -> bool {
+    match super::job::read_handle(record) {
+        SidecarRead::Present(JobHandle::Group(identity)) => {
+            identity.pid == server.pid && matches!(process::still_runs(&identity), Reading::Live(_))
+        }
+        SidecarRead::Present(JobHandle::Unit { unit }) => {
+            let output = host::run_with(
+                "systemctl",
+                "tmux-server-owner",
+                &[
+                    "--user",
+                    "show",
+                    "--property=MainPID",
+                    "--value",
+                    "--",
+                    &unit,
+                ],
+                &[],
+                None,
+                Duration::from_secs(15),
+            );
+            output.is_ok_and(|output| {
+                output.status.success() && host::stdout_text(&output).parse() == Ok(server.pid)
+            })
+        }
+        SidecarRead::Present(JobHandle::Pgid(_))
+        | SidecarRead::Failed { .. }
+        | SidecarRead::Absent
+        | SidecarRead::Unreadable { .. } => false,
     }
 }
 
@@ -781,6 +939,35 @@ impl Operation<'_> {
             Some(socket) => self.run.fleet_server_at(socket, named, fallback),
             None => self.run.fleet_server(named, fallback),
         }
+    }
+
+    /// Use the exact live server selected for this launch's fleet session.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the launch operation is the owner of session creation on the selected live server"
+    )]
+    pub fn live_fleet_server(
+        &self,
+        server: Server,
+        fallback: Option<&str>,
+        create_session: bool,
+    ) -> Result<(Server, String)> {
+        self.run.live_fleet_server(server, fallback, create_session)
+    }
+
+    /// Resolve the explicit restart when an earlier close already confirmed.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the launch operation owns recovery when an earlier manual close already confirmed"
+    )]
+    pub fn restart_fleet_server(
+        &self,
+        previous: &Server,
+        controller: Option<&Server>,
+        fallback: Option<&str>,
+    ) -> Result<(Server, String)> {
+        self.run
+            .restart_fleet_server(previous, controller, fallback)
     }
 
     /// The server's own process identity, read live before a window opens on

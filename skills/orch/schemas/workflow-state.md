@@ -360,6 +360,8 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 |---|---|
 | `tracker`, `repo`, `harness` | What the close reads the item and stops the harness by. |
 | `window`, `launch` | The lane's tmux window and its confirmed identity `{pane, server, server_start, pid, start}`. |
+| `tmux_reach` | The current local phase's last confirmed tmux endpoint `{socket, pid, start}`, taken from the launch receipt. A failed attempt keeps it. A launch over a `done` row clears it. |
+| `legacy_tmux_reach` | Confirmation evidence preserved from older records before admission clears the current `launch`. It holds an earlier receipt as `{kind: "recorded", server: {socket, pid, start}}`, an identity as `{kind: "legacy", pid, start}`, or an unread endpoint as `{kind: "unread"}`. A new exact confirmation replaces it with `tmux_reach`. |
 | `account`, `home`, `home_implicit` | The account the lane spends, the home its sessions ran under, and `true` where the launch named no home. |
 | `host`, `kind`, `mail_root`, `mail_root_confirmed`, `checkout`, `checkout_common` | Where the lane runs. |
 | `surface` | `tmux`, the lane operations' one surface. |

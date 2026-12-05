@@ -649,6 +649,8 @@ pub struct Settings {
     /// line; `None` in every other process. `effects::fleet_mailbox` and
     /// `effects::fleet_reach` are its readers.
     pub reach: Option<agent_runtime::effects::Reach>,
+    /// The current manual lane relaunch's reach. Only its CLI entry sets this.
+    pub lane_relaunch: Option<crate::effects::relaunch::LaunchReach>,
     pub apple_workflow: String,
     pub apple_labels: Vec<String>,
     pub validate: ValidateSettings,
@@ -1227,6 +1229,7 @@ pub fn load(
         claim_store,
         lane_mail_cli,
         reach: None,
+        lane_relaunch: None,
         private_env: flags.private_env,
         private_env_file,
         skipped,

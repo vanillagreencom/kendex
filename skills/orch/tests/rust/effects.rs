@@ -554,6 +554,96 @@ fn harness_pid(runner: &Runner, item: &str) -> u32 {
     u32::try_from(lane["launch"]["pid"].as_u64().unwrap()).unwrap()
 }
 
+#[test]
+fn manual_lane_relaunch_keeps_the_lane_server_through_a_failed_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(&dir.path().join("lane"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let mut runner = relaunch_world(dir.path(), &server, 5, CLASS);
+    let mut fleet = runner.fleet();
+    let launch = &fleet["lanes"][0]["launch"];
+    let pane = launch["pane"].as_str().unwrap();
+    let pid = harness_pid(&runner, "KEN-1");
+    let removed = tmux(&server.socket, &["kill-pane", "-t", pane]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pid) {
+        assert!(Instant::now() < deadline, "the lane's harness never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fleet["controller"] = json!({
+        "server_socket": controller.socket,
+        "server": controller.pid,
+        "server_start": controller.start,
+    });
+    runner.write_fleet(&fleet);
+    let controller_panes = controller.panes();
+
+    runner.stub = stub("stub-fail");
+    let failed = relaunch(&runner, dir.path(), "KEN-1", &[]);
+    assert_eq!(failed.status.code(), Some(3), "{}", stderr(&failed));
+    let fleet = runner.fleet();
+    let lane = &fleet["lanes"][0];
+    let closed = lane["restart_closed"].as_str().unwrap();
+    let endpoint = json!({"socket": server.socket, "pid": server.pid, "start": server.start});
+    assert_eq!(lane["tmux_reach"], endpoint, "{lane}");
+
+    runner.stub = stub("stub-confirm");
+    let relaunched = relaunch(&runner, dir.path(), "KEN-1", &[]);
+    assert_eq!(relaunched.status.code(), Some(0), "{}", stderr(&relaunched));
+    let final_fleet = runner.fleet();
+    let lane = &final_fleet["lanes"][0];
+    assert_eq!(lane["status"], "running", "{lane}");
+    assert_eq!(lane["tmux_reach"], endpoint, "{lane}");
+    assert_eq!(lane["launch"]["server"], server.pid, "{lane}");
+    let closes: Vec<_> = final_fleet["intents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|intent| intent["op"] == "close-resources")
+        .collect();
+    assert_eq!(closes.len(), 1, "{closes:?}");
+    assert_eq!(closes[0]["id"], closed);
+    assert_eq!(controller.panes(), controller_panes);
+}
+
+#[test]
+fn manual_lane_restart_requires_the_live_replacement_to_be_authorized() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = relaunch_world(dir.path(), &server, 5, CLASS);
+    let old_pid = server.pid;
+    end_server(&server, harness_pid(&runner, "KEN-1"));
+    drop(server);
+    let replacement = Server::start(dir.path(), "fleet");
+    assert_ne!(replacement.pid, old_pid);
+    let panes = replacement.panes();
+    let before = runner.fleet();
+
+    let unrelated = relaunch(&runner, dir.path(), "KEN-1", &[]);
+    assert_eq!(refused_by(&unrelated), "server-replaced");
+    assert_eq!(runner.fleet(), before);
+    assert_eq!(replacement.panes(), panes);
+
+    let mut authorized = before;
+    authorized["controller"] = json!({
+        "server_socket": replacement.socket,
+        "server": replacement.pid,
+        "server_start": replacement.start,
+    });
+    runner.write_fleet(&authorized);
+    let launched = relaunch(&runner, dir.path(), "KEN-1", &[]);
+    assert_eq!(launched.status.code(), Some(0), "{}", stderr(&launched));
+    let lane = &runner.fleet()["lanes"][0];
+    assert_eq!(
+        lane["tmux_reach"],
+        json!({
+            "socket": replacement.socket, "pid": replacement.pid, "start": replacement.start,
+        })
+    );
+    assert_eq!(lane["launch"]["server"], replacement.pid);
+}
+
 /// After a restart a local lane's record stands with its session and the
 /// fleet's server gone, and the caller stands on another server: `lane
 /// relaunch` with the item alone closes the lane and launches it again from
@@ -695,7 +785,15 @@ exec "$TMUX_REAL" "$@"
 "#,
     );
     end_server(&server, harness_pid(&runner, "KEN-1"));
+    drop(server);
     let replacement = Server::start(dir.path(), "fleet");
+    let mut fleet = runner.fleet();
+    fleet["controller"] = json!({
+        "server_socket": replacement.socket,
+        "server": replacement.pid,
+        "server_start": replacement.start,
+    });
+    runner.write_fleet(&fleet);
     let out = relaunch(
         &runner,
         dir.path(),
@@ -793,8 +891,8 @@ fn a_relaunch_brief_says_the_session_ended_without_a_handoff_only_where_none_sta
 /// item with no lane, a hosted lane, whose server is its host's, a lane
 /// whose own account the launch's judge reads walled, a recorded path a
 /// live lane holds now, a launch its admission refuses, here on a setting
-/// only a launch reads, and a launch whose tmux server would refuse, here a
-/// recorded socket whose directory its server may not bind in. The lane
+/// only a launch reads, and a launch whose established tmux server is gone
+/// while the controller names another socket. The lane
 /// stands running after each, with no close sent.
 #[test]
 fn lane_relaunch_refuses_by_key_with_nothing_closed() {
@@ -863,6 +961,9 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     let unbindable = shut.join("tmux.sock").display().to_string();
     let mut unserved = accountless.clone();
     unserved["controller"] = json!({"server_socket": unbindable});
+    // An earlier row may have preflighted the original socket. Use a
+    // distinct absent lane endpoint for this refusal.
+    unserved["lanes"][0]["tmux_reach"]["socket"] = json!(dir.path().join("vanished-lane.sock"));
     // The item, the fleet record, the run's extra environment, the key and
     // a field the refusal carries.
     type Row<'a> = (
@@ -903,13 +1004,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             "setting-invalid",
             Some(json!(["key", "ORCH_LANE_OUTPUT"])),
         ),
-        (
-            "KEN-1",
-            &unserved,
-            &[],
-            "tmux-server-unstarted",
-            Some(json!(["socket", unbindable])),
-        ),
+        ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
     for (item, record, extra, key, field) in rows {
         runner.write_fleet(record);
