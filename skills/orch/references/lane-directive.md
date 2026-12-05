@@ -344,8 +344,11 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 
 Use the manual recovery steps when [the hunk judgement](../workflows/oversee.md#2-select-work) finds that the lane can share the refused paths. Keep the lane waiting when edits overlap or the evidence leaves sharing unresolved.
 
-1. Settle any open close through step 2 above. If the recovery close refused `launch-overlap` on recorded scope and the attempt still needs to close, use steps 1 and 2 above with `no_landing.reason` set to `keep-sandbox`. This reason keeps the work and lets the subsequent launch judge the added scope. Follow step 2's idle or gone proof, ask handling and confirmation rules.
-2. Once the close confirms, send step 3's `launch-lane` with the judged paths in `in_scope`. If the close already confirmed or the stopped lane can launch directly, send that request straight away.
+1. Settle any open close through step 2 above. If the recovery close refused `launch-overlap` on recorded scope and the ended attempt still needs to close, first record the judged paths in `in_scope` through [the `admit-paths` command](lane-launch.md#shared-files).
+   - For a record that carries a touched set, including an empty set, write `{"item":"[ITEM_KEY]","in_scope":["[SHARED_PATH]"]}` with every judged shared path. This request preserves the recorded paths and releases.
+   - For a record with no touched set, add only `paths` to the request and supply the full Location coverage the recovery close reads from the item's current tracker description. Use the same expanded paths for brace lists and the same covering directories for wildcards. Leave the lane waiting if the Location coverage cannot be established.
+   - Leave the lane waiting if admission refuses. Once admission records the scope, follow steps 1 and 2 above with `no_landing.reason` set to `restart-recovery`. Keep step 2's idle or gone proof, ask handling and confirmation rules.
+2. Once the close confirms, send step 3's `launch-lane` with the judged paths in `in_scope`. If the close already confirmed or the stopped lane can launch directly, send that request straight away. Keep the existing class by omitting `class` and `class_reason`.
 
 ### Watch recovery
 
