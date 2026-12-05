@@ -321,10 +321,11 @@ class Unavailable(ValueError):
     """The source or consistency evidence needed for an answer is unread.
 
     FIELDS join the public unavailable result, for the caller's next step."""
-    def __init__(self, cause, diagnostic=None, fields=None):
+    def __init__(self, cause, diagnostic=None, fields=None, *, interrupted=None):
         super().__init__(cause)
         self.diagnostic = diagnostic
         self.fields = fields or {}
+        self.interrupted = interrupted
 
 
 class DeliveryTrace:
@@ -403,7 +404,9 @@ def source_failure(operation, destination, error, *, mailbox_read=False):
         return Unavailable("The request could not acquire the mailbox lock at " + destination + ".", record)
     if mailbox_read and record["key"][1] == "timeout":
         step = READ_PHASES.get(record.get("phase"), operation)
-        return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record)
+        interrupted = error.__cause__ if isinstance(error, watch.Failure) else error
+        return Unavailable("The request reached its deadline during " + step + " at " + destination + ".", record,
+                           interrupted=interrupted)
     return Unavailable("The required " + operation + " evidence at " + destination + " could not be read.", record)
 
 
@@ -460,7 +463,7 @@ def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destinatio
                                         timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired as error:
                 end = min(time.monotonic(), deadline)
-                expired = error
+                result = expired = error
             else:
                 if trace is not None:
                     end = time.monotonic()
@@ -469,13 +472,13 @@ def timed_mailbox_read(argv, data, operation, timeout, *, trace=None, destinatio
             watching.result()
         if trace is not None:
             trace.record_ssh(destination, phases, end, deadline)
+        stderr.seek(0)
+        result.stderr = "\n".join(line for line in stderr.read().split("\n") if read_phase(line) is None)
         if expired is not None:
             failure = watch.failure(operation, expired)
             elapsed = {step: round(finish - begin, 3) for step, begin, finish in mailbox_phases(phases, end)}
             failure.record.update(phase=next(reversed(phases)), elapsed_seconds=elapsed)
             raise failure from expired
-        stderr.seek(0)
-        result.stderr = "\n".join(line for line in stderr.read().split("\n") if read_phase(line) is None)
         return result
 
 
@@ -518,9 +521,9 @@ def print_diagnostic(record):
         print("jarvis-session: owner-asks-failure=" + encoded(record), file=sys.stderr)
 
 
-def unread_warnings(failures):
+def unread_warnings(failures, limit=UNREAD_WARNINGS):
     warnings = []
-    for record in failures[:UNREAD_WARNINGS]:
+    for record in failures[:limit]:
         operation, *cause = record["key"]
         destination = record.get("destination", "Unknown destination")
         step = record.get("phase", operation)
@@ -739,36 +742,56 @@ class Sources:
                       f"allow_missing={'true' if allow_missing else 'false'}\n"
                       f"partial={'true' if partial else 'false'}\n"
                       f"skip_roots=({shlex.join(saved)})\n" + script)
-        result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
-                           shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
+        timeout = None
         try:
-            records = [json.loads(line) for line in result.stdout.split("\n") if line]
+            result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
+                               shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
+        except Unavailable as error:
+            capture = error.interrupted
+            if not partial or not isinstance(capture, subprocess.TimeoutExpired) or not capture.output:
+                raise
+            timeout = error
+        try:
+            # A deadline may cut the last frame in the middle of an encoded character.
+            stdout = capture.output.rpartition(b"\n")[0].decode() if timeout else result.stdout
+            stderr = capture.stderr if timeout else result.stderr
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode(errors="replace")
+            records = [json.loads(line) for line in stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
             reads = [record for record in records if "registered" not in record]
-            if [answer["registered"] for answer in answers] != roots:
+            if records != answers + reads or [answer["registered"] for answer in answers] != roots:
                 raise ValueError("mailbox-roots")
             mailboxes = dict.fromkeys(answer["mailbox"] for answer in answers if answer["mailbox"] is not None
                                       and (selected_root is None or answer["mailbox"] == selected_root))
-            if [read["root"] for read in reads] != [root for root in mailboxes if root not in saved]:
+            expected = [root for root in mailboxes if root not in saved]
+            if [read["root"] for read in reads] != (expected[:len(reads)] if timeout else expected):
                 raise ValueError("mailbox-reads")
             records = {**saved, **{read["root"]: read for read in reads}}
-            reads = [records[root].copy() for root in mailboxes]
+            reads = [records[root].copy() if root in records else {"root": root, "failure": timeout} for root in mailboxes]
             own = next((answer["mailbox"] for answer in answers if answer["registered"] == self.session.home), None)
             for read in reads:
                 read["own"] = not target.host and read["root"] == own
                 read["aliases"] = [answer["registered"] for answer in answers if answer["mailbox"] == read["root"]]
                 if "failure" in read:
                     failure = read["failure"]
+                    if timeout is not None and failure is timeout:
+                        read["failure"] = Unavailable(str(timeout), dict(timeout.diagnostic, root=read["root"]))
+                        continue
                     operation = "mailbox/lane-mail"
                     child = subprocess.CompletedProcess([], failure["status"], failure["stdout"], failure["stderr"])
                     error = (watch.Failure(operation, "refusal", "lock-failed", child.stderr.strip())
                              if mailbox_lock_refusal(child) else watch.child_failure(operation, child))
                     refusal = source_failure(operation, target.key, error, mailbox_read=True)
-                    detail = "\n".join(filter(None, (result.stderr.strip(), error.record["detail"])))
+                    detail = "\n".join(filter(None, ((stderr or "").strip(), error.record["detail"])))
                     refusal.diagnostic.update(root=read["root"], detail=detail)
                     read["failure"] = refusal
         except (ValueError, TypeError, KeyError) as error:
+            if timeout:
+                raise timeout from error
             raise source_failure("mailbox/lane-mail", target.key, error) from error
+        if timeout and not reads:
+            raise timeout
         return reads
 
     @staticmethod
@@ -793,8 +816,6 @@ class Sources:
                 failures.append((record["failure"], record["own"]))
             else:
                 mailboxes.append(self.shaped(target, record, record["own"], read_threads=not include_closes))
-        if failures and not mailboxes:
-            raise failures[0][0]
         return mailboxes, failures
 
     def shaped(self, target, record, own, *, read_threads=True):
@@ -877,6 +898,7 @@ class Sources:
                                 mailboxes.append(own)
                 else:
                     mailboxes.extend(observed)
+                    failed_reads += bool(unread and not observed)
                     for error, own in unread:
                         failures.append((target.key, error))
                         home_unread |= own
@@ -887,6 +909,8 @@ class Sources:
         source = {"mailboxes": mailboxes}
         if failures:
             source["failedDestinations"] = list(dict.fromkeys(destination for destination, _ in failures))
+            source["unreadMailboxes"] = [[destination, (error.diagnostic or {}).get("root")]
+                                         for destination, error in failures]
             source["readFailures"] = [diagnostic_record(error, "owner-asks-read", destination=destination)
                                       for destination, error in failures]
         if home_unread:
@@ -1792,14 +1816,13 @@ class OwnerAsks:
 
         selected = snapshot["rows"]
         failures = snapshot.get("readFailures", [])
-        unread = {"unread": unread_warnings(failures)} if failures else {}
 
         def result(end):
             next_cursor = (base64.urlsafe_b64encode(encoded([state["homeId"], snapshot["revision"], view, end]).encode()).decode()
                            if end < len(selected) else None)
             return {"v": 1, "homeId": state["homeId"], "revision": snapshot["revision"], "observedAt": snapshot["observedAt"],
                     "activeCount": snapshot["activeCount"], "snoozedCount": snapshot["snoozedCount"], "rows": selected[offset:end],
-                    "nextCursor": next_cursor, "complete": next_cursor is None, **unread}
+                    "nextCursor": next_cursor, "complete": next_cursor is None}
 
         end = min(offset + PAGE_ROWS, len(selected))
         page = result(end)
@@ -1808,6 +1831,13 @@ class OwnerAsks:
             page = result(end)
         if end == offset and offset < len(selected) or len(encoded(page).encode()) + 1 > PAGE_BYTES:
             raise Unavailable("An individual owner ask exceeds the page byte limit.")
+        if failures:
+            for limit in range(min(UNREAD_WARNINGS, len(failures)), -1, -1):
+                page["unread"] = unread_warnings(failures, limit)
+                if len(encoded(page).encode()) + 1 <= PAGE_BYTES:
+                    break
+            else:
+                del page["unread"]
         if cursor is None:
             # A snapshot of the same revision holds the same rows, so one
             # this refresh would not save still serves a walk in progress.
@@ -1832,8 +1862,9 @@ class OwnerAsks:
         observed = instant(reading["observedAt"])
         rows = []
         document = {**reading, "rows": rows}
-        if "unread" in pages["active"]:
-            document["unread"] = pages["active"]["unread"]
+        failures = collection["source"].get("readFailures", [])
+        if failures:
+            document["unread"] = unread_warnings(failures)
         remaining = RENDER_BYTES - len((RENDER_HEADER + encoded(document) + "\n").encode())
         def walk(view, page):
             while True:
@@ -1868,12 +1899,20 @@ class OwnerAsks:
         earlier page can still prove its saved route there."""
         partial = self.saved(state, "partialCollection")
         latest = partial["source"] if partial else None
-        unread = set(latest["failedDestinations"]) if latest else set()
+        unread = set()
+        if latest:
+            places = latest.get("unreadMailboxes", [(dest, None) for dest in latest["failedDestinations"]])
+            unread = {tuple(place) for place in places}
+
+        def omitted(item):
+            destination, root = item["destination"], item["root"]
+            return (destination, root) in unread or (destination, None) in unread
+
         for saved in filter(None, (partial, self.saved(state))):
             mailboxes = saved["source"]["mailboxes"]
             route = source_rows(saved["source"])[1].get(key)
             older_complete = partial is not None and saved is not partial
-            if route is None or (older_complete and route["destination"] not in unread):
+            if route is None or (older_complete and not omitted(route)):
                 continue
             index = next((index for index, mailbox in enumerate(mailboxes)
                           if (mailbox["destination"], mailbox["root"]) == (route["destination"], route["root"])), None)
@@ -1882,11 +1921,9 @@ class OwnerAsks:
                 if mailbox is not None:
                     source = dict(saved["source"], mailboxes=mailboxes[:index] + [mailbox] + mailboxes[index + 1:])
                     if older_complete:
-                        # Keep evidence observed since the older page. Only
-                        # unread destinations can borrow mailboxes omitted
-                        # from their latest partial read.
+                        # Keep recent evidence and borrow only unread mailboxes.
                         seen = {(item["destination"], item["root"]) for item in latest["mailboxes"]}
-                        old = [item for item in source["mailboxes"] if item["destination"] in unread
+                        old = [item for item in source["mailboxes"] if omitted(item)
                                and (item["destination"], item["root"]) not in seen
                                and (not item["own"] or latest.get("homeUnread"))]
                         source["mailboxes"] = latest["mailboxes"] + old

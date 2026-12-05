@@ -939,6 +939,99 @@ class PublicOwnerAsks(MailWorld):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assertEqual((page["activeCount"], [row["what"] for row in page["rows"]]), (1, [question]))
 
+    def test_partial_page_preserves_near_limit_reserved_asks(self):
+        unread = make_project(self.root / "unread", overseer=False)
+        (unread / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
+        for length, expects_overflow in ((15450, True), (15481, False)):
+            with self.subTest(length=length):
+                self.register(self.registry, self.home)
+                question = "x" * length
+                ask = self.mail(self.home, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                result, complete = self.run_cli()
+                self.assertEqual((result.returncode, complete.get("activeCount")), (0, 1), result.stderr)
+                self.register(self.registry, self.home, unread)
+                try:
+                    result, page = self.run_cli()
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual([row["what"] for row in page["rows"]], [question])
+                    self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
+                    if expects_overflow:
+                        self.assertEqual(page["unread"], ["1 more unread sources"])
+                    else:
+                        self.assertNotIn("unread", page)
+                    result, document = self.run_cli("render")
+                    self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
+                    self.assertTrue(document["unread"])
+                finally:
+                    self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
+
+    def test_older_page_actions_borrow_only_the_unread_root(self):
+        for move, expected in ((True, "accepted"), (False, "refused")):
+            with self.subTest(move=move):
+                origin, registry = self.remote_origin("origin-" + str(move))
+                prior = make_project(self.root / ("prior-" + str(move)))
+                self.register(registry, prior, origin)
+                for root, question in ((prior, "Earlier question?"), (origin, "Recovered question?")):
+                    self.mail(root, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                result, complete = self.run_cli()
+                self.assertEqual((result.returncode, complete.get("activeCount")), (0, 2), result.stderr)
+                row = next(row for row in complete["rows"] if row["what"] == "Recovered question?")
+                roots = [origin]
+                if move:
+                    roots.insert(0, prior.rename(prior.with_name("moved")))
+                self.register(registry, *roots)
+                box = origin / "tmp/lane-mail/overseer/to-overseer.jsonl"
+                saved = box.rename(box.with_suffix(".saved"))
+                box.mkdir()
+                result, partial = self.run_cli()
+                self.assertEqual((result.returncode, partial.get("activeCount")), (0, int(move)), result.stderr)
+                box.rmdir()
+                saved.rename(box)
+                result, receipt = self.act_cli("later", row, "older-" + str(move), until="2099-01-01T00:00:00Z")
+                self.assertEqual((result.returncode, receipt.get("kind")), (0, expected), result.stderr + result.stdout)
+
+    def test_partial_page_reports_every_refused_root_on_an_unread_destination(self):
+        origin, registry = self.remote_origin("first-refusal")
+        other = make_project(self.root / "second-refusal", overseer=False)
+        self.register(registry, origin, other)
+        for root in (origin, other):
+            (root / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, page.get("activeCount")), (0, 0), result.stderr)
+        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual([record["root"] for record in records], list(map(str, (origin, other))))
+        self.assertEqual(len(page["unread"]), 2)
+        (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
+        result, error = self.run_cli()
+        self.assertEqual((result.returncode, error.get("kind")), (1, "unavailable"), result.stderr)
+        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertCountEqual([record["root"] for record in records], list(map(str, (self.home, origin, other))))
+
+    def test_deadline_preserves_complete_mailbox_frames(self):
+        first, registry = self.remote_origin("first")
+        held = make_project(self.root / "held")
+        late = make_project(self.root / "late", overseer=False)
+        self.register(registry, first, held, late)
+        self.mail(first, "ask", "Readable question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.mail(held, "ask", "Locked question?", "--to", "owner", "--options", "yes,no", "--reserved")
+        self.executable("getconf", "#!/bin/sh\necho 1\n")
+        # Stall the third root's publication after the root-ordered join
+        # has already written the readable and lock-refusal frames.
+        self.env.update(LATE_ROOT=str(late), JARVIS_OWNER_ASK_BUDGET="7")
+        self.executable("jq", '#!/bin/sh\n'
+                        'if [ "$1 $2 $3" = "-cn --arg root" ] && [ "$4" = "$LATE_ROOT" ] && [ "$5" = --rawfile ]; then\n'
+                        '  exec sleep 9\nfi\nexec ' + shlex.quote(shutil.which("jq")) + ' "$@"\n')
+        with self.held_mailbox(held):
+            result, page = self.run_cli()
+        self.assertEqual((result.returncode, [row["what"] for row in page.get("rows", [])]), (0, ["Readable question?"]),
+                         result.stderr + result.stdout)
+        records = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                   if line.startswith("jarvis-session: owner-asks-failure=")]
+        self.assertEqual([(record["root"], record["key"][1:]) for record in records],
+                         [(str(held), ["refusal", "lock-failed"]), (str(late), ["timeout", "None"])])
+
     def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
         attempts = self.root / "read-attempts"
         scratch = self.root / "tmp"
