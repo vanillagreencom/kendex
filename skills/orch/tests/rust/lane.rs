@@ -3604,6 +3604,27 @@ fn a_terminal_close_keeps_a_callers_folders_named_after_the_item() {
 /// with it.
 #[test]
 fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery() {
+    held_hosted_close(HeldReplay::Admitted);
+}
+
+#[test]
+fn a_legacy_disposed_cycle_keeps_its_named_delivery_and_holds_without_it() {
+    held_hosted_close(HeldReplay::Legacy);
+}
+
+#[test]
+fn a_legacy_disposed_cycle_recovers_with_a_receipt_bound_to_its_attempt() {
+    held_hosted_close(HeldReplay::Recovery);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldReplay {
+    Admitted,
+    Legacy,
+    Recovery,
+}
+
+fn held_hosted_close(case: HeldReplay) {
     let archive_root = tempfile::tempdir().unwrap();
     let mut fleet = Fleet::hosted(4);
     fleet.env.push((
@@ -3621,7 +3642,11 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
     std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
     std::fs::write(
         bin.join("gh.json"),
-        json!({"graphql number=7 cursor=": merged_timeline()}).to_string(),
+        json!({"graphql number=7 cursor=": merged_timeline(),
+            "repos/o/r/pulls/7": recovered_pull(7, "ken-1", "o"),
+            "sign-in": {},
+        })
+        .to_string(),
     )
     .unwrap();
     fleet.env.extend([
@@ -3630,27 +3655,108 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
     ]);
     let mut lane = hosted_lane("KEN-1");
     lane.as_object_mut().unwrap().remove("cycle");
+    if case == HeldReplay::Recovery {
+        lane["phase_since"] = lane["launched_at"].clone();
+        lane["session_since"] = json!("2026-01-29T16:25:00Z");
+        lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
+    }
     fleet.write_lanes(vec![lane]);
     fleet.plant_tracker("KEN-1", "completed");
     plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
     fleet.answer("CLOSE_STATUS", "1");
-    let held = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+    let held = fleet.close(json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7, "repo": "O/R"}},
+    }));
     let observation = &held["result"]["observation"];
     assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
     assert_eq!(observation["host_close"], "failed", "{held}");
     let archive = observation["archive"].clone();
     assert!(archive.is_string(), "the first close archived: {held}");
+    let held_intent = &held["result"]["effect"]["report"]["intent"];
+    assert_eq!(
+        held_intent["held_delivery"]["proof"]["key"],
+        json!({"kind": "pr", "repo": "o/r", "pr": 7}),
+        "{held}"
+    );
+    let before = fleet.fleet()["intents"].clone();
+    let calls = fleet.provider_calls();
+    let refused = fleet.close(json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7, "repo": "other/repo"}},
+        "landing": {"disposed": {"by": "overseer", "id": "d-2", "reason": "unread evidence", "of": "both"}},
+    }));
+    assert_eq!(
+        refused["refusal"]["key"], "merge-delivery-mismatch",
+        "{refused}"
+    );
+    assert_eq!(fleet.fleet()["intents"], before);
+    assert_eq!(fleet.provider_calls(), calls);
+    let mut retry = json!({"op": "close-lane", "item": "KEN-1"});
+    if case != HeldReplay::Admitted {
+        let mut stored = fleet.fleet();
+        let intent = stored["intents"][0].as_object_mut().unwrap();
+        for field in [
+            "held_delivery",
+            "cycle",
+            "checklist_pending",
+            "box_check_delivery",
+            "box_gap",
+        ] {
+            intent.remove(field);
+        }
+        intent.insert(
+            "disposed".to_owned(),
+            json!({
+                "by": "overseer", "id": "d-1", "reason": "cycle record unread", "of": "record",
+            }),
+        );
+        let save = |stored: &Value| std::fs::write(fleet.fleet_path(), stored.to_string()).unwrap();
+        save(&stored);
+        let unresolved = fleet.close(json!({
+            "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 8, "repo": "o/r"}},
+            "landing": {"disposed": {"by": "overseer", "id": "d-2", "reason": "another delivery", "of": "both"}},
+        }));
+        assert_eq!(
+            unresolved["refusal"]["key"], "held-delivery-unresolved",
+            "{unresolved}"
+        );
+        assert_eq!(fleet.fleet()["intents"], stored["intents"]);
+        assert_eq!(fleet.provider_calls(), calls);
+        if case == HeldReplay::Legacy {
+            stored["intents"][0]["box_check_delivery"] = json!({"repo": "o/r", "pr": 7});
+            save(&stored);
+        } else {
+            retry["recover_close_out"] = json!(true);
+            retry["delivery"] = json!({"pr": {"repo": "o/r", "pr": 7}});
+            let missing = fleet.close(retry.clone());
+            assert_eq!(
+                missing["refusal"]["key"], "held-delivery-unresolved",
+                "{missing}"
+            );
+            assert_eq!(fleet.fleet()["intents"], stored["intents"]);
+            let remote = fleet.state_dir().join("provider-disk/w/ken-1/tmp");
+            let item = support::item_record(&remote, "KEN-1");
+            std::fs::create_dir_all(item.parent().unwrap()).unwrap();
+            std::fs::write(item, "{}").unwrap();
+            let verified = remove_verified_hosted_item_state(
+                &fleet,
+                &remote,
+                Some("o/r#7"),
+                Some(REPLACEMENT_ATTEMPT),
+            );
+            assert_eq!(verified["ok"], true, "{verified}");
+        }
+    }
     fleet
         .env
         .retain(|(name, _)| name != "LANE_HOST_STUB_CLOSE_STATUS");
 
     fleet.answer("CLOSE_LINE", "closed=absent item=KEN-1");
-    for (name, value) in MAIL_UNREACHABLE {
-        fleet.answer(name, value);
+    if case != HeldReplay::Recovery {
+        for (name, value) in MAIL_UNREACHABLE {
+            fleet.answer(name, value);
+        }
     }
-    let closed = fleet.close(
-        json!({"op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7, "repo": "o/r"}}}),
-    );
+    let closed = fleet.close(retry);
     let observation = &closed["result"]["observation"];
     assert_eq!(closed["result"]["word"], "closed", "{closed}");
     assert_eq!(
@@ -3661,10 +3767,36 @@ fn a_held_hosted_close_asked_again_keeps_its_receipts_and_records_its_delivery()
     assert_eq!(observation["mail"], Value::Null, "{closed}");
     let lane = fleet.lane("KEN-1");
     assert_eq!(lane["status"], "done", "{lane}");
-    assert_eq!(
-        lane["cycle"]["pr"], 7,
-        "the repeat's delivery recorded: {lane}"
-    );
+    if case != HeldReplay::Admitted {
+        assert!(
+            lane["cycle"].is_null(),
+            "the disposed cycle stays absent: {lane}"
+        );
+        let intent = &closed["result"]["effect"]["report"]["intent"];
+        assert_eq!(intent["held_delivery"]["proof"]["key"]["pr"], 7, "{intent}");
+        assert_eq!(intent["disposed"]["id"], "d-1", "{intent}");
+        assert_eq!(
+            intent["close_attempt"], held_intent["close_attempt"],
+            "{intent}"
+        );
+        if case == HeldReplay::Recovery {
+            assert!(
+                intent["held_delivery"]["proof"]["at"].is_number(),
+                "{intent}"
+            );
+            assert!(
+                !fleet
+                    .provider_calls()
+                    .iter()
+                    .any(|call| call.contains("--merged"))
+            );
+        }
+    } else {
+        assert_eq!(
+            lane["cycle"]["pr"], 7,
+            "the repeat's delivery recorded: {lane}"
+        );
+    }
 }
 
 /// A merged hosted lane whose provider no longer answers its mailbox reads
@@ -3823,10 +3955,9 @@ fn a_merged_item_in_the_teams_renamed_verification_state_closes_with_no_box_work
 /// A merged hosted lane whose clone left its host closes all the same: the
 /// shipped provider over a host holding no clone refuses `status` and
 /// `stop` `<verb>-unowned` with status 75 and answers its `close`
-/// `closed=absent`, its own word that no sandbox stands. The close checks
-/// the close-out receipt and the worktree's absence, reports the skipped
-/// stop, and archives the item's files before removing them. No `list` is
-/// asked.
+/// `closed=absent`, its own word that no sandbox stands, so no `list` is
+/// asked. The close checks for a receipt, reports the skipped stop, and
+/// archives the item's files before removing them.
 #[test]
 fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_removed() {
     let archive_root = tempfile::tempdir().unwrap();
@@ -3889,8 +4020,6 @@ fn a_hosted_close_over_a_gone_clone_ends_done_with_the_items_files_archived_and_
                 "cat --item KEN-1 {}/tmp/items/KEN-1/close-out.json",
                 fleet.host().worktree().display()
             ),
-            "touch --item KEN-1".to_owned(),
-            format!("cat --item KEN-1 {}", fleet.host().worktree().display()),
             "touch --item KEN-1".to_owned(),
             "stop --item KEN-1 --harness claude".to_owned(),
             "close --item KEN-1 --merged".to_owned(),
@@ -4035,6 +4164,7 @@ fn a_hosted_lane_whose_merge_landed_and_worktree_left_ends_with_its_items_files_
     let log = fleet.fleet()["fleet_log"].as_array().unwrap().clone();
     let row = log.iter().rev().find(|r| r["kind"] == "close").unwrap();
     assert_eq!(row["disposition"], "ended", "{row}");
+    assert_eq!(row["source"], "worktree-removed", "{row}");
 }
 
 fn remove_verified_hosted_item_state(
@@ -5323,15 +5453,33 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
     }
     for (case, key, fields) in cases {
         let (fleet, answer) = case.run();
-        assert_eq!(answer["refusal"]["key"], key, "{}: {answer}", case.name);
-        let got = refusal_fields(&answer);
-        for (field, value) in fields {
+        if case.name.starts_with("provider stop") {
             assert_eq!(
-                got.get(field).map(String::as_str),
-                Some(value),
+                answer["result"]["word"], "unconfirmed",
                 "{}: {answer}",
                 case.name
             );
+            let stopped = &answer["result"]["observation"]["close_failures"]["stop"];
+            assert_eq!(stopped["host_stop"], key, "{}: {answer}", case.name);
+            for (field, value) in fields {
+                assert_eq!(
+                    stopped[field].as_str(),
+                    Some(value),
+                    "{}: {answer}",
+                    case.name
+                );
+            }
+        } else {
+            assert_eq!(answer["refusal"]["key"], key, "{}: {answer}", case.name);
+            let got = refusal_fields(&answer);
+            for (field, value) in fields {
+                assert_eq!(
+                    got.get(field).map(String::as_str),
+                    Some(value),
+                    "{}: {answer}",
+                    case.name
+                );
+            }
         }
         let status = case.lanes[0]["status"].clone();
         for lane in fleet.fleet()["lanes"].as_array().unwrap() {
@@ -6713,7 +6861,7 @@ impl Fleet {
 /// goes on: a provider-pane lane at its composer on a terminal item is
 /// stopped, then read through the provider's status until it reads exited
 /// within `ORCH_LANE_CLOSE_SECS`, and closes; one the stop leaves running is
-/// refused `exit-timeout` naming the processes the stop signalled, its
+/// held with `exit-timeout` naming the processes the stop signalled, its
 /// sandbox never closed and its record running.
 #[test]
 fn a_hosted_harness_is_read_exited_after_its_provider_stop_within_the_bound() {
@@ -6741,9 +6889,10 @@ fn a_hosted_harness_is_read_exited_after_its_provider_stop_within_the_bound() {
             assert_eq!(answer["result"]["word"], "closed", "{answer}");
             assert_eq!(fleet.lane("KEN-1")["status"], "done");
         } else {
-            assert_eq!(answer["refusal"]["key"], "exit-timeout", "{answer}");
-            let fields = refusal_fields(&answer);
-            assert_eq!(fields["processes"], "1", "{answer}");
+            assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+            let stopped = &answer["result"]["observation"]["close_failures"]["stop"];
+            assert_eq!(stopped["host_stop"], "exit-timeout", "{answer}");
+            assert_eq!(stopped["processes"], 1, "{answer}");
             assert!(!calls.iter().any(|c| c.starts_with("close ")), "{calls:?}");
             assert_eq!(fleet.lane("KEN-1")["status"], "running");
         }
@@ -8309,7 +8458,9 @@ fn a_closed_lanes_cycle_reads_its_rounds_where_its_host_kept_them() {
         if case.contains("non-ASCII") {
             fleet.env.push(("LC_ALL".to_owned(), "C".to_owned()));
         }
-        fleet.write_lanes(vec![fleet.ssh_lane("KEN-1")]);
+        let mut lane = fleet.ssh_lane("KEN-1");
+        lane["phase_since"] = lane["launched_at"].clone();
+        fleet.write_lanes(vec![lane]);
         let mut doc = fleet.fleet();
         doc["fleet_log"] = json!(log);
         std::fs::write(fleet.fleet_path(), doc.to_string()).unwrap();
@@ -8492,7 +8643,7 @@ impl Fleet {
         .unwrap();
         let pull = json!({"number": 7, "state": "closed", "title": "work", "body": body,
             "created_at": "2026-01-29T15:10:00Z",
-            "merged_at": "2026-01-29T16:30:00Z", "merge_commit_sha": MERGE_SHA,
+            "merged_at": "2026-01-29T16:20:00Z", "merge_commit_sha": MERGE_SHA,
             "author_association": "NONE", "user": null,
             "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
             "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-1",
@@ -8542,6 +8693,7 @@ impl Fleet {
         let mut lane = hosted_lane("KEN-1");
         lane["tracker"] = json!("linear");
         lane["repo"] = json!("o/r");
+        lane["cycle"]["stamps"]["merged"] = pull["merged_at"].clone();
         fleet.write_lanes(vec![lane]);
         fleet
     }
@@ -8609,6 +8761,8 @@ fn an_explicit_merged_delivery_records_proved_boxes_when_a_hosted_lane_exits() {
             fleet.answer("LIST", "");
         } else {
             fleet.answer("LIST", "o/r/KEN-1\thosted\t-\tlane.example");
+            fleet.can_preserve_branch();
+            fleet.answer("CLOSE_LINE", &format!("preserved={MERGE_SHA}\nkept=none"));
             plant(&fleet.state_dir().join("provider-disk"), "w/ken-1/.git");
         }
         let mut lane = fleet.lane("KEN-1");
@@ -8683,7 +8837,7 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
         (
             "## Done when\n\n- [ ] first\n",
             "## Done-when evidence\n2: removed second proof\n",
-            edit,
+            edit.clone(),
             "description-edited",
             "1",
             "2",
@@ -8731,6 +8885,51 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
             "next"
         );
     }
+
+    let reordered = "## Done when\n\n- [ ] second\n- [ ] first\n";
+    let proofs = "## Done-when evidence\n1: original first proof\n2: original second proof\n";
+    let mut fleet = Fleet::boxes_world("Verifying", reordered, proofs);
+    let mut issue = fleet.issue();
+    issue["history_pages"] = json!({"": edit});
+    std::fs::write(
+        fleet.state_dir().join("bin/linear-api.json"),
+        issue.to_string(),
+    )
+    .unwrap();
+    let mut lane = fleet.lane("KEN-1");
+    lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+    fleet.write_lanes(vec![lane]);
+    let remote = fleet.state_dir().join("provider-disk/w/ken-1/tmp");
+    let record = support::item_record(&remote, "KEN-1");
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(record, "{}").unwrap();
+    let removed =
+        remove_verified_hosted_item_state(&fleet, &remote, Some("o/r#7"), Some(OUTGOING_ATTEMPT));
+    assert_eq!(removed["ok"], true, "{removed}");
+    fleet.answer("CLOSE_STATUS", "1");
+    let bare = json!({"op": "close-lane", "item": "KEN-1", "landing": {"disposed": {
+        "by": "overseer", "id": "d-7", "reason": "match the reordered proofs manually", "of": "boxes",
+    }}});
+    let mut named = bare.clone();
+    named["delivery"] = json!({"pr": {"pr": 7}});
+    named["require_merge"] = json!(true);
+    let first = fleet.close(named);
+    assert_eq!(first["result"]["word"], "unconfirmed", "{first}");
+    let intent = &first["result"]["effect"]["report"]["intent"];
+    assert_eq!(
+        intent["box_gap"]["note"],
+        "boxes-unticked cause=evidence-description-edited boxes=1,2 manual-match=1,2",
+        "{first}"
+    );
+
+    let retry = fleet.close(bare);
+    assert_eq!(retry["result"]["word"], "unconfirmed", "{retry}");
+    let renewed = &retry["result"]["effect"]["report"]["intent"];
+    assert_eq!(renewed["id"], intent["id"], "{retry}");
+    assert_eq!(renewed["box_gap"], intent["box_gap"], "{retry}");
+    assert_eq!(fleet.issue()["description"], reordered);
+    assert_eq!(fleet.sent("BoxDescriptionHistory").len(), 2);
+    assert!(fleet.sent("issueUpdate").is_empty());
 }
 
 /// An edit after the history answer must fail the description check
@@ -8801,7 +9000,7 @@ fn a_rejected_tracker_comment_does_not_report_posted_on_a_confirmed_close() {
 /// intent and fleet log, with the comment explicitly unattempted.
 #[test]
 fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
-    for (delivery_on_repeat, restore_history, restore_update, bind_attempt) in [
+    for (bare_retry, restore_history, restore_update, bind_attempt) in [
         (false, false, false, false),
         (true, false, false, false),
         (false, true, false, false),
@@ -8835,6 +9034,17 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         lane.as_object_mut().unwrap().remove("cycle");
         if bind_attempt {
             lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+            let remote = fleet.state_dir().join("provider-disk/w/ken-1/tmp");
+            let item = support::item_record(&remote, "KEN-1");
+            std::fs::create_dir_all(item.parent().unwrap()).unwrap();
+            std::fs::write(item, "{}").unwrap();
+            let removed = remove_verified_hosted_item_state(
+                &fleet,
+                &remote,
+                Some("o/r#7"),
+                Some(OUTGOING_ATTEMPT),
+            );
+            assert_eq!(removed["ok"], true, "{removed}");
         }
         fleet.write_lanes(vec![lane]);
         let bare = json!({"op": "close-lane", "item": "KEN-1"});
@@ -8843,11 +9053,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         if bind_attempt {
             request["require_merge"] = json!(true);
         }
-        let mut initial = if delivery_on_repeat {
-            bare.clone()
-        } else {
-            request.clone()
-        };
+        let mut initial = request.clone();
         if restore_update {
             initial["landing"] = json!({"disposed": {
                 "by": "overseer", "id": "d-1", "reason": "tracker update unconfirmed", "of": "boxes",
@@ -8860,10 +9066,12 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             "{first}"
         );
         let first_intent = &first["result"]["effect"]["report"]["intent"];
-        assert_eq!(first_intent["close_attempt"].is_object(), bind_attempt);
-        let held = if delivery_on_repeat {
-            assert!(first_intent["box_gap"].is_null(), "{first}");
-            let repeat = fleet.close(request.clone());
+        assert_eq!(
+            first_intent["close_attempt"]["authorization"]["basis"],
+            if bind_attempt { "merge" } else { "independent" }
+        );
+        let held = if bare_retry {
+            let repeat = fleet.close(bare.clone());
             assert_eq!(repeat["result"]["word"], "unconfirmed", "{repeat}");
             assert_eq!(
                 repeat["result"]["observation"]["host_close"], "failed",
@@ -8889,7 +9097,7 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         });
         assert_eq!(intent["box_gap"], gap, "{held}");
         if restore_history {
-            let unchecked = fleet.close(bare);
+            let unchecked = fleet.close(bare.clone());
             assert_eq!(unchecked["result"]["word"], "unconfirmed", "{unchecked}");
             let unchecked_intent = &unchecked["result"]["effect"]["report"]["intent"];
             assert_eq!(unchecked_intent["id"], intent["id"], "{unchecked}");
@@ -8924,7 +9132,17 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
                     assert!(fleet.sent("issueUpdate").is_empty());
                 }
             }
-            let rechecked = fleet.close(request.clone());
+            let recheck = if bind_attempt {
+                assert!(fleet.lane("KEN-1")["cycle"].is_null());
+                let mut retry = bare.clone();
+                retry["landing"] = json!({"disposed": {
+                    "by": "overseer", "id": "d-1", "reason": "retry the held check", "of": "boxes",
+                }});
+                retry
+            } else {
+                request.clone()
+            };
+            let rechecked = fleet.close(recheck);
             assert_eq!(rechecked["result"]["word"], "unconfirmed", "{rechecked}");
             let renewed = &rechecked["result"]["effect"]["report"]["intent"];
             assert_eq!(renewed["id"], intent["id"], "{rechecked}");
@@ -8936,6 +9154,12 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             assert!(description.contains("- [x] first"), "{description}");
             assert!(description.contains("- [x] second"), "{description}");
             assert!(renewed["box_gap"].is_null(), "{rechecked}");
+            if bind_attempt {
+                let proof = &renewed["held_delivery"]["proof"];
+                assert_eq!(proof["key"], json!({"repo": "o/r", "kind": "pr", "pr": 7}));
+                assert_eq!(proof["named"], true);
+                assert!(fleet.lane("KEN-1")["cycle"].is_null());
+            }
             Value::Null
         } else {
             gap
@@ -8971,9 +9195,8 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
 /// the close, through the linear package's own `issues complete`, each
 /// Evidence line citing the merge and the close's cause, and the state the
 /// command sets. Missing proof on the recorded cycle refuses the close
-/// before any write. The retry either records its explicit delivery with
-/// no available proof or uses a disposal. Both report the evidence gap.
-/// Only the disposal writes a `landing-disposed` row.
+/// before any tracker write. A retry keeps the admitted checklist mode.
+/// Its boxes disposal records the evidence gap on confirmation.
 #[test]
 fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not() {
     const NO_EVIDENCE: &str = "## Summary\n- work\n";
@@ -9065,7 +9288,6 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         let before = fleet.issue()["description"].clone();
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
         let open = case.comment.is_some();
-        let explicit_empty = case.body == NO_EVIDENCE;
         if open {
             let answer = fleet.close(request.clone());
             assert_eq!(
@@ -9091,12 +9313,15 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                     .any(|l| l.starts_with("stop ")),
                 "{name}: a refused close stops nothing"
             );
-            if explicit_empty {
-                request["delivery"] = json!({"pr": {"pr": 7}});
-            } else {
-                request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
-                    "reason": "the lane wrote no evidence", "of": "boxes"}});
+            if case.body == NO_EVIDENCE {
+                let mut named = request.clone();
+                named["delivery"] = json!({"pr": {"pr": 7}});
+                let retry = fleet.close(named);
+                assert_eq!(retry["refusal"]["key"], "boxes-unsettled", "{retry}");
+                assert!(fleet.sent("issueUpdate").is_empty());
             }
+            request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
+                "reason": "the lane wrote no evidence", "of": "boxes"}});
         }
         let answer = fleet.close(request);
         let result = &answer["result"];
@@ -9120,7 +9345,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             .filter(|r| r["kind"] == "landing-disposed")
             .cloned()
             .collect();
-        if open && !explicit_empty {
+        if open {
             assert_eq!(disposed.len(), 1, "{name}: {disposed:?}");
             assert_eq!(disposed[0]["of"], "boxes", "{name}");
             assert_eq!(disposed[0]["by"], "overseer", "{name}");
@@ -9298,21 +9523,14 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
     // A provider close that fails leaves the close unconfirmed, which is
     // asked again: the comment waits for the close that confirms and is
     // posted once.
-    type Answers = &'static [(&'static str, &'static str)];
-    let holds: [(&str, Answers, Answers); 1] = [(
-        "refused",
-        &[("CLOSE_STATUS", "1")],
-        &[("CLOSE_STATUS", "0")],
-    )];
-    for (case, held, released) in holds {
+    for (case, operator_settled) in [("refused", false), ("operator settled", true)] {
         let mut fleet = Fleet::boxes_world("Verifying", &done_when(false), one);
-        for (name, value) in held {
-            fleet.answer(name, value);
-        }
+        fleet.answer("CLOSE_STATUS", "1");
         let mut request = json!({"op": "close-lane", "item": "KEN-1"});
         disposed(&mut request);
-        for _ in 0..2 {
-            let answer = fleet.close(request.clone());
+        let bare = json!({"op": "close-lane", "item": "KEN-1"});
+        for retry in [request, bare.clone()] {
+            let answer = fleet.close(retry);
             assert_eq!(answer["result"]["word"], "unconfirmed", "{case}: {answer}");
             assert!(
                 !box_notes(&answer)
@@ -9322,22 +9540,238 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             );
         }
         assert_eq!(fleet.sent("commentCreate"), Vec::<Value>::new(), "{case}");
-        for (name, value) in released {
-            fleet.answer(name, value);
+        if operator_settled {
+            let mut saved = fleet.fleet();
+            let intent = saved["intents"][0].as_object_mut().unwrap();
+            assert!(intent["close_attempt"].is_object());
+            let gap = intent["box_gap"].clone();
+            // A close stored before checklist keys were recorded still has
+            // the exact named PR in its attempt authorization.
+            intent.remove("box_check_delivery");
+            std::fs::write(fleet.fleet_path(), saved.to_string()).unwrap();
+
+            let issue_file = fleet.state_dir().join("bin/linear-api.json");
+            let issue = fleet.issue();
+            let mut unread = issue.clone();
+            unread["codes"] = json!({"BoxItem": 502});
+            std::fs::write(&issue_file, unread.to_string()).unwrap();
+            let answer = fleet.close(bare.clone());
+            assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+            assert_eq!(fleet.fleet()["intents"][0]["box_gap"], gap, "{answer}");
+
+            let mut settled = issue;
+            settled["description"] = json!(done_when(true));
+            settled["state"] = json!({"name": "Done", "type": "completed"});
+            std::fs::write(&issue_file, settled.to_string()).unwrap();
+            let answer = fleet.close(bare.clone());
+            assert_eq!(answer["result"]["word"], "unconfirmed", "{answer}");
+            let intent = &fleet.fleet()["intents"][0];
+            assert!(
+                intent["box_gap"].is_null(),
+                "the conclusive check clears the held gap: {intent}"
+            );
+            assert_eq!(
+                intent["box_check_delivery"],
+                json!({"repo": "o/r", "pr": 7})
+            );
+            assert!(fleet.sent("issueUpdate").is_empty());
         }
-        let answer = fleet.close(request);
+        fleet.answer("CLOSE_STATUS", "0");
+        let answer = fleet.close(bare);
         assert_eq!(answer["result"]["word"], "closed", "{case}: {answer}");
-        assert_eq!(fleet.sent("commentCreate").len(), 1, "{case}: {answer}");
         assert_eq!(
-            fleet
-                .provider_calls()
-                .iter()
-                .filter(|call| call.starts_with("stop "))
-                .count(),
-            1,
-            "{case}: the held close already has its stop receipt"
+            fleet.sent("commentCreate").len(),
+            usize::from(!operator_settled),
+            "{case}: {answer}"
         );
+        let fleet = fleet.fleet();
+        let closed = fleet["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "close")
+            .unwrap();
+        assert_eq!(closed["box_gap"].is_null(), operator_settled, "{closed}");
     }
+}
+
+#[test]
+fn an_unknown_legacy_checklist_mode_cannot_use_implicit_numbered_proof() {
+    let reordered = "## Done when\n\n- [ ] second\n- [ ] first\n";
+    let proofs = "## Done-when evidence\n1: original first proof\n2: original second proof\n";
+    let mut fleet = Fleet::boxes_world("Verifying", reordered, proofs);
+    let issue_file = fleet.state_dir().join("bin/linear-api.json");
+    let issue = fleet.issue();
+    let mut unread = issue.clone();
+    unread["codes"] = json!({"BoxItem": 502});
+    std::fs::write(&issue_file, unread.to_string()).unwrap();
+    fleet.answer("CLOSE_STATUS", "1");
+    let bare = json!({"op": "close-lane", "item": "KEN-1", "landing": {"disposed": {
+        "by": "overseer", "id": "d-7", "reason": "fixture checklist unread", "of": "boxes",
+    }}});
+    let mut named = bare.clone();
+    named["delivery"] = json!({"pr": {"pr": 7}});
+    let held = fleet.close(named);
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    let mut state = fleet.fleet();
+    let legacy = state["intents"][0].as_object_mut().unwrap();
+    for key in ["held_delivery", "checklist_pending", "box_check_delivery"] {
+        legacy.remove(key);
+    }
+    assert!(!legacy["cycle"].is_null(), "{held}");
+    std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
+    std::fs::write(issue_file, issue.to_string()).unwrap();
+    fleet.answer("CLOSE_STATUS", "0");
+    let closed = fleet.close(bare);
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let intent = &closed["result"]["effect"]["report"]["intent"];
+    assert_eq!(
+        intent["held_delivery"]["proof"]["key"],
+        json!({"repo": "o/r", "kind": "pr", "pr": 7}),
+        "{intent}"
+    );
+    assert!(
+        intent["held_delivery"]["proof"]["named"].is_null(),
+        "{intent}"
+    );
+    assert_eq!(fleet.issue()["description"], reordered);
+    assert!(fleet.sent("BoxDescriptionHistory").is_empty());
+    assert!(fleet.sent("issueUpdate").is_empty());
+}
+
+#[test]
+fn a_held_implicit_check_can_settle_after_the_live_cycle_is_removed() {
+    let fleet = Fleet::boxes_world("Verifying", &done_when(false), "## Summary\nWork landed");
+    let request = json!({"op": "close-lane", "item": "KEN-1"});
+    let refused = fleet.close(request.clone());
+    assert_eq!(refused["refusal"]["key"], "boxes-unsettled", "{refused}");
+    let mut state = fleet.fleet();
+    let held = state["intents"][0].clone();
+    assert_eq!(held["checklist_pending"], true, "{held}");
+    assert_eq!(held["held_delivery"]["proof"]["named"], false, "{held}");
+    assert!(
+        !state["lanes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cycle")
+            .unwrap()
+            .is_null()
+    );
+    std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
+
+    let mut issue = fleet.issue();
+    issue["description"] = json!(done_when(true));
+    std::fs::write(
+        fleet.state_dir().join("bin/linear-api.json"),
+        issue.to_string(),
+    )
+    .unwrap();
+    let initial_reads = fleet.sent("BoxItem").len();
+    let closed = fleet.close(request);
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let intent = &closed["result"]["effect"]["report"]["intent"];
+    assert_eq!(intent["id"], held["id"], "{intent}");
+    assert_eq!(intent["held_delivery"], held["held_delivery"], "{intent}");
+    assert_eq!(intent["checklist_pending"], false, "{intent}");
+    assert_eq!(
+        intent["box_check_delivery"],
+        json!({"repo": "o/r", "pr": 7}),
+        "{intent}"
+    );
+    assert!(fleet.sent("BoxItem").len() > initial_reads);
+    assert!(fleet.sent("BoxDescriptionHistory").is_empty());
+    assert!(fleet.sent("issueUpdate").is_empty());
+}
+
+#[test]
+fn a_held_implicit_check_preserves_the_refreshed_gap_when_the_last_read_is_unavailable() {
+    let three_boxes = format!("{}- [ ] third\n", done_when(false));
+    let mut fleet = Fleet::boxes_world("Verifying", &three_boxes, "## Summary\nWork landed");
+    fleet.answer("CLOSE_STATUS", "1");
+    let bare = json!({"op": "close-lane", "item": "KEN-1"});
+    let mut initial = bare.clone();
+    initial["landing"] = json!({"disposed": {
+        "by": "overseer", "id": "d-1", "reason": "the lane left boxes without evidence",
+        "of": "boxes",
+    }});
+    let held = fleet.close(initial);
+    assert_eq!(held["result"]["word"], "unconfirmed", "{held}");
+    let prior = &held["result"]["effect"]["report"]["intent"];
+    let proof = &prior["held_delivery"]["proof"];
+    assert_eq!(proof["key"], json!({"repo": "o/r", "kind": "pr", "pr": 7}));
+    assert_eq!(proof["named"], false);
+    assert_eq!(
+        prior["box_gap"]["note"],
+        "boxes-unticked cause=evidence-absent boxes=1,2,3"
+    );
+
+    let issue_file = fleet.state_dir().join("bin/linear-api.json");
+    let mut issue = fleet.issue();
+    issue["description"] = json!(
+        "## Done when\n\n- [x] first\n  Evidence: operator proof\n- [ ] second\n- [ ] third\n"
+    );
+    std::fs::write(&issue_file, issue.to_string()).unwrap();
+    let github_file = fleet.state_dir().join("bin/gh.json");
+    let mut github: Value =
+        serde_json::from_str(&std::fs::read_to_string(&github_file).unwrap()).unwrap();
+    github["repos/o/r/pulls/7"]["body"]["body"] =
+        json!("## Done-when evidence\n2: partial branch proof\n");
+    std::fs::write(github_file, github.to_string()).unwrap();
+
+    let mut named = bare.clone();
+    named["delivery"] = json!({"pr": {"repo": "O/R", "pr": 7}});
+    let narrower = fleet.close(named);
+    assert_eq!(narrower["result"]["word"], "unconfirmed", "{narrower}");
+    let refreshed = &narrower["result"]["effect"]["report"]["intent"];
+    assert_eq!(refreshed["id"], prior["id"], "{narrower}");
+    assert_eq!(refreshed["held_delivery"]["proof"], *proof, "{narrower}");
+    let gap = &refreshed["box_gap"];
+    assert_eq!(
+        gap["note"], "boxes-unticked cause=evidence-partial boxes=3",
+        "{narrower}"
+    );
+    assert!(fleet.sent("BoxDescriptionHistory").is_empty());
+    assert!(fleet.sent("issueUpdate").is_empty());
+    assert!(fleet.sent("commentCreate").is_empty());
+
+    let wrong = fleet.close(json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"repo": "other/repo", "pr": 7}},
+    }));
+    assert_eq!(
+        wrong["refusal"]["key"], "merge-delivery-mismatch",
+        "{wrong}"
+    );
+    assert_eq!(fleet.fleet()["intents"][0]["box_gap"], *gap);
+    assert!(fleet.sent("issueUpdate").is_empty());
+
+    issue["codes"] = json!({"BoxItem": 502});
+    std::fs::write(&issue_file, issue.to_string()).unwrap();
+    fleet.answer("CLOSE_STATUS", "0");
+    let closed = fleet.close(bare.clone());
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let intent = &closed["result"]["effect"]["report"]["intent"];
+    assert_eq!(intent["id"], prior["id"], "{closed}");
+    assert_eq!(intent["held_delivery"]["proof"], *proof, "{closed}");
+    assert_eq!(intent["box_gap"], *gap, "{closed}");
+    let log = fleet.fleet();
+    let record = log["fleet_log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "close")
+        .unwrap();
+    assert_eq!(record["box_gap"], *gap, "{record}");
+    let comments = fleet.sent("commentCreate");
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let body = comments[0]["variables"]["input"]["body"].as_str().unwrap();
+    assert!(
+        body.lines()
+            .any(|line| line == "- Boxes without evidence: 3"),
+        "{body}"
+    );
+    assert!(fleet.sent("issueUpdate").is_empty());
+    assert_eq!(fleet.close(bare)["result"]["word"], "closed");
+    assert_eq!(fleet.sent("commentCreate").len(), 1);
 }
 
 // --- a landing the close cannot record ------------------------------------------
@@ -9461,11 +9895,26 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
             &done_when(false),
             "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
         );
+        let mut lane = fleet.lane("KEN-1");
+        lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+        let hosted_state = fleet
+            .state_dir()
+            .join("provider-disk")
+            .join(REMOTE_ROOT.trim_start_matches('/'))
+            .join("tmp/items/KEN-1/workflow-state-KEN-1.json");
+        std::fs::create_dir_all(hosted_state.parent().unwrap()).unwrap();
+        std::fs::write(
+            hosted_state,
+            json!({"closed_out_at": "2026-01-29T16:35:00Z",
+                "close_out_attempt": OUTGOING_ATTEMPT,
+                "close_out_delivery": {"repo": "o/r", "pr": 7}
+            })
+            .to_string(),
+        )
+        .unwrap();
         let tracker = if let Some(stderr) = stderr {
-            let mut lane = fleet.lane("KEN-1");
             lane["carried"] =
                 json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-01-29T16:00:00Z"}]);
-            fleet.write_lanes(vec![lane]);
             std::fs::write(
                 fleet.state_dir().join("linear.json"),
                 json!({"issues bulk-get": {"exit": 1, "stderr": stderr}}).to_string(),
@@ -9475,6 +9924,7 @@ fn a_close_preserves_a_failed_tracker_read_before_box_repair() {
         } else {
             fleet.state_dir().join("missing-linear")
         };
+        fleet.write_lanes(vec![lane]);
         fleet.env.push((
             "OVERSEE_WATCH_TRACKER".to_owned(),
             tracker.display().to_string(),

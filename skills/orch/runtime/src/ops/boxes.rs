@@ -361,10 +361,11 @@ fn box_list(boxes: &[u64]) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Completion {
     Settled(Option<String>),
-    ReportedGap {
+    KnownGap {
         ticked: Option<String>,
         note: String,
         comment: String,
+        requires_disposal: bool,
     },
     Supersession(SupersessionRetry),
     Unsettled {
@@ -379,7 +380,7 @@ impl Completion {
         matches!(
             self,
             Self::Settled(Some(_))
-                | Self::ReportedGap {
+                | Self::KnownGap {
                     ticked: Some(_),
                     ..
                 }
@@ -412,15 +413,11 @@ pub fn complete(
             ticked,
             note,
             comment,
-        }) if merged.explicit => Completion::ReportedGap {
+        }) => Completion::KnownGap {
             ticked,
             note,
             comment,
-        },
-        Some(Outcome::Unevidenced { note, comment, .. }) => Completion::Unsettled {
-            note,
-            comment: Some(comment),
-            may_have_written: false,
+            requires_disposal: !merged.explicit,
         },
         Some(Outcome::Unsettled {
             note,

@@ -3041,6 +3041,30 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     assert_eq!(fleet.lane("KEN-H")["carried"], lane["carried"]);
     assert_eq!(inbox(&root, "KEN-H").len(), 1, "a repeated join lands once");
 
+    let mut reopened = fleet.lane("KEN-H");
+    let phase_since = "2026-01-29T15:02:00Z";
+    reopened["phase_since"] = json!(phase_since);
+    reopened["session_since"] = json!(phase_since);
+    reopened["carried"][0]["at"] = json!("2026-01-29T15:01:00Z");
+    fleet.write_lanes(vec![reopened]);
+    let out = fleet.op_with(&request, &cap);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let rejoined = fleet.lane("KEN-H");
+    let at = rejoined["carried"][0]["at"].as_str().unwrap();
+    assert!(at >= phase_since, "{rejoined}");
+    assert_eq!(
+        inbox(&root, "KEN-H").len(),
+        2,
+        "the next phase gets one notice"
+    );
+
+    // A repeat in the same clock second could not expose a timestamp rewrite.
+    std::thread::sleep(Duration::from_secs(1));
+    let out = fleet.op_with(&request, &cap);
+    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    assert_eq!(fleet.lane("KEN-H")["carried"], rejoined["carried"]);
+    assert_eq!(inbox(&root, "KEN-H").len(), 2, "the repeat adds no notice");
+
     fleet.item_under_at("KEN-T", "", &["KEN-H"], "`src/a.sh`");
     std::fs::write(
         &brief,
@@ -3069,15 +3093,15 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
         &root.join("tmp"),
         "KEN-H",
         json!([
-            {"kind": "review", "round_id": "r1", "start": IN_SESSION, "end": IN_SESSION + 60},
-            {"kind": "fix", "round_id": "r1", "start": IN_SESSION + 60},
+            {"kind": "review", "round_id": "r1", "start": IN_SESSION + 60, "end": IN_SESSION + 120},
+            {"kind": "fix", "round_id": "r1", "start": IN_SESSION + 120},
         ]),
     );
     fleet.item_under_at("KEN-M", "", &["KEN-H"], "`src/a.sh`");
     let (key, fields) = refusal(&fleet.op(&launch("KEN-M", &fleet.checkout("m", None))));
     assert_eq!(key, "launch-blocked");
     assert_eq!(fields, pairs(&[("item", "KEN-M"), ("blockers", "KEN-H")]));
-    assert_eq!(inbox(&root, "KEN-H").len(), 1);
+    assert_eq!(inbox(&root, "KEN-H").len(), 2);
 }
 
 /// Retention drops a holder's fleet row while its worktree and mailbox stay.

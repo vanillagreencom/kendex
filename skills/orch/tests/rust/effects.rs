@@ -6062,7 +6062,21 @@ fn an_ended_items_close_deletes_the_origin_branches_whose_work_the_base_holds() 
             Close::Unended => json!({"op": "close-lane", "item": "KEN-B"}),
         };
 
-        let answer = reply(&runner.op_fleet_in(&repo, &request, &[]));
+        let resolved_repo = (close == Close::Delivery).then(|| {
+            let bin = dir.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            write_executable(
+                &bin.join("gh"),
+                "#!/bin/sh\n[ \"$1 $2\" = 'repo view' ] || exit 1\necho o/repo\n",
+            );
+            tool_path(&[&bin])
+        });
+        let extra: Vec<_> = resolved_repo
+            .as_deref()
+            .map(|path| ("PATH", path))
+            .into_iter()
+            .collect();
+        let answer = reply(&runner.op_fleet_in(&repo, &request, &extra));
 
         assert_eq!(answer["ok"], true, "{close:?}: {answer}");
         let fleet = runner.fleet();
@@ -7462,6 +7476,52 @@ fn a_later_close_that_releases_clears_an_earlier_closes_kept() {
         "a later close that releases leaves a stale kept: {report}"
     );
     assert_eq!(report["lane"].get("kept_mail"), None, "{report}");
+}
+
+#[test]
+fn an_admitted_close_with_an_old_gone_harness_runs_its_first_resource_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let (repo, wt) = worktree_fixture(runner.state_dir());
+    let gone = Owned::sleep();
+    let launch = json!({"pid": gone.pid(), "start": gone.start()});
+    drop(gone);
+    let mut fleet = runner.fleet();
+    let mut lane = worktree_lane("KEN-S", &runner, &wt);
+    lane["status"] = json!("stopped");
+    lane["launch"] = launch;
+    fleet["intents"] = json!([{
+        "id": "close-resources:KEN-S:admitted", "target": "KEN-S", "op": "close-resources",
+        "created_at": "2026-09-20T11:00:00Z", "outcome": "unconfirmed",
+        "lane_since": lane["session_since"], "close": {"ground":"exited"},
+        "checklist_pending": false,
+    }]);
+    fleet["lanes"] = json!([lane]);
+    runner.write_fleet(&fleet);
+    let out = runner.op_fleet_in(
+        &repo,
+        &json!({"op": "close-owned-resources", "item": "KEN-S"}),
+        &[("WORKTREE_CLI", &worktree_cli())],
+    );
+    let report = effect_report(&out);
+    assert_eq!(
+        report["intent"]["id"], "close-resources:KEN-S:admitted",
+        "{report}"
+    );
+    assert_released(&report, &wt);
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert!(
+        report["intent"]["lane_obligations"]["discharged"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| {
+                row["obligation"]["kind"] == "validation" && row["by"] == "validation-stopped"
+            }),
+        "{report}"
+    );
 }
 
 /// A `claude-cloud` lane records `host: claude-cloud` with its `mail_root`
@@ -12814,10 +12874,11 @@ fn a_pane_verb_lane_launched_is_read_and_closed_through_its_provider() {
         .find(|i| i["op"] == "close-resources")
         .cloned()
         .unwrap_or_else(|| panic!("the close intent: {}", world.runner.fleet()));
-    assert_eq!(
-        close["observation"]["stop"], "window-only",
-        "nothing in the viewer read as the harness: {close}"
-    );
+    let observed = &close["observation"];
+    assert_eq!(observed["stop"], "provider", "{close}");
+    assert_eq!(observed["host_stop"], "stopped processes=1", "{close}");
+    assert_eq!(observed["identity"], "none", "{close}");
+    assert!(observed["pane"].is_null(), "{close}");
     assert_eq!(server.panes(), panes, "the viewer window closed");
 }
 

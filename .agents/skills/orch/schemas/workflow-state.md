@@ -301,6 +301,7 @@ The members' rules, in the table's order:
 `fleet_log` kinds are `proposal`, `ruling`, `close`, `peer`, `use1`, `cycle`, `token`, `landing-disposed`, `model-switched`, `model-unavailable`, `model-recovery-limit` and `model-recovery-reset`.
 
 - The confirmed close writes `close`, `cycle` and `landing-disposed`. `orch-runtime cycle rollup` writes `cycle`. The model checks write the `model-` kinds. `state standing lift` and `state standing expire` write their own `ruling` rows.
+- A close with a confirmed delivery adds `delivery` to its primary `cycle` row. It holds `key` (normalized repository and PR or resolved commit), `phase`, `merged_at` (epoch seconds), and `carried_items`. The carried items come from joins saved under the close intent when it admitted the delivery, in the same phase and at or before the merge. The landed-item report cadence reads that membership. The saved row also supplies delivery evidence for the written report.
 - A close with a checklist gap keeps `box_gap` on its intent and confirmed `close` row. Its `note` identifies missing evidence or manual matching. `comment_at_confirmation` is `not-attempted` when the journal confirms the close. The automatic close reports its later comment outcome in its reply.
 - Every other row goes through `state log append`, never a pointer `append`.
 - `state log append` stamps an absent `at`.
@@ -441,7 +442,9 @@ The members' rules, in the table's order:
 - `directive_send`: `orch-runtime send` writes it through `record-directive-send`: `owed` before the send, settled from the mailbox's receipt after.
 - `directive_send`: a send whose outcome is unknown is refused rather than sent twice.
 - `kept`, `kept_mail`: the close writes both.
-- `cycle`: later launches keep it. [`ops/cycle.rs`](../runtime/src/ops/cycle.rs) owns its fields, among them `obligation`, `stages` and `rounds`.
+- `cycle`: later launches keep it for rollups. `delivery_phase` identifies the phase its delivery belongs to. Launching over Done also marks the earlier cycle `delivery_historical`. A current-delivery reader checks both fields before it reuses the record. [`ops/cycle.rs`](../runtime/src/ops/cycle.rs) owns its fields, among them `obligation`, `stages` and `rounds`.
+
+A held close intent's `held_delivery` keeps the qualified delivery key and whether the checklist was named. A legacy row without a known checklist mode can keep its delivery key without authorizing a checklist write. `box_check_delivery` keeps the admitted checklist key if the lane's live cycle changes. The same intent keeps the current `box_gap` and its `box_gap_comment` until the check settles. An unavailable recheck leaves both fields in place. The close that confirms uses the intent's comment, and the confirmed fleet-log row records the gap. The confirmed delivery keeps any admitted GitHub issue repositories in `issue_repos`, separate from the repository of the merge.
 
 A lane this runtime did not launch, surface 2 or 3, has its record written whole by `record-surface-lane` step `create` and changed by step `merge`. Neither step applies to a tmux lane.
 
@@ -455,7 +458,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 
 | Record | Readers | Retention |
 |---|---|---|
-| Fleet log rows, `fleet_log[]` | The successor overseer, audits and cycle reports. | A row whose `at` is past the retention moves into the prune archive. |
+| Fleet log rows, `fleet_log[]` | The successor overseer, audits and cycle reports. | A row whose `at` is past the retention moves into the prune archive. A saved delivery and its legacy phase's preceding full close stay through the report lookback. A full-close boundary also stays while a live legacy phase or an open intent uses it. |
 | Standing instructions, `standing[]` | The [successor overseer](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff) and [status report](../references/communication-modes.md#status-report) preparation. | A row leaves when the overseer lifts it or expires its date. |
 | Overseer handoff file, `handoffs/OVERSEER-HANDOFF.md` | The successor overseer, at [oversee-takeover.md § 1](../workflows/oversee-takeover.md#1-read-the-mailbox-and-handoff). | None. |
 | Lane records, `lanes[]` | The watch, the close, the overseer, and every rollup of a lane's times. | Judged by the record's recorded end. |

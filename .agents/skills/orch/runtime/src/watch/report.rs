@@ -23,7 +23,7 @@ const FLEET: &str = "fleet";
 const BOUND: Duration = Duration::from_secs(300);
 const TAG: &str = "report";
 const GITHUB_CLI_DEFAULT: &str = ".agents/skills/github/scripts/github.sh";
-const LOOKBACK: u64 = 604800;
+pub(crate) const LOOKBACK: u64 = 604800;
 
 pub const ENABLED_KEY: &str = "ORCH_REPORT";
 pub const MINUTES_KEY: &str = "ORCH_REPORT_EVERY_MINUTES";
@@ -324,17 +324,43 @@ fn window(ctx: &Context, doc: &Document, session_start: Option<u64>) -> Result<W
     })
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct LandedItem {
+    item: String,
+    issue_repo: Option<String>,
+}
+
+impl LandedItem {
+    fn new(item: &str, repo: Option<&str>) -> Self {
+        Self {
+            item: item.to_owned(),
+            issue_repo: repo
+                .filter(|_| item.starts_with("issue-"))
+                .map(str::to_ascii_lowercase),
+        }
+    }
+}
+
 fn completions(
     ctx: &Context,
     doc: &Document,
     since: u64,
     now: u64,
     closed: &mut super::github::ClosedPulls,
-) -> Result<Vec<super::github::Completion>> {
+) -> Result<BTreeSet<(LandedItem, Option<state::DeliveryKey>)>> {
     let gh = super::github::handle(&ctx.gh);
     let lanes = lanes(doc)?;
     let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows = super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?;
+    let mut rows: BTreeSet<_> =
+        super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?
+            .into_iter()
+            .map(|row| {
+                (
+                    LandedItem::new(&row.item, Some(&row.repo)),
+                    Some(state::DeliveryKey::pull(&row.repo, row.number)),
+                )
+            })
+            .collect();
     for row in doc
         .get("fleet_log")
         .and_then(Value::as_array)
@@ -347,20 +373,36 @@ fn completions(
         let Some(at) = field(row, "at").and_then(clock::epoch_secs) else {
             return Err(unjudged(&[("cause", "cycle-time")]));
         };
+        if let Some(saved) = row.get("delivery") {
+            let saved: state::LoggedDelivery = serde_json::from_value(saved.clone())?;
+            if !(since..now).contains(&saved.merged_at) {
+                continue;
+            }
+            let Some(item) = field(row, "item") else {
+                return Err(unjudged(&[("cause", "cycle-item")]));
+            };
+            for item in std::iter::once(item).chain(saved.carried_items.iter().map(String::as_str))
+            {
+                let issue_repo = saved.issue_repos.get(item).map(String::as_str);
+                rows.insert((LandedItem::new(item, issue_repo), Some(saved.key.clone())));
+            }
+            continue;
+        }
         let Some(text) = field(row, "text") else {
             continue;
         };
         if at >= since && at < now && text.starts_with("cycle item=") && text.contains(" commit=") {
-            rows.push(super::github::Completion {
-                item: field(row, "item").unwrap_or("-").to_owned(),
-                repo: String::new(),
-                number: 0,
-                at,
-                title: "direct push".to_owned(),
+            let item = field(row, "item").unwrap_or("-");
+            let mut repos = lanes
+                .iter()
+                .filter(|lane| lane.item == item)
+                .map(|lane| lane.repo.as_deref());
+            let repo = repos.next().flatten().filter(|repo| {
+                repos.all(|other| other.is_some_and(|other| repo.eq_ignore_ascii_case(other)))
             });
+            rows.insert((LandedItem::new(item, repo), None));
         }
     }
-    rows.sort_by_key(|r| r.at);
     Ok(rows)
 }
 
@@ -456,9 +498,9 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
     }))
 }
 
-/// The landed-item count: distinct items landed in the window, each
-/// landing's item and the items joined to its lane, one recent item enough
-/// where the lookback cut an older window.
+/// Count distinct items that landed in the window, including each saved
+/// delivery's admitted joins. One recent item suffices when the lookback
+/// cuts an older window.
 pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
     let Count {
         policy,
@@ -473,16 +515,9 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         now,
         &mut super::github::ClosedPulls::default(),
     )?;
-    let lanes = lanes(&doc)?;
     let count = rows
-        .iter()
-        .flat_map(|r| {
-            let joined = lanes
-                .iter()
-                .filter(|l| l.item == r.item)
-                .flat_map(|l| l.carried.iter().map(|c| c.item.as_str()));
-            std::iter::once(r.item.as_str()).chain(joined)
-        })
+        .into_iter()
+        .map(|(item, _)| item)
         .collect::<BTreeSet<_>>()
         .len() as u64;
     Ok(
