@@ -285,7 +285,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 The members' rules, in the table's order:
 
 - `tmux`: the first launch writes it. Later launches read it where `AGENT_RUNTIME_TMUX_SESSION` names none ([lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session)).
-- `lane_tmux_servers` preserves local lanes when the controller leaves a tmux server. Each endpoint holds the socket path, server PID and tmux `start_time`. An absent member reads as an empty list. The transfer outcome publishes departures with the new controller binding. It can remove a server only after proving its exact identity gone and finding no lane or open obligation that still refers to it.
+- `lane_tmux_servers` preserves local lanes when the controller leaves a tmux server. Each endpoint holds the socket path, server PID and tmux `start_time`. An absent member reads as an empty list. The transfer outcome publishes departures with the new controller binding. A transfer request and a transfer outcome remove a server once its exact identity reads gone and no open obligation refers to it, so a replacement server on the same socket is admitted. A lane row keeps its own exact reach and holds no server on the list.
 - `intents`: `orch-runtime state inspect --fleet` lists the open ones under `open_intents`.
 - `handoff`: `written_at` is stamped under the fleet log's time rule.
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.
@@ -364,7 +364,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 |---|---|
 | `tracker`, `repo`, `harness` | What the close reads the item and stops the harness by. |
 | `window`, `launch` | The lane's tmux window and its confirmed identity `{pane, server, server_start, pid, start}`. |
-| `tmux_reach` | The current local phase's last confirmed tmux endpoint `{socket, pid, start}`, taken from the launch receipt. A failed attempt keeps it. A launch over a `done` row clears it. |
+| `tmux_reach` | The current local phase's last confirmed tmux endpoint `{socket, pid, start}`, taken from the launch receipt. A failed attempt keeps it. A launch over a `done` row clears it. The watch, its wakes and a close find a live lane's server there first. |
 | `legacy_tmux_reach` | Confirmation evidence preserved from older records before admission clears the current `launch`. It holds an earlier receipt as `{kind: "recorded", server: {socket, pid, start}}`, an identity as `{kind: "legacy", pid, start}`, or an unread endpoint as `{kind: "unread"}`. A new exact confirmation replaces it with `tmux_reach`. |
 | `account`, `home`, `home_implicit` | The account the lane spends, the home its sessions ran under, and `true` where the launch named no home. |
 | `host`, `kind`, `mail_root`, `mail_root_confirmed`, `checkout`, `checkout_common` | Where the lane runs. |

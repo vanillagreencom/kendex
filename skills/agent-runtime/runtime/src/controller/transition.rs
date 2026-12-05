@@ -734,7 +734,6 @@ pub fn request_transfer_routed<'a, E: From<Error>>(
     >,
 ) -> std::result::Result<TransferRequested, E> {
     let current = overseer(path, doc)?;
-    let lane_tmux_servers = crate::effects::lane_tmux_servers(path, doc)?;
     let fleet_session = doc
         .get("tmux")
         .and_then(|tmux| tmux.get("session"))
@@ -752,6 +751,18 @@ pub fn request_transfer_routed<'a, E: From<Error>>(
     }
     // An open operation on an earlier generation still owns its effects.
     no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
+    // Released before admission judges a destination against them, so a
+    // server that ended frees its socket for its replacement.
+    let recorded = crate::effects::lane_tmux_servers(path, doc)?;
+    let open: Vec<Intent> = intents.into_iter().filter(Intent::open).collect();
+    let lane_tmux_servers = retained_lane_servers(recorded.clone(), &open, None);
+    if lane_tmux_servers != recorded {
+        record::set(
+            doc,
+            crate::effects::LANE_TMUX_SERVERS,
+            value(path, &lane_tmux_servers)?,
+        );
+    }
     let (ready, reach) = prepare(&current)?;
     let predecessor = current.herdr()?;
     let r = ready.as_ref();
@@ -1355,7 +1366,7 @@ fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Re
     let Some((reach, admitted)) = intent.mixed_transfer() else {
         return Ok(());
     };
-    let mut endpoints = crate::effects::lane_tmux_servers(path, doc)?;
+    let endpoints = crate::effects::lane_tmux_servers(path, doc)?;
     if endpoints != admitted {
         return Err(Error::refused(
             "lane-tmux-reach-changed",
@@ -1368,24 +1379,9 @@ fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Re
         MixedReach::HerdrToHerdr { .. } => (None, None),
     };
     let open = journal::intents_matching(path, doc, |row| row.open() && row.id != intent.id)?;
-    let mut kept = Vec::with_capacity(endpoints.len() + usize::from(departing.is_some()));
-    kept.extend(departing.cloned());
-    for endpoint in endpoints.drain(..) {
-        if kept.contains(&endpoint) {
-            continue;
-        }
-        if continuing == Some(&endpoint)
-            || open.iter().any(|row| row.references_tmux(&endpoint))
-            || !matches!(lane_references_server(path, doc, &endpoint), Ok(false))
-            || !matches!(
-                crate::effects::server_at(
-                    std::slice::from_ref(&endpoint.socket),
-                    endpoint.pid,
-                    Some(endpoint.start),
-                ),
-                crate::effects::Observed::Gone { .. }
-            )
-        {
+    let mut kept: Vec<TmuxEndpoint> = departing.into_iter().cloned().collect();
+    for endpoint in retained_lane_servers(endpoints, &open, continuing) {
+        if !kept.contains(&endpoint) {
             kept.push(endpoint);
         }
     }
@@ -1395,48 +1391,32 @@ fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Re
     Ok(())
 }
 
-fn lane_references_server(path: &Path, doc: &Document, endpoint: &TmuxEndpoint) -> Result<bool> {
-    let Some(rows) = doc.get("lanes").filter(|rows| !rows.is_null()) else {
-        return Ok(false);
-    };
-    let rows = rows.as_array().ok_or_else(|| Error::RecordShape {
-        path: path.to_path_buf(),
-        field: "lanes".into(),
-        reason: crate::error::ShapeReason::TypeMismatch,
-        cause: "expected an array".into(),
-    })?;
-    for row in rows {
-        let saved = row.get("tmux_reach").filter(|reach| !reach.is_null());
-        let legacy = row
-            .get("legacy_tmux_reach")
-            .filter(|reach| !reach.is_null());
-        if let Some(saved) = saved.or_else(|| legacy.and_then(|reach| reach.get("server"))) {
-            let saved: TmuxEndpoint = record::decode_field(path, "lanes.tmux_reach", saved)?;
-            if saved == *endpoint {
-                return Ok(true);
-            }
-        }
-        if let Some(legacy) = legacy
-            && legacy
-                .get("pid")
-                .and_then(Value::as_u64)
-                .is_some_and(|pid| endpoint.names(pid, legacy.get("start").and_then(Value::as_u64)))
-        {
-            return Ok(true);
-        }
-        let Some(launch) = row.get("launch").filter(|launch| !launch.is_null()) else {
-            continue;
-        };
-        let launch: crate::intent::LaunchIdentity =
-            record::decode_field(path, "lanes.launch", launch)?;
-        if launch
-            .server
-            .is_some_and(|pid| endpoint.names(pid, launch.server_start))
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The one release of retained lane servers. An endpoint leaves once its
+/// exact server reads gone and no open intent in `open` names it: a gone
+/// server comes back for no lane, and a lane row keeps its own exact reach,
+/// so neither a closed lane nor a same-socket replacement holds a dead entry.
+/// An unread server stays, as does `continuing`, the endpoint the acting
+/// transfer moves onto.
+fn retained_lane_servers(
+    endpoints: Vec<TmuxEndpoint>,
+    open: &[Intent],
+    continuing: Option<&TmuxEndpoint>,
+) -> Vec<TmuxEndpoint> {
+    endpoints
+        .into_iter()
+        .filter(|endpoint| {
+            continuing == Some(endpoint)
+                || open.iter().any(|row| row.references_tmux(endpoint))
+                || !matches!(
+                    crate::effects::server_at(
+                        std::slice::from_ref(&endpoint.socket),
+                        endpoint.pid,
+                        Some(endpoint.start),
+                    ),
+                    crate::effects::Observed::Gone { .. }
+                )
+        })
+        .collect()
 }
 
 /// The controller arm of `record-outcome`, by the generation its intent
@@ -1728,9 +1708,11 @@ mod tests {
             pid: 101,
             start: 10,
         };
+        // A live process with no server answering on the socket reads
+        // unobservable, which a publication keeps.
         let retained = TmuxEndpoint {
             socket: dir.path().join("b.sock"),
-            pid: 202,
+            pid: u64::from(std::process::id()),
             start: 20,
         };
         let core = json!({"id": "fixture-core", "socket": dir.path().join("core.sock")});
@@ -1744,7 +1726,6 @@ mod tests {
                 "server_socket": source.socket, "pane": "%1", "harness_pid": worker["pid"],
                 "harness_start": worker["start"], "pending": {"harness": "claude"},
             },
-            "lanes": [{"launch": {"pane": "%2", "server": retained.pid, "server_start": retained.start}}],
             "lane_tmux_servers": [retained],
             "intents": [{
                 "id": intent, "op": "request-transfer", "target": "overseer:3",
@@ -1802,6 +1783,84 @@ mod tests {
         assert_eq!(written["intents"][0]["obligations"]["standing"], json!([]));
         run(&path, &confirm).unwrap();
         assert_eq!(Value::Object(object(&path)), written);
+    }
+
+    /// A retained server that ended no longer holds its socket: a return
+    /// transfer onto the server that replaced it there is admitted, and
+    /// the admission records the release with the intent.
+    #[test]
+    fn a_return_transfer_replaces_a_retained_server_that_ended_on_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let departed = crate::host::Private::start(dir.path());
+        let gone = TmuxEndpoint::from(&departed.0);
+        drop(departed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(
+            crate::process::identity(u32::try_from(gone.pid).unwrap()),
+            crate::reading::Reading::Gone
+        ) {
+            assert!(std::time::Instant::now() < deadline, "the server ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let replacement = crate::host::Private::start(dir.path());
+        assert_eq!(replacement.0.socket, gone.socket);
+        let herdr = json!({
+            "terminal": {"core": {"id": "fixture-core"}, "address": "t1"},
+            "original": {"pid": 302, "start": "ticks:4"},
+            "foreground": {"pid": 303, "start": "ticks:5"},
+        });
+        fs::write(
+            &path,
+            json!({
+                "controller": {"generation": 3, "herdr": herdr},
+                "lanes": [{"status": "done", "tmux_reach": gone}],
+                "lane_tmux_servers": [gone],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::RequestTransfer(mut request) = transfer(OverseerExpected {
+            herdr,
+            server: Value::Null,
+            server_start: Value::Null,
+            pane: Value::Null,
+            launch_line: Value::Null,
+            cwd: Value::Null,
+            ..expected()
+        }) else {
+            unreachable!();
+        };
+        request.session = Some("t".into());
+        let socket = gone.socket.clone();
+        let applied = apply_interleaved_at(
+            &path,
+            &Request::RequestTransfer(request),
+            &env(),
+            LOCK,
+            |_| {
+                Ok(TransferReach {
+                    socket: Some(socket.clone()),
+                    source: Some(crate::host::HerdrRetirement::Standing),
+                    ..TransferReach::default()
+                })
+            },
+            &|| {},
+        )
+        .unwrap();
+        let Report::RequestTransfer(requested) = applied else {
+            panic!("{applied:?}");
+        };
+        let Effect::Persisted { intent } = &requested.effect else {
+            panic!("{:?}", requested.effect);
+        };
+        let (reach, admitted) = intent.mixed_transfer().unwrap();
+        assert_eq!(
+            reach.tmux_endpoint(),
+            Some(&TmuxEndpoint::from(&replacement.0))
+        );
+        assert!(admitted.is_empty(), "{admitted:?}");
+        assert_eq!(object(&path)["lane_tmux_servers"], json!([]));
     }
 
     /// The compare-and-swap judges the recorded identity set, and a standing

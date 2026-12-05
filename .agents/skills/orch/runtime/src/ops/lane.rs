@@ -2093,6 +2093,16 @@ const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
 
+/// The exact endpoint a live lane's confirmed launch saved. A row that does
+/// not decode gives none, so readers search by the launch's own pid and
+/// start; [`tmux_launch_route`] refuses that row before any relaunch.
+pub(crate) fn saved_tmux_reach(lane: &Lane) -> Option<agent_runtime::intent::TmuxEndpoint> {
+    if lane.status == LaneStatus::Done {
+        return None;
+    }
+    serde_json::from_value(lane.extra.get(TMUX_REACH)?.clone()).ok()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind")]
 pub(crate) enum TmuxLaunchRoute {

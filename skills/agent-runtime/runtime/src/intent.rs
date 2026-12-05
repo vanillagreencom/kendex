@@ -617,6 +617,17 @@ impl TmuxEndpoint {
             && u32::try_from(self.pid).is_ok_and(|pid| pid > 0)
             && self.start > 0
     }
+
+    /// The tmux server this endpoint names, for the host calls that take one.
+    pub fn server(&self) -> crate::Result<crate::host::Server> {
+        let pid = u32::try_from(self.pid)
+            .map_err(|_| crate::Error::refused("lane-tmux-endpoint-invalid", &[]))?;
+        Ok(crate::host::Server {
+            socket: self.socket.clone(),
+            pid,
+            start: self.start,
+        })
+    }
 }
 
 impl From<&crate::host::Server> for TmuxEndpoint {

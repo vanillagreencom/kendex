@@ -1215,7 +1215,8 @@ pub(crate) fn judge(
         crate::effects::fleet_reach(settings)
             .ok()
             .and_then(|reach| reach.socket),
-    );
+    )
+    .with_saved(crate::ops::lane::saved_tmux_reach(lane));
     read_lane(lane, &readers, &sockets, host, account_room, &scripts).state
 }
 

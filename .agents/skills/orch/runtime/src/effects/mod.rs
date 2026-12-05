@@ -240,17 +240,6 @@ enum LaunchEndpoint {
     },
 }
 
-fn controller_tmux_identity(overseer: &agent_runtime::controller::Overseer) -> Option<(u32, u64)> {
-    let number = |key| {
-        let value = overseer.extra.get(key)?;
-        value.as_u64().or_else(|| value.as_str()?.parse().ok())
-    };
-    Some((
-        u32::try_from(number("server")?).ok()?,
-        number("server_start")?,
-    ))
-}
-
 /// The exact endpoint a local launch was admitted to use. `None` keeps
 /// the run's original reach and its startup contract.
 #[allow(
@@ -279,13 +268,14 @@ fn local_launch_endpoint(
     {
         return Ok(None);
     }
-    use agent_runtime::effects::{Observed, fleet_sockets, overseer_socket};
-    use agent_runtime::host::Server;
+    use agent_runtime::effects::{Observed, fleet_sockets, overseer_socket, server_at};
     let socket = overseer.and_then(overseer_socket);
     let controller = overseer
-        .and_then(controller_tmux_identity)
-        .zip(socket.clone())
-        .map(|((pid, start), socket)| Server { socket, pid, start });
+        .map(agent_runtime::controller::Overseer::tmux_endpoint)
+        .transpose()?
+        .flatten()
+        .map(|endpoint| endpoint.server())
+        .transpose()?;
     match route {
         TmuxLaunchRoute::Recorded { server } => {
             let on_controller = socket.as_ref() == Some(&server.socket);
@@ -329,21 +319,31 @@ fn local_launch_endpoint(
             if let Some(overseer) = overseer
                 && overseer.herdr()?.is_some()
             {
-                return departed
-                    .first()
-                    .map(|endpoint| {
-                        let pid = u32::try_from(endpoint.pid)
-                            .map_err(|_| refused("lane-tmux-endpoint-invalid", &[]))?;
-                        Ok(LaunchEndpoint::Exact {
-                            server: Server {
-                                socket: endpoint.socket.clone(),
-                                pid,
-                                start: endpoint.start,
-                            },
-                            create_session: true,
-                        })
-                    })
-                    .transpose();
+                // The newest departure still standing keeps the fleet
+                // together; one that ended is passed over, and with none
+                // left the run's own reach serves.
+                for endpoint in departed {
+                    match server_at(
+                        std::slice::from_ref(&endpoint.socket),
+                        endpoint.pid,
+                        Some(endpoint.start),
+                    ) {
+                        Observed::Present(server) => {
+                            return Ok(Some(LaunchEndpoint::Exact {
+                                server,
+                                create_session: true,
+                            }));
+                        }
+                        Observed::Gone { .. } => {}
+                        Observed::Unobservable { cause } => {
+                            return Err(refused(
+                                cause,
+                                &[("socket", &endpoint.socket.display().to_string())],
+                            ));
+                        }
+                    }
+                }
+                return Ok(None);
             }
             let Some(socket) =
                 socket.filter(|socket| run.engine.reach.socket.as_ref() != Some(socket))

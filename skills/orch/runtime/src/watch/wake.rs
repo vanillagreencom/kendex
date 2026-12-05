@@ -153,18 +153,13 @@ impl HerdrReset {
                 generation: controller.generation?,
                 lookup,
             },
-            account_digest: Self::account_digest(controller)?,
+            account_digest: controller.room_account_digest()?,
             reset_at: reset_at.to_owned(),
             walled_at: walled_at.to_owned(),
         };
         serde_json::to_string(&reset)
             .ok()
             .map(|json| format!("{HERDR_RESET_PREFIX}{json}"))
-    }
-
-    fn account_digest(controller: &Overseer) -> Option<String> {
-        let account = controller.extra.get("account")?.as_str()?;
-        (!account.is_empty()).then(|| agent_runtime::controller::room_account_digest(account))
     }
 
     fn from_row(row: &str) -> Option<Self> {
@@ -1150,7 +1145,8 @@ impl Wake {
     }
 
     fn lane_socket(&self, fleet: &FleetState, lane: &Lane) -> Result<LaneSocket> {
-        if fleet.lane_tmux_servers.is_empty() {
+        if fleet.lane_tmux_servers.is_empty() && crate::ops::lane::saved_tmux_reach(lane).is_none()
+        {
             return Ok(LaneSocket {
                 path: self.socket(fleet)?,
                 start: None,
@@ -1359,7 +1355,7 @@ impl Wake {
                             && fleet
                                 .overseer
                                 .as_ref()
-                                .and_then(HerdrReset::account_digest)
+                                .and_then(Overseer::room_account_digest)
                                 .as_deref()
                                 == Some(reset.account_digest.as_str())
                     });

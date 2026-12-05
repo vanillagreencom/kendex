@@ -293,17 +293,6 @@ impl Operation<'_> {
         brief: Option<&Path>,
         home: Option<&Path>,
         home_implicit: bool,
-    ) -> Result<crate::intent::Opening> {
-        self.controller_opening(server, floor, brief, home, home_implicit)
-    }
-
-    pub(crate) fn controller_opening(
-        &self,
-        server: &Server,
-        floor: &SessionFloor,
-        brief: Option<&Path>,
-        home: Option<&Path>,
-        home_implicit: bool,
     ) -> std::result::Result<Opening, crate::Error> {
         let server_process_start = self.server_process_start(server)?;
         Ok(self.launch_opening(
@@ -435,7 +424,7 @@ impl Operation<'_> {
         command: &LaunchCommand,
         opening: &Opening,
     ) -> Result<std::result::Result<Pane, OpenRefusal>> {
-        self.open_controller_window_with(server, session, name, command, opening, |_| Ok(()))
+        self.open_window_with(server, session, name, command, opening, |_| Ok(()))
     }
 
     /// Open a window as in [`Self::open_window`], running `before_line` after
@@ -444,18 +433,6 @@ impl Operation<'_> {
     /// line's cleanup. Recovery of a registered harness therefore follows
     /// a completed callback.
     pub fn open_window_with<E>(
-        &mut self,
-        server: &Server,
-        session: &str,
-        window: &str,
-        command: &LaunchCommand,
-        opening: &crate::intent::Opening,
-        before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
-    ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
-        self.open_controller_window_with(server, session, window, command, opening, before_line)
-    }
-
-    pub(crate) fn open_controller_window_with<E>(
         &mut self,
         server: &Server,
         session: &str,
@@ -2002,7 +1979,7 @@ mod tests {
         )
         .unwrap();
         let opening = operation
-            .controller_opening(server, &SessionFloor::Baseline(vec![]), None, None, false)
+            .opening(server, &SessionFloor::Baseline(vec![]), None, None, false)
             .unwrap();
         // The wrapper stays in the pane while its child holds the terminal with it.
         let command = LaunchCommand {

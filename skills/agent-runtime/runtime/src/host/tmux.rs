@@ -1244,6 +1244,9 @@ pub(crate) enum RetiredPane {
 
 /// The acting server evaluates every predicate on its command queue. Read
 /// the exact pane afterward because hooks can print or fail after it is gone.
+/// `if-shell` never starts a server (tmux's `cmd-if-shell.c` entry carries no
+/// `CMD_STARTSERVER`), so the call needs no `-N`, which clients before 3.1
+/// refuse.
 pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
     let id = &pane.id;
     if !id
@@ -1266,7 +1269,7 @@ pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
         &client,
         "close-dead-pane",
         &[
-            "-N", "-S", &socket, "if-shell", "-F", "-t", id, &eligible, &action,
+            "-S", &socket, "if-shell", "-F", "-t", id, &eligible, &action,
         ],
         None,
     );

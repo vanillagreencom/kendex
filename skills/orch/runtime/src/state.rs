@@ -2501,6 +2501,11 @@ impl FleetState {
                 .and_then(agent_runtime::effects::overseer_socket),
             watch,
         )
+        .with_saved(
+            self.lanes
+                .iter()
+                .filter_map(crate::ops::lane::saved_tmux_reach),
+        )
     }
 
     pub(crate) fn lane_tmux_server(

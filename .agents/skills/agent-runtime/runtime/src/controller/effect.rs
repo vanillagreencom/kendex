@@ -839,12 +839,7 @@ impl Successor {
     /// directory is never a candidate.
     fn bind_session(&self, operation: &Operation, opened: &OpenedPane) -> Result<Binding> {
         let Some(id) = &opened.session_id else {
-            return operation.controller_appeared_session(
-                self.harness,
-                &self.home,
-                &self.cwd,
-                opened,
-            );
+            return operation.appeared_session(self.harness, &self.home, &self.cwd, opened);
         };
         // A harness that fixes the id names a fresh session's file before it
         // exists. A resumed session's is the file its id finds, which the
@@ -878,7 +873,7 @@ impl Successor {
         if let Some(id) = &opened.session_id {
             return json!({"session_id": id});
         }
-        match operation.controller_appeared_now(self.harness, &self.home, &self.cwd, opened) {
+        match operation.appeared_now(self.harness, &self.home, &self.cwd, opened) {
             Binding::Bound(bound) => json!({"session_id": bound.session_id}),
             Binding::Absent => unread(json!("absent")),
             Binding::Ambiguous(ids) => unread(json!({"ambiguous": ids})),
@@ -953,21 +948,14 @@ fn resolve_predecessor(
     live: bool,
 ) -> Result<std::result::Result<Predecessor, (&'static str, Option<&'static str>)>> {
     if let Some(binding) = overseer.herdr()? {
-        let retirement = if mode == Mode::Transfer {
-            operation.read_transfer_herdr(&binding)?
-        } else {
-            operation.read_herdr_retirement(&binding)?
-        };
-        return Ok(match retirement {
+        return Ok(match operation.read_predecessor_herdr(&binding)? {
             Ok(host::HerdrRetirement::Standing) if mode == Mode::Start => {
                 Err(("overseer-live", None))
             }
-            Ok(host::HerdrRetirement::Standing) => {
-                match operation.verify_adopted_foreground(&binding) {
-                    Ok(()) => Ok(Predecessor::Identity(binding.foreground)),
-                    Err(error) => Err(("predecessor-unreadable", Some(error.key()))),
-                }
-            }
+            Ok(host::HerdrRetirement::Standing) => match binding.require_retirement_target() {
+                Ok(()) => Ok(Predecessor::Identity(binding.foreground)),
+                Err(error) => Err(("predecessor-unreadable", Some(error.key()))),
+            },
             Ok(_) if live => Err(("predecessor-not-live", None)),
             Ok(disposition) => Ok(Predecessor::Absent {
                 by: disposition.word(),
@@ -981,8 +969,10 @@ fn resolve_predecessor(
         use crate::effects::DedicatedTmux;
         match reading {
             Ok(DedicatedTmux::Standing) => {}
-            Ok(DedicatedTmux::Ended) if live => return Ok(Err(("predecessor-not-live", None))),
-            Ok(DedicatedTmux::Ended) => return Ok(Ok(Predecessor::Absent { by: "pane-dead" })),
+            Ok(DedicatedTmux::Ended { .. }) if live => {
+                return Ok(Err(("predecessor-not-live", None)));
+            }
+            Ok(DedicatedTmux::Ended { by }) => return Ok(Ok(Predecessor::Absent { by })),
             Err(error) => return Ok(Err(("predecessor-unreadable", Some(error.key())))),
         }
     }
@@ -1110,12 +1100,7 @@ fn read_retirement(
     observation: &mut Value,
 ) -> Result<Retirement> {
     if let Some(binding) = overseer.herdr()? {
-        let retirement = if mode == Mode::Transfer {
-            operation.read_transfer_herdr(&binding)?
-        } else {
-            operation.read_herdr_retirement(&binding)?
-        };
-        return Ok(match retirement {
+        return Ok(match operation.read_predecessor_herdr(&binding)? {
             Ok(host::HerdrRetirement::Standing) => Retirement::Standing,
             Ok(disposition) => Retirement::Retired {
                 by: disposition.word(),
@@ -1426,7 +1411,7 @@ fn succeed(
     // its receipt, and before retirement that is still an
     // abandon.
     let opening = match &mux {
-        Some((server, session)) => match operation.controller_opening(
+        Some((server, session)) => match operation.opening(
             server,
             &floor,
             brief,
@@ -2825,7 +2810,7 @@ fn publish(
             original: herdr.original.clone(),
             foreground: identity.identity().clone(),
         };
-        if let Err(error) = operation.verify_adopted_foreground(&binding) {
+        if let Err(error) = binding.require_retirement_target() {
             return Ok(unconfirmed_after_retirement(
                 operation,
                 opened,
@@ -4352,7 +4337,7 @@ fn transfer_foreground(
                                     original: herdr.original.clone(),
                                     foreground: runner.clone(),
                                 };
-                                if let Err(error) = operation.verify_adopted_foreground(&binding) {
+                                if let Err(error) = binding.require_retirement_target() {
                                     return Ok(TransferDecision::unread(error.key()));
                                 }
                             }
@@ -4500,7 +4485,7 @@ fn finish_transfer_abort(
                     match operation.read_process(&identity)? {
                         ProcessRead::Live => {
                             if let Some(binding) = overseer.herdr()?
-                                && let Err(error) = operation.verify_adopted_foreground(&binding)
+                                && let Err(error) = binding.require_retirement_target()
                             {
                                 observation["predecessor"] = json!({"cause": error.key()});
                                 return Ok(operation.hold(observation).with_wire(wire));

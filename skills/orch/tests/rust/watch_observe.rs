@@ -511,6 +511,35 @@ fn gone_server(dir: &Path) -> (u32, u64, String) {
     (pid, start, pane)
 }
 
+/// A lane confirmed on a tmux server that neither the controller record nor
+/// the watch names, as under a controller that never stood on tmux, is
+/// found on the exact endpoint its confirmation saved.
+#[test]
+fn a_lane_is_found_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let pane = server.open_window("gh-1", dir.path(), "bash --norc --noprofile");
+    let mut lane = lane_record("KEN-1", "gh-1", "claude", &server, &pane, None, dir.path());
+    lane["tmux_reach"] = json!({
+        "socket": server.socket, "pid": server.pid, "start": server.start,
+    });
+    fleet.set_lanes(vec![lane]);
+    fleet.set_overseer(json!({"generation": 1}));
+    let state = fleet.read();
+    let found = state
+        .tmux_sockets(None)
+        .server(u64::from(server.pid), Some(server.start))
+        .unwrap();
+    let agent_runtime::effects::Observed::Present(found) = found else {
+        panic!("the lane's saved server reads present");
+    };
+    assert_eq!(
+        (found.socket, found.pid, found.start),
+        (server.socket.clone(), server.pid, server.start)
+    );
+}
+
 /// The pane gone from its server, its server ended, and its server's pid
 /// answering under another start (a reused pid) are each the window gone.
 #[test]

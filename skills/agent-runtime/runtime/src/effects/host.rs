@@ -401,19 +401,30 @@ pub fn fleet_sockets(
         sockets.push(ambient);
     }
     FleetSockets {
-        retained,
+        retained: std::borrow::Cow::Borrowed(retained),
         fallback: sockets,
         opening: None,
     }
 }
 
 pub struct FleetSockets<'a> {
-    retained: &'a [TmuxEndpoint],
+    retained: std::borrow::Cow<'a, [TmuxEndpoint]>,
     fallback: Vec<PathBuf>,
     opening: Option<TmuxEndpoint>,
 }
 
 impl FleetSockets<'_> {
+    /// Add the exact endpoints lanes saved at their confirmation, so a lane
+    /// is found on its own server whatever socket the reader stands on.
+    pub fn with_saved(mut self, saved: impl IntoIterator<Item = TmuxEndpoint>) -> Self {
+        for endpoint in saved {
+            if !self.retained.contains(&endpoint) {
+                self.retained.to_mut().push(endpoint);
+            }
+        }
+        self
+    }
+
     pub fn candidates(&self, pid: u64, start: Option<u64>) -> Result<(&[PathBuf], Option<u64>)> {
         if let Some(opening) = self
             .opening
@@ -510,8 +521,10 @@ pub(crate) fn dedicated_tmux_predecessor(
     let socket = controller_socket(overseer, None)?;
     let key = TmuxEndpoint { socket, pid, start };
     let worker = predecessor_identity(overseer).ok_or_else(|| refuse("predecessor-unrecorded"))?;
-    if read_dedicated_tmux(&key, &pane, &worker)? == DedicatedTmux::Ended && !dead_recovery {
-        return Err(refuse(host::PANE_DEAD));
+    if let DedicatedTmux::Ended { by } = read_dedicated_tmux(&key, &pane, &worker)?
+        && !dead_recovery
+    {
+        return Err(refuse(by));
     }
     Ok((key, pane, worker))
 }
@@ -545,25 +558,32 @@ pub(crate) fn mixed_predecessor_matches(
 #[derive(PartialEq, Eq)]
 pub(crate) enum DedicatedTmux {
     Standing,
-    Ended,
+    /// The worker is proved gone, and `by` names what became of its pane: kept
+    /// dead, gone from its server, or gone with its exact server.
+    Ended {
+        by: &'static str,
+    },
 }
 
 fn read_dedicated_tmux(key: &TmuxEndpoint, pane: &str, worker: &Identity) -> Result<DedicatedTmux> {
-    let server = checked_transfer_server(key)?;
     let refuse = |key| Error::refused(key, &[]);
+    let ended = |by| match process::still_runs(worker) {
+        Reading::Gone => Ok(DedicatedTmux::Ended { by }),
+        Reading::Live(_) => Err(refuse("predecessor-foreground-mismatch")),
+        Reading::Unreadable { cause } => Err(refuse(cause)),
+    };
+    let server = match server_at(std::slice::from_ref(&key.socket), key.pid, Some(key.start)) {
+        Observed::Present(server) => server,
+        Observed::Gone { cause } => return ended(cause),
+        Observed::Unobservable { cause } => return Err(refuse(cause)),
+    };
     match host::pane_state(&server, pane) {
         Reading::Live(host::PaneState::Running(fields)) if fields.pid == worker.pid => {}
         Reading::Live(host::PaneState::Running(_)) => {
             return Err(refuse("predecessor-pane-not-dedicated"));
         }
-        Reading::Live(host::PaneState::Dead(_)) => {
-            return match process::still_runs(worker) {
-                Reading::Gone => Ok(DedicatedTmux::Ended),
-                Reading::Live(_) => Err(refuse("predecessor-foreground-mismatch")),
-                Reading::Unreadable { cause } => Err(refuse(cause)),
-            };
-        }
-        Reading::Gone => return Err(refuse("pane-gone")),
+        Reading::Live(host::PaneState::Dead(_)) => return ended(host::PANE_DEAD),
+        Reading::Gone => return ended("pane-gone"),
         Reading::Unreadable { cause } => return Err(refuse(cause)),
     }
     match observe::foreground(worker.pid, &|_| false, Some(worker)) {
@@ -1439,11 +1459,7 @@ impl Operation<'_> {
             let _ = self.read_managed_retirement(&opened)?;
         }
         for binding in self.obligations.herdr_terminals() {
-            if self.mixed() {
-                let _ = self.read_transfer_herdr(&binding)?;
-            } else {
-                let _ = self.read_herdr_retirement(&binding)?;
-            }
+            let _ = self.read_predecessor_herdr(&binding)?;
         }
         let fleet = super::fleet_view_matching(self.run.path, |_| false)?;
         let sockets = self.sockets(overseer, &fleet.lane_tmux_servers);
@@ -1530,7 +1546,21 @@ impl Operation<'_> {
         Ok(Ok(disposition))
     }
 
-    pub(crate) fn read_transfer_herdr(
+    /// The Herdr predecessor's retirement as this operation's recorded reach
+    /// reads it: under a mixed transfer by the transfer's exact foreground
+    /// proof, else by the binding's own retirement read.
+    pub(crate) fn read_predecessor_herdr(
+        &mut self,
+        binding: &host::HerdrController,
+    ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
+        if self.mixed() {
+            self.read_transfer_herdr(binding)
+        } else {
+            self.read_herdr_retirement(binding)
+        }
+    }
+
+    fn read_transfer_herdr(
         &mut self,
         binding: &host::HerdrController,
     ) -> Result<std::result::Result<host::HerdrRetirement, &'static str>> {
@@ -1546,10 +1576,6 @@ impl Operation<'_> {
             }
             Err(error) => Ok(Err(error.key())),
         }
-    }
-
-    pub(crate) fn verify_adopted_foreground(&self, binding: &host::HerdrController) -> Result<()> {
-        binding.require_retirement_target()
     }
 
     /// Recheck the exact adopted target immediately before the existing
@@ -1569,7 +1595,7 @@ impl Operation<'_> {
         if !self.obligations.stands(&terminal) {
             return Ok(Err("hc-terminal-not-standing"));
         }
-        if let Err(error) = self.verify_adopted_foreground(binding) {
+        if let Err(error) = binding.require_retirement_target() {
             return Ok(Err(error.key()));
         }
         self.stop_process(token, owns).map(Ok)
@@ -2133,12 +2159,7 @@ impl Operation<'_> {
     /// window gone with its server, discharged by that read.
     pub fn close_overseer_window(&mut self, overseer: &Overseer) -> Result<WindowClose> {
         if let Some(binding) = overseer.herdr()? {
-            let end = if self.mixed() {
-                self.read_transfer_herdr(&binding)?
-            } else {
-                self.read_herdr_retirement(&binding)?
-            };
-            return Ok(match end {
+            return Ok(match self.read_predecessor_herdr(&binding)? {
                 Ok(host::HerdrRetirement::Standing) => WindowClose::Unobservable {
                     cause: "hc-foreground-live",
                 },
@@ -2383,13 +2404,13 @@ impl Operation<'_> {
             }) => {
                 read_dedicated_tmux(predecessor, pane, worker).and_then(|reading| match reading {
                     DedicatedTmux::Standing => Ok(()),
-                    DedicatedTmux::Ended => Err(Error::refused(host::PANE_DEAD, &[])),
+                    DedicatedTmux::Ended { by } => Err(Error::refused(by, &[])),
                 })
             }
             Some(
                 crate::intent::MixedReach::HerdrToTmux { predecessor, .. }
                 | crate::intent::MixedReach::HerdrToHerdr { predecessor, .. },
-            ) => self.verify_adopted_foreground(predecessor),
+            ) => predecessor.require_retirement_target(),
             None => Ok(()),
         };
         let answer = match guard_proof {
@@ -2641,19 +2662,9 @@ impl Operation<'_> {
         cwd: &Path,
         opened: &OpenedPane,
     ) -> Result<Binding> {
-        self.controller_appeared_session(harness, home, cwd, opened)
-    }
-
-    pub(crate) fn controller_appeared_session(
-        &self,
-        harness: Harness,
-        home: &Path,
-        cwd: &Path,
-        opened: &OpenedPane,
-    ) -> Result<Binding> {
         let deadline = self.now() + self.run.settings.verify.get()?;
         loop {
-            match self.controller_appeared_now(harness, home, cwd, opened) {
+            match self.appeared_now(harness, home, cwd, opened) {
                 Binding::Absent if self.now() < deadline => self.sleep(POLL),
                 binding => return Ok(binding),
             }
@@ -2690,17 +2701,7 @@ impl Operation<'_> {
     /// One read of [`Operation::appeared_session`]'s leads, with no wait: the
     /// one bound, none yet, two or more that nothing tells apart, or a set
     /// not read whole.
-    pub fn appeared_now(
-        &self,
-        harness: Harness,
-        home: &Path,
-        cwd: &Path,
-        opened: &OpenedPane,
-    ) -> Binding {
-        self.controller_appeared_now(harness, home, cwd, opened)
-    }
-
-    pub(crate) fn controller_appeared_now(
+    pub(crate) fn appeared_now(
         &self,
         harness: Harness,
         home: &Path,
@@ -3908,6 +3909,50 @@ pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Rea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dead recovery from a tmux controller to Herdr retires a worker
+    /// proved gone whatever became of its pane: removed from its server, or
+    /// gone with the exact server. A live transfer still refuses it.
+    #[test]
+    fn dead_recovery_admits_a_tmux_predecessor_whose_pane_or_server_ended() {
+        for (server_ends, by) in [(false, "pane-gone"), (true, "server-gone")] {
+            let dir = tempfile::tempdir().unwrap();
+            let private = host::Private::start(dir.path());
+            let opened = private.ask(&["new-window", "-d", "-P", "-F", "#{pane_id} #{pane_pid}"]);
+            let (pane, pid) = opened.trim().split_once(' ').unwrap();
+            let Reading::Live(worker) = process::identity(pid.parse().unwrap()) else {
+                panic!("the pane's process reads live");
+            };
+            let overseer: Overseer = serde_json::from_value(json!({
+                "generation": 1,
+                "server": private.0.pid,
+                "server_start": private.0.start,
+                "server_socket": private.0.socket,
+                "pane": pane,
+                "harness_pid": worker.pid,
+                "harness_start": worker.start,
+            }))
+            .unwrap();
+            let pane = pane.to_owned();
+            // The server that survives is reaped when the row ends.
+            let _standing = if server_ends {
+                drop(private);
+                None
+            } else {
+                private.ask(&["kill-pane", "-t", &pane]);
+                Some(private)
+            };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !matches!(process::still_runs(&worker), Reading::Gone) {
+                assert!(std::time::Instant::now() < deadline, "the worker ended");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let live = dedicated_tmux_predecessor(&overseer, false).unwrap_err();
+            assert_eq!(live.key(), by, "{live}");
+            let (_, recorded, recovered) = dedicated_tmux_predecessor(&overseer, true).unwrap();
+            assert_eq!((recorded, recovered), (pane, worker));
+        }
+    }
 
     #[test]
     fn process_account_distinguishes_a_missing_variable_from_an_unread_environment() {

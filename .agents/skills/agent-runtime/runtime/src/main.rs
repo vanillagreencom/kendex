@@ -2407,12 +2407,7 @@ fn delivery_controller(
 
 fn require_room_account(controller: &controller::Overseer, expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected
-        && controller
-            .extra
-            .get("account")
-            .and_then(Value::as_str)
-            .filter(|account| !account.is_empty())
-            .is_none_or(|account| controller::room_account_digest(account) != expected)
+        && controller.room_account_digest().as_deref() != Some(expected)
     {
         return Err(Error::refused("hc-room-account-moved", &[]));
     }

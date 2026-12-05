@@ -208,6 +208,16 @@ pub fn room_account_digest(account: &str) -> String {
 }
 
 impl Overseer {
+    /// The room binding of the recorded account; none where the record
+    /// names no account.
+    pub fn room_account_digest(&self) -> Option<String> {
+        self.extra
+            .get("account")
+            .and_then(Value::as_str)
+            .filter(|account| !account.is_empty())
+            .map(room_account_digest)
+    }
+
     pub fn tmux_identity(&self) -> crate::Result<Option<(u64, Option<u64>)>> {
         if self.herdr()?.is_some() {
             return Ok(None);
