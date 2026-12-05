@@ -1260,6 +1260,8 @@ fi
         (self.root / ".claude.json").write_bytes(seed)
         for harness, name, landed, data, parse, expected in rows:
             with self.subTest(harness=harness):
+                if harness == "pi":
+                    (self.account / "auth.json").write_bytes(PI_AUTH)
                 (self.account / "lane-host" / name).write_bytes(data)
                 result = self.create("--reuse", harness=harness)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1723,6 +1725,8 @@ rc=0
         with mock.patch.dict(os.environ, HOME=str(caller_home), GIT_CONFIG_GLOBAL=str(caller_config)):
             for harness in ("claude", "codex", "pi", "copilot"):
                 with self.subTest(harness=harness):
+                    if harness == "pi":
+                        (self.account / "auth.json").write_bytes(PI_AUTH)
                     fields, path, run = self.hosted_state_launch(harness)
                     self.assert_hosted_state(fields, path, run)
                     closed = self.call("close", "--item", "TEST-1")
