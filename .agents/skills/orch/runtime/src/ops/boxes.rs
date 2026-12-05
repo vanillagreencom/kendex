@@ -151,15 +151,15 @@ fn checklist(
 }
 
 /// A shared delivery's numbered evidence can refer to another checklist.
-/// The close pins its membership before doing checklist work and preserves
-/// it in the cycle log after close. A later lane can name the same item.
+/// A recovered close may record the PR after losing its join list. An empty
+/// saved list needs corroboration from the lane for the same delivery.
 fn sole_delivery_item(
     path: &Path,
     fleet: &state::FleetState,
     delivery: &state::DeliveryKey,
     item: &str,
 ) -> Result<bool, String> {
-    let mut sole = None;
+    let mut logged = None;
     for row in fleet.fleet_log.iter().filter(|row| row["kind"] == "cycle") {
         let Some(saved) = row.get("delivery") else {
             continue;
@@ -167,10 +167,17 @@ fn sole_delivery_item(
         let saved: state::LoggedDelivery =
             serde_json::from_value(saved.clone()).map_err(|error| error.to_string())?;
         if saved.key == *delivery {
-            sole =
-                Some(sole.unwrap_or(true) && row["item"] == item && saved.carried_items.is_empty());
+            let landing = (saved.phase, saved.merged_at);
+            if row["item"] != item
+                || !saved.carried_items.is_empty()
+                || logged.is_some_and(|previous| previous != landing)
+            {
+                return Ok(false);
+            }
+            logged = Some(landing);
         }
     }
+    let mut held_attempt = None;
     for intent in fleet.intents.iter().filter(|intent| {
         intent.open()
             && intent.op == EffectOp::CloseResources
@@ -181,20 +188,27 @@ fn sole_delivery_item(
             .held_delivery
             .filter(|held| held.proof.key == *delivery)
         {
-            sole = Some(sole.unwrap_or(true) && intent.target == item && held.joins.is_empty());
+            if intent.target != item || !held.joins.is_empty() || held_attempt.is_some() {
+                return Ok(false);
+            }
+            held_attempt = Some((held.proof.phase, members.close_attempt));
         }
     }
-    if let Some(sole) = sole {
-        return Ok(sole);
-    }
 
-    // Legacy closes may only retain a lane's PR or cycle. Require an exact
-    // match and a single owner. A superseded cycle cannot bind today's lane.
     let mut owners = fleet.lanes.iter().filter(|lane| {
         if lane.read_only {
             return false;
         }
         let phase = super::cycle::phase_window(lane, &fleet.fleet_log);
+        if lane.item == item
+            && let Some((bound, attempt)) = &held_attempt
+        {
+            return phase == Some(*bound)
+                && attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.matches(lane, phase));
+        }
+        // A superseded cycle cannot bind today's lane.
         crate::watch::github::recovery_recorded(lane, phase)
             .map(|(repo, pr)| state::DeliveryKey::pull(&repo, pr))
             .or_else(|| {
@@ -207,10 +221,25 @@ fn sole_delivery_item(
             .as_ref()
             == Some(delivery)
     });
-    Ok(owners
+    let Some(owner) = owners
         .next()
-        .is_some_and(|lane| lane.item == item && lane.carried.is_empty())
-        && owners.next().is_none())
+        .filter(|lane| lane.item == item && lane.carried.is_empty() && owners.next().is_none())
+    else {
+        return Ok(false);
+    };
+    // A completed cycle binds the archived merge to the lane that still
+    // has its membership. A later attempt can reuse that lane's item key.
+    Ok(logged.is_none_or(|(phase, at)| {
+        owner.extra.get("cycle").is_some_and(|cycle| {
+            cycle["delivery_historical"] != true
+                && state::DeliveryKey::cycle(cycle, owner.repo.as_deref()).as_ref()
+                    == Some(delivery)
+                && cycle.get("delivery_phase").and_then(|bound| {
+                    serde_json::from_value::<super::cycle::PhaseWindow>(bound.clone()).ok()
+                }) == Some(phase)
+                && super::cycle::merged_stamp(cycle) == Some(at)
+        })
+    }))
 }
 
 impl ApprovedChecklist {

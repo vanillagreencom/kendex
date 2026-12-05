@@ -1625,6 +1625,60 @@ esac
             ));
         }
     }
+
+    let began = "2026-09-29T00:00:00Z";
+    let phase = json!({"bound": "phase", "at": agent_runtime::clock::epoch_secs(began).unwrap()});
+    let lane = json!({"item": "KEN-2", "status": "running", "phase_since": began});
+    let intent = json!({
+        "id": "close-resources:KEN-2:held", "target": "KEN-2", "op": "close-resources",
+        "created_at": began, "outcome": "unconfirmed", "close": {"ground": "exited"},
+        "close_attempt": {"keys": {}, "status": "running", "phase_since": began,
+            "authorization": {"basis": "independent"}, "stop_host": false},
+        "held_delivery": {"proof": {"key": {"repo": "owner/repo", "kind": "pr", "pr": 1},
+            "phase": phase, "named": true}, "joins": []}
+    });
+    for case in [
+        "recovered shared",
+        "recorded shared",
+        "stale attempt",
+        "bound solo",
+    ] {
+        doc["lanes"] = json!([lane]);
+        doc["intents"] = json!([intent]);
+        match case {
+            "recovered shared" | "recorded shared" => {
+                doc["lanes"][0]["carried"] = json!([{"item": "KEN-1", "at": began}]);
+                if case == "recorded shared" {
+                    doc["intents"][0]["held_delivery"]["joins"] = json!([["KEN-1", phase["at"]]]);
+                }
+            }
+            "stale attempt" => {
+                doc["lanes"][0]["session_id"] = json!("replacement");
+                doc["lanes"][0]["pending_pr"] = json!({"repo": "owner/repo", "pr": 1});
+            }
+            _ => {}
+        }
+        fs::write(&fleet, doc.to_string()).unwrap();
+        let result = close("KEN-2", 1);
+        if case == "bound solo" {
+            assert!(matches!(result, Completion::Settled(Some(_))), "{result:?}");
+            assert!(fs::read_to_string(&writes).unwrap().contains("KEN-2\n"));
+        } else {
+            assert_eq!(
+                fs::read_to_string(&writes).unwrap(),
+                written,
+                "{case}: {result:?}"
+            );
+            assert!(
+                matches!(
+                    result,
+                    Completion::Unsettled { note, may_have_written: false, .. }
+                        if note.split_whitespace().any(|word| word == "cause=approved-shared-pr-manual-completion")
+                ),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1794,6 +1848,7 @@ case "$1 $2" in
   'issues get') printf '%s\n' '{"description":"## Done when\n- [ ] Post-merge: Read results"}' ;;
   'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":true,"text":"Read results","trigger_kind":"merge","deadline_hours":24,"where":"https://github.com/owner/repo/actions/runs/1/job/2","numeric":{"comparator":"<=","value":5,"unit":"s"}}],"unmet_branch_boxes":[],"missing_evidence_boxes":[]}' ;;
   'issues complete')
+    printf '%s\n' "$3" >> "${0%/*}/attempts"
     [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 2
     printf '%s\n' "$3" >> "${0%/*}/writes" ;;
   *) exit 2 ;;
@@ -1881,23 +1936,23 @@ printf '{"number":%s,"state":"closed","title":"Delivery","body":null,"merged_at"
         .unwrap()
     };
     // A met box would arm a tracker write on the first pass and write on the second.
+    let run_twice = |duty: &mut watch::Body<'_>| {
+        let mut baseline = Baseline::default();
+        for change in pass(duty, &baseline).changes {
+            baseline.apply(change);
+        }
+        pass(duty, &baseline);
+    };
     doc["lanes"].as_array_mut().unwrap().push(json!({
         "item": "KEN-2", "status": "running", "read_only": true
     }));
     fs::write(&fleet, doc.to_string()).unwrap();
+    let attempts = root.join("attempts");
     let writes = root.join("writes");
-    let mut baseline = Baseline::default();
-    for change in pass(&mut duty, &baseline).changes {
-        baseline.apply(change);
-    }
-    pass(&mut duty, &baseline);
-    assert!(!writes.exists());
+    run_twice(&mut duty);
+    assert!(!attempts.exists());
     assert_eq!(*lines.lock().unwrap(), [hold]);
 
-    doc["lanes"][1] = json!({
-        "item": "KEN-2", "status": "running", "pending_pr": {"repo": "owner/repo", "pr": 2}
-    });
-    fs::write(&fleet, doc.to_string()).unwrap();
     shared
         .lock()
         .unwrap()
@@ -1906,9 +1961,39 @@ printf '{"number":%s,"state":"closed","title":"Delivery","body":null,"merged_at"
         .unwrap()
         .merged
         .insert("KEN-2".to_owned(), vec!["owner/repo#2".to_owned()]);
-    for change in pass(&mut duty, &baseline).changes {
-        baseline.apply(change);
+    let merged = "2026-10-01T00:00:00Z";
+    let phase = json!({"bound": "phase", "at": clock::epoch_secs(stamp).unwrap()});
+    let carrier = json!({"item": "KEN-2", "status": "done", "phase_since": stamp,
+        "cycle": {"repo": "owner/repo", "pr": 2, "delivery_phase": phase, "stamps": {"merged": merged}}});
+    let saved = json!({"kind": "cycle", "item": "KEN-2", "at": merged, "delivery": {
+        "key": {"repo": "owner/repo", "kind": "pr", "pr": 2}, "phase": phase,
+        "merged_at": clock::epoch_secs(merged).unwrap(), "carried_items": []}});
+    for case in [
+        "recovered shared",
+        "recorded shared",
+        "archived only",
+        "recorded solo",
+    ] {
+        doc["lanes"] = json!([carrier]);
+        doc["fleet_log"] = json!([saved]);
+        match case {
+            "recovered shared" => {
+                doc["lanes"][0]["carried"] = json!([{"item": "KEN-1", "at": stamp}])
+            }
+            "recorded shared" => {
+                doc["fleet_log"][0]["delivery"]["carried_items"] = json!(["KEN-1"])
+            }
+            "archived only" => doc["lanes"][0]["cycle"]["delivery_historical"] = json!(true),
+            _ => {}
+        }
+        fs::write(&fleet, doc.to_string()).unwrap();
+        run_twice(&mut duty);
+        if case == "recorded solo" {
+            assert_eq!(fs::read_to_string(&attempts).unwrap(), "KEN-2\n");
+            assert_eq!(fs::read_to_string(&writes).unwrap(), "KEN-2\n");
+        } else {
+            assert!(!attempts.exists(), "{case}");
+            assert_eq!(*lines.lock().unwrap(), [hold], "{case}");
+        }
     }
-    pass(&mut duty, &baseline);
-    assert_eq!(fs::read_to_string(writes).unwrap(), "KEN-2\n");
 }
