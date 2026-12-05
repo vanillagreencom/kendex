@@ -139,6 +139,8 @@ Use this preparation for scheduled, requested, stop and handover reports.
 
 The writer saves the summary, Numbers and provider headroom in one Markdown file. Numbers counts issues opened, marked done and cancelled across all Linear teams. Marked done and cancelled count status entries. The writer gives each incomplete count a plain cause. Repeat a failed scheduled write with the same summary within the same UTC minute. Other refusals and their remedies are under [report-due](oversee-events.md#report-due).
 
+Numbers also counts distinct fleet items that landed since the owner cutoff, capped at seven days. It uses the same confirmed delivery membership and connected repositories as the landed-item cadence.
+
 The owner cutoff is the newest report file's modification time among reports attached to a confirmed owner notice. The writer preserves that time across a retry. For the first report use the earliest recorded lane launch. With no receipt and no recorded launch, the render starts its window at the current time. Use that cutoff for the written outcomes and Numbers. The latest saved report file sets the overseer's timed cadence, including a quiet or chat-only report.
 
 ### Save a report

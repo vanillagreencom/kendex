@@ -3143,6 +3143,29 @@ pub(super) fn join(
         });
         shared.checkout = LanePaths::combine(shared.checkout.into_iter().chain(checkout.cloned()));
     }
+    let log = doc
+        .get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let later_phase = match super::cycle::phase_window(holder, log) {
+        phase @ Some(
+            super::cycle::PhaseWindow::AfterClose(_)
+            | super::cycle::PhaseWindow::AfterPriorLanding(_),
+        ) => phase,
+        phase @ Some(super::cycle::PhaseWindow::Phase(start))
+            if holder.extra.contains_key(crate::state::PHASE_SINCE)
+                && holder
+                    .launched_at
+                    .as_deref()
+                    .and_then(agent_runtime::clock::epoch_secs)
+                    .is_none_or(|launched| start > launched) =>
+        {
+            phase
+        }
+        Some(super::cycle::PhaseWindow::Phase(_) | super::cycle::PhaseWindow::Unread) | None => {
+            None
+        }
+    };
     let at = match carried.iter_mut().find(|c| c.item == a.item) {
         Some(row) => {
             row.checkout_paths = Some(CheckoutProjection::Bound(NarrowedPaths {
@@ -3154,6 +3177,13 @@ pub(super) fn join(
             }
             row.exclusions = union(&row.exclusions, &lifted);
             row.in_scope = union(&row.in_scope, &scope);
+            if later_phase.is_some_and(|phase| {
+                phase.contains(env.now_secs)
+                    && agent_runtime::clock::epoch_secs(&row.at)
+                        .is_some_and(|at| !phase.contains(at))
+            }) {
+                row.at = env.iso();
+            }
             row.at.clone()
         }
         None => {

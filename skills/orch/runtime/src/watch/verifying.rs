@@ -21,7 +21,7 @@ use super::{hosted, lanes};
 use crate::error::Result;
 use crate::ops::boxes;
 use crate::settings::Settings;
-use crate::state::{Lane, LaneStatus};
+use crate::state::{self, Lane, LaneStatus};
 use crate::verify::Answer;
 use crate::verify::wire::{IssueComment, IssueText, Job, Nullable, Pull, RunConclusion, RunStatus};
 use crate::watch::github::{self, IssueItem};
@@ -1521,18 +1521,8 @@ fn close_out_owns_boxes(
         return Ok(false);
     }
     let interval = baseline.cadences.as_ref().map_or(0, |c| c.interval_secs);
-    let Some(merged) = baseline
-        .get(github::MERGED_ROW, id)
-        .unwrap_or_default()
-        .split_whitespace()
-        .filter_map(|entry| entry.split_once('@')?.1.parse::<u64>().ok())
-        .filter(|at| *at <= now && now - at < interval.saturating_mul(2))
-        .max()
-    else {
-        return Ok(false);
-    };
-    let fleet = lanes::read_fleet(fleet).map_err(|error| error.to_string())?;
-    let lane = match lanes::in_flight(&fleet, id) {
+    let snapshot = lanes::read_fleet(fleet).map_err(|error| error.to_string())?;
+    let lane = match lanes::in_flight(&snapshot, id) {
         Ok(lane) if lane.status == LaneStatus::Running => lane,
         Ok(_)
         | Err(crate::error::Error::Runtime(agent_runtime::Error::Refused {
@@ -1541,18 +1531,79 @@ fn close_out_owns_boxes(
         })) => return Ok(false),
         Err(error) => return Err(error.to_string()),
     };
-    let began = lane
+    let Some(began) = lane
         .session_since
         .as_deref()
         .or(lane.launched_at.as_deref())
-        .and_then(clock::epoch_secs);
-    if began.is_none_or(|at| at > merged) {
-        return Ok(false);
-    }
-    match if hosted::host_of(lane) == "local" {
-        hosted::left_locally(state_dir, lane)
+        .and_then(clock::epoch_secs)
+    else {
+        return Err("lane-attempt-time-unread".to_owned());
+    };
+    let as_pull = |key: state::DeliveryKey| match key.identity {
+        state::DeliveryIdentity::Pr { pr } => Some(state::BoxDelivery { repo: key.repo, pr }),
+        state::DeliveryIdentity::Commit { .. } => None,
+    };
+    let phase = crate::ops::cycle::phase_window(lane, &snapshot.fleet_log);
+    let held = snapshot
+        .intents
+        .iter()
+        .find(|intent| {
+            intent.open()
+                && intent.op == agent_runtime::intent::EffectOp::CloseResources
+                && intent.target == lane.item
+        })
+        .map(|intent| state::LaneMembers::of(fleet, intent))
+        .transpose()
+        .map_err(|error| error.to_string())?
+        .filter(|held| {
+            state::CloseKind::of(held.close.as_ref()) == state::CloseKind::Full
+                && held.close_attempt.as_ref().map_or_else(
+                    || held.lane_since == lane.session_since,
+                    |attempt| attempt.matches(lane, phase),
+                )
+        });
+    let bound = if let Some(held) = &held {
+        let key = held
+            .delivery_key(lane.repo.as_deref())?
+            .ok_or("held-delivery-unresolved")?;
+        let Some(pull) = as_pull(key) else {
+            return Ok(false);
+        };
+        Some(pull)
     } else {
-        hosted::record_left(&super::overseer::scripts_dir(project), lane)
+        crate::ops::cycle::current_cycle(lane, phase)
+            .and_then(|cycle| state::DeliveryKey::cycle(cycle, lane.repo.as_deref()))
+            .and_then(as_pull)
+            .or_else(|| {
+                let pending = lane.extra.get("pending_pr")?;
+                Some(state::BoxDelivery {
+                    repo: pending["repo"].as_str()?.to_ascii_lowercase(),
+                    pr: pending["pr"].as_u64()?,
+                })
+            })
+    };
+    let Some(merges) = baseline.get(github::MERGED_ROW, id) else {
+        return if held.is_some() {
+            Err("bound-merge-unread".to_owned())
+        } else {
+            Ok(false)
+        };
+    };
+    let Some((delivery, _)) = github::recent_close_out_merge(
+        merges,
+        bound.as_ref(),
+        began,
+        now,
+        interval.saturating_mul(2),
+    )?
+    else {
+        return Ok(false);
+    };
+    let proof = hosted::CloseOutProof::Named(&delivery);
+    match if hosted::host_of(lane) == "local" {
+        hosted::left_locally_for(project, state_dir, lane, proof)
+    } else {
+        hosted::record_left_for(&super::overseer::scripts_dir(project), lane, proof)
     } {
         hosted::Answer::Live(()) => Ok(true),
         hosted::Answer::Gone => Ok(false),
@@ -1865,15 +1916,15 @@ mod tests {
         use std::fs;
         const ID: &str = "KEN-1";
         const BEGAN: u64 = 1_790_000_000;
+        const ATTEMPT: &str = "launch-session:KEN-1:current";
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         let fleet = agent_runtime::record::fleet_path(root);
         let write = |path: &Path, value: &Value| fs::write(path, value.to_string()).unwrap();
-        write(
-            &fleet,
-            &json!({"lanes": [{"item": ID, "status": "running", "mail_root": root,
-            "launched_at": clock::iso_utc(BEGAN - 60), "session_since": clock::iso_utc(BEGAN)}]}),
-        );
+        let mut lanes = json!({"lanes": [{"item": ID, "status": "running", "mail_root": root,
+            "launched_at": clock::iso_utc(BEGAN - 60), "session_since": clock::iso_utc(BEGAN),
+            "launch_attempt": ATTEMPT}]});
+        write(&fleet, &lanes);
         let record = crate::state::item_path(root, ID);
         fs::create_dir_all(record.parent().unwrap()).unwrap();
         let checklist = json!({"description": "", "ticked": 0, "errors": [],
@@ -1884,13 +1935,27 @@ mod tests {
             "mail_secs": 20, "interval_secs": 60, "max_loops": 5}}))
         .unwrap();
         let live = json!({});
-        let done = json!({"closed_out_at": clock::iso_utc(BEGAN + 2)});
+        let done = json!({"closed_out_at": clock::iso_utc(BEGAN + 2),
+            "close_out_attempt": ATTEMPT, "close_out_delivery": {"repo": "owner/repo", "pr": 1}});
+        let with = |repo: &str, pr: u64, attempt: &str| {
+            json!({"closed_out_at": clock::iso_utc(BEGAN + 2),
+                "close_out_attempt": attempt, "close_out_delivery": {"repo": repo, "pr": pr}})
+        };
+        let other_pr = with("owner/repo", 2, ATTEMPT);
+        let other_repo = with("other/repo", 1, ATTEMPT);
+        let old_attempt = with("owner/repo", 1, "launch-session:KEN-1:previous");
+        let unnamed =
+            json!({"closed_out_at": clock::iso_utc(BEGAN + 2), "close_out_attempt": ATTEMPT});
         let missing = ("missing_evidence_boxes", json!([2]));
         let outside = ("outside_boxes", json!([{"checked": false}]));
         let malformed = ("errors", json!([{"box": 2}]));
         for (merge, now, record_body, refusal, expected) in [
             (1, 61, &live, None, Ok(true)),
             (1, 61, &done, None, Ok(false)),
+            (1, 61, &other_pr, None, Ok(true)),
+            (1, 61, &other_repo, None, Ok(true)),
+            (1, 61, &old_attempt, None, Ok(true)),
+            (1, 61, &unnamed, None, Ok(true)),
             (-1, 2, &live, None, Ok(false)),
             (1, 121, &live, None, Ok(false)),
             (1, 2, &Value::Null, None, Err(())),
@@ -1910,6 +1975,46 @@ mod tests {
             let actual = close_out_owns_boxes(Some(&reply), &fleet, &baseline, ID, root, root, now);
             assert_eq!(actual.map_err(|_| ()), expected);
         }
+        write(&record, &done);
+        let reply = checklist.to_string();
+        let check = |baseline: &Baseline| {
+            close_out_owns_boxes(Some(&reply), &fleet, baseline, ID, root, root, BEGAN + 20)
+        };
+        let competing = format!("owner/repo#1@{} other/repo#1@{}", BEGAN + 1, BEGAN + 10);
+        baseline.apply(lanes::set(github::MERGED_ROW, ID, competing));
+        assert_eq!(check(&baseline), Err("merge-key-ambiguous".to_owned()));
+
+        lanes["lanes"][0]["pending_pr"] = json!({"repo": "owner/repo", "pr": 1});
+        write(&fleet, &lanes);
+        assert_eq!(check(&baseline), Ok(false));
+        let stale = format!("owner/repo#1@{} other/repo#1@{}", BEGAN - 1, BEGAN + 10);
+        baseline.apply(lanes::set(github::MERGED_ROW, ID, stale));
+        assert_eq!(check(&baseline), Err("bound-merge-unread".to_owned()));
+        let unread = format!("owner/repo#1@{} other/repo#1", BEGAN + 1);
+        baseline.apply(lanes::set(github::MERGED_ROW, ID, unread));
+        assert_eq!(check(&baseline), Err("merge-time-unread".to_owned()));
+
+        lanes["lanes"][0]["pending_pr"] = json!({"repo": "other/repo", "pr": 1});
+        lanes["intents"] = json!([{
+            "id": "close-resources:KEN-1:hold", "target": ID, "op": "close-resources",
+            "created_at": clock::iso_utc(BEGAN + 1), "outcome": "unconfirmed",
+            "lane_since": clock::iso_utc(BEGAN), "close": {"ground": "exited"},
+            "held_delivery": {"proof": {"key": {"repo": "owner/repo", "kind": "pr", "pr": 1},
+                "phase": {"bound": "phase", "at": BEGAN}, "at": BEGAN + 1, "named": true}, "joins": []},
+        }]);
+        write(&fleet, &lanes);
+        let competing = format!("owner/repo#1@{} other/repo#1@{}", BEGAN + 1, BEGAN + 10);
+        baseline.apply(lanes::set(github::MERGED_ROW, ID, competing));
+        assert_eq!(check(&baseline), Ok(false));
+        let wrong = format!("other/repo#1@{}", BEGAN + 10);
+        baseline.apply(lanes::set(github::MERGED_ROW, ID, wrong));
+        assert_eq!(check(&baseline), Err("bound-merge-unread".to_owned()));
+        lanes["intents"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("held_delivery");
+        write(&fleet, &lanes);
+        assert_eq!(check(&baseline), Err("held-delivery-unresolved".to_owned()));
     }
 
     /// The bash pattern the tracker supplies as a release tag glob.

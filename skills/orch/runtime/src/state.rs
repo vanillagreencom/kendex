@@ -434,6 +434,13 @@ pub struct CloseBoxGap {
     pub comment_at_confirmation: String,
 }
 
+/// The held gap's tracker comment, posted only by the close that confirms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BoxGapComment {
+    pub(crate) item: String,
+    pub(crate) body: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxDelivery {
     pub repo: String,
@@ -1957,6 +1964,114 @@ pub struct CycleRow {
     pub notes: Vec<String>,
 }
 
+/// A PR number or commit has meaning only in its repository.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct DeliveryKey {
+    pub(crate) repo: String,
+    #[serde(flatten)]
+    pub(crate) identity: DeliveryIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub(crate) enum DeliveryIdentity {
+    Pr { pr: u64 },
+    Commit { commit: String },
+}
+
+impl DeliveryKey {
+    pub(crate) fn pull(repo: &str, pr: u64) -> Self {
+        Self {
+            repo: repo.to_ascii_lowercase(),
+            identity: DeliveryIdentity::Pr { pr },
+        }
+    }
+
+    pub(crate) fn commit(repo: &str, commit: &str) -> Option<Self> {
+        (commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())).then(|| Self {
+            repo: repo.to_ascii_lowercase(),
+            identity: DeliveryIdentity::Commit {
+                commit: commit.to_ascii_lowercase(),
+            },
+        })
+    }
+
+    pub(crate) fn cycle(cycle: &Value, bound_repo: Option<&str>) -> Option<Self> {
+        let repo = cycle["repo"].as_str().or(bound_repo)?.to_ascii_lowercase();
+        match (cycle["pr"].as_u64(), cycle["commit"].as_str()) {
+            (Some(pr), None) => Some(Self {
+                repo,
+                identity: DeliveryIdentity::Pr { pr },
+            }),
+            (None, Some(commit)) => Self::commit(&repo, commit),
+            (Some(_), Some(_)) | (None, None) => None,
+        }
+    }
+
+    pub(crate) fn request(&self) -> crate::ops::Delivery {
+        match &self.identity {
+            DeliveryIdentity::Pr { pr } => crate::ops::Delivery::Pr {
+                repo: Some(self.repo.clone()),
+                pr: *pr,
+            },
+            DeliveryIdentity::Commit { commit } => crate::ops::Delivery::Commit {
+                commit: commit.clone(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct DeliveryProof {
+    pub(crate) key: DeliveryKey,
+    pub(crate) phase: crate::ops::cycle::PhaseWindow,
+    pub(crate) at: Option<u64>,
+    /// Missing only when an older intent did not record its checklist mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) named: Option<bool>,
+}
+
+/// The admitted key and the joins that already existed when the close was
+/// locked. Later reads can complete the same delivery's evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldDelivery {
+    pub(crate) proof: DeliveryProof,
+    pub(crate) joins: Vec<(String, u64)>,
+    /// The admitted GitHub issue repositories, independent of delivery.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) issue_repos: BTreeMap<String, String>,
+}
+
+impl HeldDelivery {
+    pub(crate) fn confirmed(&self, joins_eligible: bool) -> Option<LoggedDelivery> {
+        let merged_at = self.proof.at?;
+        let carried_items = self
+            .joins
+            .iter()
+            .filter(|(_, at)| joins_eligible && *at <= merged_at)
+            .map(|(item, _)| item.clone())
+            .collect();
+        Some(LoggedDelivery {
+            key: self.proof.key.clone(),
+            phase: self.proof.phase,
+            merged_at,
+            carried_items,
+            issue_repos: self.issue_repos.clone(),
+        })
+    }
+}
+
+/// The confirmed cycle row's stable delivery identity and join membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoggedDelivery {
+    pub(crate) key: DeliveryKey,
+    pub(crate) phase: crate::ops::cycle::PhaseWindow,
+    pub(crate) merged_at: u64,
+    pub(crate) carried_items: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) issue_repos: BTreeMap<String, String>,
+}
+
 impl CycleRow {
     /// The fleet-log rows of the lines, stamped `at`.
     pub fn rows(&self, item: &str, at: &str) -> Vec<Value> {
@@ -2073,6 +2188,12 @@ pub struct LaneMembers {
     pub close: Option<CloseGround>,
     /// The attempt whose merge or exit authorized the close.
     pub(crate) close_attempt: Option<CloseAttempt>,
+    /// The delivery whose evidence and checklist work this close may finish.
+    pub(crate) held_delivery: Option<HeldDelivery>,
+    /// A fresh terminal verdict while the original teardown remains held.
+    pub(crate) close_completion: Option<TerminalVerdict>,
+    /// Checklist work must settle before the admitted effect may act.
+    pub(crate) checklist_pending: Option<bool>,
     /// Check unanswered asks under this intent before its stopped-mail recovery.
     pub mail_guard: Option<bool>,
     /// The merge cycle a close writes on its lane when it confirms.
@@ -2082,8 +2203,9 @@ pub struct LaneMembers {
     pub disposed: Option<LandingDisposal>,
     /// Missing checklist proof retained on a close and its confirmed row.
     pub box_gap: Option<CloseBoxGap>,
-    /// The named pull request associated with the saved checklist gap,
-    /// including when the check was disposed, or checked clear.
+    pub(crate) box_gap_comment: Option<BoxGapComment>,
+    /// The exact pull request admitted for the saved checklist check. This
+    /// key survives a readable result, a disposal or an unavailable check.
     pub box_check_delivery: Option<BoxDelivery>,
     /// The lane status an outcome read when the lane had moved under its
     /// intent.
@@ -2091,6 +2213,56 @@ pub struct LaneMembers {
 }
 
 impl LaneMembers {
+    /// Recover only compatible keys already held by the intent. Failure to
+    /// recover a known named delivery must block its operational replay.
+    pub(crate) fn delivery_key(
+        &self,
+        bound_repo: Option<&str>,
+    ) -> std::result::Result<Option<DeliveryKey>, &'static str> {
+        if let Some(held) = &self.held_delivery {
+            return Ok(Some(held.proof.key.clone()));
+        }
+        let checked = self
+            .box_check_delivery
+            .as_ref()
+            .map(|pull| DeliveryKey::pull(&pull.repo, pull.pr));
+        let proved = self
+            .close_attempt
+            .as_ref()
+            .and_then(CloseAttempt::proven_delivery)
+            .and_then(|delivery| match delivery {
+                crate::ops::Delivery::Pr { repo, pr } => {
+                    Some(DeliveryKey::pull(repo.as_deref()?, *pr))
+                }
+                crate::ops::Delivery::Commit { commit } => DeliveryKey::commit(bound_repo?, commit),
+            });
+        let mut candidates = checked.iter().chain(proved.iter());
+        let exact = candidates.next();
+        if candidates.any(|candidate| Some(candidate) != exact) {
+            return Err("held-delivery-conflict");
+        }
+        if let Some(cycle) = &self.cycle {
+            let Some(key) = DeliveryKey::cycle(
+                &cycle.cycle,
+                exact.map(|key| key.repo.as_str()).or(bound_repo),
+            ) else {
+                return Err("held-delivery-unresolved");
+            };
+            if exact.is_some_and(|expected| *expected != key) {
+                return Err("held-delivery-conflict");
+            }
+            return Ok(Some(key));
+        }
+        if exact.is_none()
+            && (self.box_gap.is_some()
+                || self.disposed.as_ref().is_some_and(|d| d.of.record())
+                || self.close.as_ref().is_some_and(CloseGround::merged))
+        {
+            return Err("held-delivery-unresolved");
+        }
+        Ok(exact.cloned())
+    }
+
     /// The lane members `intent` records. A member that is not its type
     /// refuses `record-shape` naming it.
     pub fn of(path: &Path, intent: &Intent) -> Result<LaneMembers> {
@@ -2101,11 +2273,19 @@ impl LaneMembers {
             exclude_account: field(path, row, "exclude_account")?,
             close: field(path, row, "close")?,
             close_attempt: field(path, row, "close_attempt")?,
+            held_delivery: field(path, row, "held_delivery")?,
+            close_completion: field(path, row, "close_completion")?,
+            checklist_pending: field(path, row, "checklist_pending")?,
             mail_guard: field(path, row, "close_mail_guard")?,
             cycle: field(path, row, "cycle")?,
             disposed: field(path, row, "disposed")?,
             box_gap: field(path, row, "box_gap")?,
-            box_check_delivery: field(path, row, "box_check_delivery")?,
+            box_gap_comment: field(path, row, "box_gap_comment")?,
+            box_check_delivery: field(path, row, "box_check_delivery")?.or(field(
+                path,
+                row,
+                "box_gap_delivery",
+            )?),
             observed_status: field(path, row, "observed_status")?,
         })
     }
@@ -2120,10 +2300,14 @@ impl LaneMembers {
         put(row, "exclude_account", self.exclude_account.as_ref())?;
         put(row, "close", self.close.as_ref())?;
         put(row, "close_attempt", self.close_attempt.as_ref())?;
+        put(row, "held_delivery", self.held_delivery.as_ref())?;
+        put(row, "close_completion", self.close_completion.as_ref())?;
+        put(row, "checklist_pending", self.checklist_pending.as_ref())?;
         put(row, "close_mail_guard", self.mail_guard.as_ref())?;
         put(row, "cycle", self.cycle.as_ref())?;
         put(row, "disposed", self.disposed.as_ref())?;
         put(row, "box_gap", self.box_gap.as_ref())?;
+        put(row, "box_gap_comment", self.box_gap_comment.as_ref())?;
         put(row, "box_check_delivery", self.box_check_delivery.as_ref())?;
         put(row, "observed_status", self.observed_status.as_ref())
     }
@@ -2153,6 +2337,7 @@ enum CloseAuthorization {
         implicit: bool,
     },
     LegacyExit,
+    Independent,
 }
 
 impl CloseAttempt {
@@ -2179,6 +2364,7 @@ impl CloseAttempt {
 
     pub(crate) fn merged(
         lane: &Lane,
+        phase: Option<crate::ops::cycle::PhaseWindow>,
         delivery: crate::ops::Delivery,
         recovering: bool,
         implicit: bool,
@@ -2188,7 +2374,7 @@ impl CloseAttempt {
             CloseAuthorization::Merge {
                 recovering,
                 original_delivery: recovering
-                    .then(|| crate::watch::github::recovery_recorded(lane))
+                    .then(|| crate::watch::github::recovery_recorded(lane, phase))
                     .flatten(),
                 delivery,
                 implicit,
@@ -2200,7 +2386,15 @@ impl CloseAttempt {
         Self::observe(lane, CloseAuthorization::LegacyExit)
     }
 
-    pub(crate) fn matches(&self, lane: &Lane) -> bool {
+    pub(crate) fn independent(lane: &Lane) -> Self {
+        Self::observe(lane, CloseAuthorization::Independent)
+    }
+
+    pub(crate) fn matches(
+        &self,
+        lane: &Lane,
+        phase: Option<crate::ops::cycle::PhaseWindow>,
+    ) -> bool {
         !crate::ops::lane_moved(lane, &self.keys)
             && self.keys.keys == agent_runtime::intent::launch_obligations(lane.launch.as_ref())
             && self.status == lane.status
@@ -2217,40 +2411,43 @@ impl CloseAttempt {
                     implicit,
                 } => {
                     (!implicit
-                        || crate::ops::Delivery::from_cycle(lane).is_some_and(|recorded| {
-                            recorded.with_repo(lane.repo.as_deref()) == *delivery
-                        }))
+                        || crate::ops::cycle::current_cycle(lane, phase)
+                            .and_then(crate::ops::Delivery::from_cycle_value)
+                            .is_some_and(|recorded| {
+                                recorded.with_repo(lane.repo.as_deref()) == *delivery
+                            }))
                         && (!recovering
                             || (self.launch_attempt.is_some()
                                 && *original_delivery
-                                    == crate::watch::github::recovery_recorded(lane)))
+                                    == crate::watch::github::recovery_recorded(lane, phase)))
                 }
                 CloseAuthorization::LegacyExit => !lane.extra.contains_key(LAUNCH_ATTEMPT),
+                CloseAuthorization::Independent => true,
             }
     }
 
     pub(crate) fn merge_recovery(&self) -> Option<bool> {
         match self.authorization {
             CloseAuthorization::Merge { recovering, .. } => Some(recovering),
-            CloseAuthorization::LegacyExit => None,
+            CloseAuthorization::LegacyExit | CloseAuthorization::Independent => None,
         }
-    }
-
-    pub(crate) fn recorded_merge(&self) -> bool {
-        matches!(
-            self.authorization,
-            CloseAuthorization::Merge {
-                implicit: true,
-                recovering: false,
-                ..
-            }
-        )
     }
 
     pub(crate) fn proven_delivery(&self) -> Option<&crate::ops::Delivery> {
         match &self.authorization {
             CloseAuthorization::Merge { delivery, .. } => Some(delivery),
-            CloseAuthorization::LegacyExit => None,
+            CloseAuthorization::LegacyExit | CloseAuthorization::Independent => None,
+        }
+    }
+
+    pub(crate) fn tokenless_exit(&self) -> bool {
+        self.authorization == CloseAuthorization::LegacyExit
+    }
+
+    pub(crate) fn named_delivery(&self) -> Option<bool> {
+        match self.authorization {
+            CloseAuthorization::Merge { implicit, .. } => Some(!implicit),
+            CloseAuthorization::LegacyExit | CloseAuthorization::Independent => None,
         }
     }
 }

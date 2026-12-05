@@ -28,6 +28,7 @@ use crate::error::{Error, Result};
 use crate::settings::Settings;
 use crate::state::{self, CycleRow, FleetState, Lane};
 use crate::verify::ci_proof;
+use crate::watch::github;
 use crate::watch::hosted::{self, Answer as HostAnswer};
 use crate::watch::report::{CYCLE_TARGETS, cycle_target, repeat_threshold};
 
@@ -62,6 +63,164 @@ fn interval(value: &Value) -> Value {
     }
 }
 
+/// A legacy full close or prior landing is an exclusive lower bound. A
+/// bound phase starts at its own timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "bound", content = "at")]
+pub(crate) enum PhaseWindow {
+    Phase(u64),
+    AfterClose(u64),
+    AfterPriorLanding(u64),
+    Unread,
+}
+
+impl PhaseWindow {
+    pub(crate) fn contains(self, at: u64) -> bool {
+        match self {
+            Self::Phase(start) => at >= start,
+            Self::AfterClose(end) | Self::AfterPriorLanding(end) => at > end,
+            Self::Unread => false,
+        }
+    }
+
+    pub(crate) fn since(self) -> u64 {
+        match self {
+            Self::Phase(start) => start,
+            Self::AfterClose(end) | Self::AfterPriorLanding(end) => end.saturating_add(1),
+            Self::Unread => 0,
+        }
+    }
+
+    pub(crate) fn needs_attempt_proof(self) -> bool {
+        matches!(self, Self::AfterPriorLanding(_))
+    }
+}
+
+pub(crate) fn parked_pull_wait(lane: &Lane) -> bool {
+    lane.status == crate::state::LaneStatus::Parked
+        && crate::watch::github::terminal_wait(lane)
+            .is_some_and(|wait| wait["pr"].is_u64() || wait["until_pr"].is_u64())
+}
+
+pub(crate) fn close_boundary(row: &Value) -> Option<(&str, u64)> {
+    (row["kind"] == "close"
+        && row["disposition"] != "no-landing"
+        && !row["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("cloud lane closed;")))
+    .then(|| {
+        Some((
+            row["item"].as_str()?,
+            clock::epoch_secs(row["at"].as_str()?)?,
+        ))
+    })
+    .flatten()
+}
+
+pub(crate) fn merged_stamp(cycle: &Value) -> Option<u64> {
+    clock::epoch_secs(cycle.pointer("/stamps/merged")?.as_str()?)
+}
+
+pub(crate) fn phase_window(lane: &Lane, log: &[Value]) -> Option<PhaseWindow> {
+    if let Some(since) = lane.extra.get(state::PHASE_SINCE) {
+        return clock::epoch_secs(since.as_str()?).map(PhaseWindow::Phase);
+    }
+    if let Some(previous) = log
+        .iter()
+        .filter_map(close_boundary)
+        .filter_map(|(item, at)| (item == lane.item).then_some(at))
+        .max()
+    {
+        return Some(PhaseWindow::AfterClose(previous));
+    }
+    let launch = lane.launched_at.as_deref().and_then(clock::epoch_secs);
+    let attempt = lane.session_since.as_deref().and_then(clock::epoch_secs);
+    if let Some(prior) = lane
+        .extra
+        .get("cycle")
+        .and_then(merged_stamp)
+        .filter(|prior| attempt.is_some_and(|start| *prior < start))
+    {
+        return Some(PhaseWindow::AfterPriorLanding(prior));
+    }
+    match (launch, attempt) {
+        (Some(launch), None) => Some(PhaseWindow::Phase(launch)),
+        (Some(launch), Some(attempt)) if launch == attempt => Some(PhaseWindow::Phase(launch)),
+        (Some(_), Some(_)) | (None, _) => None,
+    }
+}
+
+/// Read the display and delivery views independently. An unmarked legacy
+/// cycle is not current if its landing cannot be placed inside the phase.
+pub(crate) fn current_cycle(lane: &Lane, phase: Option<PhaseWindow>) -> Option<&Value> {
+    let cycle = lane.extra.get("cycle")?;
+    if cycle["delivery_historical"] == true {
+        return None;
+    }
+    if let Some(bound) = cycle.get("delivery_phase") {
+        let bound = serde_json::from_value::<PhaseWindow>(bound.clone()).ok()?;
+        return (Some(bound) == phase).then_some(cycle);
+    }
+    let at = merged_stamp(cycle)?;
+    let current = match phase {
+        Some(phase) => !phase.needs_attempt_proof() && phase.contains(at),
+        None if !lane.extra.contains_key(state::PHASE_SINCE) => lane
+            .session_since
+            .as_deref()
+            .and_then(clock::epoch_secs)
+            .is_some_and(|attempt| at >= attempt),
+        None => false,
+    };
+    current.then_some(cycle)
+}
+
+pub(crate) struct TerminalLanding {
+    pub(crate) repo: String,
+    pub(crate) pr: u64,
+    pub(crate) at: u64,
+}
+
+/// The manual close and the tracker watch use the same repository scope.
+/// The caller's inventory remains the fallback for an unbound lane.
+pub(crate) fn terminal_landing(
+    gh: &crate::verify::Gh<'_>,
+    lane: &Lane,
+    repos: &[String],
+    effective_repo: Option<&str>,
+    phase: PhaseWindow,
+    exact: Option<(&str, u64)>,
+    reads: github::TerminalMergeSource<'_>,
+) -> Result<Option<TerminalLanding>> {
+    let wait_repo = github::terminal_wait(lane).and_then(|wait| wait["repo"].as_str());
+    let bound = wait_repo
+        .or(effective_repo)
+        .or(lane.repo.as_deref())
+        .filter(|repo| !repo.is_empty())
+        .map(|repo| [repo.to_ascii_lowercase()]);
+    let scoped = bound.as_ref().map_or(repos, |bound| bound.as_slice());
+    let evidence =
+        github::terminal_merge_evidence(gh, lane, scoped, Some(phase.since()), None, exact, reads)?;
+    if exact.is_some() {
+        return Ok(evidence.exact.map(|hit| TerminalLanding {
+            repo: hit.repo,
+            pr: hit.number,
+            at: hit.at,
+        }));
+    }
+    if evidence.replacement == github::TerminalReplacement::Unresolved {
+        return Err(refused("replacement-unresolved", &[("item", &lane.item)]));
+    }
+    match evidence.rows.as_slice() {
+        [] => Ok(None),
+        [(repo, pr, at)] => Ok(Some(TerminalLanding {
+            repo: repo.clone(),
+            pr: *pr,
+            at: *at,
+        })),
+        _ => Err(refused("multiple-owned-merges", &[("item", &lane.item)])),
+    }
+}
+
 /// The record a close writes for `delivery`, with the lines it prints, or the
 /// refusal, which holds the close until a disposal gives the record up.
 pub fn recorded(
@@ -87,11 +246,12 @@ pub fn record(
 ) -> Result<CycleRow> {
     let item = lane.item.as_str();
     let (tier, tier_note) = launch_tier(lane);
+    let checkout = settings.roots.project.clone();
     let repo = match delivery {
         Delivery::Pr { repo: Some(r), .. } => Some(r.clone()),
-        Delivery::Pr { repo: None, .. } | Delivery::Commit { .. } => lane.repo.clone(),
+        Delivery::Pr { repo: None, .. } => lane.repo.clone(),
+        Delivery::Commit { .. } => crate::repo::of_lane(lane.repo.as_deref(), &checkout).ok(),
     };
-    let checkout = settings.roots.project.clone();
     let state = item_state(settings, fleet, lane, pr_of(delivery));
     let (rounds, stages, mut notes) = match &state {
         Ok(Some(doc)) => (
@@ -190,12 +350,9 @@ pub fn record(
         },
         base,
     );
-    // The pull request's number names it only beside its repository, which
-    // may be a connected one rather than the lane's.
-    if let (Delivery::Pr { .. }, Some(repo), Some(fields)) =
-        (delivery, &repo, cycle.as_object_mut())
-    {
-        fields.insert("repo".to_owned(), Value::from(repo.clone()));
+    // Both kinds of delivery carry the repository whose landing was read.
+    if let (Some(repo), Some(fields)) = (repo, cycle.as_object_mut()) {
+        fields.insert("repo".to_owned(), Value::from(repo));
     }
     let line = line_of(item, &cycle);
     let mut lines = vec![line];
@@ -811,11 +968,7 @@ fn push_time(
     commit: &str,
     now: u64,
 ) -> std::result::Result<String, &'static str> {
-    let repo = match repo {
-        Some(repo) => repo.to_owned(),
-        None => crate::repo::of(&crate::repo::resolver(checkout), checkout)
-            .map_err(|_| "repo-unresolved")?,
-    };
+    let repo = repo.ok_or("repo-unresolved")?;
     let resolver =
         crate::watch::overseer::scripts_dir(&settings.roots.project).join("resolve-base-branch");
     let checkout_arg = checkout.display().to_string();

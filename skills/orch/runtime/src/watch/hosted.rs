@@ -1898,7 +1898,9 @@ pub enum Closed {
 /// duty read for this launch.
 fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
     let mut request = serde_json::json!({"op": "close-lane", "item": lane.item});
-    if reason == KEEP_REASON {
+    if reason == "held-terminal" {
+        request["mode"] = Value::from("if-terminal");
+    } else if reason == KEEP_REASON {
         request["mode"] = Value::from("keep-sandbox");
     }
     if reason == PARK_REASON
@@ -1917,6 +1919,14 @@ fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
         request["require_merge"] = Value::Bool(true);
     }
     request
+}
+
+fn held_full_close(pass: &Pass, lane: &Lane) -> Option<state::LaneMembers> {
+    let intent = pass.fleet.intents.iter().find(|intent| {
+        intent.op == EffectOp::CloseResources && intent.target == lane.item && intent.open()
+    })?;
+    let members = state::LaneMembers::of(pass.fleet_path, intent).ok()?;
+    (state::CloseKind::of(members.close.as_ref()) == state::CloseKind::Full).then_some(members)
 }
 
 /// The reason the watch asks a close that keeps the sandbox.
@@ -3233,10 +3243,18 @@ fn closed_out_this_attempt(stamp: u64, lane: &Lane) -> bool {
 pub(crate) enum CloseOutProof<'a> {
     Named(&'a state::BoxDelivery),
     Unnamed,
-    Replacement(&'a state::BoxDelivery),
 }
 
 pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<'_>) -> Answer<()> {
+    record_left_for_with(scripts, lane, proof, |_| ())
+}
+
+fn record_left_for_with<T>(
+    scripts: &Path,
+    lane: &Lane,
+    proof: CloseOutProof<'_>,
+    live: impl FnOnce(PathBuf) -> T,
+) -> Answer<T> {
     let root = match file_root(lane) {
         Ok(root) => root,
         Err(answer) => return answer,
@@ -3254,7 +3272,7 @@ pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<
         match fetch(place) {
             Answer::Live(text) => match close_out_stamp(place, &text, lane, proof) {
                 Answer::Gone => stamped_live = true,
-                Answer::Live(()) => return Answer::Live(()),
+                Answer::Live(()) => return Answer::Live(live(place.clone())),
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
             },
             Answer::Gone => {}
@@ -3276,17 +3294,38 @@ pub(crate) fn record_left_for(scripts: &Path, lane: &Lane, proof: CloseOutProof<
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         }
     }
-    if configured.is_none() && matches!(proof, CloseOutProof::Named(_) | CloseOutProof::Unnamed) {
+    if configured.is_none() && matches!(proof, CloseOutProof::Unnamed) {
         // The linked Git file and the live state can both be absent in a
         // standing directory. The provider reports a missing path through
         // cat; reading an existing directory can also refuse.
-        return match fetch(Path::new(root)) {
+        return match root_absence(scripts, lane, root) {
             Answer::Gone => Answer::Gone,
-            Answer::Live(_) => Answer::Live(()),
+            Answer::Live(()) => Answer::Live(live(state::item_path(dir, &lane.item))),
             Answer::Unreadable { cause } => Answer::Unreadable { cause },
         };
     }
-    Answer::Live(())
+    Answer::Live(live(state::item_path(dir, &lane.item)))
+}
+
+fn root_absence(scripts: &Path, lane: &Lane, root: &str) -> Answer<()> {
+    match fetch(scripts, host_of(lane), &lane.item, root) {
+        Answer::Gone => Answer::Gone,
+        Answer::Live(_) => Answer::Live(()),
+        Answer::Unreadable { cause } => Answer::Unreadable { cause },
+    }
+}
+
+/// The recorded worktree's absence is an independent exit ground.
+pub(crate) fn worktree_absence(scripts: &Path, lane: &Lane) -> Answer<()> {
+    let root = match file_root(lane) {
+        Ok(root) => root,
+        Err(answer) => return answer,
+    };
+    match configured_state_dir(scripts, lane, root) {
+        Ok(Some(_)) => Answer::Live(()),
+        Err(cause) => Answer::Unreadable { cause },
+        Ok(None) => root_absence(scripts, lane, root),
+    }
 }
 
 /// The local teardown proof. A confined lane stamps its live state. An
@@ -3302,8 +3341,8 @@ pub(crate) fn left_locally_for(
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return match proof {
-                CloseOutProof::Named(_) | CloseOutProof::Unnamed => Answer::Gone,
-                CloseOutProof::Replacement(_) => Answer::Live(()),
+                CloseOutProof::Unnamed => Answer::Gone,
+                CloseOutProof::Named(_) => Answer::Live(()),
             };
         }
         Err(e) => {
@@ -3373,11 +3412,8 @@ fn close_out_stamp(path: &Path, text: &str, lane: &Lane, proof: CloseOutProof<'_
         _ => false,
     };
     let delivery_matches = match (proof, stamp.close_out_delivery.as_ref()) {
-        (CloseOutProof::Replacement(expected) | CloseOutProof::Named(expected), Some(found)) => {
-            found.same_pull(expected)
-        }
-        (CloseOutProof::Replacement(_) | CloseOutProof::Named(_), None)
-        | (CloseOutProof::Unnamed, Some(_)) => false,
+        (CloseOutProof::Named(expected), Some(found)) => found.same_pull(expected),
+        (CloseOutProof::Named(_), None) | (CloseOutProof::Unnamed, Some(_)) => false,
         (CloseOutProof::Unnamed, None) => true,
     };
     if bound && delivery_matches {
@@ -3840,6 +3876,28 @@ pub(super) fn work_left(
     }
 }
 
+fn named_work_left(
+    lane: &Lane,
+    pass: &Pass,
+    caps: &Capabilities,
+    pull: &state::BoxDelivery,
+) -> Option<Answer<Option<PathBuf>>> {
+    let proof = CloseOutProof::Named(pull);
+    if host_of(lane) == "local" {
+        Some(
+            match left_locally_for(pass.hosted.project, pass.state_dir, lane, proof) {
+                Answer::Live(()) => Answer::Live(None),
+                Answer::Gone => Answer::Gone,
+                Answer::Unreadable { cause } => Answer::Unreadable { cause },
+            },
+        )
+    } else if caps.files == Files::Verb {
+        Some(record_left_for_with(pass.scripts, lane, proof, Some))
+    } else {
+        None
+    }
+}
+
 /// The finished close at a lane's
 /// `lane-exited`, `lane-idle` or `lane-left` line: a lane whose item the GitHub duty read
 /// merged and whose work left nothing behind ([`left_locally`] on this
@@ -3883,16 +3941,34 @@ pub fn close_finished(
             format!("{row}|{marker}{key}"),
         ));
     };
-    let merge = finished_merge(pass.baseline, lane);
-    if matches!(merge, FinishedMerge::Undated) {
+    let held = held_full_close(pass, lane);
+    let merge = if held.is_none() {
+        finished_merge(pass.baseline, lane)
+    } else {
+        FinishedMerge::None
+    };
+    let reason = if let Some(held) = held {
+        if held.close_completion.is_some()
+            || matches!(held.close, Some(state::CloseGround::Terminal { .. }))
+        {
+            "held-terminal"
+        } else {
+            "held"
+        }
+    } else if matches!(merge, FinishedMerge::Undated) {
         defer(out, told);
         return None;
-    }
-    let Ok(caps) = hosts.of(lane) else {
-        return None;
-    };
-    let reason = if matches!(merge, FinishedMerge::Eligible { .. }) {
-        let left = work_left(lane, pass, &caps)?;
+    } else if let FinishedMerge::Eligible { repo, pr } = merge {
+        let caps = hosts.of(lane).ok()?;
+        let left = if row == "lane-exited" && !lane.extra.contains_key(state::LAUNCH_ATTEMPT) {
+            work_left(lane, pass, &caps)
+        } else {
+            let pull = state::BoxDelivery {
+                repo: repo.to_owned(),
+                pr,
+            };
+            named_work_left(lane, pass, &caps, &pull)
+        }?;
         match left {
             Answer::Live(Some(path)) if matches!(row, "lane-idle" | "lane-exited") => {
                 if !told {
@@ -3917,7 +3993,10 @@ pub fn close_finished(
                 defer(out, true);
                 return None;
             }
-            Answer::Live(_) => return None,
+            Answer::Live(_) => {
+                defer(out, told);
+                return None;
+            }
             Answer::Gone => {}
             Answer::Unreadable { cause } => {
                 let cause = format!("worktree-read-failed item={} cause={cause}", lane.item);
@@ -3927,7 +4006,7 @@ pub fn close_finished(
             }
         }
         "finished"
-    } else if row == "lane-exited" && caps.status == Status::Verb {
+    } else if row == "lane-exited" && hosts.of(lane).ok()?.status == Status::Verb {
         KEEP_REASON
     } else {
         if pass.baseline.get(CLOSE_PENDING_ROW, &name).is_some() {
@@ -3935,7 +4014,7 @@ pub fn close_finished(
         }
         return None;
     };
-    if reason == "finished" && tracker_held(pass, lane) {
+    if matches!(reason, "finished" | "held-terminal") && tracker_held(pass, lane) {
         defer(out, told);
         return None;
     }
@@ -3957,10 +4036,12 @@ pub fn close_finished(
 /// work left nothing behind, and closed through [`close_finished`] where it
 /// did, since the screen of a lane whose work is over proves nothing.
 pub fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
-    if !matches!(
-        finished_merge(pass.baseline, lane),
-        FinishedMerge::Eligible { .. }
-    ) {
+    if held_full_close(pass, lane).is_none()
+        && !matches!(
+            finished_merge(pass.baseline, lane),
+            FinishedMerge::Eligible { .. }
+        )
+    {
         return;
     }
     let name = lane_name(lane);

@@ -3232,6 +3232,79 @@ fn retention_keeps_an_open_intents_files_and_archives_every_unit_that_leaves() {
     );
 }
 
+#[test]
+fn retention_keeps_the_previous_close_needed_by_a_recent_delivery() {
+    let world = World::new();
+    let clock = FakeClock::new();
+    let wall = clock.wall_secs();
+    let day = 86_400;
+    let at = |epoch| clock::iso_utc(epoch);
+    let close =
+        |epoch, text| json!({"kind": "close", "item": "KEN-7", "at": at(epoch), "text": text});
+    let earlier = close(wall - 10 * day, "earlier phase ended");
+    let predecessor = close(wall - 8 * day, "delivery phase predecessor");
+    let later = close(wall - 2 * day, "later close without a merge");
+    let delivery = json!({
+        "kind": "cycle", "item": "KEN-7", "at": at(wall - 3 * day), "text": "delivered",
+        "delivery": {"key": {"repo": "owner/repo", "kind": "pr", "pr": 7},
+            "phase": {"bound": "after-close", "at": wall - 8 * day},
+            "merged_at": wall - 3 * day, "carried_items": ["KEN-8"]}
+    });
+    world.write_fleet(&json!({
+        "issue_id": "oversee",
+        "lanes": [{"item": "KEN-7", "status": "done", "session_since": at(wall - 2 * day)}],
+        "fleet_log": [&earlier, &predecessor, &delivery, &later]
+    }));
+    git_checkout(world.path());
+    let archive = tempfile::tempdir().unwrap();
+    let settings = world.settings_with(&[
+        ("ORCH_RECORD_RETENTION_DAYS".to_owned(), "1".to_owned()),
+        (
+            "ORCH_ARCHIVE_ROOT".to_owned(),
+            archive.path().display().to_string(),
+        ),
+    ]);
+    let mut duty = retention::body(retention::Context {
+        locking: Locking::FLOCK,
+        fleet: world.fleet_path(),
+        paths: world.paths(),
+        settings,
+    });
+    let mut baseline = Baseline::default();
+    let mut prune = |now| {
+        let produced = pass(Duty::Retention, &mut duty, &mut baseline, &clock, now).unwrap();
+        assert!(produced.failed.is_none(), "{produced:?}");
+    };
+    prune(wall);
+    assert_eq!(world.fleet()["fleet_log"], json!([&predecessor, &delivery]));
+    let archive = std::fs::read_dir(
+        archive
+            .path()
+            .join(world.path().file_name().unwrap())
+            .join("oversee"),
+    )
+    .unwrap()
+    .map(|entry| entry.unwrap().path())
+    .find(|path| path.extension().is_some_and(|ext| ext == "tgz"))
+    .unwrap();
+    let records = archived(&archive)
+        .into_iter()
+        .find(|p| p.ends_with("/records.json"))
+        .unwrap();
+    let out = program("tar")
+        .arg("-xOzf")
+        .arg(&archive)
+        .arg(records)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let archived: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(archived["fleet_log"], json!([earlier, later]));
+
+    prune(wall + 5 * day);
+    assert_eq!(world.fleet()["fleet_log"], json!([]));
+}
+
 /// A pane can write its receipt after its intent was closed by hand, and
 /// the watch would read that live pane as a stray once the receipt left. A
 /// launch closed ten days ago, its request as old and its receipt written a
@@ -3944,12 +4017,12 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     std::fs::write(&summary, format!("{written_summary}\n")).unwrap();
     let night = epoch("2026-10-01T09:00:00Z");
     let morning = epoch("2026-10-01T14:00:00Z");
-    let night_report = report::write(&ctx, night, &summary, false).unwrap();
+    let night_report = report::write(&ctx, night, &summary, false, || Ok(())).unwrap();
     assert!(night_report["notice_id"].is_null(), "{night_report}");
     // The same quiet report again under its standing name refuses, never
     // overwritten.
     assert_eq!(
-        report::write(&ctx, night, &summary, false)
+        report::write(&ctx, night, &summary, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![("cause".to_owned(), "report-exists".to_owned())]
@@ -3983,7 +4056,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         rendered(&produced)[0],
         "EVENT report-due reason=minutes since=2026-10-01T06:00:00Z"
     );
-    let sent = report::write(&ctx, morning, &summary, false).unwrap();
+    let sent = report::write(&ctx, morning, &summary, false, || Ok(())).unwrap();
     assert!(sent["notice_id"].as_str().is_some(), "{sent}");
     let events = mail.events(world.path()).unwrap();
     let notice = events
@@ -4009,7 +4082,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         !attempt.exists(),
         "a delivered report keeps no attempt record"
     );
-    let retry = report::write(&ctx, morning, &summary, false).unwrap_err();
+    let retry = report::write(&ctx, morning, &summary, false, || Ok(())).unwrap_err();
     assert_eq!(
         retry.fields(),
         vec![("cause".to_owned(), "report-exists".to_owned())]
@@ -4023,7 +4096,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         2
     );
     std::fs::write(&summary, "Different summary.").unwrap();
-    assert!(report::write(&ctx, morning, &summary, false).is_err());
+    assert!(report::write(&ctx, morning, &summary, false, || Ok(())).is_err());
     assert_eq!(
         std::fs::read_to_string(sent["path"].as_str().unwrap()).unwrap(),
         body
@@ -4033,13 +4106,13 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     let empty = world.path().join("empty.txt");
     std::fs::write(&empty, "\n\n").unwrap();
     assert_eq!(
-        report::write(&ctx, later, &empty, false)
+        report::write(&ctx, later, &empty, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![("cause".to_owned(), "summary-empty".to_owned())]
     );
     let missing = world.path().join("missing.txt");
-    let fields = report::write(&ctx, later, &missing, false)
+    let fields = report::write(&ctx, later, &missing, false, || Ok(()))
         .unwrap_err()
         .fields();
     assert_eq!(
@@ -4094,7 +4167,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     .unwrap();
     let sent_before = mail.events(world.path()).unwrap().len();
     assert_eq!(
-        report::write(&ctx, named, &summary, false)
+        report::write(&ctx, named, &summary, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![
@@ -4107,12 +4180,12 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert!(!dir.join("10-01-14-03.notice.json").exists());
     assert_eq!(mail.events(world.path()).unwrap().len(), sent_before);
     std::fs::write(&summary, format!("Waiting on you: {open}.\n")).unwrap();
-    report::write(&ctx, named, &summary, false).unwrap();
+    report::write(&ctx, named, &summary, false, || Ok(())).unwrap();
     // ORCH_REPORT=off silences due alone. A handover still has a file and caption.
     let mut off = world.report_context();
     set_report(&mut off, report::ENABLED_KEY, "off");
     std::fs::write(&summary, "The overseer hands over.\n\n\n").unwrap();
-    let handed = report::write(&off, later, &summary, true).unwrap();
+    let handed = report::write(&off, later, &summary, true, || Ok(())).unwrap();
     assert!(
         handed["path"]
             .as_str()
@@ -4143,7 +4216,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         .count();
     std::fs::write(world.fleet_path(), "{\"lanes\": [").unwrap();
     std::fs::write(&summary, "Nothing to render.").unwrap();
-    assert!(report::write(&ctx, morning + 240, &summary, false).is_err());
+    assert!(report::write(&ctx, morning + 240, &summary, false, || Ok(())).is_err());
     let dir = &ctx.settings.store.progress_report_dir;
     assert!(!dir.join("10-01-14-04.notice.json").exists());
     assert!(!dir.join("10-01-14-04.md").exists());
@@ -4474,6 +4547,7 @@ fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (Stri
         .env("PATH", tool_path(&[bin.as_path(), world.path()]))
         .env("HOME", world.path().join("home"))
         .env("GH_TOKEN", "revoked")
+        .env("GH_BOT_TOKEN", "good")
         .env("LINEAR_TEAM", "kendex")
         .env("COMMUNICATION_TECHNICAL", "on")
         .env("OVERSEE_WATCH_TRACKER", tracker)
@@ -4482,7 +4556,6 @@ fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (Stri
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(!world.path().join("token-gh.calls").exists());
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     (
         reply["result"]["body"].as_str().unwrap().to_owned(),
@@ -4687,6 +4760,13 @@ fn report_count_failures_keep_all_rows_and_explain_each_cause() {
     ] {
         world.plant("linear.json", &json!({"issues list":read}));
         let (body, diagnostics) = render_read(&world, &linear, &[]);
+        assert!(
+            body.contains(
+                "- Fleet items landed: The saved fleet or GitHub deliveries could not be read."
+            ),
+            "{body}"
+        );
+        assert!(body.contains("## Headroom remaining"), "{body}");
         for (name, old_key) in [
             ("opened", "created"),
             ("marked done", "verified"),
@@ -4850,7 +4930,7 @@ fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
         ctx.settings.lane_mail_cli = world.real_report_mail();
         for technical in ["off", "on"] {
             set_report(&mut ctx, "COMMUNICATION_TECHNICAL", technical);
-            let body = report::render(&ctx, now).unwrap();
+            let body = report::render(&ctx, now, || Ok(())).unwrap();
             assert_eq!(
                 body.split_once("## Headroom remaining\n\n")
                     .unwrap()
@@ -4903,11 +4983,11 @@ fn report_notice_reads_its_attachment_after_a_lost_reply_and_retries_a_refused_s
         let summary = world.path().join("summary.txt");
         std::fs::write(&summary, "The report is ready.").unwrap();
         let now = epoch("2026-10-01T14:00:00Z");
-        let first = report::write(&ctx, now, &summary, false);
+        let first = report::write(&ctx, now, &summary, false, || Ok(()));
         let confirmed = if mode == "refused" {
             assert!(first.is_err(), "{first:?}");
             ctx.settings.lane_mail_cli = real;
-            report::write(&ctx, now + 1, &summary, false).unwrap()
+            report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap()
         } else {
             ctx.settings.lane_mail_cli = real;
             first.unwrap()
@@ -4924,7 +5004,7 @@ fn report_notice_reads_its_attachment_after_a_lost_reply_and_retries_a_refused_s
         // The sent attachment, matched through the linked directory, is the
         // next report's start.
         assert!(
-            report::render(&ctx, now + 60)
+            report::render(&ctx, now + 60, || Ok(()))
                 .unwrap()
                 .contains("from 2026-10-01T14:00:00Z to"),
             "{mode}"
@@ -4963,9 +5043,16 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
         world.write_fleet(&fleet("2026-10-02T06:00:00Z", rows));
         assert_eq!(report::due(&ctx, now, None).unwrap().as_deref(), want);
     }
-    // One landing of a lane carrying a joined item lands both items.
-    let mut joined = fleet("2026-10-02T06:00:00Z", vec![cycle("KEN-1", now - 1)]);
-    joined["lanes"][0]["carried"] = json!([{"item": "KEN-9", "at": "2026-10-02T07:00:00Z"}]);
+    // The saved delivery keeps the first phase's join after a later rejoin.
+    let mut delivered = cycle("KEN-1", now - 1);
+    delivered["delivery"] = json!({
+        "key": {"kind": "commit", "repo": "owner/repo", "commit": "a".repeat(40)},
+        "phase": {"bound": "phase", "at": now - 8 * 3600},
+        "merged_at": now - 1800, "carried_items": ["KEN-9"],
+    });
+    let mut joined = fleet("2026-10-02T06:00:00Z", vec![delivered]);
+    joined["lanes"][0]["phase_since"] = json!(clock::iso_utc(now - 1200));
+    joined["lanes"][0]["carried"] = json!([]);
     world.write_fleet(&joined);
     assert_eq!(
         report::due(&ctx, now, None).unwrap().as_deref(),
@@ -5084,6 +5171,486 @@ fn report_due_counts_distinct_direct_push_items_and_preserves_a_capped_old_windo
 
 fn report_closed_page(repo: &str, page: usize) -> String {
     format!("repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+}
+
+struct JoinedPrWorld {
+    world: World,
+    launched: String,
+    joined: String,
+    merged: String,
+    now: u64,
+}
+
+impl JoinedPrWorld {
+    fn new() -> Self {
+        let world = World::new();
+        let now = Env::system().unwrap().now_secs;
+        let launched = clock::iso_utc(now - 4 * 3600);
+        let joined = clock::iso_utc(now - 3 * 3600);
+        let merged = clock::iso_utc(now - 2 * 3600);
+        world.write_fleet(&json!({
+            "issue_id": "oversee", "fleet_log": [], "lanes": [{
+                "item": "issue-42", "status": "stopped", "tracker": "github",
+                "repo": "right/repo", "mail_root": world.path(), "launched_at": launched,
+                "carried": [
+                    {"item": "issue-43", "at": joined, "tracker": "github"},
+                    {"item": "issue-45", "at": clock::iso_utc(now - 3600), "tracker": "github"}
+                ]
+            }]
+        }));
+        let scripts = world.path().join(".agents/skills/github/scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(world.path().join("project-root"), "").unwrap();
+        write_executable(
+            &scripts.join("github.sh"),
+            r#"#!/bin/sh
+[ "$1:$2" = pr-timeline:7 ] || exit 2
+[ "$#" != 2 ] || [ -f project-root ] || exit 3
+[ ! -f expect-repo ] || [ "${4-}" = "$(cat expect-repo)" ] || exit 4
+cat "${0%/*}/timeline.json"
+"#,
+        );
+        let fixture = Self {
+            world,
+            launched,
+            joined,
+            merged,
+            now,
+        };
+        fixture.timeline(&fixture.merged);
+        fixture
+    }
+
+    fn timeline(&self, merged: &str) {
+        std::fs::write(
+            self.world.path().join(".agents/skills/github/scripts/timeline.json"),
+            json!({
+                "pr": 7, "repo": "right/repo", "merge_commit": "1111111111111111111111111111111111111111",
+                "stamps": {"merged": merged}
+            }).to_string(),
+        ).unwrap();
+    }
+
+    fn pull(&self, owner: &str, head: &str) -> Value {
+        json!({
+            "number": 7, "state": "closed", "title": "Complete changes", "body": "",
+            "updated_at": self.merged, "merged_at": self.merged, "user": null,
+            "merge_commit_sha": "1111111111111111111111111111111111111111",
+            "author_association": "OWNER", "base": {"ref": "main", "sha": "base"},
+            "head": {"ref": head, "sha": "head",
+              "repo": {"full_name": format!("{owner}/repo"), "owner": {"login": owner, "type": "User"}}}
+        })
+    }
+
+    fn github(&self, right: Value) {
+        let mut open = self.pull("right", "delivery-branch");
+        open["state"] = json!("open");
+        open["merged_at"] = Value::Null;
+        let mut replies = json!({
+            "repos/right/repo/issues/42": {"body": {
+                "number": 42, "state": "closed", "state_reason": "completed",
+                "user": null, "author_association": "OWNER"
+            }},
+            "repos/right/repo/pulls/7": {"body": right.pointer("/body/0").unwrap_or(&open)},
+            "repos/right/repo/pulls?state=closed&head=right%3Aissue-42&per_page=100&page=1": right,
+            format!("search/issues?q=repo%3Aright%2Frepo%20is%3Apr%20is%3Amerged%20%22issue-42%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D{}&per_page=100&page=1", self.joined.replace(':', "%3A")):
+                {"body": {"total_count": 0, "incomplete_results": false, "items": []}},
+            format!("search/issues?q=repo%3Aright%2Frepo%20is%3Apr%20is%3Amerged%20%22issue-42%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D{}&per_page=100&page=1", self.launched.replace(':', "%3A")):
+                {"body": {"total_count": 0, "incomplete_results": false, "items": []}}
+        });
+        let saved = self.world.fleet();
+        let history = saved["fleet_log"].as_array().unwrap();
+        for floor in history
+            .iter()
+            .filter(|row| row["kind"] == "close")
+            .filter_map(|row| row["at"].as_str().and_then(clock::epoch_secs))
+            .flat_map(|at| [clock::iso_utc(at), clock::iso_utc(at + 1)])
+            .chain(std::iter::once(clock::iso_utc(1)))
+        {
+            replies[format!(
+                "search/issues?q=repo%3Aright%2Frepo%20is%3Apr%20is%3Amerged%20%22issue-42%22%20in%3Atitle%2Cbody%20merged%3A%3E%3D{}&per_page=100&page=1",
+                floor.replace(':', "%3A")
+            )] = json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}});
+        }
+        self.world.plant("gh.json", &replies);
+    }
+
+    fn close(&self) -> Value {
+        self.close_with(json!({"op": "close-lane", "item": "issue-42", "mode": "if-terminal"}))
+    }
+
+    fn close_with(&self, request: Value) -> Value {
+        self.close_with_env(request, &[])
+    }
+
+    fn close_with_env(&self, request: Value, env: &[(&str, &str)]) -> Value {
+        self.world.plant("close.json", &request);
+        let out = isolated()
+            .arg("--state-dir")
+            .arg(self.world.path())
+            .args(["op", "--fleet", "--request"])
+            .arg(self.world.path().join("close.json"))
+            .current_dir(self.world.path())
+            .env("PATH", tool_path(&[self.world.path()]))
+            .env("OVERSEE_WATCH_TRACKER", self.world.path().join("linear"))
+            .envs(env.iter().copied())
+            .output()
+            .unwrap();
+        reply(&out)
+    }
+
+    fn saved_delivery(&self) -> Value {
+        self.world.fleet()["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|row| row.get("delivery"))
+            .unwrap()
+            .clone()
+    }
+}
+
+#[test]
+fn manual_close_saves_its_confirmed_pull_and_eligible_joins() {
+    if !isolated_row("manual_close_saves_its_confirmed_pull_and_eligible_joins") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    fixture.github(json!({"body": [fixture.pull("right", "issue-42")]}));
+    let closed = fixture.close_with_env(
+        json!({"op": "close-lane", "item": "issue-42", "mode": "if-terminal"}),
+        &[("ORCH_CONNECTED_REPOS", "unread/repo")],
+    );
+    assert_eq!(closed["result"]["word"], "closed", "{closed:?}");
+    assert_eq!(
+        fixture.saved_delivery(),
+        json!({"key": {"kind": "pr", "repo": "right/repo", "pr": 7},
+            "phase": {"bound": "phase", "at": epoch(&fixture.launched)},
+            "merged_at": epoch(&fixture.merged), "carried_items": ["issue-43"],
+            "issue_repos": {"issue-42": "right/repo"}})
+    );
+
+    let mut fleet = fixture.world.fleet();
+    let lane = &mut fleet["lanes"][0];
+    lane["status"] = json!("running");
+    lane["phase_since"] = json!(clock::iso_utc(fixture.now - 1800));
+    lane["carried"] = json!([]);
+    fleet["lanes"].as_array_mut().unwrap().push(json!({
+        "item": "KEN-77", "tracker": "linear", "repo": "right/repo", "status": "done",
+        "launched_at": fixture.launched,
+    }));
+    fixture.world.write_fleet(&fleet);
+    fixture.world.plant(
+        "gh.json",
+        &json!({
+            (report_closed_page("right/repo", 1)): {"body": [fixture.pull("right", "issue-42")]},
+            (report_closed_page("other/repo", 1)): {"body": [fixture.pull("other", "ken-77")]},
+        }),
+    );
+    let mut report = fixture.world.report_context();
+    report.repos = vec!["right/repo".to_owned()];
+    report.settings.reads.connected_repos = vec!["other/repo".to_owned()];
+    set_report(&mut report, report::MINUTES_KEY, "0");
+    set_report(&mut report, report::ISSUES_KEY, "3");
+    let due = report::due(&report, fixture.now, None).unwrap().unwrap();
+    assert!(due.ends_with("landed=3"), "{due}");
+}
+
+#[test]
+fn saved_issue_repositories_survive_cross_repo_delivery_and_count_separately() {
+    if !isolated_row("saved_issue_repositories_survive_cross_repo_delivery_and_count_separately") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let mut fleet = fixture.world.fleet();
+    let lane = &mut fleet["lanes"][0];
+    lane["repo"] = json!("Owner/Repo");
+    lane["carried"][0]["repo"] = json!("Other/Repo");
+    fixture.world.write_fleet(&fleet);
+    fixture.github(json!({"body": [fixture.pull("right", "issue-42")]}));
+    let mail = fixture.world.path().join("quiet-mail");
+    write_executable(&mail, "#!/bin/sh\nexit 0\n");
+    let closed = fixture.close_with_env(
+        json!({"op": "close-lane", "item": "issue-42",
+        "delivery": {"pr": {"repo": "right/repo", "pr": 7}}}),
+        &[("LANE_MAIL_CLI", mail.to_str().unwrap())],
+    );
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let delivery = fixture.saved_delivery();
+    assert_eq!(
+        delivery["key"],
+        json!({"kind": "pr", "repo": "right/repo", "pr": 7}),
+        "{delivery}"
+    );
+    assert_eq!(delivery["carried_items"], json!(["issue-43"]), "{delivery}");
+    assert_eq!(
+        delivery["issue_repos"],
+        json!({"issue-42": "owner/repo", "issue-43": "other/repo"}),
+        "{delivery}"
+    );
+    let mut fleet = fixture.world.fleet();
+    fleet["lanes"] = json!([
+        {"item": "issue-42", "tracker": "github", "repo": "owner/repo", "status": "done", "launched_at": fixture.launched},
+        {"item": "issue-42", "tracker": "github", "repo": "other/repo", "status": "done", "launched_at": fixture.launched},
+        {"item": "issue-43", "tracker": "github", "repo": "other/repo", "status": "done", "launched_at": fixture.launched},
+    ]);
+    fixture.world.write_fleet(&fleet);
+    let mut context = fixture.world.report_context();
+    context.repos = vec![
+        "owner/repo".to_owned(),
+        "other/repo".to_owned(),
+        "right/repo".to_owned(),
+    ];
+    set_report(&mut context, report::MINUTES_KEY, "0");
+    set_report(&mut context, report::ISSUES_KEY, "2");
+    let mut other_join = fixture.pull("other", "issue-43");
+    other_join["number"] = json!(8);
+    let owner = fixture.pull("owner", "issue-42");
+    let other = fixture.pull("other", "issue-42");
+    // Run each collision separately so substituting the other issue's repo
+    // cannot keep the same aggregate. The delivery is still right/repo#7.
+    for (owner_pulls, other_pulls, count) in [
+        (vec![&owner], vec![&other_join], 2),
+        (vec![], vec![&other, &other_join], 3),
+    ] {
+        fixture.world.plant(
+            "gh.json",
+            &json!({
+                (report_closed_page("owner/repo", 1)): {"body": owner_pulls},
+                (report_closed_page("other/repo", 1)): {"body": other_pulls},
+                (report_closed_page("right/repo", 1)): {"body": []},
+            }),
+        );
+        let due = report::due(&context, fixture.now, None).unwrap().unwrap();
+        assert!(due.ends_with(&format!("landed={count}")), "{due}");
+    }
+}
+
+#[test]
+fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
+    if !isolated_row("a_direct_push_close_keeps_the_first_join_when_the_live_join_moves") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let root = fixture.world.path();
+    let git = |args: &[&str]| {
+        let out = program("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "--initial-branch=main"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Land fixture",
+    ]);
+    let commit = git(&["rev-parse", "HEAD"]);
+    let scripts = root.join(".agents/skills/orch/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scripts/resolve-base-branch")
+            .canonicalize()
+            .unwrap(),
+        scripts.join("resolve-base-branch"),
+    )
+    .unwrap();
+    fixture.world.plant("gh.json", &json!({
+        "repos/right/repo/issues/42": {"body": {
+            "number": 42, "state": "closed", "state_reason": "completed",
+            "user": null, "author_association": "OWNER"
+        }},
+        (report_closed_page("right/repo", 1)): {"body": []},
+        "repos/right/repo/activity?ref=refs%2Fheads%2Fmain&activity_type=push&per_page=100&time_period=day&per_page=100&page=1":
+            {"body": [{"after": commit, "timestamp": fixture.merged}]},
+    }));
+    let closed = fixture.close_with(json!({
+        "op": "close-lane", "item": "issue-42",
+        "delivery": {"commit": {"commit": &commit[..12]}},
+    }));
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    assert!(
+        fixture.world.fleet()["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row.get("delivery").is_some()),
+        "{closed}"
+    );
+    assert_eq!(
+        fixture.saved_delivery(),
+        json!({
+            "key": {"kind": "commit", "repo": "right/repo", "commit": commit},
+            "phase": {"bound": "phase", "at": epoch(&fixture.launched)},
+            "merged_at": epoch(&fixture.merged), "carried_items": ["issue-43"],
+            "issue_repos": {"issue-42": "right/repo"}
+        })
+    );
+
+    let mut fleet = fixture.world.fleet();
+    let lane = &mut fleet["lanes"][0];
+    lane["status"] = json!("running");
+    lane["phase_since"] = json!(clock::iso_utc(fixture.now - 1800));
+    lane["carried"] = json!([{
+        "item": "issue-45", "tracker": "github", "at": clock::iso_utc(fixture.now - 900)
+    }]);
+    fixture.world.write_fleet(&fleet);
+    let mut context = fixture.world.report_context();
+    context.repos.clear();
+    set_report(&mut context, report::MINUTES_KEY, "0");
+    set_report(&mut context, report::ISSUES_KEY, "2");
+    let due = report::due(&context, fixture.now, None).unwrap().unwrap();
+    assert!(due.ends_with("landed=2"), "{due}");
+
+    let summary = root.join("summary.md");
+    std::fs::write(&summary, "Delivery was confirmed before the reopen.\n").unwrap();
+    let written = report::write(&context, fixture.now, &summary, false, || Ok(())).unwrap();
+    let attached = std::fs::read_to_string(written["path"].as_str().unwrap()).unwrap();
+    assert_eq!(written["body"].as_str(), Some(attached.as_str()));
+    assert!(attached.starts_with("Delivery was confirmed before the reopen.\n\n## Numbers\n"));
+    assert!(
+        attached.contains(&format!(
+            "Fleet deliveries from {} to {}.\n\n- Fleet items landed: 2\n",
+            fixture.launched,
+            clock::iso_utc(fixture.now)
+        )),
+        "{attached}"
+    );
+
+    // Check deduplication in the original cadence window. A second delivery
+    // for issue-43 leaves the total at two only if its saved join counted.
+    context.settings.store.progress_report_dir = root.join("cadence-reports");
+    fleet["fleet_log"].as_array_mut().unwrap().push(json!({
+        "item": "issue-43", "kind": "cycle", "at": fixture.merged,
+        "text": "cycle item=issue-43 commit=abcdef1"
+    }));
+    fixture.world.write_fleet(&fleet);
+    let due = report::due(&context, fixture.now, None).unwrap().unwrap();
+    assert!(due.ends_with("landed=2"), "{due}");
+}
+
+#[test]
+fn a_legacy_previous_close_excludes_the_stale_pull_from_terminal_admission() {
+    if !isolated_row("a_legacy_previous_close_excludes_the_stale_pull_from_terminal_admission") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let previous = clock::iso_utc(fixture.now - 9_000);
+    let mut fleet = fixture.world.fleet();
+    fleet["fleet_log"] = json!([{"kind": "close", "item": "issue-42", "at": previous}]);
+    fixture.world.write_fleet(&fleet);
+    let mut stale = fixture.pull("right", "issue-42");
+    stale["merged_at"] = json!(previous);
+    stale["updated_at"] = json!(previous);
+    fixture.timeline(&previous);
+    fixture.github(json!({"body": [stale]}));
+
+    let closed = fixture.close();
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let fleet = fixture.world.fleet();
+    assert!(fleet["lanes"][0]["cycle"].is_null(), "{fleet}");
+    assert!(
+        fleet["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row.get("delivery").is_none())
+    );
+}
+
+#[test]
+fn a_current_pull_cannot_credit_a_join_from_before_the_legacy_previous_close() {
+    if !isolated_row("a_current_pull_cannot_credit_a_join_from_before_the_legacy_previous_close") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let previous = clock::iso_utc(fixture.now - 9_000);
+    let mut fleet = fixture.world.fleet();
+    fleet["fleet_log"] = json!([{"kind": "close", "item": "issue-42", "at": previous}]);
+    fleet["lanes"][0]["carried"] = json!([
+        {"item": "issue-43", "at": previous},
+        {"item": "issue-44", "at": clock::iso_utc(fixture.now - 8_000)}
+    ]);
+    fixture.world.write_fleet(&fleet);
+    fixture.github(json!({"body": [fixture.pull("right", "issue-42")]}));
+
+    let closed = fixture.close();
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let delivery = fixture.saved_delivery();
+    assert_eq!(delivery["key"]["pr"], 7, "{delivery}");
+    assert_eq!(delivery["carried_items"], json!(["issue-44"]), "{delivery}");
+}
+
+#[test]
+fn a_pruned_legacy_close_needs_current_attempt_proof_before_admitting_join_credit() {
+    if !isolated_row(
+        "a_pruned_legacy_close_needs_current_attempt_proof_before_admitting_join_credit",
+    ) {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let attempt = "launch-session:issue-42:current";
+    let prior = clock::iso_utc(fixture.now - 9_600);
+    let mut fleet = fixture.world.fleet();
+    let lane = &mut fleet["lanes"][0];
+    lane["cycle"] = json!({"repo": "right/repo", "pr": 7, "stamps": {"merged": prior}});
+    lane["session_since"] = json!(clock::iso_utc(fixture.now - 9_200));
+    lane["launch_attempt"] = json!(attempt);
+    lane["carried"] = json!([
+        {"item": "issue-43", "at": prior},
+        {"item": "issue-44", "at": clock::iso_utc(fixture.now - 8_000)}
+    ]);
+    fixture.world.write_fleet(&fleet);
+    fixture.github(json!({"body": [fixture.pull("right", "issue-42")]}));
+
+    let unread = fixture.close();
+    assert_eq!(
+        unread["refusal"]["key"], "delivery-phase-unproved",
+        "{unread}"
+    );
+    assert_eq!(fixture.world.fleet()["lanes"][0]["status"], "stopped");
+
+    let item = state::item_path(fixture.world.path(), "issue-42");
+    std::fs::create_dir_all(item.parent().unwrap()).unwrap();
+    std::fs::write(&item, "{}").unwrap();
+    let removed = isolated()
+        .current_dir(fixture.world.path())
+        .env("ORCH_ARCHIVE_ROOT", "")
+        .env("KENDEX_LANE_ATTEMPT", attempt)
+        .arg("--state-dir")
+        .arg(fixture.world.path())
+        .args([
+            "state",
+            "remove",
+            "--item",
+            "issue-42",
+            "--merged",
+            "right/repo#7",
+        ])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{}", stderr(&removed));
+
+    let exact = fixture.close_with(json!({
+        "op": "close-lane", "item": "issue-42", "require_merge": true,
+        "delivery": {"pr": {"repo": "right/repo", "pr": 7}},
+    }));
+    assert_eq!(exact["result"]["word"], "closed", "{exact}");
+    let delivery = fixture.saved_delivery();
+    assert_eq!(
+        delivery["phase"]["bound"], "after-prior-landing",
+        "{delivery}"
+    );
+    assert_eq!(delivery["carried_items"], json!(["issue-44"]), "{delivery}");
 }
 
 #[test]
@@ -5439,7 +6006,8 @@ fn report_session_due_counts_only_the_fleet_it_names() {
 /// landed-item trigger on, a revoked inherited token and no fallback, a due
 /// the minutes decide answers `reason=minutes` and a fleet with no lane
 /// answers nothing, each with no `gh` call; the landed-item count alone
-/// runs the ladder, which refuses `auth-failed`.
+/// runs the ladder, which refuses `auth-failed`. A written report can
+/// still save its attachment and show which figure needs authentication.
 #[test]
 fn report_due_answers_without_a_credential_until_its_count() {
     let world = World::new();
@@ -5450,17 +6018,20 @@ fn report_due_answers_without_a_credential_until_its_count() {
         .unwrap()
         .as_secs();
     let launched = clock::iso_utc(now - 7200);
-    let due = |minutes: &str| {
+    world.plant("linear.json", &json!({"issues list": {"body": []}}));
+    let report = |action: &str, minutes: &str, args: &[&str]| {
         let out = isolated()
             .current_dir(world.path())
             .arg("--state-dir")
             .arg(world.path())
-            .args(["report", "due", "--repo", "owner/repo"])
+            .args(["report", action, "--repo", "owner/repo"])
+            .args(args)
             .arg("--state")
             .arg(world.fleet_path())
             .env("PATH", tool_path(&[bin.as_path()]))
             .env("HOME", world.path().join("home"))
             .env("GH_TOKEN", "revoked")
+            .env("OVERSEE_WATCH_TRACKER", world.path().join("linear"))
             .env("LANE_MAIL_CLI", world.real_report_mail())
             .env("ORCH_REPORT_EVERY_MINUTES", minutes)
             .env("ORCH_REPORT_EVERY_ISSUES", "1")
@@ -5475,16 +6046,17 @@ fn report_due_answers_without_a_credential_until_its_count() {
     let calls = || std::fs::read_to_string(world.path().join("token-gh.calls")).unwrap_or_default();
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
     assert_eq!(
-        due("60")["result"]["line"],
+        report("due", "60", &[])["result"]["line"],
         json!(format!("report-due reason=minutes since={launched}"))
     );
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
-    assert_eq!(due("60")["result"]["line"], Value::Null);
+    assert_eq!(report("due", "60", &[])["result"]["line"], Value::Null);
     assert_eq!(calls(), "", "no gh call before the count");
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
-    let reply = due("0");
+    let reply = report("due", "0", &[]);
     assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
     assert!(!calls().is_empty());
+    let rendered = report("render", "0", &[]);
     // The project's bot token counts the landing where the inherited one is
     // revoked.
     let closed = report_closed_page("owner/repo", 1);
@@ -5520,6 +6092,38 @@ fn report_due_answers_without_a_credential_until_its_count() {
         )),
         "{reply}"
     );
+
+    let summary = "The owner’s summary stays in the attachment.";
+    std::fs::write(world.path().join("summary.md"), summary).unwrap();
+    let written = report("write", "0", &["--summary-file", "summary.md"]);
+    assert_eq!(
+        written["ok"], true,
+        "report write must save the attachment when GitHub authentication fails: {written}"
+    );
+    let path = written["result"]["path"].as_str().unwrap();
+    let attached = std::fs::read_to_string(path).unwrap();
+    assert!(attached.starts_with(&format!("{summary}\n\n## Numbers\n")));
+    assert_eq!(written["result"]["body"].as_str(), Some(attached.as_str()));
+    let events = orch_runtime::mailbox::Mailbox::new(world.real_report_mail())
+        .events(world.path())
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|notice| notice.attach.as_deref() == Some(path)
+                && notice.to.as_deref() == Some("owner"))
+    );
+    for body in [rendered["result"]["body"].as_str().unwrap(), &attached] {
+        for line in [
+            "- Issues opened: 0",
+            "- Issues marked done: 0",
+            "- Issues cancelled: 0",
+            "- Fleet items landed: GitHub authentication failed.",
+            "## Headroom remaining",
+        ] {
+            assert!(body.lines().any(|present| present == line), "{body}");
+        }
+    }
 }
 
 /// The report's settings are its own: through the real settings load an
@@ -5739,8 +6343,8 @@ fn report_retry_reads_the_box_before_it_sends_again() {
     let summary = world.path().join("summary.txt");
     std::fs::write(&summary, "The report is ready.").unwrap();
     let now = epoch("2026-10-01T14:00:00Z");
-    assert!(report::write(&ctx, now, &summary, false).is_err());
-    let retried = report::write(&ctx, now + 1, &summary, false).unwrap();
+    assert!(report::write(&ctx, now, &summary, false, || Ok(())).is_err());
+    let retried = report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap();
     assert!(retried["notice_id"].as_str().is_some(), "{retried}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "notice\n");
 }
@@ -5765,7 +6369,7 @@ fn report_refuses_a_same_minute_legacy_attempt_without_sending_its_incomplete_fi
 
     for text in [legacy_summary, "New report summary."] {
         std::fs::write(&summary, text).unwrap();
-        let refused = report::write(&ctx, now + 1, &summary, false).unwrap_err();
+        let refused = report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap_err();
         assert_eq!(
             refused.fields(),
             vec![("cause".to_owned(), "legacy-report-attempt".to_owned())]
@@ -5783,7 +6387,7 @@ fn report_refuses_a_same_minute_legacy_attempt_without_sending_its_incomplete_fi
         std::fs::read_to_string(&attempt).unwrap(),
         record.to_string()
     );
-    let next = report::write(&ctx, now + 60, &summary, false).unwrap();
+    let next = report::write(&ctx, now + 60, &summary, false, || Ok(())).unwrap();
     assert!(next["notice_id"].as_str().is_some());
     assert!(
         next["body"]
@@ -5814,7 +6418,7 @@ fn report_attempt_records_end_with_their_report() {
     let summary = world.path().join("summary.txt");
     std::fs::write(&summary, "Last year's report.").unwrap();
     let then = epoch("2026-10-01T14:00:00Z");
-    assert!(report::write(&ctx, then, &summary, false).is_err());
+    assert!(report::write(&ctx, then, &summary, false, || Ok(())).is_err());
     let dir = ctx.settings.store.progress_report_dir.clone();
     let file = dir.join("10-01-14-00.md");
     let attempt = dir.join("10-01-14-00.notice.json");
@@ -5823,7 +6427,7 @@ fn report_attempt_records_end_with_their_report() {
     ctx.settings.lane_mail_cli = real;
     std::fs::write(&summary, "This year's report.").unwrap();
     let year = epoch("2027-10-01T14:00:00Z");
-    let written = report::write(&ctx, year, &summary, false).unwrap();
+    let written = report::write(&ctx, year, &summary, false, || Ok(())).unwrap();
     assert!(written["notice_id"].as_str().is_some(), "{written}");
     assert_eq!(
         std::fs::metadata(&file)
@@ -5841,7 +6445,7 @@ fn report_attempt_records_end_with_their_report() {
     );
     // A second report with the same summary within the mailbox's day
     // window still delivers its own attachment and dated caption.
-    let again = report::write(&ctx, year + 120, &summary, false).unwrap();
+    let again = report::write(&ctx, year + 120, &summary, false, || Ok(())).unwrap();
     assert_ne!(again["notice_id"], written["notice_id"]);
     assert!(dir.join("10-01-14-02.md").exists());
 }

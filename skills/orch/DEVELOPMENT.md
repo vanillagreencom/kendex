@@ -103,7 +103,7 @@ Every shell file here follows two rules:
 
 The ladder is the github skill's `scripts/gh-auth-ladder`; its library header states the steps. The runtime selects a credential through it in three places:
 
-- `orch-runtime watch run` runs the ladder before its claim, and `orch-runtime report` before its first GitHub read (`reexec_with_github_auth` in `runtime/src/main.rs`). A ladder that selects nothing refuses the verb. On a refused sign-in the watch runs the ladder again (`install_sign_in` in `runtime/src/watch/github.rs`). A sign-in the watch cannot renew reaches the owner as an event ([oversee-events.md § `github-auth-failed`](references/oversee-events.md#github-auth-failed)).
+- `orch-runtime watch run` runs the ladder before its claim, and `orch-runtime report` before its first GitHub read (`reexec_with_github_auth` in `runtime/src/main.rs`). If the ladder selects nothing, watch startup and a landed-item cadence check refuse, while report render and write give the fleet figure an authentication cause. On a refused sign-in the watch runs the ladder again (`install_sign_in` in `runtime/src/watch/github.rs`). A sign-in the watch cannot renew reaches the owner as an event ([oversee-events.md § `github-auth-failed`](references/oversee-events.md#github-auth-failed)).
 - `orch-runtime validate` reads the base branch's required contexts under the pair the ladder selects for the worktree (`runtime/src/validate/mod.rs`).
 - The `approve-head` request reads its token from the file `ORCH_OVERSEER_REVIEW_TOKEN_FILE` names.
 
