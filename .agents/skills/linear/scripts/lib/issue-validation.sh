@@ -497,7 +497,7 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 # 0 passes, 1 prints an opening refusal, and 2 means the check could not run.
 require_issue_opening() {
 	local refusal
-	refusal=$(jq -cn --arg desc "$1" "$LINEAR_ISSUE_OPENING_JQ"'
+	refusal=$(printf '%s' "$1" | jq -cn --rawfile desc /dev/stdin "$LINEAR_ISSUE_OPENING_JQ"'
 		$desc | issue_lines | issue_opening | opening_refusal') || return 2
 	[[ -n $refusal ]] || return 0
 	printf '%s\n' "$refusal" >&2
