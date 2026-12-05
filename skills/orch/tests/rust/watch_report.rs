@@ -4815,6 +4815,12 @@ fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
             "- Claude: no usage readings for provider-copy (reading failed), claude-private2 (sign-in needed).",
         ),
         (
+            "unreachable unmeasured - -",
+            "no_credentials unmeasured - -",
+            "no_usage_data unmeasured - -",
+            "- Claude: no usage readings for provider-copy (credentials unavailable), claude-private2 (no usable usage figures).",
+        ),
+        (
             local_ok,
             "rate_limited room 20 2026-10-05T00:00:00Z",
             "plan_ended walled 0 -",

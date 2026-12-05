@@ -768,7 +768,9 @@ fn render_headroom(out: &mut String, roster: &Roster, now: u64) {
                     "plan ended"
                 } else {
                     match account.status.as_str() {
-                        "expired" | "no_credentials" => "sign-in needed",
+                        "expired" => "sign-in needed",
+                        "no_credentials" => "credentials unavailable",
+                        "no_usage_data" => "no usable usage figures",
                         "rate_limited" => "rate limited",
                         _ => "reading failed",
                     }
