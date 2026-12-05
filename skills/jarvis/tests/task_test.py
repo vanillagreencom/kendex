@@ -1067,7 +1067,37 @@ sys.exit(task.main())
         self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]]})
         self.assertFalse(Path(vanished["scratch"]).exists())
         self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
+
+        # A sweep interrupted after removing scratch and the launch record
+        # can still have the prior failure record on disk.
+        self.assertFalse((tasks / "launches" / vanished_record.name).exists())
+        vanished_record.write_text(json.dumps(observed))
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]]})
+        self.assertEqual(json.loads(vanished_record.read_text())["cleanup"]["state"], "done")
+        self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
         self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+
+    def test_expiry_reuses_kept_teardown_after_the_launch_record_is_removed(self):
+        task = self.launch("claude", suffix=" kept after terminal loss")
+        output = Path(task["result_path"])
+        output.write_text("Output: kept\n")
+        self.tmux("kill-window", "-t", task["terminal"]["window"])
+        retained = self.call("complete", "--id", task["id"], "--outcome", "failed")
+        self.assertEqual(retained["failure"]["reason"], "controller-ended")
+        self.assertEqual(retained["cleanup"]["state"], "kept")
+        task_path = self.record_path.parent / "tasks" / (task["id"] + ".json")
+        self.assertFalse((task_path.parent / "launches" / task_path.name).exists())
+
+        scratch = Path(task["scratch"])
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+        self.assertTrue(scratch.is_dir())
+        self.assertEqual(output.read_text(), "Output: kept\n")
+        retained["completion"]["at"] -= 73 * 3600
+        task_path.write_text(json.dumps(retained))
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [task["id"]]})
+        self.assertEqual(json.loads(task_path.read_text())["cleanup"]["state"], "done")
+        self.assertFalse(scratch.exists())
+        self.assertEqual(output.read_text(), "Output: kept\n")
 
     def test_expiry_preserves_a_live_task_after_a_terminal_timeout(self):
         running, expired = sorted((self.launch("claude", suffix=" " + name)
@@ -1351,8 +1381,8 @@ sys.exit(task.main())
                 'SERVER_ENDED = {"server-gone"}'),), "test_a_task_whose_server_ended_reads_controller_ended"),
             ("rollback-browser", "task.py", (("self.stop_browser(record)\n                    shutil.rmtree(scratch)",
                 "shutil.rmtree(scratch)"),), "test_failed_browser_launch_stops_its_browser"),
-            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if scratch.exists():",
-                "if scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
+            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if not scratch_already_removed and scratch.exists():",
+                "if not scratch_already_removed and scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
             ("complete-teardown", "task.py", (('            if not record["cleanup"]:\n', "            if False:\n"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (

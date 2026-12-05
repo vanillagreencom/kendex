@@ -593,14 +593,17 @@ class Task(Session):
                 return self.finish_worker(record, completion["outcome"])
             if not done:
                 has_launch = self.launched.exists()
+                scratch = Path(record["scratch"])
+                scratch_already_removed = False
                 if automatic:
                     # Old controller-ended verdicts could come from a tmux
-                    # timeout. Keep their launch evidence until expiry can
-                    # confirm absence, as for any other recorded window.
+                    # timeout. Complete removes its launch record after teardown.
                     lost = (record.get("failure") or {}).get("reason") == "controller-ended"
-                    if (has_launch or lost) and not self.ended(self.inspected(), require_read=True):
-                        return None
-                scratch = Path(record["scratch"])
+                    kept = record["cleanup"] and record["cleanup"]["state"] == "kept"
+                    if has_launch or (lost and not kept):
+                        scratch_already_removed = not has_launch and not scratch.exists()
+                        if not scratch_already_removed and not self.ended(self.inspected(), require_read=True):
+                            return None
                 result = Path(record["result_path"])
                 contains_result = result == scratch or scratch in result.parents
                 if not contains_result:
@@ -611,7 +614,7 @@ class Task(Session):
                 if has_launch and not automatic:
                     self.close_window(record)
                 self.stop_browser(record)
-                if scratch.exists():
+                if not scratch_already_removed and scratch.exists():
                     shutil.rmtree(scratch)
                 if has_launch:
                     self.launched.unlink()
