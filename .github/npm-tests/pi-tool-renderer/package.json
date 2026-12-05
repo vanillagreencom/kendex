@@ -11,7 +11,7 @@
     "@earendil-works/pi-telemetry": "1.0.1"
   },
   "overrides": {
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.1",
     "minimatch": "11.0.1",
     "undici": "8.12.2"
   }
