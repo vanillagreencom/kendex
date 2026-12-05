@@ -548,6 +548,11 @@ fn is_pane_id(id: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+enum FleetServerMode {
+    AllowBootstrap,
+    ExistingOnly,
+}
+
 impl Run<'_> {
     /// The tmux server a window opens on and the session it opens in: the
     /// socket the opener names, and the session [`Operation::fleet_session`]
@@ -569,7 +574,12 @@ impl Run<'_> {
         named: Option<&str>,
         fallback: Option<&str>,
     ) -> Result<(Server, String)> {
-        self.fleet_server_at(self.reach.socket()?, named, fallback)
+        self.fleet_server_at(
+            self.reach.socket()?,
+            named,
+            fallback,
+            FleetServerMode::AllowBootstrap,
+        )
     }
 
     fn fleet_server_at(
@@ -577,19 +587,21 @@ impl Run<'_> {
         socket: &Path,
         named: Option<&str>,
         fallback: Option<&str>,
+        mode: FleetServerMode,
     ) -> Result<(Server, String)> {
+        let allow_bootstrap = matches!(mode, FleetServerMode::AllowBootstrap);
         let session = session_of(named, self.settings.tmux_session.as_deref(), fallback)?;
         let server = match host::server(socket) {
             Ok(server) => server,
             Err(e) => {
-                if !host::server_absent(&e) || !self.recorded_socket(socket)? {
+                if !allow_bootstrap || !host::server_absent(&e) || !self.recorded_socket(socket)? {
                     return Err(e);
                 }
                 self.started_server(socket, &session)?
             }
         };
         if !host::session_present(&server, &session)? {
-            if !self.recorded_socket(socket)? {
+            if !allow_bootstrap || !self.recorded_socket(socket)? {
                 return Err(crate::Error::refused(
                     "tmux-session-missing",
                     &[
@@ -772,15 +784,35 @@ impl Operation<'_> {
         named: Option<&str>,
         fallback: Option<&str>,
     ) -> Result<(Server, String)> {
-        match self
+        self.fleet_server_with_mode(named, fallback, FleetServerMode::AllowBootstrap)
+    }
+
+    /// A launch redirected to the controller can use its live session.
+    /// Session creation can also start a server if it disappears mid-call.
+    pub fn existing_fleet_server(
+        &self,
+        named: Option<&str>,
+        fallback: Option<&str>,
+    ) -> Result<(Server, String)> {
+        self.fleet_server_with_mode(named, fallback, FleetServerMode::ExistingOnly)
+    }
+
+    fn fleet_server_with_mode(
+        &self,
+        named: Option<&str>,
+        fallback: Option<&str>,
+        mode: FleetServerMode,
+    ) -> Result<(Server, String)> {
+        let socket = match self
             .obligations
             .record()
             .tmux_transfer()
             .and_then(|transfer| transfer.socket.as_deref())
         {
-            Some(socket) => self.run.fleet_server_at(socket, named, fallback),
-            None => self.run.fleet_server(named, fallback),
-        }
+            Some(socket) => socket,
+            None => self.run.reach.socket()?,
+        };
+        self.run.fleet_server_at(socket, named, fallback, mode)
     }
 
     /// The server's own process identity, read live before a window opens on

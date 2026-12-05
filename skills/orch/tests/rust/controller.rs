@@ -42,6 +42,101 @@ fn suite_runner(server: &Server, stub: &str) -> Runner {
     runner
 }
 
+/// A caller on a different tmux server can open a new lane beside the
+/// adopted controller.
+#[test]
+fn a_fresh_local_lane_opens_on_the_recorded_controller_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let pane = harness_held(&controller, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", controller.socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    assert_eq!(
+        runner.fleet()["controller"]["server_socket"],
+        json!(controller.socket)
+    );
+    let caller_panes = caller.panes();
+
+    let launched = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    assert_eq!(launched["intent"]["outcome"], "confirmed", "{launched}");
+    let launch = &launched["lane"]["launch"];
+    assert_eq!(
+        launch["server"], controller.pid,
+        "fresh lane must confirm on the recorded controller server: {launch}"
+    );
+    assert_eq!(
+        launched["intent"]["phase"]["socket"],
+        json!(controller.socket)
+    );
+    assert_eq!(caller.panes(), caller_panes);
+}
+
+/// A manual launch-lane of a stopped lane is a relaunch on the lane's
+/// server even after the controller is adopted on another server.
+#[test]
+fn a_manual_local_lane_relaunch_keeps_its_recorded_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let caller = Server::start(&dir.path().join("caller"), "fleet");
+    let controller = Server::start(&dir.path().join("controller"), "fleet");
+    let runner = suite_runner(&caller, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let request = launch_request("KEN-1", home);
+    let first = effect_report(&runner.op_fleet(&request));
+    assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
+    assert_eq!(first["lane"]["launch"]["server"], caller.pid, "{first}");
+    let closed = effect_report(&runner.op_fleet(&json!({
+        "op": "close-owned-resources",
+        "item": "KEN-1",
+        "no_landing": {"reason": "restart-recovery", "source": "overseer"},
+    })));
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert_eq!(closed["lane"]["status"], "stopped", "{closed}");
+    let pane = harness_held(&controller, &runner);
+    let adopted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", controller.socket.to_str().unwrap()],
+    ));
+    assert_eq!(adopted["ok"], true, "{adopted}");
+    let before = runner.fleet();
+    assert_eq!(
+        before["controller"]["server_socket"],
+        json!(controller.socket)
+    );
+    let intent_count = before["intents"].as_array().unwrap().len();
+    let controller_panes = controller.panes();
+
+    let relaunched = effect_report(&runner.op_fleet(&request));
+    assert_eq!(relaunched["intent"]["outcome"], "confirmed", "{relaunched}");
+    assert_eq!(
+        relaunched["lane"]["launch"]["server"], first["lane"]["launch"]["server"],
+        "manual relaunch must confirm on the lane's recorded server: {relaunched}"
+    );
+    assert_eq!(
+        relaunched["intent"]["phase"]["socket"],
+        first["intent"]["phase"]["socket"]
+    );
+    assert_eq!(controller.panes(), controller_panes);
+    let fleet = runner.fleet();
+    let intents = fleet["intents"].as_array().unwrap();
+    let [intent] = &intents[intent_count..] else {
+        panic!("manual relaunch persisted more than one effect: {intents:?}");
+    };
+    assert_eq!(intent["id"], relaunched["intent"]["id"]);
+    assert_eq!(intent["selection"]["relaunch"], true, "{intent}");
+}
+
 /// Gate the runner's readiness on the stub holding its pane: the tmux shim
 /// answers the job's first pane-field read of a pane it opened only once
 /// `/proc/<pane pid>/comm` names the harness, so a short launch bound

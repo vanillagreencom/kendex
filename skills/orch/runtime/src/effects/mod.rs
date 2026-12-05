@@ -391,6 +391,24 @@ pub fn run(
     } else {
         request
     };
+    if settings.reach.is_none()
+        && let (Request::LaunchLane(launch), Some(Effect::Persisted { intent })) =
+            (request, live_effect(report))
+        && launch.host().is_none()
+        && intent.transfer_socket().is_none()
+        && LaneMembers::of(path, intent)?
+            .selection
+            .is_some_and(|selection| !selection.relaunch)
+        && let Some(socket) = redirected_launch_socket(path, settings)?
+    {
+        let reach = agent_runtime::effects::Reach {
+            socket: Some(socket),
+            ..fleet_mailbox(settings)
+        };
+        let run = Run::with_reach(path, settings, reach, env, locking, clock);
+        let outcome = launch::launch_on_existing_server(&run, intent, launch)?;
+        return run.apply_outcome(outcome).map(Effected::Recorded).map(Some);
+    }
     run_configured(request, report, || {
         if let Some(socket) = live_effect(report).and_then(effect_socket) {
             let mut reach = fleet_mailbox(settings);
@@ -413,6 +431,21 @@ pub fn run(
             Run::new(path, settings, env, locking, clock)
         }
     })
+}
+
+fn redirected_launch_socket(path: &Path, settings: &Settings) -> Result<Option<PathBuf>> {
+    let socket = match agent_runtime::effects::read_overseer(path) {
+        Ok(overseer) if overseer.herdr()?.is_none() => {
+            agent_runtime::effects::overseer_socket(&overseer)
+        }
+        Ok(_) | Err(agent_runtime::Error::OverseerMissing { .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    // When ambient already names the recorded server, its established
+    // startup applies. A redirect can only use an existing session.
+    Ok(socket.filter(|socket| {
+        !fleet_reach(settings).is_ok_and(|reach| reach.socket.as_ref() == Some(socket))
+    }))
 }
 
 fn run_configured<'a>(

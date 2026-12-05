@@ -924,13 +924,35 @@ const LAUNCHER_READINGS: [&str; 4] = [
 ];
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
+    launch_with_server(run, intent, r, LocalServer::AllowBootstrap)
+}
+
+pub(super) fn launch_on_existing_server(
+    run: &Run,
+    intent: &Intent,
+    r: &LaunchLane,
+) -> Result<EffectOutcome> {
+    launch_with_server(run, intent, r, LocalServer::ExistingOnly)
+}
+
+enum LocalServer {
+    AllowBootstrap,
+    ExistingOnly,
+}
+
+fn launch_with_server(
+    run: &Run,
+    intent: &Intent,
+    r: &LaunchLane,
+    server: LocalServer,
+) -> Result<EffectOutcome> {
     let operation = super::lane_operation::open(run, intent)?;
     let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
     // A local window's fleet server is resolved before the route, which
     // reads a record with no home under the home that server hands its
     // panes; one that cannot be resolved fails before anything opens.
     let surface = match surface_of(r.host.as_deref()) {
-        Surface::Local(()) => match local_fleet(run, &operation, r) {
+        Surface::Local(()) => match local_fleet(run, &operation, r, server) {
             Ok(fleet) => Surface::Local(fleet),
             Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
         },
@@ -1150,9 +1172,19 @@ fn open_and_confirm(
 /// The fleet server a local lane's window opens on, and the home it hands
 /// an accountless Codex or Claude pane, read from the server's own
 /// environment.
-fn local_fleet(run: &Run, operation: &Operation, r: &LaunchLane) -> Result<Fleet> {
+fn local_fleet(
+    run: &Run,
+    operation: &Operation,
+    r: &LaunchLane,
+    server: LocalServer,
+) -> Result<Fleet> {
     let doc_session = fleet_tmux_session(run.engine.path)?;
-    let (server, session) = operation.fleet_server(None, doc_session.as_deref())?;
+    let (server, session) = match server {
+        LocalServer::AllowBootstrap => operation.fleet_server(None, doc_session.as_deref())?,
+        LocalServer::ExistingOnly => {
+            operation.existing_fleet_server(None, doc_session.as_deref())?
+        }
+    };
     let served = match (Harness::parse(&r.harness), &r.account) {
         (Some(harness @ (Harness::Codex | Harness::Claude)), None) => {
             agent_runtime::effects::server_home(&server, &session, harness)?
