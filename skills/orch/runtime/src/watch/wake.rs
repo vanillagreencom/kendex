@@ -1071,21 +1071,14 @@ impl Wake {
         Ok(produced)
     }
 
-    /// The fleet watch's socket the targets' panes are on: the overseer
-    /// record's, else the fleet's reach.
+    /// The fleet's recorded lane socket, else the watch's named reach.
     fn socket(&self, fleet: &FleetState) -> Result<PathBuf> {
-        Ok(
-            match fleet
-                .lane_socket
-                .clone()
-                .or_else(|| fleet.overseer.as_ref().and_then(overseer_socket))
-            {
-                Some(socket) => socket,
-                None => crate::effects::fleet_reach(&self.settings)?
-                    .socket()?
-                    .to_path_buf(),
-            },
-        )
+        Ok(match &fleet.lane_socket {
+            Some(socket) => socket.clone(),
+            None => crate::effects::fleet_reach(&self.settings)?
+                .socket()?
+                .to_path_buf(),
+        })
     }
 
     fn controller_target(&self, fleet: &FleetState) -> Result<Option<Target>> {
@@ -2432,7 +2425,7 @@ impl Wake {
                         key: "wake-lookup-encode",
                         cause: error.to_string(),
                     })?;
-                return Ok(vec![
+                let mut args = vec![
                     "deliver".to_owned(),
                     "--controller-record".to_owned(),
                     self.fleet.display().to_string(),
@@ -2444,7 +2437,11 @@ impl Wake {
                     encoded_lookup,
                     "--session-id".to_owned(),
                     lookup.session_id.clone(),
-                ]);
+                ];
+                if room && target.harness == Harness::Claude {
+                    args.push("--account-room".to_owned());
+                }
+                return Ok(args);
             }
             WakeTarget::Tmux {
                 pane,

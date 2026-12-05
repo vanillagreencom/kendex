@@ -562,10 +562,17 @@ mod herdr {
             original: &Identity,
             foreground: Option<&Identity>,
         ) -> Result<bool> {
-            let detail = match self.detail_on(rpc) {
-                Ok(detail) => detail,
-                Err(error) if error.key() == "hc-terminal-not-found" => return Ok(false),
-                Err(error) => return Err(error),
+            let detail = self.exact_detail_on(rpc)?;
+            Self::guarded_live_at(detail.as_ref(), original, foreground)
+        }
+
+        fn guarded_live_at(
+            detail: Option<&Detail>,
+            original: &Identity,
+            foreground: Option<&Identity>,
+        ) -> Result<bool> {
+            let Some(detail) = detail else {
+                return Ok(false);
             };
             match detail.program(original.pid) {
                 Program::Exited { .. } | Program::Stopped | Program::Lost => return Ok(false),
@@ -581,7 +588,7 @@ mod herdr {
                 }
                 require_foreground(original, foreground)?;
             }
-            require_label(&detail)?;
+            require_label(detail)?;
             Ok(true)
         }
 
@@ -596,12 +603,23 @@ mod herdr {
             rpc: &mut Rpc,
             original: &Identity,
         ) -> Result<Retirement> {
-            let detail = match self.detail_on(rpc) {
-                Ok(detail) => Some(detail),
-                Err(error) if error.key() == "hc-terminal-not-found" => None,
-                Err(error) => return Err(error),
-            };
-            let program = detail.as_ref().map(|detail| detail.program(original.pid));
+            let detail = self.exact_detail_on(rpc)?;
+            Self::original_retirement_at(detail.as_ref(), original)
+        }
+
+        fn exact_detail_on(&self, rpc: &mut Rpc) -> Result<Option<Detail>> {
+            match self.detail_on(rpc) {
+                Ok(detail) => Ok(Some(detail)),
+                Err(error) if error.key() == "hc-terminal-not-found" => Ok(None),
+                Err(error) => Err(error),
+            }
+        }
+
+        fn original_retirement_at(
+            detail: Option<&Detail>,
+            original: &Identity,
+        ) -> Result<Retirement> {
+            let program = detail.map(|detail| detail.program(original.pid));
             if matches!(program, Some(Program::Unreadable)) {
                 return Err(Error::refused("hc-program-unreadable", &[]));
             }
@@ -786,64 +804,76 @@ mod herdr {
             &self,
             owns: &dyn Fn(&str) -> bool,
         ) -> Result<Retirement> {
-            use crate::observe::{self, ProcessReading};
             with_connection(Some(&self.terminal.core), |rpc, core| {
-                let disposition = self
-                    .terminal
-                    .read_original_retirement(rpc, &self.original)?;
-                let foreground_ended = ended(&self.foreground)?;
-                let unread = || Error::refused("hc-foreground-unreadable", &[]);
-                if matches!(disposition, Retirement::TerminalAbsent) {
-                    return if foreground_ended {
-                        Ok(disposition)
-                    } else {
-                        Err(unread())
-                    };
-                }
-                let detail = self.terminal.detail_on(rpc)?;
-                require_label(&detail)?;
-                let Some(pid) = detail
-                    .pid
-                    .filter(|pid| detail.program(*pid) == Program::Live)
-                else {
-                    return if foreground_ended && matches!(detail.state, State::Finished) {
-                        Ok(disposition)
-                    } else {
-                        Err(unread())
-                    };
-                };
-                guarded_entry(rpc, &core)?;
-                if matches!(disposition, Retirement::Standing)
-                    && !foreground_ended
-                    && self.require_foreground(rpc).is_ok()
-                {
-                    return Ok(Retirement::Standing);
-                }
-                match observe::foreground(pid, owns, None) {
-                    ProcessReading::Harness { identity } if identity != self.foreground => {
-                        Err(Error::refused("hc-foreground-replaced", &[]))
-                    }
-                    ProcessReading::ShellsOnly
-                        if foreground_ended && matches!(disposition, Retirement::Standing) =>
-                    {
-                        Ok(Retirement::ForegroundEnded)
-                    }
-                    ProcessReading::ForegroundOther {
-                        pid: foreground, ..
-                    } if foreground_ended && foreground == pid && pid != self.original.pid => {
-                        Ok(disposition)
-                    }
-                    ProcessReading::Unread { cause } => Err(Error::refused(
-                        "hc-foreground-unreadable",
-                        &[("cause", cause)],
-                    )),
-                    ProcessReading::ShellsOnly
-                    | ProcessReading::HarnessUp
-                    | ProcessReading::Harness { .. }
-                    | ProcessReading::ForegroundShell { .. }
-                    | ProcessReading::ForegroundOther { .. } => Err(unread()),
-                }
+                let detail = self.terminal.exact_detail_on(rpc)?;
+                self.transfer_retirement_at(rpc, &core, detail.as_ref(), false, owns)
             })
+        }
+
+        fn transfer_retirement_at(
+            &self,
+            rpc: &mut Rpc,
+            core: &Core,
+            detail: Option<&Detail>,
+            entry_checked: bool,
+            owns: &dyn Fn(&str) -> bool,
+        ) -> Result<Retirement> {
+            use crate::observe::{self, ProcessReading};
+            let disposition = TerminalRef::original_retirement_at(detail, &self.original)?;
+            let foreground_ended = ended(&self.foreground)?;
+            let unread = || Error::refused("hc-foreground-unreadable", &[]);
+            if matches!(disposition, Retirement::TerminalAbsent) {
+                return if foreground_ended {
+                    Ok(disposition)
+                } else {
+                    Err(unread())
+                };
+            }
+            let detail = detail.ok_or_else(unread)?;
+            require_label(detail)?;
+            let Some(pid) = detail
+                .pid
+                .filter(|pid| detail.program(*pid) == Program::Live)
+            else {
+                return if foreground_ended && matches!(detail.state, State::Finished) {
+                    Ok(disposition)
+                } else {
+                    Err(unread())
+                };
+            };
+            if !entry_checked {
+                guarded_entry(rpc, core)?;
+            }
+            if matches!(disposition, Retirement::Standing)
+                && !foreground_ended
+                && self.require_foreground(rpc).is_ok()
+            {
+                return Ok(Retirement::Standing);
+            }
+            match observe::foreground(pid, owns, None) {
+                ProcessReading::Harness { identity } if identity != self.foreground => {
+                    Err(Error::refused("hc-foreground-replaced", &[]))
+                }
+                ProcessReading::ShellsOnly
+                    if foreground_ended && matches!(disposition, Retirement::Standing) =>
+                {
+                    Ok(Retirement::ForegroundEnded)
+                }
+                ProcessReading::ForegroundOther {
+                    pid: foreground, ..
+                } if foreground_ended && foreground == pid && pid != self.original.pid => {
+                    Ok(disposition)
+                }
+                ProcessReading::Unread { cause } => Err(Error::refused(
+                    "hc-foreground-unreadable",
+                    &[("cause", cause)],
+                )),
+                ProcessReading::ShellsOnly
+                | ProcessReading::HarnessUp
+                | ProcessReading::Harness { .. }
+                | ProcessReading::ForegroundShell { .. }
+                | ProcessReading::ForegroundOther { .. } => Err(unread()),
+            }
         }
 
         /// This is an acting proof. A port, label or pid in isolation gives
@@ -857,18 +887,35 @@ mod herdr {
 
         /// Read a controller's screen only while its exact guarded foreground
         /// holds the recorded terminal. Proved retirement has no screen.
-        pub(crate) fn controller_screen(&self) -> Result<Option<String>> {
-            with_connection(Some(&self.terminal.core), |rpc, _| {
-                let live = |rpc: &mut Rpc| {
-                    self.terminal
-                        .guarded_live_on(rpc, &self.original, Some(&self.foreground))
+        pub(crate) fn controller_screen(
+            &self,
+            owns: &dyn Fn(&str) -> bool,
+        ) -> Result<Option<String>> {
+            with_connection(Some(&self.terminal.core), |rpc, core| {
+                let live = |detail: Option<&Detail>| {
+                    TerminalRef::guarded_live_at(detail, &self.original, Some(&self.foreground))
+                        .is_ok_and(|standing| standing)
                 };
-                if !live(rpc)? {
-                    return Ok(None);
+                let without_screen =
+                    |rpc: &mut Rpc, detail: Option<&Detail>, entry_checked| match self
+                        .transfer_retirement_at(rpc, &core, detail, entry_checked, owns)?
+                    {
+                        Retirement::Standing => {
+                            Err(Error::refused("hc-foreground-unreadable", &[]))
+                        }
+                        Retirement::ForegroundEnded
+                        | Retirement::OriginalEnded
+                        | Retirement::TerminalAbsent => Ok(None),
+                    };
+                let before = self.terminal.exact_detail_on(rpc)?;
+                if !live(before.as_ref()) {
+                    return without_screen(rpc, before.as_ref(), false);
                 }
+                guarded_entry(rpc, &core)?;
                 let screen = self.terminal.capture_on(rpc);
-                if !live(rpc)? {
-                    return Ok(None);
+                let after = self.terminal.exact_detail_on(rpc)?;
+                if !live(after.as_ref()) {
+                    return without_screen(rpc, after.as_ref(), true);
                 }
                 screen.map(Some)
             })

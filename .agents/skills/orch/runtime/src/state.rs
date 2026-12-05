@@ -2322,10 +2322,11 @@ impl FleetState {
         doc: &Document,
         intents: impl FnOnce() -> Result<Vec<Intent>>,
     ) -> Result<Self> {
+        let overseer = field(path, doc, "controller")?;
         Ok(FleetState {
             lanes: fleet_lanes(path, doc)?,
-            overseer: field(path, doc, "controller")?,
-            lane_socket: agent_runtime::effects::lane_socket(path, doc)?,
+            lane_socket: agent_runtime::effects::lane_socket(path, doc, overseer.as_ref())?,
+            overseer,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
             alert_verdicts: alert_verdicts(doc).to_vec(),

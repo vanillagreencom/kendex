@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -255,6 +255,121 @@ pub enum LaneVerdict {
 /// not be read.
 pub fn last_row(file: &Path) -> Reading<Row> {
     read_file(file, last_row_in)
+}
+
+/// Read a growing row file without rereading complete rows. The cursor is
+/// owned by one bound session and callers reset it when that binding changes.
+#[derive(Default)]
+pub struct RowCursor {
+    file: Option<(u64, u64)>,
+    offset: u64,
+    position: usize,
+    last: Option<(usize, Reading<Row>)>,
+}
+
+impl RowCursor {
+    pub fn read(&mut self, path: &Path) -> Reading<Row> {
+        let unread = Reading::Unreadable {
+            cause: "rows-file-unreadable",
+        };
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                *self = Self::default();
+                return Reading::Gone;
+            }
+            Err(_) => return unread,
+        };
+        let Ok(metadata) = file.metadata() else {
+            return unread;
+        };
+        let identity = (metadata.dev(), metadata.ino());
+        if self.file != Some(identity) || metadata.len() < self.offset {
+            *self = Self {
+                file: Some(identity),
+                ..Self::default()
+            };
+        }
+        if metadata.len() == self.offset {
+            return self.last_at(self.position);
+        }
+        if file.seek(SeekFrom::Start(self.offset)).is_err() {
+            return unread;
+        }
+        let mut rows = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match rows.read_line(&mut line) {
+                Ok(0) => return self.last_at(self.position),
+                Err(_) => return unread,
+                Ok(len) => {
+                    let position = self.position + 1;
+                    // A trailing fragment is visible to the reader, but an
+                    // append may complete it. Keep the cursor before it.
+                    let Some(row) = line.strip_suffix('\n') else {
+                        return if line.trim().is_empty() {
+                            self.last_at(position)
+                        } else {
+                            row_in(&line, position)
+                        };
+                    };
+                    if !row.trim().is_empty() {
+                        self.last = Some((position, row_in(row, position)));
+                    }
+                    self.position = position;
+                    self.offset += len as u64;
+                }
+            }
+        }
+    }
+
+    fn last_at(&self, position: usize) -> Reading<Row> {
+        match &self.last {
+            Some((row, reading)) if position - row < SPAN => reading.clone(),
+            Some(_) | None => Reading::Gone,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn row_cursor_keeps_positions_and_last_span_across_appends_and_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("managed.jsonl");
+    let mut cursor = RowCursor::default();
+    let stop = r#"{"harness":"claude","event":"Stop"}"#;
+    let mut text = format!("{stop}\n\n{{\"harness\":\"claude\"");
+    fs::write(&file, &text).unwrap();
+    assert_eq!(cursor.read(&file), last_row(&file));
+    assert_eq!(cursor.position, 2);
+
+    let tail = ",\"event\":\"Stop\"}\n";
+    text.push_str(tail);
+    OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(tail.as_bytes())
+        .unwrap();
+    assert!(matches!(cursor.read(&file), Reading::Live(row) if row.position == 3));
+    assert_eq!(cursor.read(&file), last_row(&file));
+
+    let blanks = "\n".repeat(SPAN);
+    OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(blanks.as_bytes())
+        .unwrap();
+    assert_eq!(cursor.read(&file), Reading::Gone);
+
+    let replacement = dir.path().join("replacement");
+    fs::write(&replacement, format!("{blanks}{text}")).unwrap();
+    fs::rename(replacement, &file).unwrap();
+    assert!(matches!(cursor.read(&file), Reading::Live(row) if row.position == SPAN + 3));
+    fs::write(&file, format!("{stop}\n")).unwrap();
+    assert!(matches!(cursor.read(&file), Reading::Live(row) if row.position == 1));
 }
 
 /// The launch boundary, in the same one-based line positions as [`Row`].

@@ -281,8 +281,8 @@ fn terminal(state: TerminalState) -> Option<Terminal> {
     })
 }
 
-/// The item's one lane record, with the tmux socket the controller record
-/// names, open intents, settled launch and close evidence, and whether its mail root has a valid shape.
+/// The item's lane record, its saved tmux reach, its effect evidence and
+/// whether its mail root has a valid shape.
 #[allow(
     clippy::disallowed_methods,
     reason = "the close verb's one read of the fleet record before it acts, a snapshot it judges; the close transition re-reads under the lock"
@@ -323,10 +323,7 @@ fn read_lane(path: &Path, item: &str) -> Result<(Lane, Option<PathBuf>, Vec<Inte
             };
             Ok((
                 (*lane).clone(),
-                fleet
-                    .overseer
-                    .as_ref()
-                    .and_then(agent_runtime::effects::overseer_socket),
+                fleet.lane_socket,
                 fleet.intents,
                 valid_mail_root,
             ))

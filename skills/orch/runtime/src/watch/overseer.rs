@@ -1439,19 +1439,39 @@ const TRANSFER_ROW: &str = "overseer-transfer";
 /// The duty's pass: the one verdict, stored in `slot`, then the count, the
 /// line and the request.
 pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
-    observe_with_reset_bound(
-        pass,
-        slot,
-        DEFAULT_CONTROLLER_RESET_WAIT_SECS,
-        &mut RuntimeRead::default(),
-    )
+    ControllerObservation::default().read(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
 }
 
 #[derive(Default)]
-struct RuntimeRead<'a> {
+pub struct ControllerObservation<'a> {
     engine: Option<&'a EngineSettings>,
     fleet: Option<&'a Path>,
     failure: Option<ControllerFailure>,
+    rows: Option<ControllerRows>,
+}
+
+impl<'a> ControllerObservation<'a> {
+    pub fn new(engine: &'a EngineSettings, fleet: &'a Path) -> Self {
+        Self {
+            engine: Some(engine),
+            fleet: Some(fleet),
+            ..Self::default()
+        }
+    }
+
+    pub fn read(&mut self, pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
+        let mut out = Produced::default();
+        let judged = pass_verdict(pass, &mut out, reset_wait_secs, self);
+        slot.store(judged);
+        out
+    }
+}
+
+struct ControllerRows {
+    binding: agent_runtime::host::HerdrController,
+    generation: Option<u64>,
+    file: PathBuf,
+    cursor: rows::RowCursor,
 }
 
 struct ControllerFailure {
@@ -1464,23 +1484,11 @@ struct ControllerFailure {
     cursor: agent_runtime::session::CodexFailureCursor,
 }
 
-fn observe_with_reset_bound(
-    pass: &Pass,
-    slot: &Slot,
-    reset_wait_secs: u64,
-    runtime: &mut RuntimeRead<'_>,
-) -> Produced {
-    let mut out = Produced::default();
-    let judged = pass_verdict(pass, &mut out, reset_wait_secs, runtime);
-    slot.store(judged);
-    out
-}
-
 fn pass_verdict(
     pass: &Pass,
     out: &mut Produced,
     reset_wait_secs: u64,
-    runtime: &mut RuntimeRead<'_>,
+    runtime: &mut ControllerObservation<'_>,
 ) -> Judged {
     let at = pass.now;
     let judged = |verdict: Verdict, pane_key: Option<String>| Judged {
@@ -1970,7 +1978,7 @@ fn pass_verdict(
 fn observe_controller_terminal(
     record: &Record,
     pass: &Pass,
-    runtime: &mut RuntimeRead<'_>,
+    runtime: &mut ControllerObservation<'_>,
 ) -> Result<(Option<Reads>, Option<u32>), String> {
     match &record.host {
         RecordHost::Tmux {
@@ -1980,6 +1988,7 @@ fn observe_controller_terminal(
             ..
         } => {
             runtime.failure = None;
+            runtime.rows = None;
             let sockets = agent_runtime::effects::fleet_sockets(
                 pass.fleet.overseer.as_ref().and_then(overseer_socket),
                 pass.server.map(Path::to_path_buf),
@@ -1996,7 +2005,7 @@ fn observe_controller_terminal(
                             Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
                             None => record.harness.is_some(),
                         };
-                    let (rows, record_failure) = session_rows(record, pass, &mut runtime.failure);
+                    let (rows, record_failure) = session_rows(record, pass, runtime);
                     Ok((
                         Some(Reads {
                             process,
@@ -2025,7 +2034,7 @@ fn observe_controller_terminal(
                 Reading::Gone => return Ok((None, None)),
                 Reading::Unreadable { cause } => return Err(cause.to_owned()),
             };
-            let (rows, record_failure) = session_rows(record, pass, &mut runtime.failure);
+            let (rows, record_failure) = session_rows(record, pass, runtime);
             Ok((
                 Some(Reads {
                     process: ProcessReading::Harness {
@@ -2058,14 +2067,10 @@ fn terminal_window(record: &Record) -> &str {
 fn session_rows(
     record: &Record,
     pass: &Pass,
-    cached: &mut Option<ControllerFailure>,
+    runtime: &mut ControllerObservation<'_>,
 ) -> (Option<Reading<SessionObservation>>, bool) {
-    let hook_rows = || {
-        record
-            .session_rows
-            .as_deref()
-            .map(|path| (pass.readers.rows)(path).map(rows::observe_session))
-    };
+    let mut hook_rows = || hook_session_rows(record, pass, &mut runtime.rows);
+    let cached = &mut runtime.failure;
     let caller = Caller::of(record);
     let (Some(harness @ (Harness::Codex | Harness::Copilot)), Some(home), Some(cwd), Some(id)) = (
         record.harness,
@@ -2108,6 +2113,40 @@ fn session_rows(
             (hook_rows(), false)
         }
     }
+}
+
+fn hook_session_rows(
+    record: &Record,
+    pass: &Pass,
+    cached: &mut Option<ControllerRows>,
+) -> Option<Reading<SessionObservation>> {
+    let Some(path) = record.session_rows.as_deref() else {
+        *cached = None;
+        return None;
+    };
+    let read = match &record.host {
+        RecordHost::Tmux { .. } => (pass.readers.rows)(path),
+        RecordHost::Herdr(binding) => {
+            if cached.as_ref().is_none_or(|rows| {
+                rows.binding != *binding
+                    || rows.generation != record.generation
+                    || rows.file != path
+            }) {
+                *cached = Some(ControllerRows {
+                    binding: binding.clone(),
+                    generation: record.generation,
+                    file: path.to_path_buf(),
+                    cursor: rows::RowCursor::default(),
+                });
+            }
+            cached
+                .as_mut()
+                .expect("the bound row cursor is present")
+                .cursor
+                .read(path)
+        }
+    };
+    Some(read.map(rows::observe_session))
 }
 
 fn incremental_codex_failure(
@@ -3934,7 +3973,7 @@ struct Observation {
     reason = "the observation duty's transfer request goes through `run_transfer` and its wall record through `ops::apply`"
 )]
 fn body<'a>(ctx: Observation) -> Body<'a> {
-    let mut failure = None;
+    let mut cursors = (None, None);
     Box::new(move |tick: &Tick| {
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
             return Ok(Produced::default());
@@ -4044,12 +4083,9 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let mut runtime = RuntimeRead {
-            engine: Some(&ctx.settings.engine),
-            fleet: Some(&ctx.path),
-            failure: failure.take(),
-        };
-        let mut produced = observe_with_reset_bound(
+        let mut runtime = ControllerObservation::new(&ctx.settings.engine, &ctx.path);
+        (runtime.failure, runtime.rows) = std::mem::take(&mut cursors);
+        let mut produced = runtime.read(
             &Pass {
                 fleet: &fleet,
                 readers: &readers,
@@ -4070,9 +4106,8 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             },
             &ctx.slot,
             ctx.settings.controller.reset_wait_secs.get().unwrap_or(0),
-            &mut runtime,
         );
-        failure = runtime.failure;
+        cursors = (runtime.failure, runtime.rows);
         let mailbox = crate::mailbox::Mailbox::new(reach.mail_program);
         let halted = |lane: &crate::state::Lane| mailbox.lane_halted(lane);
         // Every detached relaunch's outcome, whatever the controller's

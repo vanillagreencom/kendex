@@ -1152,15 +1152,12 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
     };
     let readers = Readers::kernel();
-    let sockets = agent_runtime::effects::fleet_sockets(
-        fleet.lane_socket.clone().or_else(|| {
-            fleet
-                .overseer
-                .as_ref()
-                .and_then(agent_runtime::effects::overseer_socket)
-        }),
-        crate::effects::lane_reach(path, settings)?.socket,
-    );
+    let sockets: Vec<_> = match fleet.lane_socket.clone() {
+        Some(socket) => Some(socket),
+        None => crate::effects::fleet_reach(settings)?.socket,
+    }
+    .into_iter()
+    .collect();
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1363,12 +1360,7 @@ pub fn observe(pass: &Pass) -> Produced {
     hosted::prune_close_markers(pass, &mut out);
     hosted::complete_parks(pass, &mut out);
     let sockets = agent_runtime::effects::fleet_sockets(
-        pass.fleet.lane_socket.clone().or_else(|| {
-            pass.fleet
-                .overseer
-                .as_ref()
-                .and_then(agent_runtime::effects::overseer_socket)
-        }),
+        pass.fleet.lane_socket.clone(),
         pass.server.map(Path::to_path_buf),
     );
     let observed: Vec<Observed> = in_flight

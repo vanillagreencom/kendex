@@ -139,6 +139,8 @@ impl Prepared {
             return Err(write_failed(&self.destination, "destination-changed"));
         }
         if let Some(stage) = &self.stage {
+            #[cfg(test)]
+            tests::before_rename();
             std::fs::rename(stage, &self.destination)
                 .map_err(|_| write_failed(&self.destination, "rename"))?;
             self.stage = None;
@@ -323,6 +325,90 @@ fn same_file(a: &Path, b: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_rename() {
+        if let Some(check) = BEFORE_RENAME.with(|slot| slot.borrow_mut().take()) {
+            check();
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the fixture enters the journal commit path with a competing prepared snapshot"
+    )]
+    fn explicit_snapshot_holds_the_fleet_lock_at_rename() {
+        use crate::record::Locking;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join(record::FLEET_FILE_NAME);
+        let snapshot = dir.path().join("handoff.md");
+        let explicit = dir.path().join("explicit.md");
+        let recovery = dir.path().join("recovery.md");
+        std::fs::write(&fleet, r#"{"controller":{"generation":1}}"#).unwrap();
+        std::fs::write(&snapshot, "Start here: prior generation=1\n").unwrap();
+        std::fs::write(&explicit, "The explicit body.\n").unwrap();
+        std::fs::write(&recovery, "The competing body.\n").unwrap();
+        let at = Env::system().unwrap();
+        let opener = Opener {
+            misplaced: &|_| None,
+            amend: &|text| Ok(text.to_owned()),
+        };
+        let competing = std::cell::RefCell::new(Some(
+            prepare_recovery(
+                &recovery,
+                &snapshot,
+                1,
+                &serde_json::Value::Null,
+                &opener,
+                &at,
+            )
+            .unwrap(),
+        ));
+        let lock_path = record::lock_path(&fleet);
+        BEFORE_RENAME.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let file = std::fs::OpenOptions::new().create(true).truncate(false)
+                    .read(true).write(true).open(lock_path).unwrap();
+                // This descriptor would let a competing writer acquire the
+                // lock if the explicit writer released it before rename.
+                let mut lock = fd_lock::RwLock::new(file);
+                assert!(matches!(lock.try_write(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+            }));
+        });
+        write(
+            &fleet,
+            &explicit,
+            &snapshot,
+            false,
+            &opener,
+            &at,
+            Locking::FLOCK,
+        )
+        .unwrap();
+        assert!(BEFORE_RENAME.with(|slot| slot.borrow().is_none()));
+        let winner = std::fs::read_to_string(&snapshot).unwrap();
+        assert!(winner.contains("The explicit body."));
+        let refused = crate::journal::commit_with_handoff(&fleet, Locking::FLOCK, &|| {}, |doc| {
+            doc[MEMBER]["pending"] = serde_json::Value::Bool(true);
+            Ok::<_, Error>((
+                (),
+                Some(competing.borrow_mut().take().expect("one snapshot compare")),
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(refused.key(), "handoff-write-failed");
+        assert_eq!(std::fs::read_to_string(&snapshot).unwrap(), winner);
+        assert_eq!(
+            record::read_document(&fleet).unwrap().unwrap()[MEMBER]["pending"],
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     #[allow(

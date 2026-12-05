@@ -4235,12 +4235,7 @@ fn relaunch_lane(
     locking: Locking,
 ) -> Result<serde_json::Value> {
     let view = agent_runtime::effects::fleet_view(path)?;
-    let socket = view.lane_socket.or_else(|| {
-        view.overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket)
-    });
-    let Some(socket) = socket else {
+    let Some(socket) = view.lane_socket else {
         return Err(agent_runtime::Error::refused(
             "server-socket-unrecorded",
             &[("field", "lane_tmux_socket")],

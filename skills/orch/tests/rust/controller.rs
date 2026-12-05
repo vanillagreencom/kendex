@@ -1187,10 +1187,6 @@ fn a_successor_running_another_account_than_its_launch_named_is_refused_before_r
 }
 
 fn split_sleep_sibling(server: &Server, pane: &str) -> (String, u32) {
-    split_sibling(server, pane, "exec /bin/sleep 90")
-}
-
-fn split_sibling(server: &Server, pane: &str, command: &str) -> (String, u32) {
     let split = tmux(
         &server.socket,
         &[
@@ -1201,7 +1197,7 @@ fn split_sibling(server: &Server, pane: &str, command: &str) -> (String, u32) {
             "#{pane_id} #{pane_pid}",
             "-t",
             pane,
-            command,
+            "exec /bin/sleep 90",
         ],
     );
     assert!(split.status.success(), "{}", stderr(&split));
@@ -10283,11 +10279,12 @@ fn a_tmux_transfer_refuses_to_retire_an_adopted_child_over_its_live_shell() {
 fn a_herdr_quota_resume_reaches_only_the_recorded_generation() {
     use agent_runtime::Harness;
     use agent_runtime::clock::{Clock, SystemClock};
+    use agent_runtime::controller::views::{AccountState, Seat};
     use agent_runtime::reading::Reading;
     use agent_runtime::rows::{SessionIdle, last_row, observe_session};
-    use agent_runtime::settings::Roots;
+    use agent_runtime::settings::{Roots, Succession};
     use orch_runtime::schedule::Duty;
-    use orch_runtime::watch::{Baseline, Tick, baseline::Row, wake};
+    use orch_runtime::watch::{Baseline, Change, Tick, lanes, overseer as watch, wake};
 
     if !PrivateHerdrController::available() {
         return;
@@ -10309,15 +10306,26 @@ fn a_herdr_quota_resume_reaches_only_the_recorded_generation() {
     let managed = stub_dir.join("claude");
     let producer = std::fs::read_to_string(stub("stub-confirm")).unwrap();
     let mut managed_rows = producer.strip_suffix("done\n").unwrap().to_owned();
+    let hook = format!(
+        "ORCH_STATE_DIR='{}' '{}' --no-private-env turn-end --hook-dir '{}'",
+        home.display(),
+        binary().display(),
+        hook_dir.display()
+    );
     managed_rows.push_str(&format!(
-        r#"  if [ -f "$cwd/fixture-published" ]; then
-    printf '{{"session_id":"%s","hook_event_name":"Stop"}}\n' "$session" | ORCH_STATE_DIR='{}' '{}' --no-private-env turn-end --hook-dir '{}' > /dev/null 2> '{}'
-    printf '{{"session_id":"%s","hook_event_name":"PostModelSwitch","to_model":"fixture-unresolved"}}\n' "$session" | ORCH_STATE_DIR='{}' '{}' --no-private-env turn-end --hook-dir '{}' > /dev/null 2> '{}'
+        r#"  if [ "$line" = 'record the wall' ]; then
+    printf '{{"session_id":"%s","hook_event_name":"StopFailure","error":"rate_limit"}}\n' "$session" | {hook} row StopFailure > /dev/null 2> '{}'
+  elif [ "$line" = 'show the banner' ]; then
+    printf '%s\n' "You've hit your session limit · resets 6pm (UTC)"
+    printf '\xe2\x9d\xaf\xc2\xa0\n'
+  elif [ -f "$cwd/fixture-published" ]; then
+    printf '{{"session_id":"%s","hook_event_name":"Stop"}}\n' "$session" | {hook} > /dev/null 2> '{}'
+    printf '{{"session_id":"%s","hook_event_name":"PostModelSwitch","to_model":"fixture-unresolved"}}\n' "$session" | {hook} > /dev/null 2> '{}'
   fi
 done
 "#,
-        home.display(), binary().display(), hook_dir.display(), home.join("managed-row.err").display(),
-        home.display(), binary().display(), hook_dir.display(), home.join("managed-model.err").display(),
+        home.join("managed-wall.err").display(), home.join("managed-row.err").display(),
+        home.join("managed-model.err").display(),
     ));
     write_executable(&managed, managed_rows);
     let binaries = format!("claude={}", managed.display());
@@ -10376,35 +10384,174 @@ done
     ) else {
         panic!("published controller has no transcript: {controller}");
     };
-    let turns_before = file_turns(&transcript);
-    assert_eq!(turns_before, ["Take the fleet."]);
+    assert_eq!(file_turns(&transcript), ["Take the fleet."]);
     let rows = Path::new(controller["session_rows"].as_str().unwrap());
     std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
     assert!(!rows.is_file());
+    let prime = |text: &str| {
+        let mut agent = program(agent_runtime());
+        runner.apply_env(&mut agent);
+        let reply = agent
+            .args(["deliver", "--controller-record"])
+            .arg(&fleet)
+            .args([
+                "--controller-generation",
+                &generation.to_string(),
+                "--line",
+                text,
+            ])
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{}", stderr(&reply));
+    };
+    prime("record the wall");
+    let load = || {
+        orch_runtime::state::load(&fleet)
+            .unwrap()
+            .unwrap()
+            .into_fleet(&fleet)
+            .unwrap()
+    };
+    let slot = watch::Slot::new();
+    let mut native = watch::ControllerObservation::new(&settings.engine, &fleet);
+    let watch_settings = settings.watch.get().unwrap();
+    let mut observe = |fleet: &orch_runtime::state::FleetState, baseline: &Baseline, room: bool| {
+        native.read(
+            &watch::Pass {
+                fleet,
+                baseline,
+                readers: &lanes::Readers::kernel(),
+                judges: &watch::Judges {
+                    scripts: watch::scripts_dir(&home),
+                    marks: &|_, _| {
+                        Ok(watch::Marks {
+                            key: watch::MarkKey::Below,
+                            value: String::new(),
+                            mark: String::new(),
+                            succession: Succession::Off,
+                            account: String::new(),
+                            resets: String::new(),
+                            status: String::new(),
+                            reserve_only: false,
+                            reason: String::new(),
+                            headroom: String::new(),
+                            context: watch::ContextRead::Unjudged,
+                            decision: None,
+                            own: room.then_some((AccountState::HasRoom, Seat::Room)),
+                        })
+                    },
+                    walk: &|_| panic!("the pending reset does not ask for succession"),
+                    relaunch: &|_| panic!("the reset does not relaunch"),
+                    memory: &|_| Reading::Gone,
+                },
+                settings: &watch_settings,
+                succession: Succession::Off,
+                preference: None,
+                now: 100,
+                transfer: &|_| panic!("the reset does not transfer"),
+                context_record: None,
+                alert: &|_, _| Ok(()),
+                server: None,
+            },
+            &slot,
+            0,
+        )
+    };
+    wait_until(
+        "the managed hook records the quota failure",
+        SETTLE,
+        || matches!(last_row(rows), Reading::Live(row) if row.event.as_deref() == Some("StopFailure")),
+    );
+    observe(&load(), &Baseline::default(), false);
+    let wall = slot.read().unwrap();
+    assert!(
+        matches!(
+            wall.verdict,
+            watch::Verdict::Walled {
+                source: watch::Source::Rows,
+                ..
+            }
+        ),
+        "{wall:?}"
+    );
+    let key = slot.read().unwrap().pane_key.unwrap();
+    prime("show the banner");
+    wait_until(
+        "Claude's old quota banner is visible over the composer",
+        SETTLE,
+        || {
+            String::from_utf8_lossy(
+                &core
+                    .run(&["read", binding.terminal.address.as_str()])
+                    .stdout,
+            )
+            .contains("You've hit your session limit")
+        },
+    );
+    let turns_before = file_turns(&transcript);
+    let mut baseline = Baseline::default();
+    for (kind, value) in [
+        ("overseer-walled", "pending"),
+        ("overseer-wall-reset", "100"),
+        ("overseer-walled-at", "1"),
+    ] {
+        baseline.apply(Change::Set {
+            kind: kind.to_owned(),
+            identity: key.clone(),
+            value: value.to_owned(),
+        });
+    }
+    let mut transferring = load();
+    let transfer = transferring
+        .intents
+        .iter_mut()
+        .find(|row| row.id == intent["id"].as_str().unwrap())
+        .unwrap();
+    transfer.completed_at = None;
+    transfer.reconciled = None;
+    transfer.outcome = agent_runtime::protocol::Outcome::Unconfirmed;
+    let held = observe(&transferring, &baseline, true);
+    assert!(matches!(
+        slot.read().unwrap().verdict,
+        watch::Verdict::Transferring { .. }
+    ));
+    for change in held.changes {
+        baseline.apply(change);
+    }
+    assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+    assert_eq!(baseline.get(wake::RESUME_KIND, wake::OVERSEER_TARGET), None);
+    for change in observe(&load(), &baseline, true).changes {
+        baseline.apply(change);
+    }
+    assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+    let row = baseline
+        .get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
+        .expect("the watch queued the reset")
+        .to_owned();
+    let right = format!("{} {generation}", binding.terminal.local_name());
+    assert_eq!(row.split('|').nth(1), Some(right.as_str()));
+    let mut stale = baseline.clone();
+    stale.apply(Change::Set {
+        kind: wake::RESUME_KIND.to_owned(),
+        identity: wake::OVERSEER_TARGET.to_owned(),
+        value: row.replacen(
+            &right,
+            &format!("{} {}", binding.terminal.local_name(), generation + 1),
+            1,
+        ),
+    });
     std::fs::write(home.join("fixture-published"), "").unwrap();
-    for ask in [generation + 1, generation, generation] {
-        let baseline = Baseline {
-            rows: vec![Row {
-                kind: wake::RESUME_KIND.to_owned(),
-                identity: wake::OVERSEER_TARGET.to_owned(),
-                value: format!(
-                    "{}|{} {ask}|100|wall:1",
-                    wake::WALL_CAUSE,
-                    binding.terminal.local_name()
-                ),
-            }],
-            ..Baseline::default()
-        };
+    for (standing, check) in [(false, &stale), (true, &baseline), (true, &baseline)] {
         let produced = pass(&Tick {
             duty: Duty::Wake,
             now: SystemClock.now(),
             wall: 100,
-            baseline: &baseline,
+            baseline: check,
             clock: &SystemClock,
         })
         .unwrap();
         let actual = file_turns(&transcript);
-        if ask != generation {
+        if !standing {
             assert_eq!(actual, turns_before, "{produced:?}");
         } else {
             assert_eq!(actual.len(), turns_before.len() + 1, "{produced:?}");
@@ -10417,6 +10564,10 @@ done
             );
         }
     }
+    for change in observe(&load(), &baseline, true).changes {
+        baseline.apply(change);
+    }
+    assert_eq!(baseline.get("overseer-walled", &key), None);
     wait_until(
         "the managed hook writes the published row file",
         SETTLE,
@@ -10562,24 +10713,17 @@ fn a_mixed_host_transfer_recovers_on_both_sides_of_exact_retirement() {
         let sibling = before["pane"]
             .as_str()
             .filter(|_| predecessor_host == "tmux" && signal_before_loss)
-            .map(|pane| {
-                let entry = split_sibling(
-                    &server,
-                    pane,
-                    &format!("exec '{}'", stub("stub-confirm").display()),
-                );
-                server.await_composer(&entry.0);
-                let mut fleet = runner.fleet();
-                fleet["lanes"] = json!([lane(
-                    "KEN-6297-LANE",
-                    "running",
-                    &runner,
-                    json!({"pane": entry.0, "server": server.pid, "server_start": server.start,
-                        "pid": entry.1, "start": start_of(entry.1)}),
-                )]);
-                runner.write_fleet(&fleet);
-                entry
-            });
+            .map(|pane| split_sleep_sibling(&server, pane));
+        let lane = if sibling.is_some() && replay == Replay::Publish {
+            let launch = effect_report(&runner.op_fleet(&launch_request("KEN-1", &home)));
+            assert_eq!(launch["intent"]["outcome"], "confirmed", "{launch}");
+            let mut fleet = runner.fleet();
+            fleet.as_object_mut().unwrap().remove("lane_tmux_socket");
+            runner.write_fleet(&fleet);
+            Some(fleet["lanes"][0].clone())
+        } else {
+            None
+        };
         let tools = dir.path().join("signal-tools");
         std::fs::create_dir(&tools).unwrap();
         let reached = dir.path().join("stop-reached");
@@ -10922,33 +11066,9 @@ read -r unused < '{}'
         if let Some((pane, pid)) = sibling {
             assert!(server.panes().contains(&pane));
             assert!(live(pid));
-            assert_eq!(runner.fleet()["lane_tmux_socket"], json!(server.socket));
-            let exact = agent_runtime::record::fleet_path(&home);
-            let roots = agent_runtime::settings::roots(&home).unwrap();
-            let mut settings = orch_runtime::settings::load(
-                &roots,
-                &[],
-                &orch_runtime::settings::Flags {
-                    state_dir: Some(home.clone()),
-                    private_env: false,
-                },
-            )
-            .unwrap();
-            settings.reach = Some(agent_runtime::effects::Reach {
-                socket: Some(decoy.socket.clone()),
-                ..orch_runtime::effects::fleet_mailbox(&settings)
-            });
-            let lane = orch_runtime::effects::lane_reach(&exact, &settings).unwrap();
-            assert_eq!(lane.socket.as_ref(), Some(&server.socket));
-            std::os::unix::fs::symlink(
-                shipped_scripts().parent().unwrap(),
-                home.join(".agents/skills/orch"),
-            )
-            .unwrap();
-            let lane =
-                orch_runtime::watch::lanes::status(&settings, &exact, "KEN-6297-LANE").unwrap();
-            assert_eq!(lane["pane_key"], format!("{} {pane}", server.pid), "{lane}");
-            assert_eq!(lane["state"], "idle", "{lane}");
+        }
+        if let Some(lane) = lane {
+            close_and_relaunch_saved_lane(&runner, &server, &decoy, &lane);
         }
         assert_eq!(decoy_core.run(&["ls", "--json"]).stdout, decoy_terminals);
         if adopted && signal_before_loss {
@@ -10965,6 +11085,90 @@ read -r unused < '{}'
         assert_eq!(runner.fleet()["controller"], published);
         prior_mixed_reader(&runner, intent_id, true);
     }
+}
+
+fn close_and_relaunch_saved_lane(runner: &Runner, server: &Server, decoy: &Server, lane: &Value) {
+    let item = lane["item"].as_str().unwrap();
+    let pane = lane["launch"]["pane"].as_str().unwrap();
+    let pid = lane["launch"]["pid"].as_u64().unwrap() as u32;
+    assert_eq!(runner.fleet()["lane_tmux_socket"], json!(server.socket));
+    assert!(live(pid));
+    let decoy_panes = decoy.panes();
+    let ambient = format!("{},0,0", decoy.socket.display());
+    let env = [("TMUX", ambient.as_str()), ("AGENT_RUNTIME_HOST", "tmux")];
+    let kept = tmux(
+        &server.socket,
+        &["set-option", "-p", "-t", pane, "remain-on-exit", "on"],
+    );
+    assert!(kept.status.success(), "{}", stderr(&kept));
+    assert!(
+        program("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_until("the lane's exact pane is retained dead", SETTLE, || {
+        server.pane_dead(pane)
+    });
+    let shell = tmux(
+        &server.socket,
+        &[
+            "respawn-pane",
+            "-k",
+            "-t",
+            pane,
+            "exec /bin/bash --norc --noprofile",
+        ],
+    );
+    assert!(shell.status.success(), "{}", stderr(&shell));
+    let closed = runner.op_fleet_env(
+        &json!({"op":"close-lane", "item":item, "mode":"keep-sandbox"}),
+        &env,
+    );
+    assert!(closed.status.success(), "{}", stderr(&closed));
+    let closed = reply(&closed);
+    assert_eq!(closed["result"]["word"], "stopped", "{closed}");
+    assert_eq!(runner.fleet()["lanes"][0]["status"], "stopped", "{closed}");
+    let bin = runner.state_dir().join("usage-tool");
+    let usage = runner.state_dir().join("usage-fixture");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&usage).unwrap();
+    std::os::unix::fs::symlink(account_fixtures().join("usage-curl/curl"), bin.join("curl"))
+        .unwrap();
+    std::fs::write(
+        usage.join("planted.usage.json"),
+        json!({
+            "five_hour": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"},
+            "seven_day": {"utilization": 5, "resets_at": "2027-01-01T00:00:00Z"},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = tool_path(&[&bin]);
+    let relaunched = runner.run_env(
+        &["lane", "relaunch", "--fleet", item],
+        &[
+            env[0],
+            env[1],
+            ("PATH", path.as_str()),
+            ("USAGE_FIXTURE_DIR", usage.to_str().unwrap()),
+        ],
+    );
+    assert!(relaunched.status.success(), "{}", stderr(&relaunched));
+    let after = runner.fleet()["lanes"][0].clone();
+    assert_eq!(after["status"], "running", "{after}");
+    let new = after["launch"]["pid"].as_u64().unwrap() as u32;
+    assert_ne!(new, pid);
+    assert!(live(new));
+    assert_eq!(after["launch"]["server"], server.pid);
+    assert!(
+        server
+            .panes()
+            .iter()
+            .any(|pane| after["launch"]["pane"] == *pane)
+    );
+    assert_eq!(decoy.panes(), decoy_panes);
 }
 
 /// Pause the real launcher before it can ask for a terminal. Then hold the

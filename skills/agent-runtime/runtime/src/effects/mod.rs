@@ -222,8 +222,13 @@ pub struct FleetView {
 
 /// The tmux server shared by local lanes. The controller's old socket is
 /// the compatibility source for fleets written before it was recorded here.
-pub fn lane_socket(path: &Path, doc: &crate::record::Document) -> Result<Option<PathBuf>> {
-    crate::record::field(path, doc, "lane_tmux_socket")
+pub fn lane_socket(
+    path: &Path,
+    doc: &crate::record::Document,
+    overseer: Option<&Overseer>,
+) -> Result<Option<PathBuf>> {
+    let saved: Option<PathBuf> = crate::record::field(path, doc, "lane_tmux_socket")?;
+    Ok(saved.or_else(|| overseer.and_then(overseer_socket)))
 }
 
 pub fn remember_lane_socket(doc: &mut crate::record::Document, socket: &Path) {
@@ -359,21 +364,28 @@ pub fn fleet_view(path: &Path) -> Result<FleetView> {
     let doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
-    Ok(FleetView {
-        intents: crate::journal::intents(path, &doc)?,
-        overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
-        lane_socket: lane_socket(path, &doc)?,
-    })
+    let intents = crate::journal::intents(path, &doc)?;
+    fleet_view_with_intents(path, &doc, intents)
 }
 
 fn fleet_view_matching(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetView> {
     let mut doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
+    let intents = crate::journal::take_intents_matching(path, &mut doc, matches)?;
+    fleet_view_with_intents(path, &doc, intents)
+}
+
+fn fleet_view_with_intents(
+    path: &Path,
+    doc: &crate::record::Document,
+    intents: Vec<Intent>,
+) -> Result<FleetView> {
+    let overseer = crate::record::field(path, doc, crate::controller::MEMBER)?;
     Ok(FleetView {
-        intents: crate::journal::take_intents_matching(path, &mut doc, matches)?,
-        overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
-        lane_socket: lane_socket(path, &doc)?,
+        intents,
+        lane_socket: lane_socket(path, doc, overseer.as_ref())?,
+        overseer,
     })
 }
 

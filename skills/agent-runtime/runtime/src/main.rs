@@ -135,6 +135,7 @@ enum Verb {
     /// its own session file; or press one key into a dialog the session
     /// shows. The session is a launch record, or its facts on the line
     /// (`--harness` with the pane, the server and the session).
+    #[command(group(clap::ArgGroup::new("delivery_account_target").args(["harness", "controller_record"])))]
     Deliver {
         #[arg(long, conflicts_with = "harness")]
         record: Option<PathBuf>,
@@ -170,7 +171,7 @@ enum Verb {
         /// The caller read the session's account with room after its reset:
         /// a usage banner on the screen is judged past, every other rung of
         /// the judge kept.
-        #[arg(long, requires = "harness")]
+        #[arg(long, requires = "delivery_account_target")]
         account_room: bool,
         /// The pane holds a transport to a session on another machine whose
         /// harness the caller read running: its foreground is the transport,
@@ -2145,6 +2146,7 @@ fn judge_herdr(
     terminal: &host::HerdrTerminal,
     original: &Identity,
     recorded: Option<&Identity>,
+    account_room: Option<bool>,
 ) -> Judged {
     use host::HerdrProgram as Program;
     let unavailable = |pane, program, cause: &str| Judged {
@@ -2204,7 +2206,7 @@ fn judge_herdr(
             command,
         }),
         herdr_program: Some(Program::Live),
-        state: observe::judge(&screen, harness, &reading, None),
+        state: observe::judge(&screen, harness, &reading, account_room),
         screen_tail: observe::screen_tail(&screen),
         reading: Some(reading),
     }
@@ -2226,6 +2228,7 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
             terminal,
             original,
             rec.fields.harness_process.as_ref(),
+            None,
         ),
     };
     let fields = match judged.pane {
@@ -2403,6 +2406,7 @@ fn controller_session(
     generation: u64,
     expected: Option<(&host::HerdrController, &str)>,
     expected_lookup: Option<&controller::NativeLookup>,
+    account_room: bool,
 ) -> Result<(Session, Judged)> {
     let (controller, binding) = delivery_controller(path, generation)?;
     if expected.is_some_and(|(wanted, id)| {
@@ -2419,6 +2423,11 @@ fn controller_session(
     }
     let word = |field| controller.extra.get(field).and_then(Value::as_str);
     let harness = Harness::named(word("harness").unwrap_or_default())?;
+    if account_room
+        && (harness != Harness::Claude || expected.is_none() || expected_lookup.is_none())
+    {
+        return Err(Error::refused("hc-account-room-unbound", &[]));
+    }
     let file = lookup.map_or(SessionFile::Unbound, SessionFile::ById);
     let judged = judge_herdr(
         harness,
@@ -2426,6 +2435,7 @@ fn controller_session(
         &binding.terminal,
         &binding.original,
         Some(&binding.foreground),
+        account_room.then_some(true),
     );
     Ok((
         Session {
@@ -3327,6 +3337,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     controller_generation.expect("clap requires a generation"),
                     expected.as_ref().zip(session_id.as_deref()),
                     lookup.as_ref(),
+                    account_room,
                 )?
             } else {
                 match (record_path, harness) {

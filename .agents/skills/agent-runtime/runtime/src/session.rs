@@ -2088,7 +2088,10 @@ mod tests {
         fs::write(&file, failed).unwrap();
         assert_eq!(cursor.read(&file), first);
         let replacement = dir.path().join("replacement");
-        fs::write(&replacement, format!("{next}\n")).unwrap();
+        let prior_offset = cursor.offset as usize;
+        let replacement_rows = format!("{next}\n{}", "{}\n".repeat(prior_offset.div_ceil(3)));
+        assert!(replacement_rows.len() >= prior_offset && next.len() < prior_offset);
+        fs::write(&replacement, replacement_rows).unwrap();
         fs::rename(replacement, &file).unwrap();
         assert_eq!(cursor.read(&file), Reading::Live(None));
     }

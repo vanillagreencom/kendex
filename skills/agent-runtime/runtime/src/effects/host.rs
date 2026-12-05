@@ -525,18 +525,16 @@ pub(crate) fn herdr_transfer_retirement(
     settings: &crate::settings::EngineSettings,
 ) -> Result<host::HerdrRetirement> {
     let binaries = settings.harness_binaries.get()?;
-    checked_herdr_retirement(binding, &binaries)
+    binding.transfer_retirement(&|name| owns_controller_process(&binaries, name))
 }
 
-fn checked_herdr_retirement(
-    binding: &host::HerdrController,
+fn owns_controller_process(
     binaries: &std::collections::BTreeMap<Harness, PathBuf>,
-) -> Result<host::HerdrRetirement> {
-    binding.transfer_retirement(&|name| {
-        Harness::ALL.iter().any(|harness| {
-            harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name)
-        })
-    })
+    name: &str,
+) -> bool {
+    Harness::ALL
+        .iter()
+        .any(|harness| harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name))
 }
 
 /// Observe the published controller under the same exact terminal proof
@@ -545,21 +543,10 @@ pub fn observe_herdr_controller(
     binding: &host::HerdrController,
     binaries: &std::collections::BTreeMap<Harness, PathBuf>,
 ) -> Reading<String> {
-    let unread = |error: Error| Reading::Unreadable { cause: error.key() };
-    match checked_herdr_retirement(binding, binaries) {
-        Ok(host::HerdrRetirement::Standing) => match binding.controller_screen() {
-            Ok(Some(screen)) => Reading::Live(screen),
-            Ok(None) => match checked_herdr_retirement(binding, binaries) {
-                Ok(host::HerdrRetirement::Standing) => Reading::Unreadable {
-                    cause: "hc-foreground-unreadable",
-                },
-                Ok(_) => Reading::Gone,
-                Err(error) => unread(error),
-            },
-            Err(error) => unread(error),
-        },
-        Ok(_) => Reading::Gone,
-        Err(error) => unread(error),
+    match binding.controller_screen(&|name| owns_controller_process(binaries, name)) {
+        Ok(Some(screen)) => Reading::Live(screen),
+        Ok(None) => Reading::Gone,
+        Err(error) => Reading::Unreadable { cause: error.key() },
     }
 }
 
@@ -789,15 +776,13 @@ impl Run<'_> {
         Ok((server, session))
     }
 
-    /// Whether `socket` is the one the fleet's controller record names, the
-    /// server its panes stood on; a fleet with no such record names none.
+    /// Only the recorded socket for this kind of launch authorizes restoration.
     fn recorded_socket(&self, socket: &Path, controller: bool) -> Result<bool> {
         let fleet = super::fleet_view(self.path)?;
-        let saved = fleet.overseer.as_ref().and_then(overseer_socket);
         Ok(if controller {
-            saved
+            fleet.overseer.as_ref().and_then(overseer_socket)
         } else {
-            fleet.lane_socket.or(saved)
+            fleet.lane_socket
         }
         .is_some_and(|recorded| recorded == socket))
     }

@@ -234,11 +234,7 @@ pub fn lane_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::eff
     let Some(view) = controller_fleet(path)? else {
         return fleet_reach(settings);
     };
-    match view.lane_socket.or_else(|| {
-        view.overseer
-            .as_ref()
-            .and_then(agent_runtime::effects::overseer_socket)
-    }) {
+    match view.lane_socket {
         Some(socket) => Ok(agent_runtime::effects::Reach {
             socket: Some(socket),
             ..fleet_mailbox(settings)
