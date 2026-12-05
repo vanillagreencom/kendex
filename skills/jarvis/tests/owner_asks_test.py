@@ -1862,16 +1862,18 @@ sys.exit(result.returncode)
 
         parent = self.root / "parent"
         parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": question, "envelope": presenter}))
-        self.mail(self.home, "send", "Only the first one.", "--directive", "--delivery-id", "C123:1.000002",
-                  "--thread-ts", "1.000001", "--parent", str(parent))
+        reply = self.mail(self.home, "send", "Only the first one.", "--directive", "--delivery-id", "C123:1.000002",
+                          "--thread-ts", "1.000001", "--parent", str(parent))
         broken.mkdir()
         result, failure = self.run_cli("deliver")
-        self.assertEqual((result.returncode, len(failure["undelivered"])), (1, 1), result.stderr)
+        self.assertEqual((result.returncode, [(row["id"], row["step"]) for row in failure["undelivered"]]),
+                         (1, [(reply, "lane-mail/send")]), result.stderr)
         self.assertEqual([row for row in self.box(origin, "to-lane") if row["kind"] == "answer"], [])
         broken.rmdir()
         drop.touch()
         result, failure = self.run_cli("deliver")
-        self.assertEqual((result.returncode, len(failure["undelivered"])), (1, 1), result.stderr)
+        self.assertEqual((result.returncode, [(row["id"], row["step"]) for row in failure["undelivered"]]),
+                         (1, [(reply, "lane-mail/send")]), result.stderr)
 
         def registry_timeout(sources, target):
             # A remote project-list timeout spends the remaining pass budget.
@@ -1960,8 +1962,9 @@ sys.exit(result.returncode)
 
         with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6", "STALL_ORIGIN": "1"}):
             result, deliveries = self.run_cli("deliver")
-        self.assertEqual((result.returncode, deliveries["delivered"], [item["id"] for item in deliveries["undelivered"]]),
-                         (1, replies[1:], [failed_notice]), result.stderr)
+        self.assertEqual((result.returncode, deliveries["delivered"],
+                          [(row["id"], row["step"]) for row in deliveries["undelivered"]]),
+                         (1, replies[1:], [(failed_notice, "read-mailboxes")]), result.stderr)
         record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual((record["destination"], record["key"][:2], record["phase"], record["presentation"]),
@@ -1998,6 +2001,18 @@ sys.exit(result.returncode)
         self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
                          (0, replies[:1], []), result.stderr)
         self.assertNotIn(prefix, result.stderr)
+
+    def test_presented_delivery_names_the_unreachable_mailbox_step(self):
+        origin, _, notice = self.owner_presentation(stable=True)
+        self.queue_notice_reply(notice, 2)
+        # The home watch tries the missing root while it remains registered.
+        origin.rename(self.root / "unregistered")
+
+        result, deliveries = self.run_cli("deliver")
+
+        self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                         (1, [], [{"id": notice, "cause": "The required mailbox/lane-mail evidence at local could not be read.",
+                                   "step": "read-mailboxes"}]), result.stderr)
 
     def test_presented_reply_recovers_from_an_obsolete_saved_checkout(self):
         stale, stale_ask, stale_notice = self.owner_presentation(stable=True)

@@ -320,7 +320,7 @@ class Unavailable(ValueError):
 
 
 class DeliveryTrace:
-    """Keep one monotonic timeline for the watch's owner-delivery stderr."""
+    """Track delivery timing and attribute errors to their own attempt."""
 
     def __init__(self):
         self.started = time.monotonic()
@@ -345,13 +345,26 @@ class DeliveryTrace:
             started = time.monotonic()
         try:
             yield
-        except (Unavailable, watch.Failure) as error:
-            record = error.diagnostic if isinstance(error, Unavailable) else error.record
+        except (Unavailable, watch.Failure, OSError) as error:
+            # One pass shares its timeline across destination workers. The
+            # error carries the step until the caller builds its result row.
+            if not hasattr(error, "delivery_step"):
+                error.delivery_step = step
+            record = error.diagnostic if isinstance(error, Unavailable) else getattr(error, "record", None)
             if (record or {}).get("key", [])[1:2] == ["timeout"]:
                 self.timed_out = True
             raise
         finally:
             self.record(step, destination, started, time.monotonic(), deadline)
+
+    @staticmethod
+    def undelivered(item, error, fallback_step):
+        # Receipt validation can fail after the timed command returned.
+        row = {"id": item, "cause": str(error), "step": fallback_step}
+        while error is not None:
+            row["step"] = getattr(error, "delivery_step", row["step"])
+            error = error.__cause__
+        return row
 
     def report(self):
         ended = time.monotonic()
@@ -610,14 +623,14 @@ class Sources:
                 else:
                     result = watch.run(argv, None if target.host else self.session.home, data,
                                        operation=operation, timeout=timeout)
-            if check and result.returncode:
-                if mailbox_read and result.returncode == 2:
-                    receipt = result.stdout.rsplit("\n", 2)[-2:]
-                    if receipt in ([LOCK_REFUSAL, ""], [LOCK_EXPIRY, ""]):
-                        if self.trace is not None and receipt[0] == LOCK_EXPIRY:
-                            self.trace.timed_out = True
-                        raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
-                raise watch.child_failure(operation, result)
+                if check and result.returncode:
+                    if mailbox_read and result.returncode == 2:
+                        receipt = result.stdout.rsplit("\n", 2)[-2:]
+                        if receipt in ([LOCK_REFUSAL, ""], [LOCK_EXPIRY, ""]):
+                            if self.trace is not None and receipt[0] == LOCK_EXPIRY:
+                                self.trace.timed_out = True
+                            raise watch.Failure(operation, "refusal", "lock-failed", result.stderr.strip())
+                    raise watch.child_failure(operation, result)
             return result
         except (OSError, watch.Failure) as error:
             raise source_failure(operation, place, error, mailbox_read=mailbox_read) from error
@@ -669,11 +682,11 @@ class Sources:
             roots = []
             with self.bounded("project-list", target.key, "project-list", target.key) as timeout:
                 entries = watch.destination_projects(target, timeout=timeout)
-            for entry in entries:
-                if entry.state != "ok":
-                    detail = f"{entry.folder}: {entry.cause}" if entry.cause else entry.folder
-                    raise watch.Failure("project-list", "registration-unreadable", entry.state, detail)
-                roots.append(entry.folder)
+                for entry in entries:
+                    if entry.state != "ok":
+                        detail = f"{entry.folder}: {entry.cause}" if entry.cause else entry.folder
+                        raise watch.Failure("project-list", "registration-unreadable", entry.state, detail)
+                    roots.append(entry.folder)
         except watch.Failure as error:
             raise source_failure("project-list", target.key, error) from error
         return roots
@@ -1100,9 +1113,11 @@ class Sources:
                 continue
             route = dict(presentation["route"], presenter=presentation["presenter"])
             delivery = reply["delivery_id"]
+            step = "lane-mail/send"
             try:
                 if not self.answer(route, reply["text"], None, delivery):
                     raise Unavailable("The original ask is unavailable.")
+                step = "lane-mail/present"
                 self.mailbox(local, home, "present", ["--id", reply["id"], "--owner-delivered"])
                 delivered.append(reply["id"])
             except Unavailable as error:
@@ -1111,7 +1126,7 @@ class Sources:
                 # A proved close quiets the warning. The queued reply still
                 # needs an origin receipt before the home marks it delivered.
                 if not close or not (route.get("origin") or PRESENTATION_ID.fullmatch(notice)):
-                    undelivered.append({"id": reply["id"], "cause": str(error)})
+                    undelivered.append(DeliveryTrace.undelivered(reply["id"], error, step))
         return delivered, undelivered
 
     def presented_routes(self, notices):
@@ -1157,7 +1172,8 @@ class Sources:
                                     continue
                             error = lookup_error or failure
                             diagnostic(error, "owner-asks-origin", presentation=notice, destination=":".join(place))
-                            unread.append({"id": notice, "cause": str(error)})
+                            step = "read-mailboxes" if lookup_error is not None else "locate-mailbox"
+                            unread.append(DeliveryTrace.undelivered(notice, error, step))
                         missing.clear()
                     if observed or unread:
                         resolved, unavailable = self.resolved_presentations(notices, observed)
@@ -1179,7 +1195,7 @@ class Sources:
                     missing[notice] = ((destination, root), failure)
                 elif failure is not None:
                     diagnostic(failure, "owner-asks-origin", presentation=notice, destination=destination + ":" + root)
-                    unread.append({"id": notice, "cause": str(failure)})
+                    unread.append(DeliveryTrace.undelivered(notice, failure, "locate-mailbox"))
                 else:
                     observed[notice] = (evidence, ask)
         return observed, unread
@@ -1192,7 +1208,8 @@ class Sources:
             route = presentation["route"]
             close = mailbox["closes"].get(route["ask"]) if mailbox else None
             if ask is None and not close:
-                unread.append({"id": notice, "cause": "The original owner mailbox could not be uniquely located."})
+                error = Unavailable("The original owner mailbox could not be uniquely located.")
+                unread.append(DeliveryTrace.undelivered(notice, error, "locate-mailbox"))
                 continue
             route = dict(route, destination=mailbox["destination"], root=mailbox["root"])
             if close and close.get("replaced_by"):
@@ -1259,7 +1276,7 @@ class Sources:
                     diagnostic(error, "owner-asks-followups", presentation=key, followup=kind,
                                destination="local:" + home)
                     if kind != "resolution":
-                        unconfirmed.append({"id": key, "cause": str(error)})
+                        unconfirmed.append(DeliveryTrace.undelivered(key, error, "lane-mail/present"))
 
         successors = {key: [presentation_route_key(dict(presentation["route"], ask=ask))
                             for ask in close["successors"]]
@@ -1296,7 +1313,7 @@ class Sources:
                 routes = successors.get(key, [])
                 retained = any(route in replacements for route in routes)
                 if read_error is not None and retained:
-                    unconfirmed.append({"id": key, "cause": str(read_error)})
+                    unconfirmed.append(DeliveryTrace.undelivered(key, read_error, "slack/slack"))
                     continue
                 url = next((replacements[route] for route in routes if replacements.get(route)), None)
                 replacement_skipped = False
@@ -1326,7 +1343,7 @@ class Sources:
                     bindings.append(ask["id"])
                 except (Unavailable, ValueError, KeyError) as error:
                     diagnostic(error, "owner-asks-bindings")
-                    unconfirmed.append({"id": key, "cause": str(error)})
+                    unconfirmed.append(DeliveryTrace.undelivered(key, error, "lane-mail/present"))
             follow_up(key, presentation_outcomes(ask, None, presentation))
         return confirmed, bindings, unconfirmed
 
