@@ -400,6 +400,20 @@ class OwnerAsksContract(unittest.TestCase):
         self.page()
         self.assertEqual(self.source.collections, 5)
 
+    def test_partial_collection_warnings_survive_a_page_walk(self):
+        self.source.data = projection(str(self.home), 40)
+        self.source.data["failedDestinations"] = ["ssh:fixture"]
+        self.source.data["readFailures"] = [
+            {"destination": "ssh:fixture", "key": ["mailbox/lane-mail", "refusal", "lock-failed"]}
+        ]
+
+        first = self.page()
+        self.assertEqual(len(first["unread"]), 1)
+        self.assertIn("ssh:fixture", first["unread"][0])
+        final = self.page(cursor=first["nextCursor"], owner=self.new_owner())
+        self.assertTrue(final["complete"])
+        self.assertEqual(final["unread"], first["unread"])
+
     def test_overlapping_first_pages_share_one_collection(self):
         collecting, waiting = threading.Event(), threading.Event()
         collect = self.source.collect
@@ -913,6 +927,18 @@ class PublicOwnerAsks(MailWorld):
         result, unavailable = self.run_cli("render")
         self.assertEqual((result.returncode, unavailable), (1, error), result.stderr)
 
+    def test_unread_mailbox_keeps_the_open_reserved_ask_in_a_readable_mailbox(self):
+        origin = make_project(self.root / "origin")
+        unread = make_project(self.root / "unread", overseer=False)
+        self.register(self.registry, self.home, unread, origin)
+        question = "Approve the archive?"
+        self.mail(origin, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+        (unread / "tmp/lane-mail/overseer/to-overseer.jsonl").mkdir(parents=True)
+
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual((page["activeCount"], [row["what"] for row in page["rows"]]), (1, [question]))
+
     def test_public_read_verbs_return_the_same_mailbox_deadline_response(self):
         attempts = self.root / "read-attempts"
         scratch = self.root / "tmp"
@@ -1073,6 +1099,7 @@ class PublicOwnerAsks(MailWorld):
                     self.assertEqual(page["kind"], "unavailable")
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertNotIn("unread", page)
                 self.assertEqual([row["what"] for row in page["rows"]], expected)
 
     def test_checkout_supplies_data_never_code_or_settings(self):
@@ -3242,6 +3269,7 @@ exec "$BASH" -c "$2"
         self.register(account / "registry", origin, state="unreadable")
         result, partial = self.run_cli(home=satellite)
         self.assertEqual((result.returncode, partial["rows"], partial["complete"]), (0, [], True), result.stderr)
+        self.assertTrue(any("ssh:vg-control" in warning for warning in partial.get("unread", [])), partial)
         record, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
                    if line.startswith("jarvis-session: owner-asks-failure=")]
         self.assertEqual((record["destination"], record["key"]), ("ssh:vg-control", ["project-list", "registration-unreadable", "unreadable"]))
