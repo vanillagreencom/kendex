@@ -78,7 +78,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
    ```
 
-   Follow the common wait and record steps below. With CI admission, a declared selector with a readable classification runs the worker checks and required CI stays pending. When CI or that selection cannot take the change, the entry uses the project's local validation route. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
+   Follow the common wait and record steps below. With CI admission, a declared selector with a readable classification runs the worker checks and required CI stays pending. The entry uses the project's local validation route when CI declines admission or the selector is undeclared, and it stops validation before selector launch and follows the handback below if it cannot build or verify the merge-group context. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
 
    After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head as the source of validation through clean retries.
 
