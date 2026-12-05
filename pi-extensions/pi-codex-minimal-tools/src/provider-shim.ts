@@ -42,6 +42,7 @@ import {
 
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 const JWT_CLAIM_PATH = "https://api.openai.com/auth";
+const CODEX_ACCOUNT_ID_HEADER = "chatgpt-account-id";
 export const IMAGE_SAVE_DISPLAY_MESSAGE_TYPE = "codex-image-generation-display";
 export const WEB_SEARCH_ACTIVITY_MESSAGE_TYPE = "codex-web-search-activity";
 const OPENAI_CODEX_IMAGE_DIR = ".pi/openai-codex-images";
@@ -363,7 +364,10 @@ export async function saveOpenAICodexGeneratedImage(
 	};
 }
 
-function extractAccountId(token: string): string {
+export function resolveCodexAccountId(headers: Headers, token: string): string {
+	const explicitAccountId = headers.get(CODEX_ACCOUNT_ID_HEADER);
+	if (explicitAccountId !== null) return explicitAccountId;
+
 	try {
 		const parts = token.split(".");
 		if (parts.length !== 3) throw new Error("Invalid token");
@@ -444,7 +448,6 @@ function buildBaseCodexHeaders(
 	defaultHeaders: Record<string, string>,
 	modelHeaders: Record<string, string | null | undefined> | undefined,
 	additionalHeaders: Record<string, string | null | undefined> | undefined,
-	accountId: string,
 	token: string,
 ): Headers {
 	// Defaults first, so model and caller headers override them.
@@ -457,19 +460,12 @@ function buildBaseCodexHeaders(
 	}
 
 	headers.set("Authorization", `Bearer ${token}`);
-	headers.set("chatgpt-account-id", accountId);
+	headers.set(CODEX_ACCOUNT_ID_HEADER, resolveCodexAccountId(headers, token));
 	return headers;
 }
 
-function buildSSEHeaders(
-	defaultHeaders: Record<string, string>,
-	modelHeaders: Record<string, string | null | undefined> | undefined,
-	additionalHeaders: Record<string, string | null | undefined> | undefined,
-	accountId: string,
-	token: string,
-	sessionId: string | undefined,
-): Headers {
-	const headers = buildBaseCodexHeaders(defaultHeaders, modelHeaders, additionalHeaders, accountId, token);
+function buildSSEHeaders(baseHeaders: Headers, sessionId: string | undefined): Headers {
+	const headers = new Headers(baseHeaders);
 	headers.set("OpenAI-Beta", "responses=experimental");
 	headers.set("accept", "text/event-stream");
 	headers.set("content-type", "application/json");
@@ -482,15 +478,8 @@ function buildSSEHeaders(
 	return headers;
 }
 
-function buildWebSocketHeaders(
-	defaultHeaders: Record<string, string>,
-	modelHeaders: Record<string, string | null | undefined> | undefined,
-	additionalHeaders: Record<string, string | null | undefined> | undefined,
-	accountId: string,
-	token: string,
-	requestId: string,
-): Headers {
-	const headers = buildBaseCodexHeaders(defaultHeaders, modelHeaders, additionalHeaders, accountId, token);
+function buildWebSocketHeaders(baseHeaders: Headers, requestId: string): Headers {
+	const headers = new Headers(baseHeaders);
 	headers.delete("accept");
 	headers.delete("content-type");
 	headers.delete("OpenAI-Beta");
@@ -1917,7 +1906,6 @@ function createCodexStream<TApi extends Api>(
 				throw new Error(`No API key for provider: ${model.provider}`);
 			}
 
-			const accountId = extractAccountId(apiKey);
 			const cacheSessionId = options?.cacheRetention === "none" ? undefined : options?.sessionId;
 			const codexSessionId = clampOpenAIPromptCacheKey(cacheSessionId);
 			let body = buildRequestBody(model, context, { ...options, maxTokens: await maxTokensForRequest(model, context, options) } as SimpleStreamOptions);
@@ -1928,8 +1916,9 @@ function createCodexStream<TApi extends Api>(
 
 			const websocketRequestId = codexSessionId || createCodexRequestId();
 			const identityHeaders = codexIdentityHeaders(model, (options as { identity?: unknown } | undefined)?.identity);
-			const sseHeaders = buildSSEHeaders(identityHeaders, model.headers, options?.headers, accountId, apiKey, codexSessionId);
-			const websocketHeaders = buildWebSocketHeaders(identityHeaders, model.headers, options?.headers, accountId, apiKey, websocketRequestId);
+			const baseHeaders = buildBaseCodexHeaders(identityHeaders, model.headers, options?.headers, apiKey);
+			const sseHeaders = buildSSEHeaders(baseHeaders, codexSessionId);
+			const websocketHeaders = buildWebSocketHeaders(baseHeaders, websocketRequestId);
 			// A cached WebSocket continuation sends only the new input, so the full body
 			// is serialized only when a failure diagnostic or the SSE request needs it.
 			let bodyJson: string | undefined;
