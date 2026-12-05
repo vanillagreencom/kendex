@@ -1620,6 +1620,125 @@ esac
 }
 
 #[test]
+fn shared_mirror_close_retry_accepts_manual_completion_without_a_tracker_write() {
+    use orch_runtime::ops::boxes::{Cause, Completion, Merged, complete};
+    use orch_runtime::state;
+    use support::write_executable;
+
+    if !support::isolated_row(
+        "shared_mirror_close_retry_accepts_manual_completion_without_a_tracker_write",
+    ) {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut settings = settings::load(
+        &Roots {
+            project: root.into(),
+            common: root.into(),
+        },
+        &[],
+        &Flags {
+            state_dir: Some(root.into()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let linear = root.join("linear");
+    settings.reads.tracker_cli = linear.clone();
+    write_executable(
+        &linear,
+        r#"#!/bin/sh
+root="${0%/*}"
+case "$1 $2" in
+  'graphql --query') cat "$root/item" ;;
+  'issues get')
+    [ "$3" = KEN-2 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 2
+    if [ -f "$root/unread" ]; then
+      printf 'approved-triage-proof-conflict\n' >&2
+      exit 1
+    fi
+    cat "$root/checklist" ;;
+  *) printf '%s\n' "$*" >> "$root/unexpected"; exit 2 ;;
+esac
+"#,
+    );
+    let approved_body = "## Done when\n- [ ] Mirror proof";
+    let effective = |description, completion_state| {
+        fs::write(
+            root.join("checklist"),
+            json!({"description": description, "completion_state": completion_state,
+                   "merged_at": "2026-10-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let set_state = |name, kind| {
+        fs::write(
+            root.join("item"),
+            json!({"issue": {"description": "Synced GitHub description",
+                             "state": {"name": name, "type": kind}}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    fs::write(
+        state::item_path(root, state::FLEET_KEY),
+        json!({
+            "lanes": [{"item": "KEN-1", "status": "running",
+                "cycle": {"repo": "owner/repo", "pr": 1},
+                "carried": [{"item": "KEN-2", "at": "2026-09-30T00:00:00Z"}]}],
+            "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
+                "kind": "approved", "ask": "ask", "answer": "answer", "body": approved_body,
+                "repo": "owner/repo", "number": 42,
+                "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let merged = Merged {
+        repo: "owner/repo",
+        pr: 1,
+        explicit: true,
+    };
+    let close = |done| {
+        complete(
+            &settings,
+            &root.join("gh-never-read"),
+            "KEN-2",
+            &merged,
+            Cause::SandboxGone,
+            done,
+        )
+    };
+    set_state("In Progress", "started");
+    effective(approved_body, None);
+    let open = close(false);
+    fs::write(root.join("unread"), "").unwrap();
+    let unread = close(false);
+    fs::remove_file(root.join("unread")).unwrap();
+    set_state("Done", "completed");
+    effective(
+        "## Done when\n- [x] Mirror proof\n  Evidence: Manual verification",
+        Some("Done"),
+    );
+    assert_eq!(close(true), Completion::Settled(None));
+    for (result, reason) in [
+        (open, "approved-shared-pr-manual-completion"),
+        (unread, "approved-triage-proof-conflict"),
+    ] {
+        assert!(matches!(
+            result,
+            Completion::Unsettled { note, may_have_written: false, .. }
+                if note.split_whitespace().any(|word| word.strip_prefix("cause=") == Some(reason))
+        ));
+    }
+    assert!(!root.join("unexpected").exists());
+}
+
+#[test]
 fn team_reconciliation_keeps_ordinary_results_around_a_shared_mirror() {
     use agent_runtime::clock;
     use orch_runtime::state;

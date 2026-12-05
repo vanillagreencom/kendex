@@ -27,6 +27,7 @@ pub const HEADING: &str = "## Done-when evidence";
 
 const TAG: &str = "close-boxes";
 const BOUND: Duration = Duration::from_secs(120);
+const CHECKLIST_OPEN: &str = "approved-triage-checklist-open";
 pub(crate) const SHARED_MIRROR: &str = "approved-shared-pr-manual-completion";
 
 /// The immutable approval for the mirrored issue. The tracker adapter
@@ -203,7 +204,7 @@ impl ApprovedChecklist {
         item: &str,
     ) -> std::result::Result<(), String> {
         if self.read(settings, item)?["completion_state"] != "Done" {
-            return Err("approved-triage-checklist-open".to_owned());
+            return Err(CHECKLIST_OPEN.to_owned());
         }
         Ok(())
     }
@@ -662,7 +663,21 @@ fn settle(
     };
     let approval = match automatic_checklist(settings, item) {
         Ok(approval) => approval,
-        Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
+        Err(mut cause) => {
+            if cause == SHARED_MIRROR {
+                let manual = approved_checklist(settings, item).and_then(|scope| {
+                    scope
+                        .map(|scope| scope.require_complete(settings, item))
+                        .transpose()
+                });
+                match manual {
+                    Ok(Some(())) => return None,
+                    Err(read) if read != CHECKLIST_OPEN => cause = read,
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            return unsettled(&format!("boxes-unticked cause={cause}"));
+        }
     };
     let description = match &approval {
         Some(approval) => match approval.description(settings, item) {
