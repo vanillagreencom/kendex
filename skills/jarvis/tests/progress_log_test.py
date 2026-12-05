@@ -1292,26 +1292,28 @@ class ProgressLog(ProgressLogCommands):
         with self.subTest(marker="dangling link"):
             check(self.root, outer)
 
-    def test_new_state_preserves_trailing_space_in_linked_worktree(self):
+    def test_new_state_preserves_trailing_whitespace_in_linked_worktree(self):
         result = self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                                "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "fixture"], self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
-        linked = self.root / "linked "
-        for path, branch in ((self.root / "linked", "linked"), (linked, "linked-space")):
-            result = self.command(["git", "worktree", "add", "-b", branch, str(path)], self.home)
+        cases = (("linked ", "linked-space"), ("linked\r", "linked-cr"))
+        for name, branch in (("linked", "linked"), *cases):
+            result = self.command(["git", "worktree", "add", "-b", branch, str(self.root / name)], self.home)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-        inside = linked / "state"
-        inside.mkdir()
-        handoff = inside / "handoff.md"
-        handoff.write_text(state_handoff(""))
-        change = "set State owed=x Send a reply"
-        result = self.log(dict(FIELDS, **{"--state-change": change}), cwd=inside, handoff=handoff)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = handoff.read_text()
-        self.assertEqual([entry for _, entry in state_entries(text.splitlines(keepends=True))],
-                         ["- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
-        self.assertEqual(records(text)[-1]["State change"], change)
+        for name, _ in cases:
+            with self.subTest(name=name):
+                inside = self.root / name / "state"
+                inside.mkdir()
+                handoff = inside / "handoff.md"
+                handoff.write_text(state_handoff(""))
+                change = "set State owed=x Send a reply"
+                result = self.log(dict(FIELDS, **{"--state-change": change}), cwd=inside, handoff=handoff)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                text = handoff.read_text()
+                self.assertEqual([entry for _, entry in state_entries(text.splitlines(keepends=True))],
+                                 ["- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
+                self.assertEqual(records(text)[-1]["State change"], change)
 
     def test_unreadable_state_settings_only_refuse_new_entries(self):
         # The home settings loader refuses a path that exists as a directory.
