@@ -747,7 +747,7 @@ pub fn render(
     let floor = lookback_floor(since, now);
     let unread = |cause: Error| {
         (
-            "The saved fleet or GitHub deliveries could not be read.",
+            "The saved fleet or GitHub deliveries could not be read.".to_owned(),
             cause.key(),
         )
     };
@@ -758,8 +758,20 @@ pub fn render(
             .map_err(unread)
             .and_then(|(lanes, repos)| {
                 if !lanes.is_empty() && !repos.is_empty() {
-                    authorize_github()
-                        .map_err(|cause| ("GitHub authentication failed.", cause.key()))?;
+                    authorize_github().map_err(|cause| {
+                        let message = match &cause {
+                            Error::Runtime(agent_runtime::Error::NotStarted {
+                                program,
+                                operation,
+                                ..
+                            }) => format!("Could not start {program} for {operation}."),
+                            _ if cause.key() == "auth-failed" => {
+                                "GitHub authentication failed.".to_owned()
+                            }
+                            _ => "The report could not prepare its GitHub reads.".to_owned(),
+                        };
+                        (message, cause.key())
+                    })?;
                 }
                 landed_count(ctx, &doc, floor, now, &lanes, &repos).map_err(unread)
             })
