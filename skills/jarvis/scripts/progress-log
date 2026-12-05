@@ -5,7 +5,7 @@ Usage: progress-log [--handoff PATH]  # check the candidate commit
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --state-change TEXT
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --next-action TEXT
                     --source REF --ask N (--item ID | --task-project UUID --outcome TEXT)
-                    [--delivered REF] [--state-key KEY]
+                    [--delivered REF] [--state-key KEY] [--retire-comment ID]
        progress-log [--handoff PATH] --archived FILE
        progress-log [--handoff PATH] --check-state
 
@@ -21,7 +21,7 @@ defaults to state/handoff.md. A refusal prints
 writes nothing. Keys: field-empty, time-typed, clock-unreadable,
 handoff-missing, handoff-unwritable, handoff-unreadable, section-missing,
 section-ambiguous, state-change-invalid, state-entry-ambiguous,
-state-entry-missing.
+state-entry-missing, state-home-unreadable, state-settings-unreadable, state-key-family.
 --state-change takes `none`, `set State ID NEXT ACTION`, or `remove State ID`.
 ID, ID: and a backticked ID name the same entry.
 A set replaces the whole matching entry with ID, NEXT ACTION and this record id;
@@ -48,10 +48,11 @@ Discovery matches the item that holds a line of request REF. Otherwise it
 matches an item bound to REF and the outcome. Lines of REF on two items, a
 line of REF on one item and that binding on another, or an uncertain or second
 binding, refuse tracker-item-ambiguous. Otherwise it
-creates the item in the named project with the configured Linear team. A
-tracker refusal leaves the handoff intact, except one while deleting an older
-`Jarvis next action:` comment: once the line reads back, the record keeps that
-comment's text and is written before the deletion, and a rerun finishes it.
+creates the item in the named project with the configured Linear team.
+--retire-comment ID selects one older `Jarvis next action:` comment on the
+resolved item. A different kind of comment refuses before writing. An absent
+id needs no deletion, including on retry. Once the line reads back, the
+record keeps the selected comment's text before deleting it.
 See workflows/tasks.md.
 
 --archived FILE, an absolute or home-relative path inside the archive beside
@@ -88,6 +89,7 @@ from pathlib import Path
 import posixpath
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -103,10 +105,12 @@ import watch  # noqa: E402
 
 FIX = "fix=" + str(PACKAGE / "references/long-session.md") + "#progress-records"
 FIX_HANDOFF = "fix=" + str(PACKAGE / "references/long-session.md") + "#handoff"
+FIX_STATE = "fix=" + str(PACKAGE / "references/long-session.md") + "#state-retention"
 FIX_TASKS = "fix=" + str(PACKAGE / "workflows/tasks.md") + "#5-retain-the-next-action"
 FIX_LINEAR = "fix=" + str(PACKAGE / "workflows/setup-linear.md") + "#steps"
 # The sibling package's own CLI, located as watch.lane_mail locates the mailbox.
 LINEAR = PACKAGE.parent / "linear/scripts/linear.sh"
+SETTINGS = PACKAGE.parent / "mailbox/scripts/lib/kendex-env.sh"
 ACTION_PREFIX = "Jarvis next action: "
 SOURCE_PREFIX = "Jarvis request source: "
 OUTCOME_PREFIX = "Jarvis requested outcome: "
@@ -155,9 +159,9 @@ def progress_section(lines, heading):
                       heading) from error
 
 
-def edit_state(lines, change, identity, *, missing_ok=False):
+def edit_state(lines, change, identity, *, missing_ok=False, load_families=None):
     try:
-        return change_state(lines, change, identity), change
+        return change_state(lines, change, identity, load_families=load_families), change
     except LookupError as error:
         raise Refusal("section-missing" if error.args[0] == "unknown-heading" else "section-ambiguous",
                       "State") from error
@@ -167,7 +171,29 @@ def edit_state(lines, change, identity, *, missing_ok=False):
         raise Refusal(*error.args) from error
 
 
-def append(handoff, values, *, home=None, action=None):
+def state_families():
+    """Read the State families through the home settings loader used by Jarvis."""
+    try:
+        home = watch.home_root(Path.cwd(), require_known=True)
+    except (watch.Failure, UnicodeError) as error:
+        raise Refusal("state-home-unreadable", str(error).partition("\n")[0]) from error
+    bash = shutil.which("bash")
+    if bash is None:
+        raise Refusal("state-settings-unreadable", "bash not found")
+    try:
+        value = watch.checked(
+            [os.path.abspath(bash), "-c",
+             'source "$1" && kendex_load_project_env "$2" -- JARVIS_STATE_KEY_FAMILIES || exit 1\n'
+             'if [[ ${JARVIS_STATE_KEY_FAMILIES+x} ]]; then printf "%s\\n" "$JARVIS_STATE_KEY_FAMILIES"; fi',
+             "progress-log", SETTINGS, home], home, operation="read JARVIS_STATE_KEY_FAMILIES")
+    except (watch.Failure, UnicodeError) as error:
+        raise Refusal("state-settings-unreadable", str(error).partition("\n")[0]) from error
+    if not value or value.strip() == "*":
+        return None
+    return {family.strip() for family in value.split(",") if family.strip()}
+
+
+def append(handoff, values, *, home, action=None):
     stamp = clock()
     try:
         out = handoff.open("r+b")
@@ -183,8 +209,9 @@ def append(handoff, values, *, home=None, action=None):
             raise Refusal("handoff-unreadable", handoff) from error
         lines = text.splitlines(keepends=True)
         identity = record_id(stamp, ids(text))
+        retiring = None
         if action is None:
-            lines, _ = edit_state(lines, values["State change"], identity)
+            lines, _ = edit_state(lines, values["State change"], identity, load_families=state_families)
         else:
             progress_section(lines, "Progress log")
             progress_section(lines, "State")
@@ -194,12 +221,15 @@ def append(handoff, values, *, home=None, action=None):
             item = resolve_item(home, action)
             if action.state_key is None:
                 lines, values["State change"] = edit_state(lines, "remove State " + item, identity, missing_ok=True)
+            if action.retire_comment is not None:
+                retiring = next((row for row in comments(home, item) if row["id"] == action.retire_comment), None)
+                if retiring is not None and not retiring["body"].startswith(ACTION_PREFIX):
+                    raise Refusal("tracker-comment-not-next-action", action.retire_comment)
             key = (binding_source(action.source), action.ask)
             write_outcome(home, item, key, outcome_box(key, action.next_action, action.delivered))
             values["Observed result and source"] += "\nTracker next action: %s outcome=%s ask=%s" % (item, *key)
-            retiring = [row for row in comments(home, item) if row["body"].startswith(ACTION_PREFIX)]
-            for row in retiring:
-                values["Observed result and source"] += "\nRetiring comment=%s %s" % (row["id"], row["body"].strip())
+            if retiring is not None:
+                values["Observed result and source"] += "\nRetiring comment=%s %s" % (retiring["id"], retiring["body"].strip())
         start, end = progress_section(lines, "Progress log")
         last = next((index for index in range(end - 1, start, -1) if lines[index].strip()), start)
         prefix = "".join(lines[:last + 1])
@@ -216,10 +246,9 @@ def append(handoff, values, *, home=None, action=None):
             os.fsync(out.fileno())
         except OSError as error:
             raise Refusal("handoff-unwritable", handoff) from error
-        if action is not None:
-            # The record above keeps each old comment's text, so a deletion
-            # whose receipt is lost loses nothing a rerun cannot read.
-            retire_actions(home, item, retiring)
+        if retiring is not None:
+            # Keep the comment's text before a deletion can lose its receipt.
+            retire_action(home, item, retiring["id"])
     return identity, stamp
 
 
@@ -493,14 +522,13 @@ def write_outcome(home, item, key, box):
     raise Refusal("tracker-body-changed", item, shlex.join(sys.argv))
 
 
-def retire_actions(home, item, retiring):
-    """Delete the item's old next-action comments once its outcome line has read back."""
-    for row in retiring:
-        receipt = linear_json(home, "comments", "delete", row["id"])
-        if not isinstance(receipt, dict) or receipt.get("success") is not True:
-            raise Refusal("tracker-comment-rejected", item)
-    if retiring and any(row["body"].startswith(ACTION_PREFIX) for row in comments(home, item)):
-        raise Refusal("tracker-comment-unconfirmed", item)
+def retire_action(home, item, comment_id):
+    """Delete the selected next-action comment once the outcome line has read back."""
+    receipt = linear_json(home, "comments", "delete", comment_id)
+    if not isinstance(receipt, dict) or receipt.get("success") is not True:
+        raise Refusal("tracker-comment-rejected", comment_id)
+    if any(row["id"] == comment_id for row in comments(home, item)):
+        raise Refusal("tracker-comment-unconfirmed", comment_id)
 
 
 def index(handoff, archived):
@@ -855,11 +883,13 @@ def main():
     parser.add_argument("--outcome", help="requested outcome for discovery")
     parser.add_argument("--delivered", help="the delivery to the user that closes the outcome line")
     parser.add_argument("--state-key", help="local entry key when it differs from the item id")
+    parser.add_argument("--retire-comment", help="id of the old Jarvis next-action comment to retire")
     args = parser.parse_args()
     values = dict(zip(FIELDS, (args.operation, args.result, args.decision, args.state_change)))
     given = [option for option, value in zip(options, values.values()) if value is not None]
     action_fields = {field: getattr(args, field) for field in
-                     ("next_action", "item", "task_project", "source", "ask", "outcome", "delivered", "state_key")
+                     ("next_action", "item", "task_project", "source", "ask", "outcome", "delivered", "state_key",
+                      "retire_comment")
                      if getattr(args, field) is not None}
     if action_fields:
         if args.next_action is None or args.state_change is not None or args.check_state or args.archived is not None:
@@ -879,6 +909,8 @@ def main():
                 parser.error("--" + field + " requires one message or request id")
         if args.item is not None and (args.item.startswith("-") or len(args.item.split()) != 1):
             parser.error("--item requires one Linear item reference")
+        if args.retire_comment is not None and len(args.retire_comment.split()) != 1:
+            parser.error("--retire-comment requires one comment id")
         if args.task_project is not None:
             try:
                 args.task_project = str(UUID(args.task_project))
@@ -922,17 +954,20 @@ def main():
         for field, value in values.items():
             if value is not None and TYPED_TIME.match(value):
                 raise Refusal("time-typed", field.lower().replace(" ", "-"))
-        if action_fields:
-            identity, stamp = append(handoff_path(home, args.handoff), values, home=home, action=args)
-        else:
-            identity, stamp = append(handoff_path(home, args.handoff), values)
+        identity, stamp = append(handoff_path(home, args.handoff), values, home=home,
+                                 action=args if action_fields else None)
     except Refusal as refusal:
         key, detail, *resume = refusal.args
         fix = FIX_TASKS if key.startswith("tracker-") else FIX
         if key == "tracker-team-missing":
             fix = FIX_LINEAR
+        if key in ("state-key-family", "state-home-unreadable", "state-settings-unreadable"):
+            fix = FIX_STATE
         print("progress-log: %s=%s %s%s" % (key, detail, fix, "".join(" resume=" + line for line in resume)),
               file=sys.stderr)
+        if key == "state-key-family":
+            print("Send a progress reply for a promise to the user. Use --next-action --item for deferred work.",
+                  file=sys.stderr)
         return 2
     print("progress-log: recorded id=%s at=%s" % (identity, stamp))
     return 0

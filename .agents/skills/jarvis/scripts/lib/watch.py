@@ -8,6 +8,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import locale
 import os
 from pathlib import Path
 import re
@@ -323,15 +324,19 @@ def watch_child(args, *, timeout=60, **options):
             del worker.children[process]
 
 
-def run(args, cwd=None, data=None, operation=None, timeout=60, *, env=None):
+def run(args, cwd=None, data=None, operation=None, timeout=60, *, env=None, stdout_bytes=False):
+    """Run with text input and diagnostics, optionally preserving stdout as bytes."""
     try:
         argv = list(map(str, args))
+        encoding = locale.getpreferredencoding(False) if stdout_bytes else None
+        if stdout_bytes and data is not None:
+            data = data.replace("\n", os.linesep).encode(encoding)
         with ExitStack() as stack:
             # OpenSSH's ControlPersist master detaches stdout, but can keep
             # stderr for debug logging after this command's client exits.
             stderr = stack.enter_context(tempfile.TemporaryFile()) if argv[0] == "ssh" else None
             process = stack.enter_context(watch_child(argv, cwd=cwd, stdin=None if data is None else subprocess.PIPE,
-                                                     text=True, stdout=subprocess.PIPE,
+                                                     text=not stdout_bytes, stdout=subprocess.PIPE,
                                                      stderr=stderr if stderr is not None else subprocess.PIPE,
                                                      timeout=timeout, env=env))
             expired = None
@@ -349,9 +354,11 @@ def run(args, cwd=None, data=None, operation=None, timeout=60, *, env=None):
                 if expired is not None:
                     expired.stderr = captured
                 else:
-                    errors = captured.decode(process.stdout.encoding).replace("\r\n", "\n").replace("\r", "\n")
+                    errors = captured
             if expired is not None:
                 raise expired
+            if isinstance(errors, bytes):
+                errors = errors.decode(encoding or process.stdout.encoding).replace("\r\n", "\n").replace("\r", "\n")
             return subprocess.CompletedProcess(process.args, process.returncode, output, errors)
     except (OSError, subprocess.SubprocessError) as error:
         raise failure(operation or Path(args[0]).name, error) from error
@@ -374,10 +381,57 @@ def instant(value):
     return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
 
-def home_root(path):
+def _git_discovery_ceilings():
+    """The absolute ceiling paths Git can compare with a resolved working directory."""
+    canonicalize = True
+    for entry in os.environ.get("GIT_CEILING_DIRECTORIES", "").split(os.pathsep):
+        if not entry:
+            canonicalize = False
+        elif os.path.isabs(entry):
+            try:
+                yield str(Path(entry).resolve(strict=True)) if canonicalize else entry
+            except (OSError, RuntimeError):
+                # Git discards ceiling entries it cannot canonicalize.
+                continue
+
+
+def _require_no_skipped_git_marker(path, boundary, *, ceilings=()):
+    for folder in (path, *path.parents):
+        if folder == boundary or (folder != path and str(folder) in ceilings):
+            break
+        marker = folder / ".git"
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise failure("inspect Git marker", error) from error
+        # lstat observes inaccessible directories and dangling links too.
+        raise Failure("git rev-parse --show-toplevel", "skipped-git-marker", None, f"Git skipped {marker}")
+
+
+def home_root(path, *, require_known=False):
     path = Path(path).resolve()
-    result = run(["git", "rev-parse", "--show-toplevel"], path)
-    return Path(result.stdout.strip()).resolve() if result.returncode == 0 else path
+    command = ["git", "rev-parse", "--show-toplevel"]
+    result = run(command, path, env={**os.environ, "LC_ALL": "C"} if require_known else None, stdout_bytes=True)
+    if result.returncode == 0:
+        root = result.stdout
+        home = Path(os.fsdecode(root[:-1] if root.endswith(b"\n") else root)).resolve()
+        if require_known:
+            _require_no_skipped_git_marker(path, home)
+        return home
+    if require_known:
+        # Git can skip unreadable metadata before giving either fallback.
+        diagnostic = result.stderr.rstrip("\n")
+        standalone = diagnostic == "fatal: not a git repository (or any of the parent directories): .git"
+        at_boundary = re.fullmatch(r"fatal: not a git repository \(or any parent up to mount point (.+)\)\n"
+                                   r"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.",
+                                   diagnostic)
+        if result.returncode != 128 or not (standalone or at_boundary):
+            raise child_failure("git rev-parse --show-toplevel", result)
+        boundary = Path(at_boundary[1]) if at_boundary else None
+        _require_no_skipped_git_marker(path, boundary, ceilings=set(_git_discovery_ceilings()))
+    return path
 
 
 def owner_row(envelope):
