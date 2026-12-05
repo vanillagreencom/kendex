@@ -117,7 +117,7 @@ The handoff and its archive also follow these rules:
 
 Set `JARVIS_STATE_KEY_FAMILIES` under `[env]` in the home's `kendex.settings.toml` to limit new entries. The comma-separated list takes exact keys and families ending in `=` with a nonempty id after the equals sign. For example, `"checkpoint=, report-coverage, wake=, interrupted-operation="` permits checkpoint values, report coverage, wake registrations and interrupted operations. The handoff's `Checkpoint:` line is separate from entries written by `set State`.
 
-An unset setting permits any new key. An empty list permits only replacements and removals of existing entries. Send a progress reply for a promise to the user. For deferred work, use `--next-action --item` under [5. Retain the next action](../workflows/tasks.md#5-retain-the-next-action).
+An unset setting or `"*"` on its own permits any new key. An empty list (`""`) permits only replacements and removals of existing entries. Send a progress reply for a promise to the user. For deferred work, use `--next-action --item` under [5. Retain the next action](../workflows/tasks.md#5-retain-the-next-action).
 
 An explicit session identity uses the existing `session=ID` token or a State entry opening `- SESSION ID`.
 

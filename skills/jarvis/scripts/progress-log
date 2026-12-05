@@ -188,7 +188,9 @@ def state_families():
              "progress-log", SETTINGS, home], home, operation="read JARVIS_STATE_KEY_FAMILIES")
     except (watch.Failure, UnicodeError) as error:
         raise Refusal("state-settings-unreadable", str(error).partition("\n")[0]) from error
-    return {family.strip() for family in value.split(",") if family.strip()} if value else None
+    if not value or value.strip() == "*":
+        return None
+    return {family.strip() for family in value.split(",") if family.strip()}
 
 
 def append(handoff, values, *, home, action=None):

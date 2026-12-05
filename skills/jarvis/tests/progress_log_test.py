@@ -1209,10 +1209,26 @@ class ProgressLog(ProgressLogCommands):
                                  ["- owed=old: Finish the reply (record=P-20261018T230501Z-2)\n", wake])
         self.assert_state_change("remove State owed=old", [wake])
 
-    def test_state_key_families_unset_preserves_arbitrary_additions(self):
-        self.handoff.write_text(state_handoff(""))
-        self.assert_state_change("set State owed=x Send a reply",
-                                 ["- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
+    def test_state_key_families_unrestricted_and_empty_values(self):
+        settings = self.home / "kendex.settings.toml"
+        legacy = "- owed=old: Hold the reply\n"
+        for value, unrestricted in ((None, True), ("*", True), ("", False), ("*, wake=", False)):
+            with self.subTest(value=value):
+                if value is not None:
+                    settings.write_text('[env]\nJARVIS_STATE_KEY_FAMILIES = "%s"\n' % value)
+                before = state_handoff(legacy)
+                self.handoff.write_text(before)
+                change = "set State owed=x Send a reply"
+                if unrestricted:
+                    self.assert_state_change(change, [legacy, "- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
+                else:
+                    result = self.log(dict(FIELDS, **{"--state-change": change}))
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("state-key-family=owed=x", result.stderr)
+                    self.assertEqual(self.handoff.read_text(), before)
+                    self.assert_state_change("set State owed=old Finish the reply",
+                                             ["- owed=old: Finish the reply (record=P-20261018T230501Z)\n"])
+                    self.assert_state_change("remove State owed=old", [])
 
     def test_new_state_refuses_failed_home_discovery(self):
         (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_STATE_KEY_FAMILIES = "wake="\n')
@@ -1229,6 +1245,52 @@ class ProgressLog(ProgressLogCommands):
         self.assertIn("state-home-unreadable=", result.stderr)
         self.assertIn(".git/config", result.stderr)
         self.assertEqual(self.handoff.read_text(), before)
+
+    def test_new_state_refuses_skipped_git_markers(self):
+        outer = make_project(self.root / "outer", overseer=False)
+        self.home = self.home.rename(outer / "inner")
+        self.handoff = self.home / "state/handoff.md"
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_STATE_KEY_FAMILIES = "wake="\n')
+        marker = self.home / ".git"
+        before = state_handoff("- owed=old: Hold the reply\n")
+        fields = dict(FIELDS, **{"--state-change": "set State owed=x Send a reply"})
+
+        def check(ceiling, reported_home):
+            self.env["GIT_CEILING_DIRECTORIES"] = str(ceiling)
+            self.handoff.write_text(before)
+            discovery = self.command(["git", "rev-parse", "--show-toplevel"], self.handoff.parent)
+            if reported_home is None:
+                self.assertEqual(discovery.returncode, 128, discovery.stderr)
+                self.assertIn("not a git repository", discovery.stderr)
+            else:
+                self.assertEqual(discovery.returncode, 0, discovery.stderr)
+                self.assertEqual(Path(discovery.stdout.strip()), reported_home)
+            result = self.log(fields, cwd=self.handoff.parent, handoff=self.handoff)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("state-home-unreadable=", result.stderr)
+            self.assertIn(str(marker), result.stderr)
+            self.assertEqual(self.handoff.read_text(), before)
+
+        marker.chmod(0)
+        try:
+            for ceiling, reported_home in ((self.root, outer), (outer, None)):
+                with self.subTest(reported_home=reported_home):
+                    check(ceiling, reported_home)
+            self.handoff.write_text(before)
+            for change, expected in (("set State owed=old Finish the reply",
+                                      ["- owed=old: Finish the reply (record=P-20261018T230501Z)\n"]),
+                                     ("remove State owed=old", [])):
+                result = self.log(dict(FIELDS, **{"--state-change": change}),
+                                  cwd=self.handoff.parent, handoff=self.handoff)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([entry for _, entry in state_entries(self.handoff.read_text().splitlines(keepends=True))],
+                                 expected)
+        finally:
+            marker.chmod(0o700)
+        marker.rename(self.home / "original-git-dir")
+        marker.symlink_to(self.home / "missing-git-dir", target_is_directory=True)
+        with self.subTest(marker="dangling link"):
+            check(self.root, outer)
 
     def test_unreadable_state_settings_only_refuse_new_entries(self):
         # The home settings loader refuses a path that exists as a directory.
