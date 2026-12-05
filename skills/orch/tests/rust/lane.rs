@@ -8974,7 +8974,7 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
     let edit = json!({"nodes": [{"createdAt": "2026-01-29T15:10:00.000Z",
         "updatedAt": "2026-01-29T15:10:00.001Z", "updatedDescription": true}],
         "pageInfo": {"hasNextPage": false, "endCursor": null}});
-    for (description, body, second, cause, boxes, manual) in [
+    for (description, body, second, cause, boxes, manual, dispose) in [
         (
             inserted,
             mixed,
@@ -8982,6 +8982,7 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
             "description-edited",
             "1,2,3",
             "1,4",
+            false,
         ),
         (
             inserted,
@@ -8990,6 +8991,16 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
             "history-unread",
             "1,2,3",
             "1,4",
+            false,
+        ),
+        (
+            inserted,
+            mixed,
+            Value::Null,
+            "history-unread",
+            "1,2,3",
+            "1,4",
+            true,
         ),
         (
             "## Done when\n\n- [ ] first\n",
@@ -8998,6 +9009,7 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
             "description-edited",
             "1",
             "2",
+            false,
         ),
     ] {
         let fleet = Fleet::boxes_world("In Progress", description, body);
@@ -9013,10 +9025,30 @@ fn a_named_close_leaves_numbered_proofs_for_manual_matching_when_history_is_unsa
             issue.to_string(),
         )
         .unwrap();
-        let answer = fleet.close(json!({
+        let mut request = json!({
             "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}}
-        }));
+        });
+        let disposal = json!({
+            "by": "overseer", "id": "d-history", "reason": "match unchecked proofs manually", "of": "boxes"
+        });
+        if dispose {
+            request["landing"] = json!({"disposed": disposal});
+        }
+        let answer = fleet.close(request);
         assert_eq!(answer["result"]["word"], "closed", "{answer}");
+        let saved = fleet.fleet();
+        let recorded = saved["fleet_log"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "landing-disposed");
+        assert_eq!(recorded.is_some(), dispose, "{answer}");
+        if let Some(row) = recorded {
+            assert_eq!(row["item"], "KEN-1");
+            for field in ["by", "id", "reason", "of"] {
+                assert_eq!(row[field], disposal[field], "{row}");
+            }
+        }
         let notes = answer["result"]["notes"].as_array().unwrap();
         assert!(
             notes.contains(&json!(format!(

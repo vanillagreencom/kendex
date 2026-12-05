@@ -745,18 +745,24 @@ pub fn render(
     let doc = load_fleet(&ctx.fleet)?;
     let since = window(ctx, &doc, None)?.owner.unwrap_or(now);
     let floor = lookback_floor(since, now);
+    let unread = |cause: Error| {
+        (
+            "The saved fleet or GitHub deliveries could not be read.",
+            cause.key(),
+        )
+    };
     let landed = if floor >= now {
         Ok(0)
     } else {
-        match delivery_repositories(ctx, &doc) {
-            Ok((lanes, repos)) => {
+        delivery_repositories(ctx, &doc)
+            .map_err(unread)
+            .and_then(|(lanes, repos)| {
                 if !lanes.is_empty() && !repos.is_empty() {
-                    authorize_github()?;
+                    authorize_github()
+                        .map_err(|cause| ("GitHub authentication failed.", cause.key()))?;
                 }
-                landed_count(ctx, &doc, floor, now, &lanes, &repos)
-            }
-            Err(cause) => Err(cause),
-        }
+                landed_count(ctx, &doc, floor, now, &lanes, &repos).map_err(unread)
+            })
     };
     let mut out = format!(
         "## Numbers\n\nLinear counts these issues across all teams from {} to {}.\n\n",
@@ -804,16 +810,9 @@ pub fn render(
     .expect("writing to a String");
     match landed {
         Ok(count) => writeln!(out, "- Fleet items landed: {count}"),
-        Err(cause) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "report-landed-unread cause={}",
-                cause.key()
-            );
-            writeln!(
-                out,
-                "- Fleet items landed: The saved fleet or GitHub deliveries could not be read."
-            )
+        Err((message, key)) => {
+            let _ = writeln!(std::io::stderr(), "report-landed-unread cause={key}");
+            writeln!(out, "- Fleet items landed: {message}")
         }
     }
     .expect("writing to a String");

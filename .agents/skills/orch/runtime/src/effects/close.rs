@@ -1416,6 +1416,7 @@ impl Close<'_> {
                         item: item.to_owned(),
                         body: comment,
                     });
+                    open = boxes_disposed;
                     true
                 }
                 boxes::Completion::NumberingUnread { note, .. }

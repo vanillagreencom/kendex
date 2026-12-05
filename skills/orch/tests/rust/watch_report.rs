@@ -5510,15 +5510,6 @@ fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
     set_report(&mut context, report::ISSUES_KEY, "2");
     let due = report::due(&context, fixture.now, None).unwrap().unwrap();
     assert!(due.ends_with("landed=2"), "{due}");
-    // Another landing for issue-43 leaves the count at two only if the
-    // saved membership already counted it instead of the current join.
-    fleet["fleet_log"].as_array_mut().unwrap().push(json!({
-        "item": "issue-43", "kind": "cycle", "at": fixture.merged,
-        "text": "cycle item=issue-43 commit=abcdef1"
-    }));
-    fixture.world.write_fleet(&fleet);
-    let due = report::due(&context, fixture.now, None).unwrap().unwrap();
-    assert!(due.ends_with("landed=2"), "{due}");
 
     let summary = root.join("summary.md");
     std::fs::write(&summary, "Delivery was confirmed before the reopen.\n").unwrap();
@@ -5534,6 +5525,17 @@ fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
         )),
         "{attached}"
     );
+
+    // Check deduplication in the original cadence window. A second delivery
+    // for issue-43 leaves the total at two only if its saved join counted.
+    context.settings.store.progress_report_dir = root.join("cadence-reports");
+    fleet["fleet_log"].as_array_mut().unwrap().push(json!({
+        "item": "issue-43", "kind": "cycle", "at": fixture.merged,
+        "text": "cycle item=issue-43 commit=abcdef1"
+    }));
+    fixture.world.write_fleet(&fleet);
+    let due = report::due(&context, fixture.now, None).unwrap().unwrap();
+    assert!(due.ends_with("landed=2"), "{due}");
 }
 
 #[test]
@@ -6004,7 +6006,8 @@ fn report_session_due_counts_only_the_fleet_it_names() {
 /// landed-item trigger on, a revoked inherited token and no fallback, a due
 /// the minutes decide answers `reason=minutes` and a fleet with no lane
 /// answers nothing, each with no `gh` call; the landed-item count alone
-/// runs the ladder, which refuses `auth-failed`.
+/// runs the ladder, which refuses `auth-failed`. A written report can
+/// still save its attachment and show which figure needs authentication.
 #[test]
 fn report_due_answers_without_a_credential_until_its_count() {
     let world = World::new();
@@ -6015,17 +6018,20 @@ fn report_due_answers_without_a_credential_until_its_count() {
         .unwrap()
         .as_secs();
     let launched = clock::iso_utc(now - 7200);
-    let report = |action: &str, minutes: &str| {
+    world.plant("linear.json", &json!({"issues list": {"body": []}}));
+    let report = |action: &str, minutes: &str, args: &[&str]| {
         let out = isolated()
             .current_dir(world.path())
             .arg("--state-dir")
             .arg(world.path())
             .args(["report", action, "--repo", "owner/repo"])
+            .args(args)
             .arg("--state")
             .arg(world.fleet_path())
             .env("PATH", tool_path(&[bin.as_path()]))
             .env("HOME", world.path().join("home"))
             .env("GH_TOKEN", "revoked")
+            .env("OVERSEE_WATCH_TRACKER", world.path().join("linear"))
             .env("LANE_MAIL_CLI", world.real_report_mail())
             .env("ORCH_REPORT_EVERY_MINUTES", minutes)
             .env("ORCH_REPORT_EVERY_ISSUES", "1")
@@ -6040,18 +6046,17 @@ fn report_due_answers_without_a_credential_until_its_count() {
     let calls = || std::fs::read_to_string(world.path().join("token-gh.calls")).unwrap_or_default();
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
     assert_eq!(
-        report("due", "60")["result"]["line"],
+        report("due", "60", &[])["result"]["line"],
         json!(format!("report-due reason=minutes since={launched}"))
     );
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
-    assert_eq!(report("due", "60")["result"]["line"], Value::Null);
+    assert_eq!(report("due", "60", &[])["result"]["line"], Value::Null);
     assert_eq!(calls(), "", "no gh call before the count");
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
-    let reply = report("due", "0");
+    let reply = report("due", "0", &[]);
     assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
     assert!(!calls().is_empty());
-    let reply = report("render", "0");
-    assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
+    let rendered = report("render", "0", &[]);
     // The project's bot token counts the landing where the inherited one is
     // revoked.
     let closed = report_closed_page("owner/repo", 1);
@@ -6087,6 +6092,38 @@ fn report_due_answers_without_a_credential_until_its_count() {
         )),
         "{reply}"
     );
+
+    let summary = "The owner’s summary stays in the attachment.";
+    std::fs::write(world.path().join("summary.md"), summary).unwrap();
+    let written = report("write", "0", &["--summary-file", "summary.md"]);
+    assert_eq!(
+        written["ok"], true,
+        "report write must save the attachment when GitHub authentication fails: {written}"
+    );
+    let path = written["result"]["path"].as_str().unwrap();
+    let attached = std::fs::read_to_string(path).unwrap();
+    assert!(attached.starts_with(&format!("{summary}\n\n## Numbers\n")));
+    assert_eq!(written["result"]["body"].as_str(), Some(attached.as_str()));
+    let events = orch_runtime::mailbox::Mailbox::new(world.real_report_mail())
+        .events(world.path())
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|notice| notice.attach.as_deref() == Some(path)
+                && notice.to.as_deref() == Some("owner"))
+    );
+    for body in [rendered["result"]["body"].as_str().unwrap(), &attached] {
+        for line in [
+            "- Issues opened: 0",
+            "- Issues marked done: 0",
+            "- Issues cancelled: 0",
+            "- Fleet items landed: GitHub authentication failed.",
+            "## Headroom remaining",
+        ] {
+            assert!(body.lines().any(|present| present == line), "{body}");
+        }
+    }
 }
 
 /// The report's settings are its own: through the real settings load an
