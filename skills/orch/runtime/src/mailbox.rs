@@ -235,12 +235,7 @@ fn publication_answer(
     }
 }
 
-fn publication_reply(
-    request: &PublicationRequest,
-    id: &str,
-    inbox: &Peeked,
-    events: &BoxEvents,
-) -> OrchResult<Option<SharedPublicationEvidence>> {
+fn check_publication_halt(inbox: &Peeked) -> OrchResult<()> {
     if inbox
         .unread
         .iter()
@@ -248,11 +243,15 @@ fn publication_reply(
     {
         return Err(publication_unread("lane has an unread halt directive"));
     }
-    let Some(answer) = inbox
-        .unread
-        .iter()
-        .map(|(_, envelope)| envelope)
-        .chain(&events.envelopes)
+    Ok(())
+}
+
+fn publication_reply<'a>(
+    request: &PublicationRequest,
+    id: &str,
+    mut envelopes: impl Iterator<Item = &'a Envelope>,
+) -> OrchResult<Option<SharedPublicationEvidence>> {
+    let Some(answer) = envelopes
         .find(|envelope| envelope.kind() == "answer" && envelope.re.as_deref() == Some(id))
     else {
         return Ok(None);
@@ -1369,6 +1368,12 @@ impl Mailbox {
             .now()
             .checked_add(publication_wait(mail_interval))
             .ok_or_else(|| publication_unread("publication deadline unavailable"))?;
+        let peek = |remaining| {
+            self.clone()
+                .bounded(self.bound.min(remaining))
+                .inbox_peek(item, worktree)
+                .map_err(publication_unread)
+        };
         loop {
             let remaining = deadline.saturating_duration_since(clock.now());
             if remaining.is_zero() {
@@ -1376,8 +1381,21 @@ impl Mailbox {
                     "timed out waiting for publication evidence",
                 ));
             }
-            // A lane inbox read can advance the cursor before the publisher
-            // polls. Read the retained answer first, then check for unread halts.
+            let inbox = peek(remaining)?;
+            let remaining = deadline.saturating_duration_since(clock.now());
+            if remaining.is_zero() {
+                continue;
+            }
+            check_publication_halt(&inbox)?;
+            if let Some(evidence) = publication_reply(
+                request,
+                id,
+                inbox.unread.iter().map(|(_, envelope)| envelope),
+            )? {
+                return Ok(evidence);
+            }
+
+            // Another lane read may already have advanced the cursor past the answer.
             let events = self
                 .clone()
                 .bounded(self.bound.min(remaining))
@@ -1387,15 +1405,13 @@ impl Mailbox {
             if remaining.is_zero() {
                 continue;
             }
-            let inbox = self
-                .clone()
-                .bounded(self.bound.min(remaining))
-                .inbox_peek(item, worktree)
-                .map_err(publication_unread)?;
-            if clock.now() >= deadline {
-                continue;
-            }
-            if let Some(evidence) = publication_reply(request, id, &inbox, &events)? {
+            if let Some(evidence) = publication_reply(request, id, events.envelopes.iter())? {
+                // A halt may have arrived while reading history. Check its unread state now.
+                let inbox = peek(remaining)?;
+                if clock.now() >= deadline {
+                    continue;
+                }
+                check_publication_halt(&inbox)?;
                 return Ok(evidence);
             }
             clock.sleep(
@@ -2117,7 +2133,7 @@ esac
                 PublicationTransport::Branch,
             )
         };
-        for reader in ["wait", "inbox"] {
+        for (reader, halt_during_fallback) in [("wait", false), ("inbox", false), ("wait", true)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().canonicalize().unwrap();
             let git = std::process::Command::new("git")
@@ -2141,6 +2157,9 @@ esac
             )
             .unwrap();
             std::fs::write(root.join("reader"), reader).unwrap();
+            if halt_during_fallback {
+                std::fs::write(root.join("halt-during-fallback"), "Hold the publication").unwrap();
+            }
             // lane-mail deduplicates asks by text, so keep the binding and
             // vary the JSON whitespace to record a distinct earlier ask.
             std::fs::write(
@@ -2184,6 +2203,12 @@ set -eu
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE ORCH_STATE_DIR
 root=${0%/*}
 mail=$(cat "$root/real-lane-mail")
+if [ "$1" = events ] && [ -f "$root/halt-during-fallback" ]; then
+  history=$("$mail" "$@")
+  (cd "$root" && "$mail" send --item KEN-1 --directive --halt --root "$root" --file "$root/halt-during-fallback") >&2
+  printf '%s\n' "$history"
+  exit 0
+fi
 if [ "$1" != ask ]; then exec "$mail" "$@"; fi
 earlier=$("$mail" ask --item KEN-1 --file "$root/earlier-ask")
 "$mail" send --item KEN-1 --root "$root" --re "${earlier#id=}" --file "$root/earlier-answer" >&2
@@ -2205,16 +2230,25 @@ printf '%s\n' "$receipt"
                 start: agent_runtime::clock::SystemClock.now(),
                 expired: Mutex::new(false),
             };
-            let evidence = mail
-                .request_shared_publication(&root, &request(), Duration::ZERO, &clock)
-                .unwrap_or_else(|error| panic!("{reader}: {error}"));
-            assert!(
-                evidence.scope.is_empty()
-                    && evidence.paths.is_none()
-                    && evidence.holders.is_empty(),
-                "{reader}: {evidence:?}"
-            );
-            assert!(mail.inbox_peek("KEN-1", &root).unwrap().unread.is_empty());
+            let result = mail.request_shared_publication(&root, &request(), Duration::ZERO, &clock);
+            let inbox = mail.inbox_peek("KEN-1", &root).unwrap();
+            if halt_during_fallback {
+                assert_eq!(result.unwrap_err().key(), "push-shared-evidence-unread");
+                assert!(!*clock.expired.lock().unwrap());
+                assert!(matches!(
+                    inbox.unread.as_slice(),
+                    [(_, envelope)] if envelope.kind() == "directive" && envelope.halt == Some(true)
+                ));
+            } else {
+                let evidence = result.unwrap_or_else(|error| panic!("{reader}: {error}"));
+                assert!(
+                    evidence.scope.is_empty()
+                        && evidence.paths.is_none()
+                        && evidence.holders.is_empty(),
+                    "{reader}: {evidence:?}"
+                );
+                assert!(inbox.unread.is_empty());
+            }
         }
     }
 }
