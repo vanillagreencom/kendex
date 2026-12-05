@@ -238,7 +238,8 @@ check_api_key() {
 }
 
 curl_config_quote() {
-    printf '%s' "$1" | jq -Rs .
+    # Read the whole value because jq 1.7.1 raw slurp can split UTF-8.
+    printf '%s' "$1" | jq -n --rawfile value /dev/stdin '$value'
 }
 
 # The pair binding survives token renewal. The token cache, journal and quota holds share it.

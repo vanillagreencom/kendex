@@ -523,16 +523,17 @@ require_issue_opening() {
 # on a quoted opening. For other checks, the legacy owner-action route judges
 # only that line so a client can preserve historical header-first text.
 # Every other body, and every body with no STORED, takes the full check.
+# Exit 2 means the check could not run.
 ISSUE_HEADER_MAX=500
 require_issue_header_shape() {
 	[[ -n ${LINEAR_REQUIRE_REACH-1} ]] || return 0
 
 	local verdict parsed has_stored=false
 	[[ $# -lt 2 ]] || has_stored=true
-	parsed=$(done_when_parse "$1" '[]') || return 1
+	parsed=$(done_when_parse "$1" '[]') || return 2
 	# One line per advisory, or the refusal alone as one JSON line.
-	verdict=$(jq -rn --arg desc "$1" --arg stored "${2-}" --argjson has_stored "$has_stored" \
-		--argjson max "$ISSUE_HEADER_MAX" --argjson parsed "$parsed" "$LINEAR_ISSUE_OPENING_JQ"'
+	verdict=$(jq -rs --rawfile desc <(printf '%s' "$1") --rawfile stored <(printf '%s' "${2-}") \
+		--argjson has_stored "$has_stored" --argjson max "$ISSUE_HEADER_MAX" "$LINEAR_ISSUE_OPENING_JQ"'
 		def header: test("^(\\*\\*[^*]+(\\*\\*:|:\\*\\*)|[Rr]eached [Bb]y:)");
 		def without_owner_action: gsub("\r\n"; "\n") | split("\n")
 			| if (.[0] // "" | owner_action) then .[1:] | if .[0] == "" then .[1:] else . end else . end
@@ -552,7 +553,8 @@ require_issue_header_shape() {
 			| [opening_detail[] | .pattern as $p | select($text | test($p)) | .kind]
 			| select(length > 0)
 			| "linear: advisory=issue-opening-detail line=\($line) kinds=\(join(",")) fix=Write the opening for the owner: project-management templates/issue-description-template.md, communication references/reports.md § Work-item descriptions and comments.";
-		($desc | issue_lines) as $lines
+		(if length == 1 then .[0] else error("expected one checklist result") end) as $parsed
+		| ($desc | issue_lines) as $lines
 		| ($has_stored and ($desc | without_owner_action) == ($stored | without_owner_action)) as $moves_action
 		| [$lines[] | select((.text | header) or (.text | startswith("> **Why this matters:**")))
 			| .length -= (if (.text | startswith("> ")) then 2 else 0 end)
@@ -581,7 +583,7 @@ require_issue_header_shape() {
 			($opening | opening_refusal // null) as $refusal
 			| if $refusal != null then $refusal | tojson
 			  else ($opening.parts | opening_detail_advice($opening.line)), ($long[] | long_header($max)) end
-		  end') || return 1
+		  end' <<<"$parsed") || return 2
 	[[ -n $verdict ]] || return 0
 	printf '%s\n' "$verdict" >&2
 	# A refusal is a JSON line; every advisory line starts with `linear:`.

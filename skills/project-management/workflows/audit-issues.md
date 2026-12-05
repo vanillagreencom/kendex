@@ -427,10 +427,10 @@ Order per issue: relations first, then priority and labels, then project/state, 
 - For a GitHub-synced issue, keep the description. If it needs an opening or an ordinary mirror needs a verified Location, use one fleet-authored `Triage contract:` comment. Use the first line `Triage contract:`, followed by the quoted blocks when needed, the `**Location**:` line when available, and the bound decision marker. Separate these with blank lines. Keep any verified opening or Location already supplied by a fleet contract when preparing a replacement comment. For a missing Location use the TPM's verified paths. A contribution take-over uses its approved brief for Location.
 - For a native Linear issue with a replacement opening, prepare a description with any owner action line first, then the new opening and `## Original report` above the original body. Keep the owner action line only at the top.
 
-  Before binding or sending a pending native description, use this preflight with the live and proposed bodies saved under `tmp/`. It prints the parser's outside checklist entries and runs the writer's full header check. Use the same filing-bar setting as the issue writer.
+  Before binding or sending a pending native description, use this preflight with the live and proposed bodies saved under `tmp/`. It prints the parser's outside checklist entries and runs the writer's full header check. Use the same filing-bar setting as the issue writer. Exit 1 reports a refusal. For any other nonzero exit, report the failed check and leave the description write pending.
 
   ```bash
-  bash -c 'source .agents/skills/linear/scripts/lib/issue-validation.sh
+  bash -c 'source .agents/skills/linear/scripts/lib/issue-validation.sh || exit 2
   live=$(<"$1") || exit 2
   proposed=$(<"$2") || exit 2
   parsed=$(done_when_parse "$proposed" "[]") || exit 2
