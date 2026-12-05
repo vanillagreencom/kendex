@@ -401,6 +401,15 @@ pub fn launch_home(
     cwd: &Path,
     purpose: LaunchPurpose,
 ) -> std::result::Result<LaunchHome, Unready> {
+    if let (Some(_), Some(model)) = (account, model)
+        && harness.is_pi_codex_model(model)
+    {
+        // Pi takes native Codex OAuth from its own root. Setting CODEX_HOME
+        // would not bind that credential to the selected account.
+        return Err(Unready::Gate(format!(
+            "pi-codex-account-unbound model={model}"
+        )));
+    }
     let (home, billed) = named_home(
         inherited,
         harness,
@@ -434,9 +443,8 @@ pub fn launch_home(
 
 /// The home a launch outside the fleet runs under on `account`, its trust
 /// record for `cwd` made there as [`launch_home`] makes it: the account where
-/// its variable is the harness's home, and the account on a Pi model naming
-/// a provider nothing bills, which is the Pi root holding that provider's
-/// key ([`Harness::names_unbilled_provider`]); else `None`, the account
+/// its variable is the harness's home, and the root that holds a local Pi
+/// task's key ([`Harness::checks_pi_root_key`]); else `None`, the account
 /// riding in its own variable under a home that asks no trust. No harness
 /// gate is asked, since it judges what a lane's or a controller's session
 /// needs, and no runtime is built.
@@ -448,7 +456,7 @@ pub fn opener_home(
     bypass: bool,
 ) -> Result<Option<PathBuf>> {
     if harness.account_var(model) != harness.home_var()
-        && !harness.names_unbilled_provider(model.unwrap_or_default())
+        && !harness.checks_pi_root_key(model.unwrap_or_default())
     {
         return Ok(None);
     }

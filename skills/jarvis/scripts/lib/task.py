@@ -408,9 +408,9 @@ class Task(Session):
         if args.account:
             pick += ["--account", args.account]
         if args.account or chosen["harness"] == "pi":
-            # A Pi root on a provider nothing measures, paid by its own
-            # key, is a task's to spend: the judge takes it where Pi reads
-            # the key ready, and the task records its reading unmeasured.
+            # The local keyed route checks the Pi root a task actually
+            # spends, including for Pi's native Codex OAuth. The judge
+            # takes a ready key and the task records it as unmeasured.
             # The check reads the window's names, which hold no provider
             # key, at this process's current values. The window takes its
             # server's values, fixed when the server started: they match

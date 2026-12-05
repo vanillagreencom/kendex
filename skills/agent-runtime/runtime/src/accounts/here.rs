@@ -157,28 +157,38 @@ fn judge(
             };
         }
     };
-    match super::roster_for_pick(settings, None, req, now) {
-        Ok(roster) => super::pick(
-            &roster.rows,
-            req,
-            naming,
-            &ground.facts(&roster.rows),
-            &accounts,
-            settings.account_tokens,
-            now,
-        ),
-        Err(cause) => PickAnswer::Unjudged {
-            cause: format!("listing-unread {cause}"),
-        },
-    }
+    let model = req.model.as_deref().unwrap_or_default();
+    let rows = if req.provider_key.is_some() && req.harness.is_pi_codex_model(model) {
+        // The picked Pi root's native OAuth is independent of Codex CLI
+        // sign-in. There is no Codex reading to establish for this root.
+        Vec::new()
+    } else {
+        match super::roster_for_pick(settings, None, req, now) {
+            Ok(roster) => roster.rows,
+            Err(cause) => {
+                return PickAnswer::Unjudged {
+                    cause: format!("listing-unread {cause}"),
+                };
+            }
+        }
+    };
+    super::pick(
+        &rows,
+        req,
+        naming,
+        &ground.facts(&rows),
+        &accounts,
+        settings.account_tokens,
+        now,
+    )
 }
 
 /// The pick here: the judge over this machine's listing, its seats with
 /// `record`'s controller's as the caller's own, and the lanes' charges of
 /// the project at `project`. Where `admit_unbilled` names the environment
-/// the launch's window starts from, a named Pi root on a model naming a
-/// provider nothing bills is judged on Pi's read of its key there, in that
-/// environment ([`PickRequest::provider_key`]); a check that gave no
+/// the launch's window starts from, a named Pi root on a model whose key
+/// is checked there ([`Harness::checks_pi_root_key`]) is judged on Pi's
+/// read of it in that environment. A check that gave no
 /// answer judges nothing. `naming` says who named the account
 /// ([`Naming`]).
 pub fn pick(
@@ -193,7 +203,7 @@ pub fn pick(
     let model = req.model.as_deref().unwrap_or("");
     let keyed;
     let req = match (req.lane.as_deref(), admit_unbilled) {
-        (Some(dir), Some(window)) if req.harness.names_unbilled_provider(model) => {
+        (Some(dir), Some(window)) if req.harness.checks_pi_root_key(model) => {
             match provider_key(dir, model, window) {
                 Ok(key) => {
                     keyed = PickRequest {
@@ -204,6 +214,11 @@ pub fn pick(
                 }
                 Err(cause) => return Ok(PickAnswer::Unjudged { cause }),
             }
+        }
+        (None, Some(_)) if req.harness.is_pi_codex_model(model) => {
+            return Ok(PickAnswer::Unjudged {
+                cause: "provider-key-root-unresolved harness=pi".to_owned(),
+            });
         }
         (Some(_) | None, _) => req,
     };

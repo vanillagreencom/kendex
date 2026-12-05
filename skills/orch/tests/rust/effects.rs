@@ -8559,7 +8559,11 @@ impl HostedLaunch {
             .join("scripts");
         let host = SshHost::new(dir, &scripts, "KEN-2134");
         std::fs::write(runner.state_dir().join("setup-token"), "claude-token-row\n").unwrap();
-        std::fs::write(runner.state_dir().join("auth.json"), "{\"seed\":\"row\"}\n").unwrap();
+        std::fs::write(
+            runner.state_dir().join("auth.json"),
+            r#"{"github-copilot":{"type":"api_key","key":"fixture-pi"}}"#,
+        )
+        .unwrap();
         runner.tools = Some(host.tools.clone());
         HostedLaunch {
             runner,
@@ -11762,8 +11766,8 @@ fn a_development_root_provider_keeps_hosted_launches_out_of_the_home() {
     }
 }
 
-/// A confined provider names an in-root read path as `pi-root` and the home
-/// Pi starts from, outside its development root, as `pi-home`. The launch
+/// A confined provider for Pi on Codex names an in-root read path as
+/// `pi-root` and the home outside its development root as `pi-home`. The launch
 /// reads every file under Pi's home through the read path and the
 /// worktree's settings where they stand, and matches the worktree's
 /// `pi config --local` override against the home it names: the override
@@ -11804,7 +11808,7 @@ fn a_hosted_pi_lane_reads_through_its_read_path_and_matches_overrides_against_it
     .unwrap();
     let mut request = world.request();
     request["harness"] = json!("pi");
-    request["model"] = json!("github-copilot/gpt-6");
+    request["model"] = json!("openai-codex/gpt-6-astra");
     let panes_before = server.panes().len();
     let report = effect_report(&world.runner.op_fleet(&request));
     assert_eq!(report["intent"]["outcome"], "failed", "{report}");
@@ -14733,8 +14737,9 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
 }
 
 /// A hosted Pi lane billing a Claude seat is refused before the provider
-/// creates anything. A hosted Pi lane billing its own root or a Codex
-/// account is judged on its host's files once `create` names the Pi root.
+/// creates anything. A Pi root passes static SSH's auth check and reaches
+/// its hosted settings. A Codex CLI account reaches `create` and is
+/// refused by the static provider before it can replace Pi's auth file.
 #[test]
 fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -14748,10 +14753,11 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
         r#"{"compaction": {"enabled": true}}"#,
     )
     .unwrap();
-    for (harness, model, cause, created) in [
+    let auth = world.runner.state_dir().join("auth.json");
+    let pi_auth = std::fs::read(&auth).unwrap();
+    for (model, cause, asked_create) in [
         (
-            "pi",
-            Some("pi-claude/fable"),
+            "pi-claude/fable",
             format!(
                 "host-pi-claude-seat host={} model=pi-claude/fable",
                 world.provider()
@@ -14759,8 +14765,7 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
             false,
         ),
         (
-            "pi",
-            Some("github-copilot/gpt-6"),
+            "github-copilot/gpt-6",
             format!(
                 "compaction-on harness=pi file={}/settings.json",
                 root.display()
@@ -14768,33 +14773,33 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
             true,
         ),
         (
-            "pi",
-            Some("openai-codex/gpt-6-astra"),
+            "openai-codex/gpt-6-astra",
             format!(
-                "compaction-on harness=pi file={}/settings.json",
-                root.display()
+                "host-create-failed create exit=1 lane-host-ssh: account-auth-format harness=pi path={} fix=use an account with auth.json in the target harness's format",
+                auth.display()
             ),
             true,
         ),
     ] {
+        if model == "openai-codex/gpt-6-astra" {
+            std::fs::write(&auth, r#"{"tokens":{"access_token":"fixture-codex"}}"#).unwrap();
+        }
         let _ = std::fs::remove_file(world.scripts.join("lane-host.log"));
         let mut request = world.request();
-        request["harness"] = json!(harness);
-        if let Some(model) = model {
-            request["model"] = json!(model);
-        }
+        request["harness"] = json!("pi");
+        request["model"] = json!(model);
         let panes_before = server.panes().len();
         let report = effect_report(&world.runner.op_fleet(&request));
-        assert_eq!(report["intent"]["outcome"], "failed", "{harness}: {report}");
+        assert_eq!(report["intent"]["outcome"], "failed", "{model}: {report}");
         assert_eq!(
             report["intent"]["observation"]["cause"], cause,
-            "{harness} {model:?}: {report}"
+            "{model}: {report}"
         );
-        assert_eq!(server.panes().len(), panes_before, "{harness}: no window");
+        assert_eq!(server.panes().len(), panes_before, "{model}: no window");
         assert_eq!(
             world.calls().iter().any(|c| c.contains(" create ")),
-            created,
-            "{harness} {model:?}: {:?}",
+            asked_create,
+            "{model}: {:?}",
             world.calls()
         );
         assert!(
@@ -14802,6 +14807,7 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
             "nothing dialled"
         );
     }
+    assert_eq!(std::fs::read(root.join("auth.json")).unwrap(), pi_auth);
 }
 
 /// Through the real hosted launch over the shipped ssh provider: a Copilot
@@ -16038,6 +16044,49 @@ fn a_seated_pi_lane_with_no_pi_root_refuses_home_missing_before_the_gate() {
         report["intent"]["phase"].is_null(),
         "nothing recorded as opening: {report}"
     );
+    assert_eq!(server.panes().len(), panes, "no window opened");
+}
+
+/// A local managed lane has no provisioner linking Pi's native OAuth to
+/// the named Codex account. Refuse before making Pi trust or a window.
+#[test]
+fn a_local_pi_lane_refuses_an_unbound_codex_account_before_trust() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-record");
+    runner.verify = Some(1);
+    runner.init_fleet();
+    let seat = dir.path().join("codex-seat");
+    std::fs::create_dir_all(&seat).unwrap();
+    std::fs::write(
+        seat.join("auth.json"),
+        r#"{"tokens":{"access_token":"fixture-codex"}}"#,
+    )
+    .unwrap();
+    let home = dir.path().join("home");
+    let pi_root = home.join(".pi/agent");
+    pi_root_ready(&pi_root);
+    let binaries = format!("pi={}", fixtures().join("stub-record/pi").display());
+    let mut request = launch_request("KEN-2180", runner.state_dir());
+    request["harness"] = json!("pi");
+    request["model"] = json!("openai-codex/gpt-6-astra");
+    request["account"] = json!(seat.display().to_string());
+    let panes = server.panes().len();
+    let report = effect_report(&runner.op_fleet_env(
+        &request,
+        &[
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_RUNTIME_HARNESS_BINARIES", &binaries),
+        ],
+    ));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["cause"],
+        "pi-codex-account-unbound model=openai-codex/gpt-6-astra",
+        "{report}"
+    );
+    assert!(report["intent"]["phase"].is_null(), "{report}");
+    assert!(!pi_root.join("trust.json").exists());
     assert_eq!(server.panes().len(), panes, "no window opened");
 }
 

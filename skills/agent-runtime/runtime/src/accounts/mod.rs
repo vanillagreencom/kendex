@@ -1196,9 +1196,8 @@ fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountR
             "stated",
             "no lane host row and no AGENT_RUNTIME_COPILOT_POOL entry reads a Copilot pool for this account",
         ),
-        // The plan pool of a Pi model whose provider nothing bills, a
-        // root admitted on Pi's read of its key ([`PickRequest::provider_key`]),
-        // the one other pool `Harness::pool` answers for Pi.
+        // The plan pool of a Pi root admitted on Pi's read of its key
+        // ([`PickRequest::provider_key`]).
         _ => ("local", "no reader measures this model's provider"),
     };
     let raw = json!({
@@ -1326,13 +1325,10 @@ pub struct PickRequest {
     /// binding bucket is a model it never launches would meet its mark at
     /// once.
     pub binding_floor: bool,
-    /// Pi's read of the model's key under the named root, on a model whose
-    /// provider nothing bills (`--admit-unbilled`,
-    /// [`Harness::names_unbilled_provider`]): a Jarvis task's question,
-    /// whose caller records the launch as unmeasured. With it the root is
-    /// judged on the row nothing measured; without it the launch is
-    /// refused unread ([`unbilled`]). An orch lane never asks it, since an
-    /// unmeasured pool is never a lane's room.
+    /// Pi's read of the model's key under the named root (`--admit-unbilled`,
+    /// [`Harness::checks_pi_root_key`]). A local task records that launch
+    /// as unmeasured. An orch lane never asks it, since an unmeasured pool
+    /// is never a lane's room.
     pub provider_key: Option<ProviderKey>,
     /// The session the pick places opens on this machine (an overseer, a
     /// lane in a local window), so it signs in with the local account's
@@ -2837,9 +2833,9 @@ pub fn judge_one(
 /// so is one `AGENT_RUNTIME_ACCOUNT_EXCLUDE` names where `naming` refuses it
 /// ([`Naming`]); a Pi root on
 /// a grant pool that no row holds is judged on the row nothing measured
-/// ([`unmeasured_row`]), `unmeasured`, and so is one on a model whose
-/// provider nothing bills where the request carries Pi's read of its key
-/// ([`keyed`]); any other directory no row holds is
+/// ([`unmeasured_row`]), `unmeasured`. A request that carries Pi's read of
+/// its root's key takes that root's answer ([`keyed`]) on the same row.
+/// Any other directory no row holds is
 /// no record: [`pick_fleet`] measures a named directory that exists, so it
 /// is one that does not.
 pub fn pick(
@@ -2853,6 +2849,21 @@ pub fn pick(
 ) -> PickAnswer {
     let today = today(now);
     let model = req.model.as_deref().unwrap_or("");
+    if let (Some(lane), Some(key)) = (&req.lane, &req.provider_key)
+        && req.harness.checks_pi_root_key(model)
+    {
+        return keyed(
+            named(
+                &unmeasured_row(lane, req.harness.pool(model), settings),
+                req,
+                naming,
+                facts,
+                settings,
+                now,
+            ),
+            key,
+        );
+    }
     let mut diagnostics = BTreeMap::new();
     let Resolved {
         billed,
@@ -2860,22 +2871,7 @@ pub fn pick(
         files,
     } = match resolved(rows, req, tokens, now, &mut diagnostics) {
         Ok(Some(resolved)) => resolved,
-        Ok(None) => {
-            return match (&req.lane, &req.provider_key) {
-                (Some(lane), Some(key)) => keyed(
-                    named(
-                        &unmeasured_row(lane, req.harness.pool(model), settings),
-                        req,
-                        naming,
-                        facts,
-                        settings,
-                        now,
-                    ),
-                    key,
-                ),
-                (Some(_), None) | (None, _) => unbilled_answer(req),
-            };
-        }
+        Ok(None) => return unbilled_answer(req),
         Err(cause) => return PickAnswer::Unjudged { cause },
     };
     let rows = &rows;
@@ -3079,8 +3075,7 @@ fn named(
     named_answer(judged, req, &today)
 }
 
-/// A named Pi root's answer on a model whose provider nothing bills, from
-/// its named answer on the row nothing measured and Pi's read of the key:
+/// A named Pi root's answer from its unmeasured row and Pi's read of its key:
 /// that row's `unmeasured` is the account to spend where Pi reads the key
 /// ready, its record's `scope` `unmeasured` as the walk's kept account
 /// carries it, and stays `unmeasured`, exit 5, where Pi does not, with

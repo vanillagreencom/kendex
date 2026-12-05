@@ -1103,7 +1103,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
         } => {
             let named = Harness::named(&harness)?;
             let admit_default = admit_unbilled.is_some()
-                && named.names_unbilled_provider(native_model.as_deref().unwrap_or_default());
+                && named.checks_pi_root_key(native_model.as_deref().unwrap_or_default());
             // An account given names it at this entry point; the default
             // Pi root a request without one judges is the runtime's own
             // read (`accounts::Naming`).
@@ -1183,10 +1183,18 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 // exit 0; any other answer its keyed line on stderr at the
                 // answer's exit.
                 if let accounts::PickAnswer::Lane(judged) = &answer {
+                    let model = request.model.as_deref();
+                    let variable = if named.is_pi_codex_model(model.unwrap_or_default())
+                        && judged.row.harness == Harness::Pi
+                    {
+                        named.home_var()
+                    } else {
+                        named.account_var(model)
+                    };
                     let _ = writeln!(
                         std::io::stdout().lock(),
                         "{}={}",
-                        named.account_var(request.model.as_deref()),
+                        variable,
                         judged.row.config_dir
                     );
                 } else {

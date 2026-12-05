@@ -204,6 +204,18 @@ impl Harness {
         self.billed(model).is_none() && model.contains('/')
     }
 
+    /// Whether Pi's named model bills a Codex account.
+    pub fn is_pi_codex_model(self, model: &str) -> bool {
+        self == Harness::Pi && self.billed(model) == Some(Harness::Codex)
+    }
+
+    /// Whether an opted-in local task checks the credential in its Pi root.
+    /// Pi's native Codex OAuth reads that root, as do unbilled providers
+    /// (Pi 1.6.0, the package's `models.md` and `configuration.md`).
+    pub fn checks_pi_root_key(self, model: &str) -> bool {
+        self.names_unbilled_provider(model) || self.is_pi_codex_model(model)
+    }
+
     /// The pool a launch of this harness on `model` spends: a Pi
     /// `anthropic/` model the API credit, Copilot and a Pi `github-copilot/`
     /// model the Copilot pool, any other launch its plan.

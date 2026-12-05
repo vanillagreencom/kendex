@@ -87,8 +87,8 @@ pub fn local(harness: Harness, home: Option<&Path>, worktree: &Path) -> Result<(
 }
 
 /// A hosted lane of `harness` on `model`, before the provider is asked to
-/// create anything. A hosted Pi lane can use Pi's own root or the Codex
-/// account the provider places for Pi's `openai-codex` provider.
+/// create anything. A hosted Pi lane can use Pi's own root or bill a Codex
+/// account. The host provider owns placing the credential for Pi.
 pub fn before_create(harness: Harness, model: Option<&str>, provider: &str) -> Result<(), String> {
     match harness {
         Harness::Pi
