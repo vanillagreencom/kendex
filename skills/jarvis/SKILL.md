@@ -138,6 +138,12 @@ At first load, and when the user asks which repositories Jarvis can reach, judge
 
 Report both lists in one message, with each unreachable folder's cause.
 
+## Settings
+
+| Key | What it changes |
+|---|---|
+| `JARVIS_STATE_KEY_FAMILIES` | Limits new handoff entries by [State retention](references/long-session.md#state-retention). |
+
 ## Cleanup and backups
 
 - In the same change, remove every unused code, file, key, secret-store entry, database, record and setting from every holder.

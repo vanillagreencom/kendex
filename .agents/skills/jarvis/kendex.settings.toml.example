@@ -42,6 +42,9 @@ JARVIS_VOICE_REMIND_SECS = "0"
 # session launches unattended, with the full-bypass permission words orch
 # writes for overseers. Empty launches every harness with its native defaults.
 JARVIS_UNATTENDED_HARNESSES = ""
+# Comma-separated keys and families for new handoff State entries, for example
+# report-coverage, wake=. Leave the key unset to allow any new entry.
+JARVIS_STATE_KEY_FAMILIES = "checkpoint=, report-coverage, wake=, interrupted-operation="
 # Technical detail in messages. See the communication package's settings example.
 # COMMUNICATION_TECHNICAL = "off"
 

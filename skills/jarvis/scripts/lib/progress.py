@@ -234,11 +234,11 @@ def named_entry(opening):
     return (key, opening[named.end():]) if key else (None, opening)
 
 
-def change_state(lines, change, identity, *, families=None):
+def change_state(lines, change, identity, *, load_families=None):
     """Apply one progress record's replacement to State, using its shared entry reader.
 
     Successors replay the same recorded change with its original record id.
-    Live writes may supply the families that can open new entries.
+    Live writes can load the allowed families after the editor finds a new key.
     A legacy entry names its durable id on the opening line; indented account
     text belongs to that entry and is replaced with it.
     """
@@ -273,6 +273,7 @@ def change_state(lines, change, identity, *, families=None):
             end += 1
         updated[number - 1:end] = replacement
     else:
+        families = load_families() if load_families is not None else None
         if families is not None and not any(
             key.startswith(family) and len(key) > len(family) if family.endswith("=") else key == family
             for family in families
