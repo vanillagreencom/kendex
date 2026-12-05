@@ -46,7 +46,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack --report-disposition
    ```
 
-   - At every new conflict pause for PR delivery, write `conflict` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool, replacing any saved validated head. Keep the file through restack and publication retries. An abort may remove it only when the abort restores the branch to its head from before the first conflict. An unreadable file hands back before publication.
+   - At every new conflict pause for PR delivery where `[WT_PATH]/tmp/restack-conflict-[ISSUE]` does not stand, write `conflict` to it with the harness file tool. A standing file keeps its saved validated head, `conflict <head>`, through a later conflict. Keep the file through restack and publication retries. An abort may remove it only when the abort restores the branch to its head from before the first conflict. An unreadable file hands back before publication.
    - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause. Use this command to continue:
 
    ```bash
@@ -78,9 +78,20 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
    ```
 
+   Where the conflict file names a saved validated head, bind it as `[VALIDATED_HEAD]` and run this form instead:
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict --validated-head [VALIDATED_HEAD]
+   ```
+
+   - A run that resolves to scoped CI then selects only what the resolution changed: the paths where the resolved tree differs from the trial merge of `[VALIDATED_HEAD]` onto `[RESTACK_BASE]`, each conflicted path counted as resolved, and what the selector reaches from them.
+   - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it.
+   - A head with no exact pass in this worktree, or a run that falls back to local validation, keeps the whole-branch selection.
+   - Publication accepts the narrowed pass only while the validated head's own pass still stands.
+
    Follow the common wait and record steps below. With CI admission, a declared selector with a readable classification runs the worker checks and required CI stays pending. The entry uses the project's local validation route when CI declines admission or the selector is undeclared, and it stops validation before selector launch and follows the handback below if it cannot build or verify the merge-group context. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
 
-   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head as the source of validation through clean retries.
+   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head as the source of validation through clean retries and later conflicts.
 
    **Clean restack.** With no conflict file, resolve `[BASE_BRANCH]` and read the mode a range run in the worktree records:
 

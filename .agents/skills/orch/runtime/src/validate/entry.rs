@@ -22,7 +22,7 @@ const VALIDATE: &str = "validate";
 
 A run has no time limit: its executor ends it as stalled only after the start's quiet-secs with no output, no new process and no CPU work, and a wait then prints validate=FAILING cause=stalled step=STEP last-line=LINE. Poll defaults to 30 seconds; a detached start or a --wait call defaults to a 540-second budget, so one call fits under a harness's foreground call limit. --foreground (also --attached) keeps execution inside the caller's process tree and waits for the run's end; it takes no --budget.
 
-An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
+An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. With --validated-head HEAD, the head an earlier conflict run passed exactly in this worktree, a conflict run that resolves to scoped ci selects only what the resolution changed: the start merges that head onto --base with git merge-tree, each conflicted path standing unresolved, commits the result on the base into the repository and classifies the worktree against it, which it records as class-base and DEV_VALIDATE_BASE, and records restack-conflict-source=HEAD. A head with no such pass, a local fallback, or a comparison that cannot be built keeps the whole-branch selection, with a restack-conflict-source line in class.log naming the cause. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
 
 A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. The entry runs the declared selector on the publication tree and reuses an earlier pass of the same selector and inputs on that tree. Intermediate review checkpoints preview the selection. A successful run leaves required CI pending.
 
@@ -73,6 +73,8 @@ pub struct Args {
     pub restack: bool,
     #[arg(long, requires = "restack")]
     pub restack_conflict: bool,
+    #[arg(long, requires = "restack_conflict")]
+    pub validated_head: Option<String>,
     #[arg(long, hide = true)]
     pub restack_check: bool,
     #[arg(long)]
@@ -141,7 +143,10 @@ pub fn mode(
         });
     }
     let scratch = super::Scratch::new(env)?;
-    Ok(super::settle(settings, &scratch, worktree, &request(base), false)?.mode)
+    let source = super::RunSource::Standalone {
+        validated_head: None,
+    };
+    Ok(super::settle(settings, &scratch, worktree, &request(base), source)?.mode)
 }
 
 fn arguments(args: &Args) -> Result<()> {
@@ -527,7 +532,9 @@ fn entry(
                 &worktree,
                 &stages,
                 &req,
-                super::RunSource::Standalone,
+                super::RunSource::Standalone {
+                    validated_head: args.validated_head.as_deref(),
+                },
                 env,
             )?;
             let id = format!(

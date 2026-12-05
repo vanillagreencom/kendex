@@ -1272,7 +1272,12 @@ impl RestackLanding {
     fn ready(&self, worktree: &Path, item: &str, head: &str) -> Result<bool> {
         if conflict_marker(worktree, item)?.is_some() {
             return Ok(!matches!(
-                conflict_validation(worktree, &files::runs(worktree)?, head, None)?,
+                conflict_validation(
+                    worktree,
+                    &files::runs(worktree)?,
+                    head,
+                    ConflictNeed::default()
+                )?,
                 Some(ConflictValidation::Unproved)
             ));
         }
@@ -1326,22 +1331,54 @@ enum ConflictValidation<'a> {
     Passed(&'a RunFile),
 }
 
+/// What a conflict validation is judged against.
+#[derive(Clone, Copy, Default)]
+struct ConflictNeed<'a> {
+    /// The candidate's pinned base; none takes the latest run's own.
+    base: Option<&'a str>,
+    /// The declaration the pass must still be admitted under.
+    declaration: Option<&'a proof::Declaration>,
+    /// The heads whose narrowed runs cite this one: a source among them
+    /// closes a cycle, which proves nothing.
+    citing: &'a [&'a str],
+}
+
+/// Whether `head`'s conflict validation in `worktree` is an exact pass that
+/// `declaration` still admits: the source a later conflict's validation
+/// narrows its selection from.
+pub(crate) fn conflict_source_passed(
+    worktree: &Path,
+    head: &str,
+    declaration: &proof::Declaration,
+) -> Result<bool> {
+    let need = ConflictNeed {
+        declaration: Some(declaration),
+        ..ConflictNeed::default()
+    };
+    Ok(matches!(
+        conflict_validation(worktree, &files::runs(worktree)?, head, need)?,
+        Some(ConflictValidation::Passed(_))
+    ))
+}
+
 /// Ordinary CI pending records have no conflict base and cannot replace a
 /// failed worker run in the workflow or the interrupted-landing reader.
 fn conflict_validation<'a>(
     worktree: &Path,
-    runs: &'a [RunFile],
+    all_runs: &'a [RunFile],
     head: &str,
-    exact: Option<(&str, &proof::Declaration)>,
+    need: ConflictNeed<'_>,
 ) -> Result<Option<ConflictValidation<'a>>> {
-    let mut runs = runs
+    let mut runs = all_runs
         .iter()
         .rev()
         .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
     let Some(latest) = runs.next() else {
         return Ok(None);
     };
-    let required_base = exact.map_or_else(|| latest.get("restack-conflict-base"), |(base, _)| base);
+    let required_base = need
+        .base
+        .unwrap_or_else(|| latest.get("restack-conflict-base"));
     let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
     let latest_start = start(latest);
     // Directory order can choose a record only once every run in that
@@ -1363,8 +1400,30 @@ fn conflict_validation<'a>(
         let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
             return Ok(Some(ConflictValidation::Unproved));
         };
-        if let Some((_, declaration)) = exact {
+        if let Some(declaration) = need.declaration {
             declared &= declaration.admits_conflict(pass, proof::ConflictCoverage::Exact);
+        }
+        // A narrowed run selected only what its resolution changed from its
+        // source's passed tree, so it proves the candidate only while that
+        // source's own conflict validation still passes.
+        let source = run.get("restack-conflict-source");
+        if !source.is_empty() {
+            let mut citing = need.citing.to_vec();
+            citing.push(head);
+            declared &= !citing.contains(&source)
+                && matches!(
+                    conflict_validation(
+                        worktree,
+                        all_runs,
+                        source,
+                        ConflictNeed {
+                            base: None,
+                            declaration: need.declaration,
+                            citing: &citing,
+                        },
+                    )?,
+                    Some(ConflictValidation::Passed(_))
+                );
         }
     }
     Ok(Some(if declared {
@@ -1386,8 +1445,12 @@ fn conflict_candidate<'a>(
     let declaration = proof::Declaration::of(&settings.validate);
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
-    if let Some(exact) = conflict_validation(worktree, runs, candidate, Some((base, &declaration)))?
-    {
+    let exact = ConflictNeed {
+        base: Some(base),
+        declaration: Some(&declaration),
+        citing: &[],
+    };
+    if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
         return Ok(exact);
     }
     let Some(previous) = marker.validated_head.as_deref() else {
@@ -1397,7 +1460,7 @@ fn conflict_candidate<'a>(
         return Ok(ConflictValidation::Owed);
     }
     let Some(ConflictValidation::Passed(run)) =
-        conflict_validation(worktree, runs, previous, None)?
+        conflict_validation(worktree, runs, previous, ConflictNeed::default())?
     else {
         return Ok(ConflictValidation::Owed);
     };
