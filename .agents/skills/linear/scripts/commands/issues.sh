@@ -3033,10 +3033,12 @@ list_relations() {
     esac
 }
 
-# An owner-ask projection issue carries only the state and the blocking
-# relations its binding names: commands/owner-ask.sh fails an ask whose issue
-# holds any other relation (relation-binding-conflict) and stops importing its
-# answers. Activation and every relation write refuse it before any write.
+# The owner-ask projection owns its issue's state and relations. An outgoing
+# `blocks` relation from the ask that its binding does not name fails the ask's
+# import in commands/owner-ask.sh (relation-binding-conflict), which stops
+# importing its answers; any other relation, of any kind on either side, is
+# refused as policy. Activation and every relation write refuse it before any
+# write.
 # Usage: refuse_owner_ask ISSUE_READ ISSUE_REF, ISSUE_READ holding .issue.
 refuse_owner_ask() {
     local owner_ask

@@ -97,10 +97,10 @@ fi
 assert_contains "the activation refusal names the owner ask" "$(<activation-error)" "refused=owner-ask"
 assert_jq "activation makes no state mutation" "$(fixture readings)" '.state_writes == 0'
 
-# A relation the binding does not name fails the ask's import, so every
-# relation writer refuses an owner-ask issue on either side before any write.
-# The fixture fails any relation validation or create request, so a refusal
-# line proves none was sent.
+# Every relation writer refuses an owner-ask issue on either side before any
+# write. The fixture counts relation validation and create requests and
+# answers each with an error, so a refusal that let the write go on still exits
+# nonzero: the zero count, not the exit, proves no request was sent.
 while IFS='|' read -r label args; do
     [[ -n "$label" ]] || continue
     read -r -a argv <<<"${args//ASK/$first_key}"
@@ -109,6 +109,7 @@ while IFS='|' read -r label args; do
         exit 1
     fi
     assert_contains "$label: the refusal names the owner ask" "$(<relation-error)" "linear: refused=owner-ask issue=$first_key"
+    assert_jq "$label: no relation request is sent" "$(fixture readings)" '.relation_requests == 0'
 done <<'ROWS'
 block by an owner ask|block OTHER-1 --by ASK
 add-relation from an owner ask with --blocks|add-relation ASK --blocks OTHER-2

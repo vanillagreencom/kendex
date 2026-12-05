@@ -238,6 +238,10 @@ def respond(db, task, query, variables):
             if target == DONE["id"] and os.environ.get("OWNER_ASK_LOSE_DONE"):
                 sys.exit(52)
             return {"issueUpdate": {"success": True}}
+        case "ValidateBlocking" | "CreateRelation":
+            # Counted rather than raised, so a row can prove none was sent.
+            mark(db, "relation_request")
+            return {"error": "relation writes are not modeled"}
         case _:
             raise AssertionError(query)
 
@@ -269,7 +273,7 @@ def main(argv):
                 source_unchanged=all(row["assignee"]["id"] == "worker" and row["state"] == OPEN for row in sources),
                 event_batches=count(db, "event_batch"), event_continuations=count(db, "event_continuation"),
                 outcome_writes=count(db, "outcome_write"), state_writes=count(db, "state_write"),
-                attachment_writes=count(db, "attachment_write"))))
+                attachment_writes=count(db, "attachment_write"), relation_requests=count(db, "relation_request"))))
         case ["legacy-root", uid]:
             row = comment(uid, "2026-11-29T11:30:00Z", "Original failed publication.", item=SOURCES["OTHER-2"])
             put(db, "legacy-root", uid, row)
