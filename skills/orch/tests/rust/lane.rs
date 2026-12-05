@@ -10090,3 +10090,47 @@ fn a_recorded_landing_brings_the_base_checkout_to_the_landed_base() {
         }
     }
 }
+
+#[test]
+fn a_named_paced_account_can_launch_and_reports_its_pace() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 17 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 46,
+        "resets": {"monthly": reset},
+    })]);
+
+    let model = "gpt-5.2";
+    let mut request = launch("KEN-1", fleet.state_dir());
+    request["harness"] = json!("copilot");
+    request["account"] = json!(account);
+    request["model"] = json!(model);
+    request["effort"] = json!("high");
+    request["judge_account"] = json!(true);
+    let launched = reply(&fleet.op(&request));
+    assert_eq!(launched["ok"], true, "{launched}");
+    assert_eq!(fleet.lane("KEN-1")["account"], account);
+
+    let read = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--native-model",
+        model,
+        "--lane",
+        account,
+    ]));
+    let result = &read["result"];
+    assert_eq!(result["answer"], "lane", "{read}");
+    assert_eq!(result["exit"], 0, "{read}");
+    assert_eq!(result["record"]["verdict"], "paced", "{read}");
+    let paced = result["record"]["paced_headroom_pct"].as_f64().unwrap();
+    assert!((-10.0..0.0).contains(&paced), "{read}");
+}

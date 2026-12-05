@@ -2189,7 +2189,7 @@ pub fn finish(ctx: &Ctx, row: &mut Value, pool: &str) {
         max,
         grant.as_ref(),
         ctx.accounts.codex_credit_floor as f64,
-        monthly.map(|monthly| monthly.verdict(max, None)),
+        monthly.map(|monthly| monthly.verdict(max)),
     );
     row["verdict"] = json!(reads.verdict());
     match (reads, grant) {
@@ -3224,10 +3224,11 @@ mod tests {
         let late = "2026-12-19T14:24:00Z";
         let reset = "2027-01-01T00:00:00Z";
         let weekly_wall = "\tweekly-pct=96";
-        for (case, stamp, monthly, extra, competing, verdict, paced, chosen) in [
+        for (case, stamp, reset, monthly, extra, competing, verdict, paced, chosen) in [
             (
                 "another entry has room",
                 early,
+                reset,
                 46,
                 "",
                 20,
@@ -3238,6 +3239,7 @@ mod tests {
             (
                 "every other entry refuses",
                 early,
+                reset,
                 46,
                 "",
                 100,
@@ -3248,6 +3250,7 @@ mod tests {
             (
                 "40 percent of the month remains",
                 late,
+                reset,
                 46,
                 "",
                 20,
@@ -3258,6 +3261,7 @@ mod tests {
             (
                 "headroom equals the start bound",
                 late,
+                reset,
                 55,
                 "",
                 20,
@@ -3268,6 +3272,7 @@ mod tests {
             (
                 "the pool is empty",
                 early,
+                reset,
                 100,
                 "",
                 100,
@@ -3278,12 +3283,24 @@ mod tests {
             (
                 "an independent plan window is walled",
                 early,
+                reset,
                 98,
                 weekly_wall,
                 100,
                 "walled",
                 -85.096774,
                 None,
+            ),
+            (
+                "14 of February's 28 days remain",
+                "2026-02-15T00:00:00Z",
+                "2026-03-01T00:00:00Z",
+                46,
+                "",
+                20,
+                "paced",
+                4.0,
+                Some(codex),
             ),
         ] {
             let now = clock::epoch_secs(stamp).unwrap();
@@ -3376,6 +3393,19 @@ mod tests {
             );
             assert!(raw[1].get("paced_headroom_pct").is_none(), "{case}");
 
+            for for_overseer in [false, true] {
+                let current = judge(&PickRequest {
+                    lane: Some(copilot.to_owned()),
+                    for_overseer,
+                    ..PickRequest::new(Harness::Copilot)
+                })
+                .reply();
+                assert_eq!(current["record"]["verdict"], raw[0]["verdict"], "{case}");
+                assert_eq!(
+                    current["record"]["paced_headroom_pct"], raw[0]["paced_headroom_pct"],
+                    "{case}"
+                );
+            }
             if verdict == "paced" {
                 let direct = judge(&PickRequest {
                     lane: Some(copilot.to_owned()),
@@ -3383,17 +3413,9 @@ mod tests {
                     ..PickRequest::new(Harness::Copilot)
                 })
                 .reply();
-                assert_eq!(direct["exit"], 3, "{case}");
-                assert_eq!(direct["record"]["fallback"]["verdict"], "paced", "{case}");
-                for for_overseer in [false, true] {
-                    let current = judge(&PickRequest {
-                        lane: Some(copilot.to_owned()),
-                        for_overseer,
-                        ..PickRequest::new(Harness::Copilot)
-                    })
-                    .reply();
-                    assert_eq!(current["record"]["verdict"], "room", "{case}");
-                }
+                assert_eq!(direct["answer"], "lane", "{case}");
+                assert_eq!(direct["exit"], 0, "{case}");
+                assert_eq!(direct["record"]["verdict"], "paced", "{case}");
                 request.lane = Some(copilot.to_owned());
                 for scope in [walk::Scope::Lane, walk::Scope::Overseer] {
                     request.scope = scope;
@@ -3471,25 +3493,135 @@ mod tests {
                 now,
             )
             .reply();
-            if verdict == "room" {
-                assert_eq!(reply["exit"], 0);
-                assert_eq!(reply["record"]["verdict"], verdict);
-            } else {
+            if verdict == "walled" {
                 assert_eq!(reply["exit"], 3);
                 assert_eq!(reply["record"]["exclusions"][0]["reason"], verdict);
-            }
-            assert_eq!(
-                reply["record"]["fallback"]["verdict"].as_str(),
-                (verdict == "paced").then_some("paced")
-            );
-            if verdict == "paced" {
+            } else {
+                assert_eq!(reply["answer"], "lane");
+                assert_eq!(reply["exit"], 0);
+                assert_eq!(reply["record"]["verdict"], verdict);
                 assert_eq!(
-                    reply["record"]["fallback"]
-                        .get("paced_headroom_pct")
-                        .is_some(),
+                    reply["record"].get("paced_headroom_pct").is_some(),
                     has_pace
                 );
             }
         }
+    }
+
+    #[test]
+    fn hosted_walk_chooses_best_measured_pace_before_eligible_unmeasured() {
+        use crate::accounts::{batch, walk};
+
+        let accounts = Judged::of("accounts", Ok(super::super::tests::settings()));
+        let settings = accounts.get().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = Judged::of("state", Ok(root.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let codex = root.join(".codex");
+        std::fs::create_dir(&codex).unwrap();
+        std::fs::write(
+            codex.join("auth.json"),
+            r#"{"tokens":{"access_token":"fixture","account_id":"fixture"}}"#,
+        )
+        .unwrap();
+        let codex = codex.to_str().unwrap();
+        let resets = "\tmonthly-resets=2026-03-01T00:00:00Z";
+        let pools = [
+            (".pi", "pi", 48, resets),
+            (".copilot-unknown", "copilot", 96, ""),
+            (".copilot-less", "copilot", 49, resets),
+            (".copilot-first", "copilot", 46, resets),
+            (".copilot-tied", "copilot", 46, resets),
+        ];
+        let mut provider = format!("account={codex}\tharness=codex\tstatus=rate_limited\n");
+        let mut pool_dirs = Vec::new();
+        for (dir, harness, used, reset) in pools {
+            let dir = root.join(dir).into_os_string().into_string().unwrap();
+            provider.push_str(&format!(
+                "account={dir}\tharness={harness}\tmonthly-pct={used}{reset}\n"
+            ));
+            pool_dirs.push(dir);
+        }
+        let now = clock::epoch_secs("2026-02-15T00:00:00Z").unwrap();
+        let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+        let rows: Vec<_> = batch::host_rows(&mut ctx, &provider, "plan")
+            .into_iter()
+            .flat_map(|hosted| {
+                // The hosted readings accompany the account folders that
+                // this overseer can actually open.
+                let mut local = hosted.clone();
+                local["measured_through"] = json!("local");
+                [hosted, local]
+            })
+            .map(|raw| AccountRow::parse(&raw, &settings).unwrap())
+            .collect();
+        let choose = |exclude| {
+            walk::walk(
+                &env,
+                walk::Ground {
+                    host: &mut |_, _, _| {
+                        Ok(walk::Hosted::Judge {
+                            host: None,
+                            launch: None,
+                        })
+                    },
+                    pick: &mut |req, _| {
+                        pick(
+                            &rows,
+                            req,
+                            Naming::Judge,
+                            &FleetFacts::default(),
+                            &settings,
+                            &tokens,
+                            now,
+                        )
+                    },
+                    controller_launch: None,
+                },
+                &walk::WalkRequest {
+                    scope: walk::Scope::Overseer,
+                    preference: Some(
+                        "codex::high,pi:github-copilot/gpt-5.2:high,copilot::high".to_owned(),
+                    ),
+                    lane: None,
+                    exclude,
+                    max_pct: None,
+                    min_headroom_pct: None,
+                    source: None,
+                    caller: None,
+                    keep_unmeasured: true,
+                },
+                now,
+            )
+            .unwrap()
+            .reply()
+        };
+        let paced = choose(Vec::new());
+        assert_eq!(paced["chosen"]["account"], pool_dirs[3], "{paced}");
+        assert_eq!(
+            paced["chosen"]["record"]["paced_headroom_pct"], 4,
+            "{paced}"
+        );
+        assert_eq!(paced["chosen"]["kept_unmeasured"], false, "{paced}");
+
+        let unmeasured = choose(pool_dirs);
+        assert_eq!(unmeasured["chosen"]["account"], codex, "{unmeasured}");
+        assert_eq!(
+            unmeasured["chosen"]["kept_unmeasured"], true,
+            "{unmeasured}"
+        );
+        assert_eq!(
+            unmeasured["chosen"]["record"]["measured_through"], "host",
+            "{unmeasured}"
+        );
     }
 }

@@ -5845,3 +5845,77 @@ fn report_attempt_records_end_with_their_report() {
     assert_ne!(again["notice_id"], written["notice_id"]);
     assert!(dir.join("10-01-14-02.md").exists());
 }
+
+#[test]
+fn a_stopped_hosted_lane_with_only_a_paced_account_is_launchable() {
+    let world = World::new();
+    let clock = FakeClock::new();
+    let now = clock.wall_secs();
+    let provider = "provider-x";
+    let host = named_host(world.path(), provider);
+    let mut planted = world.plant_accounts(
+        Some(provider),
+        &[json!({
+            "config_dir": "/accounts/.copilot",
+            "harness": "copilot",
+            "measured_through": "host",
+            "status": "ok",
+            "monthly_pct": 46,
+            "resets": {"monthly": clock::iso_utc(now + 20 * 86_400)},
+        })],
+        now,
+    );
+    planted.push(("ORCH_LANE_HOST".to_owned(), provider.to_owned()));
+    let mut fleet = world.fleet();
+    fleet["lanes"] = json!([
+        {"item": "KEN-1", "host": host, "status": "stopped", "harness": "copilot"},
+    ]);
+    world.write_fleet(&fleet);
+    let shared = Shared::default();
+    shared.lock().unwrap().tracker = Some(TrackerInventory {
+        owed: vec![owed((
+            "KEN-1",
+            OwedState::InProgress,
+            "2",
+            "stopped",
+            &host,
+            "copilot",
+            "-",
+            None,
+        ))],
+        ..TrackerInventory::default()
+    });
+    let mut body = heartbeat::body(heartbeat::Context {
+        settings: world.settings_with(&planted),
+        path: world.fleet_path(),
+        max_loops: 25,
+        interval: secs(240),
+        since: None,
+        repos: Vec::new(),
+        gh: world.path().join("gh"),
+        shared,
+        verifying: Lines::default(),
+        locking: Locking::FLOCK,
+        nonce: 7,
+        owner: None,
+    });
+    let produced = pass(
+        Duty::Heartbeat,
+        &mut body,
+        &mut Baseline::default(),
+        &clock,
+        now,
+    )
+    .unwrap();
+    let lines = rendered(&produced);
+    assert!(
+        lines.iter().any(|line| line.contains("verdict=paced")),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(
+            |line| line == "owed KEN-1 state=in-progress priority=2 lane=stopped verdict=queue"
+        ),
+        "{lines:?}"
+    );
+}

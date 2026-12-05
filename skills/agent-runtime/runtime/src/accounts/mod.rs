@@ -1477,13 +1477,13 @@ impl MonthlyRoom {
         Some((reset - now) as f64 / (reset - start) as f64)
     }
 
-    fn verdict(self, max: f64, projected_used: Option<f64>) -> &'static str {
+    fn verdict(self, max: f64) -> &'static str {
         if self.left <= 0.0 {
             "walled"
-        } else if self.paced.map_or_else(
-            || projected_used.unwrap_or(self.used) >= max,
-            |paced| paced <= 100.0 - max,
-        ) {
+        } else if self
+            .paced
+            .map_or_else(|| self.used >= max, |paced| paced <= 100.0 - max)
+        {
             PACED
         } else {
             "room"
@@ -1793,9 +1793,9 @@ pub fn wall_verdict(wall: Option<f64>, max: f64) -> &'static str {
 /// What a row's own reading answers before its word and its seat: an ended
 /// plan a full wall, a grant pool its grant's verdict, a provider's stated
 /// refusal ([`AccountRow::rejected`]) a wall, a Codex balance above the
-/// floor lifting a window wall, else the wall against `max`. The one
-/// rule the judge and the listing's verdict read, so a roster line and a
-/// pick cannot disagree about one reading.
+/// floor lifting a window wall, else the wall against `max`. The roster
+/// and named judge use the same measured monthly balance and bound.
+/// A launch also checks the projected short windows and reading age.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reads {
     PlanEnded,
@@ -1981,6 +1981,11 @@ fn figure(n: f64) -> Value {
 }
 
 impl Judged {
+    /// The pace of a usable monthly account, even when its reset is unread.
+    fn pace(&self) -> Option<Pace> {
+        (self.verdict == PACED).then(|| Pace(number(&self.row.raw, "paced_headroom_pct")))
+    }
+
     /// The record a caller reads: the reader's row with the judgement's
     /// fields over it, as `agent-runtime accounts pick` prints them, every integral
     /// figure spelled as an integer ([`figure`]); the rate fields of the
@@ -2119,6 +2124,17 @@ impl Judged {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Pace(Option<f64>);
+
+impl Pace {
+    /// Prefer a known figure and retain preference order at a tie.
+    fn outranks(self, earlier: Self) -> bool {
+        self.0
+            .is_some_and(|pct| earlier.0.is_none_or(|earlier_pct| pct > earlier_pct))
+    }
+}
+
 /// A provider read that failed without invalidating the judgement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderDiagnostic {
@@ -2156,8 +2172,7 @@ pub enum PickAnswer {
         /// Details behind a Claude successor's rejected or unread accounts.
         diagnostics: BTreeMap<String, String>,
         provider_diagnostic: Option<ProviderDiagnostic>,
-        /// The account a walk may still take after other entries refuse.
-        /// For overseers this can also be an eligible unmeasured account.
+        /// An eligible unmeasured account an overseer can take as a fallback.
         fallback: Option<Box<Judged>>,
     },
     /// Exit 3 of `--lane`: the named account is walled.
@@ -2329,13 +2344,6 @@ impl PickAnswer {
                 ("unjudged", record)
             }
         };
-        if let PickAnswer::None {
-            fallback: Some(j), ..
-        } = self
-            && j.verdict == PACED
-        {
-            record["fallback"] = j.record();
-        }
         if matches!(self, Self::None { .. } | Self::ProviderUnmeasured { .. })
             && let Some(diagnostic) = self.provider_diagnostic()
         {
@@ -2417,13 +2425,7 @@ fn judge(
 ) -> Judged {
     let max = f64::from(req.bound().unwrap_or(settings.max_pct));
     let launch = req.launch();
-    // Current account reads drive the running seat's marks. A named
-    // overseer walk opens a successor here and also applies pacing.
-    let monthly = if launch || req.opens_here {
-        MonthlyRoom::read(row, now)
-    } else {
-        None
-    };
+    let monthly = MonthlyRoom::read(row, now);
     let ordinary = |window: &Binding| monthly.is_none() || window.bucket != MONTHLY;
     let local_claims = facts.charges.get(&row.canon).copied().unwrap_or(0);
     let replaced = facts
@@ -2495,12 +2497,7 @@ fn judge(
     let projection = projections
         .iter()
         .min_by(|a, b| a.headroom.total_cmp(&b.headroom));
-    let monthly_verdict = monthly.map(|monthly| {
-        let projected_used = projection
-            .filter(|p| launch && p.window.bucket == MONTHLY)
-            .map(|p| 100.0 - p.headroom);
-        monthly.verdict(max, projected_used)
-    });
+    let monthly_verdict = monthly.map(|monthly| monthly.verdict(max));
     // A reading older than one lane at a window's burn takes to spend the
     // room it shows on that window below the bound vouches for no room
     // there, on every window that can stop the start: each plan window the
@@ -2552,7 +2549,7 @@ fn judge(
             ordinary_projection
         }
         .map(|p| 100.0 - p.headroom)
-    } else if monthly.is_some() {
+    } else if binding.as_ref().is_some_and(|window| !ordinary(window)) {
         windows
             .iter()
             .filter(|window| ordinary(window))
@@ -2893,14 +2890,24 @@ pub fn pick(
         chosen.qualifying = Some(room.len() as u32);
         return PickAnswer::Lane(chosen);
     }
+    if let Some((_, chosen)) = judged
+        .iter()
+        .filter_map(|judged| Some((judged.pace()?, judged)))
+        .reduce(|earlier, candidate| {
+            if candidate.0.outranks(earlier.0) {
+                candidate
+            } else {
+                earlier
+            }
+        })
+    {
+        let mut chosen = chosen.clone();
+        chosen.qualifying = Some(0);
+        return PickAnswer::Lane(chosen);
+    }
     let walled: Vec<&Judged> = judged.iter().filter(|j| j.verdict == "walled").collect();
     let unmeasured = judged.iter().filter(|j| j.verdict == "unmeasured").count() as u32;
-    let fallback = fallback(&judged, req, &files, now).map(Box::new);
-    if grant_pool
-        && fallback.as_ref().is_none_or(|j| j.verdict != PACED)
-        && walled.is_empty()
-        && (candidates == 0 || unmeasured > 0)
-    {
+    if grant_pool && walled.is_empty() && (candidates == 0 || unmeasured > 0) {
         return PickAnswer::ProviderUnmeasured {
             harness: req.harness,
             model: model.to_owned(),
@@ -2947,12 +2954,11 @@ pub fn pick(
         exclusions,
         diagnostics,
         provider_diagnostic: None,
-        fallback,
+        fallback: fallback(&judged, req, &files, now).map(Box::new),
     }
 }
 
-/// A measured paced fallback wins first. Otherwise an overseer's choice
-/// with no account of room may use the account whose usage
+/// An overseer's choice with no measured account may use the account whose usage
 /// query was refused with a 429 and kept no figure, or one the judge read
 /// too old to vouch for room ([`Judged::usage_stale`]), with a held stored
 /// login beside a declared token file, and whose 5-hour window neither a session-limit
@@ -2972,13 +2978,6 @@ fn fallback(
     files: &usage::TokenFiles,
     now: u64,
 ) -> Option<Judged> {
-    if let Some(paced) = judged
-        .iter()
-        .filter(|j| j.verdict == PACED)
-        .min_by_key(|j| j.claims)
-    {
-        return Some(paced.clone());
-    }
     if !req.for_overseer || req.lane.is_some() {
         return None;
     }
@@ -3084,17 +3083,7 @@ fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
             cause: format!("plan-end-invalid alias={} value={value}", judged.row.alias),
         },
         Standing::Open => match judged.verdict.as_str() {
-            "room" => PickAnswer::Lane(judged),
-            PACED => PickAnswer::None {
-                walled: 0,
-                unmeasured: 0,
-                walled_resets_at: None,
-                refusals: Vec::new(),
-                exclusions: vec![(judged.row.config_dir.clone(), PACED.to_owned())],
-                diagnostics: BTreeMap::new(),
-                provider_diagnostic: None,
-                fallback: Some(Box::new(judged)),
-            },
+            "room" | PACED => PickAnswer::Lane(judged),
             "unmeasured" => PickAnswer::Unmeasured(judged),
             "cloud-repo-unset" => PickAnswer::CloudRepoUnset(judged),
             _ => PickAnswer::Walled(judged),
