@@ -16,7 +16,7 @@ Each action reads one JSON object from stdin with `requestId` and `expectedRevis
 
 ## Sources and authority
 
-The [main and satellite binding](agent-reach.md#main-and-satellites) selects the authority. A satellite gives the main its remaining deadline less `TRANSPORT_SECONDS`. A timeout after the main's reached line reports `main-slow`. A timeout before that line reports `main-unreachable`. An SSH trip that exceeds the transport allowance also reports `main-slow`. The main alone reads the canonical sources and owns action deltas and receipts in its home runtime directory. A selected main configured as a satellite refuses the call.
+The [main and satellite binding](agent-reach.md#main-and-satellites) selects the authority. A satellite gives the main its remaining deadline less `TRANSPORT_SECONDS`. A timeout after the main's reached line reports `main-slow`. A timeout before that line reports `main-unreachable`. The main alone reads the canonical sources and owns action deltas and receipts in its home runtime directory. A selected main configured as a satellite refuses the call.
 
 The main reads the registered projects on its declared destinations from `kendex project list --json`. A registration whose folder is missing, is not a folder or cannot be read makes that destination unreadable.
 

@@ -122,7 +122,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A Pi model naming a provider no reader measures, such as an `openai/` model paid by its API key, takes `--account` naming the Pi root that holds the key.
     - The key counts only where the root holds it: a key exported in the caller's environment never reaches the task window.
     - The launch starts where `pi auth check` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
-    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable kept by `environment()`, such as the agent socket or display. From elsewhere, the check uses the caller's value and the task window uses the value its tmux server inherited at startup. A key lookup can give different results.
+    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check.
     - Without the key it refuses `account-unmeasured`, and the printed record's `refusal` carries `cause` `provider-key` with Pi's `status` and `reason`.
 - Add `--short` for a task of a few minutes when every account of the harness is past the launch limit.
   - The selector then accepts an account with room left up to its wall (`agent-runtime accounts pick --max-pct 100`).
