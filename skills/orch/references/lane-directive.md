@@ -96,7 +96,8 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
   - A hosted lane that carries the launch's blockers refuses with no branch read, naming them as `blockers`. Retry a standalone launch once Linear clears those blockers.
   - A hosted lane that holds a shared path always refuses, naming the held path as `file`. The refusal says whether its head commit, read on its host and compared by GitHub with the repository's default branch, changes a shared path.
   - A head that changes a shared path refuses with `item`, `file`, `holder` and `route`.
-  - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read. For a shared path, retry once the holder releases the path.
+  - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read by the launch gate.
+  - For a shared path, judge a published holder's hunks under [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work). Where the work can share the path, retry a standalone launch with that path in `in_scope` under [lane-launch.md § Shared files](lane-launch.md#shared-files). For a hold that still stands, retry once the holder releases the path.
 - `read-only-unconfined`: nothing can hold the lane to changing no file, as `cause` names: a cloud session (`cloud`), or a harness this machine cannot confine. Launch it here on a harness the confinement holds, or on an ssh host. A first launch, or one over a `done` record, may instead leave out `read_only`; a relaunch keeps the record's (§ Recovery relaunch).
 - `join-confined`: the carrier's confinement bars the join. Retry a standalone launch once Linear clears the launch blockers, or retry the join if the carrier becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the carrier's launch to report its confinement before retrying the join.
 - `join-unsent`: repair the eligible carrier's mailbox and retry. For a standalone launch, wait for Linear to clear the launch blockers.
@@ -338,6 +339,17 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 - A relaunch keeps the record's touched set, [Ancestor gate](skill-rules.md#ancestor-gate) and tier. The recovery close uses the recorded scope. The relaunch keeps that scope and adds any `in_scope` paths from its request.
 - The relaunch and its recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's own append-only scope applies only to that holder's comparison. A grant owned solely by joined items leaves the holder's overlap in the check. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
+
+### Recovery after a shared-path refusal
+
+Use the manual recovery steps when [the hunk judgement](../workflows/oversee.md#2-select-work) finds that the lane can share the refused paths. Keep the lane waiting when edits overlap or the evidence leaves sharing unresolved.
+
+1. Settle any open close through step 2 above. If the recovery close refused `launch-overlap` on recorded scope and the ended attempt still needs to close, first record the judged paths in `in_scope` through [the `admit-paths` command](lane-launch.md#shared-files).
+   - For a record that carries a touched set, including an empty set, write `{"item":"[ITEM_KEY]","in_scope":["[SHARED_PATH]"]}` with every judged shared path. This request preserves the recorded paths and releases.
+   - For a record with no touched set, add only `paths` to the request and supply the full Location coverage the recovery close reads from the item's current tracker description. Use the same expanded paths for brace lists and the same covering directories for wildcards. Leave the lane waiting if the Location coverage cannot be established.
+   - If admission refuses `launch-overlap`, read every file and holder in [the refusal's `overlaps` field](lane-launch.md#shared-files). Apply [the same hunk judgement](../workflows/oversee.md#2-select-work) to each newly reported pair with a published holder. If the evidence resolves every overlap, retry admission with every approved path in `in_scope`. Keep the lane waiting on unresolved overlaps and other admission refusals. Retry only when the evidence or approved scope changes.
+   - Once admission records the scope, follow steps 1 and 2 above with `no_landing.reason` set to `restart-recovery`. Keep step 2's idle or gone proof, ask handling and confirmation rules.
+2. Once the close confirms, send step 3's `launch-lane` with the judged paths in `in_scope`. If the close already confirmed or the stopped lane can launch directly, send that request straight away. Keep the existing class by omitting `class` and `class_reason`.
 
 ### Watch recovery
 
