@@ -48,10 +48,10 @@ Put the whole Jarvis or overseer report in one standard Markdown file. Send the 
 ### Summary shape
 
 - Open with separate Overall, What's going well and What's not going well quote blocks. Give Overall in one or two sentences.
-- Describe significant outcomes and delays in plain words. Name what each selected item does for the reader, where it stands and what causes any delay. Read the full Story and Why this matters, then check the acceptance criteria if the intended change is unclear. For example, “Icons look sharp at every screen scale: finished, and it merges after the Settings change it shares files with.”
+- Describe significant outcomes and delays in plain words. Name what each selected item does for the reader, where it stands and what causes any delay. Read the full Story and Why this matters. Check the acceptance criteria if the intended change is unclear.
 - Link each selected item to its owning issue and use its ID as the link label. Include the reason for each newly opened item in its summary line.
 - Cite GitHub as the source of each claimed pull request merge, using a separate link to the merged pull request. Describe work as complete after its acceptance checks pass. Pending live checks belong in the status of the work.
-- Name each worker past 3.5 hours, why the work is taking that long and what is being done. For other blockers, give the cause and next action. Include significant misses by the report's author, with their causes and fixes.
+- Name each worker past 3.5 hours, why the work is taking that long and what is being done. For other blockers, give the cause and next action.
 - Give the next report time when scheduled, using the reader's [time zone](messages.md#times).
 
 ### Waiting on you
