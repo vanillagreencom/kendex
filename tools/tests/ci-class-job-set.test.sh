@@ -177,6 +177,10 @@ jarvis_shard_row() { # SUITE_NAME MACOS_SHARD_LIST
   got="$(SELECT_IN="$world" SELECT_EVENT=merge_group selection micro false "$suite")"
   check "$1 selects its Linux shard and whole scans" '["guards-scans","jarvis"]' "$(field shards <<<"$got")"
   check "$1 selects the macOS shard that runs it" "$2" "$(field queue_macos_shards <<<"$got")"
+  if [ "$1" = task ]; then
+    got="$(cd "$ROOT/tools" && ../tools/ci-job-set --suite-kendex Linux "$suite")" || got="exit=$?"
+    check "the Jarvis checkout query works from the tools directory" checkout "$got"
+  fi
 }
 if [ "${1-}" = --jarvis-shards ]; then
   jarvis_shard_row "${2:?expected suite name}" "${3:?expected macOS shards}"

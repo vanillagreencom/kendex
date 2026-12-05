@@ -1729,6 +1729,10 @@ if [ -n "$suite_path" ]; then
     printf '%s\n' none
     exit 0
   fi
+  if [ "$suite_query" = kendex ] && [ "${package% *}" = skills/jarvis ]; then
+    # The suite runner supplies a checkout-relative path from any directory.
+    cd "$TOOLS_DIR/.." || exit 2
+  fi
   [ -z "$package" ] || want_package "${package% *}" "$suite_path" || exit 2
   if [ "$suite_query" = shards ]; then
     # shellcheck disable=SC2086 # the runner placements are word lists
