@@ -374,10 +374,22 @@ def instant(value):
     return datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 
 
-def home_root(path):
+def home_root(path, *, require_known=False):
     path = Path(path).resolve()
-    result = run(["git", "rev-parse", "--show-toplevel"], path)
-    return Path(result.stdout.strip()).resolve() if result.returncode == 0 else path
+    command = ["git", "rev-parse", "--show-toplevel"]
+    result = run(command, path, env={**os.environ, "LC_ALL": "C"} if require_known else None)
+    if result.returncode == 0:
+        return Path(result.stdout.strip()).resolve()
+    if require_known:
+        # Git exits 128 for both a standalone folder and unreadable discovery.
+        diagnostic = result.stderr.rstrip("\n")
+        standalone = diagnostic == "fatal: not a git repository (or any of the parent directories): .git"
+        at_boundary = re.fullmatch(r"fatal: not a git repository \(or any parent up to mount point .+\)\n"
+                                   r"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.",
+                                   diagnostic)
+        if result.returncode != 128 or not (standalone or at_boundary):
+            raise child_failure("git rev-parse --show-toplevel", result)
+    return path
 
 
 def owner_row(envelope):

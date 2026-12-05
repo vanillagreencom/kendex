@@ -1180,7 +1180,7 @@ class ProgressLog(ProgressLogCommands):
             shutil.copytree(REPO / "skills/mailbox", copy.parent / "mailbox")
             script = copy / 'scripts/progress-log'
             source = script.read_text()
-            target = 'return change_state(lines, change, identity, families=families), change'
+            target = 'return change_state(lines, change, identity, load_families=load_families), change'
             self.assertEqual(source.count(target), 1)
             script.write_text(source.replace(target, 'return list(lines), change'))
             original, self.scripts = self.scripts, copy / 'scripts'
@@ -1213,6 +1213,35 @@ class ProgressLog(ProgressLogCommands):
         self.handoff.write_text(state_handoff(""))
         self.assert_state_change("set State owed=x Send a reply",
                                  ["- owed=x: Send a reply (record=P-20261018T230501Z)\n"])
+
+    def test_new_state_refuses_failed_home_discovery(self):
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_STATE_KEY_FAMILIES = "wake="\n')
+        before = state_handoff("")
+        self.handoff.write_text(before)
+        fields = dict(FIELDS, **{"--state-change": "set State owed=x Send a reply"})
+        result = self.log(fields, cwd=self.handoff.parent, handoff=self.handoff)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("state-key-family=owed=x", result.stderr)
+        # Git reports a fatal discovery error when the repository config is invalid.
+        (self.home / ".git/config").write_text("[broken\n")
+        result = self.log(fields, cwd=self.handoff.parent, handoff=self.handoff)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("state-home-unreadable=", result.stderr)
+        self.assertIn(".git/config", result.stderr)
+        self.assertEqual(self.handoff.read_text(), before)
+
+    def test_unreadable_state_settings_only_refuse_new_entries(self):
+        # The home settings loader refuses a path that exists as a directory.
+        (self.home / "kendex.settings.toml").mkdir()
+        self.handoff.write_text(state_handoff("- owed=x: Old reply\n"))
+        self.assert_state_change("set State owed=x Send the reply",
+                                 ["- owed=x: Send the reply (record=P-20261018T230501Z)\n"])
+        self.assert_state_change("remove State owed=x", [])
+        before = self.handoff.read_text()
+        result = self.log(dict(FIELDS, **{"--state-change": "set State wake=main Wait for wake"}))
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("state-settings-unreadable=", result.stderr)
+        self.assertEqual(self.handoff.read_text(), before)
 
     def test_state_change_refusals_write_nothing(self):
         rows = (
