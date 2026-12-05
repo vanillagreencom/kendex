@@ -36,7 +36,7 @@ use crate::mailbox::{
 };
 use crate::policy::{Stage, Stages};
 use crate::settings::{self, Settings};
-use crate::state::{self, Record, StageOutcome, ValidateMode};
+use crate::state::{self, Record};
 use crate::validate::files::{self, RunFile};
 use agent_runtime::journal::Env;
 
@@ -1271,9 +1271,9 @@ impl RestackLanding {
     /// result. A restack with no run yet still owes validation.
     fn ready(&self, worktree: &Path, item: &str, head: &str) -> Result<bool> {
         if conflict_marker(worktree, item)?.is_some() {
-            return Ok(matches!(
+            return Ok(!matches!(
                 conflict_validation(worktree, &files::runs(worktree)?, head, None)?,
-                ConflictValidation::Owed | ConflictValidation::Passed(_)
+                Some(ConflictValidation::Unproved)
             ));
         }
         let run = files::runs(worktree)?
@@ -1332,16 +1332,16 @@ fn conflict_validation<'a>(
     worktree: &Path,
     runs: &'a [RunFile],
     head: &str,
-    required_base: Option<&str>,
-) -> Result<ConflictValidation<'a>> {
+    exact: Option<(&str, &proof::Declaration)>,
+) -> Result<Option<ConflictValidation<'a>>> {
     let mut runs = runs
         .iter()
         .rev()
         .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
     let Some(latest) = runs.next() else {
-        return Ok(ConflictValidation::Owed);
+        return Ok(None);
     };
-    let required_base = required_base.unwrap_or_else(|| latest.get("restack-conflict-base"));
+    let required_base = exact.map_or_else(|| latest.get("restack-conflict-base"), |(base, _)| base);
     let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
     let latest_start = start(latest);
     // Directory order can choose a record only once every run in that
@@ -1353,23 +1353,25 @@ fn conflict_validation<'a>(
         &["rev-parse", &format!("{head}^{{tree}}")],
     )
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
+    let mut declared = true;
     for run in std::iter::once(latest).chain(tied) {
         if required_base != run.get("restack-conflict-base") {
-            return Ok(ConflictValidation::Unproved);
+            return Ok(Some(ConflictValidation::Unproved));
         }
         run.record()?;
         let stage = run.stage()?;
-        if stage.outcome != Some(StageOutcome::Pass)
-            || !stage.proof.is_some_and(|proof| {
-                proof.tree == tree
-                    && !proof.cmd.is_empty()
-                    && (proof.mode != ValidateMode::Ci || proof.scoped)
-            })
-        {
-            return Ok(ConflictValidation::Unproved);
+        let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
+            return Ok(Some(ConflictValidation::Unproved));
+        };
+        if let Some((_, declaration)) = exact {
+            declared &= declaration.admits_conflict(pass, proof::ConflictCoverage::Exact);
         }
     }
-    Ok(ConflictValidation::Passed(latest))
+    Ok(Some(if declared {
+        ConflictValidation::Passed(latest)
+    } else {
+        ConflictValidation::Owed
+    }))
 }
 
 fn conflict_candidate<'a>(
@@ -1380,17 +1382,22 @@ fn conflict_candidate<'a>(
     base: &str,
     flags: &settings::Flags,
 ) -> Result<ConflictValidation<'a>> {
-    let exact = conflict_validation(worktree, runs, candidate, Some(base))?;
-    let Some(previous) = marker.validated_head.as_deref() else {
-        return Ok(exact);
-    };
-    // A worker run for the candidate has priority, including a failed or
-    // unfinished run. Only a candidate that still owes its first run can
-    // inherit validation from the last resolved head.
-    if !matches!(exact, ConflictValidation::Owed) || previous == candidate {
+    let settings = crate::validate::entry::resolve_at(worktree, flags)?;
+    let declaration = proof::Declaration::of(&settings.validate);
+    // Any exact attempt has priority, including a pass whose declaration
+    // now owes a new run.
+    if let Some(exact) = conflict_validation(worktree, runs, candidate, Some((base, &declaration)))?
+    {
         return Ok(exact);
     }
-    let ConflictValidation::Passed(run) = conflict_validation(worktree, runs, previous, None)?
+    let Some(previous) = marker.validated_head.as_deref() else {
+        return Ok(ConflictValidation::Owed);
+    };
+    if previous == candidate {
+        return Ok(ConflictValidation::Owed);
+    }
+    let Some(ConflictValidation::Passed(run)) =
+        conflict_validation(worktree, runs, previous, None)?
     else {
         return Ok(ConflictValidation::Owed);
     };
@@ -1416,8 +1423,6 @@ fn conflict_candidate<'a>(
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
     let validated_tree = run.get("tree");
     let source = run.stage()?;
-    let settings = crate::validate::entry::resolve_at(worktree, flags)?;
-    let declaration = proof::Declaration::of(&settings.validate);
     let branch_base = operand_base(previous, base)?;
     if proof::conflict_reuse(
         &source,
