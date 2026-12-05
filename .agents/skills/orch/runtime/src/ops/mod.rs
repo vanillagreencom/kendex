@@ -1068,11 +1068,6 @@ pub fn outcome_arm(
                 IntentTarget::Current { index } => {
                     if intent.op == EffectOp::LaunchSession {
                         lane::record_launch_outcome(path, doc, intent, r, at, index, recorded)?;
-                        if r.outcome == agent_runtime::protocol::Outcome::Confirmed
-                            && let Some(socket) = &r.server_socket
-                        {
-                            agent_runtime::effects::remember_lane_socket(doc, Path::new(socket));
-                        }
                     } else {
                         lane::record_close_outcome(path, doc, intent, r, at, index, recorded)?;
                     }

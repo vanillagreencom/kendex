@@ -42,6 +42,72 @@ fn suite_runner(server: &Server, stub: &str) -> Runner {
     runner
 }
 
+#[test]
+fn tmux_only_lanes_follow_an_overseer_restarted_on_another_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = Server::start(&dir.path().join("first"), "fleet");
+    let current = Server::start(&dir.path().join("current"), "fleet");
+    let runner = suite_runner(&first, "stub-confirm");
+    runner.init_fleet();
+    let home = runner.state_dir();
+    let old = harness_held(&first, &runner);
+    let original = reply(&adopt(&runner, &old, home, &[]));
+    assert_eq!(original["ok"], true, "{original}");
+    let before = effect_report(&runner.op_fleet(&launch_request("KEN-1", home)));
+    assert_eq!(before["intent"]["outcome"], "confirmed", "{before}");
+    assert_eq!(runner.fleet()["lanes"][0]["launch"]["server"], first.pid);
+
+    let stopped = runner.op_fleet(&json!({"op":"stop-controller"}));
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let stop = runner.wait_intent_settled("stop-controller:", SETTLE);
+    assert_eq!(stop["outcome"], "confirmed", "{stop}");
+    let pane = harness_held(&current, &runner);
+    let restarted = reply(&adopt(
+        &runner,
+        &pane,
+        home,
+        &["--socket", current.socket.to_str().unwrap()],
+    ));
+    assert_eq!(restarted["ok"], true, "{restarted}");
+    assert_eq!(
+        runner.fleet()["controller"]["server_socket"],
+        json!(current.socket)
+    );
+
+    let old_panes = first.panes();
+    let after = effect_report(&runner.op_fleet(&launch_request("KEN-2", home)));
+    assert_eq!(after["intent"]["outcome"], "confirmed", "{after}");
+    let fleet = runner.fleet();
+    let launch = &fleet["lanes"][1]["launch"];
+    assert_eq!(
+        launch["server"], current.pid,
+        "new lane must use the current tmux server: {launch}"
+    );
+    let worker_pane = launch["pane"].as_str().unwrap();
+    assert!(current.panes().iter().any(|pane| pane == worker_pane));
+    assert_eq!(first.panes(), old_panes);
+    std::os::unix::fs::symlink(
+        shipped_scripts().parent().unwrap(),
+        home.join(".agents/skills/orch"),
+    )
+    .unwrap();
+    let observed = reply(&runner.run(&["lane", "status", "--item", "KEN-2"]));
+    assert_eq!(observed["ok"], true, "{observed}");
+    assert_eq!(
+        observed["result"]["pane_key"],
+        format!("{} {worker_pane}", current.pid),
+        "{observed}"
+    );
+    assert_eq!(observed["result"]["state"], "idle", "{observed}");
+    assert!(
+        fleet["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|intent| intent["op"] != "request-transfer")
+    );
+}
+
 /// Gate the runner's readiness on the stub holding its pane: the tmux shim
 /// answers the job's first pane-field read of a pane it opened only once
 /// `/proc/<pane pid>/comm` names the harness, so a short launch bound

@@ -3873,12 +3873,7 @@ const STRAY_HELD: &str = "held";
 /// before that pass, and a lost launch's window is reported then. An
 /// unreadable listing, receipt set or fleet state reports nothing.
 fn strays(session: &str, pass: &Pass, out: &mut Produced) {
-    let socket = pass
-        .fleet
-        .overseer
-        .as_ref()
-        .and_then(agent_runtime::effects::overseer_socket);
-    let socket = socket.as_deref().or(pass.server);
+    let socket = pass.fleet.lane_socket.as_deref().or(pass.server);
     let (server, windows) = match (pass.readers.windows)(socket, session) {
         Reading::Live(listing) => listing,
         Reading::Gone | Reading::Unreadable { .. } => return,

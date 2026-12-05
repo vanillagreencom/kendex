@@ -2690,7 +2690,6 @@ fn launch_outcome(
                     session_id,
                     window: Some(format!("{tmux_session}:{item}")),
                     home: opened.home.clone(),
-                    server_socket: Some(tmux.socket.clone()),
                     members,
                     ..Wire::default()
                 }),
