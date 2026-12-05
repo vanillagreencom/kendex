@@ -4,19 +4,18 @@ Run on a published head from [submit-pr.md](submit-pr.md#2-push-and-submit) or a
 
 ## Read and bind the head
 
-Check workflow state's `pr_order` before reading the head.
+**Skip if** workflow state `pr_order` is `open-first-returned`, `push-first` or `push-first-returned`, unless the publication caller bypasses this block. While a skip holds, this workflow sends no notice or review request.
 
-- For `open-first-returned` or `push-first`, keep the lane's `Review:` line pending and return to [publication](submit-pr.md#2-push-and-submit) without sending either.
-- For `push-first-returned`, complete [publication step 4's Push-first ready head](submit-pr.md#2-push-and-submit) even if the head is already ready. Continue below once that step records `push-first-pushed`.
+- For `open-first-returned` or `push-first`, keep the lane's `Review:` line pending and return to [publication](submit-pr.md#2-push-and-submit).
+- For `push-first-returned`, hand off to [publication step 4's Push-first ready head](submit-pr.md#2-push-and-submit) even if the head is already ready. End this invocation. That block records `push-first-pushed` and calls this workflow through **Published-head route**.
 
 1. Run [Current-head Copilot wait](../references/copilot-head-route.md#current-head-copilot-wait) and route its reply by that section's table. Keep the reply as `[COPILOT_WAIT]`.
-2. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](../references/gates.md#gate-mode-routing).
-   - Run [the review call](../references/gates.md#the-review-call) once, from `[WORKTREE_PATH]`, with `[MARK_READY]` `false`. Keep its reply as `[REVIEW_READ]`.
-   - Where the call's `head` differs from `[COPILOT_WAIT]`'s, run the wait again, then the call.
-3. Route the reply:
-   - A refusal ends this route. Report its keyed line.
-   - If `status` is `unreadable`, report `reason` and `detail` and stop, even when `mode` is absent.
-   - A `pending` reply whose `reason` opens `head-moved` restarts this route from its Copilot wait.
+2. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](../references/gates.md#gate-mode-routing). Run [the review call](../references/gates.md#the-review-call) once, from `[WORKTREE_PATH]`, with `[MARK_READY]` `false`. Keep its reply as `[REVIEW_READ]`.
+3. Route the reply in this order.
+   - On refusal, report the keyed line and stop.
+   - If `status` is `unreadable`, report `reason` and `detail` when present, then stop, even when `mode` or `head` is absent.
+   - If the reply is `pending` with a `reason` starting with `head-moved`, return to step 1.
+   - If a remaining reply has no `head`, report the missing head and stop. Otherwise compare its `head` with `[COPILOT_WAIT]`'s `head`. If they differ, return to step 1.
 4. Under either gate mode, bind the reply's `head` as `[HEAD_SHA]` before any approval-only exit.
 5. Read every review of the pull request, oldest first, one id, login, `commit_id`, `state` and body per line:
 
