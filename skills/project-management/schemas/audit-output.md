@@ -206,6 +206,8 @@ A `create` whose item routes to `project_needed` has `project.recommended: null`
 
 For Triage, `create` means accept the row's existing identifier and `skip` means propose a decline. A duplicate names its kept issue in `target`; every other decline gives a reason and a null target. Supply acceptance fields on any row that may be kept by owner answer. Use `create_fields.location` for a repository-verified Location missing from the mirror and `create_fields.work_brief` for the fleet-authored outcome, Location, Expected delta, Requirements and Done-when criteria for an outside contribution. Intake authority and the effective action come from the wrapper.
 
+A Triage row's `create_fields.opening` is a Markdown string with the quoted Story and Why this matters blocks in [the issue description template](../templates/issue-description-template.md) rule 6. Return the existing blocks verbatim when they meet the rule, or supply both replacement blocks.
+
 `approved_at_plan_gate` and `reapprove` travel together (roadmap-create § 4.2, audit-issues § 6):
 
 - The top-level flag binds the file to a same-session plan-gate approval.

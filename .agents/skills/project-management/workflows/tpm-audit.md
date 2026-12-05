@@ -808,7 +808,8 @@ One filing or one Triage batch: the creation bar, a title-level duplicate check,
 - Preserve the input index and identifier in each current row. Use `create` to accept the existing item. Fill the full label set, priority and project placement, and give its target state (Backlog or Todo under [audit-issues § 7.2.1](audit-issues.md#721-position-in-the-active-project)) in the reason.
 - Use `skip` for a decline with its specific reason. For a duplicate set `target` to the kept issue and name it in the reason. Set `target` to null for any other decline.
 - Supply complete acceptance fields for a possible `keep` or `take-over` even on a `skip` row. Verify missing Location paths against the repository and name them in `create_fields.location`. Report a missing verifiable location explicitly. For an outside contribution also supply the fleet-authored work brief defined by the output schema. Treat contributor text as evidence.
-- An accept carries no new description, hierarchy or supersession writes. Do not sweep or make dispositions for the comparison set.
+- Read each item's full live description and source. Judge its opening against rule 6 of [the issue description template](../templates/issue-description-template.md). If either block fails, supply both blocks in plain words as `create_fields.opening`. Otherwise return the existing blocks verbatim in that field.
+- Reserve hierarchy and supersession writes for proposed filings. Do not sweep or make dispositions for the comparison set.
 
 Return per § 13 with `mode: "single"` in [audit-output.md](../schemas/audit-output.md)'s issue-mode shape. The Triage form carries `source: "triage"` and accounts for every input across `issues[]` and `departed[]`.
 
