@@ -7,6 +7,9 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)" || exit 1
 source "$ROOT/skills/orch/tests/lib/git-env.sh"
 # shellcheck source=../../orch/tests/lib/assertions.sh
 source "$ROOT/skills/orch/tests/lib/assertions.sh"
+AGENT_RUNTIME_CACHE="$("$BASH" -c '. "$1"; agent_runtime_cache' _ "$ROOT/skills/agent-runtime/scripts/lib/key.sh")" ||
+  { printf 'lane-mail-compact: runtime-cache=unresolved\n' >&2; exit 1; }
+export AGENT_RUNTIME_CACHE
 TMP_ROOT="$(mktemp -d)" || { echo 'lane-mail-compact: scratch=mktemp-failed' >&2; exit 1; }
 [[ -d $TMP_ROOT && ! -L $TMP_ROOT ]] || { echo 'lane-mail-compact: scratch=not-a-directory' >&2; exit 1; }
 TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo 'lane-mail-compact: scratch=resolve-failed' >&2; exit 1; }
@@ -53,7 +56,8 @@ assert_eq "$(mail "$HOME_BOX" events | jq -cs '
    any(.[]; .kind == "directive" and .delivery_id == "C123:1.000002")]')" \
   '[true,true]' 'compaction retains a read reply and its binding while delivery is pending'
 (cd -- "$HOME_BOX" && env -i HOME="$HOME_BOX" PATH="$PATH" XDG_CONFIG_HOME="$TMP_ROOT/config" XDG_DATA_HOME="$TMP_ROOT/data" \
-  XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" "$BASH" "$ROOT/skills/jarvis/scripts/jarvis-session" \
+  XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" AGENT_RUNTIME_CACHE="$AGENT_RUNTIME_CACHE" \
+  "$BASH" "$ROOT/skills/jarvis/scripts/jarvis-session" \
   owner-asks deliver --home "$HOME_BOX") >/dev/null
 assert_eq "$(mail "$ORIGIN" events | jq -cs --arg id "$ASK" '
   [.[] | select(.kind == "answer" and .re == $id) | [.sender,.delivery_id,.text]]')" \
