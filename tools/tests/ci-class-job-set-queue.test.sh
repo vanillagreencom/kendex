@@ -17,11 +17,11 @@ source "$TEST_DIR/lib/ci-job-set-case.sh"
 
 # --- 1c. The queue's macOS legs ---------------------------------------------
 # queue_macos_shards per row.
-# WORLD (tree or fixture)|CLASS|PATHS (blank-separated)|MACOS
+# WORLD (tree or fixture)|CLASS|PATHS (blank-separated)|MACOS|MACOS_EXTRA
 queue_table() {
   cat <<ROWS
 tree|micro|skills/orch/SKILL.md .agents/skills/orch/SKILL.md|false
-tree|micro|skills/orch/scripts/resolve-base-branch|true
+tree|micro|skills/orch/scripts/resolve-base-branch|true|guards-hooks
 tree|standard|.github/instructions/code-review.md|false
 tree|standard|skills/orch/SKILL.md|false
 tree|render|.agents/skills/orch/SKILL.md|false
@@ -40,11 +40,15 @@ queue_selection() { # EVENT WORLD CLASS PATHS
 # The merge group alone: ci-class-job-set-events' parity rows hold the pull
 # request's selection equal to it.
 queue_rows=0
-while IFS='|' read -r world class paths macos; do
+while IFS='|' read -r world class paths macos macos_extra; do
   queue_rows=$((queue_rows + 1))
   got="$(queue_selection merge_group "$world" "$class" "$paths")"
   expected='[]'
   [ "$macos" = false ] || expected="$(macos_shards "$(field shards <<<"$got")")"
+  if [ -n "$macos_extra" ]; then
+    expected="$(jq -c --argjson selected "$expected" --arg extra "$macos_extra" \
+      'map(select(. as $shard | . == $extra or ($selected | index($shard))))' <<<"$QUEUE_ALL")"
+  fi
   check "queue legs: $class over '$paths'" "$expected" "$(field queue_macos_shards <<<"$got")"
 done < <(queue_table)
 [ "$queue_rows" -ge 9 ] || { echo "the queue table read $queue_rows rows" >&2; exit 1; }

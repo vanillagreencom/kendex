@@ -124,6 +124,10 @@ skill_shard_row() { # CASE
       docs_cases='orch/references oversee-events
 orch/references skill-rules
 project-management/templates issue-description-template' ;;
+    jarvis-reported)
+      # The paths from merge-group run 47011445437.
+      docs_cases='jarvis/workflows tasks'
+      shards='["guards-commit-tail","jarvis"]' runtimes=true ;;
     no-reader)
       docs_cases='communication/references reports' ;;
     runtime)
@@ -145,6 +149,9 @@ project-management/templates issue-description-template' ;;
   got="$(SKILL_MARKDOWN_RENDER_PROOF="$proof" SELECT_IN="$world" SELECT_JOBS=true \
     SELECT_EVENT=merge_group selection "$class" "$docs" "$paths")"
   check "$1 range selects its suite's shard and required whole scans" "$shards" "$(field shards <<<"$got")"
+  if [ "$1" = jarvis-reported ]; then
+    check "the reported Jarvis prose range starts no macOS shard" '[]' "$(field queue_macos_shards <<<"$got")"
+  fi
   check "$1 range keeps the suite in its shard" "$suite" \
     "$(SKIPPED_SUITES="$(field skipped_suites <<<"$got")" "$JOB_SET" --suite-list "$suite")"
   check "$1 range selects the Linux package runtimes for a consuming shard" "$runtimes" \
@@ -155,9 +162,37 @@ if [ "${1-}" = --skill-shards ]; then
   [ "$FAIL" -eq 0 ]
   exit
 fi
-for kind in reported no-reader runtime; do
+for kind in reported jarvis-reported no-reader runtime; do
   row_spawn skill_shard_row "$kind"
 done
+jarvis_shard_row() { # SUITE_NAME MACOS_SHARD_LIST
+  local world="$TMP/jarvis-$1" suite="skills/jarvis/tests/$1.test.sh" got
+  # Give the selector one reached suite while using the actual workflow's
+  # shard declarations. The real Jarvis battery has directory readers.
+  cp -R "$READ_WORLD" "$world"
+  mkdir -p "$world/${suite%/*}" "$world/.github/workflows"
+  cp "$ROOT/.github/workflows/skill-tests.yml" "$world/.github/workflows/"
+  printf '#!/usr/bin/env bash\n' >"$world/$suite"
+  git -C "$world" add -A
+  got="$(SELECT_IN="$world" SELECT_EVENT=merge_group selection micro false "$suite")"
+  check "$1 selects its Linux shard and whole scans" '["guards-scans","jarvis"]' "$(field shards <<<"$got")"
+  check "$1 selects the macOS shard that runs it" "$2" "$(field queue_macos_shards <<<"$got")"
+}
+if [ "${1-}" = --jarvis-shards ]; then
+  jarvis_shard_row "${2:?expected suite name}" "${3:?expected macOS shards}"
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+while IFS='|' read -r suite queue; do
+  row_spawn jarvis_shard_row "$suite" "$queue"
+done <<'ROWS'
+session|["guards-hooks"]
+succession|["guards-tools"]
+controls|["orch-state"]
+watch-loop|["orch-state"]
+owner-note|["rest"]
+task|[]
+ROWS
 row_spawn skill_markdown_row folder
 row_spawn skill_markdown_row file
 row_spawn render_addition_row
@@ -183,7 +218,7 @@ micro|false|skills/agent-runtime/runtime/src/lib.rs|$SHARD_CODE|$ORCH_ALL +rest
 micro|false|tools/tests/example.test.sh|$(lanes linux false true false)|+guards-scans -guards-tools -guards-tools-tail -guards-hooks -guards-hooks-tail $NO_SKILL
 micro|false|hooks/lane-mail-check|$SHARD_CODE|+guards-scans +guards-hooks +guards-hooks-tail +guards-tools-tail
 micro|false|skills/worktree/scripts/worktree|$SHARD_CODE|+worktree $ORCH_ALL +guards-tools
-micro|false|skills/jarvis/scripts/task|$SHARD_CODE|+jarvis +rest
+micro|false|skills/jarvis/scripts/task|$SHARD_CODE|+jarvis -rest
 micro|false|.agents/skills/worktree/scripts/worktree|$SHARD_CODE|+worktree $ORCH_ALL -guards-scans
 micro|false|skills/mailbox/scripts/lane-mail|$SHARD_CODE|+mailbox $ORCH_ALL +slack +guards-tools
 micro|false|skills/linear/scripts/linear.sh|$SHARD_CODE|+linear +linear-controls

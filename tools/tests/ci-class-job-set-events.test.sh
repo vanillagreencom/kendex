@@ -80,8 +80,8 @@ ROWS
 # --runtime-publish is refused.
 reads_tools "$TMP/parity"
 awk '
-  /\[ "\$SHELL_FULL" = false \] \|\| macos=true/ {
-    print; print "  [ \"$event\" = merge_group ] || macos=false"; n++; next
+  /if \[ "\$SHELL_FULL" = true \] \|\| any_outside "\$PROSE"; then queue=\$SHELL_MACOS; fi/ {
+    print; print "  [ \"$event\" = merge_group ] || queue=\"[]\""; n++; next
   }
   { print }
   END { if (n != 1) exit 1 }
@@ -492,7 +492,6 @@ count() { # PREFIX — the universe suites under PREFIX
 }
 U="$(count '')"
 N_TOOLS="$(count tools/tests/)"
-N_JARVIS="$(count skills/jarvis/tests/)"
 N_WORKTREE="$(count skills/worktree/tests/)"
 N_MAILBOX="$(count skills/mailbox/tests/)"
 N_SLACK="$(count skills/slack/tests/)"
@@ -552,7 +551,7 @@ while IFS='|' read -r world expected; do
 done <<ROWS
 kept-subset|shards=["guards-tools"] queue_macos_shards=["guards-tools"] rust_targets=[] skips=$((U - 1))/$((M - 1)) main-proof=read warned=no
 replacement-split|shards=["rest"] queue_macos_shards=["rest"] rust_targets=[] skips=$((U - 1))/$((M - 2)) main-proof=read warned=no
-red-leg|shards=["orch-state","guards-hooks","guards-tools","rest","jarvis"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_TOOLS + 2 - N_JARVIS))/$M main-proof=read warned=no
+red-leg|shards=["guards-tools"] queue_macos_shards=[] rust_targets=[] skips=$((U - N_TOOLS + 2))/$M main-proof=read warned=no
 linux-only|shards=[] queue_macos_shards=$QUEUE_ALL rust_targets=[] skips=$U/0 main-proof=read warned=no
 no-shard-selected|shards=$ROSTER queue_macos_shards=$QUEUE_ALL rust_targets=[] skips=0/0 main-proof=read warned=no
 in-progress|shards=["guards-scans"] queue_macos_shards=[] rust_targets=[] skips=$U/$M main-proof=read warned=no
@@ -589,7 +588,7 @@ red_leg_row() {
   push_select "red-leg$ROW_TAG" >/dev/null
   check "push route: a red Linux leg owes its suite on Linux" false "$(in_list skipped_suites "$P_TOOLS")"
   check "push route: and its macOS leg still proves it" true "$(in_list skipped_suites_macos "$P_TOOLS")"
-  check "push route: the red leg's other package owes its suites" false "$(in_list skipped_suites "$P_JARVIS")"
+  check "push route: a passing Jarvis leg still proves its suite" true "$(in_list skipped_suites "$P_JARVIS")"
 }
 kept_subset_row() {
   push_world kept-subset "kept-subset$ROW_TAG"
