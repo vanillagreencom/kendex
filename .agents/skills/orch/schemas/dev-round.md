@@ -119,7 +119,7 @@ The record is input, never a receipt. It proves what was delegated, not that any
 
 ## Protected additions
 
-The gate checks additions only. Outside a fold, Git's rename detection keeps moves and renames outside it.
+The gate checks additions only. Outside a fold, Git detects moves and renames and excludes them from the check.
 
 `base_sha` records the round's starting tree. A file already there is not this round's, so a later round does not refuse an addition an earlier round authorized.
 
@@ -142,7 +142,7 @@ That answer is not a deferral. A fresh round starts at the current `HEAD`, which
 3. Name each deliberate path in `Adds:`. That line authorizes those standing paths.
 4. Cut the rest before delegating it.
 
-A map correspondence proves no validation result; the writer still binds the actual run to the receipt's tree ([dev-return.md § Fix-round run binding](dev-return.md#fix-round-run-binding)).
+The map alone proves no verdict. The writer binds the actual run to the receipt's tree ([dev-return.md § Fix-round run binding](dev-return.md#fix-round-run-binding)).
 
 Protected additions are:
 

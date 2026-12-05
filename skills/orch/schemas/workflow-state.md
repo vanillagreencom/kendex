@@ -196,7 +196,7 @@ A `stages[]` entry is `{kind, round_id, start, end}` in epoch seconds, with `out
 - `accept-result`'s `outcome` is required: `pass`, `fail`, `no-verdict`, `lost`, `stopped`, `no-change`, `handed-over` or `pass-excused`.
 - On a stage with `checkpoint_base`, a successful close at a different HEAD requires a confirmed `record-push` checkpoint for that HEAD at the round's recovery ref on `origin`. Acceptance reads the ref live. A successful close at the baseline needs no push.
 - `accept-result`'s `end: {from_artifact: PATH}` takes the file's modification time, bounded to `[start, now]`; without it, the entry ends now.
-- A repeat `accept-result` reports the recorded close. If the request names a summary file, the tracker comment can still be updated.
+- A repeat `accept-result` reports the recorded close and can update the tracker comment when the request names a summary file.
 - A superseded entry cannot be accepted.
 - `reconcile-round {round_id}` closes each open `validate` entry of the round whose run will not end itself.
 - `reconcile-round`'s outcome is the run's sentinel word; `stopped` for a run never started or one a `stop` stands on; `lost` for a gone run with no sentinel and no `stop`.
