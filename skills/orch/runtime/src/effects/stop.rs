@@ -21,6 +21,7 @@ use std::path::Path;
 
 use agent_runtime::controller::Overseer;
 use agent_runtime::harness::Harness;
+use agent_runtime::host::PANE_DEAD;
 use serde_json::{Value, json};
 
 use super::close::{FailedLaunchClose, StopRead, read_stop};
@@ -1314,6 +1315,18 @@ impl Close<'_> {
                 if self.wake_held(&mut operation, &mut observation)? {
                     return Ok(self.hold(operation, observation));
                 }
+                return self.finish(operation, observation);
+            }
+            // tmux proved the pane's process ended. The pane still stands
+            // and must be discharged by the exact close in finish.
+            Reading::Unreadable { cause: PANE_DEAD } => {
+                local_writer_ended(&mut operation, self.lane);
+                observation["observed"] = json!("dead");
+                count(&mut operation, &mut observation)?;
+                if self.wake_held(&mut operation, &mut observation)? {
+                    return Ok(self.hold(operation, observation));
+                }
+                observation["stop"] = json!("window-only");
                 return self.finish(operation, observation);
             }
             Reading::Unreadable { cause } => {
