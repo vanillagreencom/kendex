@@ -35,13 +35,16 @@ Keep a local patched build only as a named unblocker.
 
 ## Scratch files
 
+- Capture only the element or rectangle under judgement.
+- Open a saved picture only when a model must judge it.
 - Keep the session's scratch work under its own folder, `tmp/scratch/` in the [home layout](home-layout.md), separate from user drafts and official records.
 - Other files under `tmp/` are state of the packages that wrote them; leave them to their writers.
 - Remove scratch files when their work ends.
 - Keep artifacts needed for an audit or open obligation under `tmp/scratch/retained/`.
 - Apply [accounts-and-secrets.md:Retention](accounts-and-secrets.md#retention) to those artifacts.
-- A scheduled scratch sweep runs this command from the home root and nothing wider. It deletes scratch untouched for three days outside `tmp/scratch/retained/`, and a missing `tmp/scratch/` is an empty sweep:
+- The [task command](session-command.md#desktop-task-route) owns scratch under `tmp/scratch/task-*/`.
+- Run the scheduled scratch sweep from the home root. It removes files untouched for three days outside retained and task-owned scratch. A missing `tmp/scratch/` is an empty sweep.
 
   ```sh
-  [ ! -d tmp/scratch ] || find tmp/scratch -type f ! -path 'tmp/scratch/retained/*' -mtime +2 -delete
+  [ ! -d tmp/scratch ] || find tmp/scratch -type f ! -path 'tmp/scratch/retained/*' ! -path 'tmp/scratch/task-*/*' -mtime +2 -delete
   ```

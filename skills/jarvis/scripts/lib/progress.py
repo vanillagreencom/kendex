@@ -10,6 +10,7 @@ whether `progress-log --check-state` lists it.
 from pathlib import Path
 import json
 import re
+import stat
 
 from sections import headings, section
 
@@ -23,6 +24,9 @@ INDEX = "INDEX.md"
 UNREAD = "unread"
 _INDEX_LINE = re.compile(r"- (\S+)(.*)")
 _MINUTE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}Z")
+# jarvis-session succeed used UUID hex, with a generation prefix before the Rust controller.
+_SUCCESSION_COPY = re.compile(r"handoff-(?:[0-9]+-)?[0-9a-f]{32}\.md")
+_SUCCESSION_COPY_GRACE_SECS = 72 * 60 * 60
 # skills/slack/schemas/journal.md: every relay delivery is keyed `channel:ts`,
 # ts a Slack message stamp, the root a top-level message's replies name.
 SLACK_KEY = re.compile(r"([A-Za-z0-9]+):(\d+\.\d+)")
@@ -47,6 +51,17 @@ def handoff_path(home, selected):
 def archive_dir(handoff):
     """The archive beside a handoff, which holds its earlier generations."""
     return handoff.parent / "archive"
+
+
+def expired_succession_copy(path, now):
+    """The age of an unindexed copy directly in the selected archive, as judged by its caller."""
+    if not _SUCCESSION_COPY.fullmatch(path.name):
+        return False
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(metadata.st_mode) and metadata.st_mtime <= now - _SUCCESSION_COPY_GRACE_SECS
 
 
 def record_id(stamp, taken):

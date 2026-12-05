@@ -73,7 +73,6 @@ Each item has a durable id and a recorded time. The current handoff has these fo
 The handoff and its archive also follow these rules:
 
 - An archive may hold `INDEX.md`, one Markdown bullet for each file the handoff replacement step archives: `- FILE dates=START..END entries=JSON`.
-  - It does not list the copy `jarvis-session succeed` saves.
   - FILE is the file's path inside the archive.
   - START and END are the UTC minutes, `YYYY-MM-DDTHH:MMZ`, of the file's first and last record.
   - `progress-log --archived FILE` adds the line, and writes `unread` for both dates when the file's records cannot date it: no record, or an undated pre-cutover entry.
@@ -90,11 +89,14 @@ The handoff and its archive also follow these rules:
   - It enriches each matching FILE row in place and preserves its dates, file identity and other fields.
   - Repetition adds no row.
   - Preexisting duplicate rows keep their date-filter meaning.
-  - Import leaves archive bytes intact and infers no facts from file names or modification times.
+  - Import leaves FILE's bytes intact and derives record facts from its contents.
   - A missing or unreadable archive refuses with `archive-missing` or `archive-unreadable` and leaves the index unchanged.
   - Keep a file's row after pruning; its retained facts remain available, while source evidence is unavailable.
-  - `owner-unanswered` skips a file whose END precedes its window and reads a file with no row or an unreadable END.
+  - `owner-unanswered` skips a file whose END precedes its window and reads a file with an unreadable END.
   - Listed files that are gone and inside the window print one `owner-unanswered: archive-pruned=COUNT first=PATH last=PATH` line, with the first and last paths in sorted order: the run goes on, and messages only those files covered are listed again.
+- `jarvis-session succeed` updates the live handoff that Start reads and later archives through [Handoff replacement](../workflows/session.md#handoff-replacement).
+- `owner-unanswered` reads unindexed archives. Unindexed files directly in the archive with the former succession names `handoff-<id>.md` or `handoff-<generation>-<id>.md` count for 72 hours after their modification time. The id is 32 lowercase hexadecimal digits.
+  - `progress-log --archived` removes expired copies after writing the index. Owner messages whose only coverage was an expired copy can appear again.
 - On each `EVENT owner-unanswered` the watch loop adds, answer the message it names, or record what was done about it in the progress log. [Control-host events: Delivery](control-host-events.md#delivery) states when the loop adds it.
 - Before each scheduled-report write and before succession, run `.agents/skills/jarvis/scripts/progress-log --check-state`, adding the `--handoff PATH` that selects the current handoff when it is not the default.
   - In that same write, apply [State retention](#state-retention) to the existing entries.

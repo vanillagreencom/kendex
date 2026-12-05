@@ -1,6 +1,7 @@
 """owner-unanswered judges real lane-mail rows against replies, threads, closes and progress records."""
 import datetime
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -299,6 +300,39 @@ class OwnerUnanswered(MailWorld):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr.splitlines()[:2], ["owner-unanswered: mailbox-unreadable=to-lane",
                                                           "lane-mail: mailbox-unsafe=/x"])
+
+    def test_unindexed_succession_copies_expire_at_archive_replacement(self):
+        archive = self.home / "state/archive"
+        (archive / "nested").mkdir(parents=True)
+        stamp = datetime.datetime.fromtimestamp(self.base, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        minute = stamp[:16] + "Z"
+        now = self.env
+        self.env = self.clocked(-60)
+        old = self.base - 73 * 3600
+        rows = (("handoff-" + "a" * 32 + ".md", old, "older copy"),
+                ("handoff-4-" + "b" * 32 + ".md", old, "older generation copy"),
+                ("handoff-" + "c" * 32 + ".md", self.base - 71 * 3600, "recent copy"),
+                ("handoff-" + "d" * 32 + ".md", old, "indexed archive"),
+                ("nested/handoff-" + "e" * 32 + ".md", old, "nested archive"),
+                ("handoff-2026-12-05.md", old, "dated archive"))
+        for number, (name, modified, message) in enumerate(rows):
+            identity = self.owner(message, "--directive", "--delivery-id", f"C1:{number}.0")
+            path = archive / name
+            path.write_text(record(str(number), "Handled " + identity, "no reply", at=stamp))
+            os.utime(path, (modified, modified))
+        self.env = now
+        indexed = rows[3][0]
+        index = archive / "INDEX.md"
+        index.write_text(f"- {indexed} dates={minute}..{minute}\n")
+
+        expected = [row[2] for row in rows[:2]]
+        self.assertEqual(self.check(), expected)
+        result = self.command([self.scripts / "progress-log", "--archived", archive / rows[-1][0]], self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual({path.relative_to(archive).as_posix() for path in archive.rglob("*.md")},
+                         {row[0] for row in rows[2:]} | {"INDEX.md"})
+        self.assertIn(f"- {indexed} dates={minute}..{minute}\n", index.read_text())
+        self.assertEqual(self.check(), expected)
 
     def test_unreadable_evidence(self):
         """Evidence that cannot be read refuses; evidence that is gone only lists more."""

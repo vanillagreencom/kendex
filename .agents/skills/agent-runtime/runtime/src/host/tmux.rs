@@ -466,14 +466,13 @@ fn identity(client: &Client, socket: &Path) -> Result<Server> {
 
 /// Confirm the server at the identity's socket is the one it names, and
 /// answer the client that reached it, the one every later call to it runs.
-/// A client of another build stays [`VERSION_MISMATCH`], never a server
-/// gone.
+/// Only a socket with no listening server yields `server-gone`. Other
+/// identity failures retain their cause.
 fn confirm(server: &Server) -> Result<Client> {
     let client = Client::of(server.pid);
     let live = match identity(&client, &server.socket) {
         Ok(live) => live,
-        Err(e) if e.key() == VERSION_MISMATCH => return Err(e),
-        Err(e) => {
+        Err(e) if server_absent(&e) => {
             return Err(Error::refused(
                 "server-gone",
                 &[
@@ -482,6 +481,7 @@ fn confirm(server: &Server) -> Result<Client> {
                 ],
             ));
         }
+        Err(e) => return Err(e),
     };
     if live.pid != server.pid || live.start != server.start {
         return Err(Error::refused(
@@ -1459,6 +1459,49 @@ impl Drop for Private {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_identity_timeout_remains_unavailable() {
+        const SOCKET: &str = "AGENT_RUNTIME_TEST_IDENTITY_TIMEOUT_SOCKET";
+        if let Some(socket) = std::env::var_os(SOCKET) {
+            let server = Server {
+                socket: PathBuf::from(socket),
+                pid: u32::MAX,
+                start: 1,
+            };
+            let error = confirm(&server).unwrap_err();
+            assert_eq!(error.key(), "external-failed", "{error}");
+            assert!(super::super::reached_deadline(&error), "{error}");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("reply");
+        super::super::write_executable(
+            &dir.path().join("tmux"),
+            "#!/bin/sh\n[ \"$3\" = display-message ] || exit 2\nexec /bin/sleep 60\n",
+        );
+        let output = super::super::run_tagged_alone(
+            "identity-timeout-test",
+            "test",
+            &std::env::current_exe().unwrap(),
+            "identity-timeout",
+            &[
+                "--exact",
+                "host::tmux::tests::an_identity_timeout_remains_unavailable",
+            ],
+            Place {
+                cwd: None,
+                env: &[
+                    ("PATH", dir.path().as_os_str()),
+                    (SOCKET, socket.as_os_str()),
+                ],
+            },
+            TIMEOUT * 2,
+        )
+        .unwrap();
+        assert!(output.status.success(), "{}", stdout_text(&output));
+    }
 
     #[test]
     fn unparsed_pane_reads_report_the_escaped_stdout() {

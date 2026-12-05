@@ -1100,7 +1100,7 @@ class Session:
         return {"wall_recovery": "confirmed"}
 
     def _hand_over(self, record, mark, socket, posture=None, choice=None, cause=None, choose=None):
-        # Save the handoff, write its generation header, then choose and
+        # Update the live handoff's generation header, then choose and
         # transfer until an attempt is proved, no account is left, or the
         # outcome is not a failure on a named account. The caller holds the
         # lock. Every successor takes the record's stored private brief, and
@@ -1111,13 +1111,6 @@ class Session:
         contents = handoff.read_bytes()
         if not contents.strip():
             raise Refusal("record-unreadable")
-        archive = handoff.parent / "archive"
-        archive.mkdir(exist_ok=True)
-        saved = archive / ("handoff-" + uuid.uuid4().hex + ".md")
-        with saved.open("xb") as stream:
-            stream.write(contents)
-            stream.flush()
-            os.fsync(stream.fileno())
         # The header an earlier attempt put on the handoff is agent-runtime's
         # to write again: the body it takes holds none.
         body = self.path.parent / ("succeed-body-" + uuid.uuid4().hex + ".md")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Surface: owner-unanswered, the owner messages no reply or record covers.
-# Inputs: skills/jarvis/scripts/owner-unanswered, skills/jarvis/scripts/lib/owner_unanswered.py,
+# Inputs: skills/jarvis/scripts/owner-unanswered, skills/jarvis/scripts/progress-log, skills/jarvis/scripts/lib/owner_unanswered.py,
 # skills/jarvis/scripts/lib/progress.py, skills/jarvis/scripts/lib/watch.py,
 # skills/jarvis/tests/owner_unanswered_test.py, skills/jarvis/tests/mail_world.py,
 # skills/jarvis/tests/fixtures/runtime_cache.py,

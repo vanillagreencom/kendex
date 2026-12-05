@@ -42,7 +42,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - To move a Jarvis session that runs outside this package onto it, run Start from inside that session with `--mode new --origin manual --adopt-pane PANE --adopt-pid PID`. PANE is its tmux pane, and PID is that pane's process.
   - Start refuses, before saving or stopping anything, when the home's record names a running or starting controller, or when PANE is missing or dead, its process is not PID, or PID runs no supported harness or two at the same nearest depth.
   - Start's own arguments select the successor's app, account, model and brief.
-  - The command then follows [Succession](../workflows/session.md#succession): it saves `state/handoff.md` and ends that process by its process identity. It closes only that pane, and opens the home's `jarvis` session for the successor.
+  - The command then follows [Succession](../workflows/session.md#succession). It updates `state/handoff.md` for Start and ends that process by its process identity. It closes only that pane and opens the home's `jarvis` session for the successor.
   - Start answers `handing-over`, and status reads as it does for succession.
   - A retry is `succeed`, which selects the successor through orch's walk, not Start's arguments.
 - Read `.agents/skills/jarvis/scripts/jarvis-session status --home HOME` for the recorded session.
@@ -158,6 +158,9 @@ Read by section, only for the step that needs it: [Session command](#session-com
   4. Close task-owned browser work.
   5. For a failed task, run `task cleanup --home HOME --id ID` once its scratch is read. Cleanup closes any window still open, stops the browser running on its profile, and removes its scratch.
 
+- `task cleanup --home HOME --expired` removes failed desktop task scratch once it has proof of terminal closure and the task has reached its 72-hour limit. It keeps result files and reports the cleaned ids in `cleaned`.
+  - The limit starts at the recorded failure for a task completed normally. For `controller-ended`, it starts at the first confirmed disappearance of the terminal.
+  - `kept` lists tasks whose closure is unproved, including older failed tasks with no launch record. Read their status and use `task cleanup --home HOME --id ID` for explicit cleanup of failed tasks. An unread terminal is also reported as a refusal.
 - A desktop launch records a running task only once the harness can take its brief.
   - When the account's harness cannot take it yet, the launch refuses `harness-setup-pending` or `harness-not-ready` and prints a `fix=` line naming the account and the steps to finish its setup.
 - A desktop launch refused after task allocation prints its task id and keeps the failure cause.
@@ -169,7 +172,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - Desktop task windows open in the Jarvis session, so Stop ends them with it.
   - Once the controller has ended, Stop or Start ends a session that holds only task windows.
   - A session of that name that holds any other window stays, and Start then answers `name-conflict`.
-  - An unfinished task whose window is gone reads `failed` with reason `controller-ended`. Its scratch stays for inspection and explicit cleanup.
+  - An unfinished task whose window is gone reads `failed` with reason `controller-ended` and follows the same scratch retention.
 
 ### Worker task route
 

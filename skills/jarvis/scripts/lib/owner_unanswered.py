@@ -13,8 +13,8 @@ import sys
 
 LIB = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB))
-from progress import (DEFAULT_HANDOFF, INDEX, SLACK_KEY, archive_dir, handoff_path, index_ends,  # noqa: E402
-                      legacy_entries, records)
+from progress import (DEFAULT_HANDOFF, INDEX, SLACK_KEY, archive_dir, expired_succession_copy,  # noqa: E402
+                      handoff_path, index_ends, legacy_entries, records)
 import watch  # noqa: E402
 
 # Without --since the list starts one day back, the consumer's reporting
@@ -57,7 +57,7 @@ def minute(text):
         return None
 
 
-def archive_files(archive, since):
+def archive_files(archive, since, now):
     """The archive files that can hold a record about a row at or after since.
 
     A record about a message is written after it, so a file whose INDEX end
@@ -80,13 +80,20 @@ def archive_files(archive, since):
               (len(pruned), pruned[0], pruned[-1]), file=sys.stderr)
 
     def skipped(path):
-        end = ends.get(path.relative_to(archive).as_posix())
-        return end is not None and end < floor
+        name = path.relative_to(archive).as_posix()
+        if name in ends:
+            return ends[name] is not None and ends[name] < floor
+        if path.parent == archive:
+            try:
+                return expired_succession_copy(path, now)
+            except OSError as error:
+                raise Refusal("handoff-unreadable", path, str(error)) from error
+        return False
 
     return [path for path in files if not skipped(path)]
 
 
-def progress_records(handoff, explicit, since):
+def progress_records(handoff, explicit, since, now):
     """Records in the selected handoff, and records and legacy entries in the archive beside it.
 
     A missing default handoff holds no records; a missing selected one refuses.
@@ -95,7 +102,7 @@ def progress_records(handoff, explicit, since):
     if text is None and explicit:
         raise Refusal("handoff-missing", handoff, "no such file")
     found = records(text or "")
-    for path in archive_files(archive_dir(handoff), since):
+    for path in archive_files(archive_dir(handoff), since, now):
         text = read(path)
         if text is None:
             continue
@@ -255,7 +262,7 @@ def unanswered(lane, over, handoff, explicit, since, now, older):
     pending = list(candidates())
     # An archive before since can still settle a message that a progress reply kept in scope.
     oldest = min((at for _, _, at in pending), default=since)
-    logged = progress_records(handoff, explicit, min(oldest, since))
+    logged = progress_records(handoff, explicit, min(oldest, since), now)
     open_rows = {row["id"]: (row, at) for row, identities, at in pending if not recorded(row, identities, logged)}
     captions_with_files_in_window = {paired[identity]["id"] for identity, (_, at) in open_rows.items()
                                      if identity in paired and at >= since}
