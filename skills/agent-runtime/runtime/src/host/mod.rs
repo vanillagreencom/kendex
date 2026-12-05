@@ -293,10 +293,12 @@ mod herdr {
         pub(crate) fn caller_candidate(
             address: Address,
             expected: Option<&ControllerTerminal>,
+            timeout: Duration,
             foreground: impl FnOnce(u32) -> Result<Identity>,
         ) -> Result<ControllerTerminal> {
-            with_connection(
+            with_connection_timeout(
                 expected.map(|binding| &binding.terminal.core),
+                timeout,
                 |rpc, core| {
                     let terminal = Self { core, address };
                     if let Some(binding) = expected {
@@ -807,8 +809,16 @@ mod herdr {
         expected: Option<&Core>,
         operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
     ) -> Result<T> {
+        with_connection_timeout(expected, READ_TIMEOUT, operation)
+    }
+
+    fn with_connection_timeout<T>(
+        expected: Option<&Core>,
+        timeout: Duration,
+        operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
+    ) -> Result<T> {
         let (mut child, socket) = start_hc_connect()?;
-        match checked(socket, expected, operation) {
+        match checked(socket, expected, timeout, operation) {
             Err(
                 error @ Error::External {
                     operation: "hello", ..
@@ -821,6 +831,7 @@ mod herdr {
     fn checked<T>(
         socket: UnixStream,
         expected: Option<&Core>,
+        timeout: Duration,
         operation: impl FnOnce(&mut Rpc, Core) -> Result<T>,
     ) -> Result<T> {
         #[derive(Deserialize)]
@@ -834,7 +845,7 @@ mod herdr {
         let mut rpc = Rpc {
             stream: BufReader::new(socket),
             id: 0,
-            started: Instant::now(),
+            deadline: Instant::now() + timeout,
         };
         let hello: Hello = rpc.call("hello", json!({"generation": GENERATION}))?;
         if hello.generation != GENERATION || hello.framed || hello.core.id.is_empty() {
@@ -869,7 +880,7 @@ mod herdr {
     struct Rpc {
         stream: BufReader<UnixStream>,
         id: u64,
-        started: Instant,
+        deadline: Instant,
     }
 
     fn refusal_key(method: &str, kind: &str, message: &str, hint: &str) -> &'static str {
@@ -950,8 +961,8 @@ mod herdr {
         }
 
         fn remaining(&self) -> io::Result<Duration> {
-            READ_TIMEOUT
-                .checked_sub(self.started.elapsed())
+            self.deadline
+                .checked_duration_since(Instant::now())
                 .filter(|time| !time.is_zero())
                 .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "Herdr request timed out"))
         }
@@ -1048,7 +1059,7 @@ mod herdr {
                 let core = Core {
                     id: expected.into(),
                 };
-                let result = checked(client, Some(&core), |rpc, _| {
+                let result = checked(client, Some(&core), READ_TIMEOUT, |rpc, _| {
                     rpc.call::<Value>("terminal.get", json!({"terminal": "t7"}))
                 });
                 let sent = peer.join().unwrap();

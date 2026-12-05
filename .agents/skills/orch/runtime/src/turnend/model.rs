@@ -952,7 +952,11 @@ impl Switch<'_> {
         record.insert("traps".to_owned(), Value::Array(traps));
         record.remove("stop_failure");
         record.remove("resumed_at");
-        let key = turn.role.key.as_ref().map(super::controller::caller_key);
+        let key = turn
+            .role
+            .identity
+            .as_ref()
+            .map(super::role::Identity::record_key);
         for (field, value) in [
             ("session_id", json!(self.session)),
             ("pane_key", json!(key.unwrap_or_default())),

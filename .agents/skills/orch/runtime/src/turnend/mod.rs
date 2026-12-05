@@ -544,7 +544,9 @@ fn judged(
             turn.caller = Caller::Subagent;
         }
     }
-    role::session_pane(turn, vars, lane, payload)?;
+    if *arm != Arm::Halt || marks::lead_attached_launch(turn, payload) {
+        role::session_pane(turn, vars, lane, payload)?;
+    }
     if let Arm::Row { .. } = arm {
         if lane.item.is_none() {
             rows::session_row(turn, vars, lane, payload)?;
