@@ -1046,33 +1046,59 @@ class PublicOwnerAsks(MailWorld):
                     self.assertEqual((result.returncode, fresh_receipt.get("kind"), fresh_receipt.get("state")),
                                      (code, kind, state), result.stderr)
 
-    def test_older_page_later_keeps_saved_rows_from_a_still_unread_registry(self):
-        origin, registry = self.remote_origin("selected")
-        other = make_project(self.root / "other")
+    def test_older_page_actions_keep_their_budget_when_an_unrelated_registry_stalls(self):
+        registry = self.root / "selected-registry"
         other_registry = self.root / "other-registry"
-        self.register(other_registry, other)
-        self.env["OTHER_REGISTRY"] = str(other_registry)
-        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture other"\n')
+        self.env.update(SELECTED_REGISTRY=str(registry), OTHER_REGISTRY=str(other_registry))
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="other fixture"\n')
         self.ssh('#!' + BASH + '\nset -euo pipefail\n'
-                 'case "$1" in fixture) registry="$REMOTE_REGISTRY";; other) registry="$OTHER_REGISTRY";; esac\n'
+                 'case "$1" in fixture) registry="$SELECTED_REGISTRY";; other) registry="$OTHER_REGISTRY";; esac\n'
                  'if [ "$2" = "kendex project list --json" ]; then\n'
+                 '  if [ "$1" = other ] && [ -n "${SLOW_REGISTRY_PROBE:-}" ]; then\n'
+                 '    touch "$SLOW_REGISTRY_PROBE"; exec sleep 30\n'
+                 '  fi\n'
                  '  [ -s "$registry" ] || exit 255\n'
                  '  cat "$registry"; exit\n'
                  'fi\nexec "$BASH" -c "$2"\n')
-        for root in (origin, other):
-            self.mail(root, "ask", root.name, "--to", "owner", "--options", "yes,no", "--reserved")
-        result, complete = self.run_cli()
-        self.assertEqual((result.returncode, complete["activeCount"]), (0, 2), result.stderr)
-        selected = next(row for row in complete["rows"] if row["what"] == origin.name)
-        for path in (registry, other_registry):
-            path.write_text("")
-        result, partial = self.run_cli()
-        self.assertEqual((result.returncode, partial["rows"], len(partial["unread"])), (0, [], 2), result.stderr)
+        answer = "Choose yes."
+        cases = (("later", "snoozed", None), ("reply", "open", answer),
+                 ("done", "checking", owner_asks.DONE_CLAIM + "\n\n" + answer))
+        for action, state, delivered in cases:
+            with self.subTest(action=action):
+                origin = make_project(self.root / ("selected-" + action))
+                other = make_project(self.root / ("other-" + action))
+                old_route = make_project(self.root / "old-route") if action == "later" else None
+                self.register(self.registry, self.home)
+                self.register(other_registry, other)
+                self.register(registry, origin, *((old_route,) if old_route else ()))
+                ask = self.mail(origin, "ask", origin.name, "--to", "owner", "--options", "yes,no", "--reserved")
+                self.mail(other, "ask", other.name, "--to", "owner", "--options", "yes,no", "--reserved")
+                if old_route:
+                    self.mail(old_route, "ask", old_route.name, "--to", "owner", "--options", "yes,no", "--reserved")
+                result, complete = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = {row["what"]: row for row in complete["rows"]}
+                self.assertIn(other.name, rows)
+                for path in (registry, other_registry):
+                    path.write_text("")
+                visible = []
+                if old_route:
+                    self.register(self.registry, self.home, old_route.rename(self.root / "moved-route"))
+                    visible.append(rows[old_route.name]["id"])
+                result, partial = self.run_cli()
+                self.assertEqual((result.returncode, [row["id"] for row in partial["rows"]], len(partial["unread"])),
+                                 (0, visible, 2), result.stderr)
 
-        self.register(registry, origin)
-        result, receipt = self.act_cli("later", selected, "still-unread", until="2099-01-01T00:00:00Z")
-        self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")),
-                         (0, "accepted", "snoozed"), result.stderr + result.stdout)
+                self.register(registry, origin)
+                probe = self.root / ("probed-" + action)
+                fields = {"until": "2099-01-01T00:00:00Z"} if action == "later" else {"text": answer}
+                with patch.dict(self.env, {"JARVIS_OWNER_ASK_BUDGET": "6", "SLOW_REGISTRY_PROBE": str(probe)}):
+                    result, receipt = self.act_cli(action, rows[origin.name], action, **fields)
+                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")),
+                                 (0, "accepted", state), result.stderr + result.stdout)
+                self.assertFalse(probe.exists())
+                answers = [(row["re"], row["text"]) for row in self.box(origin, "to-lane") if row["kind"] == "answer"]
+                self.assertEqual(answers, [] if delivered is None else [(ask, delivered)])
 
     def test_partial_page_reports_every_refused_root_on_an_unread_destination(self):
         origin, registry = self.remote_origin("first-refusal")

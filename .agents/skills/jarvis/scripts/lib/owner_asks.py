@@ -1940,16 +1940,15 @@ class OwnerAsks:
                         old = [item for item in source["mailboxes"] if omitted(item)
                                and (item["destination"], item["root"]) not in seen
                                and (not item["own"] or latest.get("homeUnread"))]
-                        # Only complete coverage can disprove a saved route.
-                        borrowed = dict.fromkeys(item["destination"] for item in old if item is not mailbox)
-                        coverage = {}
-                        for dest in borrowed:
-                            roots = self.sources.registration_coverage(dest)
+                        # Preserve other unread destinations' saved evidence so
+                        # their registry queries cannot consume the action budget.
+                        destination = mailbox["destination"]
+                        if any(item is not mailbox and item["destination"] == destination for item in old):
+                            roots = self.sources.registration_coverage(destination)
                             if roots is not None:
-                                coverage[dest] = roots
-                        source["mailboxes"] = latest["mailboxes"] + [
-                            item for item in old if item is mailbox or item["destination"] not in coverage
-                            or item["root"] in coverage[item["destination"]]]
+                                old = [item for item in old if item is mailbox or item["destination"] != destination
+                                       or item["root"] in roots]
+                        source["mailboxes"] = latest["mailboxes"] + old
                         if latest.get("homeUnread") and not mailbox["own"]:
                             source.update(homeUnread=True, knownHomeCopies=latest.get("knownHomeCopies", []))
                     return saved["at"], source, older_complete
