@@ -1167,12 +1167,21 @@ fn judge_with_merge(
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
     let approved = if issue_repo.is_none() {
-        match boxes::approved_checklist(&ctx.settings, &item.id).and_then(|approval| {
+        match boxes::automatic_checklist(&ctx.settings, &item.id).and_then(|approval| {
             approval
                 .map(|scope| scope.description(&ctx.settings, &item.id))
                 .transpose()
         }) {
             Ok(approved) => approved,
+            Err(cause) if cause == boxes::SHARED_MIRROR => {
+                return Ok(Item::Read {
+                    lines: vec![format!("verifying {} cause={cause}", item.id)],
+                    key: String::new(),
+                    due: Vec::new(),
+                    counts: Counts::default(),
+                    owed: BTreeMap::new(),
+                });
+            }
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
