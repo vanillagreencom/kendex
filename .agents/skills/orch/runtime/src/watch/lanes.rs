@@ -1152,12 +1152,13 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
     };
     let readers = Readers::kernel();
-    let sockets: Vec<_> = match fleet.lane_socket.clone() {
-        Some(socket) => Some(socket),
-        None => crate::effects::fleet_reach(settings)?.socket,
-    }
-    .into_iter()
-    .collect();
+    let sockets = agent_runtime::effects::fleet_sockets(
+        fleet
+            .overseer
+            .as_ref()
+            .and_then(agent_runtime::effects::overseer_socket),
+        crate::effects::fleet_reach(settings)?.socket,
+    );
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1360,7 +1361,10 @@ pub fn observe(pass: &Pass) -> Produced {
     hosted::prune_close_markers(pass, &mut out);
     hosted::complete_parks(pass, &mut out);
     let sockets = agent_runtime::effects::fleet_sockets(
-        pass.fleet.lane_socket.clone(),
+        pass.fleet
+            .overseer
+            .as_ref()
+            .and_then(agent_runtime::effects::overseer_socket),
         pass.server.map(Path::to_path_buf),
     );
     let observed: Vec<Observed> = in_flight
@@ -3873,7 +3877,12 @@ const STRAY_HELD: &str = "held";
 /// before that pass, and a lost launch's window is reported then. An
 /// unreadable listing, receipt set or fleet state reports nothing.
 fn strays(session: &str, pass: &Pass, out: &mut Produced) {
-    let socket = pass.fleet.lane_socket.as_deref().or(pass.server);
+    let socket = pass
+        .fleet
+        .overseer
+        .as_ref()
+        .and_then(agent_runtime::effects::overseer_socket);
+    let socket = socket.as_deref().or(pass.server);
     let (server, windows) = match (pass.readers.windows)(socket, session) {
         Reading::Live(listing) => listing,
         Reading::Gone | Reading::Unreadable { .. } => return,
@@ -3903,13 +3912,13 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
     let mut asked = false;
     for intent in fleet.intents.iter().filter(|i| i.open()) {
         let pane = match &intent.phase {
-            Some(Phase::Opening { opening }) => opening.tmux().and_then(|tmux| tmux.pane.clone()),
+            Some(Phase::Opening { opening }) => opening.pane.clone(),
             Some(
                 Phase::WindowOpened { opened }
                 | Phase::Delivering { opened, .. }
                 | Phase::Delivered { opened, .. }
                 | Phase::IdentityRead { opened, .. },
-            ) => opened.tmux().map(|tmux| tmux.pane.clone()),
+            ) => Some(opened.pane.clone()),
             Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
         };
         known.extend(pane);
@@ -3929,9 +3938,6 @@ fn strays(session: &str, pass: &Pass, out: &mut Produced) {
                 | Obligation::Pid { .. }
                 | Obligation::PaneUnaddressed { .. }
                 | Obligation::TmuxTransfer { .. }
-                | Obligation::MixedTransfer { .. }
-                | Obligation::HerdrOpen { .. }
-                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -5022,7 +5028,6 @@ mod tests {
         let fleet = FleetState {
             lanes: Vec::new(),
             overseer: None,
-            lane_socket: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),
@@ -5767,7 +5772,6 @@ mod tests {
         let fleet = FleetState {
             lanes: vec![lane.clone()],
             overseer: None,
-            lane_socket: None,
             fleet_log: Vec::new(),
             triaged: Vec::new(),
             alert_verdicts: Vec::new(),

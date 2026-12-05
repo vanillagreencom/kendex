@@ -71,11 +71,11 @@ use agent_runtime::accounts::wall::canon;
 use agent_runtime::accounts::{PickRequest, ReadTime};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{
-    AccountState, Caller, MarkKind, Record, RecordHost, Seat, near_binding_reset, text,
+    AccountState, Caller, MarkKind, Record, Seat, near_binding_reset, text,
 };
 use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{
-    DEFAULT_CONTROLLER_PREFERENCE, DEFAULT_CONTROLLER_RESET_WAIT_SECS, EngineSettings, Succession,
+    DEFAULT_CONTROLLER_PREFERENCE, DEFAULT_CONTROLLER_RESET_WAIT_SECS, Succession,
 };
 
 use crate::settings::{Settings, WatchSettings};
@@ -1166,7 +1166,6 @@ fn judge(
 /// turn that returns ends the episode and its rows.
 fn continue_overseer(
     record: &Record,
-    terminal: &str,
     reads: &Reads,
     idle: IdleTurn,
     pass: &Pass,
@@ -1175,12 +1174,12 @@ fn continue_overseer(
     let (Some(harness), Ok(screen)) = (record.harness, &reads.screen) else {
         return;
     };
-    let pane_key = record.terminal_key();
+    let pane_key = record.pane_key();
     let target = wake::OVERSEER_TARGET;
     // A wall's resume is the walled case's, asked on a turn that already
     // returned: that return does not answer it.
     let prior = pass.baseline.get(wake::RESUME_KIND, target).filter(|row| {
-        wake::resume_cause(row, terminal).is_some_and(|cause| cause != wake::WALL_CAUSE)
+        wake::resume_cause(row, &pane_key).is_some_and(|cause| cause != wake::WALL_CAUSE)
     });
     let row = match &reads.rows {
         Some(Reading::Live(row)) if row.harness.as_deref() == Some(harness.name()) => Some(row),
@@ -1219,10 +1218,10 @@ fn continue_overseer(
     let key = match harness {
         Harness::Claude | Harness::Pi => {
             let Some(row) = row else { return };
-            format!("{terminal}|row:{}", row.position)
+            format!("{pane_key}|row:{}", row.position)
         }
         Harness::Codex | Harness::Copilot => format!(
-            "{terminal}|{:?}|{}",
+            "{pane_key}|{:?}|{}",
             row.map(|row| row.position),
             agent_runtime::session::text_digest(screen)
         ),
@@ -1313,7 +1312,7 @@ fn continue_overseer(
                     "overseer-provider-move",
                     &format!(
                         "pane={} cause={cause} since={since} intent={intent}",
-                        record.predecessor_name()
+                        record.pane
                     ),
                 ),
                 // A refused move leaves the session where it stopped.
@@ -1439,57 +1438,17 @@ const TRANSFER_ROW: &str = "overseer-transfer";
 /// The duty's pass: the one verdict, stored in `slot`, then the count, the
 /// line and the request.
 pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
-    ControllerObservation::default().read(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
+    observe_with_reset_bound(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
 }
 
-#[derive(Default)]
-pub struct ControllerObservation<'a> {
-    engine: Option<&'a EngineSettings>,
-    fleet: Option<&'a Path>,
-    failure: Option<ControllerFailure>,
-    rows: Option<ControllerRows>,
+fn observe_with_reset_bound(pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
+    let mut out = Produced::default();
+    let judged = pass_verdict(pass, &mut out, reset_wait_secs);
+    slot.store(judged);
+    out
 }
 
-impl<'a> ControllerObservation<'a> {
-    pub fn new(engine: &'a EngineSettings, fleet: &'a Path) -> Self {
-        Self {
-            engine: Some(engine),
-            fleet: Some(fleet),
-            ..Self::default()
-        }
-    }
-
-    pub fn read(&mut self, pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
-        let mut out = Produced::default();
-        let judged = pass_verdict(pass, &mut out, reset_wait_secs, self);
-        slot.store(judged);
-        out
-    }
-}
-
-struct ControllerRows {
-    binding: agent_runtime::host::HerdrController,
-    generation: Option<u64>,
-    file: PathBuf,
-    cursor: rows::RowCursor,
-}
-
-struct ControllerFailure {
-    binding: agent_runtime::host::HerdrController,
-    generation: Option<u64>,
-    home: PathBuf,
-    cwd: PathBuf,
-    id: String,
-    file: PathBuf,
-    cursor: agent_runtime::session::CodexFailureCursor,
-}
-
-fn pass_verdict(
-    pass: &Pass,
-    out: &mut Produced,
-    reset_wait_secs: u64,
-    runtime: &mut ControllerObservation<'_>,
-) -> Judged {
+fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged {
     let at = pass.now;
     let judged = |verdict: Verdict, pane_key: Option<String>| Judged {
         verdict,
@@ -1519,16 +1478,21 @@ fn pass_verdict(
                 None,
             );
         }
-        if let Err(error) = overseer.herdr() {
-            return judged(
-                Verdict::Unreadable {
-                    cause: error.key().to_owned(),
-                },
-                None,
-            );
+        let verdict = match agent_runtime::controller::status::observe_herdr(overseer) {
+            Ok(Some(true)) => Some(Verdict::Live),
+            Ok(Some(false)) => Some(Verdict::Exited {
+                source: Source::Pane,
+            }),
+            Ok(None) => None,
+            Err(error) => Some(Verdict::Unreadable {
+                cause: error.key().to_owned(),
+            }),
+        };
+        if let Some(verdict) = verdict {
+            return judged(verdict, None);
         }
     }
-    let Some(mut record) = Record::read(pass.fleet.overseer.as_ref()) else {
+    let Some(record) = Record::read(pass.fleet.overseer.as_ref()) else {
         return judged(
             Verdict::Unwatched {
                 cause: "record-unnamed",
@@ -1536,23 +1500,7 @@ fn pass_verdict(
             None,
         );
     };
-    let key = record.terminal_key();
-    let resume_key = match &record.host {
-        RecordHost::Tmux { .. } => Some(key.clone()),
-        RecordHost::Herdr(_) => None,
-    };
-    let herdr_resume = match &record.host {
-        RecordHost::Herdr(binding) => record
-            .generation
-            .map(|generation| wake::herdr_resume_key(binding, generation)),
-        RecordHost::Tmux { .. } => None,
-    };
-    if record.session_rows.is_none()
-        && let RecordHost::Herdr(binding) = &record.host
-        && let Some(dir) = pass.context_record.and_then(Path::parent)
-    {
-        record.session_rows = Some(rows::herdr_session_file(dir, binding));
-    }
+    let key = record.pane_key();
     // Rows of a pane that is no longer the controller's go with it.
     for kind in ROWS {
         for identity in pass.baseline.identities(kind) {
@@ -1561,10 +1509,46 @@ fn pass_verdict(
             }
         }
     }
-    let (reads, pane_pid) = match observe_controller_terminal(&record, pass, runtime) {
-        Ok(read) => read,
-        Err(cause) => return judged(Verdict::Unreadable { cause }, Some(key)),
-    };
+    // `None` is the pane id gone from the very server the record names,
+    // confirmed by pid and start, kept there dead after its process exited,
+    // or that server proven gone, its pid dead or reused: no session runs in
+    // a pane that is gone or dead.
+    let sockets = agent_runtime::effects::fleet_sockets(
+        pass.fleet.overseer.as_ref().and_then(overseer_socket),
+        pass.server.map(Path::to_path_buf),
+    );
+    let (reads, pane_pid) =
+        match (pass.readers.pane)(&sockets, record.server, record.server_start, &record.pane) {
+            Reading::Live(PaneState::Running(fields)) => {
+                let process =
+                    (pass.readers.foreground)(fields.pid, record.harness, record.identity.as_ref());
+                let harness_gone = matches!(process, ProcessReading::ShellsOnly)
+                    && match record.identity.as_ref() {
+                        Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
+                        None => record.harness.is_some(),
+                    };
+                let (rows, record_failure) = session_rows(&record, pass);
+                (
+                    Some(Reads {
+                        process,
+                        screen: (pass.readers.capture)(&fields.pane),
+                        rows,
+                        record_failure,
+                        harness_gone,
+                    }),
+                    Some(fields.pid),
+                )
+            }
+            Reading::Live(PaneState::Dead(_)) | Reading::Gone => (None, None),
+            Reading::Unreadable { cause } => {
+                return judged(
+                    Verdict::Unreadable {
+                        cause: cause.to_owned(),
+                    },
+                    Some(key),
+                );
+            }
+        };
     // The overseer's own context record, read once per pass where the
     // fleet has a mailbox root: the reading the judge is handed, the
     // wedge and the stale and gap judgements all read this one record.
@@ -1725,7 +1709,7 @@ fn pass_verdict(
             text: "announced-wall room=false".to_owned(),
         };
     }
-    let held = pending && working && herdr_resume.is_none();
+    let held = pending && working;
     let (case, source, passes_needed) = match &verdict {
         Verdict::Exited { source } => (
             Some(OverseerCase::Dead),
@@ -1757,19 +1741,10 @@ fn pass_verdict(
         if verdict == Verdict::Live {
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
-            let reset = (if resume {
-                herdr_resume.as_deref().or(resume_key.as_deref())
-            } else {
-                None
-            })
-            .map(|terminal| resume_at_reset(&key, terminal, pass, out));
-            let awaiting_wake = herdr_resume.is_some()
-                && reset.as_ref().is_some_and(|row| {
-                    !runtime
-                        .fleet
-                        .is_some_and(|fleet| wake::controller_resume_recorded(fleet, row))
-                });
-            if !held && !awaiting_wake {
+            if resume {
+                resume_at_reset(&key, pass, out);
+            }
+            if !held {
                 end_wall(&key, marks_now.as_ref(), pass, out);
             }
             let near_reset = matches!(
@@ -1785,12 +1760,8 @@ fn pass_verdict(
             if let Some(pid) = pane_pid {
                 oom_baseline(&key, pid, pass, out);
             }
-            if let (Some(reads), Some(idle), Some(terminal)) = (
-                &reads,
-                pane.and_then(|pane| pane.idle),
-                resume_key.as_deref(),
-            ) {
-                continue_overseer(&record, terminal, reads, idle, pass, out);
+            if let (Some(reads), Some(idle)) = (&reads, pane.and_then(|pane| pane.idle)) {
+                continue_overseer(&record, reads, idle, pass, out);
             }
         }
         return judged(verdict, Some(key));
@@ -1883,10 +1854,9 @@ fn pass_verdict(
     }
     // The line, with the wall's own words under it, before anything moves.
     let record_field = match case {
-        OverseerCase::Dead if record.held_successor().is_none() => Some(match &record.host {
-            RecordHost::Tmux { server, pane, .. } => format!("{server}:{pane}"),
-            RecordHost::Herdr(_) => record.terminal_key(),
-        }),
+        OverseerCase::Dead if record.held_successor().is_none() => {
+            Some(format!("{}:{}", record.server, record.pane))
+        }
         OverseerCase::Dead | OverseerCase::Walled | OverseerCase::Reserve => None,
     };
     // A new episode counts its own transfers, owes its own alerts and keeps
@@ -1919,8 +1889,8 @@ fn pass_verdict(
     }
     out.events.push(Event::OverseerSession {
         case,
-        pane: record.predecessor_name(),
-        window: terminal_window(&record).to_owned(),
+        pane: record.pane.clone(),
+        window: record.window.clone(),
         passes: passes_needed,
         succession: pass.succession,
         source: source.word().to_owned(),
@@ -1973,104 +1943,19 @@ fn pass_verdict(
     judged(verdict, Some(key))
 }
 
-/// Both recorded hosts feed the same screen and recovery judgement. A
-/// failed proof supplies no replacement screen or proof of retirement.
-fn observe_controller_terminal(
-    record: &Record,
-    pass: &Pass,
-    runtime: &mut ControllerObservation<'_>,
-) -> Result<(Option<Reads>, Option<u32>), String> {
-    match &record.host {
-        RecordHost::Tmux {
-            server,
-            server_start,
-            pane,
-            ..
-        } => {
-            runtime.failure = None;
-            runtime.rows = None;
-            let sockets = agent_runtime::effects::fleet_sockets(
-                pass.fleet.overseer.as_ref().and_then(overseer_socket),
-                pass.server.map(Path::to_path_buf),
-            );
-            match (pass.readers.pane)(&sockets, *server, *server_start, pane) {
-                Reading::Live(PaneState::Running(fields)) => {
-                    let process = (pass.readers.foreground)(
-                        fields.pid,
-                        record.harness,
-                        record.identity.as_ref(),
-                    );
-                    let harness_gone = matches!(process, ProcessReading::ShellsOnly)
-                        && match record.identity.as_ref() {
-                            Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
-                            None => record.harness.is_some(),
-                        };
-                    let (rows, record_failure) = session_rows(record, pass, runtime);
-                    Ok((
-                        Some(Reads {
-                            process,
-                            screen: (pass.readers.capture)(&fields.pane),
-                            rows,
-                            record_failure,
-                            harness_gone,
-                        }),
-                        Some(fields.pid),
-                    ))
-                }
-                Reading::Live(PaneState::Dead(_)) | Reading::Gone => Ok((None, None)),
-                Reading::Unreadable { cause } => Err(cause.to_owned()),
-            }
-        }
-        RecordHost::Herdr(binding) => {
-            let binaries = runtime
-                .engine
-                .map(|engine| engine.harness_binaries.get())
-                .transpose()
-                .map_err(|error| error.key().to_owned())?
-                .unwrap_or_default();
-            let screen = match agent_runtime::effects::observe_herdr_controller(binding, &binaries)
-            {
-                Reading::Live(screen) => screen,
-                Reading::Gone => return Ok((None, None)),
-                Reading::Unreadable { cause } => return Err(cause.to_owned()),
-            };
-            let (rows, record_failure) = session_rows(record, pass, runtime);
-            Ok((
-                Some(Reads {
-                    process: ProcessReading::Harness {
-                        identity: binding.foreground.clone(),
-                    },
-                    screen: Ok(screen),
-                    rows,
-                    record_failure,
-                    harness_gone: false,
-                }),
-                Some(binding.original.pid),
-            ))
-        }
-    }
-}
-
-fn terminal_window(record: &Record) -> &str {
-    match &record.host {
-        RecordHost::Tmux { window, .. } => window,
-        RecordHost::Herdr(_) => "",
-    }
-}
-
 /// The rows the session's verdict reads, and whether they are the
 /// session's own record of a failed turn. A Codex or Copilot session
 /// writes no hook row for a failed turn, so its own record is read first
 /// for one under its bound session home. A last turn with no failure
 /// leaves the hook rows to read, as for Claude and Pi, and so does a record
 /// that could not be read, its cause on the log.
-fn session_rows(
-    record: &Record,
-    pass: &Pass,
-    runtime: &mut ControllerObservation<'_>,
-) -> (Option<Reading<SessionObservation>>, bool) {
-    let mut hook_rows = || hook_session_rows(record, pass, &mut runtime.rows);
-    let cached = &mut runtime.failure;
+fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservation>>, bool) {
+    let hook_rows = || {
+        record
+            .session_rows
+            .as_deref()
+            .map(|path| (pass.readers.rows)(path).map(rows::observe_session))
+    };
     let caller = Caller::of(record);
     let (Some(harness @ (Harness::Codex | Harness::Copilot)), Some(home), Some(cwd), Some(id)) = (
         record.harness,
@@ -2083,18 +1968,9 @@ fn session_rows(
             .as_ref()
             .and_then(|overseer| overseer.session_id.as_deref()),
     ) else {
-        *cached = None;
         return (hook_rows(), false);
     };
-    let home = Path::new(home);
-    let cwd = Path::new(cwd);
-    let failure = match (harness, &record.host) {
-        (Harness::Codex, RecordHost::Herdr(binding)) => {
-            incremental_codex_failure(cached, binding, record.generation, home, cwd, id)
-        }
-        _ => (pass.readers.session_failure)(harness, home, cwd, id),
-    };
-    match failure {
+    match (pass.readers.session_failure)(harness, Path::new(home), Path::new(cwd), id) {
         Reading::Live(Some(failure)) => (
             Some(Reading::Live(rows::observe_session(rows::failure_row(
                 harness, &failure,
@@ -2105,88 +1981,11 @@ fn session_rows(
         Reading::Unreadable { cause } => {
             context::note(
                 "overseer-record-unreadable",
-                &format!(
-                    "pane={} harness={harness} cause={cause}",
-                    record.predecessor_name()
-                ),
+                &format!("pane={} harness={harness} cause={cause}", record.pane),
             );
             (hook_rows(), false)
         }
     }
-}
-
-fn hook_session_rows(
-    record: &Record,
-    pass: &Pass,
-    cached: &mut Option<ControllerRows>,
-) -> Option<Reading<SessionObservation>> {
-    let Some(path) = record.session_rows.as_deref() else {
-        *cached = None;
-        return None;
-    };
-    let read = match &record.host {
-        RecordHost::Tmux { .. } => (pass.readers.rows)(path),
-        RecordHost::Herdr(binding) => {
-            if cached.as_ref().is_none_or(|rows| {
-                rows.binding != *binding
-                    || rows.generation != record.generation
-                    || rows.file != path
-            }) {
-                *cached = Some(ControllerRows {
-                    binding: binding.clone(),
-                    generation: record.generation,
-                    file: path.to_path_buf(),
-                    cursor: rows::RowCursor::default(),
-                });
-            }
-            cached
-                .as_mut()
-                .expect("the bound row cursor is present")
-                .cursor
-                .read(path)
-        }
-    };
-    Some(read.map(rows::observe_session))
-}
-
-fn incremental_codex_failure(
-    cached: &mut Option<ControllerFailure>,
-    binding: &agent_runtime::host::HerdrController,
-    generation: Option<u64>,
-    home: &Path,
-    cwd: &Path,
-    id: &str,
-) -> Reading<Option<agent_runtime::session::Failure>> {
-    if let Some(read) = cached.as_mut().filter(|read| {
-        read.binding == *binding
-            && read.generation == generation
-            && read.home == home
-            && read.cwd == cwd
-            && read.id == id
-    }) {
-        match read.cursor.read(&read.file) {
-            Reading::Gone => {}
-            found @ (Reading::Live(_) | Reading::Unreadable { .. }) => return found,
-        }
-    }
-    *cached = None;
-    let file = match agent_runtime::effects::fixed_id_file(Harness::Codex, home, cwd, id) {
-        Reading::Live(file) => file,
-        Reading::Gone => return Reading::Gone,
-        Reading::Unreadable { cause } => return Reading::Unreadable { cause },
-    };
-    let mut cursor = agent_runtime::session::CodexFailureCursor::default();
-    let result = cursor.read(&file);
-    *cached = Some(ControllerFailure {
-        binding: binding.clone(),
-        generation,
-        home: home.to_owned(),
-        cwd: cwd.to_owned(),
-        id: id.to_owned(),
-        file,
-        cursor,
-    });
-    result
 }
 
 /// Copilot's recorded native home locates its transcript. Codex keeps
@@ -2225,10 +2024,7 @@ fn dead_turn(record: &Record, key: &str, text: &str, pass: &Pass, out: &mut Prod
         row: DEAD_ALERT_ROW,
         state: DEAD_STATE,
         file: DEAD_ALERT_FILE,
-        sent: (
-            "overseer-dead-alerted",
-            format!("pane={}", record.predecessor_name()),
-        ),
+        sent: ("overseer-dead-alerted", format!("pane={}", record.pane)),
     };
     alert_once(&alert, key, text, pass, out);
 }
@@ -2277,8 +2073,8 @@ fn dead_alert_text(record: &Record, source: Source, passes: u32, recovery: bool)
     };
     format!(
         "overseer-dead: the overseer in pane {} (window {}, generation {generation}) has ended, read source={} on passes={passes}. {next} The remedy is under overseer-dead in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
-        terminal_window(record),
+        record.pane,
+        record.window,
         source.word()
     )
 }
@@ -2382,7 +2178,7 @@ fn context_check(
     match context::freshness(r, path, record, pass.now, at_ms, pass.readers) {
         Freshness::Current { .. } => {}
         Freshness::Stale { age } => out.events.push(Event::OverseerContextStale {
-            pane: record.predecessor_name(),
+            pane: record.pane.clone(),
             age,
         }),
         Freshness::Unread { path, cause } => {
@@ -2416,14 +2212,11 @@ fn gap_turn(record: &Record, key: &str, gap: &str, pass: &Pass, out: &mut Produc
     match Word::of_row(prior, gap) {
         Some(Word::Alerted) => {}
         Some(Word::Told) => {
-            match (pass.alert)(
-                GAP_ALERT_FILE,
-                &context::alert_text(&record.predecessor_name(), gap),
-            ) {
+            match (pass.alert)(GAP_ALERT_FILE, &context::alert_text(&record.pane, gap)) {
                 Ok(()) => {
                     context::note(
                         "overseer-context-alerted",
-                        &format!("pane={} gap={gap}", record.predecessor_name()),
+                        &format!("pane={} gap={gap}", record.pane),
                     );
                     out.changes
                         .push(set(context::GAP_ROW, key, Word::Alerted.row(gap)));
@@ -2436,7 +2229,7 @@ fn gap_turn(record: &Record, key: &str, gap: &str, pass: &Pass, out: &mut Produc
         }
         None => {
             out.events.push(Event::OverseerContextUnmeasured {
-                pane: record.predecessor_name(),
+                pane: record.pane.clone(),
                 gap: gap.to_owned(),
             });
             out.changes
@@ -2511,7 +2304,7 @@ fn transfer_settled(
         },
         &format!(
             "pane={} attempt={attempt} retry={} step={step}",
-            record.predecessor_name(),
+            record.pane,
             if retry { "pending" } else { "exhausted" }
         ),
     );
@@ -2611,25 +2404,19 @@ fn transfer(
         OverseerCase::Walled | OverseerCase::Reserve => "overseer-walled",
     };
     let prefix = case_prefix(case);
-    let (cause, exclude_account, successor, auth_notice) = match case {
+    let (cause, exclude_account, successor) = match case {
         OverseerCase::Dead => {
             let Some(successor) = dead_recovery(record, key, pass, out) else {
                 return;
             };
-            (TransferCause::Dead, None, successor, None)
+            (TransferCause::Dead, None, successor)
         }
         OverseerCase::Walled | OverseerCase::Reserve => {
-            let Some((successor, auth_notice)) =
-                walled_recovery(record, case, verdict, key, own, pass, out)
+            let Some(successor) = walled_recovery(record, case, verdict, key, own, pass, out)
             else {
                 return;
             };
-            (
-                TransferCause::Walled,
-                record.account.clone(),
-                successor,
-                auth_notice,
-            )
+            (TransferCause::Walled, record.account.clone(), successor)
         }
     };
     let death = match case {
@@ -2649,16 +2436,12 @@ fn transfer(
         recovery: None,
         death,
     };
-    if request(row, key, prefix, asked, pass, out).is_some()
-        && let Some(text) = auth_notice
-    {
-        notice(record, key, AUTH_STATE, &text, pass, out);
-    }
+    request(row, key, prefix, asked, pass, out);
 }
 
 /// A walled or reserve case's successor from the walk that leaves its
 /// spent account, or `None` where this pass asks nothing, its row and
-/// notices written. The account-move notice follows a reserved transfer.
+/// notices written.
 fn walled_recovery(
     record: &Record,
     case: OverseerCase,
@@ -2667,7 +2450,7 @@ fn walled_recovery(
     own: OwnRoom,
     pass: &Pass,
     out: &mut Produced,
-) -> Option<(Pending, Option<String>)> {
+) -> Option<Pending> {
     let (row, prefix) = ("overseer-walled", case_prefix(case));
     let caller = Caller::of(record);
     let found = match record
@@ -2686,7 +2469,6 @@ fn walled_recovery(
         Found::None(cause) => (None, Some(cause), None),
         Found::Unread(line) => (None, None, Some(line)),
     };
-    let mut auth_notice = None;
     if let (OverseerCase::Walled, Verdict::Walled { kind, text, .. }) = (case, verdict) {
         let ground = stop::Ground {
             own_room: false,
@@ -2703,11 +2485,12 @@ fn walled_recovery(
                     .as_ref()
                     .and_then(|pending| pending.account.as_deref())
                     .unwrap_or("unrecorded");
-                auth_notice = Some(format!(
+                let text = format!(
                     "overseer-auth-wall: the overseer in pane {} can no longer sign in on account {account} ({}). The watch moves it to account {to}. Sign in again on {account}; the remedy is under overseer-walled in the orch skill's references/overseer-session-events.md.\n",
-                    record.predecessor_name(),
+                    record.pane,
                     text.lines().next().unwrap_or_default().trim(),
-                ));
+                );
+                notice(record, key, AUTH_STATE, &text, pass, out);
             }
             // Waiting for the reset is no step of its own: the pending case
             // is walked on each pass and resumed once its account reads
@@ -2736,7 +2519,7 @@ fn walled_recovery(
     if successor.is_none() {
         out.changes.push(set(row, key, format!("{prefix}reported")));
     }
-    successor.map(|pending| (pending, auth_notice))
+    successor
 }
 
 /// A dead controller's successor ([`dead_successor`]), or `None` where
@@ -3041,8 +2824,8 @@ fn walled_pending(
     };
     let text = format!(
         "overseer-walled-pending: the overseer in pane {} (window {}) is at a {} wall on account {account} and the watch found no successor for it: {found}. The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
-        terminal_window(record),
+        record.pane,
+        record.window,
         kind_word(kind)
     );
     notice(record, key, WALLED_STATE, &text, pass, out);
@@ -3086,8 +2869,8 @@ fn own_reset(
             {
                 let text = format!(
                     "overseer-account-unread: the overseer in pane {} (window {}) is walled on account {}, whose reset at {} has passed, and the watch has not read that account since: {cause}. The watch reads it again and walks on each pass; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-                    record.predecessor_name(),
-                    terminal_window(record),
+                    record.pane,
+                    record.window,
                     record.account.as_deref().unwrap_or("unrecorded"),
                     agent_runtime::clock::iso_utc(at),
                 );
@@ -3103,17 +2886,18 @@ fn own_reset(
 /// pass's own reading. The episode's announce instant names the wall, so a
 /// newer failure row on the same wall asks nothing new, and a new wall
 /// with the same reset asks its own.
-fn resume_at_reset(key: &str, terminal: &str, pass: &Pass, out: &mut Produced) -> String {
+fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
     let field = |kind: &str| pass.baseline.get(kind, key).unwrap_or("unknown");
-    let row = format!(
-        "{}|{terminal}|{}|wall:{}",
-        wake::WALL_CAUSE,
-        field(WALL_RESET_ROW),
-        field(WALLED_AT_ROW)
-    );
-    out.changes
-        .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row.clone()));
-    row
+    out.changes.push(set(
+        wake::RESUME_KIND,
+        wake::OVERSEER_TARGET,
+        format!(
+            "{}|{key}|{}|wall:{}",
+            wake::WALL_CAUSE,
+            field(WALL_RESET_ROW),
+            field(WALLED_AT_ROW)
+        ),
+    ));
 }
 
 /// The owner's one notice for a dead case the watch found no successor for
@@ -3121,8 +2905,7 @@ fn resume_at_reset(key: &str, terminal: &str, pass: &Pass, out: &mut Produced) -
 fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut Produced) {
     let text = format!(
         "overseer-dead-pending: the overseer in pane {} (window {}) has stopped and the watch found no successor for it yet: {found}. The watch judges its account and walks again on each pass, and starts it once it finds an eligible successor; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
-        terminal_window(record)
+        record.pane, record.window
     );
     notice(record, key, DEAD_PENDING_STATE, &text, pass, out);
 }
@@ -3132,8 +2915,7 @@ fn dead_pending(record: &Record, key: &str, found: &str, pass: &Pass, out: &mut 
 fn no_successor(record: &Record, key: &str, cause: &str, pass: &Pass, out: &mut Produced) {
     let text = format!(
         "overseer-no-successor: the overseer in pane {} (window {}) has stopped and the watch found no successor for it: {cause}. Replace it as the orch skill's workflows/oversee.md says under Controller start and adoption; the remedy is under Recovery outcomes in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
-        terminal_window(record)
+        record.pane, record.window
     );
     notice(record, key, NO_SUCCESSOR_STATE, &text, pass, out);
 }
@@ -3155,7 +2937,7 @@ fn notice(record: &Record, key: &str, state: &str, text: &str, pass: &Pass, out:
     out.changes.push(set(NOTICE_ROW, key, marked));
     let owed = format!("{key}|{state}|{}", pass.now);
     out.changes.push(set(OWED_ROW, &owed, text.to_owned()));
-    send_notice(&owed, &record.predecessor_name(), state, text, pass, out);
+    send_notice(&owed, &record.pane, state, text, pass, out);
 }
 
 /// Every notice still owed, whichever pane it was owed for and whatever its
@@ -3771,7 +3553,7 @@ fn mark_check(
     }
     if passes == 0 {
         out.events.push(Event::OverseerMark {
-            pane: record.predecessor_name(),
+            pane: record.pane.clone(),
             kind: kind.to_owned(),
             value: marks.value.clone(),
             mark: marks.mark.clone(),
@@ -3798,12 +3580,12 @@ fn mark_check(
             Succession::On if near_reset => format!(
                 "Hold new work. Check the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark headroom. Follow the headroom reset decision under Succession in the orch skill's workflows/oversee.md.",
                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
-                record.predecessor_name(),
+                record.pane,
             ),
             Succession::On => format!(
                 "Hand this session over at the next safe point: write the overseer handoff file, choose the successor with orch-runtime successor --fleet --cwd {} --predecessor {} --mark {kind} (it walks {walks}) and ask orch-runtime op --fleet --effect-exit for request-transfer with cause live, its .result.successor as the successor and its .result.expected as the expected record, which answers the transfer's own outcome.",
                 text(record.raw.get("cwd")).unwrap_or_else(|| "[CHECKOUT]".to_owned()),
-                record.predecessor_name(),
+                record.pane,
             ),
         };
         out.events.push(Event::Tail(sentence));
@@ -3973,7 +3755,6 @@ struct Observation {
     reason = "the observation duty's transfer request goes through `run_transfer` and its wall record through `ops::apply`"
 )]
 fn body<'a>(ctx: Observation) -> Body<'a> {
-    let mut cursors = (None, None);
     Box::new(move |tick: &Tick| {
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
             return Ok(Produced::default());
@@ -4083,9 +3864,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let mut runtime = ControllerObservation::new(&ctx.settings.engine, &ctx.path);
-        (runtime.failure, runtime.rows) = std::mem::take(&mut cursors);
-        let mut produced = runtime.read(
+        let mut produced = observe_with_reset_bound(
             &Pass {
                 fleet: &fleet,
                 readers: &readers,
@@ -4107,7 +3886,6 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             &ctx.slot,
             ctx.settings.controller.reset_wait_secs.get().unwrap_or(0),
         );
-        cursors = (runtime.failure, runtime.rows);
         let mailbox = crate::mailbox::Mailbox::new(reach.mail_program);
         let halted = |lane: &crate::state::Lane| mailbox.lane_halted(lane);
         // Every detached relaunch's outcome, whatever the controller's

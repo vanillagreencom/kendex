@@ -36,7 +36,7 @@ impl Place {
 
 /// A check as its reader saw it: the outcome `switched` or `unavailable`,
 /// with why, the model the launch named and the one read.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Check {
     pub session: String,
     pub outcome: String,
@@ -72,24 +72,18 @@ pub fn expected(file: &Path) -> Result<Value> {
 /// `{server, server_start, pane, generation, launch_line, cwd, session_id}`,
 /// a lane's or an item's `{launch, launched_at}`.
 pub fn launch_of(place: &Place, record: &Value) -> Value {
-    let field = |key: &str| record.get(key).unwrap_or(&Value::Null);
-    match place {
-        Place::Controller => controller_launch(field),
-        Place::Item | Place::Lane(_) => {
-            json!({"launch": field("launch"), "launched_at": field("launched_at")})
-        }
-    }
-}
-
-pub(crate) fn controller_launch<'a>(field: impl Fn(&str) -> &'a Value) -> Value {
-    let herdr = !field(super::HERDR_BINDING).is_null();
+    let keys: &[&str] = match place {
+        Place::Controller => MODEL_LAUNCH_KEYS,
+        Place::Item | Place::Lane(_) => &["launch", "launched_at"],
+    };
     Value::Object(
-        MODEL_LAUNCH_KEYS
-            .iter()
-            .copied()
-            .filter(|key| *key != super::HERDR_BINDING || herdr)
-            .chain(herdr.then_some("runtime"))
-            .map(|key| (key.to_owned(), field(key).clone()))
+        keys.iter()
+            .map(|key| {
+                (
+                    (*key).to_owned(),
+                    record.get(*key).cloned().unwrap_or(Value::Null),
+                )
+            })
             .collect(),
     )
 }
@@ -111,17 +105,6 @@ fn stands(current: &Value, session: &str, identity: &Value, outcome: &str) -> bo
         Some("unavailable") => outcome == "unavailable",
         _ => false,
     }
-}
-
-pub fn controller_check_stands(record: &Value, check: &Check) -> bool {
-    record.get("model_check").is_some_and(|current| {
-        stands(
-            current,
-            &check.session,
-            &launch_of(&Place::Controller, record),
-            &check.outcome,
-        )
-    })
 }
 
 fn written(check: &Check, identity: &Value, at: &str) -> Value {

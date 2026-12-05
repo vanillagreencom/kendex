@@ -1137,11 +1137,16 @@ impl PrivateHerdr {
 #[test]
 #[cfg(unix)]
 fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_interruption() {
-    use serde_json::{Value, json};
-    use std::process::Stdio;
-    if !herdr_available() {
+    use serde_json::Value;
+    let Some(path) = std::env::var_os("PATH") else {
         return;
-    }
+    };
+    let Some(hc) = std::env::split_paths(&path)
+        .map(|dir| dir.join("hc"))
+        .find(|file| file.is_file())
+    else {
+        return;
+    };
     let core = PrivateHerdr::start();
     let root = core.root.path();
     let home = root.join("home");
@@ -1198,7 +1203,6 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
     let read_record = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
     for (config, key) in [
         (None, "hc-entry-missing"),
-        (Some("shell = []\n"), "hc-entry-missing"),
         (Some("shell = ["), "hc-entry-unreadable"),
         (Some("shell = ['/bin/sh']\n"), "hc-entry-ineligible"),
     ] {
@@ -1214,53 +1218,38 @@ fn herdr_controller_adoption_checks_guard_label_identity_and_retries_after_inter
 
     // Interrupt the command after the real core makes the label visible,
     // before the adoption can read it back or write its journal binding.
-    let proxy_path = root.join("adoption-proxy.sock");
-    let adopter_pid = root.join("adoption-pid");
-    let mut proxy = Command::new("python3")
-        .arg("-c")
-        .arg(r#"
-import json, os, pathlib, signal, socket, sys, time
-listener = socket.socket(socket.AF_UNIX)
-listener.bind(sys.argv[1])
-listener.listen()
-while True:
-    client, _ = listener.accept()
-    with client, socket.socket(socket.AF_UNIX) as core:
-        core.connect(sys.argv[2])
-        with client.makefile('rb') as requests, core.makefile('rb') as replies:
-            for request in requests:
-                core.sendall(request)
-                reply = replies.readline()
-                if json.loads(request)['method'] == 'terminal.label' and 'result' in json.loads(reply):
-                    target = pathlib.Path(sys.argv[3])
-                    for _ in range(200):
-                        if target.exists():
-                            os.kill(int(target.read_text()), signal.SIGKILL)
-                            sys.exit(0)
-                        time.sleep(0.01)
-                    sys.exit(1)
-                client.sendall(reply)
-"#)
-        .arg(&proxy_path).arg(core.socket()).arg(&adopter_pid)
-        .spawn().unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while !proxy_path.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let adopter = core
+    let relay = root.join("adoption-relay");
+    std::fs::create_dir(&relay).unwrap();
+    write_executable(
+        &relay.join("hc"),
+        r#"#!/usr/bin/env python3
+import json, os, signal, subprocess, sys
+with subprocess.Popen([os.environ["FIXTURE_HC"], "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
+    try:
+        for line in sys.stdin.buffer:
+            core.stdin.write(line)
+            core.stdin.flush()
+            reply = core.stdout.readline()
+            if json.loads(line)["method"] == "terminal.label" and "result" in json.loads(reply):
+                os.kill(os.getppid(), signal.SIGKILL)
+                break
+            sys.stdout.buffer.write(reply)
+            sys.stdout.buffer.flush()
+    finally:
+        core.terminate()
+"#,
+    );
+    let relay_path =
+        std::env::join_paths(std::iter::once(relay).chain(std::env::split_paths(&path))).unwrap();
+    let interrupted = core
         .command(binary())
-        .env("HC_SOCKET", &proxy_path)
+        .env("PATH", relay_path)
+        .env("FIXTURE_HC", hc)
         .args(adopt)
         .arg("--record")
         .arg(&record)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    std::fs::write(&adopter_pid, adopter.id().to_string()).unwrap();
-    let interrupted = adopter.wait_with_output().unwrap();
-    let _ = proxy.kill();
-    let _ = proxy.wait();
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(
         interrupted.status.signal(),
@@ -1279,20 +1268,7 @@ while True:
     );
     let binding = read_record()["controller"]["herdr"].clone();
     assert_eq!(binding["terminal"]["address"], address);
-    assert_eq!(
-        binding["terminal"]["core"]["socket"],
-        serde_json::json!(core.socket())
-    );
     assert_eq!(binding["original"]["pid"], detail()["pid"]);
-    let mut legacy = read_record();
-    legacy["controller"]["herdr"]["terminal"]["core"]
-        .as_object_mut()
-        .unwrap()
-        .remove("socket");
-    std::fs::write(&record, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let upgraded = core.cli(&adopt, &record);
-    assert_eq!(upgraded["result"]["generation"], 1, "{upgraded}");
-    assert_eq!(read_record()["controller"]["herdr"], binding);
     let status = core.cli(&["controller", "status"], &record);
     assert_eq!(status["result"]["live"], true, "{status}");
 
@@ -1341,16 +1317,11 @@ while True:
         "30",
     ]);
     assert_eq!(other["address"], address);
-    let stored = std::fs::read(&record).unwrap();
-    let mut misrouted = read_record();
-    misrouted["controller"]["herdr"]["terminal"]["core"]["socket"] = json!(second.socket());
-    std::fs::write(&record, serde_json::to_vec(&misrouted).unwrap()).unwrap();
     let wrong_core = deliver(&second, "wrong-core sentinel");
     assert_eq!(
         wrong_core["refusal"]["key"], "hc-core-mismatch",
         "{wrong_core}"
     );
-    std::fs::write(&record, stored).unwrap();
     let neighbour = second.engine(&["get", "--json", &address]);
     assert_eq!(neighbour["labels"]["kendex.launch"], "1");
     assert!(neighbour["pid"].is_number());
@@ -1491,14 +1462,6 @@ fn herdr_controller_stop_reconciles_exact_foreground_without_closing_its_shell()
         &record,
     );
     assert_eq!(adopted["ok"], true, "{adopted}");
-    // A pre-socket binding still follows the caller's transport. The
-    // relay below interrupts that route after its precise process stop.
-    let mut legacy = read();
-    legacy["controller"]["herdr"]["terminal"]["core"]
-        .as_object_mut()
-        .unwrap()
-        .remove("socket");
-    std::fs::write(&record, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let binding = read()["controller"]["herdr"].clone();
     assert_eq!(binding["original"]["pid"], detail["pid"]);
     assert_ne!(binding["original"], binding["foreground"], "{binding}");
@@ -2090,299 +2053,6 @@ fn standalone_claude_program(cwd: &Path, home: &Path, id: &str, body: &str) -> (
 
 #[test]
 #[cfg(unix)]
-fn managed_herdr_keeps_the_guard_in_charge_after_program_and_holder_loss() {
-    use agent_runtime::{Harness, launch::shell_quote, session};
-    use serde_json::{Value, json};
-
-    if !herdr_available() {
-        return;
-    }
-    for loss in ["program", "holder"] {
-        let core = PrivateHerdr::start();
-        let cwd = core.root.path().canonicalize().unwrap();
-        let home = cwd.join("home");
-        std::fs::create_dir(&home).unwrap();
-        plant_login(&home);
-        let guard = core.root.path().join(".local/bin/agent-terminal-shell");
-        let start = cwd.join("guard-start");
-        let recovery = cwd.join("guard-recovery");
-        let recovered_input = cwd.join("recovered-input");
-        let input = cwd.join("original-input");
-        let guard_log = cwd.join("harness-mark");
-        let q = |path: &Path| shell_quote(path.to_str().unwrap());
-        write_executable(
-            &guard,
-            format!(
-                r#"#!/bin/sh
-if [ "${{AGENT_RUNTIME_MANAGED-}}" = 1 ] && [ "$1" = --first-start ] && [ "$2" = -- ]; then
-    printf '%s\n' "$0" "$AGENT_RUNTIME_MANAGED" "$@" > {start}
-    shift 2
-    unset AGENT_RUNTIME_MANAGED
-    exec "$@" 2>>"$HOME/guard-stderr"
-fi
-printf '%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "$#" "$$" > {recovery}
-stty -echo
-if IFS= read -r line; then printf '%s\n' "$line" > {recovered_input}; fi
-exec sleep 60
-"#,
-                start = q(&start),
-                recovery = q(&recovery),
-                recovered_input = q(&recovered_input),
-            ),
-        );
-        core.config(&format!("shell = {}\nnotes = false\n", json!([guard])));
-        core.engine(&["server", "restart", "--json"]);
-
-        let program = cwd.join("claude");
-        let transcripts = home.join("projects").join(session::claude_slug(&cwd));
-        let cwd_json = shell_quote(&json!(cwd).to_string());
-        let pending_line = "accepted delivery with no native answer";
-        let opening_line = "opening managed turn";
-        let resumed_line = "resumed managed turn";
-        write_executable(
-            &program,
-            format!(
-                r#"#!/bin/bash
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --session-id|--resume) id=$2; shift ;;
-    esac
-    shift
-done
-[ -n "$id" ] || exit 51
-mkdir -p {transcripts}
-file={transcripts}/"$id.jsonl"
-if [ ! -f "$file" ]; then
-    printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {cwd_json} > "$file"
-fi
-printf '%s %s\n' "${{AGENT_RUNTIME_MANAGED-unset}}" "${{CLAUDE_CODE_CHILD_SESSION-unset}}" >> {guard_log}
-stty -echo
-printf '❯ \n  ? for shortcuts\n'
-while IFS= read -r line; do
-    case "$line" in
-        {pending}) printf '%s\n' "$line" > {input} ;;
-        {opening}|{resumed})
-            printf '{{"type":"user","message":{{"role":"user","content":"%s"}}}}\n' "$line" >> "$file"
-            printf '%s\n' {answer} >> "$file"
-            printf '❯ \n  ? for shortcuts\n'
-            ;;
-    esac
-done
-"#,
-                transcripts = q(&transcripts),
-                guard_log = q(&guard_log),
-                input = q(&input),
-                pending = shell_quote(pending_line),
-                opening = shell_quote(opening_line),
-                resumed = shell_quote(resumed_line),
-                answer = shell_quote(
-                    r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"turn answered"}]}}"#
-                ),
-            ),
-        );
-        let record = agent_runtime::record::fleet_path(&cwd);
-        let brief = cwd.join("brief.md");
-        let handoff = cwd.join("handoff.md");
-        let request = cwd.join("request.json");
-        let mail = cwd.join("mail");
-        std::fs::write(&record, "{}\n").unwrap();
-        std::fs::write(&handoff, "Start here: generation=0\n").unwrap();
-        write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
-        let read_record =
-            || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
-        let open = |pending: &Value, line, generation| {
-            std::fs::write(&brief, format!("{line}\n")).unwrap();
-            std::fs::write(
-                &request,
-                json!({"controller":pending,"brief_file":brief}).to_string(),
-            )
-            .unwrap();
-            let output = core
-                .command(binary())
-                .env(
-                    "AGENT_RUNTIME_HARNESS_BINARIES",
-                    format!("claude={}", program.display()),
-                )
-                .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
-                .args(["controller", "start", "--effect-exit", "--record"])
-                .arg(&record)
-                .arg("--request")
-                .arg(&request)
-                .arg("--mail-program")
-                .arg(&mail)
-                .arg("--mail-root")
-                .arg(&cwd)
-                .output()
-                .unwrap();
-            let state = read_record();
-            assert!(
-                output.status.success(),
-                "{loss}: {}\n{}\n{state}",
-                String::from_utf8_lossy(&output.stdout),
-                isolation::stderr(&output),
-            );
-            assert_eq!(state["controller"]["generation"], generation, "{state}");
-            state["controller"].clone()
-        };
-        let original = open(
-            &json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff}),
-            opening_line,
-            1,
-        );
-        let saved = &original["herdr"];
-        let address = saved["terminal"]["address"].as_str().unwrap();
-        let detail = || core.engine(&["get", "--json", address]);
-        let opened = detail();
-        assert_eq!(opened["keep"], true, "{opened}");
-        assert_eq!(opened["pid"], saved["original"]["pid"], "{opened}");
-        let argv = opened["argv"].as_array().unwrap();
-        assert_eq!(
-            argv[..4],
-            [
-                json!(guard),
-                json!("--first-start"),
-                json!("--"),
-                json!("/bin/sh")
-            ]
-        );
-        let observed = std::fs::read_to_string(&start).unwrap();
-        let expected = argv
-            .iter()
-            .map(|word| word.as_str().unwrap())
-            .collect::<Vec<_>>();
-        let (entry, call) = expected.split_first().unwrap();
-        assert_eq!(observed, format!("{entry}\n1\n{}\n", call.join("\n")));
-        assert_eq!(
-            std::fs::read_to_string(&guard_log).unwrap(),
-            "unset unset\n"
-        );
-        let id = original["session_id"].as_str().unwrap();
-        let transcript = transcripts.join(format!("{id}.jsonl"));
-        let turns = || session::user_texts_after(Harness::Claude, &transcript, 0).unwrap();
-        assert_eq!(turns(), [opening_line]);
-
-        let wait_for_recovery = || {
-            standalone_wait("the original address has a fresh guard witness", || {
-                let recovered = detail();
-                let pid = recovered["pid"].as_u64()?;
-                if recovered["pid"] == saved["original"]["pid"] {
-                    return None;
-                }
-                let witness = std::fs::read_to_string(&recovery).ok()?;
-                let expected = format!("{}\n1\n0\n{pid}\n", guard.display());
-                (witness == expected).then_some(recovered)
-            })
-        };
-        let deliver = |line| {
-            let output = core
-                .command(binary())
-                .args([
-                    "deliver",
-                    "--controller-generation",
-                    "1",
-                    "--bound-secs",
-                    "5",
-                    "--line",
-                    line,
-                    "--controller-record",
-                ])
-                .arg(&record)
-                .output()
-                .unwrap();
-            serde_json::from_slice::<Value>(&output.stdout)
-                .unwrap_or_else(|error| panic!("{loss}: {error}: {}", isolation::stderr(&output)))
-        };
-        let answer = std::thread::scope(|scope| {
-            let sending = scope.spawn(|| deliver(pending_line));
-            standalone_wait(
-                "the original harness received the accepted delivery",
-                || (std::fs::read_to_string(&input).ok()?.trim() == pending_line).then_some(()),
-            );
-            kill_herdr_fixture_process(&core, saved, loss == "holder");
-            if loss == "holder" {
-                let lost = standalone_wait("the core reports the real holder loss", || {
-                    let observed = detail();
-                    (observed["reason"] == "holder_lost").then_some(observed)
-                });
-                assert!(lost["pid"].is_null(), "{lost}");
-            } else {
-                assert_eq!(wait_for_recovery()["argv"], json!([guard]));
-            }
-            sending.join().unwrap()
-        });
-        assert_eq!(answer["result"]["delivery"], "unconfirmed", "{answer}");
-        assert_eq!(answer["result"]["cause"], "pane-gone", "{answer}");
-        assert_eq!(answer["result"]["turns_before"], 1, "{answer}");
-        assert_eq!(
-            core.cli(&["controller", "status"], &record)["result"]["live"],
-            false
-        );
-        assert_eq!(read_record()["controller"]["herdr"], *saved);
-        let fresh_line = "fresh delivery must not cross the dead binding";
-        let refused = deliver(fresh_line);
-        assert_eq!(
-            refused["refusal"]["key"], "hc-program-mismatch",
-            "{refused}"
-        );
-        assert!(!recovered_input.exists());
-        assert_eq!(turns(), [opening_line]);
-
-        if loss == "holder" {
-            core.engine(&["server", "restart", "--json"]);
-            assert_eq!(wait_for_recovery()["argv"], json!([guard]));
-        }
-        let resume = core.cli(&["controller", "successor", "--resume"], &record);
-        assert_eq!(resume["result"]["successor"]["resume"], id, "{resume}");
-        let next = open(&resume["result"]["successor"], resumed_line, 2);
-        assert_ne!(next["herdr"]["terminal"]["address"], json!(address));
-        assert_eq!(next["session_id"], id);
-        assert_eq!(
-            std::fs::read_to_string(&guard_log).unwrap(),
-            "unset unset\nunset unset\n"
-        );
-        assert_eq!(turns(), [opening_line, resumed_line]);
-        assert!(!recovered_input.exists());
-    }
-}
-
-#[cfg(unix)]
-fn kill_herdr_fixture_process(core: &PrivateHerdr, pane: &serde_json::Value, holder: bool) {
-    use agent_runtime::{process, reading::Reading};
-
-    let original: process::Identity = serde_json::from_value(pane["original"].clone()).unwrap();
-    assert!(matches!(process::still_runs(&original), Reading::Live(_)));
-    let victim = if holder {
-        let status = core.engine(&["server", "status", "--json"]);
-        assert_eq!(
-            status["core"]["id"], pane["terminal"]["core"]["id"],
-            "{status}"
-        );
-        let pid = u32::try_from(status["holder"]["pid"].as_u64().unwrap()).unwrap();
-        let row = process::table()
-            .unwrap()
-            .into_iter()
-            .find(|row| row.pid == original.pid)
-            .unwrap();
-        assert_eq!(row.ppid, pid, "{status}");
-        let Reading::Live(holder) = process::identity(pid) else {
-            panic!("the private terminal's holder must be live: {status}");
-        };
-        holder
-    } else {
-        original
-    };
-    assert!(matches!(process::still_runs(&victim), Reading::Live(_)));
-    assert!(
-        Command::new("kill")
-            .args(["-KILL", &victim.pid.to_string()])
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
-#[test]
-#[cfg(unix)]
 fn standalone_herdr_refuses_a_replaced_foreground_at_the_input_boundary() {
     use agent_runtime::launch::shell_quote;
     use serde_json::json;
@@ -2622,107 +2292,6 @@ fn standalone_herdr_keeps_engine_acceptance_separate_from_the_transcript_after_l
     let screen = String::from_utf8_lossy(&screen.stdout);
     assert!(!screen.contains(line));
     assert!(!screen.contains(fresh_line));
-}
-
-#[test]
-#[cfg(unix)]
-fn standalone_herdr_uses_the_reread_entry_for_launch_and_recovery() {
-    use agent_runtime::launch::shell_quote;
-    use serde_json::{Value, json};
-
-    if !herdr_available() {
-        return;
-    }
-    let core = PrivateHerdr::start();
-    let root = core.root.path();
-    let prepare = |home: &Path| {
-        let entry = home.join(".local/bin/agent-terminal-shell");
-        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
-        let proof = shell_quote(home.join("guard-calls").to_str().unwrap());
-        write_executable(
-            &entry,
-            format!(
-                r#"#!/bin/sh
-printf '%s|%s|%s\n' "$0" "${{AGENT_RUNTIME_MANAGED-unset}}" "${{1-none}}" >> {proof}
-if [ "${{AGENT_RUNTIME_MANAGED-}}" = 1 ] && [ "$1" = --first-start ] && [ "$2" = -- ]; then
-    shift 2
-    unset AGENT_RUNTIME_MANAGED
-    exec "$@"
-fi
-exec sleep 60
-"#,
-            ),
-        );
-        core.config(&format!("shell = {}\nnotes = false\n", json!([entry])));
-        let output = core
-            .command("hc")
-            .env("HOME", home)
-            .args(["server", "restart", "--fresh", "--json"])
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", isolation::stderr(&output));
-        let restarted: Value = serde_json::from_slice(&output.stdout).unwrap();
-        (entry, restarted["core"]["id"].clone())
-    };
-    let (first, core_id) = prepare(root);
-    let cwd = root.canonicalize().unwrap();
-    let home = cwd.join("harness-home");
-    let kill = cwd.join("kill-original");
-    let (program, _) = standalone_claude_program(
-        &cwd,
-        &home,
-        "first",
-        &format!(
-            "while [ ! -f {} ]; do sleep 0.02; done\nkill -KILL \"$$\"",
-            shell_quote(kill.to_str().unwrap()),
-        ),
-    );
-    let record = cwd.join("first.json");
-    let original = standalone_herdr_launch(&core, &cwd, &program, &home, "first", &record);
-    let address = original["terminal"]["address"].as_str().unwrap();
-    let detail = || core.engine(&["get", "--json", address]);
-    assert_eq!(detail()["argv"][0], json!(first));
-    let other_home = root.join("new-core-home");
-    let (second, reread_id) = prepare(&other_home);
-    assert_eq!(reread_id, core_id);
-    assert_eq!(detail()["pid"], original["original"]["pid"]);
-
-    let second_cwd = cwd.join("second");
-    std::fs::create_dir(&second_cwd).unwrap();
-    let (program, _) = standalone_claude_program(&second_cwd, &home, "second", "exec sleep 60");
-    let next = standalone_herdr_launch(
-        &core,
-        &second_cwd,
-        &program,
-        &home,
-        "second",
-        &cwd.join("second.json"),
-    );
-    let next_address = next["terminal"]["address"].as_str().unwrap();
-    let next_detail = core.engine(&["get", "--json", next_address]);
-    assert_eq!(next_detail["argv"][0], json!(second));
-    assert_eq!(next_detail["argv"][1], "--first-start");
-    std::fs::write(kill, "").unwrap();
-    let expected = format!(
-        "{}|1|--first-start\n{}|1|none\n",
-        second.display(),
-        second.display()
-    );
-    standalone_wait(
-        "the same kept terminal uses the new entry without first-start",
-        || {
-            (std::fs::read_to_string(other_home.join("guard-calls")).ok()? == expected)
-                .then_some(())
-        },
-    );
-    let recovered = detail();
-    assert_eq!(recovered["argv"], json!([second]));
-    assert!(recovered["pid"].is_number());
-    assert_ne!(recovered["pid"], original["original"]["pid"]);
-    assert_eq!(
-        std::fs::read_to_string(root.join("guard-calls")).unwrap(),
-        format!("{}|1|--first-start\n", first.display()),
-    );
 }
 
 #[test]

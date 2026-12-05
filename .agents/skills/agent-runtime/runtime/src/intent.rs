@@ -4,7 +4,7 @@
 //! opened, the failure notice an intent makes and why a reconcile closed it,
 //! in the shape the fleet record holds them.
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::controller::TransferCause;
@@ -21,62 +21,6 @@ pub const OWNER_LIVE: &str = "owner-live";
 /// outcome records the observation and its cause and moves no record, as
 /// [`OWNER_LIVE`] does.
 pub const OWNER_UNREAD: &str = "owner-unreadable";
-
-/// Select a journal host without changing the flat tmux wire shape. Once a
-/// record names Herdr, a malformed identity cannot fall back to tmux.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum TerminalHost<T, H> {
-    Tmux(T),
-    Herdr { herdr: H },
-}
-
-impl<'de, T: DeserializeOwned, H: DeserializeOwned> Deserialize<'de> for TerminalHost<T, H> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut fields = Map::<String, Value>::deserialize(deserializer)?;
-        if let Some(herdr) = fields.remove("herdr") {
-            if [
-                "pane",
-                "server",
-                "server_start",
-                "server_process_start",
-                "socket",
-                "idle_shell",
-                "adopted",
-                "asked",
-            ]
-            .iter()
-            .any(|key| fields.contains_key(*key))
-            {
-                return Err(serde::de::Error::custom(
-                    "Herdr identity also names tmux fields",
-                ));
-            }
-            serde_json::from_value(herdr)
-                .map(|herdr| Self::Herdr { herdr })
-                .map_err(serde::de::Error::custom)
-        } else {
-            serde_json::from_value(Value::Object(fields))
-                .map(Self::Tmux)
-                .map_err(serde::de::Error::custom)
-        }
-    }
-}
-
-impl<T, H> TerminalHost<T, H> {
-    pub fn tmux(&self) -> Option<&T> {
-        match self {
-            Self::Tmux(tmux) => Some(tmux),
-            Self::Herdr { .. } => None,
-        }
-    }
-    pub fn herdr(&self) -> Option<&H> {
-        match self {
-            Self::Tmux(_) => None,
-            Self::Herdr { herdr } => Some(herdr),
-        }
-    }
-}
 
 /// A lane's launch identity `{pane, server, server_start, pid, start}`.
 /// `server_start` keys the pane on the tmux server's pid and start where
@@ -216,20 +160,22 @@ impl EffectOp {
     }
 }
 
-/// The runner's own native session file, bound once, before the brief is
-/// pasted or, for a harness that writes it only at its first turn, after:
-/// the effect and every reconcile count that file alone, never a neighbour
-/// in the same home and directory.
+/// What an effect recorded around opening its window:
+/// the server a window is about to open on and the floor its native session
+/// is read above, every field of [`OpenedPane`] but the pane, and then the
+/// pane id the creating `new-window` call printed, written before anything
+/// is typed into it. A reconcile at this phase reads the pane's own receipt
+/// first, else judges the recorded pane; a window neither receipted nor
+/// recorded is never adopted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoundSession {
-    pub session_id: String,
-    pub file: String,
-}
-
-/// Launch facts the opening and every subsequent progress state carry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpeningMeta {
+pub struct Opening {
+    pub server: u64,
+    pub server_start: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_process_start: Option<String>,
+    pub socket: String,
     pub since_ms: u64,
+    /// The last line position in the local Claude lane's rows at launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_rows_at_launch: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,30 +184,6 @@ pub struct OpeningMeta {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub home: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub home_implicit: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hosted_mail_root: Option<String>,
-}
-
-/// The named host, before it has proved that the attempt owns a terminal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Opening {
-    #[serde(flatten)]
-    pub host: TerminalHost<TmuxOpening, HerdrOpening>,
-    #[serde(flatten)]
-    pub meta: OpeningMeta,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TmuxOpening {
-    pub server: u64,
-    pub server_start: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_process_start: Option<String>,
-    pub socket: String,
     /// The pane the effect's own `new-window` created, recorded before the
     /// launch line is typed into it; `None` until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -288,67 +210,58 @@ pub struct TmuxOpening {
     /// `asked` names a window possibly opened, and one without it nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asked: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HerdrOpening {
-    pub core: crate::host::HerdrCore,
-    /// A committed reservation. Its absence proves this opening was never asked.
+    /// The home the runner's native sessions are read under, as its launch
+    /// prepared it: every reconcile reads the runner there, never a home
+    /// resolved again in its own process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asked: Option<HerdrAttempt>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HerdrAttempt {
-    pub token: String,
-    /// The exact local address from a successful RPC, where one answered.
+    pub home: Option<String>,
+    /// The launch named no home: an accountless Claude launch on its
+    /// implicit default config dir, which a resume repeats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_implicit: bool,
+    /// The provider's worktree from the launch reply, when the client opens
+    /// a local window for a hosted lane.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub acknowledged: Option<crate::host::HerdrAddress>,
+    pub hosted_mail_root: Option<String>,
 }
 
 impl Opening {
-    pub fn tmux(&self) -> Option<&TmuxOpening> {
-        self.host.tmux()
-    }
-
-    pub fn into_opened(
-        &self,
-        pane: String,
-        identity: Option<Identity>,
-    ) -> crate::Result<OpenedPane> {
-        let tmux = self
-            .tmux()
-            .ok_or_else(|| crate::Error::refused("controller-phase-on-item", &[]))?;
-        Ok(self.opened(tmux.opened(pane), identity))
-    }
-
-    pub fn opened(
-        &self,
-        host: TerminalHost<TmuxOpened, HerdrOpened>,
-        identity: Option<Identity>,
-    ) -> OpenedPane {
+    /// The [`OpenedPane`] this opening becomes once its window is found: the
+    /// recorded server and floor with the pane, and the
+    /// identity the pane's receipt proved where a reconcile adopted it.
+    pub fn into_opened(&self, pane: String, identity: Option<Identity>) -> OpenedPane {
         OpenedPane {
-            host,
-            meta: self.meta.clone(),
+            pane,
+            server: self.server,
+            server_start: self.server_start,
+            server_process_start: self.server_process_start.clone(),
+            socket: self.socket.clone(),
+            since_ms: self.since_ms,
+            session_rows_at_launch: self.session_rows_at_launch,
+            brief: self.brief.clone(),
+            session_id: self.session_id.clone(),
+            baseline: self.baseline.clone(),
             identity,
+            home: self.home.clone(),
+            home_implicit: self.home_implicit,
+            idle_shell: self.idle_shell.clone(),
+            hosted_mail_root: self.hosted_mail_root.clone(),
         }
     }
 }
 
-/// The exact terminal an attempt owns, and the process it proved there.
+/// The pane an effect opened and the floor its native session is read
+/// above: the data every phase after `window-opened` carries. The server is
+/// named by its socket, pid and start, so a reconcile observes the pane on
+/// the recorded server whatever socket its own `$TMUX` names. Another
+/// server answering on that socket, or no server with the recorded server
+/// process gone, proves the pane gone; only an unanswering socket whose
+/// server process still runs is unobservable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenedPane {
-    #[serde(flatten)]
-    pub host: TerminalHost<TmuxOpened, HerdrOpened>,
-    #[serde(flatten)]
-    pub meta: OpeningMeta,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identity: Option<Identity>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TmuxOpened {
     pub pane: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosted_mail_root: Option<String>,
     pub server: u64,
     pub server_start: u64,
     /// The server process's start as the one identity reader records it,
@@ -357,273 +270,154 @@ pub struct TmuxOpened {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_process_start: Option<String>,
     pub socket: String,
+    /// Milliseconds since the epoch just before the window opened: the
+    /// floor a native session must be created above to be this launch's.
+    pub since_ms: u64,
+    /// The lane rows boundary carried forward from [`Opening`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_rows_at_launch: Option<usize>,
+    /// The handoff a succession holds for the runner, delivered after
+    /// retirement; a launch spells its brief into the command and holds
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    /// The session id the launch fixed on the command line, for a harness
+    /// that takes one: the runner's own native file is then known by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The lead sessions for the runner's cwd that stood before the window
+    /// opened, for a harness whose launch fixes no id: the runner's own
+    /// file is the one lead that appears and is absent here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub baseline: Vec<String>,
+    /// The harness identity this attempt runs under, once read: the
+    /// receipt's pid confirmed live at adoption, or the identity the judge
+    /// read in the pane. It is the one identity every later
+    /// read, publication and retirement of the attempt uses; none selects
+    /// another process in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    /// The home the runner's native sessions are read under, as its launch
+    /// prepared it ([`Opening::home`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    /// The launch named no home ([`Opening::home_implicit`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_implicit: bool,
     /// The session's idle shell the publication closes
-    /// ([`TmuxOpening::idle_shell`]).
+    /// ([`Opening::idle_shell`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_shell: Option<String>,
 }
 
-impl TmuxOpening {
-    pub fn opened(&self, pane: String) -> TerminalHost<TmuxOpened, HerdrOpened> {
-        TerminalHost::Tmux(TmuxOpened {
-            pane,
-            server: self.server,
-            server_start: self.server_start,
-            server_process_start: self.server_process_start.clone(),
-            socket: self.socket.clone(),
-            idle_shell: self.idle_shell.clone(),
-        })
-    }
-}
-
-/// The exact terminal proved by one managed opening's receipt. Its
-/// foreground is read separately by the same readiness judge used for tmux.
+/// The runner's own native session file, bound once, before the brief is
+/// pasted or, for a harness that writes it only at its first turn, after:
+/// the effect and every reconcile count that file alone, never a neighbour
+/// in the same home and directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HerdrOpened {
-    pub terminal: crate::host::HerdrTerminal,
-    pub original: Identity,
+pub struct BoundSession {
+    pub session_id: String,
+    pub file: String,
 }
 
-impl OpenedPane {
-    pub fn tmux(&self) -> Option<&TmuxOpened> {
-        self.host.tmux()
-    }
-}
-
-// Access to the shared launch facts is independent of the terminal payload.
-macro_rules! opening_metadata {
-    ($($type:ty),+) => {$ (
-        impl std::ops::Deref for $type {
-            type Target = OpeningMeta;
-            fn deref(&self) -> &Self::Target { &self.meta }
-        }
-
-        impl std::ops::DerefMut for $type {
-            fn deref_mut(&mut self) -> &mut Self::Target { &mut self.meta }
-        }
-    )+};
-}
-opening_metadata!(Opening, OpenedPane);
-
-/// Progress has one definition. The wire enum differs only in serde's
-/// framing, which keeps the old flat tmux phases and fences Herdr on rollback.
-macro_rules! progress {
-    ($(#[$attr:meta])* $name:ident) => {
-        $(#[$attr])*
-        pub enum $name {
-            /// Written before any window opens and again with the
-            /// pane once one is created. A reconcile here adopts the
-            /// pane the intent's receipt names, fails the recorded pane that never
-            /// registered, or fails `nothing-opened` with neither.
-            Opening {
-                #[serde(flatten)]
-                opening: Opening,
-            },
-            WindowOpened {
-                #[serde(flatten)]
-                opened: OpenedPane,
-            },
-            /// Written before the brief is typed: a reconcile
-            /// that finds it reads the brief as possibly delivered and waits for the
-            /// turn, never pasting again.
-            Delivering {
-                #[serde(flatten)]
-                opened: OpenedPane,
-                /// The user turns the bound file held before the paste.
-                turns_before: u64,
-                /// `None` where the brief is typed before any session is bound
-                /// ([`Harness::session_written_at_first_turn`]): a reconcile binds
-                /// the session that appeared since the window opened and confirms
-                /// the brief as its first turn.
-                ///
-                /// [`Harness::session_written_at_first_turn`]: crate::harness::Harness::session_written_at_first_turn
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                session: Option<BoundSession>,
-                /// The lines the brief holds, as typed.
-                lines: u64,
-            },
-            Delivered {
-                #[serde(flatten)]
-                opened: OpenedPane,
-                /// The user turns the bound file held before the paste.
-                turns_before: u64,
-                session: BoundSession,
-            },
-            IdentityRead {
-                #[serde(flatten)]
-                opened: OpenedPane,
-                pid: u64,
-                start: String,
-            },
-            /// Written before a cloud session's create is asked: a create whose
-            /// answer is lost, the asking process ended included, may have made a
-            /// session nothing here can name, so a reconcile holds the launch
-            /// rather than reading nothing opened. `answer_by` is when the create's
-            /// bound ends: a session it makes may appear until then.
-            CloudCreate {
-                worktree: String,
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                answer_by: Option<String>,
-            },
-            /// Written before a launch asks a preparation whose answer can be lost:
-            /// a hosted provider's `start` and `create` (`step` `host-start` or
-            /// `host-create`, `at` the host; the `wait` after a create included), a
-            /// cloud lane's worktree `create` and branch `push` (`worktree-create`
-            /// at the claim root, `worktree-push` at the worktree). Its effect may
-            /// stand though nothing answered, so a reconcile holds every step until
-            /// a close settles it.
-            Preparing { step: String, at: String },
-        }
-    };
-}
-
-progress!(
-    #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-    #[serde(try_from = "ProgressWire")]
-    Phase
-);
-
-progress!(
-    #[derive(Serialize, Deserialize)]
-    #[serde(remote = "Phase", tag = "phase", rename_all = "kebab-case")]
-    FlatProgress
-);
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum HostPhaseTag {
-    Herdr,
-}
-
-#[derive(Serialize)]
-struct TaggedProgressRef<'a> {
-    phase: HostPhaseTag,
-    #[serde(with = "FlatProgress")]
-    state: &'a Phase,
-}
-
-#[derive(Deserialize)]
-struct TaggedProgress {
-    #[serde(rename = "phase")]
-    _phase: HostPhaseTag,
-    #[serde(with = "FlatProgress")]
-    state: Phase,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ProgressWire {
-    Tagged(TaggedProgress),
-    Flat(#[serde(with = "FlatProgress")] Phase),
-}
-
-impl Serialize for Phase {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.is_herdr() {
-            TaggedProgressRef {
-                phase: HostPhaseTag::Herdr,
-                state: self,
-            }
-            .serialize(serializer)
-        } else {
-            FlatProgress::serialize(self, serializer)
-        }
-    }
-}
-
-impl TryFrom<ProgressWire> for Phase {
-    type Error = &'static str;
-
-    fn try_from(wire: ProgressWire) -> Result<Self, Self::Error> {
-        let (phase, tagged) = match wire {
-            ProgressWire::Tagged(TaggedProgress { state, .. }) => (state, true),
-            ProgressWire::Flat(state) => (state, false),
-        };
-        if phase.is_herdr() != tagged {
-            return Err("the Herdr phase tag and terminal must agree");
-        }
-        Ok(phase)
-    }
-}
-
-pub(crate) enum ControllerPhaseHost {
-    Tmux(std::path::PathBuf),
-    Herdr,
+/// How far an effect got, written into its intent before each wait so a
+/// `reconcile` completes the effect from the recorded step.
+/// A launch reaches `window-opened` and then its outcome; a succession
+/// passes `delivered` (the brief pasted while the predecessor still runs,
+/// with the runner's own session file and its user-turn count before the
+/// paste), retires the predecessor, which a reconcile reads from the
+/// predecessor itself, and reaches `identity-read` (the runner's own
+/// process identity, the last read before publication).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "kebab-case")]
+pub enum Phase {
+    /// Written before any window opens and again with the
+    /// pane once one is created. A reconcile here adopts the
+    /// pane the intent's receipt names, fails the recorded pane that never
+    /// registered, or fails `nothing-opened` with neither.
+    Opening {
+        #[serde(flatten)]
+        opening: Opening,
+    },
+    WindowOpened {
+        #[serde(flatten)]
+        opened: OpenedPane,
+    },
+    /// Written before the brief is typed: a reconcile
+    /// that finds it reads the brief as possibly delivered and waits for the
+    /// turn, never pasting again.
+    Delivering {
+        #[serde(flatten)]
+        opened: OpenedPane,
+        /// The user turns the bound file held before the paste.
+        turns_before: u64,
+        /// `None` where the brief is typed before any session is bound
+        /// ([`Harness::session_written_at_first_turn`]): a reconcile binds
+        /// the session that appeared since the window opened and confirms
+        /// the brief as its first turn.
+        ///
+        /// [`Harness::session_written_at_first_turn`]: crate::harness::Harness::session_written_at_first_turn
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<BoundSession>,
+        /// The lines the brief holds, as typed.
+        lines: u64,
+    },
+    Delivered {
+        #[serde(flatten)]
+        opened: OpenedPane,
+        /// The user turns the bound file held before the paste.
+        turns_before: u64,
+        session: BoundSession,
+    },
+    IdentityRead {
+        #[serde(flatten)]
+        opened: OpenedPane,
+        pid: u64,
+        start: String,
+    },
+    /// Written before a cloud session's create is asked: a create whose
+    /// answer is lost, the asking process ended included, may have made a
+    /// session nothing here can name, so a reconcile holds the launch
+    /// rather than reading nothing opened. `answer_by` is when the create's
+    /// bound ends: a session it makes may appear until then.
+    CloudCreate {
+        worktree: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_by: Option<String>,
+    },
+    /// Written before a launch asks a preparation whose answer can be lost:
+    /// a hosted provider's `start` and `create` (`step` `host-start` or
+    /// `host-create`, `at` the host; the `wait` after a create included), a
+    /// cloud lane's worktree `create` and branch `push` (`worktree-create`
+    /// at the claim root, `worktree-push` at the worktree). Its effect may
+    /// stand though nothing answered, so a reconcile holds every step until
+    /// a close settles it.
+    Preparing { step: String, at: String },
 }
 
 impl Phase {
-    pub fn is_herdr(&self) -> bool {
-        match self {
-            Self::Opening { opening } => opening.host.herdr().is_some(),
-            phase => phase
-                .opened()
-                .is_some_and(|opened| opened.host.herdr().is_some()),
-        }
-    }
-
-    pub(crate) fn controller_host(&self) -> Option<ControllerPhaseHost> {
-        if self.is_herdr() {
-            return Some(ControllerPhaseHost::Herdr);
-        }
-        match self {
-            Self::Opening { opening } => opening
-                .tmux()
-                .map(|tmux| ControllerPhaseHost::Tmux((&tmux.socket).into())),
-            phase => phase
-                .opened()
-                .and_then(OpenedPane::tmux)
-                .map(|tmux| ControllerPhaseHost::Tmux((&tmux.socket).into())),
-        }
-    }
-
+    /// The pane a phase names, or `None` at `opening`, before a window
+    /// exists.
     pub fn opened(&self) -> Option<&OpenedPane> {
         match self {
-            Self::WindowOpened { opened }
-            | Self::Delivering { opened, .. }
-            | Self::Delivered { opened, .. }
-            | Self::IdentityRead { opened, .. } => Some(opened),
-            Self::Opening { .. } | Self::CloudCreate { .. } | Self::Preparing { .. } => None,
+            Phase::WindowOpened { opened }
+            | Phase::Delivering { opened, .. }
+            | Phase::Delivered { opened, .. }
+            | Phase::IdentityRead { opened, .. } => Some(opened),
+            Phase::Opening { .. } | Phase::CloudCreate { .. } | Phase::Preparing { .. } => None,
         }
     }
 
     pub(crate) fn bound_session_id(&self) -> Option<&str> {
         match self {
-            Self::Delivered { session, .. }
-            | Self::Delivering {
+            Phase::Delivered { session, .. }
+            | Phase::Delivering {
                 session: Some(session),
                 ..
             } => Some(&session.session_id),
             _ => self.opened()?.session_id.as_deref(),
         }
     }
-}
-
-/// The exact tmux destination admitted before the intent was committed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TmuxDestination {
-    pub socket: std::path::PathBuf,
-    pub pid: u64,
-    pub start: u64,
-}
-
-/// Both directions require all of their own source and destination data.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "direction", rename_all = "kebab-case")]
-pub enum MixedReach {
-    TmuxToHerdr {
-        predecessor: TmuxDestination,
-        pane: String,
-        worker: Identity,
-        destination: crate::host::HerdrCore,
-    },
-    HerdrToTmux {
-        predecessor: crate::host::HerdrController,
-        destination: TmuxDestination,
-    },
-    HerdrToHerdr {
-        predecessor: crate::host::HerdrController,
-        destination: crate::host::HerdrCore,
-    },
 }
 
 /// The stop evidence for this transfer only. Other effects can set the
@@ -701,20 +495,6 @@ pub struct TmuxTransfer {
 pub enum Obligation {
     TmuxTransfer {
         progress: TmuxTransfer,
-    },
-    /// Both mixed directions carry their original bindings before an effect can run.
-    MixedTransfer {
-        progress: TmuxTransfer,
-        reach: MixedReach,
-    },
-    /// A guarded terminal open possibly sent on the exact recorded core.
-    HerdrOpen {
-        core: crate::host::HerdrCore,
-        attempt: String,
-    },
-    /// The managed terminal and the original program proved by its receipt.
-    HerdrProgram {
-        opened: HerdrOpened,
     },
     /// A process identity (pid and start) the record names or the effect
     /// read.
@@ -886,18 +666,10 @@ pub fn launch_obligations(launch: Option<&LaunchIdentity>) -> Vec<Obligation> {
 }
 
 impl ObligationRecord {
-    pub(crate) fn mixed_reach(&self) -> Option<&MixedReach> {
-        self.standing_obligations().find_map(|entry| match entry {
-            Obligation::MixedTransfer { reach, .. } => Some(reach),
-            _ => None,
-        })
-    }
-
     pub fn tmux_transfer(&self) -> Option<&TmuxTransfer> {
         self.standing_obligations()
             .find_map(|obligation| match obligation {
-                Obligation::TmuxTransfer { progress }
-                | Obligation::MixedTransfer { progress, .. } => Some(progress),
+                Obligation::TmuxTransfer { progress } => Some(progress),
                 _ => None,
             })
     }
@@ -983,12 +755,9 @@ impl ObligationRecord {
                 Obligation::Process(_)
                 | Obligation::Pid { .. }
                 | Obligation::Pane { .. }
-                | Obligation::HerdrOpen { .. }
-                | Obligation::HerdrProgram { .. }
                 | Obligation::HerdrTerminal { .. }
                 | Obligation::PaneUnaddressed { .. } => true,
                 Obligation::TmuxTransfer { .. }
-                | Obligation::MixedTransfer { .. }
                 | Obligation::Window { .. }
                 | Obligation::Receipt
                 | Obligation::JobSidecar { .. }
@@ -1099,38 +868,9 @@ pub struct Intent {
 }
 
 impl Intent {
-    pub fn mixed_reach(&self) -> Option<&MixedReach> {
-        self.obligations.as_ref()?.mixed_reach()
-    }
-
-    pub(crate) fn transfer_launch_host(&self) -> Option<crate::settings::LaunchHost> {
-        use crate::settings::LaunchHost;
-        self.obligations.as_ref()?.tmux_transfer()?;
-        (self.op == EffectOp::RequestTransfer).then(|| match self.mixed_reach() {
-            Some(MixedReach::TmuxToHerdr { .. } | MixedReach::HerdrToHerdr { .. }) => {
-                LaunchHost::Herdr
-            }
-            Some(MixedReach::HerdrToTmux { .. }) | None => LaunchHost::Tmux,
-        })
-    }
-
-    pub(crate) fn transfer_core(&self) -> Option<&crate::host::HerdrCore> {
-        match self.mixed_reach()? {
-            MixedReach::TmuxToHerdr { destination, .. }
-            | MixedReach::HerdrToHerdr { destination, .. } => Some(destination),
-            MixedReach::HerdrToTmux { .. } => None,
-        }
-    }
-
     pub fn transfer_socket(&self) -> Option<&std::path::Path> {
         if self.op != EffectOp::RequestTransfer {
             return None;
-        }
-        if let Some(reach) = self.mixed_reach() {
-            return match reach {
-                MixedReach::TmuxToHerdr { .. } | MixedReach::HerdrToHerdr { .. } => None,
-                MixedReach::HerdrToTmux { destination, .. } => Some(&destination.socket),
-            };
         }
         self.obligations
             .as_ref()
@@ -1138,13 +878,10 @@ impl Intent {
             .socket
             .as_deref()
             .or_else(|| match self.phase.as_ref()? {
-                Phase::Opening { opening } => opening
-                    .tmux()
-                    .map(|tmux| std::path::Path::new(&tmux.socket)),
+                Phase::Opening { opening } => Some(std::path::Path::new(&opening.socket)),
                 phase => phase
                     .opened()
-                    .and_then(OpenedPane::tmux)
-                    .map(|tmux| std::path::Path::new(&tmux.socket)),
+                    .map(|opened| std::path::Path::new(&opened.socket)),
             })
     }
 

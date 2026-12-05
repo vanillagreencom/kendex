@@ -446,27 +446,13 @@ fn apply_request(
     let kind = target_kind(path, request)?;
     let transition = || -> Result<Result<Applied>> {
         let joined = std::cell::Cell::new(false);
-        let applied = journal::commit_with_handoff(path, locking, between, |doc| match kind {
-            Kind::Item => transition_item(doc).map(|report| (report, None)),
+        let applied = journal::commit(path, locking, between, |doc| match kind {
+            Kind::Item => transition_item(doc),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
                 let report = fleet_transition(path, doc, request, env, host)?;
                 joined.set(matches!(report, Report::Joined(_)));
-                let handoff = match (request, &report) {
-                    (Request::RequestTransfer(request), Report::RequestTransfer(transfer))
-                        if matches!(transfer.effect, Effect::Persisted { .. }) =>
-                    {
-                        successor::prepare_recovery_handoff(
-                            path,
-                            request,
-                            transfer,
-                            env,
-                            host.and_then(|host| host.accounts),
-                        )?
-                    }
-                    _ => None,
-                };
-                Ok((report, handoff))
+                Ok(report)
             }
         })
         .map(|report| Applied { kind, report });
@@ -876,12 +862,9 @@ pub fn fleet_transition(
             path, doc, r,
         )?))),
         Request::RequestTransfer(r) => Ok(Report::RequestTransfer(Box::new(
-            controller::request_transfer_routed(path, doc, r, env, |current| {
+            controller::request_transfer_prepared(path, doc, r, env, |current| {
                 let Some(settings) = host().ok().and_then(|host| host.accounts) else {
-                    return Ok::<_, Error>((
-                        std::borrow::Cow::Borrowed(r),
-                        controller::TransferReach::default(),
-                    ));
+                    return Ok::<_, Error>((std::borrow::Cow::Borrowed(r), None));
                 };
                 let mut launch = request.clone();
                 successor::overseer_defaults(&mut launch, path)?;
@@ -893,24 +876,12 @@ pub fn fleet_transition(
                     &mut launch.successor,
                     &settings.launch,
                 )?;
-                let host = settings.engine.launch_host.get()?;
                 let socket = agent_runtime::effects::overseer_socket(current).or_else(|| {
-                    settings
-                        .reach
-                        .as_ref()
-                        .and_then(|reach| reach.socket.clone())
+                    crate::effects::fleet_reach(settings)
+                        .ok()
+                        .and_then(|reach| reach.socket)
                 });
-                let socket =
-                    if socket.is_none() && host == agent_runtime::settings::LaunchHost::Tmux {
-                        crate::effects::fleet_reach(settings)
-                            .ok()
-                            .and_then(|reach| reach.socket)
-                    } else {
-                        socket
-                    };
-                let reach =
-                    controller::TransferReach::resolve(host, socket, current, &settings.engine)?;
-                Ok((std::borrow::Cow::Owned(*launch), reach))
+                Ok((std::borrow::Cow::Owned(*launch), socket))
             })?,
         ))),
         Request::StartController(r) => Ok(Report::StartController(Box::new(

@@ -112,7 +112,6 @@ disallowed-methods = [
     { path = "orch_runtime::state::load", reason = "a state file is read only by the transitions' one read, the inspection, the verification and a watch duty's one snapshot per pass, each site carrying its reason" },
     { path = "agent_runtime::record::store", reason = "the state file is written only through the journal's `commit` and the state verbs' `store::run_write`" },
     { path = "agent_runtime::journal::commit", reason = "a request's transition is committed only by `ops::apply`'s one store write" },
-    { path = "agent_runtime::journal::commit_with_handoff", reason = "a prepared recovery is committed only by the dispatcher’s one store write" },
     { path = "agent_runtime::journal::claim_intent", reason = "an intent's claim is applied only by the dispatcher's `fleet_transition`, inside `ops::apply`'s one store write" },
     { path = "agent_runtime::journal::record_progress", reason = "an intent's progress is applied only by the dispatcher's `fleet_transition`, inside `ops::apply`'s one store write" },
     { path = "agent_runtime::journal::record_outcome", reason = "an intent's outcome is applied only by the dispatcher's `fleet_transition`, inside `ops::apply`'s one store write" },

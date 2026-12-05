@@ -196,19 +196,18 @@ enum HerdrOutcome {
     SocketDirectoryUnsafe,
 }
 
-pub enum HerdrOpened {
-    Live {
-        terminal: host::HerdrTerminal,
-        original: crate::process::Identity,
-    },
-    Ended {
-        cause: &'static str,
-    },
-}
-
 impl HerdrReceipt {
     pub fn for_record(record: &Path, attempt: &str) -> Result<Self> {
-        check_attempt(attempt)?;
+        // Env::round_id produces two decimal values. A stored id must not
+        // let a record select a receipt outside its own directory.
+        let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
+            [time, nonce]
+                .iter()
+                .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if !valid {
+            return Err(crate::Error::refused("receipt-intent-invalid", &[]));
+        }
         let path = std::path::absolute(record)
             .map_err(|e| crate::Error::io("resolve-receipt", record, e))?;
         let dir = path
@@ -216,17 +215,6 @@ impl HerdrReceipt {
             .ok_or_else(|| crate::Error::refused("receipt-path-invalid", &[]))?;
         Ok(Self {
             path: record::receipt_path(dir, attempt),
-            attempt: attempt.to_owned(),
-        })
-    }
-
-    /// The journal already owns the receipt path and its cleanup. The
-    /// reserved token is still what the guard passes to the original.
-    pub(super) fn for_operation(path: &Path, attempt: &str) -> Result<Self> {
-        check_attempt(attempt)?;
-        Ok(Self {
-            path: std::path::absolute(path)
-                .map_err(|e| crate::Error::io("resolve-receipt", path, e))?,
             attempt: attempt.to_owned(),
         })
     }
@@ -264,7 +252,7 @@ impl HerdrReceipt {
         &self,
         core: &host::HerdrCore,
         acknowledged: Option<&host::HerdrTerminal>,
-    ) -> Result<Option<HerdrOpened>> {
+    ) -> Result<Option<(host::HerdrTerminal, crate::process::Identity)>> {
         let Some(bytes) = read_bytes(&self.path)? else {
             return Ok(None);
         };
@@ -282,13 +270,8 @@ impl HerdrReceipt {
         }
         match wire.outcome {
             HerdrOutcome::Opened => {
-                let disposition = terminal.launch_disposition(&self.attempt, wire.pid)?;
-                Ok(Some(match disposition {
-                    host::HerdrLaunchDisposition::Live(original) => {
-                        HerdrOpened::Live { terminal, original }
-                    }
-                    host::HerdrLaunchDisposition::Ended(cause) => HerdrOpened::Ended { cause },
-                }))
+                let original = terminal.launch_identity(&self.attempt)?;
+                Ok(Some((terminal, original)))
             }
             HerdrOutcome::SocketDirectoryUnsafe => {
                 if terminal.socket_directory_refused(&self.attempt, wire.pid)? {
@@ -305,21 +288,6 @@ impl HerdrReceipt {
 
     pub fn remove(&self) {
         remove(&self.path);
-    }
-}
-
-fn check_attempt(attempt: &str) -> Result<()> {
-    // Env::round_id produces two decimal values. Other tokens cannot name
-    // a receipt or be interpolated into a receipt's JSON.
-    let valid = attempt.split_once('-').is_some_and(|(time, nonce)| {
-        [time, nonce]
-            .iter()
-            .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()))
-    });
-    if valid {
-        Ok(())
-    } else {
-        Err(crate::Error::refused("receipt-intent-invalid", &[]))
     }
 }
 

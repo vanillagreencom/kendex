@@ -154,7 +154,6 @@ pub const PREDECESSOR_SESSION_KEYS: &[&str] = &[
 /// The keys the succession compare-and-swap requires equal, less
 /// `session_id` and `pending`, which it judges on their own.
 pub const OVERSEER_COMPARE_KEYS: &[&str] = &[
-    HERDR_BINDING,
     "server",
     "server_start",
     "pane",
@@ -222,6 +221,17 @@ impl Overseer {
                 Err(invalid())
             }
             None => Ok(None),
+        }
+    }
+
+    pub fn require_tmux_actions(&self) -> crate::Result<()> {
+        if self.herdr()?.is_some() {
+            Err(crate::Error::refused(
+                "hc-controller-operation-unsupported",
+                &[],
+            ))
+        } else {
+            Ok(())
         }
     }
 }

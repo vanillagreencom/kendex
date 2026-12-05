@@ -4969,25 +4969,21 @@ mod tests {
         fs::write(&path, fleet_fixture()).unwrap();
         let id = intend(&path, &transfer(expected()));
         let opened = agent_runtime::intent::OpenedPane {
-            host: agent_runtime::intent::TerminalHost::Tmux(agent_runtime::intent::TmuxOpened {
-                pane: "%12".into(),
-                server: 41020,
-                server_start: 1_769_590_000,
-                server_process_start: Some("ticks:7".into()),
-                socket: "/tmp/tmux-1000/default".into(),
-                idle_shell: None,
-            }),
-            meta: agent_runtime::intent::OpeningMeta {
-                since_ms: 1,
-                session_rows_at_launch: None,
-                brief: Some("/h/handoff.md".into()),
-                session_id: Some("0f6e".into()),
-                baseline: Vec::new(),
-                home: None,
-                home_implicit: false,
-                hosted_mail_root: None,
-            },
+            pane: "%12".into(),
+            server: 41020,
+            server_start: 1_769_590_000,
+            server_process_start: Some("ticks:7".into()),
+            socket: "/tmp/tmux-1000/default".into(),
+            since_ms: 1,
+            session_rows_at_launch: None,
+            brief: Some("/h/handoff.md".into()),
+            session_id: Some("0f6e".into()),
+            baseline: Vec::new(),
             identity: None,
+            home: None,
+            home_implicit: false,
+            idle_shell: None,
+            hosted_mail_root: None,
         };
         let session = agent_runtime::intent::BoundSession {
             session_id: "0f6e".into(),

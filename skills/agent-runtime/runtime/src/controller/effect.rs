@@ -25,16 +25,15 @@ use serde_json::{Map, Value, json};
 
 use super::transition::{PreLaunch, RequestTransfer, StartController, overseer_target};
 use super::{Overseer, TransferCause};
-use crate::effects::Runner;
 use crate::effects::prepare::{
     GATE_REFUSED, Inherited, Kept, LaunchHome, LaunchPurpose, Spec, Unready, accountless_kept,
     build_launch, build_runtimes, check_directory, check_program, idle, launch_home,
     pending_observation, read_brief,
 };
 use crate::effects::{
-    Binding, Bootstrap, Claimant, Companion, ControllerRecovered as Recovered, EffectOutcome,
-    Foreground, Identity, Observed, OpenRefusal, Operation, Polled, ProcessRead, Proof, Published,
-    Recorded, Server, SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word,
+    Binding, Bootstrap, Claimant, Companion, EffectOutcome, Foreground, Identity, Observed,
+    OpenRefusal, Operation, Pane, Polled, ProcessRead, Proof, Published, Recorded, Recovered,
+    Server, SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word,
     close_idle_shell, opening_observation, overseer_target_of, read_intent, read_overseer,
 };
 use crate::error::{Error, Result};
@@ -48,7 +47,6 @@ use crate::launch::{
 };
 use crate::observe::{self, WallKind};
 use crate::reading::Reading;
-use crate::settings::LaunchHost;
 use crate::settings::{ControllerSettings, EngineSettings, LaunchSettings};
 use crate::stop::Kind;
 
@@ -207,16 +205,16 @@ fn read_runner(
 /// them for a reconcile.
 fn runner_wire(opened: &OpenedPane, identity: Option<&Identity>) -> LaunchIdentity {
     LaunchIdentity {
-        pane: opened.tmux().map(|tmux| tmux.pane.clone()),
-        server: opened.tmux().map(|tmux| tmux.server),
-        server_start: opened.tmux().map(|tmux| tmux.server_start),
+        pane: Some(opened.pane.clone()),
+        server: Some(opened.server),
+        server_start: Some(opened.server_start),
         pid: identity.map(|i| i.pid as u64),
         start: identity.map(|i| i.start.clone()),
     }
 }
 
 fn held_runner_wire(operation: &Operation, opened: &OpenedPane, runner: Option<&Identity>) -> Wire {
-    let phase = operation.controller_phase();
+    let phase = operation.phase();
     let opened = phase.and_then(Phase::opened).unwrap_or(opened);
     let identity = phase.and_then(recorded_runner);
     Wire {
@@ -225,8 +223,8 @@ fn held_runner_wire(operation: &Operation, opened: &OpenedPane, runner: Option<&
             .and_then(Phase::bound_session_id)
             .map(str::to_owned)
             .or_else(|| opened.session_id.clone()),
-        server_start: opened.tmux().map(|tmux| tmux.server_start),
-        server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+        server_start: Some(opened.server_start),
+        server_socket: Some(opened.socket.clone()),
         ..Wire::default()
     }
 }
@@ -241,7 +239,7 @@ fn abandoned_before_retirement(
     operation: Operation,
     opened: &OpenedPane,
     identity: Option<&Identity>,
-    pane: &Runner,
+    pane: &Pane,
     target: Option<&Target>,
     note: &str,
 ) -> Result<EffectOutcome> {
@@ -259,7 +257,7 @@ fn abandon_runner(
     mut operation: Operation,
     opened: &OpenedPane,
     identity: Option<&Identity>,
-    pane: &Runner,
+    pane: &Pane,
     target: Option<&Target>,
     abort: TransferAbort,
 ) -> Result<EffectOutcome> {
@@ -291,7 +289,7 @@ fn abandoned_noting(
     operation: Operation,
     opened: &OpenedPane,
     runner: &Identity,
-    pane: &Runner,
+    pane: &Pane,
     target: &Target,
     note: &str,
     observation: Value,
@@ -340,7 +338,7 @@ fn successor_exited(
 ) -> Result<EffectOutcome> {
     read_runner(&mut operation, opened, runner)?;
     let mut observation = json!({"cause": cause, "note": "successor-exited"});
-    if let Observed::Present(Runner::Tmux(pane)) = operation.observe_runner(opened)?
+    if let Observed::Present(pane) = operation.observe_pane(opened)?
         && let Ok(token) = operation.standing_pane(pane)
     {
         let close = if operation.transfer().is_some() {
@@ -839,12 +837,7 @@ impl Successor {
     /// directory is never a candidate.
     fn bind_session(&self, operation: &Operation, opened: &OpenedPane) -> Result<Binding> {
         let Some(id) = &opened.session_id else {
-            return operation.controller_appeared_session(
-                self.harness,
-                &self.home,
-                &self.cwd,
-                opened,
-            );
+            return operation.appeared_session(self.harness, &self.home, &self.cwd, opened);
         };
         // A harness that fixes the id names a fresh session's file before it
         // exists. A resumed session's is the file its id finds, which the
@@ -878,7 +871,7 @@ impl Successor {
         if let Some(id) = &opened.session_id {
             return json!({"session_id": id});
         }
-        match operation.controller_appeared_now(self.harness, &self.home, &self.cwd, opened) {
+        match operation.appeared_now(self.harness, &self.home, &self.cwd, opened) {
             Binding::Bound(bound) => json!({"session_id": bound.session_id}),
             Binding::Absent => unread(json!("absent")),
             Binding::Ambiguous(ids) => unread(json!({"ambiguous": ids})),
@@ -952,40 +945,6 @@ fn resolve_predecessor(
     mode: Mode,
     live: bool,
 ) -> Result<std::result::Result<Predecessor, (&'static str, Option<&'static str>)>> {
-    if let Some(binding) = overseer.herdr()? {
-        let retirement = if mode == Mode::Transfer {
-            operation.read_transfer_herdr(&binding)?
-        } else {
-            operation.read_herdr_retirement(&binding)?
-        };
-        return Ok(match retirement {
-            Ok(host::HerdrRetirement::Standing) if mode == Mode::Start => {
-                Err(("overseer-live", None))
-            }
-            Ok(host::HerdrRetirement::Standing) => {
-                match operation.verify_adopted_foreground(&binding) {
-                    Ok(()) => Ok(Predecessor::Identity(binding.foreground)),
-                    Err(error) => Err(("predecessor-unreadable", Some(error.key()))),
-                }
-            }
-            Ok(_) if live => Err(("predecessor-not-live", None)),
-            Ok(disposition) => Ok(Predecessor::Absent {
-                by: disposition.word(),
-            }),
-            Err(cause) => Err(("predecessor-unreadable", Some(cause))),
-        });
-    }
-    if mode == Mode::Transfer
-        && let Some(reading) = operation.read_transfer_tmux()
-    {
-        use crate::effects::DedicatedTmux;
-        match reading {
-            Ok(DedicatedTmux::Standing) => {}
-            Ok(DedicatedTmux::Ended) if live => return Ok(Err(("predecessor-not-live", None))),
-            Ok(DedicatedTmux::Ended) => return Ok(Ok(Predecessor::Absent { by: "pane-dead" })),
-            Err(error) => return Ok(Err(("predecessor-unreadable", Some(error.key())))),
-        }
-    }
     Ok(
         match (mode, crate::effects::predecessor_identity(overseer)) {
             (Mode::Transfer, Some(identity)) if live => match operation.read_process(&identity)? {
@@ -1028,7 +987,7 @@ fn resolve_predecessor(
 struct Waiting<'a> {
     opened: &'a OpenedPane,
     runner: &'a Identity,
-    pane: &'a Runner,
+    pane: &'a Pane,
     target: &'a Target,
     predecessor: &'a Predecessor,
 }
@@ -1109,20 +1068,6 @@ fn read_retirement(
     mode: Mode,
     observation: &mut Value,
 ) -> Result<Retirement> {
-    if let Some(binding) = overseer.herdr()? {
-        let retirement = if mode == Mode::Transfer {
-            operation.read_transfer_herdr(&binding)?
-        } else {
-            operation.read_herdr_retirement(&binding)?
-        };
-        return Ok(match retirement {
-            Ok(host::HerdrRetirement::Standing) => Retirement::Standing,
-            Ok(disposition) => Retirement::Retired {
-                by: disposition.word(),
-            },
-            Err(cause) => Retirement::Unreadable { cause },
-        });
-    }
     let by = match mode {
         Mode::Transfer => "identity",
         Mode::Start => "identity-gone",
@@ -1256,11 +1201,27 @@ fn succeed(
             json!({"retired": false, "note": "target-moved", "cause": "target-moved"}),
         ));
     }
-    if mode == Mode::Transfer && !operation.transfer_stop_binding_matches(&overseer)? {
-        return Ok(operation.hold(json!({
-            "retired": false, "note": "predecessor-binding-changed",
-        })));
-    }
+    // The opener's own session, else the one the predecessor's recorded pane
+    // stands in, read only where neither the request nor the setting names
+    // one.
+    let unnamed = named_session.is_none() && run.engine.settings.tmux_session.is_none();
+    let opener_session = if unnamed {
+        match (run.settings.opener_session)(run.engine.path) {
+            Ok(session) => session,
+            Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
+        }
+    } else {
+        None
+    };
+    let fallback_session = opener_session.or_else(|| {
+        overseer
+            .extra
+            .get("pane")
+            .and_then(Value::as_str)
+            .filter(|_| unnamed)
+            .and_then(|pane| operation.pane_session(pane))
+    });
+
     // --- Preconditions, all before retirement. A failure here is `failed`,
     // the predecessor in control, no waiting runner opened. ---
     // What there is to retire: an identity, or nothing proven to run. An
@@ -1280,50 +1241,22 @@ fn succeed(
     let Some(pending) = overseer.pending.clone() else {
         return Ok(failed_before_retirement(operation, "pending-missing"));
     };
-    let launch_host = match mode {
-        Mode::Transfer if intent.transfer_core().is_some() => LaunchHost::Herdr,
-        Mode::Transfer => LaunchHost::Tmux,
-        Mode::Start => match run.settings.engine.launch_host.get() {
-            Ok(host) => host,
-            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
-        },
+    // The successor's window opens on the fleet server, so the home a pane
+    // there inherits is read before the successor's home is resolved; an
+    // environment that cannot be read refuses, never a guess.
+    let (server, session) = match operation.fleet_server(named_session, fallback_session.as_deref())
+    {
+        Ok(resolved) => resolved,
+        Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
     };
-    let mux = if launch_host == LaunchHost::Tmux {
-        let unnamed = named_session.is_none() && run.engine.settings.tmux_session.is_none();
-        let fallback = if unnamed {
-            match (run.settings.opener_session)(run.engine.path) {
-                Ok(session) => session.or_else(|| {
-                    overseer
-                        .extra
-                        .get("pane")
-                        .and_then(Value::as_str)
-                        .and_then(|pane| operation.pane_session(pane))
-                }),
-                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
-            }
-        } else {
-            None
-        };
-        match operation.fleet_server(named_session, fallback.as_deref()) {
-            Ok(resolved) => Some(resolved),
-            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
-        }
-    } else {
-        None
-    };
-    let served = match (
-        mux.as_ref(),
-        pending.harness.as_deref().and_then(Harness::parse),
-    ) {
-        (Some((server, session)), Some(harness @ (Harness::Claude | Harness::Codex)))
-            if pending.account.is_none() =>
-        {
-            match crate::effects::server_home(server, session, harness) {
+    let served = match pending.harness.as_deref().and_then(Harness::parse) {
+        Some(harness @ (Harness::Claude | Harness::Codex)) if pending.account.is_none() => {
+            match crate::effects::server_home(&server, &session, harness) {
                 Ok(served) => served,
-                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
+                Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
             }
         }
-        _ => None,
+        Some(Harness::Claude | Harness::Codex | Harness::Copilot | Harness::Pi) | None => None,
     };
     let (successor, sign_in_note) = match Successor::from_pending(
         run.settings,
@@ -1421,69 +1354,23 @@ fn succeed(
     // reconcile at `opening` with a dead owner adopts the runner by
     // its receipt, and before retirement that is still an
     // abandon.
-    let opening = match &mux {
-        Some((server, session)) => match operation.controller_opening(
-            server,
-            &floor,
-            brief,
-            Some(&successor.home),
-            successor.cleared,
-        ) {
-            Ok(mut opening) => {
-                if let crate::intent::TerminalHost::Tmux(tmux) = &mut opening.host
-                    && !operation.preserves_destination_shell()
-                {
-                    tmux.idle_shell = idle_shell(&overseer, server, session);
-                }
-                opening
-            }
-            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
-        },
-        None => {
-            let saved = match mode {
-                Mode::Transfer => intent.transfer_core().cloned(),
-                Mode::Start if pending.resume.is_some() => {
-                    overseer.herdr()?.map(|binding| binding.terminal.core)
-                }
-                Mode::Start => None,
-            };
-            let core = match saved.map_or_else(crate::host::HerdrCore::local_guarded, |core| {
-                core.checked_guarded()
-            }) {
-                Ok(core) => core,
-                Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
-            };
-            operation.herdr_opening(
-                core,
-                &floor,
-                brief,
-                Some(&successor.home),
-                successor.cleared,
-            )
-        }
+    let mut opening = match operation.opening(
+        &server,
+        &floor,
+        brief,
+        Some(&successor.home),
+        successor.cleared,
+    ) {
+        Ok(opening) => opening,
+        Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
     };
+    opening.idle_shell = idle_shell(&overseer, &server, &session);
     operation.record_phase(Phase::Opening {
         opening: opening.clone(),
     })?;
-    let opened = match &mux {
-        Some((server, session)) => operation
-            .open_controller_window(server, session, pending.window(), &command, &opening)?
-            .map(|pane| {
-                let host = opening
-                    .tmux()
-                    .expect("the tmux opener records a tmux opening")
-                    .opened(pane.id.clone());
-                (Runner::Tmux(pane), opening.opened(host, None))
-            }),
-        None => operation.open_herdr(&opening, &command)?.map(|opened| {
-            let crate::intent::TerminalHost::Herdr { herdr } = &opened.host else {
-                unreachable!("the guarded opener returns a Herdr terminal");
-            };
-            (Runner::Herdr(herdr.clone()), opened)
-        }),
-    };
-    let (pane, mut opened) = match opened {
-        Ok(opened) => opened,
+    let window = operation.open_window(&server, &session, pending.window(), &command, &opening)?;
+    let pane = match window {
+        Ok(pane) => pane,
         // Refused before the launcher was asked: `arm` failed before the
         // receipt or window was recorded, so nothing stands and the
         // succession fails with the predecessor in control.
@@ -1518,12 +1405,12 @@ fn succeed(
             return Ok(outcome);
         }
     };
-    // The tmux receipt still stands after the launch line was typed.
-    if pane.tmux().is_some() {
-        operation.record_phase(Phase::WindowOpened {
-            opened: opened.clone(),
-        })?;
-    }
+    let mut opened = opening.into_opened(pane.id.clone(), None);
+    // The line is typed: the window-opened phase is recorded before the
+    // wait, the receipt standing until read.
+    operation.record_phase(Phase::WindowOpened {
+        opened: opened.clone(),
+    })?;
     // One bound from the window's opening covers the harness taking its pane
     // and recording its session's start.
     let deadline = operation.verify_deadline()?;
@@ -1613,7 +1500,7 @@ fn succeed(
     let file = PathBuf::from(&session.file);
     let turn = operation.await_delivered_turn(
         successor.harness,
-        (&pane, Some(runner_id)),
+        &pane,
         &file,
         turns_before,
         &read_brief(held)?,
@@ -1752,12 +1639,10 @@ fn succeed(
     // stood there, before that window's close leaves tmux to pick the next
     // one. Focus is presentation: an unread answer or a refused select
     // changes nothing of the hand-over.
-    if let (Some(pane), Some(previous)) = (
-        pane.tmux(),
-        overseer.extra.get("pane").and_then(Value::as_str),
-    ) && host::window_in_front(&pane.server, previous)
+    if let Some(previous) = overseer.extra.get("pane").and_then(Value::as_str)
+        && host::window_in_front(&server, previous)
     {
-        let _ = host::select_window(pane);
+        let _ = host::select_window(&pane);
     }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
@@ -1943,7 +1828,7 @@ fn complete_transfer(
     mut operation: Operation,
     run: &Run,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
     runner: Option<&Identity>,
     phase: &Phase,
     retired: Retired,
@@ -2214,7 +2099,7 @@ fn complete_transfer(
         )?,
         None => operation.await_delivered_turn(
             successor.harness,
-            (pane, runner),
+            pane,
             file,
             turns_before,
             &brief,
@@ -2371,7 +2256,7 @@ enum PasteGate {
 fn ready_to_paste(
     operation: &mut Operation,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
     opened: &mut OpenedPane,
     runner: Option<&Identity>,
     deadline: Instant,
@@ -2411,7 +2296,7 @@ fn ready_to_paste(
                     opened: opened.clone(),
                 })?;
             }
-            match operation.read_runner_screen(pane, successor.harness, &owns, Some(runner))? {
+            match operation.read_pane_screen(pane, successor.harness, &owns, Some(runner))? {
                 Reading::Gone => return Ok(PasteGate::Pane(Polled::Gone)),
                 Reading::Live((
                     Foreground {
@@ -2449,8 +2334,7 @@ fn ready_to_paste(
             noted.insert("fallback".to_owned(), json!(fallback.word()));
         }
     }
-    let polled =
-        operation.await_runner_state(pane, successor.harness, &owns, Some(runner), &idle)?;
+    let polled = operation.await_state(pane, successor.harness, &owns, Some(runner), &idle)?;
     if let Polled::Ready { identity } = polled {
         match successor.read_back(identity.identity().pid) {
             AccountRead::Named => {}
@@ -2481,7 +2365,7 @@ fn ready_to_paste(
 fn start_record(
     operation: &Operation,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
     opened: &OpenedPane,
     deadline: Instant,
 ) -> std::result::Result<Option<String>, Fallback> {
@@ -2501,13 +2385,7 @@ fn start_record(
         }
         Err(_) => return Err(Fallback::StartRecordUnreadable),
     }
-    let file = match pane {
-        Runner::Tmux(pane) => crate::rows::session_file(&dir, pane.server.pid, &pane.id),
-        Runner::Herdr(herdr) => {
-            crate::rows::managed_herdr_session_file(&dir, &herdr.terminal.local_name())
-                .map_err(|_| Fallback::StartRecordUnreadable)?
-        }
-    };
+    let file = crate::rows::session_file(&dir, pane.server.pid, &pane.id);
     let since = opened.since_ms / 1000;
     loop {
         let unreadable = match crate::rows::start_row(&file) {
@@ -2594,7 +2472,7 @@ fn bind_runner_session(
 fn deliver_brief(
     operation: &mut Operation,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
     opened: &OpenedPane,
     brief: &Path,
 ) -> Result<std::result::Result<(u64, BoundSession), Undelivered>> {
@@ -2632,17 +2510,19 @@ fn deliver_brief(
         Err(e) => return Ok(Err(undelivered(e.key(), bound_id(), json!({})))),
     };
     let text = text.trim_end();
-    let delivered = operation.deliver_runner(
-        pane,
-        opened.identity.as_ref(),
-        text,
-        Phase::Delivering {
-            opened: opened.clone(),
-            turns_before,
-            session: bound.clone(),
-            lines: text.lines().count() as u64,
-        },
-    )?;
+    let delivered = match operation.standing_pane(pane.clone()) {
+        Ok(token) => operation.deliver(
+            &token,
+            text,
+            Phase::Delivering {
+                opened: opened.clone(),
+                turns_before,
+                session: bound.clone(),
+                lines: text.lines().count() as u64,
+            },
+        )?,
+        Err(_) => crate::effects::Delivery::Unsent(crate::Error::refused("pane-not-standing", &[])),
+    };
     let stopped = match delivered {
         crate::effects::Delivery::Pasted => None,
         crate::effects::Delivery::Unsent(e) => Some(("brief-unsent", e.key())),
@@ -2690,7 +2570,7 @@ fn deliver_brief(
 fn publish(
     mut operation: Operation,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
     runner: Option<&Identity>,
     opened: &OpenedPane,
     session_id: Option<String>,
@@ -2750,7 +2630,7 @@ fn publish(
         pid: identity.identity().pid as u64,
         start: identity.identity().start.clone(),
     })?;
-    operation.read_receipt_with(pane.tmux().map(|pane| (pane, identity.identity())))?;
+    operation.read_receipt_with(Some((pane, identity.identity())))?;
     // The whole recorded set is consumed. The predecessor's handles the
     // retirement added are discharged first: its identity by this run's
     // read, its window by the close made in this run or now. The runner's
@@ -2763,19 +2643,6 @@ fn publish(
         None => operation.close_overseer_window(retired.overseer)?,
     };
     let window_word = window.word();
-    if operation.mixed()
-        && let WindowClose::Unobservable { cause } = window
-    {
-        return Ok(unconfirmed_after_retirement(
-            operation,
-            opened,
-            Some(identity.identity()),
-            session_id,
-            "predecessor-cleanup-unreadable",
-            by,
-            json!({"cause": cause}),
-        ));
-    }
     let mut watch_job = None;
     if let Some(words) = watch {
         match operation.ensure_watch(&words)?.held() {
@@ -2799,66 +2666,29 @@ fn publish(
     // keeps the session the dead-overseer recovery opens the successor in. A
     // pane that cannot be kept is said on the outcome; it closes with its
     // harness.
-    let kept = pane
-        .tmux()
-        .and_then(|pane| match operation.standing_pane(pane.clone()) {
-            Ok(token) => operation
-                .keep_pane(&token)
-                .err()
-                .map(|e| e.key().to_owned()),
-            Err(_) => Some("pane-not-standing".to_owned()),
-        });
+    let kept = match operation.standing_pane(pane.clone()) {
+        Ok(token) => operation
+            .keep_pane(&token)
+            .err()
+            .map(|e| e.key().to_owned()),
+        Err(_) => Some("pane-not-standing".to_owned()),
+    };
     let observation = json!({
         "retired": true,
         "retired_by": by,
         "predecessor_window": window_word,
         "note": "successor-confirmed",
     });
-    let mut members = serde_json::Map::new();
-    if let Runner::Herdr(herdr) = pane {
-        let binding = host::HerdrController {
-            terminal: herdr.terminal.clone(),
-            original: herdr.original.clone(),
-            foreground: identity.identity().clone(),
-        };
-        if let Err(error) = operation.verify_adopted_foreground(&binding) {
-            return Ok(unconfirmed_after_retirement(
-                operation,
-                opened,
-                Some(identity.identity()),
-                session_id,
-                "successor-unobservable",
-                by,
-                json!({"cause": error.key()}),
-            ));
-        }
-        let dir = crate::settings::roots(&successor.cwd)?
-            .common
-            .join(crate::rows::OVERSEER_DIR);
-        let rows = crate::rows::managed_herdr_session_file(&dir, &binding.terminal.local_name())?;
-        members.insert("session_rows".to_owned(), json!(rows));
-    } else if let Some(pane) = pane.tmux() {
-        members.insert("tmux_session".to_owned(), json!(pane.session));
-    }
-    let shell = opened
-        .tmux()
-        .and_then(|tmux| tmux.idle_shell.as_deref())
-        .filter(|_| kept.is_none());
-    let shell = match shell {
-        Some(_) if operation.preserves_destination_shell() => None,
-        _ => shell,
-    };
     let record = operation.record_path().to_path_buf();
-    match operation.publish_controller(Published::Successor, opened, &identity, observation)? {
+    match operation.publish(Published::Successor, opened, &identity, observation)? {
         Ok(mut outcome) => {
             // The session's idle shell goes only now, the controller
             // published and its pane kept: before, an abandon or the
             // runner's exit would take the session with a window that stood
             // alone. With its pane not kept the shell stands, so the
             // harness's exit leaves the session standing.
-            if let Some(cause) =
-                shell.and_then(|shell| pane.tmux().and_then(|pane| close_idle_shell(pane, shell)))
-            {
+            let shell = opened.idle_shell.as_deref().filter(|_| kept.is_none());
+            if let Some(cause) = shell.and_then(|shell| close_idle_shell(pane, shell)) {
                 outcome.annotate("idle_shell", json!(cause));
             }
             if let Some(cause) = kept {
@@ -2873,15 +2703,12 @@ fn publish(
             Ok(outcome.with_wire(Wire {
                 launch: Some(runner_wire(opened, Some(identity.identity()))),
                 session_id,
-                server_start: opened.tmux().map(|tmux| tmux.server_start),
-                server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
-                window: retired
-                    .overseer
-                    .herdr()?
-                    .and_then(|_| pane.tmux().map(|pane| pane.window.clone())),
+                server_start: Some(opened.server_start),
+                server_socket: Some(opened.socket.clone()),
                 home: Some(successor.home.display().to_string()),
                 watch: watch_job,
-                members,
+                members: Map::from_iter([("tmux_session".to_owned(), json!(pane.session))]),
+                ..Wire::default()
             }))
         }
         Err(mut operation) => {
@@ -2911,15 +2738,11 @@ fn publish(
 /// not read closes no window over it. The word is what the stop found.
 fn stop_runner(
     operation: &mut Operation,
-    pane: &Runner,
+    pane: &Pane,
     target: Option<&Target>,
     identity: Option<&Identity>,
 ) -> Result<&'static str> {
     let owns = |name: &str| target.is_some_and(|t| t.owns(name));
-    let pane = match pane {
-        Runner::Tmux(pane) => pane,
-        Runner::Herdr(herdr) => return operation.stop_managed_runner(herdr, identity, &owns),
-    };
     // The pane's own process, read by exact pane id and acquired as its own
     // obligation before its stop; its token mints from that acquisition.
     let stop_pane_process = |operation: &mut Operation| -> Result<Option<Stop>> {
@@ -2962,16 +2785,6 @@ fn stop_runner(
     };
     match &stop {
         Stop::Stopped { .. } | Stop::AlreadyGone | Stop::IdentityStale => {
-            if operation.mixed()
-                && let Ok(token) = operation.standing_pane(pane.clone())
-            {
-                return Ok(match operation.close_retired_pane(token)? {
-                    WindowClose::Preserved => "gone",
-                    WindowClose::Unobservable { cause } => cause,
-                    WindowClose::Window(host::Close::Unreadable { .. }) => "pane-unreadable",
-                    _ => word,
-                });
-            }
             if operation.transfer().is_some() && !matches!(stop, Stop::Stopped { .. }) {
                 match operation.pane_pid(pane)? {
                     Reading::Live(pid) if identity.is_some_and(|id| id.pid != pid) => {
@@ -3067,35 +2880,35 @@ pub fn stop_controller_effect(run: &Run, intent_id: &str) -> Result<EffectOutcom
     }
 }
 
-/// The read and exact stop for an adopted Herdr controller.
-fn retire_herdr_binding(
-    operation: &mut Operation,
+/// The same terminal observation settles a fresh stop and a reconcile.
+fn retire_adopted(
+    mut operation: Operation,
     binding: &crate::host::HerdrController,
     stop: Option<&dyn Fn(&str) -> bool>,
-) -> Result<std::result::Result<host::HerdrRetirement, String>> {
+) -> Result<EffectOutcome> {
     use crate::host::HerdrRetirement::Standing;
+    let pending = |cause| json!({"stop": "pending", "terminal": "unconfirmed", "cause": cause});
     let disposition = match operation.read_herdr_retirement(binding)? {
         Ok(disposition) => disposition,
-        Err(cause) => return Ok(Err(cause.to_owned())),
+        Err(cause) => return Ok(operation.hold(pending(cause))),
     };
     let disposition = match (disposition, stop) {
         (Standing, Some(owns)) => {
             let stopped = match operation.stop_adopted_foreground(binding, owns)? {
                 Ok(stopped) => stopped,
-                Err(cause) => return Ok(Err(cause.to_owned())),
+                Err(cause) => return Ok(operation.hold(pending(cause))),
             };
-            let cause = match stopped.answer() {
-                Stop::Stopped { .. } | Stop::AlreadyGone => None,
-                Stop::IdentityStale => Some("identity-stale"),
-                Stop::Timeout { .. } => Some("identity-timeout"),
-                Stop::Unreadable { cause, .. } => Some(cause.as_str()),
-            };
-            if let Some(cause) = cause {
-                return Ok(Err(cause.to_owned()));
+            match stopped.answer() {
+                Stop::Stopped { .. } | Stop::AlreadyGone => {}
+                Stop::IdentityStale => return Ok(operation.hold(pending("identity-stale"))),
+                Stop::Timeout { .. } => return Ok(operation.hold(pending("identity-timeout"))),
+                Stop::Unreadable { cause, .. } => {
+                    return Ok(operation.hold(pending(cause.as_str())));
+                }
             }
             match operation.read_herdr_retirement(binding)? {
                 Ok(disposition) => disposition,
-                Err(cause) => return Ok(Err(cause.to_owned())),
+                Err(cause) => return Ok(operation.hold(pending(cause))),
             }
         }
         (disposition, _) => disposition,
@@ -3103,23 +2916,7 @@ fn retire_herdr_binding(
     if operation.standing_process(&binding.foreground).is_some() {
         operation.read_process(&binding.foreground)?;
     }
-    Ok(Ok(disposition))
-}
-
-fn retire_adopted(
-    mut operation: Operation,
-    binding: &crate::host::HerdrController,
-    stop: Option<&dyn Fn(&str) -> bool>,
-) -> Result<EffectOutcome> {
-    let disposition = match retire_herdr_binding(&mut operation, binding, stop)? {
-        Ok(disposition) => disposition,
-        Err(cause) => {
-            return Ok(operation.hold(json!({
-                "stop": "pending", "terminal": "unconfirmed", "cause": cause,
-            })));
-        }
-    };
-    if matches!(disposition, host::HerdrRetirement::Standing) {
+    if matches!(disposition, Standing) {
         return Ok(operation.hold(json!({"stop": "pending", "terminal": disposition.word()})));
     }
     Ok(operation.settle(
@@ -3315,43 +3112,33 @@ fn reconcile_transfer_with_deadline(
     // intent-stale reconciliation. Before any signal it is refused, nothing
     // signalled; after one it retries on its own set alone and settles once
     // every handle is read gone, else it holds with what stands.
-    let binding_changed =
-        mode == Mode::Transfer && !operation.transfer_stop_binding_matches(&overseer)?;
-    if intent.target != overseer_target(generation) || binding_changed {
+    if intent.target != overseer_target(generation) {
         if mode == Mode::Transfer {
             remember_transfer_abort(&mut operation, "target-moved", "target-moved")?;
             if let Some(Phase::Opening { opening }) = &intent.phase {
-                let opened = match operation.recover_controller_opening(opening)? {
+                return match operation.recover_opening(opening)? {
                     Recovered::Adopted { pane, identity, .. } => {
-                        let tmux = opening.tmux().expect("a tmux receipt binds a tmux opening");
-                        opening.opened(tmux.opened(pane.id), Some(identity))
+                        let opened = opening.into_opened(pane.id, Some(identity.clone()));
+                        operation.record_phase(Phase::WindowOpened {
+                            opened: opened.clone(),
+                        })?;
+                        finish_transfer_abort(
+                            operation,
+                            run,
+                            &overseer,
+                            &opened,
+                            Some(&identity),
+                            None,
+                            None,
+                            true,
+                        )
                     }
-                    Recovered::Herdr { opened } => *opened,
                     Recovered::Pending { note, cause } => {
-                        return Ok(operation.hold(opening_observation(
-                            "transfer",
-                            note,
-                            cause.as_deref(),
-                        )));
+                        Ok(operation.hold(opening_observation("transfer", note, cause.as_deref())))
                     }
-                    Recovered::Failed { note, cause } => {
-                        return Ok(operation
-                            .settle(Word::Failed, opening_observation("transfer", note, cause)));
-                    }
+                    Recovered::Failed { note, cause } => Ok(operation
+                        .settle(Word::Failed, opening_observation("transfer", note, cause))),
                 };
-                operation.record_phase(Phase::WindowOpened {
-                    opened: opened.clone(),
-                })?;
-                return finish_transfer_abort(
-                    operation,
-                    run,
-                    &overseer,
-                    &opened,
-                    opened.identity.as_ref(),
-                    None,
-                    None,
-                    true,
-                );
             }
             if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
                 return finish_transfer_abort(
@@ -3376,42 +3163,21 @@ fn reconcile_transfer_with_deadline(
         let observation = unbound_transfer_observation(generation, json!({}));
         return moved_target(operation, run, &overseer, observation);
     }
-    // Unread retirement cannot establish that the predecessor has ended.
+    // Retirement is read, never asserted; a read that fails settles nothing,
+    // a record nothing resolves retires nothing: the runner, where one was
+    // opened, is abandoned below; one stale reading of the recorded pid holds
+    // until the second.
     let mut stale = json!({});
     let retirement = read_retirement(&mut operation, &overseer, mode, &mut stale)?;
     if mode == Mode::Transfer
-        && matches!(
-            retirement,
-            Retirement::Unreadable {
-                cause: "hc-foreground-replaced"
-            }
-        )
+        && let Some(recorded) = operation
+            .transfer()
+            .and_then(|transfer| transfer.predecessor)
+        && crate::effects::predecessor_identity(&overseer).as_ref() != Some(&recorded)
     {
-        remember_transfer_abort(
-            &mut operation,
-            "predecessor-replaced",
-            "hc-foreground-replaced",
-        )?;
-        if let Some(opened) = intent.phase.as_ref().and_then(Phase::opened) {
-            return finish_transfer_abort(
-                operation,
-                run,
-                &overseer,
-                opened,
-                recorded_runner_of(intent).as_ref(),
-                None,
-                None,
-                true,
-            );
-        }
-        if intent.phase.is_none() {
-            return Ok(operation.settle(
-                Word::Failed,
-                json!({"retired": false, "note":"predecessor-replaced"}),
-            ));
-        }
-        // An opening can still own an unanswered host call. Reconcile that
-        // receipt below before letting a later generation bind the terminal.
+        return Ok(operation.hold(json!({
+            "retired": false, "note": "predecessor-binding-changed",
+        })));
     }
     if mode == Mode::Transfer
         && let Some(opened) = intent.phase.as_ref().and_then(Phase::opened)
@@ -3521,26 +3287,18 @@ fn reconcile_transfer_with_deadline(
     let resolved;
     let mut receipted = None;
     let phase: &Phase = match phase {
-        Phase::Opening { opening } => match operation.recover_controller_opening(opening)? {
+        Phase::Opening { opening } => match operation.recover_opening(opening)? {
             Recovered::Adopted {
                 pane,
                 identity,
                 registered,
             } => {
-                let opened = opening.opened(
-                    opening.tmux().unwrap().opened(pane.id.clone()),
-                    Some(identity),
-                );
+                let opened = opening.into_opened(pane.id.clone(), Some(identity));
                 operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;
                 resolved = Phase::WindowOpened { opened };
                 receipted = Some(registered);
-                &resolved
-            }
-            Recovered::Herdr { opened } => {
-                receipted = Some(json!({"herdr": opened.host}));
-                resolved = Phase::WindowOpened { opened: *opened };
                 &resolved
             }
             Recovered::Pending { note, cause } => {
@@ -3660,7 +3418,7 @@ fn judge_resolved(
     let opened = phase
         .opened()
         .expect("a resolved transfer phase names a pane");
-    let observed = operation.observe_runner(opened)?;
+    let observed = operation.observe_pane(opened)?;
     let runner = recorded_runner(phase);
     // The successor the pending names, with its preconditions; what a
     // failure here does with the runner depends on what stands below.
@@ -3817,8 +3575,8 @@ fn judge_resolved(
                 outcome = outcome.with_wire(Wire {
                     launch: Some(runner_wire(opened, runner.as_ref())),
                     session_id: opened.session_id.clone(),
-                    server_start: opened.tmux().map(|tmux| tmux.server_start),
-                    server_socket: opened.tmux().map(|tmux| tmux.socket.clone()),
+                    server_start: Some(opened.server_start),
+                    server_socket: Some(opened.socket.clone()),
                     ..Wire::default()
                 });
             }
@@ -3914,7 +3672,7 @@ fn resume_live_transfer(
             );
         }
     };
-    let observed = operation.observe_runner(opened)?;
+    let observed = operation.observe_pane(opened)?;
     let pane = match observed {
         Observed::Present(pane) => pane,
         Observed::Unobservable { cause } => {
@@ -4199,9 +3957,9 @@ fn transfer_successor_end(
     opened: &OpenedPane,
     runner: &Identity,
 ) -> Result<Option<&'static str>> {
-    let terminal = match operation.observe_runner(opened)? {
+    let terminal = match operation.observe_pane(opened)? {
         Observed::Gone { cause } => Some(cause),
-        Observed::Present(pane) => match operation.runner_pid(&pane)? {
+        Observed::Present(pane) => match operation.pane_pid(&pane)? {
             Reading::Gone => Some("pane-gone"),
             Reading::Unreadable {
                 cause: host::PANE_DEAD,
@@ -4233,7 +3991,7 @@ fn hold_transfer(
 }
 
 enum TransferDecision {
-    Ready(Runner),
+    Ready(Pane),
     Abort(TransferAbort),
     Wait(Value),
 }
@@ -4250,7 +4008,7 @@ fn transfer_turn(
     opened: &OpenedPane,
     runner: Option<&Identity>,
     successor: &Successor,
-    pane: &Runner,
+    pane: &Pane,
 ) -> Result<TransferDecision> {
     Ok(match turn {
         TurnConfirm::Recorded => match runner {
@@ -4297,7 +4055,7 @@ fn transfer_foreground(
     runner: &Identity,
     successor: &Successor,
 ) -> Result<TransferDecision> {
-    let observed = operation.observe_runner(opened)?;
+    let observed = operation.observe_pane(opened)?;
     let ended = |operation: &mut Operation, cause| -> Result<TransferDecision> {
         Ok(match operation.read_transfer_runner(runner)? {
             ProcessRead::Gone => {
@@ -4315,7 +4073,7 @@ fn transfer_foreground(
     };
     let owns = |name: &str| successor.target.owns(name);
     Ok(
-        match operation.read_runner_screen(&pane, successor.harness, &owns, Some(runner))? {
+        match operation.read_pane_screen(&pane, successor.harness, &owns, Some(runner))? {
             Reading::Gone => return ended(operation, "pane-gone"),
             Reading::Unreadable {
                 cause: host::PANE_DEAD,
@@ -4341,26 +4099,8 @@ fn transfer_foreground(
                         (AccountRead::Unread { cause }, state) if !idle(&state) => {
                             TransferDecision::unread(cause)
                         }
-                        _ => {
-                            if let Runner::Herdr(herdr) = &pane {
-                                let binding = host::HerdrController {
-                                    terminal: herdr.terminal.clone(),
-                                    original: herdr.original.clone(),
-                                    foreground: runner.clone(),
-                                };
-                                if let Err(error) = operation.verify_adopted_foreground(&binding) {
-                                    return Ok(TransferDecision::unread(error.key()));
-                                }
-                            }
-                            TransferDecision::Ready(pane)
-                        }
+                        _ => TransferDecision::Ready(pane),
                     }
-                }
-                _ if matches!(operation.read_transfer_runner(runner)?, ProcessRead::Gone) => {
-                    TransferDecision::Abort(TransferAbort::new(
-                        "successor-replaced",
-                        "successor-foreground-mismatch",
-                    ))
                 }
                 _ => TransferDecision::unread("successor-foreground-mismatch"),
             },
@@ -4372,7 +4112,6 @@ fn transfer_binding_current(run: &Run, overseer: &Overseer, id: &Identity) -> Re
     let current = read_overseer(run.engine.path)?;
     Ok(current.generation == overseer.generation
         && crate::effects::predecessor_identity(&current).as_ref() == Some(id)
-        && current.herdr()? == overseer.herdr()?
         && ["pane", "server", "server_start", "server_socket"]
             .into_iter()
             .all(|key| current.extra.get(key) == overseer.extra.get(key)))
@@ -4435,7 +4174,7 @@ fn finish_transfer_abort(
         operation.return_transfer_predecessor(transfer.clone(), "not-signalled")?;
     }
     let mut cleanup = None;
-    let runner_word = match operation.observe_runner(opened)? {
+    let runner_word = match operation.observe_pane(opened)? {
         Observed::Present(pane) => {
             let word = stop_runner(&mut operation, &pane, target, runner)?;
             if !matches!(word, "gone" | "stopped") {
@@ -4481,12 +4220,6 @@ fn finish_transfer_abort(
                 Some(identity) if transfer_binding_current(run, overseer, &identity)? => {
                     match operation.read_process(&identity)? {
                         ProcessRead::Live => {
-                            if let Some(binding) = overseer.herdr()?
-                                && let Err(error) = operation.verify_adopted_foreground(&binding)
-                            {
-                                observation["predecessor"] = json!({"cause": error.key()});
-                                return Ok(operation.hold(observation).with_wire(wire));
-                            }
                             let now = operation.transfer_clock_ms();
                             let grace = u64::try_from(run.engine.close_grace.get()?.as_millis())
                                 .unwrap_or(u64::MAX);

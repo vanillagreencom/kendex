@@ -24,12 +24,10 @@ use serde_json::{Map, Value};
 use agent_runtime::accounts::{self, walk};
 use agent_runtime::clock;
 use agent_runtime::controller::{self, views::MarkKind};
-use agent_runtime::effects::{HerdrOpenedReceipt, HerdrReceipt};
+use agent_runtime::effects::HerdrReceipt;
 use agent_runtime::error::{Error, Result};
 use agent_runtime::harness::{self, Harness};
 use agent_runtime::host::{self, Close, PaneFields};
-#[cfg(test)]
-use agent_runtime::journal;
 use agent_runtime::journal::Env;
 use agent_runtime::launch::{self, LaunchIntent};
 use agent_runtime::observe::{self, ProcessReading, State};
@@ -47,7 +45,7 @@ use agent_runtime::trust;
 const RECORD_VERSION: u64 = 2;
 // scripts/lib/key.sh also reads this declaration. Change it when the
 // controller status command, record shape or identity proof is incompatible.
-const READ_COMPATIBILITY: &str = "4";
+const READ_COMPATIBILITY: &str = "3";
 
 #[derive(Parser)]
 #[command(
@@ -135,7 +133,6 @@ enum Verb {
     /// its own session file; or press one key into a dialog the session
     /// shows. The session is a launch record, or its facts on the line
     /// (`--harness` with the pane, the server and the session).
-    #[command(group(clap::ArgGroup::new("delivery_account_target").args(["harness", "controller_record"])))]
     Deliver {
         #[arg(long, conflicts_with = "harness")]
         record: Option<PathBuf>,
@@ -171,7 +168,7 @@ enum Verb {
         /// The caller read the session's account with room after its reset:
         /// a usage banner on the screen is judged past, every other rung of
         /// the judge kept.
-        #[arg(long, requires = "delivery_account_target")]
+        #[arg(long, requires = "harness")]
         account_room: bool,
         /// The pane holds a transport to a session on another machine whose
         /// harness the caller read running: its foreground is the transport,
@@ -399,7 +396,7 @@ fn session_verb(op: SessionOp) -> Result<serde_json::Value> {
 enum ControllerOp {
     /// The controller walk's choice: the pending a start or transfer request
     /// carries, for a first controller in `--cwd`, or for the successor of
-    /// the recorded controller whose terminal `--predecessor` names, walked as
+    /// the recorded controller whose pane `--predecessor` names, walked as
     /// its `--mark` decides; `--recover` replays its own launch. `--stop`
     /// answers Jarvis's stop decision instead: the action, the episode that
     /// stands, and the successor a move takes or the reset a wait waits for.
@@ -410,7 +407,6 @@ enum ControllerOp {
         /// record's.
         #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
         cwd: Option<PathBuf>,
-        /// The recorded tmux pane or the Herdr core/local-terminal pair.
         #[arg(long)]
         predecessor: Option<String>,
         #[arg(long, requires = "predecessor", conflicts_with = "recover", value_parser = mark_kind)]
@@ -505,13 +501,11 @@ enum ControllerOp {
         reach: ReachArgs,
     },
     /// The recorded controller, whether it still runs, the open controller
-    /// intents. Name your tmux pane or Herdr terminal to check the binding.
+    /// intents and, with `--server`, how the record stands to the caller's
+    /// own pane: `binding`, `native_match` and `model_launch`.
     Status {
         #[arg(long)]
         record: PathBuf,
-        /// The caller's Herdr core and local terminal address.
-        #[arg(long, conflicts_with_all = ["server", "pane", "socket", "harness", "home", "session"])]
-        herdr_terminal: Option<String>,
         /// The caller's tmux server pid.
         #[arg(long, requires = "pane")]
         server: Option<String>,
@@ -696,46 +690,52 @@ struct ReachArgs {
 }
 
 impl ReachArgs {
+    fn for_transfer(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
+        let saved = record::read_document(path)?
+            .map(|doc| {
+                agent_runtime::journal::intents_matching(
+                    path,
+                    &doc,
+                    agent_runtime::intent::Intent::open,
+                )
+            })
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|intent| intent.transfer_socket().map(Path::to_path_buf));
+        Self {
+            socket: saved.or(self.socket),
+            ..self
+        }
+        .named(path, allow_herdr)
+    }
+
     /// The reach the caller named for the record at `path`, refused before
     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
     /// `tmux-server-unnamed` where neither the call nor the record names a
     /// server.
-    fn named(
-        self,
-        path: &Path,
-        opening: Option<(
-            agent_runtime::intent::EffectOp,
-            &agent_runtime::settings::Judged<agent_runtime::settings::LaunchHost>,
-        )>,
-    ) -> Result<agent_runtime::effects::Reach> {
-        use agent_runtime::effects::{ControllerReach, fleet_view};
-        use agent_runtime::settings::LaunchHost;
+    fn named(self, path: &Path, allow_herdr: bool) -> Result<agent_runtime::effects::Reach> {
         let missing = |field: &str| Error::refused("mailbox-unnamed", &[("field", field)]);
         let mail_program = self.mail_program.ok_or_else(|| missing("mail_program"))?;
         let mail_root = self.mail_root.ok_or_else(|| missing("mail_root"))?;
-        let reach = match fleet_view(path) {
-            Ok(view) => view.controller_reach()?,
-            Err(Error::RecordMissing { .. }) => ControllerReach::default(),
-            Err(error) => return Err(error),
-        };
-        let socket = match reach
-            .transfer_socket()
-            .map(Path::to_path_buf)
-            .or(self.socket)
-        {
+        let socket = match self.socket {
             Some(socket) => Some(socket),
             None => {
-                let (host, socket) = match opening {
-                    Some((op, preference)) => (
-                        Some(reach.launch_host(op, preference)?),
-                        reach.request_socket(op),
+                let controller = record::read_document(path)?
+                    .map(|doc| {
+                        record::field::<controller::Overseer>(path, &doc, controller::MEMBER)
+                    })
+                    .transpose()?
+                    .flatten();
+                match controller {
+                    Some(overseer) if allow_herdr && overseer.herdr()?.is_some() => None,
+                    controller => Some(
+                        controller
+                            .as_ref()
+                            .and_then(agent_runtime::effects::overseer_socket)
+                            .ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))?,
                     ),
-                    None => (reach.current_host(), reach.current_socket()),
-                };
-                if socket.is_none() && host != Some(LaunchHost::Herdr) {
-                    return Err(Error::refused("tmux-server-unnamed", &[]));
                 }
-                socket.map(Path::to_path_buf)
             }
         };
         Ok(agent_runtime::effects::Reach {
@@ -1858,14 +1858,7 @@ fn finish_herdr_launch(
     let deadline = Instant::now() + host::HERDR_READ_TIMEOUT;
     let (terminal, original) = loop {
         match receipt.read_opened(core, acknowledged) {
-            Ok(Some(HerdrOpenedReceipt::Live { terminal, original })) => {
-                break (terminal, original);
-            }
-            Ok(Some(HerdrOpenedReceipt::Ended { cause })) => {
-                settle_herdr_launch(path, core, attempt, revision, None)?;
-                receipt.remove();
-                return Err(Error::refused(cause, &[]));
-            }
+            Ok(Some(opened)) => break opened,
             Ok(None) => {}
             Err(error) if error.key() == agent_runtime::confine::HERDR_SOCKET_DIRECTORY_UNSAFE => {
                 settle_herdr_launch(path, core, attempt, revision, None)?;
@@ -2146,7 +2139,6 @@ fn judge_herdr(
     terminal: &host::HerdrTerminal,
     original: &Identity,
     recorded: Option<&Identity>,
-    account_room: Option<bool>,
 ) -> Judged {
     use host::HerdrProgram as Program;
     let unavailable = |pane, program, cause: &str| Judged {
@@ -2206,7 +2198,7 @@ fn judge_herdr(
             command,
         }),
         herdr_program: Some(Program::Live),
-        state: observe::judge(&screen, harness, &reading, account_room),
+        state: observe::judge(&screen, harness, &reading, None),
         screen_tail: observe::screen_tail(&screen),
         reading: Some(reading),
     }
@@ -2228,7 +2220,6 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
             terminal,
             original,
             rec.fields.harness_process.as_ref(),
-            None,
         ),
     };
     let fields = match judged.pane {
@@ -2406,7 +2397,6 @@ fn controller_session(
     generation: u64,
     expected: Option<(&host::HerdrController, &str)>,
     expected_lookup: Option<&controller::NativeLookup>,
-    account_room: bool,
 ) -> Result<(Session, Judged)> {
     let (controller, binding) = delivery_controller(path, generation)?;
     if expected.is_some_and(|(wanted, id)| {
@@ -2423,11 +2413,6 @@ fn controller_session(
     }
     let word = |field| controller.extra.get(field).and_then(Value::as_str);
     let harness = Harness::named(word("harness").unwrap_or_default())?;
-    if account_room
-        && (harness != Harness::Claude || expected.is_none() || expected_lookup.is_none())
-    {
-        return Err(Error::refused("hc-account-room-unbound", &[]));
-    }
     let file = lookup.map_or(SessionFile::Unbound, SessionFile::ById);
     let judged = judge_herdr(
         harness,
@@ -2435,7 +2420,6 @@ fn controller_session(
         &binding.terminal,
         &binding.original,
         Some(&binding.foreground),
-        account_room.then_some(true),
     );
     Ok((
         Session {
@@ -2514,6 +2498,43 @@ enum DeliveryInput<'a> {
     Paste(&'a str),
     Match(&'a str),
     Digest(u32),
+}
+
+fn paste_was_unsent(error: &Error) -> bool {
+    if matches!(
+        error.key(),
+        "paste-unsent"
+            | "hc-input-blocked"
+            | "hc-input-unsent"
+            | "hc-program-mismatch"
+            | "hc-foreground-mismatch"
+            | "hc-adoption-label-missing"
+            | "hc-adoption-binding-moved"
+            | "hc-adoption-binding-missing"
+            | "hc-core-mismatch"
+            | "hc-address-mismatch"
+            | "hc-terminal-not-found"
+            | "hc-entry-missing"
+            | "hc-entry-unreadable"
+            | "hc-entry-ineligible"
+            | "hc-config-origin-unreadable"
+    ) {
+        return true;
+    }
+    // A tmux command can fail in its after-paste hook even after writing
+    // the text. Only failure to start or connect proves the paste unsent.
+    matches!(
+        error,
+        Error::NotStarted {
+            program: "tmux",
+            operation: "paste-buffer",
+            ..
+        }
+    ) || matches!(
+        error,
+        Error::Refused { key: "tmux-server-absent", fields }
+            if fields.iter().any(|(name, value)| name == "operation" && value == "paste-buffer")
+    )
 }
 
 struct PendingTranscript<'a> {
@@ -2701,7 +2722,7 @@ fn deliver(
         turns_before: before,
     };
     if let Err(error) = pasted {
-        if host::paste_was_unsent(&error) {
+        if paste_was_unsent(&error) {
             if error.key() == "paste-unsent" {
                 return Err(error);
             }
@@ -3337,7 +3358,6 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     controller_generation.expect("clap requires a generation"),
                     expected.as_ref().zip(session_id.as_deref()),
                     lookup.as_ref(),
-                    account_room,
                 )?
             } else {
                 match (record_path, harness) {
@@ -3956,13 +3976,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(
-                &record,
-                Some((
-                    agent_runtime::intent::EffectOp::StartController,
-                    &loaded.engine.launch_host,
-                )),
-            )?;
+            let reach = reach.named(&record, false)?;
             let r = Request::StartController(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3974,7 +3988,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, None)?;
+            let reach = reach.for_transfer(&record, false)?;
             let r = Request::RequestTransfer(Box::new(request_file(&request)?));
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -3985,7 +3999,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             effect_exit,
             reach,
         } => {
-            let reach = reach.named(&record, None)?;
+            let reach = reach.named(&record, true)?;
             let r = Request::StopController(controller::transition::StopController {});
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
@@ -4031,7 +4045,6 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
         }
         ControllerOp::Status {
             record,
-            herdr_terminal,
             server,
             socket,
             pane,
@@ -4049,21 +4062,14 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                     home: &home,
                     session: &session,
                 });
-            let status = match herdr_terminal {
-                Some(terminal) => controller::status::status_herdr(
-                    &record,
-                    &loaded.engine,
-                    &host::HerdrTerminal::named(&terminal)?,
-                )?,
-                None => controller::status::status(&record, &loaded.engine, caller.as_ref())?,
-            };
+            let status = controller::status::status(&record, &loaded.engine, caller.as_ref())?;
             serde_json::to_value(status).map_err(|source| Error::Json {
                 path: record.clone(),
                 source,
             })
         }
         ControllerOp::Reconcile { record, reach } => {
-            let reach = reach.named(&record, None)?;
+            let reach = reach.for_transfer(&record, true)?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let reconciled = controller::run::reconcile(&run)?;
@@ -4089,7 +4095,6 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                     amend: &|text| Ok(text.to_owned()),
                 },
                 &env,
-                record::Locking::FLOCK,
             )?;
             serde_json::to_value(written).map_err(|source| Error::Json {
                 path: record.clone(),
@@ -4163,7 +4168,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             intent,
             reach,
         } => {
-            let reach = reach.named(&record, None)?;
+            let reach = reach.named(&record, true)?;
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             let recorded = controller::run::run_job(&run, &intent)?;
@@ -4235,52 +4240,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_saved_herdr_opening_keeps_its_reach_when_new_launches_switch_to_tmux() {
-        use serde_json::json;
-
-        let dir = tempfile::tempdir().unwrap();
-        let fleet = record::fleet_path(dir.path());
-        let opener = || ReachArgs {
-            mail_program: Some(dir.path().join("lane-mail")),
-            mail_root: Some(dir.path().to_path_buf()),
-            notice_to: agent_runtime::effects::NoticeAudience::Owner,
-            socket: None,
-        };
-        let mut intent = journal::new_intent(
-            agent_runtime::intent::EffectOp::StartController,
-            &controller::transition::overseer_target(0),
-            &Env::system().unwrap(),
-        )
-        .unwrap();
-        intent.phase = Some(
-            serde_json::from_value(json!({
-                "phase": "opening",
-                "since_ms": 3,
-                "herdr": {"core": {"id": "saved-core"}, "asked": {"token": "123-4"}},
-            }))
-            .unwrap(),
-        );
-        std::fs::write(&fleet, json!({"intents": [intent]}).to_string()).unwrap();
-        let reach = opener().named(&fleet, None).unwrap();
-        assert_eq!(reach.mail_root, dir.path());
-        assert!(reach.socket.is_none());
-
-        intent.outcome = Outcome::Failed;
-        std::fs::write(&fleet, json!({"intents": [intent]}).to_string()).unwrap();
-        assert_eq!(
-            opener().named(&fleet, None).unwrap_err().key(),
-            "tmux-server-unnamed"
-        );
-
-        let mut row = serde_json::to_value(&intent).unwrap();
-        row["phase"]["herdr"] = Value::Null;
-        std::fs::write(&fleet, json!({"intents": [row]}).to_string()).unwrap();
-        assert!(
-            matches!(opener().named(&fleet, None), Err(Error::RecordShape { field, .. }) if field == "intents")
-        );
-    }
 
     #[test]
     fn a_first_delivery_follows_the_id_to_the_transcript_its_writer_creates() {

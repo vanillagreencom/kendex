@@ -827,17 +827,14 @@ fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str) {
 /// reconcile can re-observe it, and written on the observation. The server
 /// start travels with the pane, so the lane's pane key carries it.
 fn with_pane(opened: &OpenedPane, outcome: EffectOutcome) -> EffectOutcome {
-    let Some(tmux) = opened.tmux() else {
-        return outcome;
-    };
     let mut outcome = outcome;
-    outcome.annotate("pane", json!(tmux.pane));
-    outcome.annotate("server", json!(tmux.server));
+    outcome.annotate("pane", json!(opened.pane));
+    outcome.annotate("server", json!(opened.server));
     outcome.with_wire(Wire {
         launch: Some(LaunchIdentity {
-            pane: Some(tmux.pane.clone()),
-            server: Some(tmux.server),
-            server_start: Some(tmux.server_start),
+            pane: Some(opened.pane.clone()),
+            server: Some(opened.server),
+            server_start: Some(opened.server_start),
             pid: None,
             start: None,
         }),
@@ -1127,7 +1124,7 @@ fn open_and_confirm(
             return Ok(outcome);
         }
     };
-    let mut opened = opening.into_opened(pane.id.clone(), None)?;
+    let mut opened = opening.into_opened(pane.id.clone(), None);
     // The window exists and the line is typed: the window-opened phase is
     // recorded before the wait, the receipt standing until it is read.
     operation.record_phase(Phase::WindowOpened {
@@ -2597,12 +2594,9 @@ fn launch_outcome(
     opened: &OpenedPane,
     polled: Polled,
 ) -> Result<EffectOutcome> {
-    let tmux = opened
-        .tmux()
-        .ok_or_else(|| refused("controller-phase-on-item", &[]))?;
     Ok(match polled {
         Polled::Ready { identity } => {
-            let mut observation = json!({"pane": tmux.pane, "server": tmux.server});
+            let mut observation = json!({"pane": opened.pane, "server": opened.server});
             // The id the launch fixed, else the one lead session that
             // appeared for the cwd since the window opened, under the
             // account home or the harness's default home. Zero or several
@@ -2681,9 +2675,9 @@ fn launch_outcome(
             match operation.publish(Published::Target, opened, &identity, observation.clone())? {
                 Ok(outcome) => outcome.with_wire(Wire {
                     launch: Some(LaunchIdentity {
-                        pane: Some(tmux.pane.clone()),
-                        server: Some(tmux.server),
-                        server_start: Some(tmux.server_start),
+                        pane: Some(opened.pane.clone()),
+                        server: Some(opened.server),
+                        server_start: Some(opened.server_start),
                         pid: Some(wire_identity.pid as u64),
                         start: Some(wire_identity.start.clone()),
                     }),
@@ -2814,14 +2808,13 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
                 "at": at,
             })));
         }
-        phase if phase.is_herdr() => return Err(refused("controller-phase-on-item", &[])),
         Phase::Opening { opening } => match operation.recover_opening(opening)? {
             Recovered::Adopted {
                 pane,
                 identity,
                 registered,
             } => {
-                let opened = opening.into_opened(pane.id.clone(), Some(identity))?;
+                let opened = opening.into_opened(pane.id.clone(), Some(identity));
                 operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;

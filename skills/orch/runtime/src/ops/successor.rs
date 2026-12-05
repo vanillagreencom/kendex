@@ -7,9 +7,8 @@ use std::path::Path;
 
 use agent_runtime::clock::{epoch_secs, iso_utc};
 use agent_runtime::controller::Overseer;
-use agent_runtime::controller::handoff::{self, Opener};
 use agent_runtime::controller::successor::{self as choice, Choosing, Ground, HeadroomReset};
-use agent_runtime::controller::transition::{OverseerExpected, RequestTransfer, TransferRequested};
+use agent_runtime::controller::transition::OverseerExpected;
 use agent_runtime::controller::views::{MarkKind, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::settings::{AccountSettings, Judged};
@@ -226,7 +225,7 @@ pub fn successor(
     if mark == Some(MarkKind::Headroom)
         && let Some(standing) = fleet.as_ref().and_then(|fleet| fleet.overseer.as_ref())
         && let Some(record) = Record::read(Some(standing))
-        && Some(record.predecessor_name().as_str()) == predecessor
+        && Some(record.pane.as_str()) == predecessor
         && record.harness == Some(Harness::Claude)
         && serde_json::to_value(record.expected()).ok().as_ref() == Some(&reply["expected"])
         && let Some(reading) = reset_context(settings, &record, standing, now)
@@ -259,7 +258,7 @@ fn reset_context(
     let context::Owned::Own(reading) = context::own(
         &path,
         record.session_rows.as_deref(),
-        &record.terminal_key(),
+        &record.pane_key(),
         record.harness,
     ) else {
         return None;
@@ -641,25 +640,24 @@ pub fn write_handoff(
     handoff: &Path,
     keep_prior: bool,
     env: &agent_runtime::journal::Env,
-    locking: agent_runtime::record::Locking,
 ) -> Result<Value> {
     let asks = std::cell::RefCell::new(Vec::new());
     let amend = |text: &str| -> agent_runtime::Result<String> {
-        let (amended, read) = amend_handoff(settings, path, text)?;
+        let read = open_asks(settings, path).map_err(agent_runtime::Error::from)?;
+        let amended = with_asks_line(text, &asks_line(&read));
         *asks.borrow_mut() = read;
         Ok(amended)
     };
-    let written = handoff::write(
+    let written = agent_runtime::controller::handoff::write(
         path,
         body,
         handoff,
         keep_prior,
-        &Opener {
+        &agent_runtime::controller::handoff::Opener {
             misplaced: &progress_record,
             amend: &amend,
         },
         env,
-        locking,
     )?;
     Ok(json!({
         "path": written.path,
@@ -667,60 +665,6 @@ pub fn write_handoff(
         "written_at": written.written_at,
         "asks": asks.into_inner(),
     }))
-}
-
-pub(super) fn prepare_recovery_handoff(
-    path: &Path,
-    request: &RequestTransfer,
-    transfer: &TransferRequested,
-    env: &agent_runtime::journal::Env,
-    settings: Option<&Settings>,
-) -> Result<Option<handoff::Prepared>> {
-    let Some(recovery) = request.recovery.as_ref() else {
-        return Ok(None);
-    };
-    let Some(prepared) = recovery.prepared.as_ref() else {
-        return Ok(None);
-    };
-    let settings =
-        settings.ok_or_else(|| refused("op-not-transition", &[("op", "request-transfer")]))?;
-    let named = transfer
-        .pending
-        .handoff
-        .as_deref()
-        .map(Path::new)
-        .ok_or_else(|| refused("brief-missing", &[("field", "handoff")]))?;
-    let snapshot = if named.is_absolute() {
-        named.to_path_buf()
-    } else {
-        let cwd = transfer
-            .pending
-            .cwd
-            .as_deref()
-            .ok_or_else(|| refused("cwd-missing", &[]))?;
-        Path::new(cwd).join(named)
-    };
-    let opener = Opener {
-        misplaced: &progress_record,
-        amend: &|text| amend_handoff(settings, path, text).map(|(amended, _)| amended),
-    };
-    Ok(Some(handoff::prepare_recovery(
-        &prepared.handoff_body,
-        &snapshot,
-        transfer.generation,
-        &json!({"launch": recovery.launch_identity(), "check": prepared.check}),
-        &opener,
-        env,
-    )?))
-}
-
-fn amend_handoff(
-    settings: &Settings,
-    path: &Path,
-    text: &str,
-) -> agent_runtime::Result<(String, Vec<LaneAsks>)> {
-    let asks = open_asks(settings, path).map_err(agent_runtime::Error::from)?;
-    Ok((with_asks_line(text, &asks_line(&asks)), asks))
 }
 
 /// The snapshot with the State line: any line of the text spelling it is

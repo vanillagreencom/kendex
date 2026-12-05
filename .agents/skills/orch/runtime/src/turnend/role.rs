@@ -357,15 +357,6 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
     if lane.item.is_some() || turn.caller == Caller::Subagent {
         return;
     }
-    if let Some(address) = turn.role.managed_herdr.clone() {
-        if matches!(turn.arm, Some(Arm::ModelSwitch | Arm::Stop))
-            && turn.harness != Harness::Copilot
-            && let Err(cause) = read_managed_herdr(turn, vars, lane, payload, address)
-        {
-            turn.note(&Said::ControllerUnjudged("herdr"), &cause);
-        }
-        return;
-    }
     if let Some(address) = turn.role.herdr_address.clone() {
         // A halt cannot read the overseer mailbox or write a session row.
         if !matches!(turn.arm, Some(Arm::Halt))
@@ -406,59 +397,6 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
         managed_herdr: None,
         herdr_address: None,
     });
-}
-
-fn read_managed_herdr(
-    turn: &mut Turn,
-    vars: &Vars,
-    lane: &Lane,
-    payload: &Payload,
-    address: String,
-) -> Result<(), String> {
-    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
-    let fleet = record::fleet_path(&settings.state_dir);
-    let Some((recorded, binding)) =
-        status::herdr_record(&fleet).map_err(|error| error.to_string())?
-    else {
-        return Ok(());
-    };
-    let harness = marks::harness_word(turn.harness);
-    let home = caller_home(turn.harness, vars);
-    if binding.terminal.local_name() != address
-        || recorded["session_id"].as_str() != Some(payload.session.as_str())
-        || !heal::native_match(&recorded, harness, &home, &payload.session)
-        || !status::proves_herdr_hook(&binding, &settings.engine)
-            .map_err(|error| error.to_string())?
-    {
-        return Ok(());
-    }
-    let home = recorded["home"]
-        .as_str()
-        .filter(|word| !word.is_empty())
-        .map_or(home, str::to_owned);
-    let bound = Controller {
-        fleet,
-        recorded,
-        home,
-    };
-    let kind = if jarvis_seat(turn, payload, &bound) {
-        Kind::Jarvis(Jarvis {
-            home: PathBuf::from(bound.recorded["cwd"].as_str().unwrap_or_default()),
-            account_home: bound.home.clone(),
-        })
-    } else if lane.common.is_some() {
-        Kind::Overseer
-    } else {
-        Kind::None
-    };
-    turn.role = Rc::new(Role {
-        managed_herdr: Some(address),
-        herdr: Some(binding),
-        binding: Binding::Bound(bound),
-        kind,
-        ..Role::default()
-    });
-    Ok(())
 }
 
 fn prove_herdr(

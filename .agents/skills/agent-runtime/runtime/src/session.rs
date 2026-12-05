@@ -35,8 +35,7 @@
 
 use std::fmt::Write;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -955,65 +954,6 @@ pub struct Failure {
     pub at: Option<u64>,
 }
 
-const CODEX_FAILURE_MARKS: &[&str] = &["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""];
-
-/// The last completed lifecycle row in the exact rollout the watch bound.
-/// The cursor stands before a trailing row until its newline is recorded.
-#[derive(Default)]
-pub struct CodexFailureCursor {
-    file: Option<(u64, u64)>,
-    offset: u64,
-    failure: Option<Failure>,
-}
-
-impl CodexFailureCursor {
-    pub fn read(&mut self, path: &Path) -> Reading<Option<Failure>> {
-        let unread = Reading::Unreadable {
-            cause: "record-unreadable",
-        };
-        let mut file = match fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                *self = Self::default();
-                return Reading::Gone;
-            }
-            Err(_) => return unread,
-        };
-        let Ok(metadata) = file.metadata() else {
-            return unread;
-        };
-        let identity = (metadata.dev(), metadata.ino());
-        if self.file != Some(identity) || metadata.len() < self.offset {
-            *self = Self {
-                file: Some(identity),
-                ..Self::default()
-            };
-        }
-        if metadata.len() == self.offset {
-            return Reading::Live(self.failure.clone());
-        }
-        if file.seek(SeekFrom::Start(self.offset)).is_err() {
-            return unread;
-        }
-        let mut rows = BufReader::new(file);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            let Ok(len) = rows.read_until(b'\n', &mut line) else {
-                return unread;
-            };
-            if line.last() != Some(&b'\n') {
-                return Reading::Live(self.failure.clone());
-            }
-            let Ok(row) = std::str::from_utf8(&line) else {
-                return unread;
-            };
-            read_failure_row(Harness::Codex, CODEX_FAILURE_MARKS, row, &mut self.failure);
-            self.offset += len as u64;
-        }
-    }
-}
-
 /// How the last turn in a Codex rollout or a Copilot `events.jsonl` ended:
 /// `Live(Some)` on a failure, `Live(None)` for a turn that ended otherwise,
 /// is still running or never began. `file` names a Copilot session by any
@@ -1028,7 +968,10 @@ impl CodexFailureCursor {
 ///   `user.message` opens the next turn.
 pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
     let (rows_file, marks): (PathBuf, &[&str]) = match harness {
-        Harness::Codex => (file.to_path_buf(), CODEX_FAILURE_MARKS),
+        Harness::Codex => (
+            file.to_path_buf(),
+            &["\"task_started\"", "\"task_complete\"", "\"turn_aborted\""],
+        ),
         Harness::Copilot => (
             file.with_file_name("events.jsonl"),
             &["\"user.message\"", "\"session.error\""],
@@ -1055,27 +998,27 @@ pub fn last_failure(harness: Harness, file: &Path) -> Reading<Option<Failure>> {
                 cause: "record-unreadable",
             };
         };
-        read_failure_row(harness, marks, &line, &mut last);
+        // Only a turn's opening and closing rows decide; the rest of a long
+        // rollout is never parsed.
+        if !marks.iter().any(|mark| line.contains(mark)) {
+            continue;
+        }
+        // A row the harness is still writing is a partial line.
+        let Ok(row) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // A subagent's turn is not the lead's: its failure is no stop of the
+        // session, and its prompt opens no lead turn.
+        if !lead_row(harness, &row) {
+            continue;
+        }
+        match turn_lifecycle(harness, &row) {
+            Some(TurnLifecycle::Completed(failure)) => last = failure,
+            Some(TurnLifecycle::Started | TurnLifecycle::Aborted) => last = None,
+            Some(TurnLifecycle::Retrying) | None => {}
+        }
     }
     Reading::Live(last)
-}
-
-fn read_failure_row(harness: Harness, marks: &[&str], line: &str, last: &mut Option<Failure>) {
-    // Only lifecycle rows of the lead turn can change the watch's verdict.
-    if !marks.iter().any(|mark| line.contains(mark)) {
-        return;
-    }
-    let Ok(row) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
-    if !lead_row(harness, &row) {
-        return;
-    }
-    match turn_lifecycle(harness, &row) {
-        Some(TurnLifecycle::Completed(failure)) => *last = failure,
-        Some(TurnLifecycle::Started | TurnLifecycle::Aborted) => *last = None,
-        Some(TurnLifecycle::Retrying) | None => {}
-    }
 }
 
 /// The word of a Codex `codex_error_info`: a unit variant is its name, a
@@ -2059,42 +2002,6 @@ pub fn new_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn codex_failure_cursor_reads_new_complete_rows_and_reopens_replaced_rollouts() {
-        use std::io::Write as _;
-
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("rollout.jsonl");
-        let failed = concat!(
-            r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"limited"}}}"#,
-            "\n"
-        );
-        let next = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
-        fs::write(&file, format!("{failed}{next}")).unwrap();
-        let mut cursor = CodexFailureCursor::default();
-        let first = cursor.read(&file);
-        assert!(matches!(&first, Reading::Live(Some(failure)) if failure.message == "limited"));
-        assert_eq!(cursor.offset, failed.len() as u64);
-        assert_eq!(cursor.read(&file), first);
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&file)
-            .unwrap()
-            .write_all(b"\n")
-            .unwrap();
-        assert_eq!(cursor.read(&file), Reading::Live(None));
-        assert_eq!(cursor.offset, (failed.len() + next.len() + 1) as u64);
-        fs::write(&file, failed).unwrap();
-        assert_eq!(cursor.read(&file), first);
-        let replacement = dir.path().join("replacement");
-        let prior_offset = cursor.offset as usize;
-        let replacement_rows = format!("{next}\n{}", "{}\n".repeat(prior_offset.div_ceil(3)));
-        assert!(replacement_rows.len() >= prior_offset && next.len() < prior_offset);
-        fs::write(&replacement, replacement_rows).unwrap();
-        fs::rename(replacement, &file).unwrap();
-        assert_eq!(cursor.read(&file), Reading::Live(None));
-    }
 
     /// Each row: a failed result's row and what it shows. The texts are
     /// recorded: Claude Code's from a transcript, its refusal from
