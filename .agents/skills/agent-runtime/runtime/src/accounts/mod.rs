@@ -2497,7 +2497,13 @@ fn judge(
     let projection = projections
         .iter()
         .min_by(|a, b| a.headroom.total_cmp(&b.headroom));
-    let monthly_verdict = monthly.map(|monthly| monthly.verdict(max));
+    // A named overseer start can omit projection. Its local sign-in check
+    // still identifies a start, where a paced account remains a fallback.
+    let running_mark = !launch && !req.opens_here && req.min_headroom_pct.is_some();
+    let monthly_verdict = monthly.map(|monthly| match monthly.verdict(max) {
+        PACED if running_mark => "walled",
+        verdict => verdict,
+    });
     // A reading older than one lane at a window's burn takes to spend the
     // room it shows on that window below the bound vouches for no room
     // there, on every window that can stop the start: each plan window the

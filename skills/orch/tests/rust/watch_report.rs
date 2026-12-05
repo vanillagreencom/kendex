@@ -5919,3 +5919,47 @@ fn a_stopped_hosted_lane_with_only_a_paced_account_is_launchable() {
         "{lines:?}"
     );
 }
+
+#[test]
+fn a_controller_reaches_its_handoff_mark_on_a_paced_account() {
+    if !isolated_row("a_controller_reaches_its_handoff_mark_on_a_paced_account") {
+        return;
+    }
+    let world = World::new();
+    let now = FakeClock::new().wall_secs();
+    let provider = "provider-x";
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(now + 20 * 86_400);
+    let mut planted = world.plant_accounts(
+        Some(provider),
+        &[json!({
+            "config_dir": account,
+            "harness": "copilot",
+            "measured_through": "host",
+            "status": "ok",
+            "monthly_pct": 98,
+            "resets": {"monthly": reset},
+        })],
+        now,
+    );
+    planted.push(("ORCH_LANE_HOST".to_owned(), provider.to_owned()));
+    planted.push(("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()));
+    let mut fleet = world.fleet();
+    fleet["controller"] = json!({
+        "generation": 1, "harness": "copilot", "account": account, "server": 1, "pane": "%1",
+    });
+    world.write_fleet(&fleet);
+
+    let marks = watch::overseer::marks_verb(
+        &world.settings_with(&planted),
+        &world.fleet_path(),
+        None,
+        None,
+        None,
+        now,
+    )
+    .unwrap();
+    assert_eq!(marks["key"], "mark-reached", "{marks}");
+    assert_eq!(marks["kind"], "headroom", "{marks}");
+    assert_eq!(marks["value"], "2", "{marks}");
+}

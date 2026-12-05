@@ -10134,3 +10134,53 @@ fn a_named_paced_account_can_launch_and_reports_its_pace() {
     let paced = result["record"]["paced_headroom_pct"].as_f64().unwrap();
     assert!((-10.0..0.0).contains(&paced), "{read}");
 }
+
+#[test]
+fn a_worker_reaches_its_headroom_mark_on_a_paced_account() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 17 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 98,
+        "resets": {"monthly": reset},
+    })]);
+
+    // The worker's turn end asks this named question and reads its exit
+    // and verdict together. The same account can still take a start.
+    let base = [
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        account,
+    ];
+    let cases: [(&[&str], &str, i32, &str); 3] = [
+        (&[], "lane", 0, "paced"),
+        (
+            &["--projected", "--min-headroom-pct", "3"],
+            "lane",
+            0,
+            "paced",
+        ),
+        (&["--min-headroom-pct", "3"], "walled", 3, "walled"),
+    ];
+    for (extra, answer, exit, verdict) in cases {
+        let read = reply(&fleet.run(&[&base[..], extra].concat()));
+        let result = &read["result"];
+        assert_eq!(result["answer"], answer, "{extra:?}: {read}");
+        assert_eq!(result["exit"], exit, "{read}");
+        assert_eq!(result["record"]["verdict"], verdict, "{read}");
+        assert_eq!(result["record"]["binding_bucket"], "monthly", "{read}");
+        assert_eq!(result["record"]["wall"], 98, "{read}");
+        assert!(
+            result["record"]["paced_headroom_pct"].as_f64().unwrap() < 0.0,
+            "{read}"
+        );
+    }
+}
