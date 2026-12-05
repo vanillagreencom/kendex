@@ -117,9 +117,9 @@ Route on the reply's `verdict`:
 
 - `room`: size and start the attached panel below.
 - `alternate-review`: Codex only. The attached-agent reserve refuses, while the plain mark has room.
-  1. Keep the full required panel. Run its required domains as process-owned Codex reviewers through [codex-runtime.md § Process-owned reviewers](../references/codex-runtime.md#process-owned-reviewers) and [review-cycle.md § Process-owned review](../references/review-cycle.md#process-owned-review).
-  2. Skip attached slot sizing, thread selection and spawn. Keep panel selection, the existing-assignment reads and § 2.1.
-  3. This verdict permits no attached launch and no advisory replacement.
+  - Keep the full required panel. Run its required domains as process-owned Codex reviewers through [codex-runtime.md § Process-owned reviewers](../references/codex-runtime.md#process-owned-reviewers) and [review-cycle.md § Process-owned review](../references/review-cycle.md#process-owned-review).
+  - Skip attached slot sizing, thread selection and spawn. Keep panel selection, the existing-assignment reads and § 2.1.
+  - This verdict permits no attached launch and no advisory replacement.
 - `due`: hand off by [review-cycle.md § Handoff on `due`](../references/review-cycle.md#handoff-on-due).
 - A refusal at exit 2:
   1. Start no attached panel. Report the stderr line.
@@ -670,9 +670,9 @@ When **Converged** below is false, follow § 4: collect, present, run its recurr
 
 - The fix set is § 4's, dispositions and all, with its candidate rule applied to the `repeats` § 6 carried.
 - Items come from the QA artifacts.
-  1. Leave out what `escalated_items` holds.
-  2. Leave out a `fixed_items` entry only when this round's QA artifact does not report it again.
-  3. Keep a re-found item: its `fixed_items` entry is stale, and the Converged exit drops that entry and records the item.
+  - Leave out what `escalated_items` holds.
+  - Leave out a `fixed_items` entry only when this round's QA artifact does not report it again.
+  - Keep a re-found item: its `fixed_items` entry is stale, and the Converged exit drops that entry and records the item.
 - The table header is `QA Agent` and the title `QA Review Items — [ISSUE_ID]`. `source` is `qa-review`, and `qa_agent` carries the agent name. Carry `checkpoint: true` as in § Fix Delegation.
 - **No cap check runs here.** This section neither reads nor raises the § 4 budget `REVIEW_MAX_CYCLES` bounds.
 - After the fix round, apply § Bounded Re-Review with § 6 as the target in place of § 2: a focused QA re-check of the recorded signals, which records no panel.

@@ -111,9 +111,9 @@ Project labels are a separate resource and must not be used for issue-label pref
 
 Before changing a label definition:
 
-1. Read its ID, team, parent and group status. An empty team means workspace scope.
-2. Read issue use across affected teams.
-3. Check references in their manifests, scripts, gates and generated instructions.
+- Read its ID, team, parent and group status. An empty team means workspace scope.
+- Read issue use across affected teams.
+- Check references in their manifests, scripts, gates and generated instructions.
 
 A team-restricted key cannot establish workspace-wide issue use.
 

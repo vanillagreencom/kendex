@@ -125,12 +125,12 @@ Integer, required. `1`. The generator refuses a value it does not know rather th
 - The path the `AGENTS.md` directive, the Copilot pointer and CodeRabbit's `code_guidelines.filePatterns` all name.
 - Defaults to `.github/instructions/code-review.md`.
 - Six clauses, each its own refusal:
-  1. The marker path class `[A-Za-z0-9._/-]`.
-  2. A `.md` suffix.
-  3. No empty, `.` or `..` component.
-  4. A parent directory of exactly `.github/instructions`.
-  5. No `AGENTS.md` basename in any case.
-  6. No upper-case basename.
+  - The marker path class `[A-Za-z0-9._/-]`.
+  - A `.md` suffix.
+  - No empty, `.` or `..` component.
+  - A parent directory of exactly `.github/instructions`.
+  - No `AGENTS.md` basename in any case.
+  - No upper-case basename.
 - A path this render already writes is refused where the whole output set exists, naming it.
 - The parent-directory clause keeps a retired path findable: `orphan` walks `.github/instructions`, so a file left at a path an earlier value named is reported by `check` and removed by the next `render` after it writes the new path.
 - It also keeps every path this package writes inside its declared `repo-effects.writes`.

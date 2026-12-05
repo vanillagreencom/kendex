@@ -35,7 +35,7 @@ The extension reads your enabled features when Pi starts. It adds their editor c
 
 ## Memory use
 
-- A session without a UI loads no session-search index. With a UI, the index is loaded shortly after start and kept for `sessionSearch.cacheTtlSeconds` (default 300 seconds; 0 keeps it until the session ends). A search after the index was released opens at once and fills in when the index has loaded again.
+- Session search in the UI keeps its index for `sessionSearch.cacheTtlSeconds`. The default is 300 seconds. Set it to 0 to keep the index until the session ends. Search opens immediately and fills in while the index loads. Headless sessions load no index.
 - The index keeps at most 32,768 characters of message text per session and 8,388,608 characters in total, newest session first. A session past the total is searched by name, path and first prompt only.
 - Searchable user prompts share those per-session and total limits.
   - Search skips saved records above 2,097,152 characters; these limits count UTF-16 code units.
@@ -52,7 +52,7 @@ The extension reads your enabled features when Pi starts. It adds their editor c
   - Searchable text has the separate character limits above.
   - Thinking times are retained for at most 256 finished blocks.
   - Thinking labels are released when the agent run ends.
-  - Notification cooldowns are released when they expire or the session ends.
+  - Notification suppression lasts up to `notification.cooldownSeconds` within the session.
 
 ## Saved files
 

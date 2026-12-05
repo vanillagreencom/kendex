@@ -38,9 +38,9 @@ A branch that requires the retired gate context fails the required-contexts row,
 
 ## Migration from review-gate
 
-1. Set the opt-in and the workflow repository ID.
-2. Update the script path.
-3. Rename these keys where configured.
+- Set the opt-in and the workflow repository ID.
+- Update the script path.
+- Rename these keys where configured.
 
 | Previous key | Replacement |
 | --- | --- |

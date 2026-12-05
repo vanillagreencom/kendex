@@ -16,11 +16,11 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 
 **Before a proposed fix delegation.** Input: a matched class's `observed_count >= 2` in the reply of `orch-runtime state findings query`.
 
-1. Read this route after disposition and the previous round's closure, and before `begin-round`, a prune or a delegation time.
-2. Carry the same query reply, with its prior coverage and exact sources, in the lane's ask or status, the design ruling and the next delegation.
-3. Reuse a ruling that covers those sources; a later source is new evidence.
-4. A failed record or query, or coverage that reads unknown, takes the widened read below and stays unknown.
-5. A count starts no pause, fix, validation retry or cap extension.
+- Read this route after disposition and the previous round's closure, and before `begin-round`, a prune or a delegation time.
+- Carry the same query reply, with its prior coverage and exact sources, in the lane's ask or status, the design ruling and the next delegation.
+- Reuse a ruling that covers those sources; a later source is new evidence.
+- A failed record or query, or coverage that reads unknown, takes the widened read below and stays unknown.
+- A count starts no pause, fix, validation retry or cap extension.
 
 **Before an overseer answer narrows, widens or replaces a running item's Requirements or Done-when.**
 
@@ -30,30 +30,29 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 
 **A `lane-long` line with `repeated_class_rounds >= 1` or `review_rounds >= 3`.**
 
-1. Start the read and the brief in this pass.
-2. A count alone starts no pause.
+- Start the read and the brief in this pass.
+- A count alone starts no pause.
 
 **`heartbeat`.** Input: for each `running` lane, `.agents/skills/orch/scripts/orch-runtime lane status --item [ITEM]`.
 
-1. Apply the `lane-long` entry above to the reply's [five counts](#the-lane-long-counts).
-2. Apply the next entry to an `unread` count or a refused read.
-3. Skip an item whose latest `design-review` or `long-reason` ruling records the counts this read shows.
-4. A `long-reason` ruling from this read names them as `rounds=[review_rounds] repeated=[repeated_class_rounds]`.
-5. Where neither the counts nor the widened read shows a trigger, record nothing.
+- Skip an item whose latest `design-review` or `long-reason` ruling records the counts this read shows.
+- Apply the `lane-long` entry above to readable [counts](#the-lane-long-counts). Apply the next entry to an `unread` count or a refused read.
+- A `long-reason` ruling from this read names the counts as `rounds=[review_rounds] repeated=[repeated_class_rounds]`.
+- Where neither the counts nor the widened read shows a trigger, record nothing.
 
 **A count is `unread`, or the read refused.**
 
-1. Widen the read to the lane's `patched_causes`, with the command in [finding-disposition.md § Recurrence](../../reviewer/references/finding-disposition.md#recurrence), and to its pull request timeline under [oversee-events.md § Event kinds](oversee-events.md#event-kinds).
-2. Start the review if that read shows the trigger facts.
-3. A read that shows nothing takes the cause-naming step of the `lane-long` handler.
-4. No missing record blocks or adds a wait.
-5. A parked lane's stopped disk keeps that handler's rule.
+- Widen the read to the lane's `patched_causes`, with the command in [finding-disposition.md § Recurrence](../../reviewer/references/finding-disposition.md#recurrence), and to its pull request timeline under [oversee-events.md § Event kinds](oversee-events.md#event-kinds).
+- Start the review if that read shows the trigger facts.
+- A read that shows nothing takes the cause-naming step of the `lane-long` handler.
+- No missing record blocks or adds a wait.
+- A parked lane's stopped disk keeps that handler's rule.
 
 **A repeated class whose cause lies outside the item's goal and can land apart.**
 
-1. File it once to its owner, with the item linked, and take it out of the lane's fix set.
-2. Work the goal needs continues in the lane.
-3. At a round cap the overseer rules on this split; the cap never ends work the goal needs. The ruling names each separated item.
+- File it once to its owner, with the item linked, and take it out of the lane's fix set.
+- Work the goal needs continues in the lane.
+- At a round cap the overseer rules on this split; the cap never ends work the goal needs. The ruling names each separated item.
 
 **Before filing a fix item.**
 
@@ -69,16 +68,16 @@ The [`lane-long`](oversee-events.md#lane-long) line and the `lane status` reply 
 
 **The read shows a legitimate cause: a large migration, a long validation or a real multi-round review.**
 
-1. End the review with one `ruling` whose text starts `long-reason` and names the cause.
-2. The lane continues.
-3. Age or a round count alone never proves a patch chain.
+- End the review with one `ruling` whose text starts `long-reason` and names the cause.
+- The lane continues.
+- Age or a round count alone never proves a patch chain.
 
 **The read shows a patch chain.** The overseer decides to pause and records its reason, then applies § Patch-chain actions in order.
 
 **Neither holds.**
 
-1. Name the cause under the `lane-long` handler and record one `ruling` whose text starts `long-reason`.
-2. Keep that handler's cause list and its Fix the source route.
+- Name the cause under the `lane-long` handler and record one `ruling` whose text starts `long-reason`.
+- Keep that handler's cause list and its Fix the source route.
 
 ## Patch-chain actions
 

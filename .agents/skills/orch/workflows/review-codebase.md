@@ -13,9 +13,10 @@ Run every reviewer over a whole repository and present the findings. This workfl
 .agents/skills/orch/scripts/git-context repo-root [PATH_OR_PWD]
 ```
 
-1. Not a git worktree: report `review-codebase requires a git worktree` and **END**.
-2. Otherwise the output is `WT_PATH`. Run `mkdir -p "$WT_PATH/tmp"`.
-3. Fill `Worktree:` from `git -C "[DIR]" rev-parse --show-toplevel`, where `[DIR]` is `[PATH_OR_PWD]`.
+If the command finds no git worktree, report `review-codebase requires a git worktree` and **END**.
+
+- Use the output as `WT_PATH` and run `mkdir -p "$WT_PATH/tmp"`.
+- Fill `Worktree:` from `git -C "[DIR]" rev-parse --show-toplevel`, where `[DIR]` is `[PATH_OR_PWD]`.
 
 ## 2. Delegate
 
@@ -44,10 +45,10 @@ Exclusions: generated artifacts, dependency and vendor directories, build output
 
 ## 3. Present Findings
 
-1. Wait for every reviewer, then read the returned JSON files.
-2. List a reviewer that returns another format as `unresponsive`, and continue.
-3. Never synthesize a finding.
-4. The overall verdict is `action_required` when any reviewer returned a blocker, else `pass`.
+- Wait for every reviewer, then read the returned JSON files.
+- List a reviewer that returns another format as `unresponsive`, and continue.
+- Never synthesize a finding.
+- The overall verdict is `action_required` when any reviewer returned a blocker, else `pass`.
 
 Output: [Lane Output](../references/skill-rules.md#lane-output).
 

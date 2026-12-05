@@ -21,10 +21,8 @@ An overseer that runs the watch reads a peer's answer as its `kind=answer` event
 
 ## Addressing
 
-1. Send another repository's prioritized issue with `lane-mail peer send --repo REPO --file PATH`.
-2. If that repository runs no live overseer:
-   - Ask the live registered Jarvis session, else the owner.
-   - Recommend launching that overseer in its repository-named tmux session, with `overseer` at the base index.
+- Send another repository's prioritized issue with `lane-mail peer send --repo REPO --file PATH`.
+- If that repository runs no live overseer, ask the live registered Jarvis session or, if none runs, the owner. Recommend launching that overseer in its repository-named tmux session, with `overseer` at the base index.
 
 - `--repo` names another repository's checkout; `lane-mail --help` states how it resolves and refuses.
 - A note to this overseer's own mailbox is `lane-mail send --item overseer --directive --file PATH`.

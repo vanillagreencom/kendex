@@ -16,9 +16,8 @@ On the first run, with no inventory:
 On every run:
 
 1. Diff the discovered pins against the inventory.
-2. Add new surfaces.
-3. Drop removed ones.
-4. Note the change in the run report.
+2. Update the inventory. Add new surfaces with their checks and drop removed surfaces.
+3. Note the change in the run report.
 
 ## Phase 1: detect
 

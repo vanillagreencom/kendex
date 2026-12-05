@@ -649,7 +649,7 @@ The global `--state-dir <path>`, given before the verb, is the one way a command
 
 This is the admission and completion contract for a review producer that feeds an item's fix or filing route. The caller supplies the item key and worktree, the local or native identity, the dry-run status, and its own launch, acceptance and disposition routes. The caller keeps its panels, deadlines, continuation proofs, advisory failures and round allowances.
 
-1. **Admission, before launch.**
+1. **Admission, before launch.** On a dry run, skip the writes and leave round provenance unavailable.
    1. Ensure the item's record exists through the caller's initialization route.
    2. Write `[WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as `{"op": "begin-round", "kind": "review"}`.
    3. Then mint the batch token and stamp its freshness boundary:
@@ -661,29 +661,27 @@ This is the admission and completion contract for a review producer that feeds a
 
    4. Bind the reply's `.result.report.round_id` and the stored `review_delegated_at` to this batch's assignments.
    5. A fresh wave or QA delegation is a batch. A confirming local pass takes fresh admission under its own bound. A proved continuation of the original batch keeps its original binding.
-   6. Under dry-run, make neither write and keep round provenance unavailable.
 
 2. **Acceptance.**
-   1. Check each assigned report through the acceptance owner:
+   - On a dry run, omit the unavailable `--delegated-at` and `--issue` options in the acceptance call.
+   - Check each assigned report through the acceptance owner:
 
-      ```bash
-      .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file [ARTIFACT_PATH] --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
-      ```
+     ```bash
+     .agents/skills/orch/scripts/orch-runtime review-artifact --text check --file [ARTIFACT_PATH] --worktree [WORKTREE_PATH] --delegated-at [BOUND_REVIEW_DELEGATED_AT] --issue [ISSUE_ID]
+     ```
 
-   2. Under dry-run, leave out the unavailable `--delegated-at` and `--issue`.
-   3. Keep the caller's own acceptance checks and failure route.
-   4. Only accepted evidence supplies findings.
-   5. Keep each finding's original path, batch token, boundary, array and index through disposition, even after another batch starts.
-   6. A native report's `qa_metadata.review_round_id` must match its assigned token; a dry-run report uses `null`.
-   7. A missing original binding stays unknown, never the current token.
-   8. A failed or unavailable advisory review supplies no finding and no clean pass.
+   - Keep the caller's own acceptance checks and failure route.
+   - Only accepted evidence supplies findings.
+   - Keep each finding's original path, batch token, boundary, array and index through disposition, even after another batch starts.
+   - A native report's `qa_metadata.review_round_id` must match its assigned token; a dry-run report uses `null`.
+   - A missing original binding stays unknown, never the current token.
+   - A failed or unavailable advisory review supplies no finding and no clean pass.
 
 3. **Completion, before routing away.**
    1. Apply the caller's finding-disposition pass, Step 0 first.
-   2. Then write the batch file below with the harness file tool, from every accepted source. Write it before display deduplication, and before any fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
-   3. Record each verified true finding that survived Step 0, including one tracked instead of fixed. False claims, questions and Step 0 exclusions add no record.
-   4. An accepted clean batch is `{"records": []}`.
-   5. Under dry-run, report the proposed observations and unavailable provenance, and write nothing.
+   2. Include each verified true finding that survived Step 0, including one tracked instead of fixed. False claims, questions and Step 0 exclusions add no record. An accepted clean batch is `{"records": []}`.
+   3. On a dry run, report the proposed observations and unavailable provenance, then stop this recording step.
+   4. Write the batch file below with the harness file tool from every accepted source. Write it before display deduplication, fix delegation, issue filing, empty-result exit or return, reply-only and bounded confirming passes included.
 
 ```json
 {"records":[{"kind":"review","location":"src/x.rs (`f`)","owner":"src/shared.rs (`rule`)","priority":2,"source":{"round_id":"R","artifact":"tmp/review-reviewer-correctness-T.json","array":"blockers","index":0,"identity":["artifact","tmp/review-reviewer-correctness-T.json","blockers",0]}}]}
