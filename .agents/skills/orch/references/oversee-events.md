@@ -1111,7 +1111,7 @@ The merge route stays the lane's (§ Lanes merge their own pull requests).
 
 ### Verification
 
-Each `verifying [ITEM] box=[N] ...` line names an open post-merge box on a merged item, or an unproved box beside a container's "Every child Done or cancelled" box; a container's line has `trigger="outcome"`. `verifying-deadline` prints a box only when its due or overdue key changes; the heartbeat and `orch-runtime reconcile-items` (`result.lines`) print every box.
+Each `verifying [ITEM] box=[N] ...` line names an open post-merge box on a merged item, or an unproved box beside a container's "Every child Done or cancelled" box. A container's line has `trigger="outcome"`. `verifying-deadline` prints a box only when its due or overdue key changes. The heartbeat and `orch-runtime reconcile-items` print every readable box. For an approved delivery refusal in the report's findings, follow [verify.md § Read open checks](../workflows/verify.md#1-read-open-checks).
 
 The watch itself completes a box that reads `met`, with its Evidence line. It comments once on a box that reads `failed` or `inconclusive`.
 

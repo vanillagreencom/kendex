@@ -252,12 +252,7 @@ pub fn record(
         Delivery::Pr { repo: None, .. } => lane.repo.clone(),
         Delivery::Commit { .. } => crate::repo::of_lane(lane.repo.as_deref(), &checkout).ok(),
     };
-    let state = item_state(
-        settings,
-        fleet,
-        lane,
-        WorkflowSource::Retained(pr_of(delivery)),
-    );
+    let state = item_state(settings, fleet, lane, pr_of(delivery));
     let (rounds, stages, mut notes) = match &state {
         Ok(Some(doc)) => (
             rounds_of(doc),
@@ -469,17 +464,40 @@ fn rounds_of(doc: &Map<String, Value>) -> Value {
 
 // --- the lane's state ---------------------------------------------------------
 
-enum WorkflowSource {
-    Live,
-    Retained(Option<u64>),
-}
-
-pub(crate) fn live_workflow_state(
+pub(crate) fn hosted_workflow_dirs(
     settings: &Settings,
     fleet: &Path,
     lane: &Lane,
+) -> std::result::Result<Option<(PathBuf, PathBuf)>, String> {
+    let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+    let root = lane.mail_root.as_deref().ok_or("worktree-root-unread")?;
+    match hosted::configured_state_dir(&scripts, lane, root)? {
+        Some(dirs) => Ok(Some(dirs)),
+        None => match hosted::retained_clone(fleet, &lane.item)? {
+            Some(clone) => hosted::configured_state_dir(&scripts, lane, &clone.to_string_lossy()),
+            None => Ok(None),
+        },
+    }
+}
+
+pub(crate) fn hosted_workflow_doc(
+    settings: &Settings,
+    lane: &Lane,
+    path: &Path,
 ) -> std::result::Result<Option<Map<String, Value>>, String> {
-    item_state(settings, fleet, lane, WorkflowSource::Live)
+    let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+    match hosted::fetch(
+        &scripts,
+        hosted::host_of(lane),
+        &lane.item,
+        &path.to_string_lossy(),
+    ) {
+        HostAnswer::Live(text) => serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|error| format!("path={} {error}", path.display())),
+        HostAnswer::Gone => Ok(None),
+        HostAnswer::Unreadable { cause } => Err(format!("path={} {cause}", path.display())),
+    }
 }
 
 /// The lane's workflow state for the cycle: under its item key, then
@@ -496,12 +514,8 @@ fn item_state(
     settings: &Settings,
     fleet: &Path,
     lane: &Lane,
-    source: WorkflowSource,
+    pr: Option<u64>,
 ) -> std::result::Result<Option<Map<String, Value>>, String> {
-    let pr = match source {
-        WorkflowSource::Live => None,
-        WorkflowSource::Retained(pr) => pr,
-    };
     let item = lane.item.as_str();
     let mut keys = vec![item.to_owned()];
     if let Some(pr) = pr {
@@ -519,15 +533,7 @@ fn item_state(
     if hosted {
         let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
         let root = lane.mail_root.as_deref().unwrap_or("");
-        let fetch = |path: &Path| match hosted::fetch(
-            &scripts,
-            hosted::host_of(lane),
-            item,
-            &path.display().to_string(),
-        ) {
-            HostAnswer::Live(text) => parse(&text),
-            HostAnswer::Gone | HostAnswer::Unreadable { .. } => None,
-        };
+        let fetch = |path: &Path| hosted_workflow_doc(settings, lane, path).ok().flatten();
         let clone = match hosted::configured_state_dir(&scripts, lane, root) {
             Ok(Some((dir, clone))) => {
                 for key in &keys {
@@ -543,9 +549,6 @@ fn item_state(
             // state in the clone, so the clone a pass read stands for it.
             Ok(None) => {
                 tried.push(format!("{root}/.git"));
-                if matches!(source, WorkflowSource::Live) {
-                    return Err(tried_line(item, &tried));
-                }
                 hosted::retained_clone(fleet, item).unwrap_or_else(|cause| {
                     tried.push(format!("{} cause={cause}", hosted::CLONE_ROW));
                     None
@@ -563,9 +566,7 @@ fn item_state(
                 return Ok(Some(doc));
             }
         }
-        if matches!(source, WorkflowSource::Retained(_))
-            && let Some(doc) = kept_state(fleet, lane, pr, &mut tried)
-        {
+        if let Some(doc) = kept_state(fleet, lane, pr, &mut tried) {
             return Ok(Some(doc));
         }
         return Err(tried_line(item, &tried));
@@ -607,19 +608,12 @@ fn item_state(
     Err(tried_line(item, &tried))
 }
 
-fn saved_workflow_path(clone: &Path, pr: u64) -> PathBuf {
+pub(crate) fn saved_workflow_path(clone: &Path, pr: u64) -> PathBuf {
     clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"))
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "read the same saved workflow record the cycle uses after close-out"
-)]
-pub(crate) fn saved_workflow_state(
-    clone: &Path,
-    pr: u64,
-) -> std::result::Result<Option<state::Snapshot>, String> {
-    state::load(&saved_workflow_path(clone, pr)).map_err(|error| error.to_string())
+pub(crate) fn kept_workflow_doc(fleet: &Path, lane: &Lane, pr: u64) -> Option<Map<String, Value>> {
+    kept_state(fleet, lane, Some(pr), &mut Vec::new())
 }
 
 fn tried_line(item: &str, tried: &[String]) -> String {
@@ -1703,7 +1697,7 @@ pub fn stages(settings: &Settings, fleet: &Path, item: &str) -> Result<Vec<Strin
             .and_then(|v| v.get("pr"))
             .and_then(Value::as_u64)
     });
-    let doc = match item_state(settings, fleet, lane, WorkflowSource::Retained(pr)) {
+    let doc = match item_state(settings, fleet, lane, pr) {
         Ok(Some(doc)) => doc,
         Ok(None) | Err(_) => {
             return Err(refused(

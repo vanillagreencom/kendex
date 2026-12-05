@@ -514,7 +514,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - For each, repeat the live read and the completion route above with its ID, its own box selection and evidence file, and the same `[MERGED_AT]`. Keep `[ISSUE]` bound to the parent, and keep post-merge boxes on each child.
    - The call moves a qualified started child to Verifying while post-merge boxes remain open, and to Done otherwise. Record each child still Verifying in § 6 for the overseer.
    - A child read or completion failure is a tracker-completion failure.
-   - Reconciliation's key search finds a child closed on its parent's `Closes` line. It can report `verifying-merge-unread` for a shared child's release-triggered or `+Nh` merge box. Then `orch-runtime reconcile-items --merged [CHILD]=[OWNER/REPO]#[PR_NUMBER]` judges the box from this merge ([verify.md § 1](verify.md#1-read-open-checks)). Name that command in the child handoff.
+   - Reconciliation's key search finds a child closed on its parent's `Closes` line. For a `verifying-merge-unread` finding on a shared child's release-triggered or `+Nh` merge box, follow [verify.md § Read open checks](verify.md#1-read-open-checks). Record the finding in the child handoff.
 
    **The container closes when its last child closes.**
 

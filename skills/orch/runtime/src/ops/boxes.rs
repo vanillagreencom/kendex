@@ -147,16 +147,14 @@ impl ApprovedChecklist {
             // A close records the selected delivery, which may be a replacement.
             return Err(Refused(APPROVED_DELIVERY_RECORD_MISSING));
         }
-        if let Some(lane) = lane.filter(|lane| crate::watch::hosted::host_of(lane) != "local") {
-            let record = super::cycle::live_workflow_state(settings, &path, lane)
-                .map_err(|cause| Unread(format!("approved-delivery-workflow-unread {cause}")))?;
-            let root = lane.mail_root.as_deref().map(Path::new);
-            return record
-                .filter(|doc| standalone_route(doc, item, root))
-                .and_then(|doc| published_standalone(&doc, &self.repo))
-                .ok_or(Refused(APPROVED_DELIVERY_RECORD_MISSING));
-        }
-        if let Some(proof) = standalone_workflow(settings, item, &self.repo)? {
+        let workflow = StandaloneWorkflow {
+            settings,
+            fleet: &path,
+            lane,
+            item,
+            repo: &self.repo,
+        };
+        if let Some(proof) = workflow.proof(&fleet.fleet_log)? {
             return Ok(proof);
         }
         if lane.is_some() {
@@ -252,20 +250,22 @@ impl DeliveryError {
     }
 }
 
-pub(crate) enum ApprovedLanding {
-    Recorded {
-        delivery: BoxDelivery,
-        head: String,
-    },
-    Pushed {
-        repositories: Vec<String>,
-        branch: String,
-        head: String,
-    },
-    Archived {
-        delivery: BoxDelivery,
-        closed_at: Timestamp,
-    },
+pub(crate) struct ApprovedLanding {
+    publication: StandalonePublication,
+    archived: Option<ArchivedMerge>,
+}
+
+struct StandalonePublication {
+    repo: String,
+    pr: Option<u64>,
+    branch: String,
+    head: String,
+}
+
+struct ArchivedMerge {
+    delivery: BoxDelivery,
+    closed_at: Option<Timestamp>,
+    merged_at: Option<u64>,
 }
 
 impl ApprovedLanding {
@@ -275,29 +275,16 @@ impl ApprovedLanding {
         pr: u64,
         pull: &'a Pull,
     ) -> Result<&'a str, &'static str> {
-        let matches = match self {
-            Self::Archived { delivery, .. } => {
-                delivery.pr == pr && delivery.repo.eq_ignore_ascii_case(repo)
-            }
-            Self::Recorded { delivery, head } => {
-                delivery.pr == pr
-                    && delivery.repo.eq_ignore_ascii_case(repo)
-                    && pull.head.sha == *head
-            }
-            Self::Pushed {
-                repositories,
-                branch,
-                head,
-            } => {
-                repositories
-                    .iter()
-                    .any(|pushed| pushed.eq_ignore_ascii_case(repo))
-                    && matches!(&pull.head.repo, Nullable::Present(source) if source.full_name.eq_ignore_ascii_case(repo))
-                    && pull.head.branch == *branch
-                    && pull.head.sha == *head
-            }
-        };
-        if !matches {
+        let publication = &self.publication;
+        if !publication.repo.eq_ignore_ascii_case(repo)
+            || publication.pr.is_some_and(|recorded| recorded != pr)
+            || pull.head.branch != publication.branch
+            || pull.head.sha != publication.head
+            || !matches!(&pull.head.repo, Nullable::Present(source) if source.full_name.eq_ignore_ascii_case(repo))
+            || self.archived.as_ref().is_some_and(|record| {
+                record.delivery.pr != pr || !record.delivery.repo.eq_ignore_ascii_case(repo)
+            })
+        {
             return Err("approved-delivery-candidate-mismatch");
         }
         let unread = "approved-delivery-merge-unread";
@@ -307,7 +294,12 @@ impl ApprovedLanding {
         let epoch = merged_at.parse::<Timestamp>().map_err(|_| unread)?;
         if pull.number != pr
             || pull.state != "closed"
-            || matches!(self, Self::Archived { closed_at, .. } if epoch > *closed_at)
+            || self.archived.as_ref().is_some_and(|record| {
+                record.closed_at.is_some_and(|closed_at| epoch > closed_at)
+                    || record.merged_at.is_some_and(|merged_at| {
+                        u64::try_from(epoch.as_second()).ok() != Some(merged_at)
+                    })
+            })
         {
             return Err(unread);
         }
@@ -335,97 +327,298 @@ fn standalone_route(
         }
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "read the item's live state and the merge workflow's existing close-out receipt"
-)]
-fn standalone_workflow(
-    settings: &Settings,
-    item: &str,
-    repo: &str,
-) -> Result<Option<ApprovedLanding>, DeliveryError> {
-    let identifies = |doc: &serde_json::Map<String, Value>| {
-        standalone_route(doc, item, Some(&settings.roots.common))
-    };
-    let path = state::item_path(&settings.state_dir, item);
-    let load =
-        |path: &Path| state::load(path).map_err(|error| DeliveryError::Unread(error.to_string()));
-    if let Some(record) = load(&path)? {
-        if identifies(&record.doc) {
-            return Ok(published_standalone(&record.doc, repo));
+struct StandaloneWorkflow<'a> {
+    settings: &'a Settings,
+    fleet: &'a Path,
+    lane: Option<&'a state::Lane>,
+    item: &'a str,
+    repo: &'a str,
+}
+
+impl StandaloneWorkflow<'_> {
+    fn hosted(&self) -> Option<&state::Lane> {
+        self.lane
+            .filter(|lane| crate::watch::hosted::host_of(lane) != "local")
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "resolve a live connected checkout or the recorded common checkout for its saved workflow"
+    )]
+    fn dirs(&self) -> Result<Option<(PathBuf, PathBuf)>, DeliveryError> {
+        let settings = self.settings;
+        if let Some(lane) = self.hosted() {
+            if lane.kind.as_deref() == Some(super::CLOUD_KIND) {
+                return Ok(None);
+            }
+            return super::cycle::hosted_workflow_dirs(settings, self.fleet, lane)
+                .map_err(DeliveryError::Unread);
         }
-        // A manual retry initializes the branch before checking the saved proof.
-        if record.doc.get("issue_id").and_then(Value::as_str) != Some(item)
-            || record.doc.get("tier").is_some_and(|tier| !tier.is_null())
-            || record
-                .doc
-                .get("worktree")
-                .is_some_and(|tree| !tree.is_null() && tree.as_str() != Some(""))
+        if let Some(root) = self
+            .lane
+            .and_then(|lane| lane.mail_root.as_deref())
+            .map(Path::new)
         {
+            let checkout = if root.is_dir() {
+                Some(root.to_path_buf())
+            } else {
+                crate::watch::hosted::retained_clone(self.fleet, self.item)
+                    .map_err(DeliveryError::Unread)?
+            };
+            if let Some(checkout) = checkout {
+                let dir = crate::watch::lanes::local_state_dir(
+                    &checkout,
+                    &settings.roots.project,
+                    &settings.state_dir,
+                )
+                .map_err(DeliveryError::Unread)?;
+                let common = agent_runtime::settings::roots(&checkout)
+                    .map_err(|error| DeliveryError::Unread(error.to_string()))?
+                    .common;
+                return Ok(Some((dir, common)));
+            }
+        }
+        Ok(Some((
+            settings.state_dir.clone(),
+            settings.roots.common.clone(),
+        )))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read the exact item's workflow or its existing close-out receipt"
+    )]
+    fn read(&self, path: &Path) -> Result<Option<serde_json::Map<String, Value>>, DeliveryError> {
+        if let Some(lane) = self.hosted() {
+            return super::cycle::hosted_workflow_doc(self.settings, lane, path)
+                .map_err(DeliveryError::Unread);
+        }
+        state::load(path)
+            .map(|record| record.map(|snapshot| snapshot.doc))
+            .map_err(|error| DeliveryError::Unread(error.to_string()))
+    }
+
+    fn publication(
+        &self,
+        doc: &serde_json::Map<String, Value>,
+        archived: Option<ArchivedMerge>,
+    ) -> Result<ApprovedLanding, DeliveryError> {
+        let micro_root = self
+            .lane
+            .and_then(|lane| lane.mail_root.as_deref())
+            .map(Path::new)
+            .unwrap_or(&self.settings.roots.common);
+        if !standalone_route(doc, self.item, Some(micro_root)) {
+            return Err(DeliveryError::Refused(
+                "approved-delivery-membership-missing",
+            ));
+        }
+        let publication =
+            published_standalone(self.settings, self.hosted().is_some(), doc, self.repo)?
+                .ok_or(DeliveryError::Refused(APPROVED_DELIVERY_RECORD_MISSING))?;
+        Ok(ApprovedLanding {
+            publication,
+            archived,
+        })
+    }
+
+    fn proof(&self, log: &[Value]) -> Result<Option<ApprovedLanding>, DeliveryError> {
+        let from_files = self.proof_from_files(log);
+        if matches!(&from_files, Ok(Some(_)) | Err(DeliveryError::Refused(_))) {
+            return from_files;
+        }
+        if let Some(lane) = self
+            .hosted()
+            .filter(|lane| lane.status == state::LaneStatus::Done)
+            && let Some(archived) = self.logged_merge(log)?
+            && let Some(saved) =
+                super::cycle::kept_workflow_doc(self.fleet, lane, archived.delivery.pr)
+        {
+            return self.publication(&saved, Some(archived)).map(Some);
+        }
+        from_files
+    }
+
+    fn proof_from_files(&self, log: &[Value]) -> Result<Option<ApprovedLanding>, DeliveryError> {
+        let Some((dir, clone)) = self.dirs()? else {
             return Ok(None);
+        };
+        let path = state::item_path(&dir, self.item);
+        if let Some(record) = self.read(&path)?
+            && !branch_only_retry(&record, self.item)
+        {
+            return self.publication(&record, None).map(Some);
+        }
+        let logged = self.logged_merge(log)?;
+        let archived = match self.read(&crate::archive::close_out_receipt(&path))? {
+            Some(doc) => self.checked_receipt(doc, logged)?,
+            None => match logged {
+                Some(archived) => archived,
+                None => return Ok(None),
+            },
+        };
+        let saved = super::cycle::saved_workflow_path(&clone, archived.delivery.pr);
+        match self.read(&saved)? {
+            Some(saved) => self.publication(&saved, Some(archived)).map(Some),
+            None => Ok(None),
         }
     }
-    let Some(receipt) = load(&crate::archive::close_out_receipt(&path))? else {
-        return Ok(None);
-    };
-    let close_out_unread = || DeliveryError::Unread("approved-delivery-close-out-unread".into());
-    let receipt: state::CloseOutStamp =
-        serde_json::from_value(receipt.doc.into()).map_err(|_| close_out_unread())?;
-    let Some(delivery) = receipt.close_out_delivery else {
-        return Ok(None);
-    };
-    if receipt.close_out_attempt.is_some() || delivery.pr == 0 {
-        return Ok(None);
+
+    fn checked_receipt(
+        &self,
+        doc: serde_json::Map<String, Value>,
+        logged: Option<ArchivedMerge>,
+    ) -> Result<ArchivedMerge, DeliveryError> {
+        let unread = || DeliveryError::Unread("approved-delivery-close-out-unread".into());
+        let stamp: state::CloseOutStamp =
+            serde_json::from_value(doc.into()).map_err(|_| unread())?;
+        let attempt = self.lane.and_then(state::Lane::launch_attempt);
+        if stamp.close_out_attempt.as_deref() != attempt {
+            return Err(DeliveryError::Refused(
+                "approved-delivery-close-out-attempt-mismatch",
+            ));
+        }
+        let delivery = stamp
+            .close_out_delivery
+            .filter(|delivery| delivery.pr > 0 && delivery.repo.eq_ignore_ascii_case(self.repo))
+            .ok_or(DeliveryError::Refused(APPROVED_DELIVERY_RECORD_MISSING))?;
+        let closed_at = stamp.closed_out_at.parse().map_err(|_| unread())?;
+        if logged
+            .as_ref()
+            .is_some_and(|record| !record.delivery.same_pull(&delivery))
+        {
+            return Err(DeliveryError::Refused(
+                "approved-delivery-candidate-mismatch",
+            ));
+        }
+        Ok(ArchivedMerge {
+            delivery,
+            closed_at: Some(closed_at),
+            merged_at: logged.and_then(|record| record.merged_at),
+        })
     }
-    let closed_at = receipt
-        .closed_out_at
-        .parse()
-        .map_err(|_| close_out_unread())?;
-    Ok(
-        super::cycle::saved_workflow_state(&settings.roots.common, delivery.pr)
-            .map_err(DeliveryError::Unread)?
-            .filter(|saved| identifies(&saved.doc))
-            .map(|_| ApprovedLanding::Archived {
+
+    fn logged_merge(&self, log: &[Value]) -> Result<Option<ArchivedMerge>, DeliveryError> {
+        let Some(lane) = self
+            .hosted()
+            .filter(|lane| lane.status == state::LaneStatus::Done)
+        else {
+            return Ok(None);
+        };
+        let Some(phase) = super::cycle::phase_window(lane, log) else {
+            return Ok(None);
+        };
+        let mut found: Option<ArchivedMerge> = None;
+        let phase_json = serde_json::to_value(phase).expect("a phase has a JSON representation");
+        for row in log
+            .iter()
+            .filter(|row| row["kind"] == "cycle" && row["item"] == self.item)
+        {
+            let Some(raw) = row.get("delivery").filter(|raw| raw["phase"] == phase_json) else {
+                continue;
+            };
+            let logged: state::LoggedDelivery =
+                serde_json::from_value(raw.clone()).map_err(|error| {
+                    DeliveryError::Unread(format!("approved-delivery-cycle-unread {error}"))
+                })?;
+            let state::DeliveryIdentity::Pr { pr } = logged.key.identity else {
+                continue;
+            };
+            if !phase.contains(logged.merged_at) || pr == 0 {
+                continue;
+            }
+            let delivery = BoxDelivery {
+                repo: logged.key.repo,
+                pr,
+            };
+            if found.as_ref().is_some_and(|known| {
+                !known.delivery.same_pull(&delivery) || known.merged_at != Some(logged.merged_at)
+            }) {
+                return Err(DeliveryError::Refused(
+                    "approved-delivery-candidates-ambiguous",
+                ));
+            }
+            found = Some(ArchivedMerge {
                 delivery,
-                closed_at,
-            }),
-    )
+                closed_at: None,
+                merged_at: Some(logged.merged_at),
+            });
+        }
+        Ok(found)
+    }
+}
+
+// The already-merged workflow creates a branch-only state row before checking the saved proof.
+fn branch_only_retry(doc: &serde_json::Map<String, Value>, item: &str) -> bool {
+    doc.get("issue_id").and_then(Value::as_str) == Some(item)
+        && doc.get("tier").is_none_or(Value::is_null)
+        && doc
+            .get("worktree")
+            .is_none_or(|tree| tree.is_null() || tree.as_str() == Some(""))
 }
 
 fn published_standalone(
+    settings: &Settings,
+    hosted: bool,
     doc: &serde_json::Map<String, Value>,
     repo: &str,
-) -> Option<ApprovedLanding> {
-    let queue = doc.get("queue_watch");
-    if let Some(queue) = queue.filter(|queue| queue["was_queued"] == true) {
-        let pr = queue["pr"].as_u64().filter(|pr| *pr > 0)?;
-        let head = queue["head"]
-            .as_str()
-            .filter(|head| !head.is_empty())?
-            .to_owned();
-        return Some(ApprovedLanding::Recorded {
-            delivery: BoxDelivery {
-                repo: repo.to_owned(),
-                pr,
-            },
-            head,
-        });
-    }
-    let attempt = doc
+) -> Result<Option<StandalonePublication>, DeliveryError> {
+    use crate::repo::{self, EndpointHost, Unread};
+    let Some(attempt) = doc
         .get("push_attempt")
-        .filter(|attempt| attempt["state"] == "confirmed")?;
+        .filter(|attempt| attempt["state"] == "confirmed" && attempt["preserve"] != true)
+    else {
+        return Ok(None);
+    };
     let send = &attempt["send"];
-    let branch = send["ref"].as_str()?.strip_prefix("refs/heads/")?;
-    if doc.get("branch").and_then(Value::as_str) != Some(branch) {
-        return None;
+    let Some((branch, head)) =
+        send["ref"]
+            .as_str()
+            .and_then(|reference| reference.strip_prefix("refs/heads/"))
+            .filter(|branch| doc.get("branch").and_then(Value::as_str) == Some(*branch))
+            .zip(send["head"].as_str().filter(|head| {
+                head.len() == 40 && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }))
+    else {
+        return Ok(None);
+    };
+    let Some(endpoints) = send["repositories"].as_array() else {
+        return Ok(None);
+    };
+    let resolver = repo::resolver(&settings.roots.project);
+    let host = if hosted {
+        EndpointHost::Remote
+    } else {
+        EndpointHost::Checkout
+    };
+    let mut pushed = false;
+    for endpoint in endpoints.iter().filter_map(Value::as_str) {
+        match repo::public_endpoint(&resolver, endpoint, host) {
+            Ok(candidate) => pushed |= candidate.eq_ignore_ascii_case(repo),
+            Err(Unread::Unresolved | Unread::SlugForm(_)) => {}
+            Err(Unread::Failed(_)) => {
+                return Err(DeliveryError::Unread(
+                    "approved-delivery-push-repository-unread".into(),
+                ));
+            }
+        }
     }
-    let repositories = serde_json::from_value(send["repositories"].clone()).ok()?;
-    Some(ApprovedLanding::Pushed {
-        repositories,
+    if !pushed {
+        return Ok(None);
+    }
+    // A queue observation for an earlier head cannot bind a newly confirmed push.
+    let pr = doc
+        .get("queue_watch")
+        .filter(|queue| queue["was_queued"] == true && queue["head"] == head)
+        .and_then(|queue| queue["pr"].as_u64().filter(|pr| *pr > 0));
+    Ok(Some(StandalonePublication {
+        repo: repo.to_owned(),
+        pr,
         branch: branch.to_owned(),
-        head: send["head"].as_str()?.to_owned(),
-    })
+        head: head.to_owned(),
+    }))
 }
+
 /// The manual merge workflow uses this checked snapshot for approved proof.
 pub fn approved_pr_proof(
     settings: &Settings,
@@ -1439,6 +1632,296 @@ cat "${0%/*}/pull"
                 .unwrap()
                 .starts_with("1: carrier proof (merged in owner/repo#8")
         );
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plants the workflow, provider and tracker proof fixtures"
+    )]
+    fn standalone_proof_survives_close_out_without_crediting_a_replacement() {
+        use serde_json::json;
+        use std::fs;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().canonicalize().unwrap();
+        let github = crate::repo::resolver(root);
+        fs::create_dir_all(github.parent().unwrap()).unwrap();
+        // Use the installed GitHub parser so the fixture tests effective push URLs.
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts/lib");
+        for file in ["gh-repo.sh", "gh-origin.sh"] {
+            fs::copy(source.join(file), github.with_file_name(file)).unwrap();
+        }
+        let mut settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.into(),
+                common: root.into(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.join("fleet")),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let write = |path: &Path, value: &Value| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, value.to_string()).unwrap();
+        };
+        let item = "KEN-1";
+        let repo = "owner/repo";
+        let tracker = root.join("linear");
+        let gh = root.join("gh");
+        let provider = root.join("provider");
+        let targets = root.join("tracker-writes");
+        let approved = "## Done when\n\n- [ ] Standalone proof";
+        let digest = "a".repeat(64);
+        let binding = json!({"uuid":"mirror","ask":"ask","answer":"answer","digest":digest});
+        let body =
+            format!("Approved Triage checklist: {binding}\n\n{HEADING}\n1: standalone proof");
+        let fleet_path = state::item_path(&settings.state_dir, state::FLEET_KEY);
+        let approved_row = json!({"phase":"verified","uuid":"mirror","launch":{
+            "kind":"approved","ask":"ask","answer":"answer","body":approved,
+            "repo":repo,"number":2,"verification":{"actor":"app","kind":"bot","digest":digest}
+        }});
+        settings.reads.tracker_cli = tracker.clone();
+        write(
+            &root.join("issue"),
+            &json!({"issue":{"description":approved,"state":{"name":"In Review","type":"started"}}}),
+        );
+        write(&root.join("approved"), &json!({"description":approved}));
+        write(
+            &root.join("parsed"),
+            &json!({"description":approved,"ticked":0,"boxes":[],"errors":[],"unmet_branch_boxes":[1],"missing_evidence_boxes":[]}),
+        );
+        crate::write_executable(
+            &tracker,
+            r#"#!/bin/sh
+set -eu
+root=${0%/*}
+case "$1 $2" in
+  'graphql --query') cat "$root/issue";;
+  'issues get') [ "$3 $4" = 'KEN-1 --approved-triage-file' ]; cat "$root/approved";;
+  'done-when parse') cat "$root/parsed";;
+  'issues complete')
+    [ "$3 $4" = 'KEN-1 --approved-triage-file' ]
+    [ "$8 $9" = '--done-when-met 1' ]
+    cat "${11}" >> "$root/tracker-writes";;
+  *) exit 1;;
+esac
+"#,
+        );
+        crate::write_executable(
+            &gh,
+            r#"#!/bin/sh
+case "$1 $2" in
+  'api repos/owner/repo/pulls/8'|'api repos/owner/repo/pulls/9') cat "${0%/*}/pull-${2##*/}";;
+  *) exit 1;;
+esac
+"#,
+        );
+        crate::write_executable(
+            &provider,
+            r#"#!/bin/sh
+case "$1" in
+  cat)
+    [ "$2 $3" = '--item KEN-1' ] || exit 3
+    [ ! -d "$4" ] || exit 3
+    [ -f "$4" ] || exit 2
+    cat "$4";;
+  touch) exit 0;;
+  *) exit 3;;
+esac
+"#,
+        );
+
+        let tested_head = "a".repeat(40);
+        let other_head = "b".repeat(40);
+        let timely = "2026-10-01T00:00:00Z";
+        let close_time = "2026-10-02T00:00:00Z";
+        let late = "2026-10-03T00:00:00Z";
+        let phase = "2026-09-01T00:00:00Z";
+        let attempt = "launch-session:KEN-1:standalone";
+        let pull = |number, head: &str, at: &str| {
+            write(
+                &root.join(format!("pull-{number}")),
+                &json!({
+                    "number":number,"state":"closed","title":"Standalone","body":body,"merged_at":at,
+                    "merge_commit_sha":null,"author_association":"OWNER","user":null,
+                    "head":{"sha":head,"ref":"ken-1","repo":{"full_name":repo,"owner":{"login":"owner","type":"User"}}},
+                    "base":{"sha":"base","ref":"main"}
+                }),
+            );
+        };
+        let report = |number, expected: Result<&str, &str>| {
+            let delivery = BoxDelivery {
+                repo: repo.into(),
+                pr: number,
+            };
+            let before = fs::read_to_string(&targets).unwrap_or_default();
+            let proof = approved_pr_proof(&settings, &gh, item, &delivery);
+            assert_eq!(fs::read_to_string(&targets).unwrap_or_default(), before);
+            let result = complete(
+                &settings,
+                &gh,
+                item,
+                &Merged {
+                    repo,
+                    pr: number,
+                    explicit: true,
+                },
+                Cause::LaneEnded,
+                false,
+            );
+            let after = fs::read_to_string(&targets).unwrap_or_default();
+            match expected {
+                Ok(at) => {
+                    assert_eq!(
+                        proof.unwrap(),
+                        json!({"approved":true,"merged_at":at,"body":body})
+                    );
+                    assert!(matches!(result, Completion::Settled(Some(_))));
+                    assert!(after.strip_prefix(&before).is_some_and(|added| {
+                        added
+                            .starts_with(&format!("1: standalone proof (merged in {repo}#{number}"))
+                    }));
+                }
+                Err(cause) => {
+                    let refusal = proof.unwrap_err();
+                    assert_eq!(refusal.key(), "boxes-unsettled");
+                    assert!(
+                        refusal
+                            .fields()
+                            .iter()
+                            .any(|(key, value)| key == "cause" && value == cause)
+                    );
+                    assert!(
+                        matches!(result, Completion::Unsettled { note, may_have_written: false, .. }
+                        if note == format!("boxes-unticked cause={cause}"))
+                    );
+                    assert_eq!(after, before);
+                }
+            }
+        };
+        for (linked, hosted) in [(false, false), (true, false), (true, true)] {
+            let mode = if hosted { "host" } else { "local" };
+            let clone = if linked {
+                root.join(format!("{mode}-clone"))
+            } else {
+                root.clone()
+            };
+            let worktree = if linked {
+                root.join(format!("{mode}-worktree"))
+            } else {
+                root.clone()
+            };
+            let dir = if linked {
+                clone.join("tmp")
+            } else {
+                settings.state_dir.clone()
+            };
+            let mut lane = json!({"item":item,"status":"running","repo":repo,
+                "phase_since":phase, "launch_attempt":attempt,"session_since":phase});
+            if linked {
+                lane["mail_root"] = json!(worktree);
+                if hosted {
+                    lane["host"] = json!(provider);
+                }
+                fs::create_dir_all(&worktree).unwrap();
+                let git_dir = clone.join(".git/worktrees/ken-1");
+                fs::create_dir_all(&git_dir).unwrap();
+                fs::create_dir_all(clone.join(".git/objects")).unwrap();
+                fs::create_dir_all(clone.join(".git/refs")).unwrap();
+                fs::write(
+                    worktree.join(".git"),
+                    format!("gitdir: {}\n", git_dir.display()),
+                )
+                .unwrap();
+                fs::write(clone.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+                fs::write(git_dir.join("HEAD"), "ref: refs/heads/ken-1\n").unwrap();
+                fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+            }
+            let live = state::item_path(&dir, item);
+            let receipt = crate::archive::close_out_receipt(&live);
+            let fleet = |lane: &Value, log: &[Value]| {
+                write(
+                    &fleet_path,
+                    &json!({"lanes":[lane], "fleet_log":log, "triage_decisions":{item:approved_row}}),
+                );
+            };
+            let state = |queued_head: &str| {
+                json!({
+                    "issue_id":item,"branch":"ken-1","worktree":worktree,
+                    "tier": if linked && !hosted { "micro" } else { "standard" },
+                    "push_attempt":{"state":"confirmed","send":{
+                        "repositories":["https://github.com/owner/repo.git"], "ref":"refs/heads/ken-1", "head":tested_head
+                    }},
+                    "queue_watch":{"was_queued":true,"head":queued_head,"pr":8}
+                })
+            };
+            fleet(&lane, &[]);
+            pull(8, &tested_head, timely);
+            pull(9, &other_head, timely);
+            write(&live, &state(&other_head));
+            report(8, Ok(timely));
+            report(9, Err("approved-delivery-candidate-mismatch"));
+            let original = state(&tested_head);
+            write(&live, &original);
+            pull(9, &tested_head, timely);
+            report(9, Err("approved-delivery-candidate-mismatch"));
+
+            for number in [8, 9] {
+                write(
+                    &clone.join(format!("tmp/cycle-state/workflow-state-pr-{number}.json")),
+                    &original,
+                );
+            }
+            write(
+                &live,
+                &json!({"issue_id":item,"branch":"ken-1","worktree":null}),
+            );
+            let stamp = |number, identity: &str| {
+                json!({
+                    "closed_out_at":close_time,"close_out_delivery":{"repo":repo,"pr":number},"close_out_attempt":identity
+                })
+            };
+            write(&receipt, &stamp(8, attempt));
+            report(8, Ok(timely));
+            pull(8, &tested_head, late);
+            report(8, Err("approved-delivery-merge-unread"));
+            pull(8, &tested_head, timely);
+            write(&receipt, &stamp(9, attempt));
+            report(9, Err("approved-delivery-candidate-mismatch"));
+            write(&receipt, &stamp(8, "launch-session:KEN-1:previous"));
+            report(8, Err("approved-delivery-close-out-attempt-mismatch"));
+
+            if hosted {
+                lane["status"] = json!("done");
+                fs::remove_file(&live).unwrap();
+                fs::remove_file(&receipt).unwrap();
+                fs::remove_file(worktree.join(".git")).unwrap();
+                fs::remove_dir(&worktree).unwrap();
+                write(
+                    &settings.state_dir.join("oversee-watch.baseline.json"),
+                    &json!({
+                        "rows":[{"kind":"clone-root","identity":item,"value":clone}]
+                    }),
+                );
+                fleet(
+                    &lane,
+                    &[json!({
+                        "kind":"cycle","item":item,"delivery":{
+                            "key":{"repo":repo,"kind":"pr","pr":8},
+                            "phase":{"bound":"phase","at":agent_runtime::clock::epoch_secs(phase).unwrap()},
+                            "merged_at":agent_runtime::clock::epoch_secs(timely).unwrap(),"carried_items":[]
+                        }
+                    })],
+                );
+                report(8, Ok(timely));
+                pull(8, &tested_head, close_time);
+                report(8, Err("approved-delivery-merge-unread"));
+            }
+        }
     }
 
     #[test]

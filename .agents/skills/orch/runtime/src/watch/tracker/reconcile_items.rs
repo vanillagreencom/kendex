@@ -293,20 +293,28 @@ pub fn run(
         shared: Shared::default(),
         lines: verifying::Lines::default(),
     };
-    let unnamed: Vec<Landing> = items
+    let approved_named: BTreeSet<&str> = named
+        .keys()
+        .map(String::as_str)
+        .filter(|id| {
+            crate::ops::boxes::approved_checklist(settings, id).is_ok_and(|scope| scope.is_some())
+        })
+        .collect();
+    let discover = |id: &str| !named.contains_key(id) || approved_named.contains(id);
+    let candidates: Vec<Landing> = items
         .iter()
         .filter(|i| containers.contains(&i.id) || in_verifying(i))
-        .filter(|i| !named.contains_key(&i.id))
+        .filter(|i| discover(&i.id))
         .map(|i| Landing {
             item: &i.id,
             floor: stamp_epoch(&i.created_at),
             recorded: None,
         })
         .collect();
-    let landings = if unnamed.is_empty() {
+    let landings = if candidates.is_empty() {
         Ok(BTreeMap::new())
     } else {
-        landed(settings, gh, &unnamed)
+        landed(settings, gh, &candidates)
     };
     let mut report = Report::default();
     let mut read = BTreeMap::new();
@@ -362,13 +370,24 @@ pub fn run(
         if verifying {
             report.counts.items += 1;
             let named_keys = named.get(&item.id);
-            let searched = named_keys.is_none().then_some(&landings);
-            let keys = match named_keys {
-                Some(keys) => Some(keys.as_slice()),
-                None => landings
-                    .as_ref()
-                    .ok()
-                    .map(|found| found.get(&item.id).map_or(&[][..], Vec::as_slice)),
+            let searched = discover(&item.id).then_some(&landings);
+            let found = searched
+                .and_then(|result| result.as_ref().ok())
+                .map(|found| found.get(&item.id).map_or(&[][..], Vec::as_slice));
+            let combined;
+            let keys = match (named_keys, found) {
+                (Some(keys), Some(found)) => {
+                    combined = keys
+                        .iter()
+                        .chain(found)
+                        .map(|key| key.to_ascii_lowercase())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    Some(combined.as_slice())
+                }
+                (Some(keys), None) if searched.is_none() => Some(keys.as_slice()),
+                (_, found) => found,
             };
             let verifying_item = VerifyingItem {
                 id: item.id.clone(),

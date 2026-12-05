@@ -22,16 +22,18 @@ Then:
 3. Complete items with no open box under **Completion** below.
 4. Report invalid boxes with their diagnostics.
 
-A `verifying-merge-unread` item is one the reconciliation's search found no merge for. Where such an item has no usable watch box lines:
+A successful reconciliation reports an approved mirror's delivery refusal as `verifying-merge-unread` with the reason in `detail.cause`. Report the item and reason. Leave its boxes open until an independent record proves the exact delivery.
 
-1. Find its linked merged pull requests in their own repositories, with the linked-PR read of [oversee-events.md § Verification](../references/oversee-events.md#verification).
-2. Run the reconciliation again with one `--merged` per pull request:
+Where an ordinary item has a `verifying-merge-unread` finding with an empty cause and no usable watch box lines:
+
+1. Use the linked-PR read of [oversee-events.md § Verification](../references/oversee-events.md#verification) to identify the pull request that delivered the item. If the read leaves several candidates, report the ambiguity and leave its boxes open.
+2. Run reconciliation again with the identified pull request:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime reconcile-items --merged [ITEM]=[OWNER/REPO]#[N]
 ```
 
-The verb reads each named pull request's merge from GitHub and judges the item's boxes from the latest one.
+The verb reads the named merge from GitHub. For an approved mirror, a named pull request adds a candidate and the same delivery proof still applies.
 
 - Take their due, overdue and eligible waiting boxes through the same evidence and completion steps.
 - Keep blocked boxes open.

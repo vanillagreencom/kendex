@@ -682,8 +682,8 @@ fn a_shared_mirror_proof_refusal_keeps_the_scheduled_team_report() {
     let standalone = rest_pull(3, "2026-10-02T00:00:00Z", OID);
     for (name, reply) in [
         ("closed-1.json", json!([carrier, standalone])),
-        ("pull-8.json", carrier),
-        ("pull-3.json", standalone),
+        ("pull-8.json", carrier.clone()),
+        ("pull-3.json", standalone.clone()),
     ] {
         fs::write(root.join(name), reply.to_string()).unwrap();
     }
@@ -694,43 +694,60 @@ fn a_shared_mirror_proof_refusal_keeps_the_scheduled_team_report() {
   */pulls/[0-9]*) file=pull-${2##*/}.json ;;\n  */releases\\?*) printf '[]\\n'; exit 0 ;;\n  *) exit 1 ;;\nesac\ncat \"${0%/*}/$file\"\n",
     );
     let original_fleet = fs::read(&fleet).unwrap();
-    let out = support::isolated()
-        .current_dir(root)
-        .env("OVERSEE_WATCH_TRACKER", root.join("linear"))
-        .env("RECONCILE_GH_CLI", &gh)
-        .args(["--state-dir", "state", "reconcile-items"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let report = &report["result"];
-    assert_eq!(report["counts"]["items"], 3, "{report}");
-    assert!(
-        report["findings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|finding| {
-                finding["issue"] == "T-1"
-                    && finding["kind"] == "verifying-merge-unread"
-                    && finding["detail"]["cause"] == "approved-delivery-record-missing"
-            }),
-        "{report}"
-    );
-    let lines = report["lines"].as_array().unwrap();
-    assert_eq!(lines.len(), 2, "{report}");
-    for id in ["T-2", "T-3"] {
+    let mut later = rest_pull(10, "2026-10-03T00:00:00Z", OID);
+    later["title"] = json!("fix(T-1): later pull request");
+    let linked = &["--merged", "T-1=Owner/Repo#8"][..];
+    for (competing, args, cause) in [
+        (false, &[][..], "approved-delivery-record-missing"),
+        (false, linked, "approved-delivery-record-missing"),
+        (true, linked, "approved-delivery-candidates-ambiguous"),
+    ] {
+        if competing {
+            fs::write(
+                root.join("closed-1.json"),
+                json!([later, carrier, standalone]).to_string(),
+            )
+            .unwrap();
+        }
+        let out = support::isolated()
+            .current_dir(root)
+            .env("OVERSEE_WATCH_TRACKER", root.join("linear"))
+            .env("RECONCILE_GH_CLI", &gh)
+            .args(["--state-dir", "state", "reconcile-items"])
+            .args(args)
+            .output()
+            .unwrap();
         assert!(
-            lines.iter().any(|line| line
-                .as_str()
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let report = &report["result"];
+        assert_eq!(report["counts"]["items"], 3, "{report}");
+        assert!(
+            report["findings"]
+                .as_array()
                 .unwrap()
-                .starts_with(&format!("verifying {id} "))),
+                .iter()
+                .any(|finding| {
+                    finding["issue"] == "T-1"
+                        && finding["kind"] == "verifying-merge-unread"
+                        && finding["detail"]["cause"] == cause
+                }),
             "{report}"
         );
+        let lines = report["lines"].as_array().unwrap();
+        assert_eq!(lines.len(), 2, "{report}");
+        for id in ["T-2", "T-3"] {
+            assert!(
+                lines.iter().any(|line| line
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("verifying {id} "))),
+                "{report}"
+            );
+        }
     }
     assert_eq!(fs::read(&fleet).unwrap(), original_fleet);
     let linear = fs::read_to_string(root.join("linear.log")).unwrap();
