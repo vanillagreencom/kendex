@@ -24,7 +24,7 @@ kendex also installs decider, which supplies the decision-record format, and the
 
 The author follows the [file-type guidance](SKILL.md#per-file-type) to find the rules and example for the document. The author verifies claims against their source. The [rewrite workflow](workflows/rewrite.md) uses the project's independent review route to check the result on readers' tasks.
 
-On the first Markdown edit of a session, the docs-writing-note hook suggests the default type, rules and example if commit-guards is installed in the same scope. Otherwise, it points to the file-type table. The edit proceeds in either case. Where the project enables commit-guards, it checks changes at commit and can check a commit range in CI. Its md-type check rejects selected Markdown files with an unclosed fence or block. Its md-refs check verifies selected references. Refresh delivers the skill and the hook, so a repository needs no `AGENTS.md` line that sends Markdown edits here.
+On the first eligible Markdown edit of a session, the docs-writing-note hook uses the commit-guards `md-type` command to suggest the default type, rules and example. A project hook can use the global installation when its own scope has no `md-type`. When the hook has no file-type route, it points to the file-type table. The edit proceeds in either case. Where the project enables commit-guards, it checks changes at commit and can check a commit range in CI. Its md-type check rejects selected Markdown files with an unclosed fence or block. Its md-refs check verifies selected references. Refresh delivers the skill and the hook, so a repository needs no `AGENTS.md` line that sends Markdown edits here.
 
 ## Setup
 
