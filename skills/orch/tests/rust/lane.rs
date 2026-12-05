@@ -10237,3 +10237,84 @@ fn running_headroom_marks_read_the_balance_of_a_paced_account() {
     );
     assert_eq!(controller["headroom"], "54", "{controller}");
 }
+
+#[test]
+fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = fleet.state_dir().join(".copilot");
+    let bin = fleet.state_dir().join("bin");
+    std::fs::create_dir_all(&account).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(
+        account.join("config.json"),
+        json!({"copilotTokens": "token-counted-mark"}).to_string(),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(account_fixtures().join("usage-curl/curl"), bin.join("curl"))
+        .unwrap();
+    std::fs::write(
+        fleet.state_dir().join("token-counted-mark.copilot.json"),
+        json!({
+            "quota_reset_date_utc": clock::iso_utc(epoch_now() + 26 * 86_400),
+            "quota_snapshots": {"premium_interactions": {
+                "entitlement": 1_000_000,
+                "remaining": 70_000,
+                "token_based_billing": true,
+            }},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let state = fleet.state_dir().display().to_string();
+    let account = account.display().to_string();
+    fleet.env.extend([
+        ("PATH".to_owned(), tool_path(&[&bin])),
+        ("USAGE_FIXTURE_DIR".to_owned(), state.clone()),
+        ("AGENT_RUNTIME_ACCOUNT_STATE_DIR".to_owned(), state),
+        ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), account.clone()),
+        (
+            "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
+            "7".to_owned(),
+        ),
+        ("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()),
+    ]);
+    let mut record = fleet.fleet();
+    record["controller"] = json!({
+        "generation": 1, "harness": "copilot", "account": account, "server": 1, "pane": "%1",
+    });
+    std::fs::write(fleet.fleet_path(), record.to_string()).unwrap();
+
+    let worker = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        &account,
+        "--min-headroom-pct",
+        "7",
+    ]));
+    let controller = reply(&fleet.run(&["marks", "--fleet"]));
+    let worker = &worker["result"];
+    let controller = &controller["result"];
+    assert_eq!(worker["record"]["measured_through"], "local", "{worker}");
+    assert_eq!(
+        worker["record"]["credits"]["remaining"].as_f64(),
+        Some(70_000.0),
+        "{worker}"
+    );
+    assert_eq!(
+        worker["record"]["credits"]["granted"].as_f64(),
+        Some(1_000_000.0),
+        "{worker}"
+    );
+    assert_eq!(
+        (worker["exit"].as_i64(), controller["key"].as_str()),
+        (Some(3), Some("mark-reached")),
+        "worker={worker}\ncontroller={controller}"
+    );
+    assert_eq!(controller["kind"], "headroom", "{controller}");
+    assert_eq!(controller["value"], "7", "{controller}");
+}

@@ -1427,10 +1427,17 @@ const MONTHLY: &str = "monthly";
 const PACED: &str = "paced";
 
 #[derive(Clone, Copy)]
+enum CountedQuota {
+    Whole { remaining: u64, granted: u64 },
+    Float { remaining: f64, granted: f64 },
+}
+
+#[derive(Clone, Copy)]
 struct MonthlyRoom {
     used: f64,
     left: f64,
     paced: Option<f64>,
+    credits: Option<CountedQuota>,
 }
 
 impl MonthlyRoom {
@@ -1440,21 +1447,55 @@ impl MonthlyRoom {
             return None;
         }
         let used = number(&row.raw, "monthly_pct")?;
-        let left = row
+        let (left, credits) = row
             .credits
             .as_ref()
             .and_then(|credits| {
                 // The local reading keeps the counted quota. A hosted monthly row
                 // reports only its whole-number percentage.
-                let grant = number(credits, "granted").filter(|g| *g > 0.0)?;
-                Some(100.0 * (number(credits, "remaining")? / grant).clamp(0.0, 1.0))
+                let granted = credits.get("granted")?;
+                let remaining = credits.get("remaining")?;
+                let grant = granted.as_f64().filter(|g| *g > 0.0)?;
+                let balance = remaining.as_f64()?;
+                let left = 100.0 * (balance / grant).clamp(0.0, 1.0);
+                let counted = (row.measured_through == LOCAL).then(|| {
+                    match whole_credit_count(remaining).zip(whole_credit_count(granted)) {
+                        Some((remaining, granted)) => CountedQuota::Whole { remaining, granted },
+                        None => CountedQuota::Float {
+                            remaining: balance,
+                            granted: grant,
+                        },
+                    }
+                });
+                Some((left, counted))
             })
-            .unwrap_or(100.0 - used);
+            .unwrap_or((100.0 - used, None));
         Some(Self {
             used,
             left,
             paced: Self::period_left(row, now).map(|remaining| left - 100.0 * remaining),
+            credits,
         })
+    }
+
+    fn reaches_mark(self, mark: u32) -> bool {
+        match self.credits {
+            Some(CountedQuota::Whole { remaining, granted }) => {
+                u128::from(remaining.min(granted)) * 100 <= u128::from(mark) * u128::from(granted)
+            }
+            Some(CountedQuota::Float { remaining, granted }) => {
+                // Scale both products by the same power of two if either
+                // could overflow. Keep the original fractional counts.
+                let scale = if granted > f64::MAX / 100.0 {
+                    1.0 / 128.0
+                } else {
+                    1.0
+                };
+                remaining.clamp(0.0, granted) * (100.0 * scale)
+                    <= granted * (f64::from(mark) * scale)
+            }
+            None => self.left <= f64::from(mark),
+        }
     }
 
     fn period_left(row: &AccountRow, now: u64) -> Option<f64> {
@@ -1490,6 +1531,21 @@ impl MonthlyRoom {
             "room"
         }
     }
+}
+
+/// The listing can retain a Copilot usage count as a floating-point JSON
+/// number. Accept whole values only within the range that preserves adjacent
+/// integers so the cast never truncates a fractional or unverified count.
+fn whole_credit_count(value: &Value) -> Option<u64> {
+    const MAX_SAFE_COUNT: f64 = ((1_u64 << f64::MANTISSA_DIGITS) - 1) as f64;
+    value.as_u64().or_else(|| {
+        let count = value.as_f64()?;
+        if (0.0..=MAX_SAFE_COUNT).contains(&count) && count.fract() == 0.0 {
+            Some(count as u64)
+        } else {
+            None
+        }
+    })
 }
 
 /// The bucket the model-scoped windows share; every other row of
@@ -2424,7 +2480,8 @@ fn judge(
     today: &str,
     now: u64,
 ) -> Judged {
-    let max = f64::from(req.bound().unwrap_or(settings.max_pct));
+    let max_pct = req.bound().unwrap_or(settings.max_pct);
+    let max = f64::from(max_pct);
     let launch = req.launch();
     let monthly = MonthlyRoom::read(row, now);
     let ordinary = |window: &Binding| monthly.is_none() || window.bucket != MONTHLY;
@@ -2504,7 +2561,10 @@ fn judge(
     let monthly_verdict = monthly.map(|monthly| {
         if !running_mark {
             monthly.verdict(max)
-        } else if monthly.left <= 100.0 - max {
+        } else if 100_u32
+            .checked_sub(max_pct)
+            .is_some_and(|mark| monthly.reaches_mark(mark))
+        {
             "walled"
         } else {
             "room"
