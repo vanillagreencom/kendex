@@ -10184,3 +10184,56 @@ fn a_worker_reaches_its_headroom_mark_on_a_paced_account() {
         );
     }
 }
+
+#[test]
+fn running_headroom_marks_read_the_balance_of_a_paced_account() {
+    let mut fleet = Fleet::new(4);
+    fleet.init_fleet();
+    let account = "/accounts/.copilot";
+    let reset = clock::iso_utc(epoch_now() + 26 * 86_400);
+    fleet.plant_listing(&[json!({
+        "harness": "copilot",
+        "config_dir": account,
+        "status": "ok",
+        "monthly_pct": 46,
+        "resets": {"monthly": reset},
+    })]);
+    fleet.env.extend([
+        (
+            "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
+            "5".to_owned(),
+        ),
+        ("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()),
+    ]);
+    let mut record = fleet.fleet();
+    record["controller"] = json!({
+        "generation": 1, "harness": "copilot", "account": account, "server": 1, "pane": "%1",
+    });
+    std::fs::write(fleet.fleet_path(), record.to_string()).unwrap();
+
+    let worker = reply(&fleet.run(&[
+        "lane",
+        "pick",
+        "--fleet",
+        "--harness",
+        "copilot",
+        "--lane",
+        account,
+        "--min-headroom-pct",
+        "3",
+    ]));
+    let controller = reply(&fleet.run(&["marks", "--fleet"]));
+    let worker = &worker["result"];
+    let controller = &controller["result"];
+    assert!(
+        worker["record"]["paced_headroom_pct"].as_f64().unwrap() < 0.0,
+        "{worker}"
+    );
+    assert_eq!(worker["record"]["headroom_pct"], 54, "{worker}");
+    assert_eq!(
+        (worker["exit"].as_i64(), controller["key"].as_str()),
+        (Some(0), Some("below-mark")),
+        "worker={worker}\ncontroller={controller}"
+    );
+    assert_eq!(controller["headroom"], "54", "{controller}");
+}

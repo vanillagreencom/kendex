@@ -1315,8 +1315,9 @@ pub struct PickRequest {
     pub max_pct: Option<u32>,
     /// The headroom a caller's own judgement triggers at, the succession
     /// walk's and the turn-end hook's mark (`--min-headroom-pct T`): the
-    /// same bound in the record's own unit, `100 - T` percent used, so a
-    /// pick admits only an account the caller would not hand off on.
+    /// same bound in the record's own unit, `100 - T` percent used. A
+    /// running mark reads the actual monthly balance. A start may still
+    /// use a paced account as a fallback.
     pub min_headroom_pct: Option<u32>,
     /// Hold the account's own binding bucket to the bound beside the
     /// model's window (`--binding-floor`): the overseer's next judgement
@@ -2500,9 +2501,14 @@ fn judge(
     // A named overseer start can omit projection. Its local sign-in check
     // still identifies a start, where a paced account remains a fallback.
     let running_mark = !launch && !req.opens_here && req.min_headroom_pct.is_some();
-    let monthly_verdict = monthly.map(|monthly| match monthly.verdict(max) {
-        PACED if running_mark => "walled",
-        verdict => verdict,
+    let monthly_verdict = monthly.map(|monthly| {
+        if !running_mark {
+            monthly.verdict(max)
+        } else if monthly.left <= 100.0 - max {
+            "walled"
+        } else {
+            "room"
+        }
     });
     // A reading older than one lane at a window's burn takes to spend the
     // room it shows on that window below the bound vouches for no room
