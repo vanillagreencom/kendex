@@ -1214,9 +1214,12 @@ done
 reset_world
 
 # The merge group of kendex#7841 changed thirteen Jarvis documents and their
-# renders. Of the suites, docs-audit reads SKILL.md beside an installed copy
-# and command-declarations declares it as an input; the rest only print or
-# compare the paths.
+# renders. Of the suites, only command-declarations reads one: its program
+# reads its own package's SKILL.md. The rest only print or compare the
+# paths. docs-audit's program reads the SKILL.md of its own docs-writing
+# copy, and its fixture writes README.md files; the bare names match Jarvis's
+# documents, so the reach may hold docs-audit, and this row neither requires
+# nor forbids it.
 JARVIS_7841="$(printf '%s\n' README.md SKILL.md documentation/HIW-sessions.md documentation/HIW-tasks.md \
   documentation/HIW-tools.md references/agent-reach.md references/browser.md references/control-host-events.md \
   references/home-layout.md references/owner-asks.md references/session-command.md workflows/efficiency-audit.md \
@@ -1229,7 +1232,6 @@ for suite in controls owner-asks watch-loop forward session succession successio
   ! grep -qxF "skills/jarvis/tests/$suite.test.sh" <<<"$REACH" || unread="$unread $suite"
 done
 [ "$RC" -eq 0 ] && [ -z "$unread" ] \
-  && grep -qxF skills/jarvis/tests/docs-audit.test.sh <<<"$REACH" \
   && grep -qxF skills/jarvis/tests/command-declarations.test.sh <<<"$REACH" \
   && ok "--suite-reach: the kendex#7841 Jarvis documents keep only the suites that read them" \
   || bad "--suite-reach: the kendex#7841 Jarvis documents keep only the suites that read them" \
