@@ -2,7 +2,7 @@
 
 Read when writing, editing or reviewing a `README.md`.
 
-Write for the consumer's intended audience. Readers include people choosing or using the package and agents routed there by instructions. Include each section the package needs in this order.
+Write for the intended audience, including people choosing or using the package and agents its instructions send to the README. Include the sections those readers need in this order.
 
 1. A brief description: what it is and who it is for.
 2. A screenshot, where the thing has a screen.
@@ -13,6 +13,6 @@ Write for the consumer's intended audience. Readers include people choosing or u
 7. Setup or customise: only the must-know settings.
 8. Licence.
 
-Use plain words. Include technical terms and engineering details readers need to choose, install or use the package. Keep design rationale and implementation history in their owning documents. When `--help` provides the command listing, refer readers there. Read [the README example](../examples/readme.md).
+Use plain words. Keep only the technical terms and engineering details readers need to choose, install or use the package. Keep design rationale and implementation history in their owning documents. When `--help` provides the command listing, refer readers there. Read [the README example](../examples/readme.md).
 
 When independent package parts need separate explanations under [the human-page split rule](human-page.md#when-to-split), keep How it works to one short paragraph and a pointer table. Each row names the person's question and links to its `documentation/HIW-<topic>.md` page. The end-to-end page owns the full explanation; the README introduces it without repeating its steps. Read [the finished HIW example](../examples/HIW-tasks.md) before writing a package page.

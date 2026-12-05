@@ -76,7 +76,7 @@ Follow the repository's declared file-type route where it has one. Supporting ev
 
 ### One home per fact
 
-Link to the owner of a value, inventory or procedure. Classify user help, operating steps, skill procedures and reference contracts by file type first. Route internal design claims in this order.
+Point readers to the source that owns a value, roster, inventory or procedure. Use the code or tool output when it owns the fact. Classify user help, operating steps, skill procedures and reference contracts by file type first. Route internal design claims in this order.
 
 1. Put a choice that meets the decider bar in a decision record. Give the choice, reason, rejected alternative and revisit trigger.
 2. Put the approach that governs a task, its reason and its current rules in a principle doc. Cite the decision ID for the choice it follows.
@@ -84,14 +84,14 @@ Link to the owner of a value, inventory or procedure. Classify user help, operat
 
 ### Rules
 
-Before adding an agent rule, identify the task step, what the agent reads at that step, the act it takes and the dated mistake the rule prevents. Put the case in the work item or commit. Put the rule where the agent needs it.
+Before adding an agent rule, name the task step by what the agent does there. Identify what the agent already reads at that step. Write the act in one sentence where the agent reads it. Record the dated mistake the rule prevents in the work item or commit.
 
 To fix a missed rule, use the first option that fits.
 
 1. Remove the step that permits the mistake, or let the tool perform the act.
 2. Have that step's tool print the instruction as an advisory.
 3. Move the rule into the step.
-4. Ask what the agent should do at that step. For a judgment call, have the agent answer in its own words where the reader already looks. An inapplicable case names its reason. Leave the answer to human or agent review.
+4. For a judgment call, ask what the agent should do at the step. Have the agent answer in its own words where the reader already looks. Ask for the reason when the case does not apply. Leave the answer to human or agent review.
 
 A tool refuses only an exact case whose wrong pass cannot be undone. Apply code-quality's guidance on over-engineering before adding a refusal.
 
@@ -128,7 +128,7 @@ Use repository scratch, `tmp/` by default, for new working plans, research, meas
 - Follow the repository's format and validator. By default, keep paragraphs and list items on single lines. Separate blocks with blank lines and preserve tables and fenced code.
 - Resolve relative links. Say when to read each target or what it holds.
 - Keep dates, attribution, sources and supersession where they establish current rules or qualify evidence.
-- Reuse installed package rules through the package and its project settings. Keep literal paths in commands, settings and other program inputs that need them.
+- Reuse rules through the installed package. Use its project settings for local instructions. Keep literal paths in commands, settings and other program inputs that need them.
 
 ## Writing
 
