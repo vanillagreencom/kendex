@@ -35,6 +35,8 @@ Keep a local patched build only as a named unblocker.
 
 ## Scratch files
 
+- Capture only the element or rectangle under judgement.
+- Open a saved picture only when a model must judge it.
 - Keep the session's scratch work under its own folder, `tmp/scratch/` in the [home layout](home-layout.md), separate from user drafts and official records.
 - Other files under `tmp/` are state of the packages that wrote them; leave them to their writers.
 - Remove scratch files when their work ends.

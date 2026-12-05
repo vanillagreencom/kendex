@@ -57,8 +57,9 @@ See workflows/tasks.md.
 --archived FILE, an absolute or home-relative path inside the archive beside
 the selected handoff, adds or enriches FILE's line in that archive's INDEX.md in the
 form of references/long-session.md § Handoff. New rows are dated by FILE's
-records; retained rows keep their dates and provenance fields. Keys:
-archive-outside, archive-missing, archive-unreadable, index-unwritable.
+records; retained rows keep their dates and provenance fields. Once FILE is
+indexed, expired unindexed succession copies are removed. Keys: archive-outside,
+archive-missing, archive-unreadable, index-unwritable, archive-cleanup-failed.
 Success prints the line after `progress-log: indexed `.
 
 --check-state reads the selected handoff's State section and writes nothing.
@@ -89,13 +90,14 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from uuid import UUID
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "scripts/lib"))
 from progress import (DEFAULT_HANDOFF, FIELDS, INDEX, archive_dir, check_state, format_record,  # noqa: E402
-                      change_state, enrich_index, handoff_path, ids, index_line, named_entry, record_id, state_entries,
-                      state_ids, state_key)
+                      change_state, enrich_index, expired_succession_copy, handoff_path, ids, index_ends, index_line,
+                      named_entry, record_id, state_entries, state_ids, state_key)
 from sections import headings, section  # noqa: E402
 import watch  # noqa: E402
 
@@ -503,7 +505,8 @@ def retire_actions(home, item, retiring):
 
 def index(handoff, archived):
     """Index archived in place, or import its retained row from the source archive."""
-    archive = archive_dir(handoff).resolve()
+    selected_archive = archive_dir(handoff)
+    archive = selected_archive.resolve()
     archived = archived.resolve()
     if archive not in archived.parents:
         raise Refusal("archive-outside", archived)
@@ -518,6 +521,8 @@ def index(handoff, archived):
     try:
         with path.open("a+b") as out:
             fcntl.flock(out, fcntl.LOCK_EX)
+            if not archived.exists():
+                raise Refusal("archive-missing", archived)
             out.seek(0)
             held = out.read().decode("utf-8")
             updated, line = enrich_index(held, line)
@@ -526,6 +531,15 @@ def index(handoff, archived):
             out.write(updated.encode("utf-8"))
             out.flush()
             os.fsync(out.fileno())
+            if not selected_archive.is_symlink():
+                indexed, now = index_ends(updated), time.time()
+                target = archive
+                try:
+                    for target in archive.iterdir():
+                        if target.name not in indexed and expired_succession_copy(target, now):
+                            target.unlink(missing_ok=True)
+                except OSError as error:
+                    raise Refusal("archive-cleanup-failed", target, str(error)) from error
     except (OSError, UnicodeError) as error:
         raise Refusal("index-unwritable", path) from error
     return line
@@ -892,6 +906,8 @@ def main():
             line = index(handoff_path(home, args.handoff), handoff_path(home, args.archived))
         except Refusal as refusal:
             print("progress-log: %s=%s %s" % (refusal.args[0], refusal.args[1], FIX_HANDOFF), file=sys.stderr)
+            if len(refusal.args) > 2:
+                print(refusal.args[2], file=sys.stderr)
             return 2
         print("progress-log: indexed " + line, end="")
         return 0

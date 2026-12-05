@@ -84,6 +84,8 @@ class SuccessionContract(SessionContract):
         # itself, changes the account a context mark keeps, or drops the
         # Jarvis seat and with it Jarvis's own succession.
         before = self.running()
+        handoff = self.home / "state/handoff.md"
+        contents = handoff.read_text()
         predecessor = self.started()[-1]
         brief = self.root / "brief.md"
         brief.write_text("Watch the release.\n")
@@ -100,8 +102,8 @@ class SuccessionContract(SessionContract):
         prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
         self.assertEqual([row["prompt"] for row in prompts if row["id"] == successor["id"]],
                          [START_BRIEF + " Watch the release."], "the successor missed the updated private brief")
-        archived = list((self.home / "state/archive").glob("handoff-*.md"))
-        self.assertEqual([path.read_text() for path in archived], ["# Handoff\nWhere the work stands.\n"])
+        self.assertEqual(handoff.read_text().partition("\n\n")[2], contents)
+        self.assertEqual(list((self.home / "state/archive").glob("handoff-*.md")), [])
 
     def test_usage_wall_with_no_alternative_resumes_the_same_session_after_reset(self):
         scoped_tmux = reached_through_path(self.root)
@@ -192,9 +194,13 @@ class SuccessionContract(SessionContract):
     def test_usage_wall_hands_over_to_a_free_account_before_reset(self):
         alternative = self.plant_account("claude-b", 20)
         before = self.running()
+        handoff = self.home / "state/handoff.md"
+        contents = handoff.read_text()
         answer, code = self.succeed(account_walled=True, usage_wall=before)
         self.assertEqual((answer["state"], answer["account"], code), ("running", str(alternative), 0), self.stderr)
         self.assertNotEqual(self.handed_over(before)["session_id"], before["session_id"])
+        self.assertEqual(handoff.read_text().partition("\n\n")[2], contents)
+        self.assertEqual(list((self.home / "state/archive").glob("handoff-*.md")), [])
 
     def test_resume_distinguishes_failures_before_and_after_the_child_starts(self):
         with patch.dict(os.environ, self.env | {"JARVIS_BASH": self.env["JARVIS_TEST_BASH"]}, clear=True):

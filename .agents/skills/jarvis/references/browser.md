@@ -73,6 +73,8 @@ When the assistant cannot finish, put the page in front of the user or send a li
 
 ## Forms and captures
 
+- Capture only the element or rectangle under judgement.
+- Open a saved picture only when a model must judge it.
 - Use an absolute capture path under the home's scratch folder in [computer-use.md:Scratch files](computer-use.md#scratch-files).
 - Check the site, signed-in account and destination before filling a form.
   - Fill from the approved source values.

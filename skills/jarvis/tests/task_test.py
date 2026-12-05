@@ -1027,6 +1027,29 @@ sys.exit(task.main())
     def front_window(self):
         return self.tmux("display-message", "-p", "-t", "=jarvis:", "#{window_id}").stdout.strip()
 
+    def test_expired_failed_task_scratch_is_removed_and_results_are_kept(self):
+        tasks = self.record_path.parent / "tasks"
+        records = {}
+        for name in ("expired", "recent", "running"):
+            record = self.launch("claude", suffix=" " + name)
+            records[name] = record
+            Path(record["result_path"]).write_text("Output: " + name + "\n")
+            if name != "running":
+                record = self.call("complete", "--id", record["id"], "--outcome", "failed")
+                self.assertEqual(record["cleanup"]["state"], "kept")
+            if name == "expired":
+                record["completion"]["at"] -= 73 * 3600
+                (tasks / (record["id"] + ".json")).write_text(json.dumps(record))
+
+        expired = records["expired"]["id"]
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [expired]})
+        self.assertEqual(self.call("status", "--id", expired)["cleanup"]["state"], "done")
+        for name, record in records.items():
+            with self.subTest(task=name):
+                self.assertEqual(Path(record["scratch"]).is_dir(), name != "expired")
+                self.assertEqual(Path(record["result_path"]).read_text(), "Output: " + name + "\n")
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+
     def test_cleanup_front_window(self):
         # The owner reads the other task, then the shown one. Closing the
         # window in front leaves tmux to pick its last one, the other task's;
@@ -1265,8 +1288,8 @@ sys.exit(task.main())
                 'SERVER_ENDED = {"server-gone"}'),), "test_a_task_whose_server_ended_reads_controller_ended"),
             ("rollback-browser", "task.py", (("self.stop_browser(record)\n                    shutil.rmtree(scratch)",
                 "shutil.rmtree(scratch)"),), "test_failed_browser_launch_stops_its_browser"),
-            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                scratch = Path(record",
-                "scratch = Path(record"),), "test_failed_browser_launch_stops_its_browser"),
+            ("cleanup-browser", "task.py", (("self.stop_browser(record)\n                if scratch.exists():",
+                "if scratch.exists():"),), "test_failed_browser_launch_stops_its_browser"),
             ("complete-teardown", "task.py", (('            if not record["cleanup"]:\n', "            if False:\n"),),
              "test_complete_closes_the_task_s_window_and_browser"),
             ("complete-retry", "task.py", (

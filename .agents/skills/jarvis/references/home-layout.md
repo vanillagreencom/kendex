@@ -21,9 +21,8 @@ Read when setting up a Jarvis home, adding an agent, skill or workstream, choosi
 | `tmp/` | Local | Scratch files, which stay on this machine |
 | `.env.local`, or the private env file selected by `KENDEX_ENV_FILE` | Local | Secrets, which stay on this machine |
 
-- `state/handoff.md`: `jarvis-session succeed` saves and hands over this file only. `progress-log` and `owner-unanswered` select another through `--handoff PATH` under [Handoff](long-session.md#handoff).
-- `state/archive/`: [Handoff](long-session.md#handoff) owns what the session model writes here. `jarvis-session succeed` saves its own copy of the handoff as `handoff-<generation>-<id>.md`.
-- `state/archive/INDEX.md`: `progress-log --archived` writes these lines, under [Handoff](long-session.md#handoff). `owner-unanswered` reads any file it does not list, such as the copy `jarvis-session succeed` saves.
+- `state/handoff.md`: `jarvis-session succeed` updates this file for the next Start. `progress-log` and `owner-unanswered` select another through `--handoff PATH` under [Handoff](long-session.md#handoff).
+- `state/archive/` and its `INDEX.md`: follow [Handoff](long-session.md#handoff) for replacement archives, indexing and retention.
 - Other files under `state/`: an app-managed home limits model file and shell writes to this folder.
 - The controller record: the session runtime and the native SessionStart hook write it. The runtime writes no start-critical record under `state/`.
 - `owner-asks.json`: the [owner-ask operations](owner-asks.md) retain it. Satellites call this main-owned authority and hold no local copy.

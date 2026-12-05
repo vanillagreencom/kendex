@@ -60,6 +60,7 @@ Use `.agents/skills/jarvis/scripts/jarvis-section FILE 'Heading text'` to read a
 10. Read no other record before the first decision.
 11. Before taking the selected action, load its sections under [Action routes](#action-routes).
 12. Follow [Handoff replacement](#handoff-replacement).
+    - Run `.agents/skills/jarvis/scripts/task cleanup --home HOME --expired` under [Task command](../references/session-command.md#task-command).
 13. Write the current handoff under the [Handoff](../references/long-session.md#handoff) contract.
 14. Enter the [Event loop](#event-loop).
 
@@ -157,6 +158,7 @@ Load each named section with `jarvis-section` before the step that acts on it.
 4. Refresh changed lines in the handoff's four required sections and its checkpoint coverage.
    - Correct the State lines `progress-log --check-state` lists under the handoff contract in the same write.
    - Follow Handoff replacement before converting an older handoff.
+   - Run `.agents/skills/jarvis/scripts/task cleanup --home HOME --expired` under [Task command](../references/session-command.md#task-command).
    - Run the consumer's registered checks from its standing instructions.
    - Record their results at their owning tracker items.
 5. Prepare the complete Markdown report using communication's report template.
@@ -201,11 +203,11 @@ Load each named section with `jarvis-section` before the step that acts on it.
 6. Run `.agents/skills/jarvis/scripts/jarvis-session succeed --home HOME` from the Jarvis package installed in that home.
    - A caller that has positively established an account wall runs `.agents/skills/jarvis/scripts/jarvis-session succeed --home HOME --account-walled`. The command binds that wall to the recorded controller's account, and excludes that account even when its reading reports room or cannot measure it. An eligible alternative can succeed; without one, the command refuses before ending the predecessor.
    - Ordinary context or voluntary succession omits the flag.
-   - The command selects a successor through agent-runtime's controller preference walk and account pick, from the first `AGENT_RUNTIME_CONTROLLER_PREFERENCE` entry to the recorded account and its choice. The home and saved handoff stay with the successor.
+   - The command selects a successor through agent-runtime's controller preference walk and account pick, from the first `AGENT_RUNTIME_CONTROLLER_PREFERENCE` entry to the recorded account and its choice. The successor uses the same home and live handoff.
    - Where no account has room, the walk takes one account nothing measured: the recorded account where the mark leaves it in, else a signed-in account whose usage query was refused with HTTP 429. The successor's record then carries `scope: unmeasured`.
    - When neither exists, or an entry's account reading fails, succession refuses before the predecessor ends.
    - A missing orch dependency refuses succession before the predecessor ends; report the returned account and failure to the owner.
-   - The command saves the handoff, then selects a successor, leaving out a Claude Code account that has not finished first-run setup. agent-runtime opens the successor in a new window of the same tmux session. It ends the predecessor only after confirming the successor's native identity and recording its first model response to the Start brief.
+   - The command updates the live handoff, then selects a successor, leaving out a Claude Code account that has not finished first-run setup. agent-runtime opens the successor in a new window of the same tmux session. It ends the predecessor only after confirming the successor's native identity and recording its first model response to the Start brief.
 7. Read `jarvis-session status --home HOME` for the transfer.
    - An open transfer answers `handing-over`; read its status before retrying `succeed`.
    - A failed attempt whose note holds its account, such as `successor-not-ready` or a login wall at the successor's first turn, records that account `unproved`, and `succeed` goes on to the next account, never to one it already tried.

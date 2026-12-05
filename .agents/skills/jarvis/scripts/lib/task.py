@@ -28,6 +28,15 @@ WORKER_PROVIDER = SKILLS / "orch/scripts/lane-host-ssh"
 WORKER_PROCESS_STATES = {"starting", "running", "stopped", "failed"}
 WORKER_LAUNCH_STATES = WORKER_PROCESS_STATES | {"preparing", "prepared"}
 WORKER_CANCEL_STATES = WORKER_LAUNCH_STATES | {"stopping", "closing", "absent"}
+FAILED_SCRATCH_SECS = 72 * 60 * 60
+TASK_ERRORS = (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired)
+
+
+def report_failure(error, identifier=None):
+    print("jarvis-task: refused=" + (error.reason if isinstance(error, Refusal) else type(error).__name__)
+          + (" id=" + identifier if identifier else ""), file=sys.stderr)
+    if isinstance(error, Refusal) and error.detail:
+        print(error.detail, file=sys.stderr)
 
 
 def worker_refusal(answer, action):
@@ -95,7 +104,7 @@ class Task(Session):
         pane = seen["pane"]
         return pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED
 
-    def read(self, *, inspect_worker=False):
+    def read(self, *, inspect_worker=False, inspect_terminal=True):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
         with self.path.open() as stream:
@@ -109,7 +118,7 @@ class Task(Session):
             return record
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable")
-        if record["completion"] is None and record["terminal"]:
+        if inspect_terminal and record["completion"] is None and record["terminal"]:
             try:
                 ended = self.ended(self.inspected())
             except Refusal as unread:
@@ -563,24 +572,53 @@ class Task(Session):
             self.write(record)
             return record
 
-    def cleanup(self):
+    def cleanup(self, *, expired_before=None):
         with self.locked():
-            record = self.read()
-            if record["completion"] is None:
+            record = self.read(inspect_terminal=expired_before is None)
+            completion = record["completion"]
+            done = record["cleanup"] and record["cleanup"]["state"] == "done"
+            if expired_before is not None and (record["v"] != 1 or not completion or done
+                                               or completion["outcome"] != "failed"
+                                               or completion["at"] > expired_before):
+                return None
+            if completion is None:
                 raise Refusal("task-not-completed")
             if record["v"] == 2:
-                return self.finish_worker(record, record["completion"]["outcome"])
-            if not record["cleanup"] or record["cleanup"]["state"] != "done":
+                return self.finish_worker(record, completion["outcome"])
+            if not done:
+                scratch = Path(record["scratch"])
+                result = Path(record["result_path"])
+                if result.is_relative_to(scratch) or result.resolve().is_relative_to(scratch.resolve()):
+                    raise Refusal("result-in-scratch", str(result))
                 if self.launched.exists():
                     self.close_window(record)
                     self.launched.unlink()
                 self.stop_browser(record)
-                scratch = Path(record["scratch"])
                 if scratch.exists():
                     shutil.rmtree(scratch)
                 record["cleanup"] = {"at": time.time(), "state": "done"}
                 self.write(record)
             return record
+
+    @classmethod
+    def cleanup_expired(cls, home, now):
+        tasks = Session(home).path.parent / "tasks"
+        try:
+            paths = sorted(tasks.iterdir())
+        except FileNotFoundError:
+            paths = []
+        cleaned, failed = [], False
+        for path in paths:
+            if path.suffix != ".json":
+                continue
+            try:
+                task = cls(home, path.stem)
+                if task.cleanup(expired_before=now - FAILED_SCRATCH_SECS) is not None:
+                    cleaned.append(task.path.stem)
+            except TASK_ERRORS as error:
+                report_failure(error, path.stem)
+                failed = True
+        return {"cleaned": cleaned}, int(failed)
 
 
 def main():
@@ -603,13 +641,21 @@ def main():
                              " (accounts pick --max-pct 100). The seat reserve and the projected wall still apply.")
     complete = verbs.add_parser("complete")
     complete.add_argument("--outcome", choices=("succeeded", "failed"), required=True)
-    for verb in (launch, complete, verbs.add_parser("cancel"), verbs.add_parser("cleanup"), verbs.add_parser("status")):
+    cleanup = verbs.add_parser("cleanup")
+    target = cleanup.add_mutually_exclusive_group(required=True)
+    target.add_argument("--id")
+    target.add_argument("--expired", action="store_true", help="clean failed desktop tasks at least 72 hours old")
+    for verb in (launch, complete, verbs.add_parser("cancel"), cleanup, verbs.add_parser("status")):
         verb.add_argument("--home", required=True)
-        if verb != launch:
+        if verb not in (launch, cleanup):
             verb.add_argument("--id", required=True)
     args = parser.parse_args()
     task = None
     try:
+        if args.verb == "cleanup" and args.expired:
+            record, code = Task.cleanup_expired(args.home, time.time())
+            print(json.dumps(record, separators=(",", ":")))
+            return code
         task = Task(args.home, str(uuid.uuid4()) if args.verb == "launch" else args.id)
         if args.verb == "launch":
             record = task.launch(args)
@@ -624,11 +670,8 @@ def main():
                 record = task.read(inspect_worker=True)
         print(json.dumps(record, separators=(",", ":")))
         return 0
-    except (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
-        print("jarvis-task: refused=" + (error.reason if isinstance(error, Refusal) else type(error).__name__)
-              + (" id=" + task.path.stem if task else ""), file=sys.stderr)
-        if isinstance(error, Refusal) and error.detail:
-            print(error.detail, file=sys.stderr)
+    except TASK_ERRORS as error:
+        report_failure(error, task.path.stem if task else None)
         return 1
 
 
