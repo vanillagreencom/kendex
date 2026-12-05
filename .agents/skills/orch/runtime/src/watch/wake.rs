@@ -167,17 +167,36 @@ impl HerdrReset {
     }
 
     /// A receipt without a confirmation still owns its one possible send.
-    pub(super) fn confirmed(fleet: &Path, row: &str) -> Option<bool> {
-        let reset = Self::from_row(row)?;
-        let record = load_record(&record_path(fleet)).ok()?;
-        let mark = record.get(HERDR_RESET_RECEIPT)?;
+    /// `Ok(None)` is no mark of this row and target; a wake record that
+    /// cannot be read or parsed is its error, never that absence.
+    pub(super) fn receipt(fleet: &Path, row: &str) -> Result<Option<ResetReceipt>> {
+        let Some(reset) = Self::from_row(row) else {
+            return Ok(None);
+        };
+        let record = load_record(&record_path(fleet))?;
+        let Some(mark) = record.get(HERDR_RESET_RECEIPT) else {
+            return Ok(None);
+        };
         if mark.resume.as_deref() != Some(row)
             || !matches!(&mark.target, WakeTarget::Herdr { herdr } if *herdr == reset.wake)
         {
-            return None;
+            return Ok(None);
         }
-        Some(matches!(mark.outcome, Some(WakeOutcome::Delivered { .. })))
+        Ok(Some(match mark.outcome {
+            Some(WakeOutcome::Delivered { .. }) => ResetReceipt::Delivered,
+            None | Some(WakeOutcome::Unconfirmed { .. } | WakeOutcome::Limit { .. }) => {
+                ResetReceipt::Waiting { since: mark.at }
+            }
+        }))
     }
+}
+
+/// A guarded reset's receipt: its native turn read, or still waiting for
+/// one since the mark was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ResetReceipt {
+    Delivered,
+    Waiting { since: u64 },
 }
 
 pub(super) fn restack_key(item: &str) -> String {

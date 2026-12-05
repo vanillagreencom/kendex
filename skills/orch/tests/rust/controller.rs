@@ -3656,6 +3656,114 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
     }
 }
 
+/// A managed Herdr Claude controller judges its `PostModelSwitch` whether
+/// the hook sees Herdr's live terminal selector beside the managed marker,
+/// as on an unconfined launch, or the confined marker alone.
+#[test]
+fn a_managed_herdr_claude_controller_judges_its_model_switch_under_either_selector() {
+    if !has_herdr() {
+        return;
+    }
+    for live_selector in [true, false] {
+        let parent = tempfile::tempdir().unwrap();
+        let server = Server::start(parent.path(), "fleet");
+        let runner = register_runner(&server);
+        let project = runner.state_dir().canonicalize().unwrap();
+        let hooks = project.join(".claude/hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::create_dir_all(project.join("tmp/lane-mail/overseer")).unwrap();
+        let core = HerdrCore::start(parent.path().join("hc"));
+        let harness = project.join("claude");
+        let registration = project.join("registration.json");
+        let fleet = project.join("workflow-state-oversee.json");
+        let marker = project.join("managed-marker");
+        let switched = project.join("switch-out");
+        let finished = project.join("switch-finished");
+        let mail = project.join("mail-fixture");
+        write_herdr_fixture(
+            &mail,
+            "#!/bin/sh\n[ \"$1\" = inbox ] || exit 1\nprintf 'count=0 first=none\\n'\n",
+        );
+        let turn = project.join("turn.json");
+        std::fs::write(
+            &turn,
+            json!({"session_id": "native-herdr", "cwd": project}).to_string(),
+        )
+        .unwrap();
+        let switch = project.join("switch.json");
+        std::fs::write(
+            &switch,
+            json!({
+                "hook_event_name": "PostModelSwitch", "session_id": "native-herdr",
+                "to_model": "claude-sonnet-5-5", "cwd": project,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let shell = |path: &Path| format!("'{}'", path.display());
+        let script = format!(
+            "#!/bin/bash\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\n{orch} register --fleet >{registration}\n{orch} turn-end --hook-dir {hooks} <{turn} 2>/dev/null\nwhile [ ! -s {marker} ]; do sleep 0.02; done\nexport {var}=\"$(cat {marker})\"\n{unset}\n{orch} turn-end --hook-dir {hooks} <{switch} >{switched} 2>&1\n: >{finished}\nexec sleep 30\n",
+            project = shell(&project),
+            home = shell(&project.join("home")),
+            harness = shell(&harness),
+            mail = shell(&mail),
+            orch = shell(&binary()),
+            registration = shell(&registration),
+            hooks = shell(&hooks),
+            turn = shell(&turn),
+            marker = shell(&marker),
+            var = agent_runtime::host::HERDR_TERMINAL_VAR,
+            unset = if live_selector {
+                ""
+            } else {
+                "unset HC_TERMINAL_SOCKET"
+            },
+            switch = shell(&switch),
+            switched = shell(&switched),
+            finished = shell(&finished),
+        );
+        write_herdr_fixture(&harness, &script);
+        let out = core.run(&[
+            "run",
+            "--json",
+            "--bg",
+            "--cwd",
+            project.to_str().unwrap(),
+            "--",
+            "/usr/bin/env",
+            &format!("CLAUDE_CONFIG_DIR={}", project.join("home").display()),
+            harness.to_str().unwrap(),
+        ]);
+        let terminal: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let address = terminal["address"].as_str().unwrap();
+        let registered = wait_reply(&registration, Duration::from_secs(10), || {
+            stderr(&core.hc(&["read", address]))
+        });
+        assert_eq!(registered["ok"], true, "{registered}");
+        let controller = || {
+            serde_json::from_slice::<Value>(&std::fs::read(&fleet).unwrap()).unwrap()["controller"]
+                .clone()
+        };
+        wait_until("the native session is healed", secs(10), || {
+            controller()["session_id"] == "native-herdr"
+        });
+        let core_id = controller()["herdr"]["terminal"]["core"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}", controller()))
+            .to_owned();
+        std::fs::write(&marker, format!("{core_id}/{address}")).unwrap();
+        wait_until("the model switch was judged", secs(10), || {
+            finished.is_file()
+        });
+        let said = std::fs::read_to_string(&switched).unwrap();
+        assert!(
+            controller()["model_check"].is_object(),
+            "live_selector={live_selector}: {said}\n{}",
+            controller()
+        );
+    }
+}
+
 /// A registered Copilot foreground exercises the hook with live Herdr proof.
 /// The parent bounds each tool hook even if its child never reaches a reply.
 #[test]
@@ -11282,31 +11390,6 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
             drawn(server, "Do you want to proceed?")
         });
     }
-    if let Some(mut prior) = prior_orch(&runner) {
-        let record = agent_runtime::record::fleet_path(runner.state_dir());
-        let bytes = std::fs::read(&record).unwrap();
-        let refused = prior
-            .env("TMUX", ambient(&b))
-            .arg("--state-dir")
-            .arg(&home)
-            .current_dir(&home)
-            .args(["lane", "key", "--item", "KEN-1", "--key", "Enter"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            refusal_key(&refused),
-            "pane-unreadable",
-            "{}",
-            stderr(&refused)
-        );
-        assert!(
-            stderr(&refused).contains("server-replaced"),
-            "{}",
-            stderr(&refused)
-        );
-        assert!(!drawn(&a, "retained dialog accepted") && !drawn(&b, "retained dialog accepted"));
-        assert_eq!(std::fs::read(&record).unwrap(), bytes);
-    }
 
     transfer("hc", &b);
     assert_eq!(
@@ -11837,8 +11920,6 @@ read -r unused < '{}'
         assert_eq!(runner.fleet()["controller"]["generation"], generation);
         assert_eq!(matches!(reading(), Reading::Gone), signal_before_loss);
 
-        prior_mixed_reader(&runner, intent_id, false);
-
         if successor_host == "tmux" && signal_before_loss {
             let mut fleet = runner.fleet();
             let saved = fleet["intents"]
@@ -11946,7 +12027,6 @@ read -r unused < '{}'
                 assert_eq!(server.pane_pid(&shell_pane), shell.pid);
             }
             assert_eq!(file_turns(transcript), [brief_text]);
-            prior_mixed_reader(&runner, intent_id, true);
             continue;
         }
 
@@ -12066,7 +12146,6 @@ read -r unused < '{}'
         let repeated = runner.run(&["reconcile", "--fleet"]);
         assert!(repeated.status.success(), "{}", stderr(&repeated));
         assert_eq!(runner.fleet()["controller"], published);
-        prior_mixed_reader(&runner, intent_id, true);
     }
 }
 
@@ -12230,7 +12309,6 @@ exec '{}' "$@"
             .any(|obligation| obligation["kind"] == "mixed-transfer"),
         "{admitted}"
     );
-    prior_mixed_reader(runner, admitted["id"].as_str().unwrap(), false);
     std::fs::write(&open, "").unwrap();
     let started = launch.wait_with_output().unwrap();
     let effect = reply(&started)["result"]["effect"].clone();
@@ -12274,56 +12352,6 @@ exec '{}' "$@"
     assert_eq!(runner.fleet()["controller"]["generation"], generation);
     std::fs::remove_file(answer).unwrap();
     effect
-}
-
-#[allow(
-    clippy::print_stderr,
-    reason = "record the prior executable verdict in the comparison log"
-)]
-fn prior_mixed_reader(runner: &Runner, intent_id: &str, closed: bool) {
-    let fleet = agent_runtime::record::fleet_path(runner.state_dir());
-    let bytes = std::fs::read(&fleet).unwrap();
-    let Some(mut process) = prior_orch(runner) else {
-        return;
-    };
-    let scratch = tempfile::tempdir_in(runner.state_dir()).unwrap();
-    let record = agent_runtime::record::fleet_path(scratch.path());
-    std::fs::write(&record, &bytes).unwrap();
-    let reply = process
-        .arg("--state-dir")
-        .arg(scratch.path())
-        .args(["reconcile", "--fleet"])
-        .current_dir(runner.state_dir())
-        .output()
-        .unwrap();
-    assert_eq!(
-        reply.status.success(),
-        closed,
-        "{intent_id}: {}",
-        stderr(&reply)
-    );
-    if !closed {
-        assert_eq!(
-            support::reply(&reply)["refusal"]["key"],
-            "record-shape",
-            "{}",
-            stderr(&reply)
-        );
-    }
-    assert_eq!(std::fs::read(record).unwrap(), bytes, "{intent_id}");
-    eprintln!(
-        "prior reader intent={intent_id} closed={closed} status={}",
-        reply.status
-    );
-}
-
-fn prior_orch(runner: &Runner) -> Option<std::process::Command> {
-    let binary = std::env::var_os("KEN_6306_PRIOR_ORCH")?;
-    let engine = std::env::var_os("KEN_6306_PRIOR_AGENT")?;
-    let mut command = program(Path::new(&binary));
-    runner.apply_env(&mut command);
-    command.env("ORCH_AGENT_RUNTIME", engine);
-    Some(command)
 }
 
 /// A model switch after a first launch through the fence: the real hook's

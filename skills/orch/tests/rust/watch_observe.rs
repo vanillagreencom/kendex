@@ -31,6 +31,7 @@ use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{AccountState, Caller, MarkKind, Seat};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Pane, PaneState};
+use agent_runtime::intent::TmuxEndpoint;
 use agent_runtime::observe::{self, ProcessReading};
 use agent_runtime::process::Identity;
 use agent_runtime::reading::Reading;
@@ -43,7 +44,7 @@ use orch_runtime::ops::wall::{self, RecordWallPauses};
 use orch_runtime::settings::{self, Flags as SettingsFlags, Settings};
 use orch_runtime::state::{self, FleetState, Lane, Record};
 use orch_runtime::watch::context;
-use orch_runtime::watch::lanes::{self, Readers, Relaunch, WallRoute, WindowRow};
+use orch_runtime::watch::lanes::{self, Readers, Relaunch, SweptServer, WallRoute, WindowRow};
 use orch_runtime::watch::overseer::{
     self, ContextRead, Judges, MarkKey, Marks, Slot, Source, Verdict,
 };
@@ -118,8 +119,17 @@ impl TestReaders {
         lanes::pane_at(&sockets, server, start, pane)
     }
 
-    fn windows(&self, recorded: Option<&Path>, session: &str) -> Reading<(u64, Vec<WindowRow>)> {
-        lanes::windows_at(recorded.unwrap_or(&self.socket), session)
+    fn windows(
+        &self,
+        server: SweptServer<'_>,
+        session: &str,
+    ) -> Reading<(TmuxEndpoint, Vec<WindowRow>)> {
+        match server {
+            SweptServer::At(None) => {
+                lanes::windows_of(SweptServer::At(Some(&self.socket)), session)
+            }
+            server => lanes::windows_of(server, session),
+        }
     }
 }
 
@@ -455,7 +465,7 @@ macro_rules! lane_driver {
         };
         let pane_read =
             |r: &[PathBuf], s: u64, start: Option<u64>, p: &str| $readers.pane(r, s, start, p);
-        let windows_read = |r: Option<&Path>, session: &str| $readers.windows(r, session);
+        let windows_read = |r: SweptServer<'_>, session: &str| $readers.windows(r, session);
         let mut $name = LaneDriver {
             readers: Readers {
                 pane: &pane_read,
@@ -468,7 +478,7 @@ macro_rules! lane_driver {
                 copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
-                receipts: &lanes::receipts_in,
+                receipts: &agent_runtime::effects::tmux_receipt_pane,
                 zone: &zone,
             },
             settings: settings_with($fleet.runner.state_dir(), $env),
@@ -542,6 +552,8 @@ fn a_lane_is_found_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
 
 /// The pane gone from its server, its server ended, and its server's pid
 /// answering under another start (a reused pid) are each the window gone.
+/// The reused pid's window belongs to no record of the server that listed
+/// it, so the stray sweep reports it once.
 #[test]
 fn a_recorded_pane_the_server_has_not_is_window_gone_on_every_pass() {
     let dir = tempfile::tempdir().unwrap();
@@ -569,23 +581,30 @@ fn a_recorded_pane_the_server_has_not_is_window_gone_on_every_pass() {
     ]);
     let state = fleet.read();
     lane_driver!(server, fleet, readers, driver);
-    for _ in 0..2 {
+    for pass in 0..2 {
         let produced = driver.pass(&state);
+        let (strays, lines): (Vec<_>, Vec<_>) = event_lines(&produced)
+            .into_iter()
+            .partition(|line| line.starts_with("EVENT stray-window "));
         assert_eq!(
-            event_lines(&produced),
+            lines,
             vec![
                 "EVENT window-gone gh-1",
                 "EVENT window-gone gh-2",
                 "EVENT window-gone gh-3"
             ]
         );
+        let reported: Vec<_> = strays
+            .iter()
+            .filter_map(|line| line.split(' ').nth(2))
+            .collect();
+        let once: &[&str] = if pass == 0 { &[shell.as_str()] } else { &[] };
+        assert_eq!(reported, once);
     }
     assert!(
-        driver
-            .baseline
-            .rows
-            .iter()
-            .all(|r| r.kind == "start-stalled" || r.kind == "lane-restart"),
+        driver.baseline.rows.iter().all(|r| {
+            r.kind == "start-stalled" || r.kind == "lane-restart" || r.kind == "stray-window"
+        }),
         "a gone window leaves no observation row: {:?}",
         driver.baseline.rows
     );
@@ -2335,17 +2354,27 @@ fn a_window_nothing_records_is_a_stray_reported_once_and_never_closed() {
         None,
         dir.path(),
     )]);
-    let receipts = fleet.runner.state_dir().join("intents");
-    std::fs::create_dir_all(&receipts).unwrap();
+    let opening = "launch-session:KEN-8:1-1";
+    let receipt = record::receipt_path(fleet.runner.state_dir(), opening);
+    std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
     let receipted = server.open_window("opening", dir.path(), "bash --norc --noprofile");
     std::fs::write(
-        receipts.join("launch-session:KEN-8:1-1.pane"),
-        format!("{receipted} 4242\n"),
+        &receipt,
+        json!({
+            "intent": opening, "pane": receipted, "pid": 4242,
+            "written_at": "2026-01-29T15:20:00Z",
+        })
+        .to_string(),
     )
     .unwrap();
     let viewer = server.open_window("KEN-9", dir.path(), "bash --norc --noprofile");
     let mut doc = fleet.runner.fleet();
     doc["intents"] = json!([{
+        "id": opening, "op": "launch-session", "target": "KEN-8",
+        "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started",
+        "phase": {"phase": "opening", "server": server.pid, "server_start": server.start,
+            "socket": server.socket, "since_ms": 0},
+    }, {
         "id": "launch-session:KEN-9:1-1", "op": "launch-session", "target": "KEN-9",
         "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed",
         "phase": {"phase": "preparing", "step": "host-exec", "at": "provider"},
@@ -2460,11 +2489,16 @@ fn a_window_is_judged_by_the_records_read_after_its_listing() {
         let opened: RefCell<Option<String>> = RefCell::new(None);
         // The window opens and its record is written after the snapshot,
         // as the pass's own lane reads run, and before the sweep lists.
-        let listing = |recorded: Option<&Path>, session: &str| {
+        let listing = |swept: SweptServer<'_>, session: &str| {
             if opened.borrow().is_none() {
                 *opened.borrow_mut() = Some(opens(&server, &fleet, dir.path(), name));
             }
-            lanes::windows_at(recorded.unwrap_or(&server.socket), session)
+            match swept {
+                SweptServer::At(None) => {
+                    lanes::windows_of(SweptServer::At(Some(&server.socket)), session)
+                }
+                swept => lanes::windows_of(swept, session),
+            }
         };
         lane_driver!(server, fleet, readers, driver);
         driver.readers.windows = &listing;
@@ -2490,6 +2524,87 @@ fn a_window_is_judged_by_the_records_read_after_its_listing() {
             .collect();
         assert_eq!(passes, want, "{name}");
         assert!(server.panes().contains(&pane), "{name}: the window stands");
+    }
+}
+
+/// A swept server's input that cannot be read is the pass's failure with
+/// its cause: a retained server's listing, an open launch's receipt there,
+/// or the controller record. Nothing on that server is reported, and the
+/// stray row it held stands.
+#[test]
+fn an_unread_stray_input_fails_the_pass_and_keeps_its_rows() {
+    type Plant = fn(&mut Value, &Path, &Server);
+    let cases: [(&str, Plant, bool, &str); 3] = [
+        ("listing", |_, _, _| {}, true, "stray-sweep-unread server="),
+        (
+            "receipt",
+            |doc, state, retained| {
+                let id = "launch-session:KEN-R:1-1";
+                let receipt = record::receipt_path(state, id);
+                std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+                std::fs::write(receipt, "unreadable receipt bytes").unwrap();
+                doc["intents"] = json!([{
+                    "id": id, "op": "launch-session", "target": "KEN-R",
+                    "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started",
+                    "phase": {"phase": "opening", "server": retained.pid,
+                        "server_start": retained.start, "socket": retained.socket,
+                        "since_ms": 0},
+                }]);
+            },
+            false,
+            "stray-sweep-unread intent=launch-session:KEN-R:1-1 ",
+        ),
+        (
+            "controller",
+            |doc, _, _| doc["controller"] = json!({"runtime": "herdr"}),
+            false,
+            "stray-sweep-unread controller ",
+        ),
+    ];
+    for (name, plant, unlisted, failed) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(&dir.path().join("ambient"), "fleet");
+        let retained = Server::start(&dir.path().join("retained"), "fleet");
+        let fleet = Fleet::new(&server);
+        let stray = retained.open_window("stray", dir.path(), "bash --norc --noprofile");
+        let mut doc = fleet.runner.fleet();
+        doc["lane_tmux_servers"] = json!([{
+            "socket": retained.socket, "pid": retained.pid, "start": retained.start,
+        }]);
+        plant(&mut doc, fleet.runner.state_dir(), &retained);
+        fleet.runner.write_fleet(&doc);
+        let listing = |swept: SweptServer<'_>, session: &str| match swept {
+            SweptServer::Recorded(_) if unlisted => Reading::Unreadable {
+                cause: "server-unreachable",
+            },
+            SweptServer::At(None) => {
+                lanes::windows_of(SweptServer::At(Some(&server.socket)), session)
+            }
+            swept => lanes::windows_of(swept, session),
+        };
+        lane_driver!(server, fleet, readers, driver);
+        driver.readers.windows = &listing;
+        let held = format!("{}:{} %0", retained.pid, retained.start);
+        driver.baseline.apply(Change::Set {
+            kind: "stray-window".to_owned(),
+            identity: held.clone(),
+            value: "reported".to_owned(),
+        });
+        let produced = driver.pass(&fleet.read());
+        let cause = produced.failed.as_deref().unwrap_or_default();
+        assert!(cause.starts_with(failed), "{name}: {cause}");
+        assert!(
+            !event_lines(&produced)
+                .iter()
+                .any(|l| l.contains(&stray) || l.contains(&format!("server={}", retained.pid))),
+            "{name}: {:?}",
+            lines(&produced)
+        );
+        assert_eq!(
+            driver.baseline.get("stray-window", &held),
+            Some("reported"),
+            "{name}"
+        );
     }
 }
 
@@ -2687,7 +2802,7 @@ macro_rules! overseer_driver {
         };
         let pane_read =
             |r: &[PathBuf], s: u64, start: Option<u64>, p: &str| $readers.pane(r, s, start, p);
-        let windows_read = |r: Option<&Path>, session: &str| $readers.windows(r, session);
+        let windows_read = |r: SweptServer<'_>, session: &str| $readers.windows(r, session);
         let $transfers = RefCell::new(Vec::new());
         let mut $name = OverseerDriver {
             readers: Readers {
@@ -2701,7 +2816,7 @@ macro_rules! overseer_driver {
                 copilot_turn_start: Readers::kernel().copilot_turn_start,
                 status_file: &status_file,
                 windows: &windows_read,
-                receipts: &lanes::receipts_in,
+                receipts: &agent_runtime::effects::tmux_receipt_pane,
                 zone: &zone,
             },
             judges: Judges {

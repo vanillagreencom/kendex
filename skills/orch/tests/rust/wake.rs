@@ -4612,7 +4612,10 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     let slot = native::Slot::new();
     let observation =
         native::ControllerObservation::new(&fleet.settings.engine).with_wake_record(&path);
-    let observe = |baseline: &Baseline, wanted: &Path, room: bool| {
+    let walks = std::cell::Cell::new(0);
+    // A pass at `now`: within a provider patience of the reset's send its
+    // receipt holds the wall, so any walk there fails the row.
+    let observe_at = |baseline: &Baseline, wanted: &Path, room: bool, now: u64| {
         let state = load_fleet();
         let judges = native::Judges {
             scripts: native::scripts_dir(&fleet.root),
@@ -4634,7 +4637,23 @@ os.execv({runtime:?}, [{runtime:?}] + args)
                     own: room.then_some((AccountState::HasRoom, Seat::Room)),
                 })
             },
-            walk: &|_| panic!("a receipt waiting for its native turn must not walk accounts"),
+            walk: &|_| {
+                assert_ne!(
+                    now, 100,
+                    "a receipt waiting for its native turn must not walk accounts"
+                );
+                walks.set(walks.get() + 1);
+                Ok(agent_runtime::accounts::walk::Walked {
+                    answer: agent_runtime::accounts::walk::WalkAnswer::None,
+                    walk: String::new(),
+                    entries: 1,
+                    skipped: Vec::new(),
+                    walled: 0,
+                    unmeasured: 0,
+                    unread: Vec::new(),
+                    deprecated: Vec::new(),
+                })
+            },
             relaunch: &|_| panic!("the reset does not relaunch"),
             memory: &|_| Reading::Gone,
         };
@@ -4647,7 +4666,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
                 settings: &fleet.settings.watch.get().unwrap(),
                 succession: Succession::Off,
                 preference: None,
-                now: 100,
+                now,
                 transfer: &|_| panic!("the reset does not transfer"),
                 context_record: None,
                 alert: &|_, _| Ok(()),
@@ -4657,6 +4676,8 @@ os.execv({runtime:?}, [{runtime:?}] + args)
             0,
         )
     };
+    let observe =
+        |baseline: &Baseline, wanted: &Path, room: bool| observe_at(baseline, wanted, room, 100);
     let key = agent_runtime::controller::views::Record::read(load_fleet().overseer.as_ref())
         .unwrap()
         .terminal_key();
@@ -4816,6 +4837,56 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     let after = observe(&baseline, &second, false);
     apply(&mut baseline, after);
     assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+
+    // An unreadable receipt is the pass's failure: no walk and no resume.
+    let wake_record = wake::record_path(&path);
+    let saved = std::fs::read(&wake_record).unwrap();
+    std::fs::write(&wake_record, "{unparsed").unwrap();
+    let unread = observe(&baseline, &second, false);
+    let failed = unread.failed.as_deref().unwrap_or_default();
+    assert!(
+        failed.contains(wake_record.to_str().unwrap()),
+        "{:?}",
+        unread.failed
+    );
+    assert!(
+        !unread
+            .changes
+            .iter()
+            .any(|change| matches!(change, Change::Set { kind, .. } if kind == wake::RESUME_KIND)),
+        "{unread:?}"
+    );
+    std::fs::write(&wake_record, saved).unwrap();
+
+    // A provider patience after the send, an unconfirmed receipt holds the
+    // wall no longer: it is walked again and the owner is told once.
+    let sent = serde_json::from_slice::<WakeRecord>(&std::fs::read(&wake_record).unwrap())
+        .unwrap()
+        .marks
+        .values()
+        .find(|mark| mark.resume.as_deref() == Some(row.as_str()))
+        .map(|mark| mark.at)
+        .unwrap();
+    let patience = agent_runtime::stop::PROVIDER_PATIENCE.as_secs();
+    let mut released = baseline.clone();
+    apply(
+        &mut released,
+        observe_at(&baseline, &second, false, sent + patience - 1),
+    );
+    assert_eq!(walks.get(), 0);
+    let mut released = baseline.clone();
+    apply(
+        &mut released,
+        observe_at(&baseline, &second, false, sent + patience),
+    );
+    assert_eq!(walks.get(), 1);
+    assert!(
+        released
+            .get("overseer-notice", &key)
+            .is_some_and(|told| told.split(' ').any(|state| state == "reset-unconfirmed")),
+        "{:?}",
+        released.get("overseer-notice", &key)
+    );
     let old_transcript = transcript.with_extension("saved");
     std::fs::rename(&transcript, &old_transcript).unwrap();
     std::fs::create_dir(&transcript).unwrap();
@@ -4861,10 +4932,14 @@ os.execv({runtime:?}, [{runtime:?}] + args)
             .count(),
         1
     );
+    let digests: Vec<_> = wire
+        .lines()
+        .filter(|line| line.starts_with("digest "))
+        .collect();
+    assert!(!digests.is_empty(), "{wire}");
     assert!(
-        wire.lines()
-            .filter(|line| line.starts_with("digest "))
-            .all(|call| call.ends_with(&expected))
+        digests.iter().all(|call| call.ends_with(&expected)),
+        "{wire}"
     );
     let settled = observe(&baseline, &second, false);
     apply(&mut baseline, settled);

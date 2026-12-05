@@ -1836,10 +1836,10 @@ pub use tmux::{
     WindowFailed, ambient_socket, capture, default_socket, inherited, keep_on_exit, kill_pane,
     kill_server, kill_window, list_windows, load_line, lone_idle_shell_pane, new_session,
     new_window, pane_fields, pane_state, recorded_server, select_window, send_key, send_line,
-    server, session_present, set_window_option, sole_idle_shell, start_private_server,
-    window_in_front,
+    server, server_absent, session_present, set_window_option, sole_idle_shell,
+    start_private_server, window_in_front,
 };
-pub(crate) use tmux::{RetiredPane, close_dead_pane, new_window_exact, server_absent, socket_dir};
+pub(crate) use tmux::{RetiredPane, close_dead_pane, new_window_exact, socket_dir};
 
 /// A pane identity in a standalone launch record. The CLI and fleet use
 /// their existing pane layouts independently of this disk format.

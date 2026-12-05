@@ -1599,10 +1599,19 @@ fn pass_verdict(
         }
         _ => None,
     };
-    let reset_confirmed = guarded_reset
-        .as_deref()
-        .zip(runtime.fleet)
-        .and_then(|(row, fleet)| wake::HerdrReset::confirmed(fleet, row));
+    // An unread receipt settles nothing this pass: neither the walled case
+    // nor the resume row may act past a send it might record.
+    let reset_receipt = match guarded_reset.as_deref().zip(runtime.fleet) {
+        Some((row, fleet)) => match wake::HerdrReset::receipt(fleet, row) {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                let cause = error.to_string();
+                out.failed.get_or_insert_with(|| cause.clone());
+                return judged(Verdict::Unreadable { cause }, Some(key));
+            }
+        },
+        None => None,
+    };
     let with_room = || {
         reads.as_ref().and_then(|reads| {
             Some(
@@ -1721,8 +1730,11 @@ fn pass_verdict(
         };
     }
     // Once input may have reached this binding, a retained usage banner
-    // leaves the decision with the native receipt instead of the wall walk.
-    if reset_confirmed.is_some()
+    // or an account reading that lags the reset leaves the decision with
+    // the native receipt instead of the wall walk, for one provider
+    // patience after the send: a receipt no native turn confirmed by then
+    // returns the wall to the walk and tells the owner once.
+    if let Some(receipt) = reset_receipt
         && matches!(
             verdict,
             Verdict::Walled {
@@ -1731,7 +1743,17 @@ fn pass_verdict(
             }
         )
     {
-        verdict = Verdict::Live;
+        match receipt {
+            wake::ResetReceipt::Delivered => verdict = Verdict::Live,
+            wake::ResetReceipt::Waiting { since }
+                if pass.now.saturating_sub(since) < stop::PROVIDER_PATIENCE.as_secs() =>
+            {
+                verdict = Verdict::Live;
+            }
+            wake::ResetReceipt::Waiting { since } => {
+                reset_unconfirmed(&record, &key, since, pass, out)
+            }
+        }
     }
     let held = pending && working;
     let (case, source, passes_needed) = match &verdict {
@@ -1766,9 +1788,9 @@ fn pass_verdict(
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
             if let Some(row) = guarded_reset {
-                if reset_confirmed == Some(true) {
+                if reset_receipt == Some(wake::ResetReceipt::Delivered) {
                     end_wall(&key, marks_now.as_ref(), pass, out);
-                } else if resume || reset_confirmed == Some(false) {
+                } else if resume || reset_receipt.is_some() {
                     out.changes
                         .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row));
                 }
@@ -2942,6 +2964,20 @@ const DEAD_PENDING_STATE: &str = "dead-pending";
 /// The notice state of a walled case whose own account read failed past
 /// its reset.
 const ACCOUNT_UNREAD_STATE: &str = "account-unread";
+/// The notice state of a guarded reset its native receipt never confirmed.
+const RESET_UNCONFIRMED_STATE: &str = "reset-unconfirmed";
+
+/// The owner's one notice for a guarded Herdr reset no native turn
+/// confirmed within a provider patience of its send: the wall is walked
+/// again.
+fn reset_unconfirmed(record: &Record, key: &str, since: u64, pass: &Pass, out: &mut Produced) {
+    let text = format!(
+        "overseer-reset-unconfirmed: the overseer in terminal {} was sent its usage-limit resume at {}, and no native turn has confirmed it since. The watch walks the wall again on each pass; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
+        record.predecessor_name(),
+        agent_runtime::clock::iso_utc(since),
+    );
+    notice(record, key, RESET_UNCONFIRMED_STATE, &text, pass, out);
+}
 
 /// The owner's one notice for a walled case the walk found no successor
 /// for, `found` saying what the walk answered: the case stays pending.
@@ -3068,7 +3104,20 @@ fn no_successor(record: &Record, key: &str, cause: &str, pass: &Pass, out: &mut 
 /// sent at once, then sent again on each pass ([`owed_notices`]) until the
 /// mailbox takes it.
 fn notice(record: &Record, key: &str, state: &str, text: &str, pass: &Pass, out: &mut Produced) {
-    let told = pass.baseline.get(NOTICE_ROW, key).unwrap_or("");
+    // A second notice of the same pass extends the mark this pass left.
+    let marked_now = out.changes.iter().rev().find_map(|change| match change {
+        Change::Set {
+            kind,
+            identity,
+            value,
+        } if kind == NOTICE_ROW && identity == key => Some(value.clone()),
+        Change::Clear { kind, identity } if kind == NOTICE_ROW && identity == key => {
+            Some(String::new())
+        }
+        Change::Pass { .. } | Change::Set { .. } | Change::Clear { .. } => None,
+    });
+    let told =
+        marked_now.unwrap_or_else(|| pass.baseline.get(NOTICE_ROW, key).unwrap_or("").to_owned());
     if told.split(' ').any(|told| told == state) {
         return;
     }

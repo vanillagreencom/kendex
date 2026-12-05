@@ -162,10 +162,24 @@ pub type SessionFailureRead<'a> =
 
 /// The latest lead Copilot prompt before the observed Stop, in epoch milliseconds.
 pub type CopilotTurnRead<'a> = &'a dyn Fn(&Path, &str, u64) -> Reading<u64>;
-/// The windows of a session on the server at the socket the controller
-/// record names, else the one the fleet's reach names, with the server's
-/// pid.
-pub type WindowsRead<'a> = &'a dyn Fn(Option<&Path>, &str) -> Reading<(u64, Vec<WindowRow>)>;
+/// A tmux server the stray sweep lists: a retained endpoint, read at its
+/// own socket by its exact pid and start, or the server that answers at the
+/// socket the controller record or the fleet's reach names.
+#[derive(Debug, Clone, Copy)]
+pub enum SweptServer<'a> {
+    Recorded(&'a TmuxEndpoint),
+    At(Option<&'a Path>),
+}
+
+/// The windows of a session on a swept server, with the exact server that
+/// answered; `Gone` for no such session, no server at the socket or a
+/// recorded server that ended.
+pub type WindowsRead<'a> =
+    &'a dyn Fn(SweptServer<'_>, &str) -> Reading<(TmuxEndpoint, Vec<WindowRow>)>;
+
+/// The pane the receipt of the intent with this id names, under the state
+/// directory; `Gone` for no receipt.
+pub type ReceiptRead<'a> = &'a dyn Fn(&Path, &str) -> Reading<String>;
 
 /// The pane `pane` on the server [`agent_runtime::effects::server_at`] finds among
 /// `sockets` by the recorded pid and start. A server proven gone, its pid
@@ -184,21 +198,50 @@ pub fn pane_at(
     }
 }
 
+/// The production [`WindowsRead`]. A recorded endpoint is looked for at its
+/// own socket alone, by [`agent_runtime::effects::server_at`]; no socket
+/// named, or none answering, lists nothing.
+pub fn windows_of(
+    server: SweptServer<'_>,
+    session: &str,
+) -> Reading<(TmuxEndpoint, Vec<WindowRow>)> {
+    use agent_runtime::effects::Observed;
+    match server {
+        SweptServer::Recorded(endpoint) => match agent_runtime::effects::server_at(
+            std::slice::from_ref(&endpoint.socket),
+            endpoint.pid,
+            Some(endpoint.start),
+        ) {
+            Observed::Present(live) => windows_on(live, session),
+            Observed::Gone { cause: _ } => Reading::Gone,
+            Observed::Unobservable { cause } => Reading::Unreadable { cause },
+        },
+        SweptServer::At(Some(socket)) => windows_at(socket, session),
+        SweptServer::At(None) => Reading::Gone,
+    }
+}
+
 /// The windows of `session` on the server at `socket`; `Gone` for no such
-/// session.
+/// session or no server listening there.
 #[allow(
     clippy::disallowed_methods,
     reason = "the stray sweep's one listing of the fleet session, which reports a window and never adopts or closes it"
 )]
-pub fn windows_at(socket: &Path, session: &str) -> Reading<(u64, Vec<WindowRow>)> {
-    let live = match host::server(socket) {
-        Ok(live) => live,
-        Err(_) => {
-            return Reading::Unreadable {
-                cause: "server-unreachable",
-            };
-        }
-    };
+fn windows_at(socket: &Path, session: &str) -> Reading<(TmuxEndpoint, Vec<WindowRow>)> {
+    match host::server(socket) {
+        Ok(live) => windows_on(live, session),
+        Err(error) if host::server_absent(&error) => Reading::Gone,
+        Err(_) => Reading::Unreadable {
+            cause: "server-unreachable",
+        },
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the stray sweep's one listing of the fleet session, which reports a window and never adopts or closes it"
+)]
+fn windows_on(live: host::Server, session: &str) -> Reading<(TmuxEndpoint, Vec<WindowRow>)> {
     match host::session_present(&live, session) {
         Ok(true) => {}
         Ok(false) => return Reading::Gone,
@@ -214,7 +257,7 @@ pub fn windows_at(socket: &Path, session: &str) -> Reading<(u64, Vec<WindowRow>)
                 .map(|(window, pane, name)| WindowRow { pane, window, name })
                 .collect()
         })
-        .map(|rows| (u64::from(live.pid), rows))
+        .map(|rows| (TmuxEndpoint::from(&live), rows))
 }
 
 /// The host reads the duty takes, injected so a pass is a function of the
@@ -241,10 +284,10 @@ pub struct Readers<'a> {
     pub copilot_turn_start: CopilotTurnRead<'a>,
     /// Whether a lane's status file stands.
     pub status_file: &'a dyn Fn(&Path) -> Reading<()>,
-    /// The windows of the fleet session; `Gone` for no such session.
+    /// The windows of the fleet session on one swept server.
     pub windows: WindowsRead<'a>,
-    /// The pane ids the intent receipts under the state directory name.
-    pub receipts: &'a dyn Fn(&Path) -> Reading<Vec<String>>,
+    /// The pane an open intent's receipt names.
+    pub receipts: ReceiptRead<'a>,
     /// The zone a banner's reset is read in: the named IANA zone, or the
     /// runner's own for a banner naming none; `None` is a zone this host
     /// cannot resolve, which leaves the event with no time on it.
@@ -288,14 +331,6 @@ impl Readers<'static> {
                 },
             }
         }
-        fn windows(socket: Option<&Path>, session: &str) -> Reading<(u64, Vec<WindowRow>)> {
-            match socket {
-                Some(socket) => windows_at(socket, session),
-                None => Reading::Unreadable {
-                    cause: "server-unreachable",
-                },
-            }
-        }
         fn session_failure(
             harness: Harness,
             home: &Path,
@@ -326,8 +361,8 @@ impl Readers<'static> {
                 session::copilot_turn_start_before(home, id, stop_ms)
             },
             status_file: &status_file,
-            windows: &windows,
-            receipts: &receipts_in,
+            windows: &windows_of,
+            receipts: &agent_runtime::effects::tmux_receipt_pane,
             zone: &zone,
         }
     }
@@ -373,43 +408,6 @@ pub struct WallRoute<'a> {
     /// Start the relaunch detached through the one runner; `Err` is the
     /// launcher's refusal.
     pub start: &'a dyn Fn(&Relaunch) -> Result<(), String>,
-}
-
-/// The pane ids every receipt under `<state dir>/intents/` names: the first
-/// pane word of each `.pane` file. An absent directory is no receipt; a
-/// listing or a file that cannot be read is unreadable.
-pub fn receipts_in(state_dir: &Path) -> Reading<Vec<String>> {
-    let dir = state_dir.join("intents");
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Reading::Live(Vec::new()),
-        Err(_) => {
-            return Reading::Unreadable {
-                cause: "receipts-unreadable",
-            };
-        }
-    };
-    let mut panes = Vec::new();
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return Reading::Unreadable {
-                cause: "receipts-unreadable",
-            };
-        };
-        let path = entry.path();
-        if path.extension().is_none_or(|e| e != "pane") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Reading::Unreadable {
-                cause: "receipts-unreadable",
-            };
-        };
-        if let Some(pane) = text.split_whitespace().find(|w| w.starts_with('%')) {
-            panes.push(pane.to_owned());
-        }
-    }
-    Reading::Live(panes)
 }
 
 /// Where a wall was read.
@@ -3873,168 +3871,142 @@ fn start_stall(
 const STRAY_HELD: &str = "held";
 
 /// The stray sweep: every window of the fleet session whose pane no lane
-/// record, controller record, open intent, receipt or own pane names is
-/// reported once per pane key and never adopted or closed. The records are
-/// read after the listing they judge, so a window a launch or a succession
-/// opened and recorded while the pass ran its lane reads is named by them.
-/// A pane an open launch's window asked on the listed server may be, its
-/// pane not yet recorded, is held one pass: a launch records its pane
-/// before that pass, and a lost launch's window is reported then. An
-/// unreadable listing, receipt set or fleet state reports nothing.
+/// record, controller record, open intent or receipt names on the server
+/// that listed it is reported once per server and pane and never adopted or
+/// closed. It lists each retained `lane_tmux_servers` endpoint by its exact
+/// pid and start, and the one server the controller record's socket, else
+/// the fleet's reach, answers at; a server two of them reach is listed once.
+/// The records are read after the listings they judge, so a window a launch
+/// or a succession opened and recorded while the pass ran its lane reads is
+/// named by them. A pane an open launch's window asked on the listed server
+/// may be, its pane not yet recorded, is held one pass: a launch records its
+/// pane before that pass, and a lost launch's window is reported then. A
+/// listing, receipt, controller record or fleet state that cannot be read is
+/// the pass's failure with its cause, and the server it concerns is judged
+/// by no row this pass.
 fn strays(session: &str, pass: &Pass, runner: Option<(&TmuxEndpoint, &str)>, out: &mut Produced) {
-    if !pass.fleet.lane_tmux_servers.is_empty() {
-        strays_on_recorded_servers(session, pass, runner, out);
-        return;
-    }
-    let socket = pass
+    let ambient = pass
         .fleet
         .overseer
         .as_ref()
         .and_then(agent_runtime::effects::overseer_socket);
-    let socket = socket.as_deref().or(pass.server);
-    let (server, windows) = match (pass.readers.windows)(socket, session) {
-        Reading::Live(listing) => listing,
-        Reading::Gone | Reading::Unreadable { .. } => return,
-    };
-    let receipts = match (pass.readers.receipts)(pass.state_dir) {
-        Reading::Live(receipts) => receipts,
-        Reading::Unreadable { cause: _ } | Reading::Gone => return,
-    };
-    let Ok(fleet) = read_fleet(pass.fleet_path) else {
-        return;
-    };
-    let mut known: BTreeSet<String> = receipts.into_iter().collect();
-    known.extend(pass.own_panes.iter().cloned());
-    if let Some((_, pane)) = runner.filter(|(origin, _)| origin.pid == server) {
-        known.insert(pane.to_owned());
-    }
-    for lane in &fleet.lanes {
-        if let Some(pane) = lane.launch.as_ref().and_then(|l| l.pane.clone()) {
-            known.insert(pane);
-        }
-    }
-    if let Some(pane) = fleet
-        .overseer
-        .as_ref()
-        .and_then(|o| o.extra.get("pane"))
-        .and_then(|p| p.as_str())
-    {
-        known.insert(pane.to_owned());
-    }
-    let mut asked = false;
-    for intent in fleet.intents.iter().filter(|i| i.open()) {
-        known.extend(
-            intent
-                .tmux_site()
-                .and_then(|(_, _, pane)| pane.map(str::to_owned)),
-        );
-        // A window an effect opened with nothing typed stands in its set
-        // before any outcome or phase names it; a window asked stands
-        // there until its pane is recorded.
-        for held in intent.obligations.iter().flat_map(|set| &set.standing) {
-            match &held.obligation {
-                Obligation::Pane { pane, .. } => {
-                    known.insert(pane.clone());
+    let swept = pass
+        .fleet
+        .lane_tmux_servers
+        .iter()
+        .map(SweptServer::Recorded)
+        .chain([SweptServer::At(ambient.as_deref().or(pass.server))]);
+    let mut listed: Vec<(TmuxEndpoint, Vec<WindowRow>)> = Vec::new();
+    // The rows of a server whose listing could not be read stand; `None`
+    // is a listing that names no server, so every row stands.
+    let mut unread: Option<BTreeSet<String>> = Some(BTreeSet::new());
+    for server in swept {
+        match (pass.readers.windows)(server, session) {
+            Reading::Live((endpoint, windows)) => {
+                if !listed
+                    .iter()
+                    .any(|(seen, _)| seen.names(endpoint.pid, Some(endpoint.start)))
+                {
+                    listed.push((endpoint, windows));
                 }
-                // The listing names its server by pid alone: an obligation
-                // on a dead server whose pid the live one reused holds a
-                // pane one pass at most.
-                Obligation::Window { server: on, .. } => asked |= *on == server,
-                Obligation::Process(_)
-                | Obligation::Pid { .. }
-                | Obligation::PaneUnaddressed { .. }
-                | Obligation::TmuxTransfer { .. }
-                | Obligation::MixedTransfer { .. }
-                | Obligation::HerdrOpen { .. }
-                | Obligation::HerdrProgram { .. }
-                | Obligation::HerdrTerminal { .. }
-                | Obligation::Receipt
-                | Obligation::JobSidecar { .. }
-                | Obligation::JobUnit { .. }
-                | Obligation::JobGroup(_)
-                | Obligation::JobPgid { .. } => {}
             }
-        }
-    }
-    stray_windows(pass.baseline, server, None, windows, &known, asked, out);
-}
-
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the stray sweep lists the session on each exact recorded server and reports windows without acting"
-)]
-fn strays_on_recorded_servers(
-    session: &str,
-    pass: &Pass,
-    runner: Option<(&TmuxEndpoint, &str)>,
-    out: &mut Produced,
-) {
-    use agent_runtime::effects::Observed;
-    let mut endpoints = pass.fleet.lane_tmux_servers.clone();
-    if let Some(controller) = &pass.fleet.overseer {
-        match controller.tmux_endpoint() {
-            Ok(Some(server)) => endpoints.push(server),
-            Ok(None) => {}
-            Err(error) => {
-                fail(out, error.to_string());
-                return;
-            }
-        }
-    }
-    let sockets = pass.fleet.tmux_sockets(pass.server.map(Path::to_path_buf));
-    let mut checked = BTreeSet::new();
-    let mut inventories = Vec::new();
-    for endpoint in &endpoints {
-        if !checked.insert((endpoint.pid, endpoint.start)) {
-            continue;
-        }
-        let windows = match sockets.server(endpoint.pid, Some(endpoint.start)) {
-            Ok(Observed::Present(server)) => match host::list_windows(&server, session) {
-                Reading::Live(rows) => rows
-                    .into_iter()
-                    .map(|(window, pane, name)| WindowRow { pane, window, name })
-                    .collect(),
-                Reading::Gone => Vec::new(),
-                Reading::Unreadable { .. } => continue,
+            Reading::Gone => {}
+            Reading::Unreadable { cause } => match server {
+                SweptServer::Recorded(endpoint) => {
+                    fail(
+                        out,
+                        format!(
+                            "stray-sweep-unread server={}:{} cause={cause}",
+                            endpoint.pid, endpoint.start
+                        ),
+                    );
+                    if let Some(unread) = &mut unread {
+                        unread.insert(stray_prefix(endpoint));
+                    }
+                }
+                SweptServer::At(socket) => {
+                    let socket = socket.map_or_else(String::new, |s| s.display().to_string());
+                    fail(
+                        out,
+                        format!("stray-sweep-unread socket={socket} cause={cause}"),
+                    );
+                    unread = None;
+                }
             },
-            Ok(Observed::Gone { .. }) => Vec::new(),
-            Ok(Observed::Unobservable { .. }) | Err(_) => continue,
-        };
-        inventories.push((endpoint, windows));
+        }
     }
-    if inventories.is_empty() {
-        return;
-    }
-    // A lane can have been opened between the first fleet read and tmux's
-    // listing. Judge all the inventories against the newer ownership record.
-    let Ok(fleet) = read_fleet(pass.fleet_path) else {
-        return;
+    let fleet = match read_fleet(pass.fleet_path) {
+        Ok(fleet) => fleet,
+        Err(error) => {
+            fail(out, format!("stray-sweep-unread fleet cause={error}"));
+            return;
+        }
     };
-    for (endpoint, windows) in inventories {
-        let Some((known, asked)) = stray_ownership(&fleet, endpoint, runner, pass.state_dir) else {
-            continue;
+    let mut seen = BTreeSet::new();
+    for (endpoint, windows) in listed {
+        let owned = stray_ownership(
+            &fleet,
+            &endpoint,
+            runner,
+            pass.own_panes,
+            pass.readers.receipts,
+            pass.state_dir,
+        );
+        let (known, asked) = match owned {
+            Ok(owned) => owned,
+            Err(line) => {
+                fail(out, line);
+                if let Some(unread) = &mut unread {
+                    unread.insert(stray_prefix(&endpoint));
+                }
+                continue;
+            }
         };
         stray_windows(
             pass.baseline,
-            endpoint.pid,
-            Some(endpoint.start),
+            &endpoint,
             windows,
             &known,
             asked,
+            &mut seen,
             out,
         );
     }
+    // A row is cleared once no listing that could be read holds its pane:
+    // the window closed, its server ended or is no longer swept.
+    let Some(unread) = unread else {
+        return;
+    };
+    for key in pass.baseline.identities("stray-window") {
+        let held = unread.iter().any(|prefix| key.starts_with(prefix.as_str()));
+        if !held && !seen.contains(&key) {
+            out.changes.push(clear("stray-window", &key));
+        }
+    }
 }
 
+/// The `stray-window` row key's server part.
+fn stray_prefix(server: &TmuxEndpoint) -> String {
+    format!("{}:{} ", server.pid, server.start)
+}
+
+/// The panes the records name on the listed server, and whether an open
+/// launch asked a window there. A record that names its server owns its pane
+/// only on that server; a lane or controller record naming none owns its
+/// pane on every server, as such records were written before servers were
+/// recorded. The pass's own panes are named on every server. `Err` is the
+/// failure line for an unreadable controller record or receipt.
 fn stray_ownership(
     fleet: &FleetState,
-    endpoint: &TmuxEndpoint,
+    listed: &TmuxEndpoint,
     runner: Option<(&TmuxEndpoint, &str)>,
+    own_panes: &[String],
+    receipts: ReceiptRead<'_>,
     state_dir: &Path,
-) -> Option<(BTreeSet<String>, bool)> {
-    let mut known = BTreeSet::new();
+) -> Result<(BTreeSet<String>, bool), String> {
+    let mut known: BTreeSet<String> = own_panes.iter().cloned().collect();
     if let Some((_, pane)) =
-        runner.filter(|(server, _)| endpoint.names(server.pid, Some(server.start)))
+        runner.filter(|(server, _)| listed.names(server.pid, Some(server.start)))
     {
         known.insert(pane.to_owned());
     }
@@ -4042,37 +4014,44 @@ fn stray_ownership(
         if let Some(launch) = &lane.launch
             && launch
                 .server
-                .is_some_and(|pid| endpoint.names(pid, launch.server_start))
+                .is_none_or(|pid| listed.names(pid, launch.server_start))
         {
             known.extend(launch.pane.iter().cloned());
         }
     }
-    if let Some(controller) = &fleet.overseer
-        && controller
-            .tmux_identity()
-            .ok()?
-            .is_some_and(|(pid, start)| endpoint.names(pid, start))
-    {
-        known.extend(
-            controller
-                .extra
-                .get("pane")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        );
+    if let Some(controller) = &fleet.overseer {
+        let owns = match controller.tmux_identity() {
+            Ok(Some((pid, start))) => listed.names(pid, start),
+            Ok(None) => true,
+            Err(error) => return Err(format!("stray-sweep-unread controller cause={error}")),
+        };
+        if owns {
+            known.extend(
+                controller
+                    .extra
+                    .get("pane")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
     }
     let mut asked = false;
     for intent in fleet.intents.iter().filter(|i| i.open()) {
         if let Some((pid, start, pane)) = intent.tmux_site()
-            && endpoint.names(pid, Some(start))
+            && listed.names(pid, Some(start))
         {
             known.extend(pane.map(str::to_owned));
-            match agent_runtime::effects::tmux_receipt_pane(state_dir, &intent.id) {
+            match receipts(state_dir, &intent.id) {
                 Reading::Live(pane) => {
                     known.insert(pane);
                 }
                 Reading::Gone => {}
-                Reading::Unreadable { .. } => return None,
+                Reading::Unreadable { cause } => {
+                    return Err(format!(
+                        "stray-sweep-unread intent={} cause={cause}",
+                        intent.id
+                    ));
+                }
             }
         }
         for obligation in intent
@@ -4085,31 +4064,27 @@ fn stray_ownership(
                 server,
                 server_start,
             } = obligation
-                && endpoint.names(*server, *server_start)
+                && listed.names(*server, *server_start)
             {
                 known.insert(pane.clone());
             }
             asked |= matches!(obligation, Obligation::Window { server, server_start }
-                if endpoint.names(*server, Some(*server_start)));
+                if listed.names(*server, Some(*server_start)));
         }
     }
-    Some((known, asked))
+    Ok((known, asked))
 }
 
 fn stray_windows(
     baseline: &Baseline,
-    server: u64,
-    start: Option<u64>,
+    server: &TmuxEndpoint,
     windows: Vec<WindowRow>,
     known: &BTreeSet<String>,
     asked: bool,
+    seen: &mut BTreeSet<String>,
     out: &mut Produced,
 ) {
-    let prefix = start.map_or_else(
-        || format!("{server} "),
-        |start| format!("{server}:{start} "),
-    );
-    let mut seen = BTreeSet::new();
+    let prefix = stray_prefix(server);
     for window in windows {
         if known.contains(&window.pane) {
             continue;
@@ -4129,16 +4104,11 @@ fn stray_windows(
         out.events.push(Event::StrayWindow {
             pane: window.pane.clone(),
             window: window.window.clone(),
-            server,
+            server: server.pid,
             name: window.name.clone(),
         });
         out.changes
             .push(set("stray-window", &key, "reported".to_owned()));
-    }
-    for key in baseline.identities("stray-window") {
-        if (start.is_none() || key.starts_with(&prefix)) && !seen.contains(&key) {
-            out.changes.push(clear("stray-window", &key));
-        }
     }
 }
 
@@ -5095,7 +5065,9 @@ mod tests {
         }))
         .unwrap();
         let fleet = FleetState::view_matching(&path, &raw, |_| true).unwrap();
-        let (known, asked) = stray_ownership(&fleet, &a, runner, dir.path()).unwrap();
+        let receipts = &agent_runtime::effects::tmux_receipt_pane;
+        let owned = |server| stray_ownership(&fleet, server, runner, &[], receipts, dir.path());
+        let (known, asked) = owned(&a).unwrap();
         assert_eq!(known, BTreeSet::from(["%5".into()]));
         let windows = ["%1", "%2", "%3", "%4", "%5", "%6"]
             .into_iter()
@@ -5108,11 +5080,11 @@ mod tests {
         let mut out = Produced::default();
         stray_windows(
             &Baseline::default(),
-            a.pid,
-            Some(a.start),
+            &a,
             windows,
             &known,
             asked,
+            &mut BTreeSet::new(),
             &mut out,
         );
         let panes: Vec<_> = out
@@ -5130,15 +5102,12 @@ mod tests {
             .collect();
         assert_eq!(panes, ["%1", "%2", "%3", "%4", "%6"]);
         assert_eq!(
-            stray_ownership(&fleet, &b, runner, dir.path()).unwrap().0,
+            owned(&b).unwrap().0,
             BTreeSet::from(["%1".into(), "%2".into(), "%3".into(), "%4".into()]),
         );
         std::fs::write(receipt, "unreadable receipt bytes").unwrap();
-        assert!(stray_ownership(&fleet, &b, runner, dir.path()).is_none());
-        assert_eq!(
-            stray_ownership(&fleet, &a, runner, dir.path()).unwrap().0,
-            known
-        );
+        assert!(owned(&b).is_err());
+        assert_eq!(owned(&a).unwrap().0, known);
     }
 
     /// A suite row: its name, the state, the run index's count and the

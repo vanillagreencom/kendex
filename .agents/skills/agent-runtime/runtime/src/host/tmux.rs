@@ -342,7 +342,7 @@ pub fn server(socket: &Path) -> Result<Server> {
 /// Whether `error`, a tmux call's answer, says no server listens on its
 /// socket ([`refused`]). The bounded client read it, so a server that
 /// stands but does not answer is never taken for gone.
-pub(crate) fn server_absent(error: &Error) -> bool {
+pub fn server_absent(error: &Error) -> bool {
     error.key() == SERVER_ABSENT
 }
 
