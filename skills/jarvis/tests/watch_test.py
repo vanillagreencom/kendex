@@ -2880,11 +2880,11 @@ with open(sys.argv[1], "ab") as out:
         shared.unlink()
         example = (REPO / "skills/jarvis/kendex.settings.toml.example").read_text()
         declared = set(re.findall(r'^(JARVIS_[A-Z_]+)\s*=', example, re.M))
-        # The watch reads its settings by quoted key; session-backend.sh reads
-        # JARVIS_UNATTENDED_HARNESSES by expansion after jarvis_load; config
-        # reports the presentation choices to Jarvis and VGS by quoted key.
+        # The shell readers expand their variables. The watch and config
+        # use quoted keys.
         consumed = set(re.findall(r'["\'](JARVIS_[A-Z_]+)["\']', (SCRIPTS / "lib/watch.py").read_text()))
-        consumed |= set(re.findall(r'\$\{(JARVIS_[A-Z_]+)', (SCRIPTS / "lib/session-backend.sh").read_text()))
+        for reader in ("lib/session-backend.sh", "progress-log"):
+            consumed |= set(re.findall(r'\$\{(JARVIS_[A-Z_]+)', (SCRIPTS / reader).read_text()))
         consumed |= set(re.findall(r'"(JARVIS_[A-Z_]+)"', (SCRIPTS / "lib/jarvis-env.sh").read_text()))
         self.assertEqual(declared, consumed)
         shipped = dict(re.findall(r'^(JARVIS_[A-Z_]+) = "([^"]*)"', example, re.M))
