@@ -335,6 +335,14 @@ struct StandaloneWorkflow<'a> {
     repo: &'a str,
 }
 
+enum WorkflowProof {
+    Live(ApprovedLanding),
+    Saved {
+        clone: PathBuf,
+        archived: ArchivedMerge,
+    },
+}
+
 impl StandaloneWorkflow<'_> {
     fn hosted(&self) -> Option<&state::Lane> {
         self.lane
@@ -423,10 +431,16 @@ impl StandaloneWorkflow<'_> {
     }
 
     fn proof(&self, log: &[Value]) -> Result<Option<ApprovedLanding>, DeliveryError> {
-        let from_files = self.proof_from_files(log);
-        if matches!(&from_files, Ok(Some(_)) | Err(DeliveryError::Refused(_))) {
-            return from_files;
-        }
+        let unavailable = match self.proof_from_files(log) {
+            Ok(Some(WorkflowProof::Live(proof))) => return Ok(Some(proof)),
+            Ok(Some(WorkflowProof::Saved { clone, archived })) => {
+                let path = super::cycle::saved_workflow_path(&clone, archived.delivery.pr);
+                return self.archived_proof(archived, self.read(&path));
+            }
+            Err(error @ DeliveryError::Refused(_)) => return Err(error),
+            Err(error @ DeliveryError::Unread(_)) => Err(error),
+            Ok(None) => Ok(None),
+        };
         if let Some(lane) = self
             .hosted()
             .filter(|lane| lane.status == state::LaneStatus::Done)
@@ -436,10 +450,10 @@ impl StandaloneWorkflow<'_> {
         {
             return self.publication(&saved, Some(archived)).map(Some);
         }
-        from_files
+        unavailable
     }
 
-    fn proof_from_files(&self, log: &[Value]) -> Result<Option<ApprovedLanding>, DeliveryError> {
+    fn proof_from_files(&self, log: &[Value]) -> Result<Option<WorkflowProof>, DeliveryError> {
         let Some((dir, clone)) = self.dirs()? else {
             return Ok(None);
         };
@@ -447,7 +461,10 @@ impl StandaloneWorkflow<'_> {
         if let Some(record) = self.read(&path)?
             && !branch_only_retry(&record, self.item)
         {
-            return self.publication(&record, None).map(Some);
+            return self
+                .publication(&record, None)
+                .map(WorkflowProof::Live)
+                .map(Some);
         }
         let logged = self.logged_merge(log)?;
         let archived = match self.read(&crate::archive::close_out_receipt(&path))? {
@@ -457,11 +474,27 @@ impl StandaloneWorkflow<'_> {
                 None => return Ok(None),
             },
         };
-        let saved = super::cycle::saved_workflow_path(&clone, archived.delivery.pr);
-        match self.read(&saved)? {
-            Some(saved) => self.publication(&saved, Some(archived)).map(Some),
-            None => Ok(None),
-        }
+        Ok(Some(WorkflowProof::Saved { clone, archived }))
+    }
+
+    fn archived_proof(
+        &self,
+        archived: ArchivedMerge,
+        saved: Result<Option<serde_json::Map<String, Value>>, DeliveryError>,
+    ) -> Result<Option<ApprovedLanding>, DeliveryError> {
+        let saved = match saved {
+            Ok(Some(doc)) => doc,
+            unavailable => match self
+                .hosted()
+                .filter(|lane| lane.status == state::LaneStatus::Done)
+                .and_then(|lane| {
+                    super::cycle::kept_workflow_doc(self.fleet, lane, archived.delivery.pr)
+                }) {
+                Some(doc) => doc,
+                None => return unavailable.map(|_| None),
+            },
+        };
+        self.publication(&saved, Some(archived)).map(Some)
     }
 
     fn checked_receipt(
@@ -1907,18 +1940,48 @@ esac
                         "rows":[{"kind":"clone-root","identity":item,"value":clone}]
                     }),
                 );
-                fleet(
-                    &lane,
-                    &[json!({
+                let logged = |at| {
+                    json!({
                         "kind":"cycle","item":item,"delivery":{
                             "key":{"repo":repo,"kind":"pr","pr":8},
                             "phase":{"bound":"phase","at":agent_runtime::clock::epoch_secs(phase).unwrap()},
-                            "merged_at":agent_runtime::clock::epoch_secs(timely).unwrap(),"carried_items":[]
+                            "merged_at":agent_runtime::clock::epoch_secs(at).unwrap(),"carried_items":[]
                         }
-                    })],
-                );
+                    })
+                };
+                fleet(&lane, &[logged(timely)]);
                 report(8, Ok(timely));
                 pull(8, &tested_head, close_time);
+                report(8, Err("approved-delivery-merge-unread"));
+
+                let provider_copy = clone.join("tmp/cycle-state/workflow-state-pr-8.json");
+                fs::remove_file(&provider_copy).unwrap();
+                fs::create_dir(&provider_copy).unwrap();
+                let members = root.join("archive-members");
+                let saved_member = "saved/workflow-state-pr-8.json";
+                write(&members.join(saved_member), &original);
+                fs::write(members.join("lane-host-state"), "").unwrap();
+                fs::write(members.join("lane-host-saved"), format!("{saved_member}\n")).unwrap();
+                let archive = root.join("hosted-close.tgz");
+                let packed = std::process::Command::new("tar")
+                    .arg("-czf")
+                    .arg(&archive)
+                    .arg("-C")
+                    .arg(&members)
+                    .args(["lane-host-state", "lane-host-saved", saved_member])
+                    .status()
+                    .unwrap();
+                assert!(packed.success());
+                let kept = json!({
+                    "kind":"close","item":item,"at":close_time,
+                    "text":format!("lane-host close kept={}", archive.display())
+                });
+                write(&receipt, &stamp(8, attempt));
+                pull(8, &tested_head, timely);
+                fleet(&lane, &[kept.clone(), logged(timely)]);
+                report(8, Ok(timely));
+                pull(8, &tested_head, late);
+                fleet(&lane, &[kept, logged(late)]);
                 report(8, Err("approved-delivery-merge-unread"));
             }
         }
