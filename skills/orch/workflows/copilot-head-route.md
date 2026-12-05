@@ -4,10 +4,10 @@ Run on a published head from [submit-pr.md](submit-pr.md#2-push-and-submit) or a
 
 ## Read and bind the head
 
-**Skip if** workflow state `pr_order` reads `open-first-returned`, `push-first` or `push-first-returned`: send no notice and no request.
+Check workflow state's `pr_order` before reading the head.
 
-- For `push-first-returned`, first complete [submit-pr.md § 2](submit-pr.md#2-push-and-submit) step 4's **Push-first ready head** block, a head already ready included. That block changes the order to `push-first-pushed` before this route's call.
-- The other skipped orders still hold the lane's `Review:` line pending, and take submit-pr's publication route.
+- For `open-first-returned` or `push-first`, keep the lane's `Review:` line pending and return to [publication](submit-pr.md#2-push-and-submit) without sending either.
+- For `push-first-returned`, complete [publication step 4's Push-first ready head](submit-pr.md#2-push-and-submit) even if the head is already ready. Continue below once that step records `push-first-pushed`.
 
 1. Run [Current-head Copilot wait](../references/copilot-head-route.md#current-head-copilot-wait) and route its reply by that section's table. Keep the reply as `[COPILOT_WAIT]`.
 2. Bind `[REVIEW_BASE_CHECKOUT]` per [Gate-mode routing](../references/gates.md#gate-mode-routing).
@@ -15,7 +15,7 @@ Run on a published head from [submit-pr.md](submit-pr.md#2-push-and-submit) or a
    - Where the call's `head` differs from `[COPILOT_WAIT]`'s, run the wait again, then the call.
 3. Route the reply:
    - A refusal ends this route. Report its keyed line.
-   - A reply whose `status` is `unreadable` ends it too, with or without a `mode`. Report its `reason` and `detail`.
+   - If `status` is `unreadable`, report `reason` and `detail` and stop, even when `mode` is absent.
    - A `pending` reply whose `reason` opens `head-moved` restarts this route from its Copilot wait.
 4. Under either gate mode, bind the reply's `head` as `[HEAD_SHA]` before any approval-only exit.
 5. Read every review of the pull request, oldest first, one id, login, `commit_id`, `state` and body per line:
@@ -29,9 +29,9 @@ Run the [body check](../references/copilot-head-route.md#body-findings) before c
 ## Routes
 
 1. `off` ends this route once the body check exits `0`, per [Gate-mode routing](../references/gates.md#gate-mode-routing).
-2. Under `approval`, the route ends once the body check exits `0`, where neither a thread nor a review-body item this triage handled is Copilot's.
+2. Under `approval`, stop after the body check exits `0` if this pass handled no Copilot thread or review-body item.
 3. A reviews line whose `commit_id` is `[HEAD_SHA]` and whose `state` is `APPROVED` ends this route after the body check's exit `0`: the head is approved.
-4. Otherwise every Copilot thread is answered and resolved by now. The route turns on whether the head moved since the last head Copilot read, the `commit_id` of the last `copilot-pull-request-reviewer[bot]` line:
+4. After Copilot threads are answered and resolved, compare `[HEAD_SHA]` with the `commit_id` on the last `copilot-pull-request-reviewer[bot]` line.
    - **Head unmoved.** Send the [notice](#notice) with the first line `copilot-declined-unchanged PR #[PR_NUMBER] head [HEAD_SHA]`.
      - Under it, add one line per thread that `github.sh pr-threads [PR_NUMBER]` lists with `author` `copilot-pull-request-reviewer`. Each line gives the thread's `id`, its location and the reply that answered it, a decline's reason included.
      - Request no Copilot re-review. The overseer approves the head under [copilot-head-notices.md](../references/copilot-head-notices.md).

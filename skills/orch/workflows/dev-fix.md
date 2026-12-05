@@ -222,7 +222,7 @@ With `checkpoint: true`, an independent group takes its starting HEAD as `checkp
    ```
 
    - `--expect-items-from-round` holds the receipt's `items[]` to the step 4 record ([dev-return.md § Kind rules](../schemas/dev-return.md#kind-rules)).
-   - Exit 2 means the expected set cannot be established. Use § Checkpoint baseline, then mint and delegate a fresh round.
+   - On exit 2, the expected set is unknown. Apply § Checkpoint baseline, then mint and delegate a fresh round.
    - Never recreate the record after delegation, and never fall back to `--expect-items`.
    - The verdict words, and what the check records, are [dev-start.md § Check A](dev-start.md#check-a)'s; a fix round never answers `no-change`.
 

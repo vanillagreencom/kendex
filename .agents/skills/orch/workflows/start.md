@@ -53,7 +53,7 @@ This verb answers whether a lane's handoff record ([oversee-events.md § Hand of
      .agents/skills/orch/scripts/orch-runtime state handoff-resume --item [ISSUE_ID]
      ```
 
-  3. Where `record.open_pr` is set, read its open review threads. The record is a snapshot, so a thread posted after its write is not in it:
+  3. If `record.open_pr` is set, read the pull request's open review threads live.
 
      ```bash
      .agents/skills/github/scripts/github.sh pr-threads [OPEN_PR] --unresolved

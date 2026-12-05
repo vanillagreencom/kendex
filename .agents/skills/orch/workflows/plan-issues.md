@@ -2,7 +2,7 @@
 
 Turn a Markdown plan into Linear or GitHub issues. This workflow creates no worktree and launches no session.
 
-A design the owner accepted, tracked in Linear where the project-management skill is installed, is not this workflow's input: [skill-rules.md § Delegation](../references/skill-rules.md#delegation) routes it to `roadmap plan`. This workflow files a design tracked in GitHub, or one in a checkout without project-management.
+Run this workflow for a GitHub design or in a checkout without project-management. For an owner-approved Linear design with project-management installed, follow the [`roadmap plan` route](../references/skill-rules.md#delegation).
 
 | Input | Meaning |
 |-------|---------|

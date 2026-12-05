@@ -140,7 +140,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
 
    The brief renders one `Near-ceiling:` line per entry.
 
-9. **Admitted paths.** In a lane, the brief's `Admitted paths:` line names the lane's admitted set. The runtime writes it into the lane's opening brief from the lane record.
+9. **Admitted paths.** Read the lane's admitted set from its opening brief's `Admitted paths:` line, which the runtime fills from the lane record.
    - After publishing a bounded lane's branch, take [Edits after publication](../references/lane-launch.md#edits-after-publication).
    - A successful answer to the lane's widening or narrowing ask replaces it with the entire set ([lane-launch.md § Shared files](../references/lane-launch.md#shared-files)).
    - A `joined` directive's `Admitted paths:` line replaces it too: the line names the set the join widened. So does an `unjoined` directive's: the line names the set the unjoin narrowed. The runtime sends that line only where the lane's record renders one ([lane-directive.md § Brief file](../references/lane-directive.md#brief-file) item 1), so a lane that opened with no line stays unbounded through every join.

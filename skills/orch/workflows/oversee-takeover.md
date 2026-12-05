@@ -12,7 +12,7 @@ Run this at succession, at takeover and after compaction.
 
 ### Base sync on resume
 
-On the turn that delivers the takeover brief, run this step once from your own base checkout before acting on the mailbox, handoff or watch. A return from compaction alone resumes at the interrupted step.
+On receipt of the takeover brief, run this step once from your base checkout before acting on the mailbox, handoff or watch. After compaction alone, resume the interrupted step.
 
 - Run `orch-runtime state inspect --fleet --start-controller-pane [PANE] --server [PID] --socket [SOCKET]` with your own tmux identity. Read `result.start` and `result.controller`. An initial null start takes you to the mailbox reads.
 - For a closed matching start, require `start.publication_proved: true`. If that proof is missing, report the hold with the start's outcome and reconciliation marker. Apply this check on each reread.

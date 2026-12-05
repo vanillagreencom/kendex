@@ -61,7 +61,7 @@ Keep the tier's local validation.
 
    The request runs the worktree skill's preparation, its normal commit hooks and SHA reconciliation. It returns before validation and transport.
 
-3. Route exit 75 with a recorded attempt through [Held publication](#held-publication). On exit 0, bind `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]` from the reply's `prepared` receipt: its `base`, `before` and `commit`. Hand back other failures before binding these values.
+3. Route exit 75 with a recorded attempt through [Held publication](#held-publication). On exit 0, bind `[BASE]`, `[PREPARED_BASE]` and `[PREPARED_HEAD]` from the reply's `prepared` receipt: its `base`, `before` and `commit`. Hand back any other failure without binding those values.
 4. Apply **Rules reload after a rebase** ([SKILL.md § The Cycle](../SKILL.md#the-cycle)) at once, against `[BOUND_HEAD]`.
 5. If the new rules require edits or review, complete that work and restart base publication from its entry, § 1.
 6. Keep the receipt's values across this pause.

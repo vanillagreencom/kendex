@@ -70,7 +70,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    ```
 
    - A nonzero exit or a reply with `result.validation.status=unproved` hands back with that reply.
-   - With `status=reused`, keep the validation's `run_dir` as `[RUN_DIR]` and go to step 3. The runtime independently merged the validated tree onto the newer base and matched the candidate tree without a conflict.
+   - With `status=reused`, keep the validation's `run_dir` as `[RUN_DIR]` and go to step 3. Reuse proves a clean merge of the validated tree onto the newer base matched the candidate tree.
    - With `status=exact`, keep the validation's `run_dir` as `[RUN_DIR]` and record the validated head below.
    - With `status=owed`, or after continuing a conflict, run validation:
 

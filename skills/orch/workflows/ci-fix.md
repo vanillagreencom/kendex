@@ -82,7 +82,7 @@ For both fix routes, take the current bound from [dev-start.md § 2](dev-start.m
 
 A bounded fix takes [dev § Round Contract](../../dev/SKILL.md#round-contract) before editing, including its starting tree and rollback for a path found after edits begin. Include the paths the fix will commit. Use `[STATE_KEY]` as its artifact key. A direct fix uses `ci-direct` in place of the round ID. A delegated fix uses its CI token.
 
-If the check stops the edit, take [dev-start.md § Paths ask](dev-start.md#paths-ask) with the file the check wrote. Recheck against the whole set in the answer before any edit resumes.
+If the check stops the edit, use its file in [Paths ask](dev-start.md#paths-ask). Recheck the full returned set before resuming edits.
 
 ### 3.1 Direct Fixes
 
