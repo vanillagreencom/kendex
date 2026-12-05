@@ -178,8 +178,8 @@
 #                       unproved.
 #   runtime_rust       whether that target list selects the runtime job.
 #                       Both of its fixed legs report job-level reach.
-#   queue_macos_shards  the selected shards less LINUX_ONLY_SHARDS, as a JSON
-#                       list in roster order, and empty where the macOS
+#   queue_macos_shards  the shards selected on macOS, as a JSON list in
+#                       roster order, and empty where the macOS
 #                       shell bit is false. Merge groups run these on macOS,
 #                       a main push the selected macOS shards its group left
 #                       unproved. A selected night uses its fixed full matrix.
@@ -753,10 +753,12 @@ suite_map() {
       skills/*) package="${suite#skills/}"; package="skills/${package%%/*}" ;;
       *) package="${suite%%/*}" ;;
     esac
-    want=" "
+    want=" " want_linux=" " want_macos=" "
     want_package "$package" "$suite" || return 1
-    for shard in $want; do
+    for shard in $want $want_linux; do
       printf 'ubuntu-latest\t%s\t%s\n' "$shard" "$suite"
+    done
+    for shard in $want $want_macos; do
       case " $MACOS_SHARDS " in *" $shard "*) printf 'macos-latest\t%s\t%s\n' "$shard" "$suite" ;; esac
     done
   done <<<"$suites"
@@ -1620,9 +1622,8 @@ PACKAGE_AWK='
   { print package " " (($0 ~ /\/tests\// || package ~ /^pi-extensions/) ? "suite" : "script"); package = "" }
 '
 
-# The shards the changed paths select, gathered into `want` as a
-# space-bounded set.
-want=" "
+# The shared shard selection and the runner-specific Jarvis placements.
+want=" " want_linux=" " want_macos=" "
 want_shard() { # SHARD...
   local shard
   for shard in "$@"; do
@@ -1633,6 +1634,56 @@ want_shard() { # SHARD...
     case "$want" in *" $shard "*) ;; *) want="$want$shard " ;; esac
   done
 }
+
+# Rest subtracts the Jarvis suite declarations in the dedicated steps. Read
+# those same executable calls and their runner conditions for projection.
+jarvis_rows="" jarvis_native="" jarvis_read=false
+read_jarvis_suites() {
+  [ "$jarvis_read" = false ] || return 0
+  # A miniature checkout without the workflow has no dedicated claims.
+  if [ -e "$PROOF_WORKFLOW" ] || tracked_file "$PROOF_WORKFLOW"; then
+    jarvis_rows="$(awk '
+      BEGIN { prefix = "          kept=\"$(tools/ci-job-set --suite-list " }
+      /^      - / { step = "" }
+      /^        if: matrix\.shard == / { step = $0 }
+      index($0, prefix "skills/jarvis/tests/") == 1 {
+        paths = substr($0, length(prefix) + 1)
+        if (!sub(/\)"$/, "", paths)) exit 1
+        if (step !~ /^        if: matrix\.shard == \047[[:alnum:]-]+\047( && runner\.os == \047macOS\047)?$/) exit 1
+        split(step, fields, "\047")
+        os = fields[4] == "macOS" ? "macOS" : "Linux"
+        if (os == "Linux" && paths != "skills/jarvis/tests/*.sh") exit 1
+        n = split(paths, args, " ")
+        for (i = 1; i <= n; i++) {
+          if (os == "macOS" && args[i] !~ /^skills\/jarvis\/tests\/[[:alnum:]_.-]+\.sh$/) exit 1
+          if (seen[os, args[i]]++) exit 1
+          print os, fields[2], args[i]
+        }
+      }
+    ' "$PROOF_WORKFLOW")" || return 1
+  fi
+  local suites=(skills/jarvis/tests/*.sh)
+  [ -f "${suites[0]}" ] || return 1
+  jarvis_native="$(printf '%s\n' "${suites[@]}" | "$TOOLS_DIR/macos-test-contracts" --filter --root "$PWD")" || return 1
+  jarvis_read=true
+}
+
+want_jarvis() { # SUITE
+  local os shard pattern linux=rest macos=rest
+  read_jarvis_suites || return 1
+  while read -r os shard pattern; do
+    case "$os:$shard" in
+      Linux:*) [[ " $LINUX_ONLY_SHARDS " == *" $shard "* ]] || return 1; linux=$shard ;;
+      macOS:*) [[ " $MACOS_SHARDS " == *" $shard "* ]] || return 1
+        [ "$1" != "$pattern" ] || macos=$shard ;;
+    esac
+  done <<<"$jarvis_rows"
+  case "$want_linux" in *" $linux "*) ;; *) want_linux+="$linux " ;; esac
+  case $'\n'"$jarvis_native"$'\n' in *$'\n'"$1"$'\n'*)
+    case "$want_macos" in *" $macos "*) ;; *) want_macos+="$macos " ;; esac ;;
+  esac
+}
+
 # Shards whose workflow steps run the reached suite or Pi package tree.
 # tools/tests/orch-shard-partition.test.sh checks ownership against those steps.
 want_package() { # PACKAGE SUITE
@@ -1658,10 +1709,7 @@ want_package() { # PACKAGE SUITE
         esac
       fi ;;
     skills/worktree) want_shard worktree worktree-restack ;;
-    # macOS runs no `jarvis` leg: `rest` keeps the family there, less the
-    # session and succession suites `guards-hooks` and `guards-tools` run and
-    # the controls and watch-loop suites `orch-state` runs.
-    skills/jarvis) want_shard jarvis rest guards-hooks guards-tools orch-state ;;
+    skills/jarvis) want_jarvis "$suite" ;;
     skills/slack) want_shard slack ;;
     skills/mailbox) want_shard mailbox ;;
     skills/deep-research)
@@ -1681,15 +1729,21 @@ if [ -n "$suite_path" ]; then
     printf '%s\n' none
     exit 0
   fi
+  if [ "$suite_query" = kendex ] && [ "${package% *}" = skills/jarvis ]; then
+    # The suite runner supplies a checkout-relative path from any directory.
+    cd "$TOOLS_DIR/.." || exit 2
+  fi
   [ -z "$package" ] || want_package "${package% *}" "$suite_path" || exit 2
   if [ "$suite_query" = shards ]; then
+    # shellcheck disable=SC2086 # the runner placements are word lists
+    want_shard $want_linux $want_macos
     want=${want# }
     printf '%s\n' "${want% }"
     exit 0
   fi
   kendex=none
   if [ "$suite_os" = Linux ]; then
-    for shard in $want; do
+    for shard in $want $want_linux; do
       case " $CHECKOUT_KENDEX_SHARDS " in *" $shard "*) kendex=checkout ;; esac
     done
   fi
@@ -1898,17 +1952,24 @@ kept_replacements() { # KEPT
   done <<<"$pairs"
 }
 
-# A reach's `shards=` value, the JSON list in roster order, then its
-# `skipped_suites=` value: every universe suite outside the kept set, save
-# those a shard selected whole runs. The two lists are separated by a blank.
+shard_list() { # ROSTER WANTED — selected shards as JSON in roster order
+  local shard list=""
+  for shard in $1; do
+    case "$2" in *" $shard "*) list="$list,\"$shard\"" ;; esac
+  done
+  printf '[%s]' "${list#,}"
+}
+
+# A reach's Linux shards, macOS shards and the shared skipped suites, as
+# space-separated JSON lists. A suite stays kept on a shard selected whole.
 # DOCS is select_row's docs verdict.
 select_shards() { # BUILD(true|false) DOCS(true|false)
-  local build="$1" docs="$2" path list="" shard kept="$REACH_SUITES" whole="" suite need="" orch_map="" orch package suite_shards os skipped suites replacements
+  local build="$1" docs="$2" path shard kept="$REACH_SUITES" whole="" suite need="" orch_map="" orch package suite_shards os skipped suites replacements
   local everything="$ALL_SHARDS"
   # The rest of .github/ selects every shard for its workflow inputs; its
   # Markdown is no suite's input the reach misses.
   [ "$docs" = false ] || everything="$LANE_SOURCES|$RUNNERS"
-  want=" "
+  want=" " want_linux=" " want_macos=" "
   if [ "$LINEAR_CONTROLS_NEEDED" = true ]; then
     kept="$kept
 $LINEAR_CONTROLS_SUITE"
@@ -1951,11 +2012,9 @@ $replacements"
   if [ "${EVENT:-}" != push ] && [ "$REACH_TARGETS" != '[]' ]; then want_shard orch-rest; fi
   # shellcheck disable=SC2086 # the lists are word lists
   want_shard $whole
-  for shard in $SHARDS; do
-    case "$want" in *" $shard "*) list="$list,\"$shard\"" ;; esac
-  done
+  printf '%s %s ' "$(shard_list "$SHARDS" "$want$want_linux")" "$(shard_list "$MACOS_SHARDS" "$want$want_macos")"
   if [ "$whole" = " $SHARDS" ]; then
-    printf '[%s] []' "${list#,}"
+    printf '[]'
     return 0
   fi
   suites="$(universe)" || return 1
@@ -1986,9 +2045,9 @@ $replacements"
             skills/*) package="${suite#skills/}"; package="skills/${package%%/*}" ;;
             *) package="${suite%%/*}" ;;
           esac
-          want=" "
+          want=" " want_linux=" " want_macos=" "
           want_package "$package" "$suite" || return 1
-          suite_shards=$want ;;
+          suite_shards="$want$want_linux$want_macos" ;;
       esac
       for shard in $need; do
         case "$suite_shards" in *" $shard "*) continue 2 ;; esac
@@ -1996,20 +2055,21 @@ $replacements"
     fi
     skipped="$skipped,\"$suite\""
   done <<<"$suites"
-  printf '[%s] [%s]' "${list#,}" "${skipped#,}"
+  printf '[%s]' "${skipped#,}"
 }
 
 # REACH is the projection's reach verdict: true where the reach was read and
 # no unplaced path withdrew it, else every shard and suite runs.
-choose_shards() { # REACH CHECKOUT DOCS — set SHELL_SHARDS, SHELL_SKIPPED and SHELL_FULL
+choose_shards() { # REACH CHECKOUT DOCS — set SHELL_SHARDS, SHELL_MACOS, SHELL_SKIPPED and SHELL_FULL
   local row status=0
   SHELL_FULL=true
   SHELL_SHARDS="[\"${SHARDS// /\",\"}\"]"
+  SHELL_MACOS="[\"${MACOS_SHARDS// /\",\"}\"]"
   SHELL_SKIPPED='[]'
   if [ "$1" = true ]; then
     row="$(select_shards "$2" "$3")" || status=$?
     case "$status" in
-      0) SHELL_FULL=false; SHELL_SHARDS="${row%% *}"; SHELL_SKIPPED="${row#* }"; return 0 ;;
+      0) SHELL_FULL=false; read -r SHELL_SHARDS SHELL_MACOS SHELL_SKIPPED <<<"$row"; return 0 ;;
       1) ;;
       *) return "$status" ;;
     esac
@@ -2041,12 +2101,12 @@ choose_shards() { # REACH CHECKOUT DOCS — set SHELL_SHARDS, SHELL_SKIPPED and 
 # reach or reader that could not be read still runs its whole roster.
 select_row() { # DOCS PATHS EVENT
   local docs="$1" event="$3" platform=false uitree=false build=false
-  local shards skipped macos=false catalog=false smoke=false linux=false rust matrix=""
+  local shards queue='[]' skipped catalog=false smoke=false linux=false rust matrix=""
   local checkout=false windows=false core_focused=false
   paths="$2"
 
   if [ -z "$paths" ]; then
-    printf '%s' "macos=false ui=false bot_instructions=true cargo_linux=false cargo_macos=false cargo_lint=false cargo_windows=false cargo_windows_check=false catalog=false smoke=false shards=[] skipped_suites=[] rust_targets=[] cargo_linux_matrix=null"
+    printf '%s' "ui=false bot_instructions=true cargo_linux=false cargo_macos=false cargo_lint=false cargo_windows=false cargo_windows_check=false catalog=false smoke=false shards=[] queue_macos_shards=[] skipped_suites=[] rust_targets=[] cargo_linux_matrix=null"
     return
   fi
   catalog_input && catalog=true
@@ -2060,8 +2120,7 @@ select_row() { # DOCS PATHS EVENT
   choose_shards "$REACH_READ" "$checkout" "$docs" || exit 2
   shards=$SHELL_SHARDS
   skipped=$SHELL_SKIPPED
-  any_outside "$PROSE" && includes_shard "$shards" "$MACOS_SHARDS" && macos=true
-  [ "$SHELL_FULL" = false ] || macos=true
+  if [ "$SHELL_FULL" = true ] || any_outside "$PROSE"; then queue=$SHELL_MACOS; fi
   rust=$FULL_RUNTIME_TARGETS
   if [ "$REACH_READ" = true ] && ! any "$LANE_SOURCES"; then
     rust=$REACH_TARGETS
@@ -2073,7 +2132,7 @@ select_row() { # DOCS PATHS EVENT
     uitree=true
     build=true
     windows=true
-    macos=true
+    queue=$SHELL_MACOS
     smoke=true
     linux=true
     platform=true
@@ -2104,7 +2163,7 @@ select_row() { # DOCS PATHS EVENT
       matrix=""
     fi
   fi
-  printf '%s' "macos=$macos ui=$uitree bot_instructions=true cargo_linux=$linux cargo_macos=$platform cargo_lint=$build cargo_windows=$platform cargo_windows_check=$windows catalog=$catalog smoke=$smoke shards=$shards skipped_suites=$skipped rust_targets=$rust cargo_linux_matrix=${matrix:-null}"
+  printf '%s' "ui=$uitree bot_instructions=true cargo_linux=$linux cargo_macos=$platform cargo_lint=$build cargo_windows=$platform cargo_windows_check=$windows catalog=$catalog smoke=$smoke shards=$shards queue_macos_shards=$queue skipped_suites=$skipped rust_targets=$rust cargo_linux_matrix=${matrix:-null}"
 }
 
 if [ "$faults" = true ]; then
@@ -2184,7 +2243,7 @@ if [ "${EVENT:-}" = push ]; then
   main_skipped=$SHELL_SKIPPED
   main_targets=$FULL_RUNTIME_TARGETS
   if [ "$REACH_READ" = true ] && ! any "$LANE_SOURCES"; then main_targets=$REACH_TARGETS; fi
-  main_macos="$(jq -c --arg roster "$MACOS_SHARDS" '[.[] | select(. as $s | $roster | split(" ") | index($s))]' <<<"$main_linux")" || exit 2
+  main_macos=$SHELL_MACOS
   RUNTIME_PUBLISH="$(runtime_publish)" || exit 2
   main_proof
   exit 0
@@ -2242,20 +2301,12 @@ progress emit
 now_shards="$(sel_get "$now" shards)"
 # A plain assignment, so a row that omits the bit ends the step here: read
 # inside a test, the refusal would end only the substitution.
-macos_on="$(sel_get "$now" macos)"
+queue="$(sel_get "$now" queue_macos_shards)"
 jobs=""
 for lane in $JOBS; do
   value="$(sel_get "$now" "$lane")"
   jobs="$jobs $lane=$value"
 done
-
-# The merge group's macOS legs.
-queue=""
-if [ "$macos_on" = true ]; then
-  for shard in $MACOS_SHARDS; do
-    case "$now_shards" in *"\"$shard\""*) queue="${queue:+$queue,}\"$shard\"" ;; esac
-  done
-fi
 
 # Runtime builds this head owes select the Linux producer independently of
 # the selected shell shards.
@@ -2269,7 +2320,7 @@ skipped="$(sel_get "$now" skipped_suites)"
 rust="$(sel_get "$now" rust_targets)"
 matrix="$(sel_get "$now" cargo_linux_matrix)"
 # shellcheck disable=SC2086 # one `lane=value` word per job
-emit "$now_shards" "[$queue]" "$skipped" '' "$rust" $jobs "cargo_linux_matrix=$matrix" ${publish_line:+"$publish_line"}
+emit "$now_shards" "$queue" "$skipped" '' "$rust" $jobs "cargo_linux_matrix=$matrix" ${publish_line:+"$publish_line"}
 # The group's selection, which the push at its head reads.
 [ -z "${CI_SELECTION:-}" ] ||
   printf '{"skipped_suites":%s,"rust_targets":%s}\n' "$skipped" "$rust" >"$CI_SELECTION" ||
