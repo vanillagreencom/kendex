@@ -104,7 +104,7 @@ class Task(Session):
         pane = seen["pane"]
         return pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED
 
-    def read(self, *, inspect_worker=False, inspect_terminal=True):
+    def read(self, *, inspect_worker=False):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
         with self.path.open() as stream:
@@ -118,7 +118,7 @@ class Task(Session):
             return record
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable")
-        if inspect_terminal and record["completion"] is None and record["terminal"]:
+        if record["completion"] is None and record["terminal"]:
             try:
                 ended = self.ended(self.inspected())
             except Refusal as unread:
@@ -574,7 +574,7 @@ class Task(Session):
 
     def cleanup(self, *, expired_before=None):
         with self.locked():
-            record = self.read(inspect_terminal=expired_before is None)
+            record = self.read()
             completion = record["completion"]
             done = record["cleanup"] and record["cleanup"]["state"] == "done"
             if expired_before is not None and (record["v"] != 1 or not completion or done
@@ -588,7 +588,11 @@ class Task(Session):
             if not done:
                 scratch = Path(record["scratch"])
                 result = Path(record["result_path"])
-                if result.is_relative_to(scratch) or result.resolve().is_relative_to(scratch.resolve()):
+                contains_result = result == scratch or scratch in result.parents
+                if not contains_result:
+                    resolved_scratch, resolved_result = scratch.resolve(), result.resolve()
+                    contains_result = resolved_result == resolved_scratch or resolved_scratch in resolved_result.parents
+                if contains_result:
                     raise Refusal("result-in-scratch", str(result))
                 if self.launched.exists():
                     self.close_window(record)

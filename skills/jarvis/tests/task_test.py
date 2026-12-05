@@ -1030,24 +1030,42 @@ sys.exit(task.main())
     def test_expired_failed_task_scratch_is_removed_and_results_are_kept(self):
         tasks = self.record_path.parent / "tasks"
         records = {}
-        for name in ("expired", "recent", "running"):
+        for name in ("expired", "recent", "running", "vanished"):
             record = self.launch("claude", suffix=" " + name)
             records[name] = record
             Path(record["result_path"]).write_text("Output: " + name + "\n")
-            if name != "running":
+            if name in ("expired", "recent"):
                 record = self.call("complete", "--id", record["id"], "--outcome", "failed")
                 self.assertEqual(record["cleanup"]["state"], "kept")
             if name == "expired":
                 record["completion"]["at"] -= 73 * 3600
                 (tasks / (record["id"] + ".json")).write_text(json.dumps(record))
 
+        vanished = records["vanished"]
+        vanished_record = tasks / (vanished["id"] + ".json")
+        self.tmux("kill-window", "-t", vanished["terminal"]["window"])
+        self.assertIsNone(json.loads(vanished_record.read_text())["completion"])
+        before_sweep = time.time()
         expired = records["expired"]["id"]
         self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [expired]})
         self.assertEqual(self.call("status", "--id", expired)["cleanup"]["state"], "done")
+        running = records["running"]
+        self.assertEqual(json.loads((tasks / (running["id"] + ".json")).read_text()), running)
+        observed = json.loads(vanished_record.read_text())
+        self.assertEqual((observed["state"], observed["failure"]["reason"], observed["completion"]["outcome"]),
+                         ("failed", "controller-ended", "failed"))
+        self.assertLessEqual(before_sweep, observed["completion"]["at"])
+        self.assertLessEqual(observed["completion"]["at"], time.time())
         for name, record in records.items():
             with self.subTest(task=name):
                 self.assertEqual(Path(record["scratch"]).is_dir(), name != "expired")
                 self.assertEqual(Path(record["result_path"]).read_text(), "Output: " + name + "\n")
+
+        observed["completion"]["at"] -= 73 * 3600
+        vanished_record.write_text(json.dumps(observed))
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [vanished["id"]]})
+        self.assertFalse(Path(vanished["scratch"]).exists())
+        self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
         self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
 
     def test_cleanup_front_window(self):
