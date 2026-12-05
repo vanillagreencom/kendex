@@ -30,7 +30,7 @@ const BOUND: Duration = Duration::from_secs(120);
 
 /// The immutable approval for the mirrored issue. The tracker adapter
 /// checks its live UUID, GitHub link and digest before using it.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 pub struct ApprovedChecklist {
     pub uuid: String,
     ask: String,
@@ -41,14 +41,14 @@ pub struct ApprovedChecklist {
     verification: VerificationAuthor,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct VerificationAuthor {
     actor: String,
     kind: AuthorKind,
     digest: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum AuthorKind {
     Bot,
@@ -768,6 +768,7 @@ pub fn complete_reading(
     merged_at: Option<&str>,
     number: u64,
     evidence: &str,
+    approval: Option<&ApprovedChecklist>,
 ) -> ReadingCompletion {
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
@@ -786,9 +787,12 @@ pub fn complete_reading(
     let number = number.to_string();
     let file = file.display().to_string();
     let mut args = vec!["issues", "complete", item];
-    let approval_file = match approved_checklist(settings, item)
-        .and_then(|scope| scope.map(|scope| scope.write(&run)).transpose())
-    {
+    let approval_file = match approved_checklist(settings, item).and_then(|current| {
+        if current.as_ref() != approval {
+            return Err("approved-triage-checklist-changed".to_owned());
+        }
+        approval.map(|scope| scope.write(&run)).transpose()
+    }) {
         Ok(file) => file,
         Err(cause) => {
             return ReadingCompletion::Pending(format!("approved-triage-checklist: {cause}"));

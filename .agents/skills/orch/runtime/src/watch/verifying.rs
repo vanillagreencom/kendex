@@ -696,6 +696,7 @@ fn merge_of(
     gh: &Path,
     keys: &[String],
     read: &mut BTreeMap<String, Value>,
+    recorded_delivery: Option<&boxes::RecordedDelivery>,
 ) -> std::result::Result<Option<Merge>, String> {
     // Each repository's commit is its latest merge's, whatever order the
     // keys arrive in: a search answers best match first.
@@ -707,6 +708,9 @@ fn merge_of(
         let path = format!("repos/{repo}/pulls/{number}");
         let value = gh_json(gh, &path, read)?;
         let pull: Pull = serde_json::from_value(value).map_err(|e| format!("{path}: {e}"))?;
+        if let Some(delivery) = recorded_delivery {
+            delivery.confirm_merge(&pull).map_err(str::to_owned)?;
+        }
         let at = match &pull.merged_at {
             Nullable::Present(stamp) => {
                 clock::epoch_secs(stamp).ok_or_else(|| format!("{path}: merged_at {stamp}"))?
@@ -1092,6 +1096,7 @@ pub(super) enum Item {
         due: Vec<(String, bool)>,
         counts: Counts,
         owed: BTreeMap<String, Owed>,
+        approval: Option<Box<boxes::ApprovedChecklist>>,
     },
     /// Unread this pass: the prior row stands.
     Unread { key: &'static str, cause: String },
@@ -1167,18 +1172,58 @@ fn judge_with_merge(
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
     let approved = if issue_repo.is_none() {
-        match boxes::approved_checklist(&ctx.settings, &item.id).and_then(|approval| {
-            approval
-                .map(|scope| scope.description(&ctx.settings, &item.id))
-                .transpose()
-        }) {
+        match boxes::approved_checklist(&ctx.settings, &item.id) {
             Ok(approved) => approved,
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
         None
     };
-    let description = approved.as_deref().unwrap_or(&item.description);
+    let unread_merge = |cause| Item::Unread {
+        key: "verifying-merge-unread",
+        cause,
+    };
+    let (approved_description, landing) = if let Some(scope) = &approved {
+        if matches!(merge, MergeEvidence::Read(keys) if keys.len() > 1) {
+            return Ok(unread_merge(
+                "approved-delivery-candidates-ambiguous".to_owned(),
+            ));
+        }
+        let landing = match scope.landing(&ctx.settings, &item.id) {
+            Ok(landing) => landing,
+            Err(cause) => return Ok(unread_merge(cause)),
+        };
+        if let boxes::ApprovedLanding::Recorded(delivery) = &landing {
+            let MergeEvidence::Read([key]) = merge else {
+                return Ok(unread_merge(
+                    "approved-delivery-candidate-unread".to_owned(),
+                ));
+            };
+            let Some((repo, pr)) = key
+                .rsplit_once('#')
+                .and_then(|(repo, number)| Some((repo, number.parse::<u64>().ok()?)))
+            else {
+                return Ok(unread_merge(
+                    "approved-delivery-candidate-unread".to_owned(),
+                ));
+            };
+            if let Err(cause) = delivery.require_candidate(repo, pr) {
+                return Ok(unread_merge(cause.to_owned()));
+            }
+        }
+        let description = match scope.description(&ctx.settings, &item.id) {
+            Ok(description) => description,
+            Err(cause) => return Ok(Item::Unparsed { cause }),
+        };
+        (Some(description), Some(landing))
+    } else {
+        (None, None)
+    };
+    let recorded = match &landing {
+        Some(boxes::ApprovedLanding::Recorded(delivery)) => Some(delivery),
+        Some(boxes::ApprovedLanding::Standalone) | None => None,
+    };
+    let description = approved_description.as_deref().unwrap_or(&item.description);
     let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
@@ -1192,14 +1237,15 @@ fn judge_with_merge(
     let reads_releases = |b: &Judged| {
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
     };
-    let merged = if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
+    let merged = if recorded.is_some() || boxes.iter().any(|b| b.needs_merge() || reads_releases(b))
+    {
         let MergeEvidence::Read(keys) = merge else {
             return Ok(Item::Unread {
                 key: "verifying-merge-unread",
                 cause: "latest merge history is incomplete".to_owned(),
             });
         };
-        match merge_of(&ctx.gh, keys, read) {
+        match merge_of(&ctx.gh, keys, read, recorded) {
             Ok(merged) => merged,
             Err(cause) => {
                 return Ok(Item::Unread {
@@ -1270,6 +1316,7 @@ fn judge_with_merge(
         due,
         counts,
         owed,
+        approval: approved.map(Box::new),
     })
 }
 
@@ -1287,6 +1334,7 @@ fn write_owed(
     issue: Option<&IssueItem>,
     judged: &str,
     owed: &Owed,
+    approval: Option<&boxes::ApprovedChecklist>,
 ) -> std::result::Result<Option<IssueSettlement>, String> {
     let (settled, note) = match (owed, issue) {
         (
@@ -1302,6 +1350,7 @@ fn write_owed(
             merged_at.as_deref(),
             *number,
             evidence,
+            approval,
         ) {
             boxes::ReadingCompletion::Known(note) => (None, format!("box={number} {note}")),
             boxes::ReadingCompletion::Pending(cause) => {
@@ -1702,6 +1751,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 key,
                 due,
                 owed,
+                approval,
                 ..
             } => {
                 held.insert(item.id.clone());
@@ -1779,8 +1829,14 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                                 saved.push(format!("{deadline} read={marked}"));
                                 continue;
                             }
-                            let result =
-                                write_owed(ctx, &item.id, issue.as_ref(), &item.description, write);
+                            let result = write_owed(
+                                ctx,
+                                &item.id,
+                                issue.as_ref(),
+                                &item.description,
+                                write,
+                                approval.as_deref(),
+                            );
                             if completes_linear {
                                 let pending = result.as_ref().err().cloned();
                                 completion_pending = pending.is_some();
@@ -1857,6 +1913,262 @@ pub fn row_kinds() -> [&'static str; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes only private verification fixtures"
+    )]
+    fn an_approved_mirror_cannot_write_from_unproved_merge_inventory() {
+        use agent_runtime::clock::{Clock, SystemClock};
+        use serde_json::json;
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let linear = root.join("linear");
+        fs::write(
+            &linear,
+            r#"#!/bin/sh
+case "$1 $2" in
+  'issues get') printf '%s\n' '{"description":"Approved check"}' ;;
+  'issues complete') touch "${0%/*}/write" ;;
+  'done-when parse') cat "${0%/*}/parsed" ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&linear, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(root.join("parsed"), json!({
+            "description": "", "ticked": 0, "errors": [],
+            "unmet_branch_boxes": [], "missing_evidence_boxes": [], "outside_boxes": [],
+            "boxes": [{
+                "number": 1, "checked": false, "post_merge": true, "text": "Approved check",
+                "trigger": "merge", "trigger_kind": "merge", "deadline_hours": 1,
+                "reading": "duration <= 10 s", "where": "https://github.com/o/r/actions/runs/1/job/1",
+                "why": "the job records it after merge", "numeric": {"comparator": "<=", "value": 10, "unit": "s"}
+            }]
+        }).to_string()).unwrap();
+        let gh = root.join("gh");
+        fs::write(
+            &gh,
+            r#"#!/bin/sh
+case "$2" in
+  repos/o/r/pulls/7|repos/o/r/pulls/8|repos/o/r/actions/jobs/1)
+    cat "${0%/*}/${2##*/}" ;;
+  repos/o/r/pulls\?state=closed*)
+    printf '['; cat "${0%/*}/8"; printf ','; cat "${0%/*}/7"; printf ']' ;;
+  *) exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&gh, fs::Permissions::from_mode(0o700)).unwrap();
+        for pr in [7, 8] {
+            fs::write(root.join(pr.to_string()), json!({
+                    "number": pr, "state": "closed", "title": "fix(KEN-2): work", "body": "Closes KEN-2",
+                "merged_at": format!("2026-10-01T12:0{pr}:00Z"), "merge_commit_sha": "0".repeat(40),
+                "author_association": "OWNER", "user": null,
+                    "base": {"sha": "before", "ref": "main"},
+                    "head": {"sha": "head", "ref": "ken-2", "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}
+            }).to_string()).unwrap();
+        }
+        fs::write(root.join("1"), r#"{"id":1,"run_id":1,"name":"job","head_sha":"head","status":"completed","conclusion":"success","started_at":"2026-10-01T12:10:00Z","completed_at":"2026-10-01T12:10:05Z","check_run_url":"unused"}"#).unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[(
+                crate::settings::TRACKER_CLI_KEY.into(),
+                linear.into_os_string(),
+            )],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let item = VerifyingItem {
+            id: "KEN-2".to_owned(),
+            created_at: "2026-09-30T00:00:00Z".to_owned(),
+            description: "ordinary checklist".to_owned(),
+            priority: "2".to_owned(),
+            container: false,
+            blocked_by_open: Vec::new(),
+        };
+        let ctx = Context {
+            settings,
+            gh,
+            shared: Arc::default(),
+            lines: Arc::default(),
+        };
+        let discovered = github::landings(
+            &crate::verify::Gh::new(&ctx.gh),
+            &["o/r".to_owned()],
+            &[github::Landing {
+                item: &item.id,
+                floor: None,
+                recorded: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(discovered[&item.id], ["o/r#8", "o/r#7"]);
+        let fleet = crate::state::item_path(&root, crate::state::FLEET_KEY);
+        let approval = json!({"KEN-2": {
+            "phase": "verified", "uuid": "mirror-uuid", "launch": {
+                "kind": "approved", "ask": "ask-id", "answer": "answer-id",
+                "body": "Approved check", "repo": "o/r", "number": 31,
+                "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
+            }
+        }});
+        let lane = json!({
+            "item": "KEN-1", "tracker": "linear", "repo": "o/r", "status": "running",
+            "carried": [{"item": "KEN-2", "tracker": "linear", "repo": "o/r", "at": "2026-10-01T10:00:00Z"}]
+        });
+        let mut closed = lane.clone();
+        closed["status"] = json!("done");
+        closed["cycle"] = json!({
+            "repo": "o/r", "pr": 7, "stamps": {"merged": "2026-10-01T12:07:00Z"}
+        });
+        let queue_state = json!({
+            "issue_id": "KEN-1",
+            "queue_watch": {"pr": 7, "head": "head", "enabled_at": "2026-10-01T11:00:00Z",
+                "was_queued": true, "was_in_queue": true}
+        });
+        let live = crate::state::item_path(&root, "KEN-1");
+        let kept = root.join("tmp/cycle-state/workflow-state-pr-7.json");
+        let micro_receipt =
+            crate::archive::close_out_receipt(&crate::state::item_path(&root, "KEN-2"));
+        let micro_state = json!({
+            "issue_id": "KEN-2", "tier": "micro", "branch": "ken-2", "worktree": root
+        });
+        for path in [&live, &kept, &micro_receipt] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let mut baseline: Baseline = serde_json::from_value(json!({"cadences": {
+            "mail_secs": 20, "interval_secs": 60, "max_loops": 5}}))
+        .unwrap();
+        baseline.apply(supersession_row(&item.id, Some(ARMED.to_owned())));
+        let tick = Tick {
+            duty: crate::schedule::Duty::Verification,
+            now: SystemClock.now(),
+            wall: clock::epoch_secs("2026-10-01T12:20:00Z").unwrap(),
+            baseline: &baseline,
+            clock: &SystemClock,
+        };
+        for (keys, lanes, record, expected) in [
+            (
+                discovered[&item.id].as_slice(),
+                json!([lane]),
+                Some((&live, &queue_state)),
+                Some("approved-delivery-candidates-ambiguous"),
+            ),
+            (
+                &discovered[&item.id][..1],
+                json!([lane]),
+                Some((&live, &queue_state)),
+                Some("approved-delivery-candidate-mismatch"),
+            ),
+            (
+                &discovered[&item.id][1..],
+                json!([]),
+                None,
+                Some("approved-delivery-membership-missing"),
+            ),
+            (
+                &discovered[&item.id][1..],
+                json!([lane]),
+                Some((&live, &queue_state)),
+                None,
+            ),
+            (
+                &discovered[&item.id][1..],
+                json!([closed]),
+                Some((&kept, &queue_state)),
+                None,
+            ),
+            (
+                &discovered[&item.id][1..],
+                json!([]),
+                Some((&kept, &micro_state)),
+                None,
+            ),
+            (
+                &discovered[&item.id][..1],
+                json!([]),
+                Some((&kept, &micro_state)),
+                Some("approved-delivery-candidate-mismatch"),
+            ),
+        ] {
+            fs::write(
+                &fleet,
+                json!({"lanes": lanes, "triage_decisions": approval}).to_string(),
+            )
+            .unwrap();
+            let micro = record.is_some_and(|(_, state)| state["tier"] == "micro");
+            if let Some((path, state)) = record {
+                fs::write(path, state.to_string()).unwrap();
+            }
+            if micro {
+                fs::write(
+                    &micro_receipt,
+                    json!({
+                        "closed_out_at": "2026-10-01T13:00:00Z",
+                        "close_out_delivery": {"repo": "o/r", "pr": 7}
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let keys = keys.to_vec();
+            let mut read = BTreeMap::new();
+            let judged = judge_with_merge(
+                &ctx,
+                &item,
+                None,
+                MergeEvidence::Read(&keys),
+                tick.wall,
+                &mut read,
+            )
+            .unwrap();
+            if let Some(reason) = expected {
+                assert!(
+                    matches!(judged, Item::Unread { key: "verifying-merge-unread", cause } if cause == reason)
+                );
+            } else {
+                assert!(matches!(judged, Item::Read { owed, .. } if !owed.is_empty()));
+            }
+            let mut latest = ctx.shared.lock().unwrap();
+            latest.tracker = Some(crate::watch::tracker::TrackerInventory {
+                verifying: vec![item.clone()],
+                ..Default::default()
+            });
+            latest.github = Some(github::Inventory {
+                merged: BTreeMap::from([(item.id.clone(), keys)]),
+                ..Default::default()
+            });
+            drop(latest);
+            let pass = run(&ctx, &tick, &fleet).unwrap();
+            assert_eq!(
+                root.join("write").exists(),
+                expected.is_none(),
+                "{expected:?}"
+            );
+            assert_eq!(pass.changes.is_empty(), expected.is_some(), "{expected:?}");
+            if let Some((path, _)) = record {
+                fs::remove_file(path).unwrap();
+            }
+            if micro {
+                fs::remove_file(&micro_receipt).unwrap();
+            }
+            if expected.is_none() {
+                fs::remove_file(root.join("write")).unwrap();
+            }
+        }
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods, reason = "writes test records")]
@@ -1983,7 +2295,7 @@ mod tests {
         for keys in [["o/r#1", "o/r#2"], ["o/r#2", "o/r#1"]] {
             let mut read = answers.clone();
             let keys = keys.map(str::to_owned);
-            let merge = merge_of(&gh, &keys, &mut read).unwrap().unwrap();
+            let merge = merge_of(&gh, &keys, &mut read, None).unwrap().unwrap();
             assert_eq!(
                 merge.at,
                 clock::epoch_secs("2026-10-02T00:00:00Z").unwrap(),
