@@ -511,10 +511,10 @@ check "a runtime input leaves the compile lane off" false \
 # the `macos` column marks the one row per gate that also asserts macOS none.
 while IFS='|' read -r path shard expected macos; do
   check "suite kendex: Linux $path $shard" "$expected" \
-    "$("$JOB_SET" --suite-kendex Linux "$path" "$shard")"
+    "$("$ROOT/tools/ci-job-set" --suite-kendex Linux "$path" "$shard")"
   [ "$macos" = macos ] || continue
   check "suite kendex: macOS $path $shard" none \
-    "$("$JOB_SET" --suite-kendex macOS "$path" "$shard")"
+    "$("$ROOT/tools/ci-job-set" --suite-kendex macOS "$path" "$shard")"
 done <<'ROWS'
 skills/orch/tests/lane-marker.sh|orch-state|none
 skills/orch/tests/tier-model-fixture.sh|orch-rest|checkout|macos
