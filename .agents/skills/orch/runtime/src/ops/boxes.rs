@@ -27,6 +27,8 @@ pub const HEADING: &str = "## Done-when evidence";
 
 const TAG: &str = "close-boxes";
 const BOUND: Duration = Duration::from_secs(120);
+const CHECKLIST_OPEN: &str = "approved-triage-checklist-open";
+pub(crate) const SHARED_MIRROR: &str = "approved-shared-pr-manual-completion";
 
 /// The immutable approval for the mirrored issue. The tracker adapter
 /// checks its live UUID, GitHub link and digest before using it.
@@ -55,13 +57,28 @@ enum AuthorKind {
     User,
 }
 
+pub fn approved_checklist(
+    settings: &Settings,
+    item: &str,
+) -> std::result::Result<Option<ApprovedChecklist>, String> {
+    checklist(settings, item, false)
+}
+
+pub(crate) fn automatic_checklist(
+    settings: &Settings,
+    item: &str,
+) -> std::result::Result<Option<ApprovedChecklist>, String> {
+    checklist(settings, item, true)
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "read the same durable fleet Triage approval used by launch before resolving completion"
 )]
-pub fn approved_checklist(
+fn checklist(
     settings: &Settings,
     item: &str,
+    automatic: bool,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
     let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
     let snapshot = state::load(&path).map_err(|error| error.to_string())?;
@@ -113,6 +130,20 @@ pub fn approved_checklist(
             .all(|byte| byte.is_ascii_hexdigit())
     {
         return Err("approved-triage-checklist-unverified".to_owned());
+    }
+    // Admission records the lane's carried items alongside its own. A
+    // shared delivery's numbered evidence can refer to another checklist.
+    // Retention can remove the row while an approved mirror is still open.
+    if automatic
+        && snapshot
+            .into_fleet(&path)
+            .map_err(|error| error.to_string())?
+            .lanes
+            .iter()
+            .rfind(|lane| lane.carries(item))
+            .is_none_or(|lane| !lane.carried.is_empty())
+    {
+        return Err(SHARED_MIRROR.to_owned());
     }
     Ok(Some(approved))
 }
@@ -173,7 +204,7 @@ impl ApprovedChecklist {
         item: &str,
     ) -> std::result::Result<(), String> {
         if self.read(settings, item)?["completion_state"] != "Done" {
-            return Err("approved-triage-checklist-open".to_owned());
+            return Err(CHECKLIST_OPEN.to_owned());
         }
         Ok(())
     }
@@ -497,7 +528,7 @@ pub fn complete_reading(
     let number = number.to_string();
     let file = file.display().to_string();
     let mut args = vec!["issues", "complete", item];
-    let approval_file = match approved_checklist(settings, item)
+    let approval_file = match automatic_checklist(settings, item)
         .and_then(|scope| scope.map(|scope| scope.write(&run)).transpose())
     {
         Ok(file) => file,
@@ -630,9 +661,23 @@ fn settle(
     let Some(Got { issue }) = got else {
         return unsettled("boxes-unticked cause=item-unread");
     };
-    let approval = match approved_checklist(settings, item) {
+    let approval = match automatic_checklist(settings, item) {
         Ok(approval) => approval,
-        Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
+        Err(mut cause) => {
+            if cause == SHARED_MIRROR {
+                let manual = approved_checklist(settings, item).and_then(|scope| {
+                    scope
+                        .map(|scope| scope.require_complete(settings, item))
+                        .transpose()
+                });
+                match manual {
+                    Ok(Some(())) => return None,
+                    Err(read) if read != CHECKLIST_OPEN => cause = read,
+                    Ok(None) | Err(_) => {}
+                }
+            }
+            return unsettled(&format!("boxes-unticked cause={cause}"));
+        }
     };
     let description = match &approval {
         Some(approval) => match approval.description(settings, item) {

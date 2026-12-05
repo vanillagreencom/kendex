@@ -1465,3 +1465,368 @@ fn the_watch_reads_a_checklist_the_parser_could_not_read_as_invalid_and_keeps_no
         "{stderr}"
     );
 }
+
+#[test]
+fn close_leaves_approved_shared_boxes_open_and_completes_ordinary_items() {
+    use orch_runtime::ops::boxes::{Cause, Completion, HEADING, Merged, complete};
+    use orch_runtime::state;
+    use support::write_executable;
+
+    if !support::isolated_row(
+        "close_leaves_approved_shared_boxes_open_and_completes_ordinary_items",
+    ) {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut settings = settings::load(
+        &agent_runtime::settings::Roots {
+            project: root.into(),
+            common: root.into(),
+        },
+        &[],
+        &settings::Flags {
+            state_dir: Some(root.into()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let linear = root.join("linear");
+    settings.reads.tracker_cli = linear.clone();
+    write_executable(
+        &linear,
+        r###"#!/bin/sh
+case "$1 $2" in
+  'graphql --query') printf '%s\n' '{"issue":{"description":"## Done when\n- [ ] Branch proof","state":{"name":"In Progress","type":"started"}}}' ;;
+  'issues get') printf '%s\n' '{"description":"## Done when\n- [ ] Mirror proof"}' ;;
+  'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":false,"text":"Branch proof"}],"unmet_branch_boxes":[1],"missing_evidence_boxes":[]}' ;;
+  'issues complete')
+    trail="${0%/*}/writes"
+    printf '%s\n' "$3" >> "$trail"
+    shift 3
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --evidence-file) cat "$2" >> "$trail"; exit $? ;;
+      esac
+      shift
+    done
+    exit 3 ;;
+  *) exit 2 ;;
+esac
+"###,
+    );
+    let gh = root.join("gh");
+    let digest = "a".repeat(64);
+    let binding = json!({
+        "uuid": "mirror", "ask": "ask", "answer": "answer", "digest": digest
+    });
+    let pull = |number, body| {
+        json!({
+            "number": number, "state": "closed", "title": "Delivery", "body": body,
+            "merged_at": "2026-10-01T00:00:00Z", "merge_commit_sha": null,
+            "author_association": "OWNER", "user": null,
+            "head": {"ref": "ken-1", "sha": "0", "repo": null},
+            "base": {"ref": "main", "sha": "0"}
+        })
+    };
+    fs::write(
+        root.join("pull-1"),
+        pull(
+            1,
+            format!("Approved Triage checklist: {binding}\n\n{HEADING}\n1: carrier proof"),
+        )
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("pull-2"),
+        pull(2, format!("{HEADING}\n1: standalone proof")).to_string(),
+    )
+    .unwrap();
+    write_executable(
+        &gh,
+        r#"#!/bin/sh
+case "$2" in
+  repos/owner/repo/pulls/1|repos/owner/repo/pulls/2) cat "${0%/*}/pull-${2##*/}" ;;
+  *) exit 2 ;;
+esac
+"#,
+    );
+    let fleet = state::item_path(root, state::FLEET_KEY);
+    let mut doc = json!({
+        "lanes": [{
+            "item": "KEN-1", "status": "running", "cycle": {"repo": "owner/repo", "pr": 1},
+            "carried": [{"item": "KEN-2", "at": "2026-09-30T00:00:00Z"}]
+        }, {
+            "item": "KEN-3", "status": "running", "cycle": {"repo": "owner/repo", "pr": 2}
+        }],
+        "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
+            "kind": "approved", "ask": "ask", "answer": "answer",
+            "body": "## Done when\n- [ ] Mirror proof", "repo": "owner/repo", "number": 42,
+            "verification": {"actor": "fleet-app", "kind": "bot", "digest": digest}
+        }}}
+    });
+    fs::write(&fleet, doc.to_string()).unwrap();
+    let close = |item, pr| {
+        complete(
+            &settings,
+            &gh,
+            item,
+            &Merged {
+                repo: "owner/repo",
+                pr,
+                explicit: false,
+            },
+            Cause::SandboxGone,
+            false,
+        )
+    };
+    let writes = root.join("writes");
+    assert!(matches!(close("KEN-1", 1), Completion::Settled(Some(_))));
+    assert!(matches!(close("KEN-3", 2), Completion::Settled(Some(_))));
+    let written = fs::read_to_string(&writes).unwrap();
+    let rows: Vec<_> = written.lines().collect();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0], "KEN-1");
+    assert!(rows[1].starts_with("1: carrier proof"));
+    assert_eq!(rows[2], "KEN-3");
+    assert!(rows[3].starts_with("1: standalone proof"));
+
+    let shared = doc["lanes"][0].clone();
+    let standalone = doc["lanes"][1].clone();
+    for membership in [Some(("KEN-1", "KEN-2")), Some(("KEN-2", "KEN-1")), None] {
+        doc["lanes"] = if let Some((carrier, carried)) = membership {
+            let mut lane = shared.clone();
+            lane["item"] = json!(carrier);
+            lane["carried"][0]["item"] = json!(carried);
+            json!([lane, standalone])
+        } else {
+            json!([standalone])
+        };
+        fs::write(&fleet, doc.to_string()).unwrap();
+        let result = close("KEN-2", 1);
+        assert_eq!(
+            fs::read_to_string(&writes).unwrap(),
+            written,
+            "{membership:?}"
+        );
+        assert!(matches!(
+            result,
+            Completion::Unsettled { note, may_have_written: false, .. }
+                if note.split_whitespace().any(|word| word == "cause=approved-shared-pr-manual-completion")
+        ));
+    }
+}
+
+#[test]
+fn shared_mirror_close_retry_accepts_manual_completion_without_a_tracker_write() {
+    use orch_runtime::ops::boxes::{Cause, Completion, Merged, complete};
+    use orch_runtime::state;
+    use support::write_executable;
+
+    if !support::isolated_row(
+        "shared_mirror_close_retry_accepts_manual_completion_without_a_tracker_write",
+    ) {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut settings = settings::load(
+        &Roots {
+            project: root.into(),
+            common: root.into(),
+        },
+        &[],
+        &Flags {
+            state_dir: Some(root.into()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let linear = root.join("linear");
+    settings.reads.tracker_cli = linear.clone();
+    write_executable(
+        &linear,
+        r#"#!/bin/sh
+root="${0%/*}"
+case "$1 $2" in
+  'graphql --query') cat "$root/item" ;;
+  'issues get')
+    [ "$3" = KEN-2 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 2
+    if [ -f "$root/unread" ]; then
+      printf 'approved-triage-proof-conflict\n' >&2
+      exit 1
+    fi
+    cat "$root/checklist" ;;
+  *) printf '%s\n' "$*" >> "$root/unexpected"; exit 2 ;;
+esac
+"#,
+    );
+    let approved_body = "## Done when\n- [ ] Mirror proof";
+    let effective = |description, completion_state| {
+        fs::write(
+            root.join("checklist"),
+            json!({"description": description, "completion_state": completion_state,
+                   "merged_at": "2026-10-01T00:00:00Z"})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let set_state = |name, kind| {
+        fs::write(
+            root.join("item"),
+            json!({"issue": {"description": "Synced GitHub description",
+                             "state": {"name": name, "type": kind}}})
+            .to_string(),
+        )
+        .unwrap();
+    };
+    fs::write(
+        state::item_path(root, state::FLEET_KEY),
+        json!({
+            "lanes": [{"item": "KEN-1", "status": "running",
+                "cycle": {"repo": "owner/repo", "pr": 1},
+                "carried": [{"item": "KEN-2", "at": "2026-09-30T00:00:00Z"}]}],
+            "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
+                "kind": "approved", "ask": "ask", "answer": "answer", "body": approved_body,
+                "repo": "owner/repo", "number": 42,
+                "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let merged = Merged {
+        repo: "owner/repo",
+        pr: 1,
+        explicit: true,
+    };
+    let close = |done| {
+        complete(
+            &settings,
+            &root.join("gh-never-read"),
+            "KEN-2",
+            &merged,
+            Cause::SandboxGone,
+            done,
+        )
+    };
+    set_state("In Progress", "started");
+    effective(approved_body, None);
+    let open = close(false);
+    fs::write(root.join("unread"), "").unwrap();
+    let unread = close(false);
+    fs::remove_file(root.join("unread")).unwrap();
+    set_state("Done", "completed");
+    effective(
+        "## Done when\n- [x] Mirror proof\n  Evidence: Manual verification",
+        Some("Done"),
+    );
+    assert_eq!(close(true), Completion::Settled(None));
+    for (result, reason) in [
+        (open, "approved-shared-pr-manual-completion"),
+        (unread, "approved-triage-proof-conflict"),
+    ] {
+        assert!(matches!(
+            result,
+            Completion::Unsettled { note, may_have_written: false, .. }
+                if note.split_whitespace().any(|word| word.strip_prefix("cause=") == Some(reason))
+        ));
+    }
+    assert!(!root.join("unexpected").exists());
+}
+
+#[test]
+fn team_reconciliation_keeps_ordinary_results_around_a_shared_mirror() {
+    use agent_runtime::clock;
+    use orch_runtime::state;
+    use support::write_executable;
+
+    if !support::isolated_row("team_reconciliation_keeps_ordinary_results_around_a_shared_mirror") {
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut settings = settings::load(
+        &agent_runtime::settings::Roots {
+            project: root.into(),
+            common: root.into(),
+        },
+        &[],
+        &settings::Flags {
+            state_dir: Some(root.into()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let linear = root.join("linear");
+    settings.reads.tracker_cli = linear.clone();
+    let stamp = "2026-09-30T00:00:00Z";
+    let items = ["KEN-1", "KEN-2", "KEN-3"].map(|id| {
+        json!({
+            "id": id, "title": id, "description": "## Done when\n- [ ] Post-merge: Read results",
+            "state": "Verifying", "state_type": "started", "updated_at": stamp,
+            "created_at": stamp, "parent_id": "", "in_pr_bundle": false, "blocked_by_open": []
+        })
+    });
+    fs::write(root.join("issues"), json!(items).to_string()).unwrap();
+    write_executable(
+        &linear,
+        r###"#!/bin/sh
+case "$1 $2" in
+  'issues list') cat "${0%/*}/issues" ;;
+  'workflow-roles ') printf '%s\n' '{"states":{"active":"In Progress","review":"In Review","verifying":"Verifying","canceled":"Canceled"},"labels":{"blocked":"blocked"}}' ;;
+  'issues get') printf '%s\n' '{"description":"## Done when\n- [ ] Post-merge: Read results"}' ;;
+  'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":true,"text":"Read results","trigger_kind":"merge","deadline_hours":24}],"unmet_branch_boxes":[],"missing_evidence_boxes":[]}' ;;
+  *) exit 2 ;;
+esac
+"###,
+    );
+    let gh = root.join("gh");
+    write_executable(
+        &gh,
+        r#"#!/bin/sh
+case "$2" in
+  repos/owner/repo/pulls/1|repos/owner/repo/pulls/2) ;;
+  *) exit 2 ;;
+esac
+printf '{"number":%s,"state":"closed","title":"Delivery","body":null,"merged_at":"2026-10-01T00:00:00Z","merge_commit_sha":null,"author_association":"OWNER","user":null,"head":{"ref":"ken-1","sha":"0","repo":null},"base":{"ref":"main","sha":"0"}}\n' "${2##*/}"
+"#,
+    );
+    fs::write(
+        state::item_path(root, state::FLEET_KEY),
+        json!({
+            "lanes": [{
+                "item": "KEN-1", "status": "done", "cycle": {"repo": "owner/repo", "pr": 1},
+                "carried": [{"item": "KEN-2", "at": stamp}]
+            }],
+            "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
+                "kind": "approved", "ask": "ask", "answer": "answer",
+                "body": items[1]["description"], "repo": "owner/repo", "number": 42,
+                "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let merges = [
+        "KEN-1=owner/repo#1",
+        "KEN-2=owner/repo#1",
+        "KEN-3=owner/repo#2",
+    ]
+    .map(str::to_owned);
+    let now = clock::epoch_secs("2026-10-01T01:00:00Z").unwrap();
+    let report = reconcile::run(&settings, Some(24), &merges, None, Some(&gh), now).unwrap();
+    assert_eq!(report.counts.items, 3);
+    assert_eq!(report.counts.due, 2);
+    assert_eq!(report.lines.len(), 3);
+    assert!(report.lines[0].starts_with("verifying KEN-1 box=1 "));
+    assert_eq!(
+        report.lines[1],
+        "verifying KEN-2 cause=approved-shared-pr-manual-completion"
+    );
+    assert!(report.lines[2].starts_with("verifying KEN-3 box=1 "));
+}
