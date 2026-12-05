@@ -80,12 +80,14 @@ class TaskContract(unittest.TestCase):
                   + " provider=sys.argv[sys.argv.index('--model')+1].split('/')[0]\n"
                   + " if not provider: sys.exit(2)\n"
                   + " auth=json.loads((root/'auth.json').read_text()) if (root/'auth.json').exists() else {}\n"
-                  + " key=auth.get(provider,{}).get('key','')\n"
+                  + " credential=auth.get(provider,{})\n"
+                  + " kind=credential.get('type','api_key')\n"
+                  + " key=credential.get('access' if kind=='oauth' else 'key','')\n"
                   + " if key.startswith('!'):\n"
                   + "  ran=subprocess.run(key[1:],shell=True,capture_output=True,text=True)\n"
                   + "  key=ran.stdout.strip() if ran.returncode==0 else ''\n"
                   + " held=bool(key) or provider.upper().replace('-','_')+'_API_KEY' in os.environ\n"
-                  + " print(json.dumps({'status':'ready','provider':provider,'authType':'api_key'} if held else"
+                  + " print(json.dumps({'status':'ready','provider':provider,'authType':kind} if held else"
                   + " {'status':'not_ready','provider':provider,'reason':'credentials_not_configured'}))\n"
                   + " sys.exit(0 if held else 1)\n"
                   + "keys={'CLAUDE_CONFIG_DIR','CODEX_HOME','COPILOT_HOME','PI_CODING_AGENT_DIR','JARVIS_BROWSER_PROFILE','JARVIS_BROWSER_PORT','JARVIS_TASK_SCRATCH','WAYLAND_DISPLAY','DISPLAY'}\n"
@@ -973,6 +975,52 @@ sys.exit(task.main())
                              (str(root), "unmeasured", "running"))
             self.assertEqual(self.acknowledgement(record)["env"]["PI_CODING_AGENT_DIR"], str(root))
             self.assertIn(record, self.saved_tasks())
+
+    def test_pi_codex_tasks_use_the_checked_named_or_default_root(self):
+        model = "openai-codex/gpt-6-astra"
+        self.env.pop("PI_CODING_AGENT_DIR", None)
+        default = Path(self.env["HOME"]) / ".pi/agent"
+        window = self.root / "window.json"
+        window.write_text(json.dumps(self.env))
+        runtime = str(self.skills / "agent-runtime/scripts/agent-runtime")
+        pick = [runtime, "accounts", "pick", "--harness", "pi", "--native-model", model]
+        measured = subprocess.run([*pick, "--env", "--account", str(self.accounts["codex"])],
+                                  cwd=self.home, env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual((measured.returncode, measured.stdout.strip()),
+                         (0, "CODEX_HOME=" + str(self.accounts["codex"])), measured.stderr)
+        no_home = {key: value for key, value in self.env.items() if key != "HOME"}
+        unbound = subprocess.run([*pick, "--admit-unbilled", str(window)],
+                                 cwd=self.home, env=no_home, capture_output=True, text=True, timeout=60)
+        reply = json.loads(unbound.stdout)["result"]
+        self.assertEqual((reply["answer"], reply["record"]["cause"]),
+                         ("unjudged", "provider-key-root-unresolved harness=pi"), unbound.stderr)
+        for name, root, named in (("named", self.accounts["pi"], True), ("default", default, False)):
+            with self.subTest(root=name):
+                root.mkdir(parents=True, exist_ok=True)
+                account = ("--account", str(root)) if named else ()
+                launch = ("--name", name + "-pi-codex", "--harness", "pi", "--model", model,
+                          "--task-file", self.task_file, "--result-file", self.home / "result.md", *account)
+                refused = self.call("launch", *launch, success=False)
+                lines = refused.stderr.splitlines()
+                marker = next(i for i, line in enumerate(lines) if line.startswith("jarvis-task: refused="))
+                self.assertTrue(lines[marker].startswith("jarvis-task: refused=account-unmeasured "), refused.stderr)
+                self.assertEqual(json.loads(lines[marker + 1])["refusal"]["cause"], "provider-key")
+                (root / "auth.json").write_text(json.dumps({"openai-codex": {
+                    "type": "oauth", "access": "fixture-token", "refresh": "refresh",
+                    "expires": int(time.time() * 1000) + 3_600_000,
+                }}))
+                keyed = subprocess.run([*pick, "--env", *account, "--admit-unbilled", str(window)],
+                                       cwd=self.home, env=self.env, capture_output=True, text=True, timeout=60)
+                self.assertEqual((keyed.returncode, keyed.stdout.strip()),
+                                 (0, "PI_CODING_AGENT_DIR=" + str(root)), keyed.stderr)
+                record = self.call("launch", *launch)
+                self.assertEqual((record["account"], record["reading"], record["state"]),
+                                 (str(root), "unmeasured", "running"))
+                observed = self.acknowledgement(record)
+                self.assertEqual(observed["env"]["PI_CODING_AGENT_DIR"], str(root))
+                self.assertNotIn("CODEX_HOME", observed["env"])
+                self.call("complete", "--id", record["id"], "--outcome", "failed")
+                self.call("cleanup", "--id", record["id"])
 
     def test_failed_pick_releases_task_scratch(self):
         self.plant("codex", 99)

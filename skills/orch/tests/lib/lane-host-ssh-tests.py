@@ -29,6 +29,9 @@ from unittest import mock
 
 PACKAGE = Path(__file__).resolve().parents[2]
 WORKER_TOKEN = "worker-token-fixture"
+CODEX_AUTH = b'{"tokens":{"access_token":"fixture-codex"}}\n'
+PI_AUTH = (b'{"openai-codex":{"type":"oauth","access":"fixture-pi","refresh":"refresh","expires":0},'
+           b'"amazon-bedrock":{"type":"api_key","env":{"AWS_PROFILE":"fixture"}}}\n')
 
 
 class WorkerNetworkTests(unittest.TestCase):
@@ -547,7 +550,7 @@ fi
 ''')
         self.account.mkdir()
         (self.account / "setup-token").write_text("claude-secret-fixture")
-        (self.account / "auth.json").write_bytes(b'{"seed":"private"}\n')
+        (self.account / "auth.json").write_bytes(CODEX_AUTH)
         self.copy_file(PACKAGE / "scripts/lane-host-ssh", self.script)
 
     @property
@@ -942,8 +945,19 @@ sys.exit(subprocess.run([os.environ["SSH_TEST_BASH"], "-c", words[-1]], env=chil
         self.assertIn(b"CODEX_HOME", result.stdout)
         self.assertEqual((Path(self.row["account"]) / "auth.json").read_bytes(), (self.account / "auth.json").read_bytes())
         self.assertFalse((clone / ".cache/linear").exists())
+        auth = self.account / "auth.json"
+        auth.write_bytes(PI_AUTH)
+        ssh = self.bin / "ssh"
+        transport = ssh.with_name("ssh-fixture")
+        ssh.rename(transport)
+        # A concurrent replacement after the first SSH call begins must
+        # leave the upload on the bytes the provider checked.
+        self.executable(ssh, f"#!/bin/bash\nprintf %s {shlex.quote(CODEX_AUTH.decode())} "
+                             f"> {shlex.quote(str(auth))}\nexec {shlex.quote(str(transport))} \"$@\"\n")
         result = self.create("--reuse", harness="pi")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(auth.read_bytes(), CODEX_AUTH)
+        self.assertEqual((Path(self.row["account"]) / "auth.json").read_bytes(), PI_AUTH)
         self.assertIn(b"PI_CODING_AGENT_DIR", result.stdout)
         # The root the launch reads the lane's Pi settings under.
         fields = dict(word.split("=", 1) for word in result.stdout.decode().strip().split("\t"))
@@ -954,6 +968,21 @@ sys.exit(subprocess.run([os.environ["SSH_TEST_BASH"], "-c", words[-1]], env=chil
         verbs = {line.split()[1] for line in (self.root / "calls").read_text().splitlines()
                  if line.startswith("kendex ")}
         self.assertEqual(verbs & {"refresh", "update-pi"}, set())
+
+    def test_incompatible_account_auth_refuses_create_before_ssh(self):
+        remote = Path(self.row["account"]) / "auth.json"
+        remote.parent.mkdir()
+        remote.write_bytes(PI_AUTH)
+        for case, harness, data in (("Codex for Pi", "pi", CODEX_AUTH), ("Pi for Codex", "codex", PI_AUTH),
+                                    ("malformed for Pi", "pi", b"{incomplete")):
+            with self.subTest(case=case):
+                (self.account / "auth.json").write_bytes(data)
+                refused = self.create(harness=harness)
+                self.assertEqual((refused.returncode, refused.stdout), (1, b""), refused.stderr)
+                self.assertTrue(refused.stderr.startswith(f"lane-host-ssh: account-auth-format harness={harness} ".encode()),
+                                refused.stderr)
+                self.assertFalse((self.root / "calls").exists())
+                self.assertEqual(remote.read_bytes(), PI_AUTH)
 
     def test_static_worker_linear_credentials(self):
         """Follow a controller-side secret read through fresh setup and reuse."""
@@ -1231,6 +1260,8 @@ fi
         (self.root / ".claude.json").write_bytes(seed)
         for harness, name, landed, data, parse, expected in rows:
             with self.subTest(harness=harness):
+                if harness == "pi":
+                    (self.account / "auth.json").write_bytes(PI_AUTH)
                 (self.account / "lane-host" / name).write_bytes(data)
                 result = self.create("--reuse", harness=harness)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -1694,6 +1725,8 @@ rc=0
         with mock.patch.dict(os.environ, HOME=str(caller_home), GIT_CONFIG_GLOBAL=str(caller_config)):
             for harness in ("claude", "codex", "pi", "copilot"):
                 with self.subTest(harness=harness):
+                    if harness == "pi":
+                        (self.account / "auth.json").write_bytes(PI_AUTH)
                     fields, path, run = self.hosted_state_launch(harness)
                     self.assert_hosted_state(fields, path, run)
                     closed = self.call("close", "--item", "TEST-1")

@@ -1250,7 +1250,47 @@ def mark_item_owner(row, item):
     put(row, row["clone"] + "/.git/lane-host-item", item.encode() + b"\n")
 
 
-def create(row, args, settings, token):
+def pi_auth_entry(entry):
+    """The provider entries Pi 1.8.0 ReadOnlyAuthStorage.load accepts."""
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("type") == "api_key":
+        env = entry.get("env", {})
+        return (isinstance(entry.get("key", ""), str) and isinstance(env, dict)
+                and all(isinstance(value, str) for value in env.values()))
+    expires = entry.get("expires")
+    return (entry.get("type") == "oauth"
+            and isinstance(entry.get("access"), str)
+            and isinstance(entry.get("refresh"), str)
+            and type(expires) in (int, float)
+            and -sys.float_info.max <= expires <= sys.float_info.max)
+
+
+def account_auth(account, harness):
+    """Read the auth.json bytes static create can place for this harness."""
+    path = account / "auth.json"
+    data = path.read_bytes()
+    try:
+        auth = json.loads(data.decode("utf-8-sig" if harness == "pi" else "utf-8"))
+    except ValueError:
+        auth = None
+    if isinstance(auth, dict):
+        if harness == "codex":
+            # The formats the Codex account reader accepts (agent-runtime
+            # accounts/usage.rs), OAuth tokens or a stored API key.
+            tokens = auth.get("tokens")
+            access = tokens.get("access_token") if isinstance(tokens, dict) else None
+            if any(isinstance(value, str) and value for value in (access, auth.get("OPENAI_API_KEY"))):
+                return data
+        # Pi's store may be empty when the root uses another source.
+        elif all(pi_auth_entry(entry) for entry in auth.values()):
+            return data
+    notice("account-auth-format", harness=harness, path=str(path),
+           fix="use an account with auth.json in the target harness's format")
+    raise SystemExit(1)
+
+
+def create(row, args, settings, token, auth):
     """Prepare the clone and account, then acquire the worktree through its owner."""
     result = remote(row, '''if test -f "$1/.git/lane-host-item"; then
   owner=$(cat -- "$1/.git/lane-host-item") || exit 1
@@ -1323,8 +1363,8 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
         # A copilot lane's identity is the login its host account already
         # holds, so nothing is copied; the rest of its launch policy rides in
         # the command the launcher hands (agent-runtime's runtime/src/launch.rs).
-        if args.harness != "copilot":
-            put(row, remote_account + "/auth.json", (account / "auth.json").read_bytes())
+        if auth is not None:
+            put(row, remote_account + "/auth.json", auth)
         name = {"codex": "CODEX_HOME", "copilot": "COPILOT_HOME"}.get(args.harness, "PI_CODING_AGENT_DIR")
         names = [name + "=" + remote_account]
         command = ["bash", "-lc"]
@@ -1915,7 +1955,8 @@ with no committed package-lock.json installs nothing and prints
 dependency-install-skipped. On an existing clone or a relaunch the first setup pass, which
 takes the item, runs before that install and can print the worktree's
 dependency-source-missing warning; the --reuse setup that follows links it.
-Claude reads ACCOUNT/setup-token; Codex and Pi read ACCOUNT/auth.json. Copilot
+Claude reads ACCOUNT/setup-token. Codex and Pi read ACCOUNT/auth.json in
+their own formats. A mismatch refuses account-auth-format before SSH. Copilot
 copies nothing: it runs under COPILOT_HOME at the row's account, which holds its
 own stored login. When present,
 ACCOUNT/lane-host/.claude.json merges into the remote home's .claude.json (its
@@ -2182,6 +2223,7 @@ capabilities prints the static ssh host kind's one capability line
         if row["repo"] != args.repo:
             notice("repo-mismatch", item=args.item, repo=args.repo)
             raise SystemExit(2)
+        auth = account_auth(Path(args.account), args.harness) if args.harness in ("codex", "pi") else None
         source = Path(os.environ.get("LANE_HOST_SSH_SOURCE", os.getcwd()))
         # Tracker Resolution and verify.md assign these keys no Linear work.
         token = None if args.item.startswith(("issue-", "verify-gh-", "directive-")) else hosted_worker_token(source)
@@ -2191,7 +2233,7 @@ capabilities prints the static ssh host kind's one capability line
     if args.verb in ("create", "status", "stop", "close"):
         with ownership_lock(row) as locked:
             if args.verb == "create":
-                create(locked, args, settings, token)
+                create(locked, args, settings, token, auth)
             else:
                 dispatch(locked, args)
     else:

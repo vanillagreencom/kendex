@@ -162,9 +162,10 @@ impl Harness {
     /// launch of this harness on `model`: the harness's own home variable,
     /// except a Pi launch, which spends the account its model's provider
     /// bills. `pi-claude/` is pi-claude-bridge on a Claude seat, so the seat
-    /// is `CLAUDE_CONFIG_DIR`; `github-copilot/` and `anthropic/` are Pi's
-    /// own root; any other Pi provider, or a Pi model naming none, takes the
-    /// Claude variable too. Stored session records are read back through
+    /// is `CLAUDE_CONFIG_DIR`; `openai-codex/` is `CODEX_HOME`;
+    /// `github-copilot/` and `anthropic/` are Pi's own root. Any other Pi
+    /// provider, or a Pi model naming none, takes the Claude variable
+    /// too. Stored session records are read back through
     /// this routing (a successor's home, an adopted pane's seat), so a
     /// fresh launch's need routes where the launch is prepared instead.
     pub fn account_var(self, model: Option<&str>) -> &'static str {
@@ -175,13 +176,14 @@ impl Harness {
 
     /// The kind of account a launch of this harness on `model` spends: its
     /// own, except a Pi launch, which spends what its model's provider
-    /// bills, a Claude seat for `pi-claude/`, the Pi root for
-    /// `github-copilot/` and `anthropic/`; `None` for a Pi model naming any
-    /// other provider or none, which nothing measures.
+    /// bills: a Claude seat for `pi-claude/`, a Codex account for
+    /// `openai-codex/`, the Pi root for `github-copilot/` and `anthropic/`.
+    /// A Pi model naming any other provider or none is unmeasured (`None`).
     pub fn billed(self, model: &str) -> Option<Harness> {
         match self {
             Harness::Claude | Harness::Codex | Harness::Copilot => Some(self),
             Harness::Pi if model.starts_with("pi-claude/") => Some(Harness::Claude),
+            Harness::Pi if model.starts_with("openai-codex/") => Some(Harness::Codex),
             Harness::Pi
                 if model.starts_with("github-copilot/") || model.starts_with("anthropic/") =>
             {
@@ -193,12 +195,25 @@ impl Harness {
 
     /// Whether a launch of this harness on `model` spends a key its own
     /// root holds for a provider nothing bills: a Pi model naming a
-    /// provider other than those [`Harness::billed`] answers for, whose key
-    /// Pi reads from its root's `auth.json` (pi 1.6.0, the package's
-    /// `providers.md`). A Pi model naming none is not one: Pi resolves such
-    /// a word by pattern to a provider the launch never named.
+    /// provider outside [`Harness::billed`]'s table, which includes
+    /// `openai-codex/`. Pi reads such a provider's key from its root's
+    /// `auth.json` (pi 1.6.0, the package's `providers.md`). A Pi model
+    /// naming none is not one: Pi resolves such a word by pattern to a
+    /// provider the launch never named.
     pub fn names_unbilled_provider(self, model: &str) -> bool {
         self.billed(model).is_none() && model.contains('/')
+    }
+
+    /// Whether Pi's named model bills a Codex account.
+    pub fn is_pi_codex_model(self, model: &str) -> bool {
+        self == Harness::Pi && self.billed(model) == Some(Harness::Codex)
+    }
+
+    /// Whether an opted-in local task checks the credential in its Pi root.
+    /// Pi's native Codex OAuth reads that root, as do unbilled providers
+    /// (Pi 1.6.0, the package's `models.md` and `configuration.md`).
+    pub fn checks_pi_root_key(self, model: &str) -> bool {
+        self.names_unbilled_provider(model) || self.is_pi_codex_model(model)
     }
 
     /// The pool a launch of this harness on `model` spends: a Pi
@@ -1225,6 +1240,10 @@ mod tests {
             "CLAUDE_CONFIG_DIR"
         );
         assert_eq!(
+            Harness::Pi.account_var(Some("openai-codex/gpt-5.5")),
+            "CODEX_HOME"
+        );
+        assert_eq!(
             Harness::Pi.account_var(Some("github-copilot/claude-opus-5.5")),
             "PI_CODING_AGENT_DIR"
         );
@@ -1246,7 +1265,7 @@ mod tests {
     fn only_a_pi_model_naming_a_provider_nothing_bills_spends_its_roots_key() {
         let rows = [
             (Harness::Pi, "openai/gpt-5", true),
-            (Harness::Pi, "openai-codex/gpt-5.5", true),
+            (Harness::Pi, "openai-codex/gpt-5.5", false),
             (Harness::Pi, "pi-claude/claude-opus-5-5", false),
             (Harness::Pi, "github-copilot/gpt-5", false),
             (Harness::Pi, "anthropic/claude-opus-5-5", false),

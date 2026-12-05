@@ -87,14 +87,21 @@ pub fn local(harness: Harness, home: Option<&Path>, worktree: &Path) -> Result<(
 }
 
 /// A hosted lane of `harness` on `model`, before the provider is asked to
-/// create anything: a Pi lane billing a Claude seat, since the provider
-/// places the account it is given as Pi's own root.
+/// create anything. A hosted Pi lane can use Pi's own root or bill a Codex
+/// account. The host provider owns placing the credential for Pi.
 pub fn before_create(harness: Harness, model: Option<&str>, provider: &str) -> Result<(), String> {
     match harness {
-        Harness::Pi if harness.account_var(model) != harness.home_var() => Err(format!(
-            "host-pi-claude-seat host={provider} model={}",
-            model.unwrap_or("")
-        )),
+        Harness::Pi
+            if !matches!(
+                harness.billed(model.unwrap_or_default()),
+                Some(Harness::Pi | Harness::Codex)
+            ) =>
+        {
+            Err(format!(
+                "host-pi-claude-seat host={provider} model={}",
+                model.unwrap_or("")
+            ))
+        }
         Harness::Pi | Harness::Claude | Harness::Codex | Harness::Copilot => Ok(()),
     }
 }

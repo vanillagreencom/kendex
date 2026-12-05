@@ -3038,8 +3038,21 @@ impl SshHost {
     pub fn lead(&self, item: &str, harness: &str) -> Owned {
         let account = self.root.join("account");
         std::fs::create_dir_all(&account).unwrap();
-        std::fs::write(account.join("setup-token"), "claude-token-row\n").unwrap();
-        std::fs::write(account.join("auth.json"), "{\"seed\":\"row\"}\n").unwrap();
+        match harness {
+            "claude" => {
+                std::fs::write(account.join("setup-token"), "claude-token-row\n").unwrap();
+            }
+            "codex" => plant_codex_credential(&account),
+            "pi" => {
+                std::fs::write(
+                    account.join("auth.json"),
+                    r#"{"github-copilot":{"type":"api_key","key":"fixture-pi"}}"#,
+                )
+                .unwrap();
+            }
+            "copilot" => {}
+            _ => panic!("unsupported fixture harness {harness}"),
+        }
         let out = program(self.provider())
             .args([
                 "create",
