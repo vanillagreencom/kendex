@@ -97,6 +97,24 @@ fi
 assert_contains "the activation refusal names the owner ask" "$(<activation-error)" "refused=owner-ask"
 assert_jq "activation makes no state mutation" "$(fixture readings)" '.state_writes == 0'
 
+# A relation the binding does not name fails the ask's import, so every
+# relation writer refuses an owner-ask issue on either side before any write.
+# The fixture fails any relation validation or create request, so a refusal
+# line proves none was sent.
+while IFS='|' read -r label args; do
+    [[ -n "$label" ]] || continue
+    read -r -a argv <<<"${args//ASK/$first_key}"
+    if LINEAR_TEAM='' "$BASH" .agents/skills/linear/scripts/linear.sh issues "${argv[@]}" >relation 2>relation-error; then
+        echo "$label: wrote a relation to an owner ask" >&2
+        exit 1
+    fi
+    assert_contains "$label: the refusal names the owner ask" "$(<relation-error)" "linear: refused=owner-ask issue=$first_key"
+done <<'ROWS'
+block by an owner ask|block OTHER-1 --by ASK
+add-relation from an owner ask with --blocks|add-relation ASK --blocks OTHER-2
+add-relation to an owner ask with --related|add-relation OTHER-1 --related ASK
+ROWS
+
 first_binding=$(<binding-a)
 event_request=$(jq -cn --argjson first "$first" --argjson second "$second" --argjson b1 "$first_binding" --argjson b2 "$binding2" '
     {bindings:[($first | {origin,id,key,resolved:false,binding:$b1}),
