@@ -122,13 +122,32 @@ impl ApprovedChecklist {
         &self,
         settings: &Settings,
         item: &str,
+        candidates: &[String],
     ) -> std::result::Result<ApprovedLanding, String> {
         let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
         let fleet = crate::watch::lanes::read_fleet(&path).map_err(|error| error.to_string())?;
-        ApprovedLanding::from_lanes(settings, &fleet.lanes, item, &self.repo)
+        let mut lanes = fleet.lanes.iter().filter(|lane| lane.carries(item));
+        let Some(lane) = lanes.next() else {
+            return standalone_workflow(settings, item, &self.repo)?
+                .ok_or_else(|| "approved-delivery-membership-missing".into());
+        };
+        if lanes.next().is_some() {
+            return Err("approved-delivery-membership-ambiguous".into());
+        }
+        if !shares_delivery(lane, item) {
+            return Ok(ApprovedLanding::Standalone);
+        }
+        // The admission records item membership. The queue and cycle record a
+        // selected pull request and cannot establish its original delivery.
+        Err(if candidates.len() > 1 {
+            "approved-delivery-candidates-ambiguous"
+        } else {
+            "approved-delivery-record-missing"
+        }
+        .into())
     }
 
-    fn evidence_bound(&self, body: &str, shared: bool) -> bool {
+    fn evidence_bound(&self, body: &str) -> bool {
         let expected = serde_json::json!({
             "uuid": self.uuid, "ask": self.ask, "answer": self.answer,
             "digest": self.verification.digest,
@@ -136,34 +155,11 @@ impl ApprovedChecklist {
         let mut bindings = body
             .lines()
             .filter_map(|line| line.strip_prefix("Approved Triage checklist: "));
-        if !shared {
-            return bindings
-                .next()
-                .and_then(|line| serde_json::from_str::<Value>(line).ok())
-                == Some(expected)
-                && bindings.next().is_none();
-        }
-        let mut matched = false;
-        for line in bindings {
-            let Ok(binding) = serde_json::from_str::<Value>(line) else {
-                return false;
-            };
-            let Some(uuid) = binding["uuid"].as_str().filter(|uuid| !uuid.is_empty()) else {
-                return false;
-            };
-            if uuid == self.uuid {
-                if matched || binding != expected {
-                    return false;
-                }
-                matched = true;
-            } else if ["ask", "answer", "digest"]
-                .iter()
-                .any(|key| binding[*key].as_str().is_none_or(str::is_empty))
-            {
-                return false;
-            }
-        }
-        matched
+        bindings
+            .next()
+            .and_then(|line| serde_json::from_str::<Value>(line).ok())
+            == Some(expected)
+            && bindings.next().is_none()
     }
 
     fn write(&self, run: &RunDir) -> std::result::Result<String, String> {
@@ -212,84 +208,70 @@ impl ApprovedChecklist {
     }
 }
 
+/// A carrier and each of its admitted items share a checkout's delivery.
+pub(crate) fn shares_delivery(lane: &state::Lane, item: &str) -> bool {
+    lane.carries(item) && (lane.item != item || !lane.carried.is_empty())
+}
+
 pub(crate) enum ApprovedLanding {
     Standalone,
-    Recorded(RecordedDelivery),
+    Archived(ArchivedStandalone),
 }
 
-pub(crate) struct RecordedDelivery {
+pub(crate) struct ArchivedStandalone {
     pull: state::BoxDelivery,
-    source: DeliverySource,
+    closed_out_at: Timestamp,
 }
 
-enum DeliverySource {
-    Shared {
-        armed_at: Timestamp,
-        head: String,
-        recorded_merge: Option<Timestamp>,
-    },
-    ArchivedMicro {
-        closed_out_at: Timestamp,
-    },
-}
-
-impl ApprovedLanding {
-    fn from_lanes(
-        settings: &Settings,
-        lanes: &[state::Lane],
-        item: &str,
-        repo: &str,
-    ) -> std::result::Result<Self, String> {
-        let mut carriers = lanes.iter().filter(|lane| lane.carries(item));
-        let Some(lane) = carriers.next() else {
-            return main_checkout_micro(settings, item, repo)?
-                .ok_or_else(|| "approved-delivery-membership-missing".into());
-        };
-        if carriers.next().is_some() {
-            return Err("approved-delivery-membership-ambiguous".into());
+/// The merge workflow's read-only proof guard. The same decision protects
+/// the automatic close and verification watch before they apply evidence.
+pub fn guard_approved_pr(
+    settings: &Settings,
+    item: &str,
+    delivery: &state::BoxDelivery,
+) -> std::result::Result<bool, String> {
+    if let Some(scope) = approved_checklist(settings, item)? {
+        if !scope.repo.eq_ignore_ascii_case(&delivery.repo) {
+            return Err("approved-triage-checklist-changed".into());
         }
-        if lane.item == item && lane.carried.is_empty() {
-            return Ok(Self::Standalone);
+        if let ApprovedLanding::Archived(archived) = scope.landing(settings, item, &[])? {
+            archived
+                .require_candidate(&delivery.repo, delivery.pr)
+                .map_err(str::to_owned)?;
         }
-        let admission = if lane.item == item {
-            lane.launched_at.as_deref()
-        } else {
-            let mut memberships = lane.carried.iter().filter(|row| row.item == item);
-            let row = memberships
-                .next()
-                .ok_or("approved-delivery-membership-missing")?;
-            if memberships.next().is_some() {
-                return Err("approved-delivery-membership-ambiguous".into());
-            }
-            (row.tracker.as_deref() == Some("linear")
-                && row
-                    .repo
-                    .as_deref()
-                    .is_some_and(|r| r.eq_ignore_ascii_case(repo)))
-            .then_some(row.at.as_str())
-        };
-        let admitted_at = admission
-            .and_then(|value| value.parse::<Timestamp>().ok())
-            .ok_or("approved-delivery-membership-unread")?;
-        RecordedDelivery::from_queue(settings, lane, repo, admitted_at).map(Self::Recorded)
+        return Ok(true);
     }
+    Ok(false)
 }
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "read the standalone micro workflow's own item state or existing close-out receipt"
+    reason = "read a standalone workflow's own item state or existing close-out receipt"
 )]
-fn main_checkout_micro(
+fn standalone_workflow(
     settings: &Settings,
     item: &str,
     repo: &str,
 ) -> std::result::Result<Option<ApprovedLanding>, String> {
     let matches = |doc: &serde_json::Map<String, Value>| {
-        doc.get("issue_id").and_then(Value::as_str) == Some(item)
-            && doc.get("tier").and_then(Value::as_str) == Some("micro")
-            && doc.get("branch").and_then(Value::as_str) == Some(item.to_ascii_lowercase().as_str())
-            && doc.get("worktree").and_then(Value::as_str).map(Path::new)
-                == Some(settings.roots.common.as_path())
+        if doc.get("issue_id").and_then(Value::as_str) != Some(item)
+            || doc
+                .get("branch")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+        {
+            return false;
+        }
+        let worktree = doc.get("worktree").and_then(Value::as_str).map(Path::new);
+        match doc.get("tier").and_then(Value::as_str) {
+            Some("standard" | "small") => worktree.is_some_and(Path::is_absolute),
+            Some("micro") => {
+                worktree == Some(settings.roots.common.as_path())
+                    && doc.get("branch").and_then(Value::as_str)
+                        == Some(item.to_ascii_lowercase().as_str())
+            }
+            _ => false,
+        }
     };
     let path = state::item_path(&settings.state_dir, item);
     let load = |path: &Path| state::load(path).map_err(|error| error.to_string());
@@ -318,9 +300,9 @@ fn main_checkout_micro(
     Ok(saved_state(settings, pull.pr)?
         .filter(|record| matches(&record.doc))
         .map(|_| {
-            ApprovedLanding::Recorded(RecordedDelivery {
+            ApprovedLanding::Archived(ArchivedStandalone {
                 pull,
-                source: DeliverySource::ArchivedMicro { closed_out_at },
+                closed_out_at,
             })
         }))
 }
@@ -340,86 +322,7 @@ fn saved_state(
     state::load(&path).map_err(|error| error.to_string())
 }
 
-impl RecordedDelivery {
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "read the carrier queue state or its existing close-out copy"
-    )]
-    fn from_queue(
-        settings: &Settings,
-        lane: &state::Lane,
-        repo: &str,
-        admitted_at: Timestamp,
-    ) -> std::result::Result<Self, String> {
-        let missing = "approved-delivery-record-missing";
-        if crate::watch::hosted::host_of(lane) != "local"
-            || crate::verify::validate_repo(repo).is_err()
-            || !lane
-                .repo
-                .as_deref()
-                .is_some_and(|r| r.eq_ignore_ascii_case(repo))
-        {
-            return Err(missing.into());
-        }
-        let path = state::item_path(&settings.state_dir, &lane.item);
-        let load = |path: &Path| state::load(path).map_err(|error| error.to_string());
-        let (snapshot, archived) = match load(&path)? {
-            Some(snapshot) => (snapshot, None),
-            None => {
-                // A cycle can be inferred. Use it to locate a saved item
-                // state, whose own open-PR queue observation must agree.
-                let cycle = lane.extra.get("cycle").ok_or(missing)?;
-                if lane.status != state::LaneStatus::Done
-                    || !cycle["repo"]
-                        .as_str()
-                        .is_some_and(|r| r.eq_ignore_ascii_case(repo))
-                {
-                    return Err(missing.into());
-                }
-                let pr = cycle["pr"].as_u64().filter(|pr| *pr > 0).ok_or(missing)?;
-                let at = cycle
-                    .pointer("/stamps/merged")
-                    .and_then(Value::as_str)
-                    .and_then(|stamp| stamp.parse::<Timestamp>().ok())
-                    .ok_or(missing)?;
-                (saved_state(settings, pr)?.ok_or(missing)?, Some((pr, at)))
-            }
-        };
-        let doc = snapshot.doc;
-        if doc.get("issue_id").and_then(Value::as_str) != Some(lane.item.as_str()) {
-            return Err("approved-delivery-record-item-mismatch".into());
-        }
-        let memory: super::queue_watch::Memory =
-            serde_json::from_value(doc.get("queue_watch").ok_or(missing)?.clone())
-                .map_err(|_| "approved-delivery-queue-unread")?;
-        if !memory.was_queued
-            || memory.pr == 0
-            || memory.head.is_empty()
-            || archived.is_some_and(|(pr, _)| pr != memory.pr)
-        {
-            return Err("approved-delivery-queue-unread".into());
-        }
-        let armed_at = memory
-            .enabled_at
-            .as_deref()
-            .and_then(|stamp| stamp.parse().ok())
-            .ok_or("approved-delivery-queue-unread")?;
-        if admitted_at > armed_at {
-            return Err("approved-delivery-admitted-after-arm".into());
-        }
-        Ok(Self {
-            pull: state::BoxDelivery {
-                repo: repo.to_owned(),
-                pr: memory.pr,
-            },
-            source: DeliverySource::Shared {
-                armed_at,
-                head: memory.head,
-                recorded_merge: archived.map(|(_, at)| at),
-            },
-        })
-    }
-
+impl ArchivedStandalone {
     pub(crate) fn require_candidate(
         &self,
         repo: &str,
@@ -442,20 +345,7 @@ impl RecordedDelivery {
         if pull.number != self.pull.pr || pull.state != "closed" {
             return Err(unread);
         }
-        let matches = match &self.source {
-            DeliverySource::Shared {
-                armed_at,
-                head,
-                recorded_merge,
-            } => {
-                pull.head.sha == *head
-                    && matches!(&pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(&self.pull.repo))
-                    && merged >= *armed_at
-                    && recorded_merge.is_none_or(|saved| saved == merged)
-            }
-            DeliverySource::ArchivedMicro { closed_out_at } => merged <= *closed_out_at,
-        };
-        matches.then_some(()).ok_or(unread)
+        (merged <= self.closed_out_at).then_some(()).ok_or(unread)
     }
 }
 
@@ -608,33 +498,6 @@ fn evidence_lines(body: &str) -> Evidence {
     numbered_lines(lines.take_while(|l| !l.starts_with('#')))
 }
 
-fn item_evidence_lines(body: &str, item: &str) -> Evidence {
-    let mut lines = body.lines().map(str::trim_end).peekable();
-    if !lines.any(|line| line == HEADING) {
-        return Evidence::Absent;
-    }
-    let mut section = std::iter::from_fn(|| {
-        lines.next_if(|line| !line.starts_with("# ") && !line.starts_with("## "))
-    })
-    .peekable();
-    let heading = format!("### {item}");
-    let evidence = if section.any(|line| line == heading) {
-        let evidence = numbered_lines(std::iter::from_fn(|| {
-            section.next_if(|line| !line.starts_with('#'))
-        }));
-        if section.any(|line| line == heading) {
-            return Evidence::Invalid;
-        }
-        evidence
-    } else {
-        Evidence::Absent
-    };
-    if lines.any(|line| line == HEADING) {
-        return Evidence::Invalid;
-    }
-    evidence
-}
-
 fn numbered_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Evidence {
     let mut found = BTreeMap::new();
     for line in lines {
@@ -737,7 +600,8 @@ pub fn complete(
             note,
             may_have_written,
         }) => {
-            let comment = done.then(|| {
+            let comment = (done && !note.starts_with("boxes-unticked cause=approved-delivery-"))
+                .then(|| {
                 format!(
                     "## Done-when boxes left open at close\n\n\
                      The close completed no box of this Done item from the merged pull request \
@@ -916,14 +780,14 @@ fn settle(
     };
     let delivery = match approval
         .as_ref()
-        .map(|scope| scope.landing(settings, item))
+        .map(|scope| scope.landing(settings, item, &[]))
         .transpose()
     {
         Ok(delivery) => delivery,
         Err(cause) => return unsettled(&format!("boxes-unticked cause={cause}")),
     };
     let recorded = match &delivery {
-        Some(ApprovedLanding::Recorded(delivery)) => {
+        Some(ApprovedLanding::Archived(delivery)) => {
             if let Err(cause) = delivery.require_candidate(merged.repo, merged.pr) {
                 return unsettled(&format!("boxes-unticked cause={cause}"));
             }
@@ -977,33 +841,14 @@ fn settle(
         Nullable::Present(body) => body.as_str(),
         Nullable::Absent | Nullable::Null => "",
     };
-    let shared =
-        recorded.is_some_and(|delivery| matches!(delivery.source, DeliverySource::Shared { .. }));
-    let evidence = if shared {
-        item_evidence_lines(body, item)
-    } else {
-        evidence_lines(body)
-    };
-    if shared {
-        match evidence {
-            Evidence::Absent => {
-                return unsettled("boxes-unticked cause=approved-triage-proof-missing");
-            }
-            Evidence::Invalid => {
-                return unsettled("boxes-unticked cause=approved-triage-proof-ambiguous");
-            }
-            Evidence::Lines(_) => {}
-        }
-    }
+    let evidence = evidence_lines(body);
     let (word, lines) = match evidence {
         Evidence::Absent => ("evidence-absent", BTreeMap::new()),
         Evidence::Invalid => ("evidence-invalid", BTreeMap::new()),
         Evidence::Lines(lines) => ("evidence-partial", lines),
     };
     if let Some(approval) = &approval {
-        if !approval.repo.eq_ignore_ascii_case(merged.repo)
-            || !approval.evidence_bound(body, shared)
-        {
+        if !approval.repo.eq_ignore_ascii_case(merged.repo) || !approval.evidence_bound(body) {
             return unsettled("boxes-unticked cause=approved-triage-checklist-changed");
         }
     } else if merged.explicit
@@ -1351,7 +1196,7 @@ mod tests {
         clippy::disallowed_methods,
         reason = "writes only private close fixtures"
     )]
-    fn close_uses_the_admitted_mirrors_own_numbered_proof() {
+    fn close_refuses_shared_mirror_proof_and_completes_single_items() {
         use serde_json::json;
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -1420,148 +1265,60 @@ esac"#,
                 "at": "2026-10-01T10:00:00Z"
             }]
         });
-        let mut done_carrier = carrier.clone();
-        done_carrier["status"] = json!("done");
-        done_carrier["cycle"] = json!({
-            "repo": "owner/repo", "pr": 7, "stamps": {"merged": "2026-10-01T12:00:00Z"}
-        });
-        let live = state::item_path(&root, "KEN-1");
-        let kept = root.join("tmp/cycle-state/workflow-state-pr-7.json");
-        let micro = state::item_path(&root, "KEN-2");
-        for path in [&live, &kept, &micro] {
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-        }
-        let queue_state = json!({
-            "issue_id": "KEN-1",
-            "queue_watch": {"pr": 7, "head": "source", "enabled_at": "2026-10-01T11:00:00Z",
-                "was_queued": true, "was_in_queue": true}
-        });
-        let mut different_item = queue_state.clone();
-        different_item["issue_id"] = json!("KEN-4");
-        let micro_state = json!({
-            "issue_id": "KEN-2", "tier": "micro", "branch": "ken-2", "worktree": root
-        });
+        let carrier_state = state::item_path(&root, "KEN-1");
+        fs::create_dir_all(carrier_state.parent().unwrap()).unwrap();
         fs::write(
-            crate::archive::close_out_receipt(&micro),
+            &carrier_state,
             json!({
-                "closed_out_at": "2026-10-01T13:00:00Z",
-                "close_out_delivery": {"repo": "owner/repo", "pr": 9}
+                "issue_id": "KEN-1",
+                "queue_watch": {"pr": 8, "head": "source", "enabled_at": "2026-10-01T11:00:00Z",
+                    "was_queued": true, "was_in_queue": true}
             })
             .to_string(),
         )
         .unwrap();
-        fs::write(
-            root.join("tmp/cycle-state/workflow-state-pr-9.json"),
-            micro_state.to_string(),
-        )
-        .unwrap();
+        let standalone = state::item_path(&root, "KEN-2");
+        let micro = json!({
+            "issue_id": "KEN-2", "tier": "micro", "branch": "ken-2", "worktree": root
+        });
+        let standard = json!({
+            "issue_id": "KEN-2", "tier": "standard", "branch": "ken-2", "worktree": root.join("worktree")
+        });
+        fs::create_dir_all(standalone.parent().unwrap()).unwrap();
         let write = root.join("write");
-        for (item, pr, lane, record, block, refusal, evidence) in [
+        for (item, lanes, record, block, refusal) in [
             (
                 "KEN-2",
-                8,
-                &carrier,
-                Some((&live, &queue_state)),
-                "### KEN-2\n1: mirror proof",
-                Some("approved-delivery-candidate-mismatch"),
-                None,
-            ),
-            (
-                "KEN-2",
-                7,
-                &done_carrier,
+                json!([carrier]),
                 None,
                 "### KEN-2\n1: mirror proof",
                 Some("approved-delivery-record-missing"),
-                None,
             ),
             (
                 "KEN-2",
-                7,
-                &carrier,
-                Some((&live, &queue_state)),
+                json!([carrier]),
+                None,
                 "### KEN-2\n1: mirror proof\n1: different proof",
-                Some("approved-triage-proof-ambiguous"),
-                None,
+                Some("approved-delivery-record-missing"),
             ),
             (
                 "KEN-2",
-                7,
-                &carrier,
-                Some((&live, &queue_state)),
+                json!([carrier]),
+                None,
                 "### KEN-1\n1: more carrier proof",
-                Some("approved-triage-proof-missing"),
-                None,
+                Some("approved-delivery-record-missing"),
             ),
             (
                 "KEN-2",
-                7,
-                &carrier,
-                Some((&live, &queue_state)),
+                json!([]),
+                None,
                 "### KEN-2\n1: mirror proof",
-                None,
-                Some("mirror proof"),
+                Some("approved-delivery-membership-missing"),
             ),
-            (
-                "KEN-2",
-                7,
-                &done_carrier,
-                Some((&kept, &queue_state)),
-                "### KEN-2\n1: mirror proof",
-                None,
-                Some("mirror proof"),
-            ),
-            (
-                "KEN-2",
-                7,
-                &done_carrier,
-                Some((&kept, &different_item)),
-                "### KEN-2\n1: mirror proof",
-                Some("approved-delivery-record-item-mismatch"),
-                None,
-            ),
-            (
-                "KEN-2",
-                9,
-                &Value::Null,
-                Some((&micro, &micro_state)),
-                "",
-                None,
-                Some("carrier proof"),
-            ),
-            (
-                "KEN-2",
-                9,
-                &Value::Null,
-                None,
-                "",
-                None,
-                Some("carrier proof"),
-            ),
-            (
-                "KEN-2",
-                8,
-                &Value::Null,
-                None,
-                "",
-                Some("approved-delivery-candidate-mismatch"),
-                None,
-            ),
-            (
-                "KEN-3",
-                9,
-                &Value::Null,
-                None,
-                "",
-                None,
-                Some("carrier proof"),
-            ),
+            ("KEN-2", json!([]), Some(&standard), "", None),
+            ("KEN-2", json!([]), Some(&micro), "", None),
+            ("KEN-3", json!([]), None, "", None),
         ] {
-            let lanes = if lane.is_null() {
-                json!([])
-            } else {
-                json!([lane])
-            };
             fs::write(
                 state::item_path(&root, state::FLEET_KEY),
                 json!({
@@ -1570,11 +1327,11 @@ esac"#,
                 .to_string(),
             )
             .unwrap();
-            if let Some((path, state)) = record {
-                fs::write(path, state.to_string()).unwrap();
+            if let Some(state) = record {
+                fs::write(&standalone, state.to_string()).unwrap();
             }
             fs::write(root.join("pull"), json!({
-                "number": pr, "state": "closed", "title": "fix(KEN-2): mirror work",
+                "number": 8, "state": "closed", "title": "fix(KEN-2): mirror work",
                 "body": format!("Closes KEN-2\nApproved Triage checklist: {binding}\n\n{HEADING}\n1: carrier proof\n{block}\n"),
                 "merged_at": "2026-10-01T12:00:00Z", "merge_commit_sha": null,
                 "author_association": "OWNER", "user": null,
@@ -1584,12 +1341,22 @@ esac"#,
             }).to_string()).unwrap();
             let merged = Merged {
                 repo: "owner/repo",
-                pr,
+                pr: 8,
                 explicit: item == "KEN-2",
             };
+            if item == "KEN-2" {
+                let delivery = state::BoxDelivery {
+                    repo: merged.repo.to_owned(),
+                    pr: merged.pr,
+                };
+                assert_eq!(
+                    guard_approved_pr(&settings, item, &delivery),
+                    refusal.map_or(Ok(true), |cause| Err(cause.to_owned()))
+                );
+            }
             let actual = complete(&settings, &gh, item, &merged, Cause::LaneEnded, false);
-            if let Some((path, _)) = record {
-                fs::remove_file(path).unwrap();
+            if record.is_some() {
+                fs::remove_file(&standalone).unwrap();
             }
             if let Some(reason) = refusal {
                 assert_eq!(
@@ -1605,7 +1372,7 @@ esac"#,
                 assert!(matches!(actual, Completion::Settled(Some(_))), "{actual:?}");
                 let wrote = fs::read_to_string(&write).unwrap();
                 assert!(
-                    wrote.starts_with(&format!("{item}\n1: {} (merged", evidence.unwrap())),
+                    wrote.starts_with(&format!("{item}\n1: carrier proof (merged")),
                     "{wrote}"
                 );
                 fs::remove_file(&write).unwrap();
@@ -1627,20 +1394,16 @@ esac"#,
         });
         let numbered = "## Done-when evidence\n1: observed\n";
         let bound = format!("Approved Triage checklist: {binding}\n\n{numbered}");
-        assert!(approval.evidence_bound(&bound, false));
-        assert!(!approval.evidence_bound(numbered, false));
-        assert!(
-            !approval.evidence_bound(&bound.replace("owner-answer", "different-answer"), false)
-        );
-        assert!(!approval.evidence_bound(&bound.replace(&digest, &"b".repeat(64)), false));
-        assert!(!approval.evidence_bound(&format!("{bound}\n{bound}"), false));
+        assert!(approval.evidence_bound(&bound));
+        assert!(!approval.evidence_bound(numbered));
+        assert!(!approval.evidence_bound(&bound.replace("owner-answer", "different-answer")));
+        assert!(!approval.evidence_bound(&bound.replace(&digest, &"b".repeat(64))));
+        assert!(!approval.evidence_bound(&format!("{bound}\n{bound}")));
         let other = binding
             .to_string()
             .replace("approved-mirror", "other-mirror");
         let separate = format!("Approved Triage checklist: {other}\n{bound}");
-        assert!(approval.evidence_bound(&separate, true));
-        assert!(!approval.evidence_bound(&separate, false));
-        assert!(!approval.evidence_bound(&format!("{separate}\n{bound}"), true));
+        assert!(!approval.evidence_bound(&separate));
     }
 
     /// The section's lines as `--evidence-file` takes them, read to the

@@ -1228,8 +1228,8 @@ pub(crate) fn landings(
 }
 
 #[derive(Default)]
-struct LandingRead {
-    hits: BTreeMap<String, Vec<String>>,
+pub(super) struct LandingRead {
+    pub(super) hits: BTreeMap<String, Vec<String>>,
     unread: BTreeMap<String, String>,
     failures: Vec<String>,
 }
@@ -2168,21 +2168,7 @@ fn merged(
     // waits on it. An item joined to a lane lands with that lane's pull
     // request, which its record names.
     let carried: BTreeSet<&str> = items.iter().map(|e| e.item.as_str()).collect();
-    let uncarried: Vec<Landing> = inputs
-        .verifying
-        .iter()
-        .filter(|v| !carried.contains(v.id.as_str()))
-        .map(|v| Landing {
-            item: &v.id,
-            floor: super::tracker::stamp_epoch(&v.created_at),
-            recorded: inputs
-                .lanes
-                .iter()
-                .rfind(|l| l.carries(&v.id))
-                .and_then(recorded),
-        })
-        .collect();
-    let landed = indexed_landings(gh, repos, &uncarried, closed, false)?;
+    let landed = index_verifying_landings(gh, inputs, repos, &carried, closed)?;
     landed.note_failures(produced);
     inventory.merged.extend(landed.hits);
     inventory.merge_unread.extend(landed.unread.into_keys());
@@ -2204,6 +2190,46 @@ fn merged(
         }
     }
     Ok(())
+}
+
+pub(super) fn index_verifying_landings(
+    gh: &Gh,
+    inputs: &Inputs,
+    repos: &[String],
+    active: &BTreeSet<&str>,
+    closed: &mut ClosedPulls,
+) -> Result<LandingRead> {
+    let mut queries = Vec::new();
+    for item in inputs
+        .verifying
+        .iter()
+        .filter(|item| !active.contains(item.id.as_str()))
+    {
+        let carrier = inputs.lanes.iter().rfind(|lane| lane.carries(&item.id));
+        let floor = super::tracker::stamp_epoch(&item.created_at);
+        let recorded = carrier.and_then(recorded);
+        if recorded.is_some()
+            && carrier.is_some_and(|lane| crate::ops::boxes::shares_delivery(lane, &item.id))
+            && matches!(
+                crate::ops::boxes::approved_checklist(inputs.settings, &item.id),
+                Ok(Some(_))
+            )
+        {
+            // The carrier number is a candidate, not a filter that hides
+            // competing owned merges for an approved mirror.
+            queries.push(Landing {
+                item: &item.id,
+                floor,
+                recorded: None,
+            });
+        }
+        queries.push(Landing {
+            item: &item.id,
+            floor,
+            recorded,
+        });
+    }
+    indexed_landings(gh, repos, &queries, closed, false)
 }
 
 /// The text every post-merge box opens with (the linear package's

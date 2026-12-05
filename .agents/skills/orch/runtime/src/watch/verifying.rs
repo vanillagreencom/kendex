@@ -696,7 +696,7 @@ fn merge_of(
     gh: &Path,
     keys: &[String],
     read: &mut BTreeMap<String, Value>,
-    recorded_delivery: Option<&boxes::RecordedDelivery>,
+    recorded_delivery: Option<&boxes::ArchivedStandalone>,
 ) -> std::result::Result<Option<Merge>, String> {
     // Each repository's commit is its latest merge's, whatever order the
     // keys arrive in: a search answers best match first.
@@ -1184,16 +1184,15 @@ fn judge_with_merge(
         cause,
     };
     let (approved_description, landing) = if let Some(scope) = &approved {
-        if matches!(merge, MergeEvidence::Read(keys) if keys.len() > 1) {
-            return Ok(unread_merge(
-                "approved-delivery-candidates-ambiguous".to_owned(),
-            ));
-        }
-        let landing = match scope.landing(&ctx.settings, &item.id) {
+        let candidates = match merge {
+            MergeEvidence::Read(keys) => keys,
+            MergeEvidence::Unread => &[],
+        };
+        let landing = match scope.landing(&ctx.settings, &item.id, candidates) {
             Ok(landing) => landing,
             Err(cause) => return Ok(unread_merge(cause)),
         };
-        if let boxes::ApprovedLanding::Recorded(delivery) = &landing {
+        if let boxes::ApprovedLanding::Archived(delivery) = &landing {
             let MergeEvidence::Read([key]) = merge else {
                 return Ok(unread_merge(
                     "approved-delivery-candidate-unread".to_owned(),
@@ -1220,7 +1219,7 @@ fn judge_with_merge(
         (None, None)
     };
     let recorded = match &landing {
-        Some(boxes::ApprovedLanding::Recorded(delivery)) => Some(delivery),
+        Some(boxes::ApprovedLanding::Archived(delivery)) => Some(delivery),
         Some(boxes::ApprovedLanding::Standalone) | None => None,
     };
     let description = approved_description.as_deref().unwrap_or(&item.description);
@@ -1739,8 +1738,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 }
             }
             Item::Unread { key, cause } => {
-                let words = format!("{key} issue={} {cause}", item.id);
-                say_invalid(&item.id, words.trim_end());
+                let _ = writeln!(std::io::stderr(), "{key} issue={} {cause}", item.id);
                 // An unread item cannot clear a previously reported deadline.
                 if prior.is_some() {
                     held.insert(item.id.clone());
@@ -1959,7 +1957,7 @@ case "$2" in
   repos/o/r/pulls/7|repos/o/r/pulls/8|repos/o/r/actions/jobs/1)
     cat "${0%/*}/${2##*/}" ;;
   repos/o/r/pulls\?state=closed*)
-    printf '['; cat "${0%/*}/8"; printf ','; cat "${0%/*}/7"; printf ']' ;;
+    cat "${0%/*}/closed" ;;
   *) exit 2 ;;
 esac
 "#,
@@ -2005,17 +2003,6 @@ esac
             shared: Arc::default(),
             lines: Arc::default(),
         };
-        let discovered = github::landings(
-            &crate::verify::Gh::new(&ctx.gh),
-            &["o/r".to_owned()],
-            &[github::Landing {
-                item: &item.id,
-                floor: None,
-                recorded: None,
-            }],
-        )
-        .unwrap();
-        assert_eq!(discovered[&item.id], ["o/r#8", "o/r#7"]);
         let fleet = crate::state::item_path(&root, crate::state::FLEET_KEY);
         let approval = json!({"KEN-2": {
             "phase": "verified", "uuid": "mirror-uuid", "launch": {
@@ -2033,21 +2020,30 @@ esac
         closed["cycle"] = json!({
             "repo": "o/r", "pr": 7, "stamps": {"merged": "2026-10-01T12:07:00Z"}
         });
-        let queue_state = json!({
-            "issue_id": "KEN-1",
-            "queue_watch": {"pr": 7, "head": "head", "enabled_at": "2026-10-01T11:00:00Z",
-                "was_queued": true, "was_in_queue": true}
-        });
-        let live = crate::state::item_path(&root, "KEN-1");
+        let carrier_record = crate::state::item_path(&root, "KEN-1");
+        fs::create_dir_all(carrier_record.parent().unwrap()).unwrap();
+        fs::write(
+            &carrier_record,
+            json!({
+                "issue_id": "KEN-1",
+                "queue_watch": {"pr": 8, "head": "head", "enabled_at": "2026-10-01T11:00:00Z",
+                    "was_queued": true, "was_in_queue": true}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let own_lane =
+            json!({"item": "KEN-2", "tracker": "linear", "repo": "o/r", "status": "done"});
         let kept = root.join("tmp/cycle-state/workflow-state-pr-7.json");
         let micro_receipt =
             crate::archive::close_out_receipt(&crate::state::item_path(&root, "KEN-2"));
-        let micro_state = json!({
-            "issue_id": "KEN-2", "tier": "micro", "branch": "ken-2", "worktree": root
-        });
-        for path in [&live, &kept, &micro_receipt] {
+        for path in [&kept, &micro_receipt] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
         }
+        let pull = |pr: u64| -> Value {
+            serde_json::from_str(&fs::read_to_string(root.join(pr.to_string())).unwrap()).unwrap()
+        };
+        let repos = ["o/r".to_owned()];
         let mut baseline: Baseline = serde_json::from_value(json!({"cadences": {
             "mail_secs": 20, "interval_secs": 60, "max_loops": 5}}))
         .unwrap();
@@ -2059,47 +2055,31 @@ esac
             baseline: &baseline,
             clock: &SystemClock,
         };
-        for (keys, lanes, record, expected) in [
+        for (numbers, lanes, micro, expected) in [
             (
-                discovered[&item.id].as_slice(),
-                json!([lane]),
-                Some((&live, &queue_state)),
+                &[8, 7][..],
+                json!([closed]),
+                false,
                 Some("approved-delivery-candidates-ambiguous"),
             ),
             (
-                &discovered[&item.id][..1],
+                &[8][..],
                 json!([lane]),
-                Some((&live, &queue_state)),
-                Some("approved-delivery-candidate-mismatch"),
+                false,
+                Some("approved-delivery-record-missing"),
             ),
             (
-                &discovered[&item.id][1..],
+                &[7][..],
                 json!([]),
-                None,
+                false,
                 Some("approved-delivery-membership-missing"),
             ),
+            (&[8, 7][..], json!([own_lane]), false, None),
+            (&[7][..], json!([]), true, None),
             (
-                &discovered[&item.id][1..],
-                json!([lane]),
-                Some((&live, &queue_state)),
-                None,
-            ),
-            (
-                &discovered[&item.id][1..],
-                json!([closed]),
-                Some((&kept, &queue_state)),
-                None,
-            ),
-            (
-                &discovered[&item.id][1..],
+                &[8][..],
                 json!([]),
-                Some((&kept, &micro_state)),
-                None,
-            ),
-            (
-                &discovered[&item.id][..1],
-                json!([]),
-                Some((&kept, &micro_state)),
+                true,
                 Some("approved-delivery-candidate-mismatch"),
             ),
         ] {
@@ -2108,11 +2088,18 @@ esac
                 json!({"lanes": lanes, "triage_decisions": approval}).to_string(),
             )
             .unwrap();
-            let micro = record.is_some_and(|(_, state)| state["tier"] == "micro");
-            if let Some((path, state)) = record {
-                fs::write(path, state.to_string()).unwrap();
-            }
+            fs::write(
+                root.join("closed"),
+                json!(numbers.iter().map(|&pr| pull(pr)).collect::<Vec<_>>()).to_string(),
+            )
+            .unwrap();
             if micro {
+                fs::write(
+                    &kept,
+                    json!({"issue_id":"KEN-2", "tier":"micro", "branch":"ken-2", "worktree":root})
+                        .to_string(),
+                )
+                .unwrap();
                 fs::write(
                     &micro_receipt,
                     json!({
@@ -2123,7 +2110,32 @@ esac
                 )
                 .unwrap();
             }
-            let keys = keys.to_vec();
+            let fleet_state = super::super::lanes::read_fleet(&fleet).unwrap();
+            let inputs = github::Inputs {
+                repos: &repos,
+                settings: &ctx.settings,
+                lanes: &fleet_state.lanes,
+                terminal: &BTreeMap::new(),
+                verifying: std::slice::from_ref(&item),
+                since: None,
+                now: tick.wall,
+            };
+            let inventory = github::index_verifying_landings(
+                &crate::verify::Gh::new(&ctx.gh),
+                &inputs,
+                &repos,
+                &BTreeSet::new(),
+                &mut github::ClosedPulls::default(),
+            )
+            .unwrap();
+            let keys = inventory.hits[&item.id].clone();
+            assert_eq!(
+                keys,
+                numbers
+                    .iter()
+                    .map(|pr| format!("o/r#{pr}"))
+                    .collect::<Vec<_>>()
+            );
             let mut read = BTreeMap::new();
             let judged = judge_with_merge(
                 &ctx,
@@ -2158,10 +2170,8 @@ esac
                 "{expected:?}"
             );
             assert_eq!(pass.changes.is_empty(), expected.is_some(), "{expected:?}");
-            if let Some((path, _)) = record {
-                fs::remove_file(path).unwrap();
-            }
             if micro {
+                fs::remove_file(&kept).unwrap();
                 fs::remove_file(&micro_receipt).unwrap();
             }
             if expected.is_none() {

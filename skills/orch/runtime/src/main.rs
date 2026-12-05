@@ -1126,6 +1126,14 @@ enum StateOp {
         #[arg(long)]
         item: String,
     },
+    /// Check whether an approved mirror may use the supplied PR's evidence.
+    ApprovedPrProof {
+        #[arg(long)]
+        item: String,
+        /// The merged pull request, OWNER/REPO#NUMBER.
+        #[arg(long)]
+        merged: String,
+    },
     /// A read-only snapshot with the file's version and revision.
     Inspect {
         #[command(flatten)]
@@ -3503,6 +3511,21 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 },
             )?;
             Ok(serde_json::json!({"item": item, "approval": scope}))
+        }
+        StateOp::ApprovedPrProof { item, merged } => {
+            let delivery = watch::github::parse_close_out_delivery(&merged)?;
+            let refused = |cause: &str| {
+                Error::from(agent_runtime::Error::refused(
+                    "boxes-unsettled",
+                    &[("item", &item), ("cause", cause)],
+                ))
+            };
+            if !orch_runtime::ops::boxes::guard_approved_pr(&settings, &item, &delivery)
+                .map_err(|cause| refused(&cause))?
+            {
+                return Err(refused("approved-triage-checklist-unread"));
+            }
+            Ok(serde_json::json!({"item": item, "delivery": delivery}))
         }
         StateOp::Inspect {
             target,

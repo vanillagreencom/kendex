@@ -1207,16 +1207,24 @@ impl Close<'_> {
         }
         let mut refresh_primary = false;
         let named_pr = matches!(self.r.delivery, Some(ops::Delivery::Pr { .. }));
-        if let Some((cause, done)) = boxes_cause(
+        let boxes_cause = boxes_cause(
             ground,
             named_pr,
             legacy_running || approved_close,
             host_absent,
-        ) && let Some(BoxCompletion {
-            item: key,
-            delivery,
-            result: completion,
-        }) = self.boxes(cause, done, &mut landing.notes)?
+        );
+        if (boxes_cause.is_some() || implicit_pr)
+            && let Some((pr, repo)) = self.pull_delivery()
+            && let Some(repo) = repo.or_else(|| self.who.repo.clone())
+        {
+            self.note_carried_proof_refusals(&state::BoxDelivery { repo, pr }, &mut landing.notes);
+        }
+        if let Some((cause, done)) = boxes_cause
+            && let Some(BoxCompletion {
+                item: key,
+                delivery,
+                result: completion,
+            }) = self.boxes(cause, done, &mut landing.notes)?
         {
             refresh_primary = completion.may_have_written();
             let checked = match completion {
@@ -1294,6 +1302,28 @@ impl Close<'_> {
         Ok(landing)
     }
 
+    fn pull_delivery(&self) -> Option<(u64, Option<String>)> {
+        match &self.r.delivery {
+            Some(ops::Delivery::Pr { pr, repo }) => Some((*pr, repo.clone())),
+            Some(ops::Delivery::Commit { .. }) => None,
+            None => Some((self.lane.extra.get("cycle")?.get("pr")?.as_u64()?, None)),
+        }
+    }
+
+    fn note_carried_proof_refusals(&self, delivery: &state::BoxDelivery, notes: &mut Vec<String>) {
+        let mut seen = std::collections::BTreeSet::new();
+        for carried in &self.lane.carried {
+            let item = carried.item.as_str();
+            if item != self.lane.item
+                && tracker::tracker_of(carried.tracker.as_deref(), item) == "linear"
+                && seen.insert(item)
+                && let Err(cause) = boxes::guard_approved_pr(self.settings, item, delivery)
+            {
+                notes.push(format!("boxes-unsettled item={item} cause={cause}"));
+            }
+        }
+    }
+
     /// A merged item's branch-provable boxes completed from its merged pull
     /// request's evidence where the close ends a lane that did not complete
     /// them; `None` where the close completes none: an item no Linear
@@ -1309,24 +1339,12 @@ impl Close<'_> {
         if self.who.tracker != "linear" {
             return Ok(None);
         }
-        let (pr, repo) = match &self.r.delivery {
-            Some(ops::Delivery::Pr { pr, repo }) => (*pr, repo.clone()),
-            Some(ops::Delivery::Commit { .. }) => {
-                notes.push("boxes-unread cause=direct-delivery".to_owned());
-                return Ok(None);
-            }
-            None => {
-                let Some(pr) = self
-                    .lane
-                    .extra
-                    .get("cycle")
-                    .and_then(|c| c.get("pr"))
-                    .and_then(Value::as_u64)
-                else {
-                    return Ok(None);
-                };
-                (pr, None)
-            }
+        if matches!(self.r.delivery, Some(ops::Delivery::Commit { .. })) {
+            notes.push("boxes-unread cause=direct-delivery".to_owned());
+            return Ok(None);
+        }
+        let Some((pr, repo)) = self.pull_delivery() else {
+            return Ok(None);
         };
         let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
             return Ok(Some(BoxCompletion {
@@ -1339,6 +1357,7 @@ impl Close<'_> {
                 },
             }));
         };
+        let delivery = state::BoxDelivery { repo, pr };
         let item = match self.read.primary_key() {
             Ok(item) => item,
             Err(_) if !self.who.may_have_linear_primary(self.item()) => {
@@ -1358,14 +1377,14 @@ impl Close<'_> {
             Err(error) => return Err(error),
         };
         let merged = boxes::Merged {
-            repo: &repo,
+            repo: &delivery.repo,
             pr,
             explicit: self.r.delivery.is_some(),
         };
         let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
         Ok(Some(BoxCompletion {
             item: Some(item),
-            delivery: merged.explicit.then_some(state::BoxDelivery { repo, pr }),
+            delivery: merged.explicit.then_some(delivery),
             result,
         }))
     }

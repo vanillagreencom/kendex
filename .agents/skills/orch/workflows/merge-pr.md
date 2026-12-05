@@ -466,6 +466,8 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    That live UTC timestamp is `[MERGED_AT]`. An absent or unreadable timestamp is a tracker-completion failure.
 
+   For an approved mirror on a pull-request delivery, apply **Approved mirror proof** before reading the PR body. A direct delivery verifies the approval binding on the proof it read against the published head.
+
    On a pull-request delivery, read the PR body:
 
    ```bash
@@ -475,7 +477,6 @@ Use `-C` and absolute paths, never `cd &&` chains.
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
    - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
-   - For an approved mirror, apply **Approved mirror proof** below before using any PR evidence. A direct delivery verifies the approval binding on the proof it read against the published head.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
@@ -498,18 +499,17 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Done alone does not prove these effects completed.
    - A canceled or unreadable issue is a tracker failure, not a merge record. Carry the diagnostic into § 6, and claim no tracker completion.
 
-   **Approved mirror proof.** Apply this rule separately to each approved Linear item before calling `issues complete`.
+   **Approved mirror proof.** Bind `[PROOF_ITEM]` to the approved Linear item being completed. Before reading its numbered evidence or sending a completion request, run the same delivery guard as verification and runtime close:
 
-   - Read `orch-runtime state get --fleet /lanes` and identify the single carrier whose own item or `carried` admission names the mirror. A main-checkout micro call may use the ordinary proof route when its live workflow record names the same item, `tier=micro`, the main checkout and `[PR_BRANCH]`, and the pull request has the prepared `[MICRO_HEAD]`.
-   - For a main-checkout micro retry after close-out, require the item's `close-out.json` receipt without a lane attempt and the same micro fields in step 6's saved cycle state. Use the receipt's exact repository and PR. Confirm it merged by the receipt timestamp.
-   - For a shared delivery, read the local carrier's item record and require its `issue_id` to name the carrier. If the record is absent after close-out, use step 6's saved cycle state for the pull request in that carrier's completed cycle. Require the same `issue_id` and verify the cycle's repository, PR and merge timestamp against the live merge.
-   - Require `queue_watch` to name the PR number and head, with `was_queued=true` and an `enabled_at` timestamp. Require the carried mirror's Linear admission to name its approved repository and predate or coincide with the arm. For the carrier's own item, use its launch time.
-   - Match the supplied repository and PR number to the records. Read the exact PR with `env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --repo [MERGE_REPO_SLUG] --json number,state,mergedAt,headRefOid,headRepository,isCrossRepository,body`. Require one candidate, a same-repository head matching the queue record, state `MERGED`, and a merge timestamp at or after the arm. Use this read's body and merge timestamp for completion.
-   - If the carrier, admission or merge cannot be established, leave that item's boxes and tracker state open and record `boxes-unsettled` with the item and cause in § 6.
-   - Match the PR repository to the approval file. Require one `Approved Triage checklist:` line for the approval's UUID, with the exact ask, answer and digest. On a shared pull request, take only the numbered lines under the item's single `### [ISSUE]` subsection of `## Done-when evidence`, with its exact Linear identifier in place of `[ISSUE]`. For a standalone item, require a single approval marker in the body and use the section's ordinary numbered lines.
-   - Leave the item open and report the proof refusal in § 6 if the approval binding differs, the required section is missing, a heading or number is repeated, or the numbered lines cannot be read.
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime state approved-pr-proof --item [PROOF_ITEM] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
+   ```
 
-   **Complete approved joined items.** Use the carrier's `carried` rows for membership. Resolve each joined Linear item's approval and state. For each live approved mirror that the bundle step does not already handle, apply **Approved mirror proof** and run `issues complete` with that mirror's id, its own evidence and approval file, and the exact merge timestamp. Carry each unresolved mirror's diagnostic to § 6.
+   - A static SSH lane asks the controller to read the guard and run the completion through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes).
+   - On refusal, leave the item's boxes and observed tracker state as they stand. Record `boxes-unsettled` with the item, cause and observed state in § 6. Continue with the other items.
+   - On success, require exactly one `Approved Triage checklist:` line from the PR body. Compare its UUID, ask, answer and digest to the current approval file. Use the ordinary numbered evidence for that approved checklist. Report a missing or mismatched binding as unresolved in § 6.
+
+   **Check approved joined items.** For each non-canceled Linear mirror named in the carrier's `carried` rows, resolve its live state and approval. Leave every child of an in-PR bundle to the child step, including children with no matching `Closes` line. Apply **Approved mirror proof** to each other approved joined mirror and record its refusal.
 
    **Complete the in-PR bundle's children.** This step alone selects each child's proved boxes and completes the child at merge.
 
@@ -723,6 +723,7 @@ Output: [Lane Output](../references/skill-rules.md#lane-output).
 |-------|-------|
 | Branch | [BRANCH_NAME] (deleted / kept) |
 | Issue Tracker | [ISSUE_ID] → Done / still open — [tracker result or cause from § 5 step 2] |
+| Unresolved approved mirrors | [ITEM, observed tracker state, refusal cause] |
 | Container | [PARENT_ID] → Done / Canceled / deferred / held / left to the overseer — [pending ids or cause] |
 | Base sync | local `[BASE_BRANCH]` → [NEW_SHA] |
 
@@ -732,6 +733,7 @@ Worktree `[WORKTREE_PATH]` gone / standing — [cause]
 
 </output_format>
 
+- Include the `Unresolved approved mirrors` row for each mirror with a proof refusal, including an item the integration already set Done.
 - The `Container` row appears only where § 5 step 2 found a container parent.
 - In a lane, the `Branch` and `Base sync` rows read `left to the overseer's close`.
 - Where § 5 step 3 failed, `Base sync` carries the warning in place of a SHA: `⚠️ local [BASE_BRANCH] STALE at [LOCAL_SHA] (origin/[BASE_BRANCH] at [ORIGIN_SHA]) — [CAUSE]`.
