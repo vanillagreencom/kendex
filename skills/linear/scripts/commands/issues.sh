@@ -1815,7 +1815,7 @@ create_issue() {
 
     if [ -n "$description" ]; then
         local escaped_desc due_date
-        escaped_desc=$(printf '%s' "$description" | jq -Rs '.')
+        escaped_desc=$(curl_config_quote "$description") || return 1
         input_parts+=("\"description\": $escaped_desc")
         due_date=$(done_when_due_date "$description") || return 1
         [ -z "$due_date" ] || input_parts+=("\"dueDate\": $due_date")
@@ -2648,7 +2648,7 @@ write_issue_update() {
     local due_date=""
     if [[ "$description_set" == "true" || -n "$description" ]]; then
         local escaped_desc
-        escaped_desc=$(printf '%s' "$description" | jq -Rs '.')
+        escaped_desc=$(curl_config_quote "$description") || return 1
         input_parts+=("\"description\": $escaped_desc")
         due_date=$(done_when_due_date "$description" "$merge_at") || return 1
         if [[ -z "$due_date" && -n "$stored_description" ]]; then

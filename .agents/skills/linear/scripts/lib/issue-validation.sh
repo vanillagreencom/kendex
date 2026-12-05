@@ -444,6 +444,10 @@ issue_supersession_valid() {
 }
 
 readonly LINEAR_ISSUE_OPENING_JQ='
+	def owner_action: test("^\\*\\*[^*\\s]+, what you do:\\*\\* [^\\r\\n]*$");
+	def issue_lines:
+		gsub("\r\n"; "\n") | split("\n") | to_entries
+		| map({line: (.key + 1), length: (.value | length), text: .value});
 	# The issue template produces the quoted blocks. Keep their body text
 	# separate from the rest of the description, where code is useful.
 	def opening_parts:
@@ -469,7 +473,36 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 		| ($line + ($story | length) + ($opening.gap | split("\n") | length) - 2) as $why_line
 		| [($story | to_entries[] | {line: ($line + .key), kinds: (.value | opening_code_kinds)}),
 		   ($opening.why | split("\n") | to_entries[] | {line: ($why_line + .key), kinds: (.value | opening_code_kinds)})
-		   | select(.kinds | length > 0)];'
+		   | select(.kinds | length > 0)];
+	def issue_opening:
+		. as $lines
+		| map(select(.text | test("\\S")))
+		| if (.[0].text // "" | owner_action) then .[1:] else . end
+		| first as $first
+		| ($lines | map(select($first != null and .line >= $first.line) | .text)
+		   | join("\n") | opening_parts) as $parts
+		| {line: ($first.line // 1), parts: $parts,
+		   code: (if $parts == null then null else $parts | opening_code($first.line) | first end)};
+	def opening_refusal:
+		(if (.parts == null or (.parts.story | opening_value | not) or (.parts.why | opening_value | not)) then
+			{rule: "issue-header-opening", line,
+			 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
+		 elif .code != null then
+			.code + {rule: "issue-opening-code", fix: "Write the sentence in everyday words for a non-engineer. Remove code formatting from ordinary words and replace code-shaped words with plain descriptions."}
+		 else empty end)
+		| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)};'
+
+# Triage checks the live description or the two blocks from its comment.
+# The filing-bar setting and description-only checks do not apply here.
+# 0 passes, 1 prints an opening refusal, and 2 means the check could not run.
+require_issue_opening() {
+	local refusal
+	refusal=$(printf '%s' "$1" | jq -cn --rawfile desc /dev/stdin "$LINEAR_ISSUE_OPENING_JQ"'
+		$desc | issue_lines | issue_opening | opening_refusal') || return 2
+	[[ -n $refusal ]] || return 0
+	printf '%s\n' "$refusal" >&2
+	return 1
+}
 
 # require_issue_header_shape DESCRIPTION [STORED] — 0 to proceed, 1 + a JSON
 # error on stderr for the caller to return on. A checkbox outside `## Done
@@ -490,18 +523,18 @@ readonly LINEAR_ISSUE_OPENING_JQ='
 # on a quoted opening. For other checks, the legacy owner-action route judges
 # only that line so a client can preserve historical header-first text.
 # Every other body, and every body with no STORED, takes the full check.
+# Exit 2 means the check could not run.
 ISSUE_HEADER_MAX=500
 require_issue_header_shape() {
 	[[ -n ${LINEAR_REQUIRE_REACH-1} ]] || return 0
 
 	local verdict parsed has_stored=false
 	[[ $# -lt 2 ]] || has_stored=true
-	parsed=$(done_when_parse "$1" '[]') || return 1
+	parsed=$(done_when_parse "$1" '[]') || return 2
 	# One line per advisory, or the refusal alone as one JSON line.
-	verdict=$(jq -rn --arg desc "$1" --arg stored "${2-}" --argjson has_stored "$has_stored" \
-		--argjson max "$ISSUE_HEADER_MAX" --argjson parsed "$parsed" "$LINEAR_ISSUE_OPENING_JQ"'
+	verdict=$(jq -rs --rawfile desc <(printf '%s' "$1") --rawfile stored <(printf '%s' "${2-}") \
+		--argjson has_stored "$has_stored" --argjson max "$ISSUE_HEADER_MAX" "$LINEAR_ISSUE_OPENING_JQ"'
 		def header: test("^(\\*\\*[^*]+(\\*\\*:|:\\*\\*)|[Rr]eached [Bb]y:)");
-		def owner_action: test("^\\*\\*[^*\\s]+, what you do:\\*\\* [^\\r\\n]*$");
 		def without_owner_action: gsub("\r\n"; "\n") | split("\n")
 			| if (.[0] // "" | owner_action) then .[1:] | if .[0] == "" then .[1:] else . end else . end
 			| join("\n");
@@ -520,11 +553,9 @@ require_issue_header_shape() {
 			| [opening_detail[] | .pattern as $p | select($text | test($p)) | .kind]
 			| select(length > 0)
 			| "linear: advisory=issue-opening-detail line=\($line) kinds=\(join(",")) fix=Write the opening for the owner: project-management templates/issue-description-template.md, communication references/reports.md § Work-item descriptions and comments.";
-		[$desc | gsub("\r\n"; "\n") | split("\n") | to_entries[]
-			| {line: (.key + 1), length: (.value | length), text: .value}] as $lines
+		(if length == 1 then .[0] else error("expected one checklist result") end) as $parsed
+		| ($desc | issue_lines) as $lines
 		| ($has_stored and ($desc | without_owner_action) == ($stored | without_owner_action)) as $moves_action
-		| [$lines[] | select(.text | test("\\S"))] as $content
-		| ($content | if length > 0 and (.[0].text | owner_action) then .[1:] else . end | first) as $first
 		| [$lines[] | select((.text | header) or (.text | startswith("> **Why this matters:**")))
 			| .length -= (if (.text | startswith("> ")) then 2 else 0 end)
 			| select(.length > $max)] as $long
@@ -540,25 +571,19 @@ require_issue_header_shape() {
 				| . + {fix: "Use complete post-merge fields, a merge, UTC time or release OWNER/REPO TAG-GLOB trigger, and a valid Deadline."}
 			  end] | first) as $post
 		| ($parsed.outside_boxes | first) as $outside
-		| ($lines | map(select($first != null and .line >= $first.line) | .text) | join("\n") | opening_parts) as $opening
-		| (if $opening == null then null else $opening | opening_code($first.line) | first end) as $code
-		| if $moves_action and $code == null then
+		| ($lines | issue_opening) as $opening
+		| if $moves_action and $opening.code == null then
 			$lines[:1][] | select((.text | owner_action) and .length > $max) | long_header($max)
 		  elif $outside != null then
 			{rule: "checkbox-outside-done-when", line: $outside.line, box: $outside.text, fix: "Move the box under ## Done when."}
 			| . + {error: (.rule + " line=\(.line) box=\(.box)\nfix=" + .fix)} | tojson
 		  elif $post != null then
 			$post + {error: ($post.rule + " box=\($post.box)\nfix=" + $post.fix)} | tojson
-		  elif ($opening == null or ($opening.story | opening_value | not) or ($opening.why | opening_value | not)) then
-			{rule: "issue-header-opening", line: ($first.line // 1),
-			 fix: "Open with nonempty quoted Story and Why this matters blocks, separated by an unquoted blank line, before a blank line and the first heading."}
-			| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
-		  elif $code != null then
-			$code + {rule: "issue-opening-code", fix: "Write the sentence in everyday words for a non-engineer. Remove code formatting from ordinary words and replace code-shaped words with plain descriptions."}
-			| . + {error: (.rule + " line=\(.line)\nfix=" + .fix)} | tojson
 		  else
-			($opening | opening_detail_advice($first.line)), ($long[] | long_header($max))
-		  end') || return 1
+			($opening | opening_refusal // null) as $refusal
+			| if $refusal != null then $refusal | tojson
+			  else ($opening.parts | opening_detail_advice($opening.line)), ($long[] | long_header($max)) end
+		  end' <<<"$parsed") || return 2
 	[[ -n $verdict ]] || return 0
 	printf '%s\n' "$verdict" >&2
 	# A refusal is a JSON line; every advisory line starts with `linear:`.

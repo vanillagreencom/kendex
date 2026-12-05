@@ -412,14 +412,42 @@ Order per issue: relations first, then priority and labels, then project/state, 
 
 **Existing Triage entries.** Take only the effective action authorized by § 6, using the bound UUID, original row and expected effects in the orch Triage decision. A replay starts here even if the issue has left Triage. An absent, unread or different UUID or a state outside the recorded transition leaves the decision unresolved for the overseer.
 
-- **Accept.** Before writing, run § 7.0 and record the final labels, project, priority, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination. If the TPM supplied a missing Location for an ordinary mirror, confirm the bound fleet-authored `Triage contract:` comment as the triage handler specifies. A contribution take-over uses its approved brief for Location.
+- **Accept.** Reuse the fields already bound to the decision. In Backlog or the intended Todo state, verify the effects already applied before resuming. Before first writing fields, run § 7.0 and record the final labels, project, priority, Backlog state, and the § 7.2.1 destination and sort order if Todo is owed. Where Routing returns `project_needed`, record the missing project in the report, leave its live project field, and record Backlog as the destination.
+- Read the live description and verify whether the issue is GitHub-synced, using the triage handler's sync identity read. If the decision has a saved opening, use its expected effects. Otherwise judge the live opening against rule 6 and run the Linear check below. Keep compliant blocks from the description or, for a synced issue, from the verified fleet contract read through § 7.5.
+- When neither source supplies a compliant opening, use the bound row's `create_fields.opening`. For a pre-upgrade row without that field, compose just the missing blocks here under [the issue description template](../templates/issue-description-template.md) rule 6. Use the bound approval and live report as evidence, including the approved brief for a contribution take-over. Keep the original row, authorization and confirmed effects. Check the blocks before binding them to the same decision. If a required read fails, report what could not be read and keep the opening pending.
+
+  Save the text under `tmp/` and run this check for the description, the replacement blocks, or the blocks read back from a comment. Exit 1 reports a refused opening. Any other nonzero exit leaves the check unread and the decision pending.
+
+  ```bash
+  bash -c 'source .agents/skills/linear/scripts/lib/issue-validation.sh
+  text=$(<"$1") || exit 2
+  require_issue_opening "$text"' bash [TEXT_FILE]
+  ```
+
+- For a GitHub-synced issue, keep the description. If it needs an opening or an ordinary mirror needs a verified Location, use one fleet-authored `Triage contract:` comment. Use the first line `Triage contract:`, followed by the quoted blocks when needed, the `**Location**:` line when available, and the bound decision marker. Separate these with blank lines. Keep any verified opening or Location already supplied by a fleet contract when preparing a replacement comment. For a missing Location use the TPM's verified paths. A contribution take-over uses its approved brief for Location.
+- For a native Linear issue with a replacement opening, prepare a description with any owner action line first, then the new opening and `## Original report` above the original body. Keep the owner action line only at the top.
+
+  Before binding or sending a pending native description, use this preflight with the live and proposed bodies saved under `tmp/`. It prints the parser's outside checklist entries and runs the writer's full header check. Use the same filing-bar setting as the issue writer. Exit 1 reports a refusal. For any other nonzero exit, report the failed check and leave the description write pending.
+
+  ```bash
+  bash -c 'source .agents/skills/linear/scripts/lib/issue-validation.sh || exit 2
+  live=$(<"$1") || exit 2
+  proposed=$(<"$2") || exit 2
+  parsed=$(done_when_parse "$proposed" "[]") || exit 2
+  jq -c ".outside_boxes" <<<"$parsed" || exit 2
+  require_issue_header_shape "$proposed" "$live"' bash [LIVE_FILE] [PROPOSED_FILE]
+  ```
+
+  If the parser lists outside entries, prefix only their reported line numbers with `> ` and preflight again. Keep the original report text and order, including its Done-when boxes and evidence. Require an empty outside list and a passing header check before recording the body to write. For any other refusal, report its rule and repair instruction and leave the description write pending. After a correction, prepare and validate from the corrected live body before recording a replacement for the unwritten body. Verify the live body still matches the input to the preflight before sending it.
+- Bind the chosen opening, its destination and any exact description or comment to write in the decision's expected effects before any mutation. On replay use the saved plan. For a comment, read back the existing bound effect before posting. Recover its ID from a unique confirmed match by author, decision marker and body if the write left no saved ID. Post an owed comment through `linear.sh comments create [ID] --body-file [FILE]` only when a successful read confirms its absence. Confirm the comment through § 7.5 before accepting.
 - If the live issue is still in Triage, apply the bound fields and Backlog in one update:
 
   ```bash
   .agents/skills/linear/scripts/linear.sh issues update [ID] --state "[BACKLOG_STATE]" --project "[PROJECT_ID]" --labels "[VALIDATED_FINAL_LABELS]" --priority [PRIORITY]
   ```
 
-  Omit `--project` for `project_needed`. If the issue is already in Backlog, first verify the saved fields and resume only the recorded Todo positioning if owed. If it is already in the intended Todo state, verify the saved effects without rewriting it. A mismatch after it left Triage waits for reconciliation. A failed or unread write remains pending through the heartbeat resume route.
+  Omit `--project` for `project_needed`. Add `--description-file [FILE]` only for a native Linear issue with a prepared description.
+- In the recorded Backlog or Todo state, a pre-upgrade row without an opening field can finish its missing opening effect after verifying the previously saved fields. Use the contract comment procedure above for a synced issue or `linear.sh issues update [ID] --description-file [FILE]` for an owed native description. For every replay, use § 7.5 to confirm the opening before any remaining Todo positioning. A mismatch in previously confirmed effects waits for reconciliation. A failed or unread write remains pending through the heartbeat resume route.
 - **Decline.** Check the kept item's live identity and state if this is a duplicate. Post the recorded reason using `linear.sh comments create [ID] --body-file [FILE]`. Use § 7.5's actor-aware read to confirm the reason comment's ID, author and unique decision marker before setting Canceled. On replay, complete the cancellation only if the reason comment is confirmed and the issue still stands in Triage. If Canceled already stands, verify both effects.
 - Apply § 7.5. Return the verified effects or name each outstanding operation. Never file a new issue or write the comparison set from a Triage disposition.
 
@@ -581,9 +609,9 @@ GitHub, per issue:
 gh issue view [N] --repo [OWNER/REPO] --json number,title,body,labels,state,url
 ```
 
-For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. For a decline, confirm Canceled and the bound reason comment.
+For Triage compare the live UUID, destination state, project, complete label set and priority against the bound acceptance. When Todo was owed, also confirm its saved sort order. Read the bound opening from its recorded destination, match both blocks to the saved text, and validate them with § 7.2's opening check. For a decline, confirm Canceled and the bound reason comment.
 
-Read Triage reason and Location comments with `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Verify the expected reason or Location. Report failed reads, missing actor provenance or mismatches in § 8 and keep the durable decision pending. Count only outcomes verified here.
+Read Triage reason and contract comments with `linear.sh comments bulk-list [ID] --format=safe`. In the list keyed by the requested issue, match the exact comment ID and decision marker. For an app write, match `bot_actor_id` to the bound credential's author ID. For a human write, require explicit null in `bot_actor_id` and match `user_id`. Verify the expected reason or contract body. For an opening in a comment, take the two quoted blocks after `Triage contract:` and before the Location or decision marker. Report failed reads, missing actor provenance or mismatches in § 8 and keep the durable decision pending. Count only outcomes verified here.
 
 ---
 
