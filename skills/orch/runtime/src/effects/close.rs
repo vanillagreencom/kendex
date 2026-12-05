@@ -1481,6 +1481,37 @@ impl Close<'_> {
             // verdict. A full close still removes the lane's retry route.
             self.read.settle(self.settings, refresh_primary)?;
         }
+        if matches!(delivery, Some(ops::Delivery::Pr { .. }))
+            && !matches!(
+                ground,
+                Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
+            )
+            && (landing.cycle.is_some()
+                || self
+                    .delivery_proof
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|proof| proof.at.is_some()))
+        {
+            let mut seen = std::collections::BTreeSet::new();
+            for carried in &self.lane.carried {
+                let item = carried.item.as_str();
+                if item == self.item()
+                    || tracker::tracker_of(carried.tracker.as_deref(), item) != "linear"
+                    || !seen.insert(item)
+                {
+                    continue;
+                }
+                let cause = match boxes::approved_checklist(self.settings, item) {
+                    Ok(Some(_)) => boxes::APPROVED_DELIVERY_RECORD_MISSING.to_owned(),
+                    Ok(None) => continue,
+                    Err(cause) => cause,
+                };
+                landing
+                    .notes
+                    .push(format!("boxes-unsettled item={item} cause={cause}"));
+            }
+        }
         landing.disposed = disposal
             .filter(|_| record || open)
             .map(|d| state::LandingDisposal {

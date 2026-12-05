@@ -252,7 +252,12 @@ pub fn record(
         Delivery::Pr { repo: None, .. } => lane.repo.clone(),
         Delivery::Commit { .. } => crate::repo::of_lane(lane.repo.as_deref(), &checkout).ok(),
     };
-    let state = item_state(settings, fleet, lane, pr_of(delivery));
+    let state = item_state(
+        settings,
+        fleet,
+        lane,
+        WorkflowSource::Retained(pr_of(delivery)),
+    );
     let (rounds, stages, mut notes) = match &state {
         Ok(Some(doc)) => (
             rounds_of(doc),
@@ -464,6 +469,19 @@ fn rounds_of(doc: &Map<String, Value>) -> Value {
 
 // --- the lane's state ---------------------------------------------------------
 
+enum WorkflowSource {
+    Live,
+    Retained(Option<u64>),
+}
+
+pub(crate) fn live_workflow_state(
+    settings: &Settings,
+    fleet: &Path,
+    lane: &Lane,
+) -> std::result::Result<Option<Map<String, Value>>, String> {
+    item_state(settings, fleet, lane, WorkflowSource::Live)
+}
+
 /// The lane's workflow state for the cycle: under its item key, then
 /// `pr-N` for the merged pull request; after the live state's removal, the
 /// copy the merge saved for that pull request alone
@@ -478,8 +496,12 @@ fn item_state(
     settings: &Settings,
     fleet: &Path,
     lane: &Lane,
-    pr: Option<u64>,
+    source: WorkflowSource,
 ) -> std::result::Result<Option<Map<String, Value>>, String> {
+    let pr = match source {
+        WorkflowSource::Live => None,
+        WorkflowSource::Retained(pr) => pr,
+    };
     let item = lane.item.as_str();
     let mut keys = vec![item.to_owned()];
     if let Some(pr) = pr {
@@ -521,6 +543,9 @@ fn item_state(
             // state in the clone, so the clone a pass read stands for it.
             Ok(None) => {
                 tried.push(format!("{root}/.git"));
+                if matches!(source, WorkflowSource::Live) {
+                    return Err(tried_line(item, &tried));
+                }
                 hosted::retained_clone(fleet, item).unwrap_or_else(|cause| {
                     tried.push(format!("{} cause={cause}", hosted::CLONE_ROW));
                     None
@@ -532,13 +557,15 @@ fn item_state(
             }
         };
         if let (Some(pr), Some(clone)) = (pr, clone) {
-            let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
+            let saved = saved_workflow_path(&clone, pr);
             tried.push(saved.display().to_string());
             if let Some(doc) = fetch(&saved) {
                 return Ok(Some(doc));
             }
         }
-        if let Some(doc) = kept_state(fleet, lane, pr, &mut tried) {
+        if matches!(source, WorkflowSource::Retained(_))
+            && let Some(doc) = kept_state(fleet, lane, pr, &mut tried)
+        {
             return Ok(Some(doc));
         }
         return Err(tried_line(item, &tried));
@@ -569,7 +596,7 @@ fn item_state(
             })
             .and_then(|common| PathBuf::from(common.trim()).parent().map(Path::to_path_buf))
             .unwrap_or_else(|| settings.roots.common.clone());
-        let saved = clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"));
+        let saved = saved_workflow_path(&clone, pr);
         tried.push(saved.display().to_string());
         if let Ok(text) = read_text(&saved)
             && let Some(doc) = parse(&text)
@@ -578,6 +605,21 @@ fn item_state(
         }
     }
     Err(tried_line(item, &tried))
+}
+
+fn saved_workflow_path(clone: &Path, pr: u64) -> PathBuf {
+    clone.join(format!("tmp/cycle-state/workflow-state-pr-{pr}.json"))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the same saved workflow record the cycle uses after close-out"
+)]
+pub(crate) fn saved_workflow_state(
+    clone: &Path,
+    pr: u64,
+) -> std::result::Result<Option<state::Snapshot>, String> {
+    state::load(&saved_workflow_path(clone, pr)).map_err(|error| error.to_string())
 }
 
 fn tried_line(item: &str, tried: &[String]) -> String {
@@ -1661,7 +1703,7 @@ pub fn stages(settings: &Settings, fleet: &Path, item: &str) -> Result<Vec<Strin
             .and_then(|v| v.get("pr"))
             .and_then(Value::as_u64)
     });
-    let doc = match item_state(settings, fleet, lane, pr) {
+    let doc = match item_state(settings, fleet, lane, WorkflowSource::Retained(pr)) {
         Ok(Some(doc)) => doc,
         Ok(None) | Err(_) => {
             return Err(refused(

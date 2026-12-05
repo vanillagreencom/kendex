@@ -2424,26 +2424,47 @@ fn merged(
     }
     // A Verifying item no live lane carries as its own has its landing in the
     // index the verification pass reads, with no line and no row: no lane
-    // waits on it. An item joined to a lane lands with that lane's pull
-    // request, which its record names.
+    // waits on it. A carrier's recorded PR is also a candidate for a joined item.
     let carried: BTreeSet<&str> = items.iter().map(|e| e.item.as_str()).collect();
-    let uncarried: Vec<Landing> = inputs
-        .verifying
-        .iter()
-        .filter(|v| !carried.contains(v.id.as_str()))
-        .map(|v| Landing {
-            item: &v.id,
-            floor: super::tracker::stamp_epoch(&v.created_at),
-            recorded: inputs
-                .lanes
-                .iter()
-                .rfind(|l| l.carries(&v.id))
-                .and_then(recorded),
-        })
-        .collect();
-    let landed = indexed_landings(gh, repos, &uncarried, closed, false)?;
+    let mut candidates = Vec::new();
+    for item in inputs.verifying {
+        let floor = super::tracker::stamp_epoch(&item.created_at);
+        let lane_item = carried.contains(item.id.as_str());
+        let delivery = inputs
+            .lanes
+            .iter()
+            .rfind(|lane| lane.carries(&item.id))
+            .and_then(recorded);
+        // Only approved mirrors need both the named candidate and the history.
+        // Verification reports an unread approval before looking at candidates.
+        if (lane_item || delivery.is_some())
+            && crate::ops::boxes::approved_checklist(inputs.settings, &item.id)
+                .is_ok_and(|scope| scope.is_some())
+        {
+            candidates.push(Landing {
+                item: &item.id,
+                floor,
+                recorded: None,
+            });
+        }
+        if !lane_item {
+            candidates.push(Landing {
+                item: &item.id,
+                floor,
+                recorded: delivery,
+            });
+        }
+    }
+    let landed = indexed_landings(gh, repos, &candidates, closed, false)?;
     landed.note_failures(produced);
-    inventory.merged.extend(landed.hits);
+    for (item, hits) in landed.hits {
+        let keys = inventory.merged.entry(item).or_default();
+        for hit in hits {
+            if !keys.contains(&hit) {
+                keys.push(hit);
+            }
+        }
+    }
     inventory.merge_unread.extend(landed.unread.into_keys());
     // The rows pruned to the items carried and the refresh row.
     for identity in baseline.identities(MERGED_ROW) {
@@ -4030,6 +4051,185 @@ mod tests {
                 sha: "0123456789abcdef0123456789abcdef01234567".into(),
             },
             user: Nullable::Null,
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "writes the test fleet snapshot")]
+    fn the_watch_keeps_shared_mirror_boxes_open_with_one_or_several_merges() {
+        use crate::watch::{tracker, verifying};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.into(),
+                common: root.into(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.into()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let fleet = state::item_path(root, state::FLEET_KEY);
+        let item = "KEN-2";
+        let repo = "owner/repo";
+        let lanes = json!([{"item":"KEN-1", "status":"done", "repo":repo,
+            "carried":[{"item":item,"at":"2026-09-01T00:00:00Z"}],
+            "cycle":{"repo":repo,"pr":1}}]);
+        std::fs::write(
+            &fleet,
+            json!({"lanes":lanes,"triage_decisions":{
+                item: {"phase":"verified", "uuid":"uuid-2", "launch":{
+                    "kind":"approved","ask":"ask","answer":"answer","body":"## Done when",
+                    "repo":repo,"number":4,
+                    "verification":{"actor":"app","kind":"bot","digest":"a".repeat(64)}
+                }}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let lanes: Vec<Lane> = serde_json::from_value(lanes).unwrap();
+        let entries = [VerifyingItem {
+            id: item.to_owned(),
+            created_at: "2026-09-01T00:00:00Z".into(),
+            description: "## Done when\n\n- [ ] Post-merge check".into(),
+            priority: "-".into(),
+            container: false,
+            blocked_by_open: vec![],
+        }];
+        let repos = [repo.to_owned()];
+        let now = clock::epoch_secs("2026-10-03T00:00:00Z").unwrap();
+        let cli = root.join("gh-unexpected");
+        let shared = Shared::default();
+        let context = Context {
+            fleet: fleet.clone(),
+            settings: settings.clone(),
+            locking: Locking::FLOCK,
+            env: Env {
+                now_secs: now,
+                now_nanos: 0,
+                nonce: 1,
+                owner: None,
+            },
+            since: None,
+            since_iso: None,
+            repos: repos.to_vec(),
+            gh: cli.clone(),
+            pr_watch: root.join("pr-watch-unexpected"),
+            shared: shared.clone(),
+        };
+        let inputs = Inputs {
+            repos: &repos,
+            settings: &settings,
+            lanes: &lanes,
+            terminal: &BTreeMap::new(),
+            verifying: &entries,
+            since: None,
+            now,
+        };
+        let mut baseline = Baseline::default();
+        baseline.apply(Change::Set {
+            kind: verifying::DEADLINE_ROW.into(),
+            identity: item.into(),
+            value: "box=1".into(),
+        });
+        let tick = Tick {
+            duty: crate::schedule::Duty::Verification,
+            now: Instant::now(),
+            wall: now,
+            baseline: &baseline,
+            clock: &clock::SystemClock,
+        };
+        let verifying = verifying::Context {
+            settings: settings.clone(),
+            gh: cli.clone(),
+            shared: shared.clone(),
+            lines: verifying::Lines::default(),
+        };
+        let mut watch = verifying::body(verifying::Context {
+            settings: settings.clone(),
+            gh: cli.clone(),
+            shared: shared.clone(),
+            lines: verifying.lines.clone(),
+        });
+        for (competing, reason) in [
+            (None, crate::ops::boxes::APPROVED_DELIVERY_RECORD_MISSING),
+            (
+                Some(pull(2, "feature", Some("owner"), "fix(KEN-2): Later", "")),
+                "approved-delivery-candidates-ambiguous",
+            ),
+            (
+                Some(pull(2, "ken-2", Some("owner"), "Later", "")),
+                "approved-delivery-candidates-ambiguous",
+            ),
+            (
+                Some(pull(2, "feature", Some("owner"), "Later", "Closes KEN-2")),
+                "approved-delivery-candidates-ambiguous",
+            ),
+        ] {
+            let two = competing.is_some();
+            let competing = competing.map(|mut pull| {
+                pull.merged_at = Nullable::Present("2026-10-02T00:00:00Z".into());
+                pull
+            });
+            let mut pages = ClosedPages {
+                pages: 1,
+                complete: true,
+                ..ClosedPages::default()
+            };
+            for pull in
+                std::iter::once(pull(1, "ken-1", Some("owner"), "Carrier", "")).chain(competing)
+            {
+                pages.remember(ClosedPull {
+                    updated_at: None,
+                    created_at: None,
+                    pull,
+                });
+            }
+            let mut lookup = Read {
+                closed: ClosedPulls(BTreeMap::from([(repo.to_owned(), pages)])),
+                ..Read::default()
+            };
+            merged(
+                &handle(&cli),
+                &inputs,
+                &repos,
+                &baseline,
+                &mut lookup,
+                &context,
+            )
+            .unwrap();
+            let keys = lookup.inventory.merged.get(item).unwrap();
+            assert!(keys.contains(&format!("{repo}#1")));
+            assert_eq!(keys.contains(&format!("{repo}#2")), two);
+            let judged = verifying::judge_item(
+                &verifying,
+                &entries[0],
+                None,
+                Some(keys),
+                now,
+                &mut BTreeMap::new(),
+            )
+            .unwrap();
+            assert!(
+                matches!(judged, verifying::Item::ApprovedDeliveryUnread { cause } if cause == reason)
+            );
+            {
+                let mut slot = shared.lock().unwrap();
+                slot.tracker = Some(tracker::TrackerInventory {
+                    verifying: entries.to_vec(),
+                    ..tracker::TrackerInventory::default()
+                });
+                slot.github = Some(lookup.inventory);
+            }
+            let produced = watch(&tick).unwrap();
+            assert!(produced.events.is_empty());
+            assert!(produced.changes.is_empty());
+            assert!(verifying.lines.lock().unwrap().is_empty());
         }
     }
 

@@ -1126,6 +1126,14 @@ enum StateOp {
         #[arg(long)]
         item: String,
     },
+    /// Read an approved mirror's exact merged pull request before using its evidence.
+    ApprovedPrProof {
+        #[arg(long)]
+        item: String,
+        /// The selected pull request, as OWNER/REPO#NUMBER.
+        #[arg(long)]
+        merged: String,
+    },
     /// A read-only snapshot with the file's version and revision.
     Inspect {
         #[command(flatten)]
@@ -3504,6 +3512,15 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 },
             )?;
             Ok(serde_json::json!({"item": item, "approval": scope}))
+        }
+        StateOp::ApprovedPrProof { item, merged } => {
+            let delivery = watch::github::parse_close_out_delivery(&merged)?;
+            orch_runtime::ops::boxes::approved_pr_proof(
+                &settings,
+                Path::new("gh"),
+                &item,
+                &delivery,
+            )
         }
         StateOp::Inspect {
             target,

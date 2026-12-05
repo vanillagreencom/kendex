@@ -651,6 +651,97 @@ fn rest_pull(number: u64, at: &str, oid: &str) -> Value {
         "author_association":"NONE", "head":{"sha":"0000000000000000000000000000000000000000", "ref":"bundle", "repo":{"full_name":"owner/repo", "owner":{"login":"owner", "type":"User"}}}, "base":{"ref":"main","sha":"0123456789abcdef0123456789abcdef01234567"}, "user":null})
 }
 
+#[test]
+fn a_shared_mirror_proof_refusal_keeps_the_scheduled_team_report() {
+    let world = World::new(vec![
+        release_item("T-1"),
+        release_item("T-2"),
+        release_item("T-3"),
+    ]);
+    world.checkout();
+    let root = world.dir.path();
+    let fleet = orch_runtime::state::item_path(&root.join("state"), orch_runtime::state::FLEET_KEY);
+    fs::create_dir_all(fleet.parent().unwrap()).unwrap();
+    fs::write(
+        &fleet,
+        json!({
+            "lanes": [{"item":"T-2", "tracker":"linear", "repo":"owner/repo", "status":"running",
+                "carried":[{"item":"T-1", "tracker":"linear", "repo":"owner/repo", "at":"2026-10-01T00:00:00Z"}]}],
+            "triage_decisions": {"T-1": {"phase":"verified", "uuid":"uuid-T-1", "launch":{
+                "kind":"approved", "ask":"ask", "answer":"answer", "body":"Approved checklist",
+                "repo":"owner/repo", "number":31,
+                "verification":{"actor":"fleet-app", "kind":"bot", "digest":"a".repeat(64)}
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut carrier = rest_pull(8, "2026-10-02T00:00:00Z", OID);
+    carrier["body"] =
+        json!("## Completed Issues\n- Closes T-2 - carrier\n  - Closes T-1 - mirror\n");
+    let standalone = rest_pull(3, "2026-10-02T00:00:00Z", OID);
+    for (name, reply) in [
+        ("closed-1.json", json!([carrier, standalone])),
+        ("pull-8.json", carrier),
+        ("pull-3.json", standalone),
+    ] {
+        fs::write(root.join(name), reply.to_string()).unwrap();
+    }
+    let gh = root.join("gh");
+    support::write_executable(
+        &gh,
+        "#!/bin/sh\ncase \"$2\" in\n  *'/pulls?state=closed&'*) file=closed-1.json ;;
+  */pulls/[0-9]*) file=pull-${2##*/}.json ;;\n  */releases\\?*) printf '[]\\n'; exit 0 ;;\n  *) exit 1 ;;\nesac\ncat \"${0%/*}/$file\"\n",
+    );
+    let original_fleet = fs::read(&fleet).unwrap();
+    let out = support::isolated()
+        .current_dir(root)
+        .env("OVERSEE_WATCH_TRACKER", root.join("linear"))
+        .env("RECONCILE_GH_CLI", &gh)
+        .args(["--state-dir", "state", "reconcile-items"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let report = &report["result"];
+    assert_eq!(report["counts"]["items"], 3, "{report}");
+    assert!(
+        report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| {
+                finding["issue"] == "T-1"
+                    && finding["kind"] == "verifying-merge-unread"
+                    && finding["detail"]["cause"] == "approved-delivery-record-missing"
+            }),
+        "{report}"
+    );
+    let lines = report["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 2, "{report}");
+    for id in ["T-2", "T-3"] {
+        assert!(
+            lines.iter().any(|line| line
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("verifying {id} "))),
+            "{report}"
+        );
+    }
+    assert_eq!(fs::read(&fleet).unwrap(), original_fleet);
+    let linear = fs::read_to_string(root.join("linear.log")).unwrap();
+    assert!(
+        !linear
+            .lines()
+            .any(|line| line.starts_with("issues complete") || line.starts_with("comments create")),
+        "{linear}"
+    );
+}
+
 fn release(tag: &str, at: &str) -> Value {
     json!({"tag_name":tag, "published_at":at, "draft":false})
 }

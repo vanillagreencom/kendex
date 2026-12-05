@@ -388,6 +388,13 @@ pub fn run(
                         &[("issue", &item.id), ("cause", &cause)],
                     ));
                 }
+                Item::ApprovedDeliveryUnread { cause } => {
+                    let key = "verifying-merge-unread";
+                    if let Some(failed) = searched.and_then(|s| s.as_ref().err()) {
+                        return Err(refused(key, &[("issue", &item.id), ("cause", failed)]));
+                    }
+                    report.note(key, item, json!({"cause":cause}));
+                }
                 Item::Unread { key, cause } => {
                     // A read that failed has its cause; a merge no read
                     // found has none and is a finding.

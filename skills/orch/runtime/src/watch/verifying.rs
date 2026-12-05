@@ -688,6 +688,26 @@ struct Merge {
     oids: BTreeMap<String, Option<String>>,
 }
 
+fn read_merge(
+    gh: &Path,
+    repo: &str,
+    number: &str,
+    read: &mut BTreeMap<String, Value>,
+) -> std::result::Result<Pull, String> {
+    let path = format!("repos/{repo}/pulls/{number}");
+    let value = gh_json(gh, &path, read)?;
+    serde_json::from_value(value).map_err(|e| format!("{path}: {e}"))
+}
+
+fn merge_oid(pull: &Pull) -> Option<String> {
+    match &pull.merge_commit_sha {
+        Nullable::Present(oid) if oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(oid.clone())
+        }
+        Nullable::Present(_) | Nullable::Absent | Nullable::Null => None,
+    }
+}
+
 /// The merge an item's boxes count from: the latest
 /// `merged_at` among the merged index's keys for it, and the merge commit
 /// of each repository's latest merge. `None` where the index names no key:
@@ -705,8 +725,7 @@ fn merge_of(
             return Err(format!("merged key {key}: no number"));
         };
         let path = format!("repos/{repo}/pulls/{number}");
-        let value = gh_json(gh, &path, read)?;
-        let pull: Pull = serde_json::from_value(value).map_err(|e| format!("{path}: {e}"))?;
+        let pull = read_merge(gh, repo, number, read)?;
         let at = match &pull.merged_at {
             Nullable::Present(stamp) => {
                 clock::epoch_secs(stamp).ok_or_else(|| format!("{path}: merged_at {stamp}"))?
@@ -717,15 +736,7 @@ fn merge_of(
         if latest.get(&repo).is_some_and(|(stored, _)| *stored >= at) {
             continue;
         }
-        let oid = match &pull.merge_commit_sha {
-            Nullable::Present(oid)
-                if oid.len() == 40 && oid.bytes().all(|b| b.is_ascii_hexdigit()) =>
-            {
-                Some(oid.clone())
-            }
-            Nullable::Present(_) | Nullable::Absent | Nullable::Null => None,
-        };
-        latest.insert(repo, (at, oid));
+        latest.insert(repo, (at, merge_oid(&pull)));
     }
     let at = latest.values().map(|(at, _)| *at).max();
     let oids = latest
@@ -1095,6 +1106,8 @@ pub(super) enum Item {
     },
     /// Unread this pass: the prior row stands.
     Unread { key: &'static str, cause: String },
+    /// An approved mirror's delivery lacks proof. Other items can still be read.
+    ApprovedDeliveryUnread { cause: String },
     /// Invalid: no row, the pass goes on; `evidence` is the parser's reply.
     Invalid { evidence: String },
     /// The parser gave no checklist (it failed, or its reply did not
@@ -1147,7 +1160,7 @@ pub(super) fn judge_item(
         ctx,
         item,
         issue_repo,
-        MergeEvidence::Read(merged_keys.unwrap_or_default()),
+        merged_keys.map_or(MergeEvidence::Unread, MergeEvidence::Read),
         now,
         read,
     )
@@ -1158,6 +1171,39 @@ enum MergeEvidence<'a> {
     Unread,
 }
 
+fn approved_merge(
+    ctx: &Context,
+    item: &str,
+    scope: &boxes::ApprovedChecklist,
+    evidence: &MergeEvidence<'_>,
+    read: &mut BTreeMap<String, Value>,
+) -> std::result::Result<Merge, boxes::DeliveryError> {
+    use boxes::DeliveryError::{Refused, Unread};
+    let MergeEvidence::Read(keys) = evidence else {
+        return Err(Unread("latest merge history is incomplete".into()));
+    };
+    if keys.len() > 1 {
+        return Err(Refused("approved-delivery-candidates-ambiguous"));
+    }
+    let landing = scope.landing(&ctx.settings, item)?;
+    let [key] = keys else {
+        return Err(Refused("approved-delivery-merge-unread"));
+    };
+    let delivery =
+        github::parse_close_out_delivery(key).map_err(|error| Unread(error.to_string()))?;
+    scope.check_repo(&delivery.repo).map_err(Refused)?;
+    let pull =
+        read_merge(&ctx.gh, &delivery.repo, &delivery.pr.to_string(), read).map_err(Unread)?;
+    let merged_at = landing
+        .confirm_merge(&delivery.repo, delivery.pr, &pull)
+        .map_err(Refused)?;
+    let at = clock::epoch_secs(merged_at).ok_or(Refused("approved-delivery-merge-unread"))?;
+    Ok(Merge {
+        at,
+        oids: BTreeMap::from([(delivery.repo, merge_oid(&pull))]),
+    })
+}
+
 fn judge_with_merge(
     ctx: &Context,
     item: &VerifyingItem,
@@ -1166,17 +1212,38 @@ fn judge_with_merge(
     now: u64,
     read: &mut BTreeMap<String, Value>,
 ) -> Result<Item> {
-    let approved = if issue_repo.is_none() {
-        match boxes::approved_checklist(&ctx.settings, &item.id).and_then(|approval| {
-            approval
-                .map(|scope| scope.description(&ctx.settings, &item.id))
-                .transpose()
-        }) {
+    let approval = if issue_repo.is_none() {
+        match boxes::approved_checklist(&ctx.settings, &item.id) {
             Ok(approved) => approved,
             Err(cause) => return Ok(Item::Unparsed { cause }),
         }
     } else {
         None
+    };
+    let approved_merge = if let Some(scope) = &approval {
+        match approved_merge(ctx, &item.id, scope, &merge, read) {
+            Ok(merged) => Some(merged),
+            Err(boxes::DeliveryError::Refused(cause)) => {
+                return Ok(Item::ApprovedDeliveryUnread {
+                    cause: cause.into(),
+                });
+            }
+            Err(boxes::DeliveryError::Unread(cause)) => {
+                return Ok(Item::Unread {
+                    key: "verifying-merge-unread",
+                    cause,
+                });
+            }
+        }
+    } else {
+        None
+    };
+    let approved = match approval
+        .map(|scope| scope.description(&ctx.settings, &item.id))
+        .transpose()
+    {
+        Ok(approved) => approved,
+        Err(cause) => return Ok(Item::Unparsed { cause }),
     };
     let description = approved.as_deref().unwrap_or(&item.description);
     let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
@@ -1192,7 +1259,9 @@ fn judge_with_merge(
     let reads_releases = |b: &Judged| {
         github_locator(&b.where_).is_some_and(|(_, rest)| rest.as_slice() == ["releases"])
     };
-    let merged = if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
+    let merged = if approved_merge.is_some() {
+        approved_merge
+    } else if boxes.iter().any(|b| b.needs_merge() || reads_releases(b)) {
         let MergeEvidence::Read(keys) = merge else {
             return Ok(Item::Unread {
                 key: "verifying-merge-unread",
@@ -1744,6 +1813,16 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 let words = format!("{key} issue={} {cause}", item.id);
                 say_invalid(&item.id, words.trim_end());
                 // An unread item cannot clear a previously reported deadline.
+                if prior.is_some() {
+                    held.insert(item.id.clone());
+                }
+            }
+            Item::ApprovedDeliveryUnread { cause } => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "verifying-merge-unread issue={} cause={cause}",
+                    item.id
+                );
                 if prior.is_some() {
                     held.insert(item.id.clone());
                 }

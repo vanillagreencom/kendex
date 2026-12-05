@@ -460,13 +460,23 @@ Use `-C` and absolute paths, never `cd &&` chains.
    [MAIN_REPO_ROOT]/.agents/skills/linear/scripts/linear.sh issues get [ISSUE]
    ```
 
+   For each approved mirror this step would complete from a pull request, bind `[PROOF_ITEM]` to that item's ID. Run the runtime's proof check on the fleet host before selecting its evidence. For a static SSH request, the controller runs the check and uses its result before the tracker write.
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime state approved-pr-proof --item [PROOF_ITEM] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
+   ```
+
+   - On refusal, record `boxes-unsettled` with the item and cause in § 6. Treat `result.approved` `false` for a known approval as `approved-triage-checklist-unread`. Leave the item's boxes and tracker state as read. Continue with the other items.
+   - Where `result.approved` is `true`, use `result.merged_at` as `[MERGED_AT]` and `result.body` as the proof body. The check has verified the approval marker on that body. Skip both GitHub reads below for that item.
+   For an ordinary pull-request delivery, read the merge time and proof body below. A direct delivery takes its time and approval binding from the [direct delivery receipt and proof](base-publication.md).
+
    ```bash
    env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json mergedAt --jq .mergedAt
    ```
 
    That live UTC timestamp is `[MERGED_AT]`. An absent or unreadable timestamp is a tracker-completion failure.
 
-   On a pull-request delivery, read the PR body:
+   On an ordinary pull-request delivery, read the PR body:
 
    ```bash
    env -u GH_REPO -u GITHUB_REPOSITORY gh pr view [PR_NUMBER] --json body --jq .body
@@ -475,7 +485,6 @@ Use `-C` and absolute paths, never `cd &&` chains.
    Write `[EVIDENCE_FILE]` under the checkout's `tmp/`: one `N: text` line per selected box, the text citing the recorded proof.
 
    - On a pull-request delivery, take `[MET_BOXES]` and those lines from the body's `## Done-when evidence` section.
-   - For an approved mirror, require exactly one matching `Approved Triage checklist:` line from the PR body before using its numbers. Compare the UUID, ask, answer and digest to the current approval file. A direct delivery verifies the same binding on the proof it read against the published head. Keep mismatched proof unresolved.
    - A direct delivery ([base-publication.md](base-publication.md)) creates no pull request and reads no body.
    - Include an already-ticked box whose Evidence line needs adding, from the attached evidence file that holds its proof.
    - Select `[MET_BOXES]` under the acceptance rule. Write `all` only where that rule accepts every box. Otherwise list the box numbers in section order from 1, comma-separated.
