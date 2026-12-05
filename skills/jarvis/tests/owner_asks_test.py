@@ -2005,14 +2005,14 @@ sys.exit(result.returncode)
     def test_presented_delivery_names_the_unreachable_mailbox_step(self):
         origin, _, notice = self.owner_presentation(stable=True)
         self.queue_notice_reply(notice, 2)
+        # The home watch tries the missing root while it remains registered.
         origin.rename(self.root / "unregistered")
-        self.register(self.registry, self.home)
 
         result, deliveries = self.run_cli("deliver")
 
         self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
-                         (1, [], [{"id": notice, "cause": "The original owner mailbox could not be uniquely located.",
-                                   "step": "locate-mailbox"}]), result.stderr)
+                         (1, [], [{"id": notice, "cause": "The required mailbox/lane-mail evidence at local could not be read.",
+                                   "step": "read-mailboxes"}]), result.stderr)
 
     def test_presented_reply_recovers_from_an_obsolete_saved_checkout(self):
         stale, stale_ask, stale_notice = self.owner_presentation(stable=True)
