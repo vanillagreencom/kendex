@@ -61,7 +61,7 @@ An `activate` or `complete` that answers with a quota refusal is held:
 
 1. Keep the held command and its `--summary-file` or body file under `tmp/`. The held command is:
    - After `complete` reports structured `error: supersession-incomplete`: run `retry.action` with `retry.options`. Stdout preserves the successful transition and stderr gives `already_done: true` with `retry.resource`, `retry.action`, `retry.issue`, and `retry.options`. The retry reads the completed checklist from the issue. It needs only `--retry-supersession` and can run after the evidence file is removed.
-   - After a `complete` whose stderr says the state transition `failed after the summary comment was posted`: the `issues complete` rerun that line names, without summary flags and keeping any `--done-when-met`. The summary is already posted, so rerunning with summary flags would post it twice.
+   - If `complete` stderr says the state transition `failed after the summary comment was posted`, use the `issues complete` rerun it prints. Keep any `--done-when-met` and omit summary flags.
    - Otherwise: the original command.
 2. For `quota.status:"future"`, wait until `quota.reset` through the job runner.
 3. After that wait, or at once for an `elapsed` deadline, run the held command once more.

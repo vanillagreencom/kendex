@@ -30,7 +30,7 @@ Requires Bash 4.0 or newer, curl and jq.
 
 After both settings are in place, run the installed `scripts/linear.sh auth-check --strict`.
 
-The [settings example](kendex.settings.toml.example) lists the credential keys, the committed settings and their defaults. Configure renamed states and labels under [Workflow roles](SKILL.md#workflow-roles). Use [Request journal](references/request-journal.md) to choose a carrying issue.
+See the [settings example](kendex.settings.toml.example) for credential keys, committed settings and defaults. [Workflow roles](SKILL.md#workflow-roles) covers renamed states and labels. [Request journal](references/request-journal.md) explains how to choose a carrying issue.
 
 Credential selection and precedence, expiry and attribution: [references/authentication.md](references/authentication.md).
 

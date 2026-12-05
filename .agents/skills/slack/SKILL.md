@@ -61,15 +61,15 @@ What each verb does, every setting, and every keyed line: `slack --help`.
 - `slack post` text without `--file`, and the relay's ask, notice and answer posts, go out as standard Markdown, which Slack renders: `**bold**`, lists, headings, links and code blocks.
 - Slack takes at most 12,000 characters of standard Markdown.
   - `slack post` refuses a final linked body past that cap as `text-too-long`. Send the long part as a file.
-  - The relay checks the full question, options or required evidence, draft and deadline before it sends. If the text exceeds the cap, it can post a short question and the confirmed ask issue link. Otherwise, shorten the question or link the detail in a file, issue or report.
+  - Before sending, the relay checks the question, options or required evidence, draft and deadline against the cap. It can shorten an oversized ask with a confirmed ask issue link. Otherwise, shorten the question or link to the detail in a file, issue or report.
 - A file's comment, the text beside `--file` or a notice's `--attach`, is written in standard Markdown like any post. It is outside the 12,000-character cap, and Slack's own message limits still bound it.
 - Repeat `post --file` for related files in one share with one comment. An input or upload failure shares no partial group.
 
 ## Owner asks
 
-The relay presents each admitted ask in a Slack thread. The owner can answer there. A notice that references the bound ask follows it there, including a request to explain a bare close in Linear. A mailbox resolution closes the question. A delegated replacement can continue in the same thread, and the relay routes a reply to the latest question posted before it. [Journal parent pointers](schemas/journal.md#parent-pointers)
+The owner answers an admitted ask in its Slack thread. Notices that reference a bound ask post there, including requests to explain a bare Linear close. A mailbox resolution closes the question. A delegated replacement can reuse the thread. Replies reach the latest question posted before them. [Journal parent pointers](schemas/journal.md#parent-pointers)
 
-The native `/asks` and App Home commands can both use Jarvis's `owner-asks render`. The renderer reads active and set-aside questions at one revision. App Home reads again on open. A reply to `/asks` is a snapshot.
+[Set up `/asks` and App Home](README.md#slash-commands-and-the-home-tab) to use Jarvis's `owner-asks render`. App Home reads on open. A `/asks` reply is a snapshot.
 
 ## Doctor row
 

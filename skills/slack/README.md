@@ -109,7 +109,7 @@ Only `SLACK_OWNERS` steer. Anyone in the channel can read what the overseer post
 
 An :eyes: reaction means delivered; :white_check_mark: means read. These marks post no text. Refused marks retry on the next poll. Owner text reaches the overseer as plain text: Slack links, mentions, channel names and dates expand; emoji stay `:name:`.
 
-Slack asks include an @mention and the full question, with any choices, recommendation and draft, when the message fits Slack's limit. Each ask states what happens at its deadline if one is set. If the question also posts to a work item, Slack links to that item and opens a short thread when the full question exceeds the limit.
+When an ask fits Slack’s limit, the relay posts the full question with an @mention and any choices, recommendation and draft. It includes the ask issue link when available and states what happens at any deadline. With a confirmed ask issue, an oversized ask can open a short thread with the link.
 
 The overseer records its ruling and closes the question. A reserved question waits for your decision; no option stands by default. [Owner asks](../orch/references/communication-modes.md#owner-asks) defines question closure and deadline handling.
 
@@ -127,7 +127,7 @@ Repeat `--file` on one `slack post` to share related files with one comment: `sl
 
 ## Slash commands and the Home tab
 
-The Socket Mode relay handles these optional commands and App Home for `SLACK_OWNERS`. An empty command setting leaves that command off. An empty `SLACK_HOME_COMMAND` leaves Home off.
+In Socket Mode, `SLACK_OWNERS` can use these commands and App Home. An empty setting disables its command or view.
 
 - `/lanes` shows `SLACK_STATUS_COMMAND` output and `/asks` shows `SLACK_ASKS_COMMAND` output. Only the owner who typed the command sees the reply. Neither writes a mailbox nor takes an agent turn.
 - `/report` requests a report from the overseer at `SLACK_REPORT_ROOT`, which must be one of the served checkouts. Its reply names the checkout and request id. With no recorded overseer, it writes nothing.
@@ -147,15 +147,15 @@ Register `/lanes` for status output; Slack reserves `/status` ([Retired names](s
 
 A `/report` answer reaches the channel even during a Jarvis session hold; [The Jarvis session hold](schemas/journal.md#the-jarvis-session-hold) gives how other report notices are held.
 
-To show Jarvis's owner asks in Socket Mode, set `SLACK_ASKS_COMMAND` and `SLACK_HOME_COMMAND` to the same absolute command line:
+To show Jarvis’s owner asks, set `SLACK_ASKS_COMMAND` and `SLACK_HOME_COMMAND` to the same absolute command line.
 
 ```text
 /path/to/.agents/skills/jarvis/scripts/jarvis-session owner-asks render --home /path/to/jarvis-home
 ```
 
-Both views show the active and set-aside counts, reading time, and conversation links with status for the requested reply. A partial reading shows unread destinations and their causes beside the available questions. Each view counts whole rows it had to omit. A cut in `/asks` points to App Home, which can show more rows.
+Both views read active and set-aside asks at one revision. They show counts, reading time, conversation links and reply status. Partial results list unread destinations with their causes. Both views count omitted rows. If `/asks` omits rows, it points to App Home, which can show more.
 
-On exit status 1, both views accept a complete JSON response with `v: 1`, `kind: "unavailable"` and a string `cause`. The relay screens the captured output and the rendered cause for secrets before displaying the cause. The relay also accepts the framed cause returned by older Jarvis installs.
+On exit 1, both views accept complete JSON with `v: 1`, `kind: "unavailable"` and a nonempty string `cause`. On exit 0, they also accept the framed cause from older Jarvis installs. The relay checks captured output and the rendered cause for secrets before display.
 
 ## Credential boundary
 

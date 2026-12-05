@@ -31,7 +31,7 @@ What one checkout keeps under `tmp/slack/`. The journal holds identifiers and bo
 
 - Repeat setup and owner changes retain `bound_at`. Only a journal reset starts a new time.
 - A relay whose `SLACK_OWNERS` differs from `owners` re-resolves the ids and rewrites the binding before it delivers anything more.
-- `listen --presentation-threads` gives Jarvis presentation outcomes. A confirmed presentation in the configured channel has a stamp, presenter and Slack permalink keyed by envelope id. Jarvis matches the stamp and presenter to its mailbox receipt before using the link. The optional top-level `skipped` list names presentations the relay definitely skipped before posting. Without a confirmed entry or a skip, the read supplies no outcome for that presentation. A binding or journal read failure returns a keyed refusal.
+- `listen --presentation-threads` returns each confirmed presentation in the configured channel by envelope id, with its stamp, presenter and Slack permalink. Jarvis matches the stamp and presenter to its mailbox receipt before using the link. The optional top-level `skipped` list records definite skips before posting. If an envelope appears in neither, the read supplies no outcome for it. Binding or journal read failures return a keyed refusal.
 - Direct asks use presentation receipts when the bound mailbox's installed compactor retains them. An older compactor keeps the pre-presentation direct Slack route until the mailbox package is upgraded.
 - Delegated presentation is on hold. Previously posted notices can still be confirmed and their replies delivered.
 - An established presentation keeps its original binding through a cleanup-check failure, including when Slack deletes its root and the overdue reminder replaces it. A bound reply advances its journal delivery and Slack read mark only after its mailbox accepts it.
@@ -176,8 +176,8 @@ Every line carries `t`, its kind. The relay replays the file at start; a line of
 **`out`, `state` = `refused`**
 
 - `reason` is the refusal key: `secret-value`, `file-unreadable`, `text-too-long`, `text-not-literal` or `continuation-changed`.
-- `overdue-history-unknown` suppresses a historical reminder when the mailbox confirms the ask's thread but the journal has lost its posting history. The relay omits this deliberate suppression from its failed-post status.
-- `presentation-closed-before-post` records a closed presentation after the retained journal's start floor with no post in flight or recorded. A presentation at or before the floor stays pending without confirmation of its post. The relay returns definite skips to Jarvis through `--presentation-threads` and omits them from failed-post status.
+- `overdue-history-unknown` suppresses a historical reminder when the mailbox confirms the ask's thread but the journal has lost its posting history. Failed-post status omits this suppression.
+- `presentation-closed-before-post` records a closed presentation after the retained journal's start floor with no post in flight or recorded. A presentation at or before the floor stays pending without confirmation of its post. Failed-post status omits definite skips.
 
 **`resolved`**
 
@@ -349,7 +349,7 @@ A notice that answers the `/report` request with `lane-mail notice --ref` reache
 
 ## Reconnects and history
 
-Socket Mode reconnects after a dropped connection. `SLACK_THREAD_DAYS` bounds reconnect history; live replies have no thread-age limit. Queue mode receives messages from a hosted receiver and reads no channel history. The hosted receiver owns retries. A first run starts after the last line in the mailbox, so it does not replay old posts. Open questions within the history limit still post.
+Socket Mode reconnects after a dropped connection. `SLACK_THREAD_DAYS` bounds reconnect history; live replies have no thread-age limit. Queue mode receives messages from a hosted receiver and reads no channel history. The hosted receiver owns retries. First-run mailbox replay uses the `start` floor under [Journal lines](#journal-lines). Open questions within the history limit still post.
 
 ## Lost responses
 
