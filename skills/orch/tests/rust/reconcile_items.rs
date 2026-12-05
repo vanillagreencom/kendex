@@ -1604,18 +1604,26 @@ esac
         } else {
             json!([standalone])
         };
-        fs::write(&fleet, doc.to_string()).unwrap();
-        let result = close("KEN-2", 1);
-        assert_eq!(
-            fs::read_to_string(&writes).unwrap(),
-            written,
-            "{membership:?}"
-        );
-        assert!(matches!(
-            result,
-            Completion::Unsettled { note, may_have_written: false, .. }
-                if note.split_whitespace().any(|word| word == "cause=approved-shared-pr-manual-completion")
-        ));
+        for later in [false, true] {
+            if later {
+                // Read-only admission leaves this singleton outside the carrier.
+                doc["lanes"].as_array_mut().unwrap().push(json!({
+                    "item": "KEN-2", "status": "running", "read_only": true
+                }));
+            }
+            fs::write(&fleet, doc.to_string()).unwrap();
+            let result = close("KEN-2", 1);
+            assert_eq!(
+                fs::read_to_string(&writes).unwrap(),
+                written,
+                "{membership:?}, later read-only lane: {later}, {result:?}"
+            );
+            assert!(matches!(
+                result,
+                Completion::Unsettled { note, may_have_written: false, .. }
+                    if note.split_whitespace().any(|word| word == "cause=approved-shared-pr-manual-completion")
+            ));
+        }
     }
 }
 
@@ -1740,8 +1748,12 @@ esac
 
 #[test]
 fn team_reconciliation_keeps_ordinary_results_around_a_shared_mirror() {
-    use agent_runtime::clock;
-    use orch_runtime::state;
+    use agent_runtime::clock::{self, Clock, SystemClock};
+    use orch_runtime::schedule::Duty;
+    use orch_runtime::watch::tracker::{Latest, TrackerInventory, VerifyingItem};
+    use orch_runtime::watch::{Baseline, Tick, github, verifying};
+    use orch_runtime::{state, watch};
+    use std::sync::{Arc, Mutex};
     use support::write_executable;
 
     if !support::isolated_row("team_reconciliation_keeps_ordinary_results_around_a_shared_mirror") {
@@ -1780,7 +1792,10 @@ case "$1 $2" in
   'issues list') cat "${0%/*}/issues" ;;
   'workflow-roles ') printf '%s\n' '{"states":{"active":"In Progress","review":"In Review","verifying":"Verifying","canceled":"Canceled"},"labels":{"blocked":"blocked"}}' ;;
   'issues get') printf '%s\n' '{"description":"## Done when\n- [ ] Post-merge: Read results"}' ;;
-  'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":true,"text":"Read results","trigger_kind":"merge","deadline_hours":24}],"unmet_branch_boxes":[],"missing_evidence_boxes":[]}' ;;
+  'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":true,"text":"Read results","trigger_kind":"merge","deadline_hours":24,"where":"https://github.com/owner/repo/actions/runs/1/job/2","numeric":{"comparator":"<=","value":5,"unit":"s"}}],"unmet_branch_boxes":[],"missing_evidence_boxes":[]}' ;;
+  'issues complete')
+    [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 2
+    printf '%s\n' "$3" >> "${0%/*}/writes" ;;
   *) exit 2 ;;
 esac
 "###,
@@ -1791,27 +1806,26 @@ esac
         r#"#!/bin/sh
 case "$2" in
   repos/owner/repo/pulls/1|repos/owner/repo/pulls/2) ;;
+  repos/owner/repo/actions/jobs/2)
+    printf '%s\n' '{"id":2,"run_id":1,"name":"check","head_sha":"0","check_run_url":"https://api.github.com/repos/owner/repo/check-runs/2","status":"completed","conclusion":"success","started_at":"2026-10-01T00:00:00Z","completed_at":"2026-10-01T00:00:01Z"}'
+    exit 0 ;;
   *) exit 2 ;;
 esac
 printf '{"number":%s,"state":"closed","title":"Delivery","body":null,"merged_at":"2026-10-01T00:00:00Z","merge_commit_sha":null,"author_association":"OWNER","user":null,"head":{"ref":"ken-1","sha":"0","repo":null},"base":{"ref":"main","sha":"0"}}\n' "${2##*/}"
 "#,
     );
-    fs::write(
-        state::item_path(root, state::FLEET_KEY),
-        json!({
-            "lanes": [{
-                "item": "KEN-1", "status": "done", "cycle": {"repo": "owner/repo", "pr": 1},
-                "carried": [{"item": "KEN-2", "at": stamp}]
-            }],
-            "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
-                "kind": "approved", "ask": "ask", "answer": "answer",
-                "body": items[1]["description"], "repo": "owner/repo", "number": 42,
-                "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
-            }}}
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let fleet = state::item_path(root, state::FLEET_KEY);
+    let mut doc = json!({
+        "lanes": [{
+            "item": "KEN-1", "status": "done", "cycle": {"repo": "owner/repo", "pr": 1},
+            "carried": [{"item": "KEN-2", "at": stamp}]
+        }],
+        "triage_decisions": {"KEN-2": {"phase": "verified", "uuid": "mirror", "launch": {
+            "kind": "approved", "ask": "ask", "answer": "answer",
+            "body": items[1]["description"], "repo": "owner/repo", "number": 42,
+            "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
+        }}}
+    });
     let merges = [
         "KEN-1=owner/repo#1",
         "KEN-2=owner/repo#1",
@@ -1819,14 +1833,82 @@ printf '{"number":%s,"state":"closed","title":"Delivery","body":null,"merged_at"
     ]
     .map(str::to_owned);
     let now = clock::epoch_secs("2026-10-01T01:00:00Z").unwrap();
+    let hold = "verifying KEN-2 cause=approved-shared-pr-manual-completion";
+    fs::write(&fleet, doc.to_string()).unwrap();
     let report = reconcile::run(&settings, Some(24), &merges, None, Some(&gh), now).unwrap();
     assert_eq!(report.counts.items, 3);
     assert_eq!(report.counts.due, 2);
     assert_eq!(report.lines.len(), 3);
     assert!(report.lines[0].starts_with("verifying KEN-1 box=1 "));
-    assert_eq!(
-        report.lines[1],
-        "verifying KEN-2 cause=approved-shared-pr-manual-completion"
-    );
+    assert_eq!(report.lines[1], hold);
     assert!(report.lines[2].starts_with("verifying KEN-3 box=1 "));
+
+    let mirror = VerifyingItem {
+        id: "KEN-2".to_owned(),
+        created_at: stamp.to_owned(),
+        description: items[1]["description"].as_str().unwrap().to_owned(),
+        priority: "-".to_owned(),
+        container: false,
+        blocked_by_open: Vec::new(),
+    };
+    let shared = Arc::new(Mutex::new(Latest {
+        tracker: Some(TrackerInventory {
+            verifying: vec![mirror],
+            ..TrackerInventory::default()
+        }),
+        github: Some(github::Inventory {
+            merged: [("KEN-2".to_owned(), vec!["owner/repo#1".to_owned()])].into(),
+            ..github::Inventory::default()
+        }),
+        ..Latest::default()
+    }));
+    let lines = verifying::Lines::default();
+    let mut duty = verifying::body(verifying::Context {
+        settings,
+        gh,
+        shared: shared.clone(),
+        lines: lines.clone(),
+    });
+    let clock = SystemClock;
+    let pass = |duty: &mut watch::Body<'_>, baseline: &Baseline| {
+        duty(&Tick {
+            duty: Duty::Verification,
+            now: clock.now(),
+            wall: now,
+            baseline,
+            clock: &clock,
+        })
+        .unwrap()
+    };
+    // A met box would arm a tracker write on the first pass and write on the second.
+    doc["lanes"].as_array_mut().unwrap().push(json!({
+        "item": "KEN-2", "status": "running", "read_only": true
+    }));
+    fs::write(&fleet, doc.to_string()).unwrap();
+    let writes = root.join("writes");
+    let mut baseline = Baseline::default();
+    for change in pass(&mut duty, &baseline).changes {
+        baseline.apply(change);
+    }
+    pass(&mut duty, &baseline);
+    assert!(!writes.exists());
+    assert_eq!(*lines.lock().unwrap(), [hold]);
+
+    doc["lanes"][1] = json!({
+        "item": "KEN-2", "status": "running", "pending_pr": {"repo": "owner/repo", "pr": 2}
+    });
+    fs::write(&fleet, doc.to_string()).unwrap();
+    shared
+        .lock()
+        .unwrap()
+        .github
+        .as_mut()
+        .unwrap()
+        .merged
+        .insert("KEN-2".to_owned(), vec!["owner/repo#2".to_owned()]);
+    for change in pass(&mut duty, &baseline).changes {
+        baseline.apply(change);
+    }
+    pass(&mut duty, &baseline);
+    assert_eq!(fs::read_to_string(writes).unwrap(), "KEN-2\n");
 }

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use agent_runtime::intent::EffectOp;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,14 +62,20 @@ pub fn approved_checklist(
     settings: &Settings,
     item: &str,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, false)
+    checklist(settings, item, ChecklistCompletion::Manual)
 }
 
 pub(crate) fn automatic_checklist(
     settings: &Settings,
     item: &str,
+    delivery: Option<&state::DeliveryKey>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, true)
+    checklist(settings, item, ChecklistCompletion::Automatic(delivery))
+}
+
+enum ChecklistCompletion<'a> {
+    Manual,
+    Automatic(Option<&'a state::DeliveryKey>),
 }
 
 #[allow(
@@ -78,7 +85,7 @@ pub(crate) fn automatic_checklist(
 fn checklist(
     settings: &Settings,
     item: &str,
-    automatic: bool,
+    completion: ChecklistCompletion<'_>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
     let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
     let snapshot = state::load(&path).map_err(|error| error.to_string())?;
@@ -131,21 +138,79 @@ fn checklist(
     {
         return Err("approved-triage-checklist-unverified".to_owned());
     }
-    // Admission records the lane's carried items alongside its own. A
-    // shared delivery's numbered evidence can refer to another checklist.
-    // Retention can remove the row while an approved mirror is still open.
-    if automatic
-        && snapshot
+    if let ChecklistCompletion::Automatic(delivery) = completion {
+        let delivery = delivery.ok_or(SHARED_MIRROR)?;
+        let fleet = snapshot
             .into_fleet(&path)
-            .map_err(|error| error.to_string())?
-            .lanes
-            .iter()
-            .rfind(|lane| lane.carries(item))
-            .is_none_or(|lane| !lane.carried.is_empty())
-    {
-        return Err(SHARED_MIRROR.to_owned());
+            .map_err(|error| error.to_string())?;
+        if !sole_delivery_item(&path, &fleet, delivery, item)? {
+            return Err(SHARED_MIRROR.to_owned());
+        }
     }
     Ok(Some(approved))
+}
+
+/// A shared delivery's numbered evidence can refer to another checklist.
+/// The close pins its membership before doing checklist work and preserves
+/// it in the cycle log after close. A later lane can name the same item.
+fn sole_delivery_item(
+    path: &Path,
+    fleet: &state::FleetState,
+    delivery: &state::DeliveryKey,
+    item: &str,
+) -> Result<bool, String> {
+    let mut sole = None;
+    for row in fleet.fleet_log.iter().filter(|row| row["kind"] == "cycle") {
+        let Some(saved) = row.get("delivery") else {
+            continue;
+        };
+        let saved: state::LoggedDelivery =
+            serde_json::from_value(saved.clone()).map_err(|error| error.to_string())?;
+        if saved.key == *delivery {
+            sole =
+                Some(sole.unwrap_or(true) && row["item"] == item && saved.carried_items.is_empty());
+        }
+    }
+    for intent in fleet.intents.iter().filter(|intent| {
+        intent.open()
+            && intent.op == EffectOp::CloseResources
+            && intent.extra.contains_key("held_delivery")
+    }) {
+        let members = state::LaneMembers::of(path, intent).map_err(|error| error.to_string())?;
+        if let Some(held) = members
+            .held_delivery
+            .filter(|held| held.proof.key == *delivery)
+        {
+            sole = Some(sole.unwrap_or(true) && intent.target == item && held.joins.is_empty());
+        }
+    }
+    if let Some(sole) = sole {
+        return Ok(sole);
+    }
+
+    // Legacy closes may only retain a lane's PR or cycle. Require an exact
+    // match and a single owner. A superseded cycle cannot bind today's lane.
+    let mut owners = fleet.lanes.iter().filter(|lane| {
+        if lane.read_only {
+            return false;
+        }
+        let phase = super::cycle::phase_window(lane, &fleet.fleet_log);
+        crate::watch::github::recovery_recorded(lane, phase)
+            .map(|(repo, pr)| state::DeliveryKey::pull(&repo, pr))
+            .or_else(|| {
+                let cycle = lane.extra.get("cycle")?;
+                (cycle["delivery_historical"] != true
+                    && (lane.status == state::LaneStatus::Done || phase.is_none()))
+                .then(|| state::DeliveryKey::cycle(cycle, lane.repo.as_deref()))
+                .flatten()
+            })
+            .as_ref()
+            == Some(delivery)
+    });
+    Ok(owners
+        .next()
+        .is_some_and(|lane| lane.item == item && lane.carried.is_empty())
+        && owners.next().is_none())
 }
 
 impl ApprovedChecklist {
@@ -504,12 +569,13 @@ pub fn complete(
 /// `evidence` its Evidence line, through `issues complete`, whose own rule
 /// sets the item's state; `merged_at` where the item's merge was read. The
 /// note names what the completion left.
-pub fn complete_reading(
+pub(crate) fn complete_reading(
     settings: &Settings,
     item: &str,
     merged_at: Option<&str>,
     number: u64,
     evidence: &str,
+    approval: Option<&ApprovedChecklist>,
 ) -> ReadingCompletion {
     let run = match RunDir::create(&settings.state_dir) {
         Ok(run) => run,
@@ -528,9 +594,7 @@ pub fn complete_reading(
     let number = number.to_string();
     let file = file.display().to_string();
     let mut args = vec!["issues", "complete", item];
-    let approval_file = match automatic_checklist(settings, item)
-        .and_then(|scope| scope.map(|scope| scope.write(&run)).transpose())
-    {
+    let approval_file = match approval.map(|scope| scope.write(&run)).transpose() {
         Ok(file) => file,
         Err(cause) => {
             return ReadingCompletion::Pending(format!("approved-triage-checklist: {cause}"));
@@ -661,7 +725,8 @@ fn settle(
     let Some(Got { issue }) = got else {
         return unsettled("boxes-unticked cause=item-unread");
     };
-    let approval = match automatic_checklist(settings, item) {
+    let delivery = state::DeliveryKey::pull(merged.repo, merged.pr);
+    let approval = match automatic_checklist(settings, item, Some(&delivery)) {
         Ok(approval) => approval,
         Err(mut cause) => {
             if cause == SHARED_MIRROR {
