@@ -92,19 +92,23 @@ class Task(Session):
 
     def inspected(self):
         """agent-runtime's reading of the task's pane and harness."""
-        seen, code, _, errors = self.runtime("inspect", "--record", self.launched)
+        seen, code, refusal, errors = self.runtime("inspect", "--record", self.launched)
         if code:
-            raise Refusal("terminal-unread", errors.strip())
+            raise Refusal("terminal-unread", errors.strip() or refusal)
         return seen
 
     @staticmethod
-    def ended(seen):
+    def ended(seen, *, require_read=False):
         """Whether the task's window is gone: its harness ended and the
         window closed with it, or its server ended."""
         pane = seen["pane"]
-        return pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED
+        if pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED:
+            return True
+        if require_read and pane["reading"] != "live":
+            raise Refusal("terminal-unread", pane.get("cause", ""))
+        return False
 
-    def read(self, *, inspect_worker=False):
+    def read(self, *, inspect_worker=False, require_terminal=False):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
         with self.path.open() as stream:
@@ -120,8 +124,10 @@ class Task(Session):
             raise Refusal("record-unreadable")
         if record["completion"] is None and record["terminal"]:
             try:
-                ended = self.ended(self.inspected())
+                ended = self.ended(self.inspected(), require_read=require_terminal)
             except Refusal as unread:
+                if require_terminal:
+                    raise
                 # Unread evidence ends nothing; the record keeps its state.
                 print(unread.detail, file=sys.stderr)
                 ended = False
@@ -574,18 +580,26 @@ class Task(Session):
 
     def cleanup(self, *, expired_before=None):
         with self.locked():
-            record = self.read()
+            automatic = expired_before is not None
+            record = self.read(require_terminal=automatic)
             completion = record["completion"]
             done = record["cleanup"] and record["cleanup"]["state"] == "done"
-            if expired_before is not None and (record["v"] != 1 or not completion or done
-                                               or completion["outcome"] != "failed"
-                                               or completion["at"] > expired_before):
+            if automatic and (record["v"] != 1 or not completion or done
+                              or completion["outcome"] != "failed" or completion["at"] > expired_before):
                 return None
             if completion is None:
                 raise Refusal("task-not-completed")
             if record["v"] == 2:
                 return self.finish_worker(record, completion["outcome"])
             if not done:
+                has_launch = self.launched.exists()
+                if automatic:
+                    # Old controller-ended verdicts could come from a tmux
+                    # timeout. Keep their launch evidence until expiry can
+                    # confirm absence, as for any other recorded window.
+                    lost = (record.get("failure") or {}).get("reason") == "controller-ended"
+                    if (has_launch or lost) and not self.ended(self.inspected(), require_read=True):
+                        return None
                 scratch = Path(record["scratch"])
                 result = Path(record["result_path"])
                 contains_result = result == scratch or scratch in result.parents
@@ -594,12 +608,13 @@ class Task(Session):
                     contains_result = resolved_result == resolved_scratch or resolved_scratch in resolved_result.parents
                 if contains_result:
                     raise Refusal("result-in-scratch", str(result))
-                if self.launched.exists():
+                if has_launch and not automatic:
                     self.close_window(record)
-                    self.launched.unlink()
                 self.stop_browser(record)
                 if scratch.exists():
                     shutil.rmtree(scratch)
+                if has_launch:
+                    self.launched.unlink()
                 record["cleanup"] = {"at": time.time(), "state": "done"}
                 self.write(record)
             return record

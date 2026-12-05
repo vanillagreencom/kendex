@@ -7,6 +7,7 @@ import runpy
 import shlex
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1067,6 +1068,50 @@ sys.exit(task.main())
         self.assertFalse(Path(vanished["scratch"]).exists())
         self.assertEqual(Path(vanished["result_path"]).read_text(), "Output: vanished\n")
         self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+
+    def test_expiry_preserves_a_live_task_after_a_terminal_timeout(self):
+        running, expired = sorted((self.launch("claude", suffix=" " + name)
+                                   for name in ("first", "second")), key=lambda record: record["id"])
+        state = self.record_path.parent
+        task_path = state / "tasks" / (running["id"] + ".json")
+        launch_path = task_path.parent / "launches" / task_path.name
+        before = task_path.read_bytes()
+        pane = json.loads(launch_path.read_text())["pane"]
+        expired = self.call("complete", "--id", expired["id"], "--outcome", "failed")
+        expired["completion"]["at"] -= 73 * 3600
+        (state / "tasks" / (expired["id"] + ".json")).write_text(json.dumps(expired))
+
+        # A stopped private server holds its socket and windows but cannot
+        # answer agent-runtime's identity probe before its deadline.
+        server = int(self.tmux("display-message", "-p", "#{pid}").stdout)
+        os.kill(server, signal.SIGSTOP)
+        try:
+            sweep = self.call("cleanup", "--expired", success=False)
+        finally:
+            os.kill(server, signal.SIGCONT)
+        self.assertIn("refused=terminal-unread id=" + running["id"], sweep.stderr)
+        self.assertEqual(json.loads(sweep.stdout), {"cleaned": [expired["id"]]})
+        self.assertEqual(task_path.read_bytes(), before)
+        self.assertEqual(json.loads(launch_path.read_text())["pane"], pane)
+        self.assertFalse(Path(expired["scratch"]).exists())
+
+        # A recorded outcome can precede teardown, or an old reader can
+        # have reported terminal loss during a timeout.
+        window = running["terminal"]["window"]
+        completion = {"at": time.time() - 73 * 3600, "outcome": "failed"}
+        for failed in (dict(running, state="completed", completion=completion),
+                       dict(running, state="failed", completion=completion,
+                            failure={"reason": "controller-ended", "detail": ""})):
+            task_path.write_text(json.dumps(failed))
+            self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": []})
+            self.assertEqual(json.loads(task_path.read_text()), failed)
+            self.assertEqual(json.loads(launch_path.read_text())["pane"], pane)
+            self.assertTrue(Path(running["scratch"]).is_dir())
+            self.assertIn(window, self.tmux("list-windows", "-F", "#{window_id}").stdout.splitlines())
+
+        self.tmux("kill-window", "-t", window)
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [running["id"]]})
+        self.assertFalse(Path(running["scratch"]).exists())
 
     def test_cleanup_front_window(self):
         # The owner reads the other task, then the shown one. Closing the
