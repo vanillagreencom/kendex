@@ -1370,19 +1370,37 @@ fn fleet_tmux_session(path: &Path) -> Result<Option<String>> {
 }
 
 fn lane_for_intent(path: &Path, intent_id: &str) -> Result<(Lane, String)> {
+    let read = lane_snapshot_for_intent(path, intent_id)?;
+    Ok((read.lane, read.intent.target))
+}
+
+struct LaneIntentSnapshot {
+    lane: Lane,
+    intent: Intent,
+    fleet_log: Vec<Value>,
+    overseer: Option<agent_runtime::controller::Overseer>,
+}
+
+fn lane_snapshot_for_intent(path: &Path, intent_id: &str) -> Result<LaneIntentSnapshot> {
     let body = load(path)?.into_fleet_matching(path, |intent| intent.id == intent_id)?;
     let intent = body.intents.into_iter().next().ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::IntentUnknown {
             id: intent_id.to_owned(),
         })
     })?;
-    let item = intent.target;
     let lane = body
         .lanes
         .into_iter()
-        .find(|l| l.item == item)
-        .ok_or_else(|| Error::LaneMissing { item: item.clone() })?;
-    Ok((lane, item))
+        .find(|l| l.item == intent.target)
+        .ok_or_else(|| Error::LaneMissing {
+            item: intent.target.clone(),
+        })?;
+    Ok(LaneIntentSnapshot {
+        lane,
+        intent,
+        fleet_log: body.fleet_log,
+        overseer: body.overseer,
+    })
 }
 
 /// The lane's open launch intent, else its latest: the one whose selection

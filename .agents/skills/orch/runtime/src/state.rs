@@ -2364,6 +2364,7 @@ impl CloseAttempt {
 
     pub(crate) fn merged(
         lane: &Lane,
+        phase: Option<crate::ops::cycle::PhaseWindow>,
         delivery: crate::ops::Delivery,
         recovering: bool,
         implicit: bool,
@@ -2373,7 +2374,7 @@ impl CloseAttempt {
             CloseAuthorization::Merge {
                 recovering,
                 original_delivery: recovering
-                    .then(|| crate::watch::github::recovery_recorded(lane))
+                    .then(|| crate::watch::github::recovery_recorded(lane, phase))
                     .flatten(),
                 delivery,
                 implicit,
@@ -2389,7 +2390,11 @@ impl CloseAttempt {
         Self::observe(lane, CloseAuthorization::Independent)
     }
 
-    pub(crate) fn matches(&self, lane: &Lane) -> bool {
+    pub(crate) fn matches(
+        &self,
+        lane: &Lane,
+        phase: Option<crate::ops::cycle::PhaseWindow>,
+    ) -> bool {
         !crate::ops::lane_moved(lane, &self.keys)
             && self.keys.keys == agent_runtime::intent::launch_obligations(lane.launch.as_ref())
             && self.status == lane.status
@@ -2406,13 +2411,15 @@ impl CloseAttempt {
                     implicit,
                 } => {
                     (!implicit
-                        || crate::ops::Delivery::from_cycle(lane).is_some_and(|recorded| {
-                            recorded.with_repo(lane.repo.as_deref()) == *delivery
-                        }))
+                        || crate::ops::cycle::current_cycle(lane, phase)
+                            .and_then(crate::ops::Delivery::from_cycle_value)
+                            .is_some_and(|recorded| {
+                                recorded.with_repo(lane.repo.as_deref()) == *delivery
+                            }))
                         && (!recovering
                             || (self.launch_attempt.is_some()
                                 && *original_delivery
-                                    == crate::watch::github::recovery_recorded(lane)))
+                                    == crate::watch::github::recovery_recorded(lane, phase)))
                 }
                 CloseAuthorization::LegacyExit => !lane.extra.contains_key(LAUNCH_ATTEMPT),
                 CloseAuthorization::Independent => true,

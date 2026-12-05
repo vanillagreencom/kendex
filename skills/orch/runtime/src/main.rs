@@ -1870,8 +1870,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             });
             let fleet = state.unwrap_or_else(|| record::fleet_path(&settings.state_dir));
             let ctx = watch::report::Context::new(fleet, &settings, repo, Default::default());
-            // Only landed-item cadence reads GitHub, so select a credential
-            // when that count is due.
+            // Reports select a credential when their landed figure needs GitHub.
             let selected = |ctx: &watch::report::Context| -> Result<()> {
                 if credential_selected {
                     Ok(())
@@ -1893,12 +1892,14 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     };
                     serde_json::json!({ "line": line })
                 }
-                "render" => serde_json::json!({"body": watch::report::render(&ctx, now)?}),
+                "render" => {
+                    serde_json::json!({"body": watch::report::render(&ctx, now, || selected(&ctx))?})
+                }
                 "write" => {
                     let summary = summary_file.ok_or_else(|| {
                         agent_runtime::Error::refused("report-summary", &[("cause", "missing")])
                     })?;
-                    watch::report::write(&ctx, now, &summary, succession)?
+                    watch::report::write(&ctx, now, &summary, succession, || selected(&ctx))?
                 }
                 _ => unreachable!("clap checks the report action"),
             }

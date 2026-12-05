@@ -341,26 +341,41 @@ impl LandedItem {
     }
 }
 
-fn completions(
+fn delivery_repositories(ctx: &Context, doc: &Document) -> Result<(Vec<Lane>, Vec<String>)> {
+    let lanes = lanes(doc)?;
+    let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
+    Ok((lanes, repos))
+}
+
+fn landed_count(
     ctx: &Context,
     doc: &Document,
     since: u64,
     now: u64,
-    closed: &mut super::github::ClosedPulls,
-) -> Result<BTreeSet<(LandedItem, Option<state::DeliveryKey>)>> {
-    let gh = super::github::handle(&ctx.gh);
-    let lanes = lanes(doc)?;
-    let repos = super::github::repositories(&ctx.repos, &lanes, &ctx.settings);
-    let mut rows: BTreeSet<_> =
-        super::github::report_merges(&gh, &repos, &lanes, since, now, closed)?
+    lanes: &[Lane],
+    repos: &[String],
+) -> Result<u64> {
+    let mut rows: BTreeSet<_> = BTreeSet::new();
+    if !lanes.is_empty() && !repos.is_empty() {
+        let gh = super::github::handle(&ctx.gh);
+        rows.extend(
+            super::github::report_merges(
+                &gh,
+                repos,
+                lanes,
+                since,
+                now,
+                &mut super::github::ClosedPulls::default(),
+            )?
             .into_iter()
             .map(|row| {
                 (
                     LandedItem::new(&row.item, Some(&row.repo)),
                     Some(state::DeliveryKey::pull(&row.repo, row.number)),
                 )
-            })
-            .collect();
+            }),
+        );
+    }
     for row in doc
         .get("fleet_log")
         .and_then(Value::as_array)
@@ -403,7 +418,15 @@ fn completions(
             rows.insert((LandedItem::new(item, repo), None));
         }
     }
-    Ok(rows)
+    Ok(rows
+        .into_iter()
+        .map(|(item, _)| item)
+        .collect::<BTreeSet<_>>()
+        .len() as u64)
+}
+
+fn lookback_floor(since: u64, now: u64) -> u64 {
+    since.max(now.saturating_sub(LOOKBACK))
 }
 
 /// A session's own due: its start is the cadence floor, and the fleet record
@@ -491,7 +514,7 @@ pub fn cadence(ctx: &Context, now: u64, session: Option<&Session>) -> Result<Cad
         return answered(None);
     }
     Ok(Cadence::Count(Count {
-        floor: marker.max(now.saturating_sub(LOOKBACK)),
+        floor: lookback_floor(marker, now),
         policy,
         doc,
         marker,
@@ -508,18 +531,8 @@ pub fn landed(ctx: &Context, now: u64, owed: Count) -> Result<Option<String>> {
         marker,
         floor,
     } = owed;
-    let rows = completions(
-        ctx,
-        &doc,
-        floor,
-        now,
-        &mut super::github::ClosedPulls::default(),
-    )?;
-    let count = rows
-        .into_iter()
-        .map(|(item, _)| item)
-        .collect::<BTreeSet<_>>()
-        .len() as u64;
+    let (lanes, repos) = delivery_repositories(ctx, &doc)?;
+    let count = landed_count(ctx, &doc, floor, now, &lanes, &repos)?;
     Ok(
         (count >= policy.issues || (floor > marker && count > 0)).then(|| {
             format!(
@@ -723,10 +736,28 @@ fn count_issues(
     })
 }
 
-pub fn render(ctx: &Context, now: u64) -> Result<String> {
+pub fn render(
+    ctx: &Context,
+    now: u64,
+    authorize_github: impl FnOnce() -> Result<()>,
+) -> Result<String> {
     Policy::of(&ctx.settings)?;
     let doc = load_fleet(&ctx.fleet)?;
     let since = window(ctx, &doc, None)?.owner.unwrap_or(now);
+    let floor = lookback_floor(since, now);
+    let landed = if floor >= now {
+        Ok(0)
+    } else {
+        match delivery_repositories(ctx, &doc) {
+            Ok((lanes, repos)) => {
+                if !lanes.is_empty() && !repos.is_empty() {
+                    authorize_github()?;
+                }
+                landed_count(ctx, &doc, floor, now, &lanes, &repos)
+            }
+            Err(cause) => Err(cause),
+        }
+    };
     let mut out = format!(
         "## Numbers\n\nLinear counts these issues across all teams from {} to {}.\n\n",
         clock::iso_utc(since),
@@ -764,6 +795,28 @@ pub fn render(ctx: &Context, now: u64) -> Result<String> {
         }
         .expect("writing to a String");
     }
+    writeln!(
+        out,
+        "\nFleet deliveries from {} to {}.\n",
+        clock::iso_utc(floor),
+        clock::iso_utc(now)
+    )
+    .expect("writing to a String");
+    match landed {
+        Ok(count) => writeln!(out, "- Fleet items landed: {count}"),
+        Err(cause) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "report-landed-unread cause={}",
+                cause.key()
+            );
+            writeln!(
+                out,
+                "- Fleet items landed: The saved fleet or GitHub deliveries could not be read."
+            )
+        }
+    }
+    .expect("writing to a String");
     out.push_str("\n## Headroom remaining\n\n");
     match crate::ops::accounts::roster(&ctx.settings, None, now) {
         Ok(roster) => render_headroom(&mut out, &roster, now),
@@ -897,7 +950,13 @@ fn report_caption(at: u64, zone: &str, succession: bool) -> Result<String> {
     clippy::disallowed_methods,
     reason = "report bytes and the delivery attempt are durable before the mailbox start; only its attachment confirms delivery"
 )]
-pub fn write(ctx: &Context, now: u64, summary: &Path, succession: bool) -> Result<Value> {
+pub fn write(
+    ctx: &Context,
+    now: u64,
+    summary: &Path,
+    succession: bool,
+    authorize_github: impl FnOnce() -> Result<()>,
+) -> Result<Value> {
     let summary_text = std::fs::read_to_string(summary).map_err(|e| {
         unjudged(&[
             ("summary", &summary.display().to_string()),
@@ -972,7 +1031,7 @@ pub fn write(ctx: &Context, now: u64, summary: &Path, succession: bool) -> Resul
                 return Err(unjudged(&[("cause", "report-exists")]));
             }
             refuse_stale_ask(ctx, &summary_text)?;
-            let body = format!("{summary_body}\n\n{}", render(ctx, now)?);
+            let body = format!("{summary_body}\n\n{}", render(ctx, now, authorize_github)?);
             let caption = report_caption(now, &policy.zone, succession)?;
             let mut record = std::fs::File::create_new(&attempt)
                 .map_err(|e| unjudged(&[("cause", &e.to_string())]))?;

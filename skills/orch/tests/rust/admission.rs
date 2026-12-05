@@ -2956,6 +2956,84 @@ fn a_gh_failure_or_a_malformed_member_refuses_a_join_holders_unreadable_with_not
     assert_eq!(fleet.fleet(), before);
 }
 
+fn join_reads(fleet: &Fleet) -> (orch_runtime::settings::Settings, orch_runtime::ops::Clis) {
+    let tracker = fleet.dir.path().join("tracker");
+    std::os::unix::fs::symlink(
+        fixtures().join("linear-items/linear.sh"),
+        fleet.dir.path().join("linear.sh"),
+    )
+    .unwrap();
+    let formatters = linear_formatters();
+    std::os::unix::fs::symlink(
+        formatters.parent().unwrap(),
+        fleet.dir.path().join("linear-lib"),
+    )
+    .unwrap();
+    write_executable(
+        &tracker,
+        r#"#!/bin/sh
+root=${0%/*}
+export LINEAR_ITEMS_DIR="$root/items" LINEAR_FORMATTERS="$root/linear-lib/formatters.sh" LINEAR_FAKE_LOG="$root/linear.log"
+exec "$root/linear.sh" "$@"
+"#,
+    );
+    let settings = orch_runtime::settings::load(
+        &agent_runtime::settings::Roots {
+            project: fleet.state_dir(),
+            common: fleet.state_dir(),
+        },
+        &[
+            ("LANE_MAIL_CLI".into(), lane_mail().as_os_str().into()),
+            ("ORCH_OVERSEER_LANES".into(), "1".into()),
+        ],
+        &orch_runtime::settings::Flags {
+            state_dir: Some(fleet.state_dir()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    (
+        settings,
+        orch_runtime::ops::Clis {
+            tracker,
+            gh: fixtures().join("gh-issue/gh"),
+            scope_paths: harness_only(),
+            resolver: orch_runtime::repo::resolver(&fleet.state_dir()),
+            scripts: orch_runtime::watch::overseer::scripts_dir(&fleet.state_dir()),
+        },
+    )
+}
+
+fn join_at(
+    fleet: &Fleet,
+    request: &Value,
+    now_secs: u64,
+    (settings, clis): &(orch_runtime::settings::Settings, orch_runtime::ops::Clis),
+) -> Box<orch_runtime::ops::LaneJoined> {
+    let env = agent_runtime::journal::Env {
+        now_secs,
+        now_nanos: u128::from(now_secs) * 1_000_000_000,
+        nonce: 1,
+        owner: None,
+    };
+    let host = orch_runtime::ops::Host::kernel()
+        .caps(settings)
+        .admitting(clis.clone())
+        .judging(settings);
+    let applied = orch_runtime::ops::apply_on(
+        &fleet.fleet_path(),
+        &serde_json::from_value(request.clone()).unwrap(),
+        &env,
+        agent_runtime::record::Locking::FLOCK,
+        &host,
+    )
+    .unwrap();
+    let orch_runtime::ops::Report::Joined(report) = applied.report else {
+        panic!("expected a join, got {:?}", applied.report);
+    };
+    report
+}
+
 /// A first launch whose blocker a running lane carries can join that lane
 /// before its review: the reply is
 /// `joined` naming the holder, the holder's record carries the item with
@@ -2970,6 +3048,9 @@ fn a_gh_failure_or_a_malformed_member_refuses_a_join_holders_unreadable_with_not
 /// candidate is refused `launch-blocked`.
 #[test]
 fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
+    if !isolated_row("a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once") {
+        return;
+    }
     let fleet = Fleet::new();
     fleet.init_fleet();
     let root = fleet.checkout("h", None);
@@ -3004,14 +3085,14 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
     assert!(inbox(&root, "KEN-H").is_empty());
 
-    let out = fleet.op_with(&request, &cap);
-    let answer = reply(&out);
-    assert_eq!(answer["ok"], true, "{}", stderr(&out));
-    let report = joined_or_launched(&answer);
+    let reads = join_reads(&fleet);
+    let join = |at| join_at(&fleet, &request, at, &reads);
+    // An old carried stamp before the legacy first launch must stay put.
+    let first_at = IN_SESSION - 61;
+    let report = join(first_at);
     assert_eq!(
-        (&report["op"], &report["item"], &report["holder"]),
-        (&json!("joined"), &json!("KEN-L"), &json!("KEN-H")),
-        "{report}"
+        (report.item.as_str(), report.holder.as_str()),
+        ("KEN-L", "KEN-H")
     );
     assert_eq!(fleet.lane_count(), 1, "no record is the candidate's");
     assert_eq!(fleet.fleet()["intents"], json!([]), "no intent");
@@ -3036,34 +3117,52 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     );
     assert!(text.contains("for KEN-L."), "{text}");
 
-    let out = fleet.op_with(&request, &cap);
-    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    let stamp = agent_runtime::clock::iso_utc;
+    assert_eq!(lane["carried"][0]["at"], stamp(first_at));
+    join(IN_SESSION);
     assert_eq!(fleet.lane("KEN-H")["carried"], lane["carried"]);
-    assert_eq!(inbox(&root, "KEN-H").len(), 1, "a repeated join lands once");
+    assert_eq!(
+        inbox(&root, "KEN-H").len(),
+        1,
+        "the legacy first phase repeats once"
+    );
 
     let mut reopened = fleet.lane("KEN-H");
-    let phase_since = "2026-01-29T15:02:00Z";
-    reopened["phase_since"] = json!(phase_since);
-    reopened["session_since"] = json!(phase_since);
-    reopened["carried"][0]["at"] = json!("2026-01-29T15:01:00Z");
+    reopened["phase_since"] = json!(stamp(IN_SESSION + 1));
+    reopened["session_since"] = reopened["phase_since"].clone();
     fleet.write_lanes(vec![reopened]);
-    let out = fleet.op_with(&request, &cap);
-    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    join(IN_SESSION + 2);
     let rejoined = fleet.lane("KEN-H");
-    let at = rejoined["carried"][0]["at"].as_str().unwrap();
-    assert!(at >= phase_since, "{rejoined}");
+    assert_eq!(rejoined["carried"][0]["at"], stamp(IN_SESSION + 2));
     assert_eq!(
         inbox(&root, "KEN-H").len(),
         2,
-        "the next phase gets one notice"
+        "the new phase gets one notice"
     );
-
-    // A repeat in the same clock second could not expose a timestamp rewrite.
-    std::thread::sleep(Duration::from_secs(1));
-    let out = fleet.op_with(&request, &cap);
-    assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+    join(IN_SESSION + 3);
     assert_eq!(fleet.lane("KEN-H")["carried"], rejoined["carried"]);
-    assert_eq!(inbox(&root, "KEN-H").len(), 2, "the repeat adds no notice");
+    assert_eq!(inbox(&root, "KEN-H").len(), 2);
+
+    // The older row has only a prior landing after retention dropped the
+    // close. The old join is exactly at that strict phase floor.
+    let mut reopened = rejoined;
+    reopened.as_object_mut().unwrap().remove("phase_since");
+    reopened["cycle"] = json!({
+        "repo": "owner/repo", "pr": 7, "stamps": {"merged": stamp(IN_SESSION + 2)}
+    });
+    reopened["session_since"] = json!(stamp(IN_SESSION + 4));
+    fleet.write_lanes(vec![reopened]);
+    join(IN_SESSION + 5);
+    let rejoined = fleet.lane("KEN-H");
+    assert_eq!(rejoined["carried"][0]["at"], stamp(IN_SESSION + 5));
+    assert_eq!(
+        inbox(&root, "KEN-H").len(),
+        3,
+        "the legacy rejoin gets one notice"
+    );
+    join(IN_SESSION + 6);
+    assert_eq!(fleet.lane("KEN-H")["carried"], rejoined["carried"]);
+    assert_eq!(inbox(&root, "KEN-H").len(), 3, "the repeat adds no notice");
 
     fleet.item_under_at("KEN-T", "", &["KEN-H"], "`src/a.sh`");
     std::fs::write(
@@ -3101,7 +3200,7 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     let (key, fields) = refusal(&fleet.op(&launch("KEN-M", &fleet.checkout("m", None))));
     assert_eq!(key, "launch-blocked");
     assert_eq!(fields, pairs(&[("item", "KEN-M"), ("blockers", "KEN-H")]));
-    assert_eq!(inbox(&root, "KEN-H").len(), 2);
+    assert_eq!(inbox(&root, "KEN-H").len(), 3);
 }
 
 /// Retention drops a holder's fleet row while its worktree and mailbox stay.
@@ -3204,69 +3303,10 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
         "KEN-N",
         "Change `web/b.rs` and `ui/x.sh` for KEN-N.\n"
     ));
-    let tracker = fleet.dir.path().join("tracker");
-    std::os::unix::fs::symlink(
-        fixtures().join("linear-items/linear.sh"),
-        fleet.dir.path().join("linear.sh"),
-    )
-    .unwrap();
-    let formatters = linear_formatters();
-    std::os::unix::fs::symlink(
-        formatters.parent().unwrap(),
-        fleet.dir.path().join("linear-lib"),
-    )
-    .unwrap();
-    write_executable(
-        &tracker,
-        r#"#!/bin/sh
-root=${0%/*}
-export LINEAR_ITEMS_DIR="$root/items" LINEAR_FORMATTERS="$root/linear-lib/formatters.sh" LINEAR_FAKE_LOG="$root/linear.log"
-exec "$root/linear.sh" "$@"
-"#,
-    );
-    let settings = orch_runtime::settings::load(
-        &agent_runtime::settings::Roots {
-            project: fleet.state_dir(),
-            common: fleet.state_dir(),
-        },
-        &[("LANE_MAIL_CLI".into(), lane_mail().as_os_str().into())],
-        &orch_runtime::settings::Flags {
-            state_dir: Some(fleet.state_dir()),
-            private_env: false,
-        },
-    )
-    .unwrap();
-    let host = orch_runtime::ops::Host::kernel()
-        .caps(&settings)
-        .admitting(orch_runtime::ops::Clis {
-            tracker,
-            gh: fixtures().join("gh-issue/gh"),
-            scope_paths: harness_only(),
-            resolver: orch_runtime::repo::resolver(&fleet.state_dir()),
-            scripts: orch_runtime::watch::overseer::scripts_dir(&fleet.state_dir()),
-        })
-        .judging(&settings);
-    // Distinct join seconds let the real mailbox distinguish the two
-    // deliveries to the same carrier record, even on a fast host.
+    let reads = join_reads(&fleet);
+    // Distinct join seconds let the real mailbox distinguish its notices.
     let join = |request: &Value, now_secs| {
-        let env = agent_runtime::journal::Env {
-            now_secs,
-            now_nanos: u128::from(now_secs) * 1_000_000_000,
-            nonce: 1,
-            owner: None,
-        };
-        let applied = orch_runtime::ops::apply_on(
-            &fleet.fleet_path(),
-            &serde_json::from_value(request.clone()).unwrap(),
-            &env,
-            agent_runtime::record::Locking::FLOCK,
-            &host,
-        )
-        .unwrap();
-        let orch_runtime::ops::Report::Joined(report) = applied.report else {
-            panic!("expected a join, got {:?}", applied.report);
-        };
-        assert_eq!(report.holder, "KEN-H");
+        assert_eq!(join_at(&fleet, request, now_secs, &reads).holder, "KEN-H");
     };
     let unjoin = |item: &str| {
         let out = fleet.admit(&json!({"item": "KEN-H", "unjoin": item}));

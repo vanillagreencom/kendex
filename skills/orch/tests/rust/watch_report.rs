@@ -4017,12 +4017,12 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     std::fs::write(&summary, format!("{written_summary}\n")).unwrap();
     let night = epoch("2026-10-01T09:00:00Z");
     let morning = epoch("2026-10-01T14:00:00Z");
-    let night_report = report::write(&ctx, night, &summary, false).unwrap();
+    let night_report = report::write(&ctx, night, &summary, false, || Ok(())).unwrap();
     assert!(night_report["notice_id"].is_null(), "{night_report}");
     // The same quiet report again under its standing name refuses, never
     // overwritten.
     assert_eq!(
-        report::write(&ctx, night, &summary, false)
+        report::write(&ctx, night, &summary, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![("cause".to_owned(), "report-exists".to_owned())]
@@ -4056,7 +4056,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         rendered(&produced)[0],
         "EVENT report-due reason=minutes since=2026-10-01T06:00:00Z"
     );
-    let sent = report::write(&ctx, morning, &summary, false).unwrap();
+    let sent = report::write(&ctx, morning, &summary, false, || Ok(())).unwrap();
     assert!(sent["notice_id"].as_str().is_some(), "{sent}");
     let events = mail.events(world.path()).unwrap();
     let notice = events
@@ -4082,7 +4082,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         !attempt.exists(),
         "a delivered report keeps no attempt record"
     );
-    let retry = report::write(&ctx, morning, &summary, false).unwrap_err();
+    let retry = report::write(&ctx, morning, &summary, false, || Ok(())).unwrap_err();
     assert_eq!(
         retry.fields(),
         vec![("cause".to_owned(), "report-exists".to_owned())]
@@ -4096,7 +4096,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         2
     );
     std::fs::write(&summary, "Different summary.").unwrap();
-    assert!(report::write(&ctx, morning, &summary, false).is_err());
+    assert!(report::write(&ctx, morning, &summary, false, || Ok(())).is_err());
     assert_eq!(
         std::fs::read_to_string(sent["path"].as_str().unwrap()).unwrap(),
         body
@@ -4106,13 +4106,13 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     let empty = world.path().join("empty.txt");
     std::fs::write(&empty, "\n\n").unwrap();
     assert_eq!(
-        report::write(&ctx, later, &empty, false)
+        report::write(&ctx, later, &empty, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![("cause".to_owned(), "summary-empty".to_owned())]
     );
     let missing = world.path().join("missing.txt");
-    let fields = report::write(&ctx, later, &missing, false)
+    let fields = report::write(&ctx, later, &missing, false, || Ok(()))
         .unwrap_err()
         .fields();
     assert_eq!(
@@ -4167,7 +4167,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     .unwrap();
     let sent_before = mail.events(world.path()).unwrap().len();
     assert_eq!(
-        report::write(&ctx, named, &summary, false)
+        report::write(&ctx, named, &summary, false, || Ok(()))
             .unwrap_err()
             .fields(),
         vec![
@@ -4180,12 +4180,12 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
     assert!(!dir.join("10-01-14-03.notice.json").exists());
     assert_eq!(mail.events(world.path()).unwrap().len(), sent_before);
     std::fs::write(&summary, format!("Waiting on you: {open}.\n")).unwrap();
-    report::write(&ctx, named, &summary, false).unwrap();
+    report::write(&ctx, named, &summary, false, || Ok(())).unwrap();
     // ORCH_REPORT=off silences due alone. A handover still has a file and caption.
     let mut off = world.report_context();
     set_report(&mut off, report::ENABLED_KEY, "off");
     std::fs::write(&summary, "The overseer hands over.\n\n\n").unwrap();
-    let handed = report::write(&off, later, &summary, true).unwrap();
+    let handed = report::write(&off, later, &summary, true, || Ok(())).unwrap();
     assert!(
         handed["path"]
             .as_str()
@@ -4216,7 +4216,7 @@ fn report_owner_notice_waits_for_quiet_end_and_keeps_the_last_sent_window() {
         .count();
     std::fs::write(world.fleet_path(), "{\"lanes\": [").unwrap();
     std::fs::write(&summary, "Nothing to render.").unwrap();
-    assert!(report::write(&ctx, morning + 240, &summary, false).is_err());
+    assert!(report::write(&ctx, morning + 240, &summary, false, || Ok(())).is_err());
     let dir = &ctx.settings.store.progress_report_dir;
     assert!(!dir.join("10-01-14-04.notice.json").exists());
     assert!(!dir.join("10-01-14-04.md").exists());
@@ -4547,6 +4547,7 @@ fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (Stri
         .env("PATH", tool_path(&[bin.as_path(), world.path()]))
         .env("HOME", world.path().join("home"))
         .env("GH_TOKEN", "revoked")
+        .env("GH_BOT_TOKEN", "good")
         .env("LINEAR_TEAM", "kendex")
         .env("COMMUNICATION_TECHNICAL", "on")
         .env("OVERSEE_WATCH_TRACKER", tracker)
@@ -4555,7 +4556,6 @@ fn render_read(world: &World, tracker: &Path, extra: &[(&str, String)]) -> (Stri
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(!world.path().join("token-gh.calls").exists());
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     (
         reply["result"]["body"].as_str().unwrap().to_owned(),
@@ -4760,6 +4760,13 @@ fn report_count_failures_keep_all_rows_and_explain_each_cause() {
     ] {
         world.plant("linear.json", &json!({"issues list":read}));
         let (body, diagnostics) = render_read(&world, &linear, &[]);
+        assert!(
+            body.contains(
+                "- Fleet items landed: The saved fleet or GitHub deliveries could not be read."
+            ),
+            "{body}"
+        );
+        assert!(body.contains("## Headroom remaining"), "{body}");
         for (name, old_key) in [
             ("opened", "created"),
             ("marked done", "verified"),
@@ -4923,7 +4930,7 @@ fn report_uses_one_headroom_line_per_provider_and_represents_unread_accounts() {
         ctx.settings.lane_mail_cli = world.real_report_mail();
         for technical in ["off", "on"] {
             set_report(&mut ctx, "COMMUNICATION_TECHNICAL", technical);
-            let body = report::render(&ctx, now).unwrap();
+            let body = report::render(&ctx, now, || Ok(())).unwrap();
             assert_eq!(
                 body.split_once("## Headroom remaining\n\n")
                     .unwrap()
@@ -4976,11 +4983,11 @@ fn report_notice_reads_its_attachment_after_a_lost_reply_and_retries_a_refused_s
         let summary = world.path().join("summary.txt");
         std::fs::write(&summary, "The report is ready.").unwrap();
         let now = epoch("2026-10-01T14:00:00Z");
-        let first = report::write(&ctx, now, &summary, false);
+        let first = report::write(&ctx, now, &summary, false, || Ok(()));
         let confirmed = if mode == "refused" {
             assert!(first.is_err(), "{first:?}");
             ctx.settings.lane_mail_cli = real;
-            report::write(&ctx, now + 1, &summary, false).unwrap()
+            report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap()
         } else {
             ctx.settings.lane_mail_cli = real;
             first.unwrap()
@@ -4997,7 +5004,7 @@ fn report_notice_reads_its_attachment_after_a_lost_reply_and_retries_a_refused_s
         // The sent attachment, matched through the linked directory, is the
         // next report's start.
         assert!(
-            report::render(&ctx, now + 60)
+            report::render(&ctx, now + 60, || Ok(()))
                 .unwrap()
                 .contains("from 2026-10-01T14:00:00Z to"),
             "{mode}"
@@ -5512,6 +5519,21 @@ fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
     fixture.world.write_fleet(&fleet);
     let due = report::due(&context, fixture.now, None).unwrap().unwrap();
     assert!(due.ends_with("landed=2"), "{due}");
+
+    let summary = root.join("summary.md");
+    std::fs::write(&summary, "Delivery was confirmed before the reopen.\n").unwrap();
+    let written = report::write(&context, fixture.now, &summary, false, || Ok(())).unwrap();
+    let attached = std::fs::read_to_string(written["path"].as_str().unwrap()).unwrap();
+    assert_eq!(written["body"].as_str(), Some(attached.as_str()));
+    assert!(attached.starts_with("Delivery was confirmed before the reopen.\n\n## Numbers\n"));
+    assert!(
+        attached.contains(&format!(
+            "Fleet deliveries from {} to {}.\n\n- Fleet items landed: 2\n",
+            fixture.launched,
+            clock::iso_utc(fixture.now)
+        )),
+        "{attached}"
+    );
 }
 
 #[test]
@@ -5993,12 +6015,12 @@ fn report_due_answers_without_a_credential_until_its_count() {
         .unwrap()
         .as_secs();
     let launched = clock::iso_utc(now - 7200);
-    let due = |minutes: &str| {
+    let report = |action: &str, minutes: &str| {
         let out = isolated()
             .current_dir(world.path())
             .arg("--state-dir")
             .arg(world.path())
-            .args(["report", "due", "--repo", "owner/repo"])
+            .args(["report", action, "--repo", "owner/repo"])
             .arg("--state")
             .arg(world.fleet_path())
             .env("PATH", tool_path(&[bin.as_path()]))
@@ -6018,16 +6040,18 @@ fn report_due_answers_without_a_credential_until_its_count() {
     let calls = || std::fs::read_to_string(world.path().join("token-gh.calls")).unwrap_or_default();
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
     assert_eq!(
-        due("60")["result"]["line"],
+        report("due", "60")["result"]["line"],
         json!(format!("report-due reason=minutes since={launched}"))
     );
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[]}));
-    assert_eq!(due("60")["result"]["line"], Value::Null);
+    assert_eq!(report("due", "60")["result"]["line"], Value::Null);
     assert_eq!(calls(), "", "no gh call before the count");
     world.write_fleet(&json!({"issue_id":"oversee","lanes":[{"item":"KEN-1","status":"done","launched_at":launched}]}));
-    let reply = due("0");
+    let reply = report("due", "0");
     assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
     assert!(!calls().is_empty());
+    let reply = report("render", "0");
+    assert_eq!(reply["refusal"]["key"], "auth-failed", "{reply}");
     // The project's bot token counts the landing where the inherited one is
     // revoked.
     let closed = report_closed_page("owner/repo", 1);
@@ -6282,8 +6306,8 @@ fn report_retry_reads_the_box_before_it_sends_again() {
     let summary = world.path().join("summary.txt");
     std::fs::write(&summary, "The report is ready.").unwrap();
     let now = epoch("2026-10-01T14:00:00Z");
-    assert!(report::write(&ctx, now, &summary, false).is_err());
-    let retried = report::write(&ctx, now + 1, &summary, false).unwrap();
+    assert!(report::write(&ctx, now, &summary, false, || Ok(())).is_err());
+    let retried = report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap();
     assert!(retried["notice_id"].as_str().is_some(), "{retried}");
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "notice\n");
 }
@@ -6308,7 +6332,7 @@ fn report_refuses_a_same_minute_legacy_attempt_without_sending_its_incomplete_fi
 
     for text in [legacy_summary, "New report summary."] {
         std::fs::write(&summary, text).unwrap();
-        let refused = report::write(&ctx, now + 1, &summary, false).unwrap_err();
+        let refused = report::write(&ctx, now + 1, &summary, false, || Ok(())).unwrap_err();
         assert_eq!(
             refused.fields(),
             vec![("cause".to_owned(), "legacy-report-attempt".to_owned())]
@@ -6326,7 +6350,7 @@ fn report_refuses_a_same_minute_legacy_attempt_without_sending_its_incomplete_fi
         std::fs::read_to_string(&attempt).unwrap(),
         record.to_string()
     );
-    let next = report::write(&ctx, now + 60, &summary, false).unwrap();
+    let next = report::write(&ctx, now + 60, &summary, false, || Ok(())).unwrap();
     assert!(next["notice_id"].as_str().is_some());
     assert!(
         next["body"]
@@ -6357,7 +6381,7 @@ fn report_attempt_records_end_with_their_report() {
     let summary = world.path().join("summary.txt");
     std::fs::write(&summary, "Last year's report.").unwrap();
     let then = epoch("2026-10-01T14:00:00Z");
-    assert!(report::write(&ctx, then, &summary, false).is_err());
+    assert!(report::write(&ctx, then, &summary, false, || Ok(())).is_err());
     let dir = ctx.settings.store.progress_report_dir.clone();
     let file = dir.join("10-01-14-00.md");
     let attempt = dir.join("10-01-14-00.notice.json");
@@ -6366,7 +6390,7 @@ fn report_attempt_records_end_with_their_report() {
     ctx.settings.lane_mail_cli = real;
     std::fs::write(&summary, "This year's report.").unwrap();
     let year = epoch("2027-10-01T14:00:00Z");
-    let written = report::write(&ctx, year, &summary, false).unwrap();
+    let written = report::write(&ctx, year, &summary, false, || Ok(())).unwrap();
     assert!(written["notice_id"].as_str().is_some(), "{written}");
     assert_eq!(
         std::fs::metadata(&file)
@@ -6384,7 +6408,7 @@ fn report_attempt_records_end_with_their_report() {
     );
     // A second report with the same summary within the mailbox's day
     // window still delivers its own attachment and dated caption.
-    let again = report::write(&ctx, year + 120, &summary, false).unwrap();
+    let again = report::write(&ctx, year + 120, &summary, false, || Ok(())).unwrap();
     assert_ne!(again["notice_id"], written["notice_id"]);
     assert!(dir.join("10-01-14-02.md").exists());
 }

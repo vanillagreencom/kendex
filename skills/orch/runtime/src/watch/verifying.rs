@@ -1543,6 +1543,7 @@ fn close_out_owns_boxes(
         state::DeliveryIdentity::Pr { pr } => Some(state::BoxDelivery { repo: key.repo, pr }),
         state::DeliveryIdentity::Commit { .. } => None,
     };
+    let phase = crate::ops::cycle::phase_window(lane, &snapshot.fleet_log);
     let held = snapshot
         .intents
         .iter()
@@ -1558,7 +1559,7 @@ fn close_out_owns_boxes(
             state::CloseKind::of(held.close.as_ref()) == state::CloseKind::Full
                 && held.close_attempt.as_ref().map_or_else(
                     || held.lane_since == lane.session_since,
-                    |attempt| attempt.matches(lane),
+                    |attempt| attempt.matches(lane, phase),
                 )
         });
     let bound = if let Some(held) = &held {
@@ -1570,7 +1571,6 @@ fn close_out_owns_boxes(
         };
         Some(pull)
     } else {
-        let phase = crate::ops::cycle::phase_window(lane, &snapshot.fleet_log);
         crate::ops::cycle::current_cycle(lane, phase)
             .and_then(|cycle| state::DeliveryKey::cycle(cycle, lane.repo.as_deref()))
             .and_then(as_pull)

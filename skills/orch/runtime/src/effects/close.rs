@@ -548,7 +548,7 @@ pub fn close_lane(
             || matches!(r.mode, CloseMode::Close | CloseMode::IfTerminal) && !legacy_exit)
     {
         if let Some(proof) = &members.close_attempt {
-            if !proof.matches(&lane) {
+            if !proof.matches(&lane, phase) {
                 return Err(refused("lane-moved", &[("item", &r.item)]));
             }
             close.close_attempt.replace(Some(proof.clone()));
@@ -1280,7 +1280,11 @@ impl Close<'_> {
                 })
             });
         let direct_or_no_pr = match &delivery {
-            Some(ops::Delivery::Pr { .. }) => false,
+            // An inferred PR supplies attribution. It cannot replace the
+            // approval gate unless the close already has a checklist binding.
+            Some(ops::Delivery::Pr { .. }) => {
+                completed && !named && !recorded_for_boxes && !held_for_boxes
+            }
             Some(ops::Delivery::Commit { .. }) => !matches!(
                 ground,
                 Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
@@ -1288,7 +1292,9 @@ impl Close<'_> {
             None => recorded_pr.is_none() && completed,
         };
         let implicit_pr = mode == Some(false)
-            && (recorded_pr.is_some() || held_for_boxes)
+            && (recorded_for_boxes
+                || held_for_boxes
+                || recorded_pr.is_some() && self.delivery_proof.borrow().is_none())
             && (completed || matches!(ground, Ground::Ended("merged")));
         let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
             let item = self.item();
@@ -1402,6 +1408,28 @@ impl Close<'_> {
                     open = boxes_disposed;
                     true
                 }
+                boxes::Completion::NumberingUnread { note, comment } if held.is_none() => {
+                    // A first named close leaves its numbered proofs for manual matching.
+                    landing.box_gap = Some(note.clone());
+                    landing.notes.push(note);
+                    landing.comment = key.map(|item| state::BoxGapComment {
+                        item: item.to_owned(),
+                        body: comment,
+                    });
+                    true
+                }
+                boxes::Completion::NumberingUnread { note, .. }
+                    if boxes_disposed
+                        || held.is_some_and(|prior| {
+                            prior.checklist_pending != Some(true)
+                                && (prior.checklist_pending == Some(false)
+                                    || prior.box_gap.is_some())
+                        }) =>
+                {
+                    landing.notes.push(note);
+                    open = boxes_disposed;
+                    false
+                }
                 boxes::Completion::Supersession(retry) => {
                     return Err(refused(
                         "supersession-unsettled",
@@ -1423,6 +1451,7 @@ impl Close<'_> {
                     false
                 }
                 boxes::Completion::KnownGap { note, .. }
+                | boxes::Completion::NumberingUnread { note, .. }
                 | boxes::Completion::Unsettled { note, .. } => {
                     let mut words = note.split_whitespace();
                     let state = words.next().unwrap_or("").trim_start_matches("boxes-");
@@ -1820,11 +1849,9 @@ impl Close<'_> {
         phase: ops::cycle::PhaseWindow,
         exact: Option<(&str, u64)>,
     ) -> Result<Option<ops::cycle::TerminalLanding>> {
-        let mut repos = self.settings.reads.watched(std::iter::empty());
+        let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
+        let mut repos = self.settings.reads.watched(primary.as_deref());
         repos.retain(|repo| repo.contains('/'));
-        if let Ok(repo) = crate::repo::of_lane(None, &self.settings.roots.project) {
-            repos.push(repo);
-        }
         let gh = crate::watch::github::handle(Path::new("gh"));
         ops::cycle::terminal_landing(
             &gh,
@@ -1918,6 +1945,7 @@ impl Close<'_> {
             .map_or(delivery, |key| key.request());
         self.close_attempt.replace(Some(state::CloseAttempt::merged(
             self.lane,
+            self.phase,
             delivery,
             self.r.recover_close_out,
             self.r.delivery.is_none() && self.retry_close.is_none(),
@@ -1988,6 +2016,7 @@ impl Close<'_> {
         self.legacy_recovery
             .replace(Some(state::CloseAttempt::merged(
                 self.lane,
+                self.phase,
                 key.request(),
                 true,
                 false,
@@ -2017,8 +2046,12 @@ impl Close<'_> {
         let Some((phase, session)) = phase.zip(session) else {
             return Ok(None);
         };
-        let merged =
-            crate::watch::github::recovered_merge_at(&self.settings.roots.project, lane, delivery)?;
+        let merged = crate::watch::github::recovered_merge_at(
+            &self.settings.roots.project,
+            lane,
+            self.phase,
+            delivery,
+        )?;
         Ok(merged.filter(|at| (phase..session).contains(at)))
     }
 

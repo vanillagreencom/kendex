@@ -257,6 +257,23 @@ struct HistoryEdit {
     updated_description: Nullable<bool>,
 }
 
+#[derive(Clone, Copy)]
+enum NumberingIssue {
+    BoundaryUnread,
+    HistoryUnread,
+    DescriptionEdited,
+}
+
+impl NumberingIssue {
+    fn word(self) -> &'static str {
+        match self {
+            Self::BoundaryUnread => "boundary-unread",
+            Self::HistoryUnread => "history-unread",
+            Self::DescriptionEdited => "description-edited",
+        }
+    }
+}
+
 /// Numbered proof is safe to apply only when the complete tracker history
 /// covers the PR's opening and still names the description we numbered.
 fn numbering(
@@ -265,44 +282,45 @@ fn numbering(
     pull: &Pull,
     merged_at: &str,
     description: &str,
-) -> Result<(), &'static str> {
+) -> Result<(), NumberingIssue> {
+    use NumberingIssue::{BoundaryUnread, DescriptionEdited, HistoryUnread};
     let Nullable::Present(opened) = &pull.created_at else {
-        return Err("boundary-unread");
+        return Err(BoundaryUnread);
     };
-    let opened: Timestamp = opened.parse().map_err(|_| "boundary-unread")?;
-    let merged: Timestamp = merged_at.parse().map_err(|_| "boundary-unread")?;
+    let opened: Timestamp = opened.parse().map_err(|_| BoundaryUnread)?;
+    let merged: Timestamp = merged_at.parse().map_err(|_| BoundaryUnread)?;
     if opened > merged {
-        return Err("boundary-unread");
+        return Err(BoundaryUnread);
     }
     let out = run_linear(
         settings,
         "description-history",
         &["issues", "description-history", item],
     )
-    .map_err(|_| "history-unread")?;
+    .map_err(|_| HistoryUnread)?;
     if !out.status.success() {
-        return Err("history-unread");
+        return Err(HistoryUnread);
     }
     let read: DescriptionHistory =
-        serde_json::from_slice(&out.stdout).map_err(|_| "history-unread")?;
+        serde_json::from_slice(&out.stdout).map_err(|_| HistoryUnread)?;
     let issue = read.issue;
-    let created: Timestamp = issue.created_at.parse().map_err(|_| "boundary-unread")?;
+    let created: Timestamp = issue.created_at.parse().map_err(|_| BoundaryUnread)?;
     if created > opened {
-        return Err("boundary-unread");
+        return Err(BoundaryUnread);
     }
     if issue.history.page_info.has_next_page {
-        return Err("history-unread");
+        return Err(HistoryUnread);
     }
     if issue.description != description {
-        return Err("description-edited");
+        return Err(DescriptionEdited);
     }
     for edit in issue.history.nodes {
-        let at: Timestamp = edit.created_at.parse().map_err(|_| "history-unread")?;
-        let updated: Timestamp = edit.updated_at.parse().map_err(|_| "history-unread")?;
+        let at: Timestamp = edit.created_at.parse().map_err(|_| HistoryUnread)?;
+        let updated: Timestamp = edit.updated_at.parse().map_err(|_| HistoryUnread)?;
         match edit.updated_description {
-            Nullable::Absent => return Err("history-unread"),
+            Nullable::Absent => return Err(HistoryUnread),
             Nullable::Present(true) if at >= opened || updated >= opened => {
-                return Err("description-edited");
+                return Err(DescriptionEdited);
             }
             Nullable::Null | Nullable::Present(_) => {}
         }
@@ -367,6 +385,10 @@ pub enum Completion {
         comment: String,
         requires_disposal: bool,
     },
+    NumberingUnread {
+        note: String,
+        comment: String,
+    },
     Supersession(SupersessionRetry),
     Unsettled {
         note: String,
@@ -409,6 +431,9 @@ pub fn complete(
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
+        Some(Outcome::NumberingUnread { note, comment }) => {
+            Completion::NumberingUnread { note, comment }
+        }
         Some(Outcome::Unevidenced {
             ticked,
             note,
@@ -535,6 +560,10 @@ enum Outcome {
         note: String,
         comment: String,
     },
+    NumberingUnread {
+        note: String,
+        comment: String,
+    },
     /// Boxes left unticked, held or unknown.
     Unsettled {
         note: String,
@@ -546,21 +575,30 @@ fn manual_matching(
     merged: &Merged<'_>,
     open: &[u64],
     published: &BTreeMap<u64, String>,
-    reason: &str,
+    issue: NumberingIssue,
 ) -> Outcome {
     let numbers = box_list(&published.keys().copied().collect::<Vec<_>>());
     let open = box_list(open);
-    Outcome::Unevidenced {
-        ticked: None,
-        note: format!("boxes-unticked cause=evidence-{reason} boxes={open} manual-match={numbers}"),
-        comment: format!(
-            "## Done-when evidence needs manual matching\n\n\
+    let reason = issue.word();
+    let note =
+        format!("boxes-unticked cause=evidence-{reason} boxes={open} manual-match={numbers}");
+    let comment = format!(
+        "## Done-when evidence needs manual matching\n\n\
              The close could not verify checklist numbering against {}#{} (`{reason}`).\n\n\
              - Numbered proofs to match manually: {numbers}\n\
              - Boxes missing proof at the checklist read: {open}\n\n\
              A box without evidence may already be checked.\n",
-            merged.repo, merged.pr
-        ),
+        merged.repo, merged.pr
+    );
+    match issue {
+        NumberingIssue::DescriptionEdited => Outcome::Unevidenced {
+            ticked: None,
+            note,
+            comment,
+        },
+        NumberingIssue::BoundaryUnread | NumberingIssue::HistoryUnread => {
+            Outcome::NumberingUnread { note, comment }
+        }
     }
 }
 
@@ -767,7 +805,12 @@ fn settle(
             if merged.explicit
                 && diagnostic(&stderr, |key| key == "done-when-description-changed").is_some()
             {
-                return Some(manual_matching(merged, &open, &lines, "description-edited"));
+                return Some(manual_matching(
+                    merged,
+                    &open,
+                    &lines,
+                    NumberingIssue::DescriptionEdited,
+                ));
             }
             match SupersessionRetry::of(&stderr, out.status.code()) {
                 Some(retry) => Some(Outcome::Supersession(retry)),

@@ -1193,16 +1193,22 @@ pub fn close_out_delivery(
     }
 }
 
-pub(crate) fn recovery_recorded(lane: &Lane) -> Option<(String, u64)> {
-    recorded(lane).or_else(|| {
-        let repo = lane.repo.as_ref()?;
-        ["parked", "pending_pr", "cycle"].iter().find_map(|key| {
-            Some((
-                repo.to_ascii_lowercase(),
-                lane.extra.get(*key)?.get("pr")?.as_u64()?,
-            ))
+pub(crate) fn recovery_recorded(
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+) -> Option<(String, u64)> {
+    let records = [
+        lane.extra.get("parked"),
+        lane.extra.get("pending_pr"),
+        crate::ops::cycle::current_cycle(lane, phase),
+    ];
+    let find = |fallback| {
+        records.into_iter().flatten().find_map(|record| {
+            let repo = record["repo"].as_str().or(fallback)?;
+            Some((repo.to_ascii_lowercase(), record["pr"].as_u64()?))
         })
-    })
+    };
+    find(None).or_else(|| find(lane.repo.as_deref()))
 }
 
 /// Authenticate the selected PR through the project's GitHub reader. A
@@ -1211,11 +1217,12 @@ pub(crate) fn recovery_recorded(lane: &Lane) -> Option<(String, u64)> {
 pub(crate) fn recovered_merge_at(
     project: &Path,
     lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
     delivery: &state::BoxDelivery,
 ) -> Result<Option<u64>> {
     let state::BoxDelivery { repo, pr } = delivery;
     verify::validate_repo(repo)?;
-    let original = recovery_recorded(lane);
+    let original = recovery_recorded(lane, phase);
     let in_lane_repo = lane
         .repo
         .as_deref()

@@ -301,7 +301,7 @@ The members' rules, in the table's order:
 `fleet_log` kinds are `proposal`, `ruling`, `close`, `peer`, `use1`, `cycle`, `token`, `landing-disposed`, `model-switched`, `model-unavailable`, `model-recovery-limit` and `model-recovery-reset`.
 
 - The confirmed close writes `close`, `cycle` and `landing-disposed`. `orch-runtime cycle rollup` writes `cycle`. The model checks write the `model-` kinds. `state standing lift` and `state standing expire` write their own `ruling` rows.
-- A close with a confirmed delivery adds `delivery` to its primary `cycle` row. It holds `key` (normalized repository and PR or resolved commit), `phase`, `merged_at` (epoch seconds), and `carried_items`. The carried items come from joins saved under the close intent when it admitted the delivery, in the same phase and at or before the merge. The landed-item report cadence reads that membership. The saved row also supplies delivery evidence for the written report.
+- A close with a confirmed delivery adds `delivery` to its primary `cycle` row. It holds `key` (normalized repository and PR or resolved commit), `phase`, `merged_at` (epoch seconds), and `carried_items`. The carried items come from joins saved under the close intent when it admitted the delivery, in the same phase and at or before the merge. Report cadence and the written report's fleet landed count use that saved membership.
 - A close with a checklist gap keeps `box_gap` on its intent and confirmed `close` row. Its `note` identifies missing evidence or manual matching. `comment_at_confirmation` is `not-attempted` when the journal confirms the close. The automatic close reports its later comment outcome in its reply.
 - Every other row goes through `state log append`, never a pointer `append`.
 - `state log append` stamps an absent `at`.
@@ -366,7 +366,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `model`, `effort`, `permission`, `allow_all` | The launch line's model, effort word and permission word, each null where the line names none, and the Copilot allow-all grant. |
 | `class`, `class_reason`, `class_missed` | The model class the assignment runs at (`top`, `standard`, `light`, `fast`), its reason, and a retired attempt below `standard`. |
 | `session_id`, `session_since`, `launched_at`, `running_at` | The bound harness session; the UTC time the launch or relaunch started; the first launch's time; the time the lane read `running`. |
-| `phase_since` | The UTC start of the current phase. A launch over a `done` row starts a new phase. A same-phase relaunch keeps this field. When a legacy row has no phase date, a relaunch uses the prior session's start as the earliest proven date in the phase. |
+| `phase_since` | The UTC start of the current phase. A launch over a `done` row starts a new phase. A same-phase relaunch keeps this field. A legacy relaunch can fill it from a proved first launch. It stays absent when the phase has only a strict previous-close or prior-landing floor, or when its start is unreadable. |
 | `launch_attempt` | The current launch intent ID, written at admission and passed to the worker for close-out. |
 | `status` | `preparing`, `running`, `stopped`, `parked` or `done`. |
 | `restart_closed` | The intent id of the `restart-recovery` close that left the lane `stopped` with no successor launch. |

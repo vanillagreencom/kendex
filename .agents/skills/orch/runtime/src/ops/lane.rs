@@ -692,10 +692,6 @@ pub enum Delivery {
 }
 
 impl Delivery {
-    pub(crate) fn from_cycle(lane: &Lane) -> Option<Self> {
-        Self::from_cycle_value(lane.extra.get("cycle")?)
-    }
-
     pub(crate) fn from_cycle_value(cycle: &Value) -> Option<Self> {
         if let Some(pr) = cycle["pr"].as_u64() {
             return Some(Self::Pr {
@@ -2360,7 +2356,7 @@ pub(super) fn close_owned_resources(
         .identity
         .as_ref()
         .and_then(|identity| identity.close_attempt.as_ref())
-        && !proof.matches(&lane)
+        && !proof.matches(&lane, phase_of(doc, &lane))
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
     }
@@ -2610,6 +2606,14 @@ pub(super) fn close_owned_resources(
     })
 }
 
+fn phase_of(doc: &Document, lane: &Lane) -> Option<super::cycle::PhaseWindow> {
+    let log: &[Value] = doc
+        .get("fleet_log")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice);
+    super::cycle::phase_window(lane, log)
+}
+
 fn admit_delivery(
     doc: &Document,
     lane: &Lane,
@@ -2617,13 +2621,7 @@ fn admit_delivery(
     attempt: Option<&state::CloseAttempt>,
 ) -> Result<state::HeldDelivery> {
     crate::verify::validate_repo(&proof.key.repo)?;
-    let log: &[Value] = doc
-        .get("fleet_log")
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice);
-    if super::cycle::phase_window(lane, log).unwrap_or(super::cycle::PhaseWindow::Unread)
-        != proof.phase
-    {
+    if phase_of(doc, lane).unwrap_or(super::cycle::PhaseWindow::Unread) != proof.phase {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &lane.item)]).into());
     }
     if proof.at.is_some_and(|at| at < proof.phase.since()) {
@@ -2692,7 +2690,7 @@ fn update_close_on_repeat(
         || members
             .close_attempt
             .as_ref()
-            .is_some_and(|held| !held.matches(lane))
+            .is_some_and(|held| !held.matches(lane, phase_of(doc, lane)))
     {
         return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
     }
@@ -2732,7 +2730,7 @@ fn update_close_on_repeat(
                             .is_empty();
                 if !recorded_attempt
                     || !recovery.is_some_and(|recovery| {
-                        recovery.matches(lane)
+                        recovery.matches(lane, phase_of(doc, lane))
                             && recovery.merge_recovery() == Some(true)
                             && recovery.proven_delivery() == Some(&proof.key.request())
                     })
@@ -3182,7 +3180,7 @@ pub(super) fn intent_lane(
     } || members
         .close_attempt
         .as_ref()
-        .is_some_and(|proof| !proof.matches(lane))
+        .is_some_and(|proof| !proof.matches(lane, phase_of(doc, lane)))
         || (intent.op == EffectOp::LaunchSession && lane.status == LaneStatus::Done);
     if moved {
         return Ok(IntentTarget::Moved {
@@ -5429,6 +5427,7 @@ mod tests {
         request.identity = Some(CloseIdentity {
             close_attempt: Some(state::CloseAttempt::merged(
                 &observed,
+                None,
                 Delivery::Pr {
                     pr: 7,
                     repo: Some("o/r".into()),

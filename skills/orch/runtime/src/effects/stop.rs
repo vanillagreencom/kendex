@@ -28,7 +28,9 @@ use super::grants;
 use super::lane_operation::{
     BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
 };
-use super::{Run, Target, fleet, lane_for_intent, launch_intent_of, pane_harness, read_intent};
+use super::{
+    LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intent_of, pane_harness,
+};
 use crate::error::Result;
 use crate::ops::{LaneObligation, LaneObligationRecord};
 use crate::settings::Settings;
@@ -65,8 +67,13 @@ pub(super) fn stop_effect(
     stale: &[Identity],
     done_sandbox: Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
-    let (lane, item) = lane_for_intent(run.engine.path, intent_id)?;
-    let intent = read_intent(run.engine.path, intent_id)?;
+    let LaneIntentSnapshot {
+        lane,
+        intent,
+        fleet_log,
+        overseer,
+    } = lane_snapshot_for_intent(run.engine.path, intent_id)?;
+    let item = &intent.target;
     let members = LaneMembers::of(run.engine.path, &intent)?;
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         let mut reads = run.close_reads.for_lane(&lane);
@@ -75,8 +82,7 @@ pub(super) fn stop_effect(
         }
         return done_close(run, &intent, &lane, target, reads);
     }
-    let overseer = fleet(run.engine.path)?.overseer;
-    let launch = launch_intent_of(run.engine.path, &item)?;
+    let launch = launch_intent_of(run.engine.path, item)?;
     let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
     // The lane's recorded handles as the durable set, read from the intent
     // where it stands, else bootstrapped from the lane's launch record and
@@ -86,7 +92,7 @@ pub(super) fn stop_effect(
     operation.engine().already_read_stale(stale);
     let close = Close {
         settings: run.settings,
-        item: &item,
+        item,
         lane: &lane,
         seat_view: launch
             .as_ref()
@@ -108,9 +114,9 @@ pub(super) fn stop_effect(
     // refuses with no effect; after one it retries on the recorded set alone
     // and never acts on the new session.
     if operation.lane_moved(&lane)
-        || close
-            .close_attempt
-            .is_some_and(|proof| !proof.matches(&lane))
+        || close.close_attempt.is_some_and(|proof| {
+            !proof.matches(&lane, crate::ops::cycle::phase_window(&lane, &fleet_log))
+        })
     {
         return moved_lane(run, operation, close.overseer, close.observed(json!({})));
     }
@@ -679,33 +685,20 @@ impl Close<'_> {
     }
 
     fn current_attempt_landed(&self) -> bool {
-        if let Some(attempt) = self.close_attempt {
-            if attempt.tokenless_exit() {
-                return false;
-            }
-            if attempt.merge_recovery() == Some(false) {
-                return self.held_delivery.is_none_or(|held| {
+        self.close_attempt.is_some_and(|attempt| {
+            attempt.merge_recovery() == Some(false)
+                && self.held_delivery.is_none_or(|held| {
                     attempt
                         .proven_delivery()
                         .is_some_and(|proved| held.proof.key.request() == *proved)
-                });
-            }
-        }
-        self.held_delivery.is_some_and(|held| {
-            held.proof.named == Some(false)
-                && held.proof.at.is_some_and(|at| {
-                    (held.proof.phase == crate::ops::cycle::PhaseWindow::Unread
-                        || held.proof.phase.contains(at))
-                        && attempt_start(self.lane).is_some_and(|start| at >= start)
                 })
         })
     }
 
     /// Whether the provider's close takes `--merged`, which lets it cut the
-    /// item's archive: only for an item its tracker ended completed, where
-    /// the record's cycle carries the merge or `worktree merged` shows the
-    /// branch merged. A merge that read cannot judge is noted
-    /// `merged-unjudged`, and the close keeps the whole archive.
+    /// item's archive: only for a Completed item with independent proof
+    /// that this attempt landed, or a local checkout whose branch passes
+    /// `worktree merged`. An unread local merge keeps the full archive.
     fn merged(&self, operation: &LaneOperation, observation: &mut Value) -> bool {
         let completed = self.completion.map_or_else(
             || {
@@ -1222,19 +1215,16 @@ impl Close<'_> {
         CloseKind::of(self.ground) == CloseKind::Full
             && (self.ground.is_some_and(CloseGround::ends_item)
                 || self.current_attempt_landed()
-                || self.held_direct_push())
+                || self.held_named_cycle())
     }
 
-    /// A named push still permits the existing base-containment checks
-    /// for its item's branches when GitHub's activity stamp was unread.
-    fn held_direct_push(&self) -> bool {
-        let Some(held) = self.held_delivery.filter(|held| {
-            held.proof.named == Some(true)
-                && matches!(
-                    held.proof.key.identity,
-                    crate::state::DeliveryIdentity::Commit { .. }
-                )
-        }) else {
+    /// A named delivery's admitted cycle permits the existing containment
+    /// check for origin branches. Provider teardown requires attempt proof.
+    fn held_named_cycle(&self) -> bool {
+        let Some(held) = self
+            .held_delivery
+            .filter(|held| held.proof.named == Some(true))
+        else {
             return false;
         };
         self.cycle.is_some_and(|cycle| {
@@ -1616,38 +1606,43 @@ fn reconcile_observation(item: &str, mut observation: Value) -> Value {
 /// processes by token and closing its own panes.
 pub(super) fn reconcile_close(
     run: &Run,
-    intent: &Intent,
+    queued: &Intent,
     listings: Option<&mut HostListings>,
     observed: &mut Option<hosted::ListedSandbox>,
 ) -> Result<EffectOutcome> {
-    let (lane, item) = lane_for_intent(run.engine.path, &intent.id)?;
+    let LaneIntentSnapshot {
+        lane,
+        intent,
+        fleet_log,
+        overseer,
+    } = lane_snapshot_for_intent(run.engine.path, &queued.id)?;
+    let intent = &intent;
+    let item = &intent.target;
     let members = LaneMembers::of(run.engine.path, intent)?;
     if let Some(target) = members.close.as_ref().and_then(CloseGround::done_sandbox) {
         return reconcile_done(run, intent, &lane, target, listings, observed);
     }
-    let overseer = fleet(run.engine.path)?.overseer;
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
     let progress = close_progress(&members, intent);
     let hold = |operation: LaneOperation, mut observation: Value| {
         progress.carry(&mut observation);
-        operation.hold(reconcile_observation(&item, observation))
+        operation.hold(reconcile_observation(item, observation))
     };
     // Every standing handle is read by its own key first: a wake the lane's
     // writer replaced, or a replacement foreground whose pane is gone, is read
     // here whatever the lane record names now.
     operation.engine().read_standing(overseer)?;
     if operation.lane_moved(&lane)
-        || members
-            .close_attempt
-            .as_ref()
-            .is_some_and(|proof| !proof.matches(&lane))
+        || members.close_attempt.as_ref().is_some_and(|proof| {
+            !proof.matches(&lane, crate::ops::cycle::phase_window(&lane, &fleet_log))
+        })
     {
         return moved_lane(
             run,
             operation,
             overseer,
-            reconcile_observation(&item, json!({})),
+            reconcile_observation(item, json!({})),
         );
     }
     if members.checklist_pending == Some(true) {
@@ -1721,7 +1716,7 @@ pub(super) fn reconcile_close(
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
         }
-        let launch = launch_intent_of(run.engine.path, &item)?;
+        let launch = launch_intent_of(run.engine.path, item)?;
         remove_local_grant_files(
             &lane,
             launch
@@ -1729,7 +1724,7 @@ pub(super) fn reconcile_close(
                 .and_then(|launch| launch.seat_view.as_deref()),
         )?;
         let mut outcome =
-            operation.settle(Word::Confirmed, reconcile_observation(&item, observation));
+            operation.settle(Word::Confirmed, reconcile_observation(item, observation));
         // A recorded handle still standing after every read is the repeated
         // close's to stop: `stop: pending`, built from the set, never from
         // the lane record.
