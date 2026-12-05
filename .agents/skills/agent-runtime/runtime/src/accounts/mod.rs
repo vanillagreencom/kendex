@@ -1427,17 +1427,11 @@ const MONTHLY: &str = "monthly";
 const PACED: &str = "paced";
 
 #[derive(Clone, Copy)]
-enum CountedQuota {
-    Whole { remaining: u64, granted: u64 },
-    Float { remaining: f64, granted: f64 },
-}
-
-#[derive(Clone, Copy)]
 struct MonthlyRoom {
     used: f64,
     left: f64,
     paced: Option<f64>,
-    credits: Option<CountedQuota>,
+    whole_credits: Option<(u64, u64)>,
 }
 
 impl MonthlyRoom {
@@ -1447,7 +1441,7 @@ impl MonthlyRoom {
             return None;
         }
         let used = number(&row.raw, "monthly_pct")?;
-        let (left, credits) = row
+        let (left, whole_credits) = row
             .credits
             .as_ref()
             .and_then(|credits| {
@@ -1456,43 +1450,27 @@ impl MonthlyRoom {
                 let granted = credits.get("granted")?;
                 let remaining = credits.get("remaining")?;
                 let grant = granted.as_f64().filter(|g| *g > 0.0)?;
-                let balance = remaining.as_f64()?;
-                let left = 100.0 * (balance / grant).clamp(0.0, 1.0);
-                let counted = (row.measured_through == LOCAL).then(|| {
-                    match whole_credit_count(remaining).zip(whole_credit_count(granted)) {
-                        Some((remaining, granted)) => CountedQuota::Whole { remaining, granted },
-                        None => CountedQuota::Float {
-                            remaining: balance,
-                            granted: grant,
-                        },
-                    }
-                });
-                Some((left, counted))
+                let left = 100.0 * (remaining.as_f64()? / grant).clamp(0.0, 1.0);
+                let whole = if row.measured_through == LOCAL {
+                    whole_credit_count(remaining).zip(whole_credit_count(granted))
+                } else {
+                    None
+                };
+                Some((left, whole))
             })
             .unwrap_or((100.0 - used, None));
         Some(Self {
             used,
             left,
             paced: Self::period_left(row, now).map(|remaining| left - 100.0 * remaining),
-            credits,
+            whole_credits,
         })
     }
 
     fn reaches_mark(self, mark: u32) -> bool {
-        match self.credits {
-            Some(CountedQuota::Whole { remaining, granted }) => {
+        match self.whole_credits {
+            Some((remaining, granted)) => {
                 u128::from(remaining.min(granted)) * 100 <= u128::from(mark) * u128::from(granted)
-            }
-            Some(CountedQuota::Float { remaining, granted }) => {
-                // Scale both products by the same power of two if either
-                // could overflow. Keep the original fractional counts.
-                let scale = if granted > f64::MAX / 100.0 {
-                    1.0 / 128.0
-                } else {
-                    1.0
-                };
-                remaining.clamp(0.0, granted) * (100.0 * scale)
-                    <= granted * (f64::from(mark) * scale)
             }
             None => self.left <= f64::from(mark),
         }

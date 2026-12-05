@@ -10240,6 +10240,12 @@ fn running_headroom_marks_read_the_balance_of_a_paced_account() {
 
 #[test]
 fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
+    for (remaining, granted, mark) in [(70_000.0, 1_000_000.0, "7"), (5_000.1, 100_002.0, "5")] {
+        assert_local_credit_mark(remaining, granted, mark);
+    }
+}
+
+fn assert_local_credit_mark(remaining: f64, granted: f64, mark: &str) {
     let mut fleet = Fleet::new(4);
     fleet.init_fleet();
     let account = fleet.state_dir().join(".copilot");
@@ -10258,8 +10264,8 @@ fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
         json!({
             "quota_reset_date_utc": clock::iso_utc(epoch_now() + 26 * 86_400),
             "quota_snapshots": {"premium_interactions": {
-                "entitlement": 1_000_000,
-                "remaining": 70_000,
+                "entitlement": granted,
+                "remaining": remaining,
                 "token_based_billing": true,
             }},
         })
@@ -10275,7 +10281,7 @@ fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
         ("AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(), account.clone()),
         (
             "AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT".to_owned(),
-            "7".to_owned(),
+            mark.to_owned(),
         ),
         ("ORCH_OVERSEER_WALL_MINUTES".to_owned(), "0".to_owned()),
     ]);
@@ -10294,7 +10300,7 @@ fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
         "--lane",
         &account,
         "--min-headroom-pct",
-        "7",
+        mark,
     ]));
     let controller = reply(&fleet.run(&["marks", "--fleet"]));
     let worker = &worker["result"];
@@ -10302,19 +10308,19 @@ fn running_headroom_marks_include_the_exact_counted_credit_boundary() {
     assert_eq!(worker["record"]["measured_through"], "local", "{worker}");
     assert_eq!(
         worker["record"]["credits"]["remaining"].as_f64(),
-        Some(70_000.0),
+        Some(remaining),
         "{worker}"
     );
     assert_eq!(
         worker["record"]["credits"]["granted"].as_f64(),
-        Some(1_000_000.0),
+        Some(granted),
         "{worker}"
     );
     assert_eq!(
         (worker["exit"].as_i64(), controller["key"].as_str()),
         (Some(3), Some("mark-reached")),
-        "worker={worker}\ncontroller={controller}"
+        "{remaining} of {granted} at {mark}%\nworker={worker}\ncontroller={controller}"
     );
     assert_eq!(controller["kind"], "headroom", "{controller}");
-    assert_eq!(controller["value"], "7", "{controller}");
+    assert_eq!(controller["value"], mark, "{controller}");
 }
