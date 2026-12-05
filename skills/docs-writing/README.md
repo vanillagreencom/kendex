@@ -22,9 +22,9 @@ kendex also installs decider, which supplies the decision-record format, and the
 
 ## How it works
 
-The author follows the file-type guidance in [SKILL.md](SKILL.md) to find the rules and example for the document. The author checks existing claims against the code. A focused change edits only the affected text. A rewrite names each file's readers, keeps a rule only where it prevents a real, costly mistake nothing else stops, and checks the result on readers' tasks through the independent review route in the [rewrite workflow](workflows/rewrite.md).
+The author follows the [file-type guidance](SKILL.md#per-file-type) to find the rules and example for the document. The author verifies claims against their source. The [rewrite workflow](workflows/rewrite.md) uses the project's independent review route to check the result on readers' tasks.
 
-On the first Markdown edit of a session, the docs-writing-note hook suggests the default type, rules and example once where commit-guards is installed in the same scope. Without commit-guards, the hook sends the session to the route table in SKILL.md. It never blocks the edit. When the change is committed, and again over the range in CI, the commit-guards md-type check refuses a file that leaves a fence or block open, and md-refs checks references. Refresh delivers the skill and the hook, so a repository needs no `AGENTS.md` line that sends Markdown edits here.
+On the first eligible Markdown edit of a session, the docs-writing-note hook uses the commit-guards `md-type` command to suggest the default type, rules and example. A project hook can use the global installation when its own scope has no `md-type`. When the hook has no file-type route, it points to the file-type table. The edit proceeds in either case. Where the project enables commit-guards, it checks changes at commit and can check a commit range in CI. Its md-type check rejects selected Markdown files with an unclosed fence or block. Its md-refs check verifies selected references. Refresh delivers the skill and the hook, so a repository needs no `AGENTS.md` line that sends Markdown edits here.
 
 ## Setup
 
