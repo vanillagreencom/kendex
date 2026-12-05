@@ -705,8 +705,8 @@ class Sources:
         except ValueError as error:
             raise source_failure(package + "/" + script, "local:" + self.session.home, error) from error
 
-    def registered_entries(self, target):
-        """The destination's complete registry, with every entry in state ok."""
+    def registered(self, target):
+        """Every folder the destination's registry names, all in state ok."""
         try:
             with self.bounded("project-list", target.key, "project-list", target.key) as timeout:
                 entries = watch.destination_projects(target, timeout=timeout)
@@ -716,10 +716,7 @@ class Sources:
                         raise watch.Failure("project-list", "registration-unreadable", entry.state, detail)
         except watch.Failure as error:
             raise source_failure("project-list", target.key, error) from error
-        return entries
-
-    def registered(self, target):
-        return [entry.folder for entry in self.registered_entries(target)]
+        return [entry.folder for entry in entries]
 
     def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=False, saved=None,
                   partial=False, registration_only=False):
@@ -812,22 +809,17 @@ class Sources:
             roots.append(self.session.home)
         return roots
 
-    def registration_coverage(self, destination, borrowed):
-        """Confirm saved roots from the registry or through its aliases."""
+    def registration_coverage(self, destination):
+        """Canonical roots from a complete read, or None while coverage is unread."""
         target = self.declared(destination)
         if target is None:
             return set()
-        entries = self.registered_entries(target)
-        declared = {entry.folder for entry in entries if not entry.linked}
-        folders = [entry.folder for entry in entries]
-        if not target.host and self.session.home not in folders:
-            folders.append(self.session.home)
-            declared.add(self.session.home)
-        # A direct registration proves membership even while its mailbox is
-        # unreadable. Resolve aliases only for roots the list did not prove.
-        if borrowed <= declared:
-            return declared
-        return {record["root"] for record in self.mailboxes(target, folders, registration_only=True)}
+        try:
+            records = self.mailboxes(target, self.read_roots(target), registration_only=True)
+        except Unavailable as error:
+            diagnostic(error, "owner-asks-read", destination=destination)
+            return None
+        return {record["root"] for record in records}
 
     def destination(self, target, *, include_closes=False, saved=None, partial=False):
         mailboxes, failures = [], []
@@ -1948,16 +1940,16 @@ class OwnerAsks:
                         old = [item for item in source["mailboxes"] if omitted(item)
                                and (item["destination"], item["root"]) not in seen
                                and (not item["own"] or latest.get("homeUnread"))]
-                        # The selected reread proved its route. Other saved
-                        # routes need current registration before borrowing.
-                        borrowed = {}
-                        for item in old:
-                            if item is not mailbox:
-                                borrowed.setdefault(item["destination"], set()).add(item["root"])
-                        coverage = {dest: self.sources.registration_coverage(dest, roots)
-                                    for dest, roots in borrowed.items()}
+                        # Only complete coverage can disprove a saved route.
+                        borrowed = dict.fromkeys(item["destination"] for item in old if item is not mailbox)
+                        coverage = {}
+                        for dest in borrowed:
+                            roots = self.sources.registration_coverage(dest)
+                            if roots is not None:
+                                coverage[dest] = roots
                         source["mailboxes"] = latest["mailboxes"] + [
-                            item for item in old if item is mailbox or item["root"] in coverage[item["destination"]]]
+                            item for item in old if item is mailbox or item["destination"] not in coverage
+                            or item["root"] in coverage[item["destination"]]]
                         if latest.get("homeUnread") and not mailbox["own"]:
                             source.update(homeUnread=True, knownHomeCopies=latest.get("knownHomeCopies", []))
                     return saved["at"], source, older_complete

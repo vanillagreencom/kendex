@@ -993,6 +993,7 @@ class PublicOwnerAsks(MailWorld):
     def test_older_page_later_uses_recovered_registry_membership(self):
         cases = (
             ("moved", 0, "accepted", "snoozed"),
+            ("moved-registered-directory", 0, "accepted", "snoozed"),
             ("removed", 0, "refused", "open"),
             ("duplicate", 1, "unavailable", None),
         )
@@ -1017,20 +1018,23 @@ class PublicOwnerAsks(MailWorld):
                         shutil.copytree(prior, moved, symlinks=True)
                     else:
                         prior.rename(moved)
+                        if change == "moved-registered-directory":
+                            prior.mkdir()
                     self.register(self.registry, self.home, moved)
                 result, partial = self.run_cli()
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(partial["unread"])
                 self.assertEqual([row["id"] for row in partial["rows"]], [] if change == "removed" else [earlier["id"]])
 
-                self.register(registry, origin, *((prior,) if change == "duplicate" else ()))
+                retained = (prior,) if change in ("duplicate", "moved-registered-directory") else ()
+                self.register(registry, origin, *retained)
                 if change == "duplicate":
                     result, receipt = self.run_cli()
                 else:
                     result, receipt = self.act_cli("later", selected, change, until="2099-01-01T00:00:00Z")
                 self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")),
                                  (code, kind, state), result.stderr + result.stdout)
-                if change == "moved":
+                if kind == "accepted":
                     result, snoozed = self.run_cli(view="snoozed")
                     self.assertEqual((result.returncode, [row["id"] for row in snoozed["rows"]]),
                                      (0, [selected["id"]]), result.stderr)
@@ -1041,6 +1045,34 @@ class PublicOwnerAsks(MailWorld):
                     result, fresh_receipt = self.act_cli("later", selected, "fresh", until="2099-01-01T00:00:00Z")
                     self.assertEqual((result.returncode, fresh_receipt.get("kind"), fresh_receipt.get("state")),
                                      (code, kind, state), result.stderr)
+
+    def test_older_page_later_keeps_saved_rows_from_a_still_unread_registry(self):
+        origin, registry = self.remote_origin("selected")
+        other = make_project(self.root / "other")
+        other_registry = self.root / "other-registry"
+        self.register(other_registry, other)
+        self.env["OTHER_REGISTRY"] = str(other_registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="fixture other"\n')
+        self.ssh('#!' + BASH + '\nset -euo pipefail\n'
+                 'case "$1" in fixture) registry="$REMOTE_REGISTRY";; other) registry="$OTHER_REGISTRY";; esac\n'
+                 'if [ "$2" = "kendex project list --json" ]; then\n'
+                 '  [ -s "$registry" ] || exit 255\n'
+                 '  cat "$registry"; exit\n'
+                 'fi\nexec "$BASH" -c "$2"\n')
+        for root in (origin, other):
+            self.mail(root, "ask", root.name, "--to", "owner", "--options", "yes,no", "--reserved")
+        result, complete = self.run_cli()
+        self.assertEqual((result.returncode, complete["activeCount"]), (0, 2), result.stderr)
+        selected = next(row for row in complete["rows"] if row["what"] == origin.name)
+        for path in (registry, other_registry):
+            path.write_text("")
+        result, partial = self.run_cli()
+        self.assertEqual((result.returncode, partial["rows"], len(partial["unread"])), (0, [], 2), result.stderr)
+
+        self.register(registry, origin)
+        result, receipt = self.act_cli("later", selected, "still-unread", until="2099-01-01T00:00:00Z")
+        self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")),
+                         (0, "accepted", "snoozed"), result.stderr + result.stdout)
 
     def test_partial_page_reports_every_refused_root_on_an_unread_destination(self):
         origin, registry = self.remote_origin("first-refusal")
