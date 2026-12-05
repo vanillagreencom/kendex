@@ -14733,8 +14733,8 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
 }
 
 /// A hosted Pi lane billing a Claude seat is refused before the provider
-/// creates anything; a hosted Pi lane on its own root is judged on its
-/// host's files once `create` named that root.
+/// creates anything. A hosted Pi lane billing its own root or a Codex
+/// account is judged on its host's files once `create` names the Pi root.
 #[test]
 fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -14761,6 +14761,15 @@ fn a_hosted_pi_lane_is_gated_before_create_and_on_its_host_s_files() {
         (
             "pi",
             Some("github-copilot/gpt-6"),
+            format!(
+                "compaction-on harness=pi file={}/settings.json",
+                root.display()
+            ),
+            true,
+        ),
+        (
+            "pi",
+            Some("openai-codex/gpt-6-astra"),
             format!(
                 "compaction-on harness=pi file={}/settings.json",
                 root.display()

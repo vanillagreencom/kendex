@@ -49,7 +49,8 @@
 //! launch on a `github-copilot/` model spends a Copilot pool: the
 //! provider's `harness=pi` rows and the owner's stated
 //! `AGENT_RUNTIME_COPILOT_POOL` for a root no provider row reads are rows of
-//! the listing like any other.
+//! the listing like any other. A Pi launch on an `openai-codex/` model
+//! spends its Codex account's plan, using the listing's Codex reading.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1238,9 +1239,9 @@ fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountR
 
 /// A launch whose model's provider nothing bills ([`Harness::billed`]'s
 /// `None`: a Pi model naming no provider, or one other than
-/// `pi-claude/`, `github-copilot/` and `anthropic/`) is refused at exit 5
-/// in both forms before any row is read, since nothing measures what it
-/// spends and an unmeasured pool is never room. The chooser's answer
+/// `pi-claude/`, `openai-codex/`, `github-copilot/` and `anthropic/`) is
+/// refused at exit 5 in both forms before any row is read, since nothing
+/// measures what it spends and an unmeasured pool is never room. The chooser's answer
 /// carries the chooser's refusal; the named answer carries none
 /// ([`PickAnswer::Unbilled`]). A named root whose request carries Pi's read
 /// of the model's key ([`PickRequest::provider_key`]) is judged instead
@@ -3183,6 +3184,7 @@ mod tests {
             (Codex, "-", Some(Codex), "plan"),
             (Copilot, "-", Some(Copilot), "copilot"),
             (Pi, "pi-claude/opus", Some(Claude), "plan"),
+            (Pi, "openai-codex/gpt-5.5", Some(Codex), "plan"),
             (Pi, "github-copilot/gpt", Some(Pi), "copilot"),
             (Pi, "anthropic/claude", Some(Pi), "api-credit"),
             (Pi, "other/model", None, "plan"),
@@ -3191,6 +3193,82 @@ mod tests {
             assert_eq!(harness.billed(model), billed, "{harness} {model}");
             assert_eq!(harness.pool(model), pool, "{harness} {model}");
         }
+    }
+
+    #[test]
+    fn named_pi_codex_picks_judge_each_accounts_own_reading() {
+        let now = clock::epoch_secs("2026-12-05T08:00:00Z").unwrap();
+        let cases = [
+            ("/h/.1codex", 10, "room", "lane", 0),
+            ("/h/.3codex", 100, "walled", "walled", 3),
+        ];
+        let rows = cases.map(|(dir, used, verdict, _, _)| {
+            row(json!({
+                "config_dir": dir, "harness": "codex", "measured_through": LOCAL,
+                "status": "ok", "verdict": verdict, "headroom_pct": 100 - used,
+                "weekly_pct": used, "binding_bucket": "weekly",
+                "binding_resets_at": "2026-12-08T08:00:00Z",
+                "resets": {"weekly": "2026-12-08T08:00:00Z"}
+            }))
+        });
+        let tokens = settings::Judged::of(settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
+        for (dir, used, _, expected, exit) in cases {
+            let req = PickRequest {
+                model: Some("openai-codex/gpt-6-astra".to_owned()),
+                lane: Some(dir.to_owned()),
+                projected: true,
+                ..PickRequest::new(Harness::Pi)
+            };
+            let answer = pick(
+                &rows,
+                &req,
+                Naming::Judge,
+                &FleetFacts::default(),
+                &settings(),
+                &tokens,
+                now,
+            );
+            let reply = answer.reply();
+            assert_eq!(reply["answer"], expected, "{dir}: {reply}");
+            assert_eq!(answer.exit(), exit, "{dir}: {reply}");
+            assert_eq!(reply["record"]["harness"], "codex", "{dir}: {reply}");
+            assert_eq!(reply["record"]["config_dir"], dir, "{dir}: {reply}");
+            assert_eq!(reply["record"]["weekly_pct"], used, "{dir}: {reply}");
+        }
+    }
+
+    #[test]
+    fn named_pi_unbilled_picks_refuse_before_reading_account_rows() {
+        let project = tempfile::tempdir().unwrap();
+        let settings = Env {
+            accounts: &settings::Judged::of(settings::ACCOUNT_MAX_PCT_KEY, Err("unread")),
+            account_state: &settings::Judged::of(settings::ACCOUNT_STATE_DIR_KEY, Err("unread")),
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &settings::Judged::of(
+                settings::ACCOUNT_TOKEN_FILES_KEY,
+                Ok(Vec::new()),
+            ),
+        };
+        let req = PickRequest {
+            model: Some("other/model".to_owned()),
+            lane: Some("/h/.pi".to_owned()),
+            ..PickRequest::new(Harness::Pi)
+        };
+        let answer = here::pick(
+            &settings,
+            project.path(),
+            None,
+            &req,
+            Naming::Judge,
+            None,
+            0,
+        )
+        .unwrap();
+        assert!(matches!(answer, PickAnswer::Unbilled { .. }));
+        assert_eq!(answer.exit(), 5);
+        assert_eq!(answer.reply()["answer"], "unmeasured");
     }
 
     /// Fleet's `accounts --json --headroom` answer as recorded on its control
