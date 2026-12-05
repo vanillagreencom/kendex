@@ -155,7 +155,7 @@ To show Jarvis’s owner asks, set `SLACK_ASKS_COMMAND` and `SLACK_HOME_COMMAND`
 
 Both views read active and set-aside asks at one revision. They show counts, reading time, conversation links and reply status. Partial results list unread destinations with their causes. Both views count omitted rows. If `/asks` omits rows, it points to App Home, which can show more.
 
-On exit 1, both views accept complete JSON with `v: 1`, `kind: "unavailable"` and a string `cause`, or the older Jarvis framed cause. The relay checks captured output and the rendered cause for secrets before showing the cause.
+On exit 1, both views accept complete JSON with `v: 1`, `kind: "unavailable"` and a nonempty string `cause`. On exit 0, they also accept the framed cause from older Jarvis installs. The relay checks captured output and the rendered cause for secrets before display.
 
 ## Credential boundary
 
