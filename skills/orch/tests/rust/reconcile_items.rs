@@ -1646,11 +1646,11 @@ esac
         doc["lanes"] = json!([lane]);
         doc["intents"] = json!([intent]);
         match case {
-            "recovered shared" | "recorded shared" => {
+            "recovered shared" => {
                 doc["lanes"][0]["carried"] = json!([{"item": "KEN-1", "at": began}]);
-                if case == "recorded shared" {
-                    doc["intents"][0]["held_delivery"]["joins"] = json!([["KEN-1", phase["at"]]]);
-                }
+            }
+            "recorded shared" => {
+                doc["intents"][0]["held_delivery"]["joins"] = json!([["KEN-1", phase["at"]]]);
             }
             "stale attempt" => {
                 doc["lanes"][0]["session_id"] = json!("replacement");
