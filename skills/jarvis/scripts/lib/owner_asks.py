@@ -154,6 +154,7 @@ except FileNotFoundError:
   common="${common%.}"
   common="${common%$'\n'}"
   jq -cn --arg root "$root" --arg mailbox "$common" '{registered: $root, mailbox: $mailbox}'
+  [ "${registration_only:-false}" != true ] || continue
   if [ -n "${selected_root:-}" ] && [ "$common" != "$selected_root" ]; then
     continue
   fi
@@ -704,23 +705,24 @@ class Sources:
         except ValueError as error:
             raise source_failure(package + "/" + script, "local:" + self.session.home, error) from error
 
-    def registered(self, target):
-        """Every folder the destination's registry names, all in state ok."""
+    def registered_entries(self, target):
+        """The destination's complete registry, with every entry in state ok."""
         try:
-            roots = []
             with self.bounded("project-list", target.key, "project-list", target.key) as timeout:
                 entries = watch.destination_projects(target, timeout=timeout)
                 for entry in entries:
                     if entry.state != "ok":
                         detail = f"{entry.folder}: {entry.cause}" if entry.cause else entry.folder
                         raise watch.Failure("project-list", "registration-unreadable", entry.state, detail)
-                    roots.append(entry.folder)
         except watch.Failure as error:
             raise source_failure("project-list", target.key, error) from error
-        return roots
+        return entries
+
+    def registered(self, target):
+        return [entry.folder for entry in self.registered_entries(target)]
 
     def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=False, saved=None,
-                  partial=False):
+                  partial=False, registration_only=False):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
@@ -741,6 +743,7 @@ class Sources:
             script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
                       f"allow_missing={'true' if allow_missing else 'false'}\n"
                       f"partial={'true' if partial else 'false'}\n"
+                      f"registration_only={'true' if registration_only else 'false'}\n"
                       f"skip_roots=({shlex.join(saved)})\n" + script)
         timeout = None
         try:
@@ -764,9 +767,11 @@ class Sources:
                 raise ValueError("mailbox-roots")
             mailboxes = dict.fromkeys(answer["mailbox"] for answer in answers if answer["mailbox"] is not None
                                       and (selected_root is None or answer["mailbox"] == selected_root))
-            expected = [root for root in mailboxes if root not in saved]
+            expected = [] if registration_only else [root for root in mailboxes if root not in saved]
             if [read["root"] for read in reads] != (expected[:len(reads)] if timeout else expected):
                 raise ValueError("mailbox-reads")
+            if registration_only:
+                return [{"root": root} for root in mailboxes]
             records = {**saved, **{read["root"]: read for read in reads}}
             reads = [records[root].copy() if root in records else {"root": root, "failure": timeout} for root in mailboxes]
             own = next((answer["mailbox"] for answer in answers if answer["registered"] == self.session.home), None)
@@ -806,6 +811,23 @@ class Sources:
         if not target.host and self.session.home not in roots:
             roots.append(self.session.home)
         return roots
+
+    def registration_coverage(self, destination, borrowed):
+        """Confirm saved roots from the registry or through its aliases."""
+        target = self.declared(destination)
+        if target is None:
+            return set()
+        entries = self.registered_entries(target)
+        declared = {entry.folder for entry in entries if not entry.linked}
+        folders = [entry.folder for entry in entries]
+        if not target.host and self.session.home not in folders:
+            folders.append(self.session.home)
+            declared.add(self.session.home)
+        # A direct registration proves membership even while its mailbox is
+        # unreadable. Resolve aliases only for roots the list did not prove.
+        if borrowed <= declared:
+            return declared
+        return {record["root"] for record in self.mailboxes(target, folders, registration_only=True)}
 
     def destination(self, target, *, include_closes=False, saved=None, partial=False):
         mailboxes, failures = [], []
@@ -1926,7 +1948,16 @@ class OwnerAsks:
                         old = [item for item in source["mailboxes"] if omitted(item)
                                and (item["destination"], item["root"]) not in seen
                                and (not item["own"] or latest.get("homeUnread"))]
-                        source["mailboxes"] = latest["mailboxes"] + old
+                        # The selected reread proved its route. Other saved
+                        # routes need current registration before borrowing.
+                        borrowed = {}
+                        for item in old:
+                            if item is not mailbox:
+                                borrowed.setdefault(item["destination"], set()).add(item["root"])
+                        coverage = {dest: self.sources.registration_coverage(dest, roots)
+                                    for dest, roots in borrowed.items()}
+                        source["mailboxes"] = latest["mailboxes"] + [
+                            item for item in old if item is mailbox or item["root"] in coverage[item["destination"]]]
                         if latest.get("homeUnread") and not mailbox["own"]:
                             source.update(homeUnread=True, knownHomeCopies=latest.get("knownHomeCopies", []))
                     return saved["at"], source, older_complete

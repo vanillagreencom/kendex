@@ -990,6 +990,58 @@ class PublicOwnerAsks(MailWorld):
                 result, receipt = self.act_cli("later", row, "older-" + str(move), until="2099-01-01T00:00:00Z")
                 self.assertEqual((result.returncode, receipt.get("kind")), (0, expected), result.stderr + result.stdout)
 
+    def test_older_page_later_uses_recovered_registry_membership(self):
+        cases = (
+            ("moved", 0, "accepted", "snoozed"),
+            ("removed", 0, "refused", "open"),
+            ("duplicate", 1, "unavailable", None),
+        )
+        for change, code, kind, state in cases:
+            with self.subTest(change=change):
+                origin, registry = self.remote_origin("origin-" + change)
+                prior = make_project(self.root / ("prior-" + change))
+                self.register(self.registry, self.home)
+                self.register(registry, origin, prior)
+                for root, question in ((origin, "Recovered question?"), (prior, "Earlier question?")):
+                    self.mail(root, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                result, complete = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rows = {row["what"]: row for row in complete["rows"]}
+                selected = rows["Recovered question?"]
+                earlier = rows["Earlier question?"]
+
+                registry.write_text("")
+                if change != "removed":
+                    moved = self.root / ("moved-" + change)
+                    if change == "duplicate":
+                        shutil.copytree(prior, moved, symlinks=True)
+                    else:
+                        prior.rename(moved)
+                    self.register(self.registry, self.home, moved)
+                result, partial = self.run_cli()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(partial["unread"])
+                self.assertEqual([row["id"] for row in partial["rows"]], [] if change == "removed" else [earlier["id"]])
+
+                self.register(registry, origin, *((prior,) if change == "duplicate" else ()))
+                if change == "duplicate":
+                    result, receipt = self.run_cli()
+                else:
+                    result, receipt = self.act_cli("later", selected, change, until="2099-01-01T00:00:00Z")
+                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")),
+                                 (code, kind, state), result.stderr + result.stdout)
+                if change == "moved":
+                    result, snoozed = self.run_cli(view="snoozed")
+                    self.assertEqual((result.returncode, [row["id"] for row in snoozed["rows"]]),
+                                     (0, [selected["id"]]), result.stderr)
+                elif change == "removed":
+                    result, fresh = self.run_cli()
+                    self.assertEqual((result.returncode, [row["id"] for row in fresh["rows"]]),
+                                     (0, [selected["id"]]), result.stderr)
+                    result, fresh_receipt = self.act_cli("later", selected, "fresh", until="2099-01-01T00:00:00Z")
+                    self.assertEqual((result.returncode, fresh_receipt.get("kind"), fresh_receipt.get("state")),
+                                     (code, kind, state), result.stderr)
+
     def test_partial_page_reports_every_refused_root_on_an_unread_destination(self):
         origin, registry = self.remote_origin("first-refusal")
         other = make_project(self.root / "second-refusal", overseer=False)
