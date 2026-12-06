@@ -847,7 +847,81 @@ enum CiAdmission {
     Admitted {
         event: String,
     },
-    Fallback(String),
+    Fallback(CiFallback),
+}
+
+/// Why a request that could defer to CI ran locally: the word its start
+/// records as `ci-fallback=` and the selector reads as
+/// `DEV_VALIDATE_CI_ADMISSION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CiFallback {
+    PushBase,
+    SettingEmpty,
+    BaseUnresolved,
+    ClassUncovered,
+    PrNotOpen,
+    RulesUnread,
+    ContextUnrequired,
+    /// Required CI takes the head; a conflict restack has no selector to
+    /// run the worker checks.
+    SelectionUndeclared,
+    /// Required CI takes the head; the worker selection ran locally.
+    SelectionUnread,
+}
+
+impl CiFallback {
+    const ALL: [CiFallback; 9] = [
+        CiFallback::PushBase,
+        CiFallback::SettingEmpty,
+        CiFallback::BaseUnresolved,
+        CiFallback::ClassUncovered,
+        CiFallback::PrNotOpen,
+        CiFallback::RulesUnread,
+        CiFallback::ContextUnrequired,
+        CiFallback::SelectionUndeclared,
+        CiFallback::SelectionUnread,
+    ];
+
+    fn word(self) -> &'static str {
+        match self {
+            CiFallback::PushBase => "push-base",
+            CiFallback::SettingEmpty => "setting-empty",
+            CiFallback::BaseUnresolved => "base-unresolved",
+            CiFallback::ClassUncovered => "class-uncovered",
+            CiFallback::PrNotOpen => "pr-not-open",
+            CiFallback::RulesUnread => "rules-unread",
+            CiFallback::ContextUnrequired => "context-unrequired",
+            CiFallback::SelectionUndeclared => "selection-undeclared",
+            CiFallback::SelectionUnread => "selection-unread",
+        }
+    }
+
+    /// Whether the run read the admission and required CI declined the
+    /// snapshot. An unread admission, a run that declared no context, and
+    /// a snapshot CI admitted are not declines.
+    fn declined(self) -> bool {
+        match self {
+            CiFallback::PushBase
+            | CiFallback::ClassUncovered
+            | CiFallback::PrNotOpen
+            | CiFallback::ContextUnrequired => true,
+            CiFallback::SettingEmpty
+            | CiFallback::BaseUnresolved
+            | CiFallback::RulesUnread
+            | CiFallback::SelectionUndeclared
+            | CiFallback::SelectionUnread => false,
+        }
+    }
+}
+
+/// Whether a recorded `ci-fallback` cause says required CI declined the
+/// snapshot its run validated. A word this table does not hold is no
+/// decline.
+pub(crate) fn ci_declined(cause: &str) -> bool {
+    CiFallback::ALL
+        .into_iter()
+        .find(|c| c.word() == cause)
+        .is_some_and(CiFallback::declined)
 }
 
 /// The worktree's pull request: open on its base, closed or merged, or
@@ -1075,16 +1149,16 @@ fn ci_admission(
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
-        return Ok(CiAdmission::Fallback("push-base".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::PushBase));
     }
     let Some(context) = &settings.validate.ci_context else {
-        return Ok(CiAdmission::Fallback("setting-empty".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::SettingEmpty));
     };
     let Some(gh) = ladder_gh(settings, worktree, log) else {
-        return Ok(CiAdmission::Fallback("base-unresolved".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
     let Some(view) = pr_view(&checkout_gh(&gh), log) else {
-        return Ok(CiAdmission::Fallback("base-unresolved".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
     // An open pull request's base, or the resolved base before one exists,
     // is read for its rules. A closed or merged one runs no further CI: it
@@ -1093,29 +1167,28 @@ fn ci_admission(
         PrView::Open { base } => base,
         PrView::None => match base_branch(settings, worktree, log)? {
             Some(branch) => branch,
-            None => return Ok(CiAdmission::Fallback("base-unresolved".to_owned())),
+            None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
         },
         PrView::NotOpen if !class_covered(branch_class, false) => {
-            return Ok(CiAdmission::Fallback("class-uncovered".to_owned()));
+            return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
         }
-        PrView::NotOpen => return Ok(CiAdmission::Fallback("pr-not-open".to_owned())),
+        PrView::NotOpen => return Ok(CiAdmission::Fallback(CiFallback::PrNotOpen)),
     };
     let Some((contexts, queue)) = required_contexts_under(settings, worktree, &gh, &base, log)
     else {
-        return Ok(CiAdmission::Fallback("rules-unread".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
     if !contexts.iter().any(|c| c == context) {
         return Ok(CiAdmission::Fallback(
             if branch_class.queue_only != Some(false) {
-                "class-uncovered"
+                CiFallback::ClassUncovered
             } else {
-                "context-unrequired"
-            }
-            .to_owned(),
+                CiFallback::ContextUnrequired
+            },
         ));
     }
     if !class_covered(branch_class, queue) {
-        return Ok(CiAdmission::Fallback("class-uncovered".to_owned()));
+        return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
     }
     Ok(CiAdmission::Admitted {
         event: if branch_class.queue_only != Some(false) {
@@ -1166,7 +1239,7 @@ fn narrowest_declared(settings: &Settings) -> Option<&'static str> {
 struct Settled {
     mode: ValidateMode,
     /// The CI admission's fallback cause, where one was read.
-    ci_fallback: Option<String>,
+    ci_fallback: Option<CiFallback>,
     ci_event: String,
     cause: Option<String>,
     base_sha: String,
@@ -1288,7 +1361,7 @@ fn settle(
         class_base.clear();
         base_sha.clear();
     }
-    let mut ci_fallback: Option<String> = None;
+    let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
     let mut preview = Preview::default();
@@ -1310,7 +1383,7 @@ fn settle(
             CiAdmission::Admitted { .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
-                ci_fallback = Some("selection-undeclared".to_owned());
+                ci_fallback = Some(CiFallback::SelectionUndeclared);
             }
             CiAdmission::Admitted { event } => {
                 ci_event = event;
@@ -1321,7 +1394,7 @@ fn settle(
                     }
                 } else {
                     previewed = true;
-                    ci_fallback = Some("selection-unread".to_owned());
+                    ci_fallback = Some(CiFallback::SelectionUnread);
                     class_base = round_class_base.clone();
                     class = read(&class_base, &mut log)?;
                     if ci_event == "merge_group" {
@@ -1413,7 +1486,10 @@ fn settle(
             None,
             &base_sha,
             requested,
-            ci_env(&ci_event, ci_fallback.as_deref().unwrap_or_default()),
+            ci_env(
+                &ci_event,
+                ci_fallback.map(CiFallback::word).unwrap_or_default(),
+            ),
             &mut log,
         )?;
         // An all selection CI does not take runs scoped where no open pull
@@ -1421,8 +1497,8 @@ fn settle(
         // selector's own suites, not the whole battery to its bound.
         if preview.selection.as_deref() == Some("selection=all")
             && matches!(
-                ci_fallback.as_deref(),
-                Some("pr-not-open" | "class-uncovered")
+                ci_fallback,
+                Some(CiFallback::PrNotOpen | CiFallback::ClassUncovered)
             )
         {
             scoped = true;
@@ -1636,7 +1712,9 @@ fn resolve(
         poll_secs: req.poll,
         expected_secs: preview.expected_secs,
         class_base: (!class_base.is_empty()).then_some(class_base),
-        ci_fallback: ci_fallback.filter(|_| mode != ValidateMode::Ci),
+        ci_fallback: ci_fallback
+            .filter(|_| mode != ValidateMode::Ci)
+            .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         class_fallback: class.fallback.clone(),
         reused: None,
@@ -2742,5 +2820,39 @@ mod tests {
             });
             assert_eq!(got, want, "{case}");
         }
+    }
+
+    /// A range row proves publication under CI only where CI declined the
+    /// snapshot, so a cause that flips arms lets a local run stand in for
+    /// a CI the head still owes, or refuses one CI never takes.
+    #[test]
+    fn each_ci_fallback_cause_word_reads_as_a_decline_only_where_ci_declined() {
+        let rows = [
+            (CiFallback::PushBase, "push-base", true),
+            (CiFallback::SettingEmpty, "setting-empty", false),
+            (CiFallback::BaseUnresolved, "base-unresolved", false),
+            (CiFallback::ClassUncovered, "class-uncovered", true),
+            (CiFallback::PrNotOpen, "pr-not-open", true),
+            (CiFallback::RulesUnread, "rules-unread", false),
+            (CiFallback::ContextUnrequired, "context-unrequired", true),
+            (
+                CiFallback::SelectionUndeclared,
+                "selection-undeclared",
+                false,
+            ),
+            (CiFallback::SelectionUnread, "selection-unread", false),
+        ];
+        for cause in CiFallback::ALL {
+            assert!(
+                rows.iter().any(|(c, _, _)| *c == cause),
+                "{cause:?} has no row"
+            );
+        }
+        for (cause, word, want) in rows {
+            assert_eq!(cause.word(), word, "{cause:?}");
+            assert_eq!(cause.declined(), want, "{word}");
+            assert_eq!(ci_declined(word), want, "{word}");
+        }
+        assert!(!ci_declined("base-unread"));
     }
 }

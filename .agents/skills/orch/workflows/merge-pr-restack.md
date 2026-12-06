@@ -250,6 +250,18 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - If the reply's `stage` names that run folder, repeat `read-proof` with the same head, tree, base and any exception file. Resume only on `complete`.
    - An import refusal, an unrecorded stage or a failed proof recheck hands back with its reply and keeps the PR unarmed.
 
+   When the block prints `missing` with `lacks.mode` `ci`, keep the PR unarmed and run the CI request on the pushed head, with the same `--base`:
+
+   ```bash
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [PREPARED_BASE] --restack
+   ```
+
+   - Where required CI takes the head, the entry records CI pending and runs nothing. Otherwise it runs the project's local validation route: the range command where declared, else the full battery, and a docs-only branch's docs command.
+   - Follow step 2's wait and record reads, and route the result as step 2 does. A record for a head other than `[PREPARED_HEAD]` hands back with the run's verdict, head and log path.
+   - Import the run and repeat `read-proof` as the range route above does. Resume on `complete`, or on `pending` after a `validate-mode=ci` record.
+
+   When the block prints `missing` with `lacks.mode` `full`, hand back with the reply and keep the PR unarmed.
+
    Then, for the block's result:
 
    - Any other nonzero exit hands back with the printed reply and keeps the PR unarmed. This holds on submit-pr's steps 1-3 route too, before its create or update can arm the queue.

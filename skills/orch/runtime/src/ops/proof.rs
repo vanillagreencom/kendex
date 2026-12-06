@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
 use crate::state::{Exception, Proof, Stage, StageKind, StageOutcome, ValidateMode};
+use crate::validate::ci_declined;
 use crate::validate::files::is_ci_only;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,18 +59,41 @@ impl Declaration {
         }
     }
 
-    /// The declared local command that can prove this need in this mode.
-    fn admitted(&self, need: Need, mode: ValidateMode) -> Option<&str> {
-        match mode {
+    /// The declared local command that can prove this need from this row,
+    /// reached as `reach`.
+    fn admitted(&self, need: Need, proof: &Proof, reach: Reach) -> Option<&str> {
+        match proof.mode {
             ValidateMode::Full => Some(self.cmd.as_str()),
             ValidateMode::Docs => self.docs_cmd.as_deref(),
-            ValidateMode::Range
-                if matches!(need, Need::Round | Need::Recovery) || !self.ci_declared =>
-            {
-                self.range_cmd.as_deref()
+            ValidateMode::Range => {
+                // Under a declared CI context, publication waits for required
+                // CI. A range row stands in only at the snapshot its own run
+                // validated, where that run recorded that required CI
+                // declined the snapshot; the decline says nothing about a
+                // tree the row reaches across a restack.
+                let local = match need {
+                    Need::Round | Need::Recovery => true,
+                    Need::Submit | Need::Restack => {
+                        !self.ci_declared
+                            || (reach == Reach::Own
+                                && proof.ci_fallback.as_deref().is_some_and(ci_declined))
+                    }
+                };
+                self.range_cmd.as_deref().filter(|_| local)
             }
-            ValidateMode::Range | ValidateMode::Ci => None,
+            ValidateMode::Ci => None,
         }
+    }
+
+    /// Whether the stage is a pass of its own command that this declaration
+    /// admits as proof for `need`, reached as `reach`: the one admission the
+    /// reader and the restack check read.
+    fn proves(&self, stage: &Stage, need: Need, reach: Reach, excused: &[&Stage]) -> bool {
+        own_pass(stage, self, excused)
+            && stage
+                .proof
+                .as_ref()
+                .is_some_and(|p| self.admitted(need, p, reach) == Some(p.cmd.as_str()))
     }
 
     pub(super) fn admits_conflict(&self, proof: &Proof, coverage: ConflictCoverage) -> bool {
@@ -78,11 +102,11 @@ impl Declaration {
         } else {
             // A range fallback with declared CI can serve the exact worker
             // snapshot, which already has a bound head, tree and base.
-            let need = match coverage {
-                ConflictCoverage::Exact => Need::Round,
-                ConflictCoverage::Restacked => Need::Restack,
+            let (need, reach) = match coverage {
+                ConflictCoverage::Exact => (Need::Round, Reach::Own),
+                ConflictCoverage::Restacked => (Need::Restack, Reach::Carried),
             };
-            self.admitted(need, proof.mode)
+            self.admitted(need, proof, reach)
         };
         command == Some(proof.cmd.as_str()) && proof.finding_prefix == self.finding_prefix
     }
@@ -98,6 +122,14 @@ impl Declaration {
             ValidateMode::Full
         }
     }
+}
+
+/// How a row reaches the tree a need asks about: at the snapshot its own run
+/// validated, or carried there across a recorded restack skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Own,
+    Carried,
 }
 
 /// The read: the need, the tree it asks about, the head that tree is
@@ -565,7 +597,7 @@ pub(super) fn read_with_bound_run(
             .any(|s| unpassed_at(&r.tree, s, &reader.excused))
     {
         let mut trees = Vec::new();
-        for row in reader.rows().filter(|row| {
+        for row in reader.rows(Reach::Carried).filter(|row| {
             row.head == skip.validated_head
                 && !row.tree.is_empty()
                 && !voided(stages, &row.tree, row, &reader.excused)
@@ -637,7 +669,7 @@ impl Reader<'_> {
     /// The item's own passes under the admission, newest first: closed
     /// `pass`, their own command, in an admitted mode running that mode's
     /// declared command, of the recovery's round where one is named.
-    fn rows(&self) -> impl Iterator<Item = ProofRow> + '_ {
+    fn rows(&self, reach: Reach) -> impl Iterator<Item = ProofRow> + '_ {
         let mut rows: Vec<ProofRow> = self
             .stages
             .iter()
@@ -646,15 +678,10 @@ impl Reader<'_> {
                 self.conflict_run
                     .is_none_or(|dir| s.run_dir.as_deref() != Some(dir))
             })
-            .filter(|(_, s)| own_pass(s, self.declaration, &self.excused))
+            .filter(|(_, s)| self.declaration.proves(s, self.need, reach, &self.excused))
             .filter(|(_, s)| {
                 self.round
                     .is_none_or(|round| s.round_id.as_deref() == Some(round))
-            })
-            .filter(|(_, s)| {
-                s.proof.as_ref().is_some_and(|p| {
-                    self.declaration.admitted(self.need, p.mode) == Some(p.cmd.as_str())
-                })
             })
             .filter_map(|(index, s)| {
                 row_of((index, s)).map(|mut row| {
@@ -686,7 +713,11 @@ impl Reader<'_> {
         if tree.is_empty() {
             return None;
         }
-        let rows: Vec<ProofRow> = self.rows().filter(|row| row.tree == tree).collect();
+        let reach = match coverage {
+            Coverage::Direct { .. } => Reach::Own,
+            Coverage::OrdinarySkip => Reach::Carried,
+        };
+        let rows: Vec<ProofRow> = self.rows(reach).filter(|row| row.tree == tree).collect();
         for row in rows {
             if voided(self.stages, tree, &row, &self.excused) {
                 continue;
@@ -770,6 +801,7 @@ impl Reader<'_> {
 pub fn restack(
     worktree: &std::path::Path,
     base: &str,
+    declaration: &Declaration,
     env: &agent_runtime::journal::Env,
 ) -> crate::error::Result<(String, i32)> {
     use crate::validate::files;
@@ -791,6 +823,11 @@ pub fn restack(
         files::LastPass::None => return Ok(retest("no-passing-run", None, None)),
     };
     let dir = Some(run.dir.as_path());
+    // A skip is worth recording only where the proof read carries this pass
+    // across it.
+    if !declaration.proves(&run.stage()?, Need::Restack, Reach::Carried, &[]) {
+        return Ok(retest("pass-unadmitted", None, dir));
+    }
     let git_read = |args: &[&str]| {
         crate::validate::git(worktree, "restack", args, &mut String::new())
             .ok()
@@ -1558,6 +1595,17 @@ mod tests {
             )
         };
         let direct = [range_pass(20, "validated", "old-main")];
+        // A run that read CI admission and ran locally records why.
+        let fell_back = |mut stage: Stage, cause: &str| {
+            stage.proof.as_mut().unwrap().ci_fallback = Some(cause.into());
+            stage
+        };
+        let direct_fallback = [fell_back(direct[0].clone(), "push-base")];
+        let own = [range_pass(30, "restacked", "new-main")];
+        let own_fallback = [fell_back(own[0].clone(), "push-base")];
+        // Required CI takes the head; the worker's selection ran locally.
+        let own_admitted = [fell_back(own[0].clone(), "selection-unread")];
+        let own_unread = [fell_back(own[0].clone(), "rules-unread")];
         let red = |tree| {
             stage(
                 30,
@@ -1621,48 +1669,89 @@ mod tests {
             ("prior base unreadable", &direct, &unknown_base, false, &[]),
             ("prior result superseded", &prior_red, &matching, false, &[]),
             ("range excluded under CI", &direct, &matching, true, &[]),
+            (
+                "range fallback carried under CI",
+                &direct_fallback,
+                &matching,
+                true,
+                &[],
+            ),
+            (
+                "own range fallback under CI",
+                &own_fallback,
+                &[],
+                true,
+                &[30],
+            ),
+            ("own range without fallback under CI", &own, &[], true, &[]),
+            (
+                "own range under CI admission",
+                &own_admitted,
+                &[],
+                true,
+                &[],
+            ),
+            ("own range, admission unread", &own_unread, &[], true, &[]),
             ("full pass", &full, &unknown_base, true, &[20]),
             ("docs pass", &docs, &matching, true, &[20]),
         ];
+        // Only a recorded skip separates the restack need from submit, so a
+        // row with none reads the same for both.
+        let submit = ReadProof {
+            need: Need::Submit,
+            ..request.clone()
+        };
         for &(name, stages, evidence, ci_declared, expected) in cases {
-            let read = read(
-                stages,
-                evidence,
-                &request,
-                &Declaration {
-                    ci_declared,
-                    docs_cmd: Some("docs".into()),
-                    ..range_declared()
-                },
-                &mut |_| None,
-                &mut |_| Some(false),
-            );
-            let mode = if ci_declared {
-                ValidateMode::Ci
+            let needs: &[&ReadProof] = if evidence.is_empty() {
+                &[&request, &submit]
             } else {
-                ValidateMode::Range
+                &[&request]
             };
-            if expected.is_empty() {
-                assert_eq!(read.proof, Verdict::Missing, "{name}");
+            for &request in needs {
+                let name = format!("{name} ({})", request.need.word());
+                let read = read(
+                    stages,
+                    evidence,
+                    request,
+                    &Declaration {
+                        ci_declared,
+                        docs_cmd: Some("docs".into()),
+                        ..range_declared()
+                    },
+                    &mut |_| None,
+                    &mut |_| Some(false),
+                );
+                let mode = if ci_declared {
+                    ValidateMode::Ci
+                } else {
+                    ValidateMode::Range
+                };
+                if expected.is_empty() {
+                    assert_eq!(read.proof, Verdict::Missing, "{name}");
+                    assert_eq!(
+                        read.lacks,
+                        Some(Lacks {
+                            tree: request.tree.clone(),
+                            mode
+                        }),
+                        "{name}"
+                    );
+                    assert_eq!(read.skip, None, "{name}");
+                } else {
+                    assert_eq!(read.proof, Verdict::Complete, "{name}");
+                    assert_eq!(read.lacks, None, "{name}");
+                    assert_eq!(
+                        read.skip.as_ref(),
+                        evidence.first().map(|e| &e.skip),
+                        "{name}"
+                    );
+                }
                 assert_eq!(
-                    read.lacks,
-                    Some(Lacks {
-                        tree: request.tree.clone(),
-                        mode
-                    }),
+                    read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
+                    expected,
                     "{name}"
                 );
-                assert_eq!(read.skip, None, "{name}");
-            } else {
-                assert_eq!(read.proof, Verdict::Complete, "{name}");
-                assert_eq!(read.lacks, None, "{name}");
-                assert_eq!(read.skip.as_ref(), Some(&evidence[0].skip), "{name}");
             }
-            assert_eq!(
-                read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
-                expected,
-                "{name}"
-            );
         }
     }
 }

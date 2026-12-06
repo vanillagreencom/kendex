@@ -850,11 +850,15 @@ impl World {
             .unwrap();
     }
 
-    /// `validate entry --restack-check` against `base`: its exit and its
-    /// answer's words, less the run's directory and heads.
-    fn restack_check(&self, base: &str) -> (Option<i32>, String) {
+    /// `validate entry --restack-check` against `base` under the declaration
+    /// `extra` adds: its exit and its answer's words, less the run's
+    /// directory and heads.
+    fn restack_check(&self, base: &str, extra: &[(&str, &str)]) -> (Option<i32>, String) {
         let wt = self.worktree.display().to_string();
-        let out = self.entry(&["--restack-check", "--worktree", &wt, "--base", base], &[]);
+        let out = self.entry(
+            &["--restack-check", "--worktree", &wt, "--base", base],
+            extra,
+        );
         let words: Vec<String> = text(&out)
             .split(' ')
             .filter(|w| {
@@ -892,22 +896,25 @@ fn a_restack_check_skips_only_a_clean_or_changelog_only_merge_of_the_passed_tree
     let w = World::new();
     let fork = w.commit_files(&[("CHANGELOG.md", CHANGELOG)]);
     w.commit_files(&[SOURCE]);
-    assert_eq!(w.restack_check("main"), retest("no-passing-run"));
+    assert_eq!(w.restack_check("main", &[]), retest("no-passing-run"));
     passed(&w);
     let base = w.restack_onto(&fork, &[("upstream.txt", "upstream\n")], &[SOURCE]);
-    assert_eq!(w.restack_check(&base), skip("no-conflict", "none"));
-    assert_eq!(w.restack_check("absent-ref"), retest("base-unreadable"));
+    assert_eq!(w.restack_check(&base, &[]), skip("no-conflict", "none"));
+    assert_eq!(
+        w.restack_check("absent-ref", &[]),
+        retest("base-unreadable")
+    );
     git(&w.worktree, &["symbolic-ref", "HEAD", "refs/heads/unborn"]);
-    assert_eq!(w.restack_check(&base), retest("head-unreadable"));
+    assert_eq!(w.restack_check(&base, &[]), retest("head-unreadable"));
     git(&w.worktree, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     w.commit_files(&[("upstream.txt", "edited after the restack\n")]);
     assert_eq!(
-        w.restack_check(&base),
+        w.restack_check(&base, &[]),
         retest("path-unconflicted path=upstream.txt")
     );
     let red = w.local(&["--fresh"], &[("DEV_VALIDATE_CMD", "false")]);
     assert_eq!(red.status.code(), Some(1), "{}", stderr(&red));
-    assert_eq!(w.restack_check(&base), retest("newer-red"));
+    assert_eq!(w.restack_check(&base, &[]), retest("newer-red"));
 
     // A changelog conflict, each side's entry kept.
     let w = World::new();
@@ -922,14 +929,20 @@ fn a_restack_check_skips_only_a_clean_or_changelog_only_merge_of_the_passed_tree
             ("CHANGELOG.md", &format!("{CHANGELOG}- base\n- branch\n")),
         ],
     );
-    assert_eq!(w.restack_check(&base), retest("classifier-missing"));
+    assert_eq!(w.restack_check(&base, &[]), retest("classifier-missing"));
     w.install_classifier();
-    assert_eq!(w.restack_check(&base), skip("version-only", "CHANGELOG.md"));
+    assert_eq!(
+        w.restack_check(&base, &[]),
+        skip("version-only", "CHANGELOG.md")
+    );
     w.commit_files(&[(
         "CHANGELOG.md",
         &format!("{CHANGELOG}- base\n- branch\n\nA line outside the entries.\n"),
     )]);
-    assert_eq!(w.restack_check(&base), retest("hunk path=CHANGELOG.md"));
+    assert_eq!(
+        w.restack_check(&base, &[]),
+        retest("hunk path=CHANGELOG.md")
+    );
 
     // A code conflict.
     let w = World::new();
@@ -942,7 +955,75 @@ fn a_restack_check_skips_only_a_clean_or_changelog_only_merge_of_the_passed_tree
         &[("code.txt", "one\nbase and branch\nthree\n")],
     );
     w.install_classifier();
-    assert_eq!(w.restack_check(&base), retest("unclassified path=code.txt"));
+    assert_eq!(
+        w.restack_check(&base, &[]),
+        retest("unclassified path=code.txt")
+    );
+}
+
+/// Under a declared CI context whose admission falls back, the restack check
+/// and the proof read agree on a clean restack: the range pass at the
+/// validated tree reaches the restacked head only across the skip, which
+/// publication under CI never takes, so the check owes the retest; the
+/// route's own range run at the restacked head then proves restack and
+/// submit. Without the CI context the same pass still skips.
+#[test]
+fn a_clean_restack_under_a_ci_fallback_retests_and_its_own_range_run_proves_publication() {
+    let w = World::new();
+    let wt = w.worktree.display().to_string();
+    let fork = w.head();
+    w.commit_files(&[SOURCE]);
+    let resolved = w.entry(
+        &["--resolve-mode", "--worktree", &wt, "--base", &fork],
+        &CI_DECLARED,
+    );
+    assert_eq!(
+        text(&resolved),
+        "validate-mode=range",
+        "{}",
+        stderr(&resolved)
+    );
+    let worker = ok(&w.start(&["--base", &fork, "--foreground"], &CI_DECLARED));
+    assert_eq!(worker["mode"], "range", "{worker}");
+    let worker_dir = worker["run_dir"].as_str().unwrap();
+    assert_eq!(w.stage(worker_dir)["outcome"], "pass");
+    let base = w.restack_onto(&fork, &[("upstream.txt", "upstream\n")], &[SOURCE]);
+
+    assert_eq!(
+        w.restack_check(&base, &RANGE_DECLARED),
+        (
+            Some(0),
+            "restack=skip condition=no-conflict paths=none".into()
+        )
+    );
+    assert_eq!(
+        w.restack_check(&base, &CI_DECLARED),
+        (Some(1), "restack=retest cause=pass-unadmitted".into())
+    );
+
+    let out = w.local(&["--validate-mode", "range", "--base", &base], &CI_DECLARED);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let dir = directory(&out);
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "validate-mode"), "range", "{record}");
+    assert_eq!(field(&record, "ci-fallback"), "push-base", "{record}");
+    let imported = ok(&w.op(
+        &json!({"op": "record-push", "mode": "record-restack-validation", "worktree": wt, "run_dir": dir}),
+        &CI_DECLARED,
+    ));
+    assert_eq!(imported["stage"], dir.as_str(), "{imported}");
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    for need in ["restack", "submit"] {
+        let read = w.read_proof(
+            &[
+                "--need", need, "--tree", &tree, "--head", &head, "--base", &base,
+            ],
+            &CI_DECLARED,
+        );
+        assert_eq!(read["proof"], "complete", "{need}: {read}");
+        assert_eq!(read["rows"][0]["run_dir"], dir.as_str(), "{need}: {read}");
+    }
 }
 
 #[test]
@@ -3558,7 +3639,7 @@ fn conflict_worker_failures_veto_reuse_and_restack_skip() {
                 "--base",
                 &base,
             ],
-            &[],
+            &declaration,
         );
         let answer = text(&restack);
         if veto {

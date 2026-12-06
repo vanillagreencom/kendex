@@ -380,8 +380,10 @@ fn entry(
             .base
             .as_deref()
             .ok_or_else(|| files::unread_value("required", "cause", "--base"))?;
-        let (text, exit) =
-            crate::ops::proof::restack(&worktree, base, env).map_err(unanswered_refusal)?;
+        let settings = resolve_at(&worktree, flags).map_err(unanswered_refusal)?;
+        let declaration = crate::ops::proof::Declaration::of(&settings.validate);
+        let (text, exit) = crate::ops::proof::restack(&worktree, base, &declaration, env)
+            .map_err(unanswered_refusal)?;
         return Ok(TextReply::new(text, exit));
     }
     let settings = resolve_at(&worktree, flags)?;
