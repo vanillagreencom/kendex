@@ -1733,37 +1733,25 @@ fn pass_verdict(
     // or an account reading that lags the reset leaves the decision with
     // the native receipt instead of the wall walk, for one provider
     // patience after the send: a receipt no native turn confirmed by then
-    // returns the wall to the walk and tells the owner once. An idle pane
-    // whose account reads room again is walked too, since the receipt
-    // never sends its resume twice; a running turn still holds the wall.
-    if let Some(receipt) = reset_receipt {
-        let usage_wall = matches!(
+    // returns the wall to the walk and tells the owner once.
+    if let Some(receipt) = reset_receipt
+        && matches!(
             verdict,
             Verdict::Walled {
                 kind: WallKind::Usage,
                 ..
             }
-        );
+        )
+    {
         match receipt {
+            wake::ResetReceipt::Delivered => verdict = Verdict::Live,
             wake::ResetReceipt::Waiting { since }
-                if pass.now.saturating_sub(since) >= stop::PROVIDER_PATIENCE.as_secs() =>
+                if pass.now.saturating_sub(since) < stop::PROVIDER_PATIENCE.as_secs() =>
             {
-                let idle_with_room = std::mem::take(&mut resume);
-                if idle_with_room {
-                    verdict = Verdict::Walled {
-                        source: Source::Account,
-                        kind: WallKind::Usage,
-                        text: "pending-wall room=true".to_owned(),
-                    };
-                }
-                if usage_wall || idle_with_room {
-                    reset_unconfirmed(&record, &key, since, pass, out);
-                }
+                verdict = Verdict::Live;
             }
-            wake::ResetReceipt::Delivered | wake::ResetReceipt::Waiting { .. } => {
-                if usage_wall {
-                    verdict = Verdict::Live;
-                }
+            wake::ResetReceipt::Waiting { since } => {
+                reset_unconfirmed(&record, &key, since, pass, out)
             }
         }
     }

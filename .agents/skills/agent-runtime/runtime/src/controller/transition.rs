@@ -1708,13 +1708,12 @@ mod tests {
             pid: 101,
             start: 10,
         };
-        // A live process that started before the recorded server start,
-        // with no server answering on the socket, reads unobservable, which
-        // a publication keeps.
+        // A live process with no server answering on the socket reads
+        // unobservable, which a publication keeps.
         let retained = TmuxEndpoint {
             socket: dir.path().join("b.sock"),
             pid: u64::from(std::process::id()),
-            start: 4_000_000_000,
+            start: 20,
         };
         let core = json!({"id": "fixture-core", "socket": dir.path().join("core.sock")});
         let worker = json!({"pid": 301, "start": "ticks:3"});
@@ -1788,21 +1787,13 @@ mod tests {
 
     /// A retained server that ended no longer holds its socket: a return
     /// transfer onto the server that replaced it there is admitted, and
-    /// the admission records the release with the intent. The server ends
-    /// with its process, or its pid passes to a process started after it,
-    /// as a reboot or a pid wrap hands it on.
+    /// the admission records the release with the intent.
     #[test]
     fn a_return_transfer_replaces_a_retained_server_that_ended_on_its_socket() {
-        for reused in [false, true] {
-            return_transfer_over_an_ended_retained_server(reused);
-        }
-    }
-
-    fn return_transfer_over_an_ended_retained_server(reused: bool) {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
         let departed = crate::host::Private::start(dir.path());
-        let mut gone = TmuxEndpoint::from(&departed.0);
+        let gone = TmuxEndpoint::from(&departed.0);
         drop(departed);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !matches!(
@@ -1811,12 +1802,6 @@ mod tests {
         ) {
             assert!(std::time::Instant::now() < deadline, "the server ended");
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if reused {
-            // This test process holds the pid, started long after the
-            // recorded server start.
-            gone.pid = u64::from(std::process::id());
-            gone.start = 1;
         }
         let replacement = crate::host::Private::start(dir.path());
         assert_eq!(replacement.0.socket, gone.socket);
@@ -1874,12 +1859,8 @@ mod tests {
             reach.tmux_endpoint(),
             Some(&TmuxEndpoint::from(&replacement.0))
         );
-        assert!(admitted.is_empty(), "reused={reused} {admitted:?}");
-        assert_eq!(
-            object(&path)["lane_tmux_servers"],
-            json!([]),
-            "reused={reused}"
-        );
+        assert!(admitted.is_empty(), "{admitted:?}");
+        assert_eq!(object(&path)["lane_tmux_servers"], json!([]));
     }
 
     /// The compare-and-swap judges the recorded identity set, and a standing

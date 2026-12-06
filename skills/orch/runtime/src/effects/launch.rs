@@ -3102,9 +3102,9 @@ mod tests {
     }
 
     /// A fresh local launch under a Herdr controller opens on the newest
-    /// departed tmux server still standing. One that ended, or whose pid a
-    /// process started after it now holds, is passed over, and with none
-    /// standing the run's own reach serves; one that cannot be read refuses.
+    /// departed tmux server still standing. One that ended is passed over,
+    /// and with none standing the run's own reach serves; one that cannot be
+    /// read refuses.
     #[test]
     fn a_fresh_launch_under_herdr_passes_over_departed_servers_that_ended() {
         use agent_runtime::intent::TmuxEndpoint;
@@ -3161,20 +3161,16 @@ mod tests {
         let ended = OwnServer::start(&ended_dir);
         ended.end();
         let ended = ended.0.clone();
-        let held_by = |start| TmuxEndpoint {
+        // A live process, this test's own, that no socket answers for.
+        let unread = TmuxEndpoint {
             socket: ended.socket.clone(),
             pid: u64::from(std::process::id()),
-            start,
+            start: ended.start,
         };
-        // This test process holds the pid: started long after start 1, and
-        // before start 4_000_000_000, where it may still be that server.
-        let reused = held_by(1);
-        let unread = held_by(4_000_000_000);
-        let rows: [(Vec<TmuxEndpoint>, Opened); 5] = [
+        let rows: [(Vec<TmuxEndpoint>, Opened); 4] = [
             (vec![ended.clone()], Ok(None)),
-            (vec![reused.clone()], Ok(None)),
             (
-                vec![ended.clone(), reused, live.0.clone()],
+                vec![ended.clone(), live.0.clone()],
                 Ok(Some(live.0.clone())),
             ),
             (vec![live.0.clone(), ended], Ok(Some(live.0.clone()))),

@@ -269,24 +269,13 @@ pub fn owner(intent: &Intent) -> Reading<Identity> {
     })
 }
 
-/// How far the derived start of the process on a recorded server's pid may
-/// pass that server's tmux `start_time` and still be read as the server.
-/// Both are whole seconds; the kernel derives `/proc/stat` `btime` from two
-/// clocks on each read, so it moves by a second; and NTP slews the wall
-/// clock under a long-lived server. A pid a reboot or a wrap handed on is
-/// held by a process started well past it.
-const SERVER_START_SLACK_SECS: u64 = 60;
-
 /// The reading of a socket that does not answer, from the recorded server
 /// process through the one identity reader: gone with its process, else
 /// unobservable, as a client of another tmux build where `refused` says so.
-/// A record carrying the pid alone is read by that pid, and a process on it
-/// that started after the server's tmux start `server_start` is a reused
-/// pid, the server gone (`server-replaced`).
+/// A record carrying the pid alone is read by that pid.
 pub fn unanswering(
     server: u64,
     process_start: Option<&str>,
-    server_start: Option<u64>,
     refused: Option<&Error>,
 ) -> Observed<Pane> {
     let Ok(pid) = u32::try_from(server) else {
@@ -302,13 +291,6 @@ pub fn unanswering(
         None => process::identity(pid),
     };
     match reading {
-        Reading::Live(identity)
-            if process_start.is_none() && started_after(&identity, server_start) =>
-        {
-            Observed::Gone {
-                cause: "server-replaced",
-            }
-        }
         Reading::Live(_) if refused.is_some_and(|e| e.key() == host::VERSION_MISMATCH) => {
             Observed::Unobservable {
                 cause: host::VERSION_MISMATCH,
@@ -322,19 +304,6 @@ pub fn unanswering(
         },
         Reading::Unreadable { cause } => Observed::Unobservable { cause },
     }
-}
-
-/// Whether `identity` started after a tmux server that started at epoch
-/// second `server_start`, by more than [`SERVER_START_SLACK_SECS`]. A start
-/// that cannot be read as an epoch second, as on a host without `/proc`,
-/// proves nothing.
-fn started_after(identity: &Identity, server_start: Option<u64>) -> bool {
-    server_start.is_some_and(|server_start| {
-        matches!(
-            observe::start_epoch(identity),
-            Reading::Live(started) if started > server_start.saturating_add(SERVER_START_SLACK_SECS)
-        )
-    })
 }
 
 /// The pane `id` on a server that answered, by its exact id. A pane the
@@ -365,7 +334,6 @@ fn observe_tmux_pane(opened: &crate::intent::TmuxOpened) -> Observed<Pane> {
             return unanswering(
                 opened.server,
                 opened.server_process_start.as_deref(),
-                Some(opened.server_start),
                 Some(&e),
             );
         }
@@ -394,9 +362,8 @@ fn observe_key(sockets: &FleetSockets<'_>, key: &PaneRef) -> Result<Observed<Pan
 /// one answering with that pid under another start is a reused pid, the
 /// recorded server gone with every pane it held (`server-unmatched`); none
 /// answering with that pid is read by the pid alone through the one
-/// identity reader: dead, or held by a process started after the recorded
-/// start, the server and its panes are gone; otherwise live or unreadable,
-/// it is unobservable.
+/// identity reader: dead, the server and its panes are gone; live or
+/// unreadable, it is unobservable.
 pub fn server_at(
     sockets: &[PathBuf],
     server_pid: u64,
@@ -423,7 +390,7 @@ pub fn server_at(
         Some(_) => Observed::Gone {
             cause: "server-unmatched",
         },
-        None => match unanswering(server_pid, None, server_start, refused.as_ref()) {
+        None => match unanswering(server_pid, None, refused.as_ref()) {
             Observed::Gone { cause } => Observed::Gone { cause },
             Observed::Unobservable { cause } => Observed::Unobservable { cause },
             Observed::Present(_) => unreachable!("unanswering never returns a pane"),
@@ -744,7 +711,7 @@ pub fn proof_of(overseer: &Overseer, target: Option<&Target>, named: Option<&Pat
         Ok(_) => Proof::Unproven {
             cause: "server-replaced",
         },
-        Err(e) => match unanswering(server, None, Some(start), Some(&e)) {
+        Err(e) => match unanswering(server, None, Some(&e)) {
             Observed::Gone { cause } => Proof::Unproven { cause },
             Observed::Unobservable { cause } => Proof::Unreadable { cause },
             Observed::Present(_) => unreachable!("unanswering never returns a pane"),
@@ -2283,7 +2250,7 @@ impl Operation<'_> {
                 Ok(_) => Observed::Gone {
                     cause: "server-replaced",
                 },
-                Err(e) => match unanswering(key.server, None, Some(server_start), Some(&e)) {
+                Err(e) => match unanswering(key.server, None, Some(&e)) {
                     Observed::Gone { cause } => Observed::Gone { cause },
                     Observed::Unobservable { cause } => Observed::Unobservable { cause },
                     Observed::Present(_) => unreachable!("unanswering never returns a pane"),

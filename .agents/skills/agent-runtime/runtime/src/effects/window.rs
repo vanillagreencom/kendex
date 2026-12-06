@@ -1346,7 +1346,6 @@ impl Operation<'_> {
                 return match unanswering(
                     tmux.server,
                     tmux.server_process_start.as_deref(),
-                    Some(tmux.server_start),
                     Some(&e),
                 ) {
                     Observed::Gone { cause } => self.server_gone(tmux, cause),

@@ -4942,25 +4942,9 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         "{:?}",
         released.get("overseer-notice", &key)
     );
-    // An idle pane whose account reads room again at the deadline is
-    // walked and told the same way: the receipt never sends its resume
-    // twice, so a pass that only asked it again would wait for ever.
-    let mut roomy = baseline.clone();
-    apply(
-        &mut roomy,
-        observe_at(&baseline, &second, true, sent + patience),
-    );
-    assert_eq!(walks.get(), 2);
-    assert!(
-        roomy
-            .get("overseer-notice", &key)
-            .is_some_and(|told| told.split(' ').any(|state| state == "reset-unconfirmed")),
-        "{:?}",
-        roomy.get("overseer-notice", &key)
-    );
-    // The walk's reading moves the wall's reset. The receipt owns the
-    // episode's one send whatever reset its row names: room returning
-    // after that types nothing more.
+    // A later account reading moves the wall's reset. The receipt still
+    // owns the episode's one send: it holds the wall until its deadline,
+    // and room returning types nothing more.
     let moved_reset = row.replacen("\"reset_at\":\"100\"", "\"reset_at\":\"200\"", 1);
     assert_ne!(moved_reset, row);
     let mut moved = baseline.clone();
@@ -4969,9 +4953,9 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         identity: key.clone(),
         value: "200".into(),
     });
-    let walked = observe_at(&moved, &second, true, sent + patience);
-    apply(&mut moved, walked);
-    assert_eq!(walks.get(), 3);
+    let held = observe_at(&moved, &second, false, sent + patience - 1);
+    apply(&mut moved, held);
+    assert_eq!(walks.get(), 1);
     moved.apply(Change::Set {
         kind: wake::RESUME_KIND.into(),
         identity: OVERSEER_TARGET.into(),
