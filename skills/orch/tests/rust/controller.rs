@@ -3253,6 +3253,71 @@ fn has_herdr() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
+/// A socket at `at` that relays each connection to the Herdr core's socket
+/// `core`, and appends `connect` to the log the file `phase` names when it
+/// accepts one while that file names a log. A hook reaches the core over its
+/// terminal's socket or through `hc connect`, and either connects here.
+/// A caller waits on the core's reply, so a connection is accepted before
+/// the hook that made it ends.
+fn counting_core_relay(at: &Path, core: &Path, phase: &Path) {
+    use std::io::Write;
+    use std::net::Shutdown;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let listener = UnixListener::bind(at).unwrap();
+    let (core, phase) = (core.to_owned(), phase.to_owned());
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let Ok(client) = client else { return };
+            let log = std::fs::read_to_string(&phase).unwrap_or_default();
+            if !log.is_empty() {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log)
+                    .and_then(|mut log| log.write_all(b"connect\n"))
+                    .unwrap();
+            }
+            let Ok(upstream) = UnixStream::connect(&core) else {
+                continue;
+            };
+            for (mut from, to) in [
+                (client.try_clone().unwrap(), upstream.try_clone().unwrap()),
+                (upstream, client),
+            ] {
+                std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut from, &mut &to);
+                    let _ = to.shutdown(Shutdown::Write);
+                });
+            }
+        }
+    });
+}
+
+/// A Herdr core socket at `at` that never answers: each connection's first
+/// line, its request, is written to `request`, and the connection stays open
+/// until its caller closes it.
+fn stalled_core(at: &Path, request: &Path) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::net::UnixListener;
+
+    let listener = UnixListener::bind(at).unwrap();
+    let request = request.to_owned();
+    std::thread::spawn(move || {
+        for caller in listener.incoming() {
+            let Ok(caller) = caller else { return };
+            let request = request.clone();
+            std::thread::spawn(move || {
+                let mut caller = BufReader::new(caller);
+                let mut line = String::new();
+                if caller.read_line(&mut line).is_ok() {
+                    std::fs::write(&request, &line).unwrap();
+                }
+                let _ = caller.read_to_end(&mut Vec::new());
+            });
+        }
+    });
+}
+
 fn write_herdr_fixture(path: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3448,19 +3513,9 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let finished = project.join("turn-finished");
         let halt_connects = project.join("halt-connects");
         let deliver_connects = project.join("deliver-connects");
-        let tools = project.join("herdr-hook-tools");
-        std::fs::create_dir(&tools).unwrap();
-        let hc = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|path| path.join("hc"))
-            .find(|path| path.is_file())
-            .unwrap();
-        write_herdr_fixture(
-            &tools.join("hc"),
-            &format!(
-                "#!/bin/sh\nif [ \"$1\" = connect ]; then printf 'connect\\n' >>\"$FIXTURE_CONNECTS\"; fi\nexec '{}' \"$@\"\n",
-                hc.display(),
-            ),
-        );
+        let relay = parent.path().join("relay.sock");
+        let relay_phase = parent.path().join("relay-phase");
+        counting_core_relay(&relay, &core.root.join("hc.sock"), &relay_phase);
         let mail = project.join("mail-fixture");
         let mail_seen = project.join("mail-peeked");
         write_herdr_fixture(
@@ -3545,7 +3600,7 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
         let orch = binary();
         let shell = |path: &Path| format!("'{}'", path.display());
         let script = format!(
-            "#!/bin/bash\n{stale_tmux}\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; PATH={tools}:\"$PATH\" FIXTURE_CONNECTS=\"$2\" {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
+            "#!/bin/bash\n{stale_tmux}\nexport HC_SOCKET={relay} HC_TERMINAL_SOCKET={relay}\nexport ORCH_STATE_DIR={project}\nexport CLAUDE_CONFIG_DIR={home}\nexport CLAUDE_PROJECT_DIR={project}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\nrow() {{ {orch} turn-end --hook-dir {hook_dir} row SessionStart <{payload}; }}\n{first}\n{orch} register --fleet >{registration}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\n{orch} turn-end --hook-dir {hook_dir} <{payload} 2>{turn_reply}\nprobe() {{ : >\"$2\"; printf '%s' \"$2\" >{relay_phase}; {orch} turn-end --hook-dir {hook_dir} \"$1\" <{payload}; : >{relay_phase}; }}\nprobe halt {halt_connects}\nprobe deliver {deliver_connects}\n: >{finished}\nexec sleep 30\n",
             project = shell(&project),
             home = shell(&project.join("home")),
             harness = shell(&harness),
@@ -3558,7 +3613,8 @@ fn herdr_registration_and_turn_end_bind_only_the_callers_native_session() {
             mail = shell(&mail),
             turn_reply = shell(&turn_reply),
             finished = shell(&finished),
-            tools = shell(&tools),
+            relay = shell(&relay),
+            relay_phase = shell(&relay_phase),
             halt_connects = shell(&halt_connects),
             deliver_connects = shell(&deliver_connects),
         );
@@ -3799,6 +3855,8 @@ fn herdr_copilot_overseer_keeps_its_usage_compaction_and_reserve_checks() {
     let tools = project.join("tools");
     let stalled = probes.join("stall");
     let connected = probes.join("connected");
+    let stalled_socket = parent.path().join("stalled.sock");
+    let refused_socket = parent.path().join("refused.sock");
     for dir in [&hooks, &mailbox, &probes, &tools, &account] {
         fs::create_dir_all(dir).unwrap();
     }
@@ -3809,7 +3867,7 @@ fn herdr_copilot_overseer_keeps_its_usage_compaction_and_reserve_checks() {
             .find(|path| path.is_file())
             .unwrap()
     };
-    let hc = on_path("hc");
+    stalled_core(&stalled_socket, &connected);
     let q = |path: &Path| format!("'{}'", path.display());
     write_herdr_fixture(
         &tools.join("git"),
@@ -3824,26 +3882,6 @@ fi
 exec {git} "$@"
 "#,
             git = q(&on_path("git")),
-        ),
-    );
-    write_herdr_fixture(
-        &tools.join("hc"),
-        &format!(
-            r#"#!/bin/sh
-if [ "$1" = connect ] && [ -f {stalled} ]; then
-  if [ "$(cat {stalled})" = refuse ]; then
-    printf 'fixture Herdr relay failed\n' >&2
-    exit 1
-  fi
-  read -r request || exit 1
-  printf '%s\n' "$request" >{connected}
-  exec sleep 30
-fi
-exec {hc} "$@"
-"#,
-            stalled = q(&stalled),
-            connected = q(&connected),
-            hc = q(&hc),
         ),
     );
     // A no-mail reply leaves controller holds and their Copilot answers visible.
@@ -3862,7 +3900,13 @@ cd {probes} || exit 1
 step=1
 while :; do
   while [ ! -f "$step/arm" ]; do sleep 0.02; done
+  core=
+  case "$(cat {stalled} 2>/dev/null)" in
+    refuse) core={refused_socket} ;;
+    '') [ -f {stalled} ] && core={stalled_socket} ;;
+  esac
   FIXTURE_SETTINGS_CALLS="$PWD/$step/settings-calls" \
+    ${{core:+env HC_SOCKET="$core" HC_TERMINAL_SOCKET="$core"}} \
     {orch} --no-private-env turn-end --hook-dir {hooks} "$(cat "$step/arm")" \
     <"$step/input" >"$step/output" 2>"$step/error"
   printf '%s\n' "$?" >"$step/exit"
@@ -3878,6 +3922,9 @@ done
             registration = q(&registration),
             probes = q(&probes),
             hooks = q(&hooks),
+            stalled = q(&stalled),
+            stalled_socket = q(&stalled_socket),
+            refused_socket = q(&refused_socket),
         ),
     );
     let terminal = core.run(&[
@@ -4241,7 +4288,10 @@ done
         out.2.contains("lane-mail-check: rows-unwritten="),
         "{out:?}"
     );
-    assert!(out.2.contains("fixture Herdr relay failed"), "{out:?}");
+    assert!(
+        out.2.contains("hc-connect") && out.2.contains(refused_socket.to_str().unwrap()),
+        "{out:?}"
+    );
     assert!(
         !out.2.contains("lane-mail-check: controller-unjudged="),
         "{out:?}"
@@ -11267,7 +11317,10 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
     runner.init_fleet();
     let home = runner.state_dir().canonicalize().unwrap();
 
-    let dialog_stub = dir.path().join("claude");
+    // A confined lane sees a fresh /tmp, so its harness must sit under a
+    // root the launch binds, not beside the tempdir's servers.
+    let dialog_stub = home.join("dialog-stub/claude");
+    std::fs::create_dir(dialog_stub.parent().unwrap()).unwrap();
     let fixture = std::fs::read_to_string(stub("stub-confirm")).unwrap();
     let anchor = "while IFS= read -r line; do\n";
     assert_eq!(fixture.matches(anchor).count(), 1);

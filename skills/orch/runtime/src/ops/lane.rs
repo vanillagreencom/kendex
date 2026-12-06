@@ -2135,7 +2135,9 @@ pub(crate) fn tmux_launch_route(
     if let Some(route) = record::field(path, &lane.extra, LEGACY_TMUX_REACH)? {
         return Ok(route);
     }
-    if lane.mail_host().is_some() {
+    // A provider's or the Claude cloud's session ran in no tmux pane here,
+    // so its confirmed launch names no server to reach.
+    if lane.mail_host().is_some() || lane.session_channel() {
         return Ok(TmuxLaunchRoute::Fresh);
     }
     // A written fresh route binds this attempt to its phase, even if a
