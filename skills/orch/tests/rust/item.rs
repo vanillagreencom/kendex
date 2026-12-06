@@ -3630,6 +3630,15 @@ mod dev_artifacts {
             RoundBase,
             MergeBase,
         }
+        /// What the round does before its own `fix.txt` commit.
+        enum Edit {
+            None,
+            /// Puts `app.txt` back to the base branch's content.
+            Restore,
+            /// Moves `added.txt`, which the branch added before the round,
+            /// to `moved.txt`.
+            RenameBranchAdded,
+        }
         enum Ledger {
             /// The cited run, admitted to the round.
             Admitted,
@@ -3651,8 +3660,7 @@ mod dev_artifacts {
         struct Row {
             case: &'static str,
             from: From,
-            /// The round puts `app.txt` back to the base branch's content.
-            restores: bool,
+            edit: Edit,
             ledger: Ledger,
             expect: Expect,
         }
@@ -3661,21 +3669,21 @@ mod dev_artifacts {
             Row {
                 case: "the round base",
                 from: From::RoundBase,
-                restores: false,
+                edit: Edit::None,
                 ledger: Ledger::Admitted,
                 expect: Expect::Binds,
             },
             Row {
                 case: "the merge base holding every path the round changed",
                 from: From::MergeBase,
-                restores: false,
+                edit: Edit::None,
                 ledger: Ledger::Admitted,
                 expect: Expect::Binds,
             },
             Row {
                 case: "the merge base missing a path the round restored",
                 from: From::MergeBase,
-                restores: true,
+                edit: Edit::Restore,
                 ledger: Ledger::Admitted,
                 expect: Expect::Refuses {
                     range_fields: true,
@@ -3683,9 +3691,19 @@ mod dev_artifacts {
                 },
             },
             Row {
+                case: "the merge base missing a path the round renamed away",
+                from: From::MergeBase,
+                edit: Edit::RenameBranchAdded,
+                ledger: Ledger::Admitted,
+                expect: Expect::Refuses {
+                    range_fields: true,
+                    uncovered: &["added.txt"],
+                },
+            },
+            Row {
                 case: "the merge base of a run not admitted to the round",
                 from: From::MergeBase,
-                restores: false,
+                edit: Edit::None,
                 ledger: Ledger::Unadmitted,
                 expect: Expect::Refuses {
                     range_fields: true,
@@ -3695,7 +3713,7 @@ mod dev_artifacts {
             Row {
                 case: "the merge base of a run the receipt selector passes over",
                 from: From::MergeBase,
-                restores: false,
+                edit: Edit::None,
                 ledger: Ledger::LaterRun,
                 expect: Expect::Refuses {
                     range_fields: false,
@@ -3705,7 +3723,7 @@ mod dev_artifacts {
             Row {
                 case: "the merge base under another declared range command",
                 from: From::MergeBase,
-                restores: false,
+                edit: Edit::None,
                 ledger: Ledger::OtherCommand,
                 expect: Expect::Refuses {
                     range_fields: false,
@@ -3719,11 +3737,21 @@ mod dev_artifacts {
             w.with_origin();
             let merge_base = w.head();
             w.commit("app.txt");
+            if let Edit::RenameBranchAdded = row.edit {
+                w.commit("added.txt");
+            }
             let round_base = w.head();
             w.stamp("r1");
-            if row.restores {
-                fs::write(w.wt.join("app.txt"), "base\n").unwrap();
-                git(&w.wt, &["commit", "-qam", "restore app.txt"]);
+            match row.edit {
+                Edit::None => {}
+                Edit::Restore => {
+                    fs::write(w.wt.join("app.txt"), "base\n").unwrap();
+                    git(&w.wt, &["commit", "-qam", "restore app.txt"]);
+                }
+                Edit::RenameBranchAdded => {
+                    git(&w.wt, &["mv", "added.txt", "moved.txt"]);
+                    git(&w.wt, &["commit", "-qm", "rename added.txt"]);
+                }
             }
             w.commit("fix.txt");
             let from = match row.from {
