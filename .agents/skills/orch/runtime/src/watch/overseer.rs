@@ -1445,20 +1445,13 @@ pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
 #[derive(Default)]
 pub struct ControllerObservation<'a> {
     engine: Option<&'a EngineSettings>,
-    fleet: Option<&'a Path>,
 }
 
 impl<'a> ControllerObservation<'a> {
     pub fn new(engine: &'a EngineSettings) -> Self {
         Self {
             engine: Some(engine),
-            fleet: None,
         }
-    }
-
-    pub fn with_wake_record(mut self, fleet: &'a Path) -> Self {
-        self.fleet = Some(fleet);
-        self
     }
 
     pub fn read(&self, pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
@@ -1587,31 +1580,6 @@ fn pass_verdict(
             .is_some_and(|told| told.split(' ').any(|told| told == WALLED_STATE)),
         Some(_) | None => false,
     };
-    let guarded_reset = match (&record.host, pass.fleet.overseer.as_ref()) {
-        (RecordHost::Herdr(binding), Some(controller)) if pending => {
-            let field = |kind| pass.baseline.get(kind, &key).unwrap_or("unknown");
-            wake::HerdrReset::row(
-                controller,
-                binding,
-                field(WALL_RESET_ROW),
-                field(WALLED_AT_ROW),
-            )
-        }
-        _ => None,
-    };
-    // An unread receipt settles nothing this pass: neither the walled case
-    // nor the resume row may act past a send it might record.
-    let reset_receipt = match guarded_reset.as_deref().zip(runtime.fleet) {
-        Some((row, fleet)) => match wake::HerdrReset::receipt(fleet, row) {
-            Ok(confirmed) => confirmed,
-            Err(error) => {
-                let cause = error.to_string();
-                out.failed.get_or_insert_with(|| cause.clone());
-                return judged(Verdict::Unreadable { cause }, Some(key));
-            }
-        },
-        None => None,
-    };
     let with_room = || {
         reads.as_ref().and_then(|reads| {
             Some(
@@ -1729,33 +1697,6 @@ fn pass_verdict(
             text: "announced-wall room=false".to_owned(),
         };
     }
-    // Once input may have reached this binding, a retained usage banner
-    // or an account reading that lags the reset leaves the decision with
-    // the native receipt instead of the wall walk, for one provider
-    // patience after the send: a receipt no native turn confirmed by then
-    // returns the wall to the walk and tells the owner once.
-    let lapsed = match reset_receipt {
-        Some(wake::ResetReceipt::Waiting { since })
-            if pass.now.saturating_sub(since) >= stop::PROVIDER_PATIENCE.as_secs() =>
-        {
-            Some(since)
-        }
-        Some(wake::ResetReceipt::Waiting { .. } | wake::ResetReceipt::Delivered) | None => None,
-    };
-    if reset_receipt.is_some()
-        && matches!(
-            verdict,
-            Verdict::Walled {
-                kind: WallKind::Usage,
-                ..
-            }
-        )
-    {
-        match lapsed {
-            Some(since) => reset_unconfirmed(&record, &key, since, false, pass, out),
-            None => verdict = Verdict::Live,
-        }
-    }
     let held = pending && working;
     let (case, source, passes_needed) = match &verdict {
         Verdict::Exited { source } => (
@@ -1788,34 +1729,11 @@ fn pass_verdict(
         if verdict == Verdict::Live {
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
-            if let Some(row) = guarded_reset {
-                if reset_receipt == Some(wake::ResetReceipt::Delivered) {
-                    end_wall(&key, marks_now.as_ref(), pass, out);
-                } else if let (true, Some(since)) = (resume, lapsed) {
-                    // A send no turn answered within its patience may never
-                    // have reached the composer: its row would hold the
-                    // overseer's mail with no end, so it goes, and the owner
-                    // is told how to resume the idle overseer.
-                    if pass
-                        .baseline
-                        .get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
-                        .is_some()
-                    {
-                        out.changes
-                            .push(clear(wake::RESUME_KIND, wake::OVERSEER_TARGET));
-                    }
-                    reset_unconfirmed(&record, &key, since, true, pass, out);
-                } else if resume || reset_receipt.is_some() {
-                    out.changes
-                        .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row));
-                }
-            } else {
-                if resume && resume_key.is_some() {
-                    resume_at_reset(&key, pass, out);
-                }
-                if !held && (!resume || resume_key.is_some()) {
-                    end_wall(&key, marks_now.as_ref(), pass, out);
-                }
+            if resume {
+                resume_at_reset(&key, pass, out);
+            }
+            if !held {
+                end_wall(&key, marks_now.as_ref(), pass, out);
             }
             let near_reset = matches!(
                 marks_now.as_ref().and_then(|marks| {
@@ -2979,36 +2897,6 @@ const DEAD_PENDING_STATE: &str = "dead-pending";
 /// The notice state of a walled case whose own account read failed past
 /// its reset.
 const ACCOUNT_UNREAD_STATE: &str = "account-unread";
-/// The notice state of a guarded reset its native receipt never confirmed.
-const RESET_UNCONFIRMED_STATE: &str = "reset-unconfirmed";
-
-/// The owner's one notice for a guarded Herdr reset no native turn
-/// confirmed within a provider patience of its send, from whichever pass
-/// reads it first: one that reads the banner or no room walks the wall
-/// again, and one that reads the pane idle with room (`idle_with_room`)
-/// leaves the resume to the owner.
-fn reset_unconfirmed(
-    record: &Record,
-    key: &str,
-    since: u64,
-    idle_with_room: bool,
-    pass: &Pass,
-    out: &mut Produced,
-) {
-    let terminal = record.predecessor_name();
-    let next = if idle_with_room {
-        format!(
-            "Its terminal reads idle and its account reads room, so the watch neither walks nor types the resume again: type a turn in terminal {terminal} to resume it"
-        )
-    } else {
-        "The watch walks the wall again on each pass that reads the usage banner or no room, and a pass that reads the terminal idle with room leaves the resume to you".to_owned()
-    };
-    let text = format!(
-        "overseer-reset-unconfirmed: the overseer in terminal {terminal} was sent its usage-limit resume at {}, and no native turn has confirmed it since. {next}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-        agent_runtime::clock::iso_utc(since),
-    );
-    notice(record, key, RESET_UNCONFIRMED_STATE, &text, pass, out);
-}
 
 /// The owner's one notice for a walled case the walk found no successor
 /// for, `found` saying what the walk answered: the case stays pending.
@@ -3098,14 +2986,16 @@ fn own_reset(
 /// with the same reset asks its own.
 fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
     let field = |kind: &str| pass.baseline.get(kind, key).unwrap_or("unknown");
-    let row = format!(
-        "{}|{key}|{}|wall:{}",
-        wake::WALL_CAUSE,
-        field(WALL_RESET_ROW),
-        field(WALLED_AT_ROW)
-    );
-    out.changes
-        .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row));
+    out.changes.push(set(
+        wake::RESUME_KIND,
+        wake::OVERSEER_TARGET,
+        format!(
+            "{}|{key}|{}|wall:{}",
+            wake::WALL_CAUSE,
+            field(WALL_RESET_ROW),
+            field(WALLED_AT_ROW)
+        ),
+    ));
 }
 
 /// The owner's one notice for a dead case the watch found no successor for
@@ -4154,7 +4044,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let runtime = ControllerObservation::new(&ctx.settings.engine).with_wake_record(&ctx.path);
+        let runtime = ControllerObservation::new(&ctx.settings.engine);
         let mut produced = runtime.read(
             &Pass {
                 fleet: &fleet,

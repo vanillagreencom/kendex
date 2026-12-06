@@ -191,33 +191,7 @@ pub struct NativeLookup {
     pub session_id: String,
 }
 
-/// Bind a room reading to the exact recorded account without putting the
-/// account on the delivery command line.
-pub fn room_account_digest(account: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write;
-
-    let mut digest = Sha256::new();
-    digest.update(b"kendex-herdr-room-account\0");
-    digest.update(account.as_bytes());
-    let mut hex = String::with_capacity(64);
-    for byte in digest.finalize() {
-        write!(&mut hex, "{byte:02x}").expect("write to String");
-    }
-    hex
-}
-
 impl Overseer {
-    /// The room binding of the recorded account; none where the record
-    /// names no account.
-    pub fn room_account_digest(&self) -> Option<String> {
-        self.extra
-            .get("account")
-            .and_then(Value::as_str)
-            .filter(|account| !account.is_empty())
-            .map(room_account_digest)
-    }
-
     pub fn tmux_identity(&self) -> crate::Result<Option<(u64, Option<u64>)>> {
         if self.herdr()?.is_some() {
             return Ok(None);
