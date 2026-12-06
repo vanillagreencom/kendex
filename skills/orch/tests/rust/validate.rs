@@ -5066,19 +5066,98 @@ fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
     }
 }
 
+/// A selector that writes the paths it was given to `$SELECTED`, its base
+/// to `$SELECTED.base`, and exits `$WORKER_EXIT`.
+const RECORDING_SELECTOR: &str = r#"
+    set -e
+    cat "$DEV_VALIDATE_PATHS" > "$SELECTED"
+    printf '%s\n' "$DEV_VALIDATE_BASE" > "$SELECTED.base"
+    printf 'validate: lanes=worker selection=subset\n'
+    exit "$WORKER_EXIT"
+"#;
+
+impl World {
+    /// The `upstream` branch gains `upstream` again and `main` is the
+    /// branch restacked onto it as `resolved` resolves it: the new base.
+    fn move_base(&self, upstream: &[(&str, &str)], resolved: &[(&str, &str)]) -> String {
+        git(&self.worktree, &["checkout", "-q", "upstream"]);
+        let base = self.commit_files(upstream);
+        git(&self.worktree, &["checkout", "-q", "-B", "main", &base]);
+        self.commit_files(resolved);
+        base
+    }
+
+    /// A scoped CI conflict-restack run onto `base` in the CI world `ci`,
+    /// naming `validated` as its validated head, whose worker records its
+    /// selection to `selected` and exits `exit`.
+    fn conflict_run(
+        &self,
+        ci: &(String, String, String),
+        base: &str,
+        validated: Option<&str>,
+        exit: &str,
+        selected: &Path,
+    ) -> Output {
+        let (path, replies, log) = ci;
+        let mut args = vec![
+            "--validate-mode",
+            "ci",
+            "--base",
+            base,
+            "--restack",
+            "--restack-conflict",
+        ];
+        if let Some(head) = validated {
+            args.extend(["--validated-head", head]);
+        }
+        self.local(
+            &args,
+            &[
+                ("PATH", path),
+                ("GH_FAKE_REPLIES", replies),
+                ("GH_FAKE_LOG", log),
+                ("GH_REPO", "o/r"),
+                ("ORCH_DELIVERY", "pr"),
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
+                ("SELECTED", &selected.display().to_string()),
+                ("WORKER_EXIT", exit),
+            ],
+        )
+    }
+
+    /// Publication's conflict-restack validation status for `head` onto
+    /// `base`, the marker naming `validated` as the saved validated head.
+    fn conflict_publication(&self, validated: &str, head: &str, base: &str) -> Value {
+        fs::write(
+            self.worktree
+                .join(format!("tmp/restack-conflict-{ITEM_ID}")),
+            format!("conflict {validated}\n"),
+        )
+        .unwrap();
+        let out = self.op(
+            &json!({
+                "op": "record-push",
+                "mode": "check-conflict-restack",
+                "worktree": self.worktree.display().to_string(),
+                "head": head,
+                "base": base,
+            }),
+            &[
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
+            ],
+        );
+        ok(&out)["validation"]["status"].clone()
+    }
+}
+
 /// A later conflict after an exact pass selects only what its resolution
 /// changed from the validated head merged onto the new base, each
 /// conflicted path counted as resolved, and publication holds that pass to
 /// its source's. With no passing source the run selects the whole branch.
 #[test]
 fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch() {
-    let selector = r#"
-        set -e
-        cat "$DEV_VALIDATE_PATHS" > "$SELECTED"
-        printf '%s\n' "$DEV_VALIDATE_BASE" > "$SELECTED.base"
-        printf 'validate: lanes=worker selection=subset\n'
-        exit "$WORKER_EXIT"
-    "#;
     // (the second run names the first run's head, the first run's worker
     // exit, the second run's selected paths, whether it narrowed)
     for (named, source_exit, selected, narrowed) in [
@@ -5088,7 +5167,7 @@ fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch(
     ] {
         let row = format!("named={named} source-exit={source_exit}");
         let w = World::new();
-        let (path, replies, log) = ci_world(&w, "required");
+        let ci = ci_world(&w, "required");
         let fork = w.commit_files(&[("shared.rs", "original\n"), ("bin.dat", "orig\0")]);
         let first_base = w.restack_onto(
             &fork,
@@ -5100,41 +5179,8 @@ fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch(
             ],
         );
         let first_head = w.head();
-        let wt = w.worktree.display().to_string();
-        let run = |base: &str, validated: Option<&str>, exit: &str, selected: &str| {
-            let mut args = vec![
-                "--validate-mode",
-                "ci",
-                "--base",
-                base,
-                "--restack",
-                "--restack-conflict",
-            ];
-            if let Some(head) = validated {
-                args.extend(["--validated-head", head]);
-            }
-            w.local(
-                &args,
-                &[
-                    ("PATH", &path),
-                    ("GH_FAKE_REPLIES", &replies),
-                    ("GH_FAKE_LOG", &log),
-                    ("GH_REPO", "o/r"),
-                    ("ORCH_DELIVERY", "pr"),
-                    ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                    ("DEV_VALIDATE_SELECTION_CMD", selector),
-                    ("SELECTED", selected),
-                    ("WORKER_EXIT", exit),
-                ],
-            )
-        };
         let first_selected = w.root.join("first-selected");
-        let out = run(
-            &first_base,
-            None,
-            source_exit,
-            &first_selected.display().to_string(),
-        );
+        let out = w.conflict_run(&ci, &first_base, None, source_exit, &first_selected);
         assert_eq!(
             field(&read_record(&w, &directory(&out)), "verdict"),
             if source_exit == "0" {
@@ -5151,24 +5197,26 @@ fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch(
         );
 
         // The base moves and conflicts again in the same files.
-        git(&w.worktree, &["checkout", "-q", "upstream"]);
-        let second_base = w.commit_files(&[
-            ("shared.rs", "upstream 2\n"),
-            ("bin.dat", "upstream 2\0"),
-            ("upstream-only.rs", "pub fn on_base() {}\n"),
-        ]);
-        git(&w.worktree, &["checkout", "-q", "-B", "main", &second_base]);
-        let second_head = w.commit_files(&[
-            ("own.rs", "own\n"),
-            ("shared.rs", "resolved 2\n"),
-            ("bin.dat", "upstream 2\0"),
-        ]);
+        let second_base = w.move_base(
+            &[
+                ("shared.rs", "upstream 2\n"),
+                ("bin.dat", "upstream 2\0"),
+                ("upstream-only.rs", "pub fn on_base() {}\n"),
+            ],
+            &[
+                ("own.rs", "own\n"),
+                ("shared.rs", "resolved 2\n"),
+                ("bin.dat", "upstream 2\0"),
+            ],
+        );
+        let second_head = w.head();
         let second_selected = w.root.join("second-selected");
-        let out = run(
+        let out = w.conflict_run(
+            &ci,
             &second_base,
             named.then_some(first_head.as_str()),
             "0",
-            &second_selected.display().to_string(),
+            &second_selected,
         );
         let dir = directory(&out);
         let record = read_record(&w, &dir);
@@ -5209,36 +5257,94 @@ fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch(
 
         // Publication reads the narrowed pass as exact while its source's
         // pass stands, and owes a run once that pass no longer does.
-        fs::write(
-            w.worktree.join(format!("tmp/restack-conflict-{ITEM_ID}")),
-            format!("conflict {first_head}\n"),
-        )
-        .unwrap();
-        let check = || {
-            w.op(
-                &json!({
-                    "op": "record-push",
-                    "mode": "check-conflict-restack",
-                    "worktree": wt,
-                    "head": second_head,
-                    "base": second_base,
-                }),
-                &[
-                    ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                    ("DEV_VALIDATE_SELECTION_CMD", selector),
-                ],
-            )
-        };
-        assert_eq!(ok(&check())["validation"]["status"], "exact", "{row}");
+        let check = || w.conflict_publication(&first_head, &second_head, &second_base);
+        assert_eq!(check(), "exact", "{row}");
         git(&w.worktree, &["checkout", "-q", "--detach", &first_head]);
         let rerun = w.root.join("rerun-selected");
-        let out = run(&first_base, None, "1", &rerun.display().to_string());
+        let out = w.conflict_run(&ci, &first_base, None, "1", &rerun);
         assert_eq!(
             field(&read_record(&w, &directory(&out)), "verdict"),
             "FAILING"
         );
         git(&w.worktree, &["checkout", "-q", "main"]);
-        assert_eq!(ok(&check())["validation"]["status"], "owed", "{row}");
+        assert_eq!(check(), "owed", "{row}");
+    }
+}
+
+/// Publication follows a narrowed conflict pass through each source it
+/// cites down to a whole-branch pass: two narrowed passes chained onto one
+/// stand, and a chain whose root run failed, whose middle run is gone, or
+/// which cites itself owes a run.
+#[test]
+fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_pass() {
+    // (the change made once the chain a <- b <- c passed, publication's
+    // status for c)
+    for (change, status) in [
+        ("none", "exact"),
+        ("root-failed", "owed"),
+        ("middle-gone", "owed"),
+        ("cycle", "owed"),
+    ] {
+        let w = World::new();
+        let ci = ci_world(&w, "required");
+        let selected = w.root.join("selected");
+        // A run's verdict, the source it narrowed from, and its directory.
+        let run = |base: &str, validated: Option<&str>, exit: &str| {
+            let dir = directory(&w.conflict_run(&ci, base, validated, exit, &selected));
+            let verdict = field(&read_record(&w, &dir), "verdict");
+            let source = field(&run_file(&dir, "start"), "restack-conflict-source");
+            (verdict, source, dir)
+        };
+        let resolved = |text: &'static str| [("own.rs", "own\n"), ("shared.rs", text)];
+        let fork = w.commit_files(&[("shared.rs", "original\n")]);
+        let base_a = w.restack_onto(&fork, &[("shared.rs", "upstream a\n")], &resolved("a\n"));
+        let a = w.head();
+        let (verdict, source, _) = run(&base_a, None, "0");
+        assert_eq!(
+            (verdict.as_str(), source.as_str()),
+            ("pending", ""),
+            "{change}"
+        );
+        let base_b = w.move_base(&[("shared.rs", "upstream b\n")], &resolved("b\n"));
+        let b = w.head();
+        let (verdict, source, b_dir) = run(&base_b, Some(&a), "0");
+        assert_eq!(
+            (verdict.as_str(), source.as_str()),
+            ("pending", a.as_str()),
+            "{change}"
+        );
+        let base_c = w.move_base(&[("shared.rs", "upstream c\n")], &resolved("c\n"));
+        let c = w.head();
+        let (verdict, source, _) = run(&base_c, Some(&b), "0");
+        assert_eq!(
+            (verdict.as_str(), source.as_str()),
+            ("pending", b.as_str()),
+            "{change}"
+        );
+
+        match change {
+            "none" => {}
+            "root-failed" => {
+                git(&w.worktree, &["checkout", "-q", "--detach", &a]);
+                assert_eq!(run(&base_a, None, "1").0, "FAILING", "{change}");
+                git(&w.worktree, &["checkout", "-q", "main"]);
+            }
+            "middle-gone" => fs::remove_dir_all(&b_dir).unwrap(),
+            "cycle" => {
+                // a passes again, narrowed from c, which cites b, which
+                // cites a.
+                git(&w.worktree, &["checkout", "-q", "--detach", &a]);
+                let (verdict, source, _) = run(&base_a, Some(&c), "0");
+                assert_eq!(
+                    (verdict.as_str(), source.as_str()),
+                    ("pending", c.as_str()),
+                    "{change}"
+                );
+                git(&w.worktree, &["checkout", "-q", "main"]);
+            }
+            other => panic!("unknown change {other}"),
+        }
+        assert_eq!(w.conflict_publication(&b, &c, &base_c), status, "{change}");
     }
 }
 
