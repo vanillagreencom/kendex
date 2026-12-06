@@ -3621,97 +3621,212 @@ mod dev_artifacts {
         refused(&bound("before-map", &main), "run-off-round");
     }
 
+    /// A fix round whose receipt commit still holds its base binds a cited
+    /// range pass by the commit that pass compared from. Each row names that
+    /// base kind and what the round's ledger holds beside the cited run.
     #[test]
-    fn fix_receipt_names_the_unproved_range_base() {
-        let w = World::new();
-        // The range base is the merge base with origin/main, and the round
-        // base stays in the work's history: the merge-base route does not
-        // apply to an unrewritten round.
-        w.with_origin();
-        let range_base = w.head();
-        w.commit("app.txt");
-        let round_base = w.head();
-        w.stamp("r1");
-        // From main the app.txt edit cancels out. It is still in this round's diff.
-        fs::write(w.wt.join("app.txt"), "base\n").unwrap();
-        git(&w.wt, &["commit", "-qam", "restore app.txt"]);
-        w.commit("second.txt");
-        let head = w.head();
-        let cmd = "printf 'validate: lanes=unit selection=all\\n'";
-        let competing_cmd = "printf 'validate: lanes=other selection=all\\n'";
-        let run = w.finished_run("range", "range");
-        fs::write(run.join("cmd"), cmd).unwrap();
-        fs::write(run.join("log"), "validate: lanes=unit selection=all\n").unwrap();
-        w.record_start(&run, &format!("tree={}", w.tree()));
-        w.record_start(&run, &format!("validate-base={range_base}"));
-        let write = |declared: &str| {
-            w.command()
-                .env("DEV_VALIDATE_RANGE_CMD", declared)
-                .args(["dev-return", "--text", "write"])
-                .args(w.identity("r1"))
-                .args([
-                    "--kind",
-                    "fix",
-                    "--branch",
-                    "work",
-                    "--commit",
-                    &head,
-                    "--validate",
-                    "pass",
-                    "--validate-run-dir",
-                    run.to_str().unwrap(),
-                    "--item",
-                    "1",
-                    "Applied",
-                    "x",
-                ])
-                .output()
-                .unwrap()
-        };
-        let stage = orch_runtime::validate::files::RunFile::read(&run)
-            .unwrap()
-            .stage()
-            .unwrap();
-        let cited = json!({
-            "kind": "validate", "round_id": "r1", "start": stage.start, "end": stage.end,
-            "outcome": "pass", "run_dir": run, "proof": stage.proof,
-        });
-        // Under the competing command only the uncited row reaches base coverage.
-        let mut competing = cited.clone();
-        competing["run_dir"] = json!(w.wt.join("tmp/dev-validate-competing"));
-        competing["proof"]["cmd"] = json!(competing_cmd);
-        let mut without_cited = w.doc();
-        without_cited["stages"]
-            .as_array_mut()
-            .unwrap()
-            .push(competing);
-        let mut with_cited = without_cited.clone();
-        with_cited["stages"].as_array_mut().unwrap().push(cited);
-
-        let fields = [
-            format!("range-base={range_base}"),
-            format!("round-base={round_base}"),
+    fn a_range_pass_binds_a_round_that_keeps_its_base_by_the_base_it_compared_from() {
+        enum From {
+            RoundBase,
+            MergeBase,
+        }
+        /// What the round does before its own `fix.txt` commit.
+        enum Edit {
+            None,
+            /// Puts `app.txt` back to the base branch's content.
+            Restore,
+            /// Moves `added.txt`, which the branch added before the round,
+            /// to `moved.txt`.
+            RenameBranchAdded,
+        }
+        enum Ledger {
+            /// The cited run, admitted to the round.
+            Admitted,
+            /// No row: the run directory alone.
+            Unadmitted,
+            /// A later admitted run of the same tree owns the receipt.
+            LaterRun,
+            /// Beside the cited run, a pass under another range command,
+            /// the one the project declares.
+            OtherCommand,
+        }
+        enum Expect {
+            Binds,
+            Refuses {
+                range_fields: bool,
+                uncovered: &'static [&'static str],
+            },
+        }
+        struct Row {
+            case: &'static str,
+            from: From,
+            edit: Edit,
+            ledger: Ledger,
+            expect: Expect,
+        }
+        const OTHER_CMD: &str = "printf 'validate: lanes=other selection=all\\n'";
+        let rows = [
+            Row {
+                case: "the round base",
+                from: From::RoundBase,
+                edit: Edit::None,
+                ledger: Ledger::Admitted,
+                expect: Expect::Binds,
+            },
+            Row {
+                case: "the merge base holding every path the round changed",
+                from: From::MergeBase,
+                edit: Edit::None,
+                ledger: Ledger::Admitted,
+                expect: Expect::Binds,
+            },
+            Row {
+                case: "the merge base missing a path the round restored",
+                from: From::MergeBase,
+                edit: Edit::Restore,
+                ledger: Ledger::Admitted,
+                expect: Expect::Refuses {
+                    range_fields: true,
+                    uncovered: &["app.txt"],
+                },
+            },
+            Row {
+                case: "the merge base missing a path the round renamed away",
+                from: From::MergeBase,
+                edit: Edit::RenameBranchAdded,
+                ledger: Ledger::Admitted,
+                expect: Expect::Refuses {
+                    range_fields: true,
+                    uncovered: &["added.txt"],
+                },
+            },
+            Row {
+                case: "the merge base of a run not admitted to the round",
+                from: From::MergeBase,
+                edit: Edit::None,
+                ledger: Ledger::Unadmitted,
+                expect: Expect::Refuses {
+                    range_fields: true,
+                    uncovered: &[],
+                },
+            },
+            Row {
+                case: "the merge base of a run the receipt selector passes over",
+                from: From::MergeBase,
+                edit: Edit::None,
+                ledger: Ledger::LaterRun,
+                expect: Expect::Refuses {
+                    range_fields: false,
+                    uncovered: &[],
+                },
+            },
+            Row {
+                case: "the merge base under another declared range command",
+                from: From::MergeBase,
+                edit: Edit::None,
+                ledger: Ledger::OtherCommand,
+                expect: Expect::Refuses {
+                    range_fields: false,
+                    uncovered: &[],
+                },
+            },
         ];
-        for ledger in [&with_cited, &without_cited] {
-            fs::write(w.item(), ledger.to_string()).unwrap();
-            for (declared, expect_off_base) in [(cmd, true), (competing_cmd, false)] {
-                let out = write(declared);
-                let err = stderr(&out);
-                assert_eq!(out.status.code(), Some(2), "{err}");
-                assert!(err.starts_with("dev-return: run-off-round "), "{err}");
-                for field in &fields {
-                    assert_eq!(
-                        err.split_whitespace().any(|s| s == field),
-                        expect_off_base,
-                        "{err}"
-                    );
+        for row in rows {
+            let case = row.case;
+            let w = World::new();
+            w.with_origin();
+            let merge_base = w.head();
+            w.commit("app.txt");
+            if let Edit::RenameBranchAdded = row.edit {
+                w.commit("added.txt");
+            }
+            let round_base = w.head();
+            w.stamp("r1");
+            match row.edit {
+                Edit::None => {}
+                Edit::Restore => {
+                    fs::write(w.wt.join("app.txt"), "base\n").unwrap();
+                    git(&w.wt, &["commit", "-qam", "restore app.txt"]);
+                }
+                Edit::RenameBranchAdded => {
+                    git(&w.wt, &["mv", "added.txt", "moved.txt"]);
+                    git(&w.wt, &["commit", "-qm", "rename added.txt"]);
                 }
             }
-            assert!(!w.receipt_path("r1").exists());
+            w.commit("fix.txt");
+            let from = match row.from {
+                From::RoundBase => &round_base,
+                From::MergeBase => &merge_base,
+            };
+            let run = w.range_run("cited", from);
+            let mut doc = w.doc();
+            let stages = doc["stages"].as_array_mut().unwrap();
+            let mut declared = RANGE_CMD;
+            match row.ledger {
+                Ledger::Admitted => stages.push(World::ledger_stage(&run)),
+                Ledger::Unadmitted => {}
+                Ledger::LaterRun => {
+                    let later = w.range_run("later", from);
+                    w.record_start(&later, "start=2");
+                    stages.push(World::ledger_stage(&run));
+                    stages.push(World::ledger_stage(&later));
+                }
+                Ledger::OtherCommand => {
+                    let mut other = World::ledger_stage(&run);
+                    other["run_dir"] = json!(w.wt.join("tmp/dev-validate-other"));
+                    other["proof"]["cmd"] = json!(OTHER_CMD);
+                    stages.push(World::ledger_stage(&run));
+                    stages.push(other);
+                    declared = OTHER_CMD;
+                }
+            }
+            fs::write(w.item(), doc.to_string()).unwrap();
+            let out = w
+                .command()
+                .env("DEV_VALIDATE_RANGE_CMD", declared)
+                .args(["dev-return", "write"])
+                .args(w.identity("r1"))
+                .args(["--kind", "fix", "--branch", "work", "--commit"])
+                .arg(w.head())
+                .args(["--validate", "pass", "--validate-run-dir"])
+                .arg(&run)
+                .args(["--item", "1", "Applied", "x"])
+                .output()
+                .unwrap();
+            match row.expect {
+                Expect::Binds => {
+                    let written = result(&out);
+                    let check = w.check("r1");
+                    assert_eq!(check["verdict"], "accept", "{case}: {check}");
+                    assert_eq!(check["path"], written["path"], "{case}");
+                }
+                Expect::Refuses {
+                    range_fields,
+                    uncovered,
+                } => {
+                    refused(&out, "run-off-round");
+                    let answer: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    let text = answer["refusal"]["text"].as_str().unwrap();
+                    let tokens: Vec<&str> = text.split_whitespace().collect();
+                    for field in [
+                        format!("range-base={from}"),
+                        format!("round-base={round_base}"),
+                    ] {
+                        assert_eq!(
+                            tokens.contains(&field.as_str()),
+                            range_fields,
+                            "{case}: {text}"
+                        );
+                    }
+                    let named: Vec<&str> = tokens
+                        .iter()
+                        .filter_map(|token| token.strip_prefix("uncovered="))
+                        .collect();
+                    assert_eq!(named, uncovered, "{case}: {text}");
+                    assert!(!w.receipt_path("r1").exists(), "{case}");
+                }
+            }
         }
-        w.record_start(&run, &format!("validate-base={round_base}"));
-        let out = write(cmd);
-        assert!(out.status.success(), "{}", stderr(&out));
     }
 
     const RANGE_CMD: &str = "printf 'validate: lanes=unit selection=all\\n'";

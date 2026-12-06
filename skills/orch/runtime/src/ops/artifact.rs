@@ -901,6 +901,41 @@ fn earlier_pass(
             .all(|row| row.index < cited && row.end.is_some_and(|end| end <= rows[cited].start)))
 }
 
+/// The paths the round changed from `base` to `tree` that a range from
+/// `from` to `tree` does not hold, in path order. A rename reads as its two
+/// paths.
+fn uncovered_paths(worktree: &Path, base: &str, from: &str, tree: &str) -> Result<Vec<String>> {
+    let changed = |from: &str| -> Result<BTreeSet<Vec<u8>>> {
+        let out = git_call(
+            worktree,
+            "changed-paths",
+            &[
+                "diff",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                from,
+                tree,
+                "--",
+            ],
+        )?;
+        if !out.status.success() {
+            return Err(refuse("changed-paths-unreadable", host::stderr_text(&out)));
+        }
+        Ok(out
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    };
+    let range = changed(from)?;
+    Ok(changed(base)?
+        .difference(&range)
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect())
+}
+
 fn require_selected_run(settings: &Settings, r: &WriteReturn) -> Result<()> {
     let run_dir = r
         .validate_run_dir
@@ -933,9 +968,10 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
     // longer contains may still bind from the projected round base or
     // from the merge base, either directly or through a range proof on
     // the round's recorded rebased line.
-    // A range from the merge base can omit a path the round restored to the
-    // base branch's content. With the round base still in place, an earlier
-    // comparison needs proof of the ancestor and admission to this round.
+    // With the round base still in place, an earlier comparison needs
+    // admission to this round and either proof of the ancestor or, from the
+    // merge base, a range holding every path the round changed: that range
+    // omits a path the round restored to the base branch's content.
     let range_pass = r.validate == "pass" && run.verdict == "pass" && run.mode == "range";
     let rewritten_range = range_pass && !ancestor(&r.id.worktree, base, commit)?;
     if !carried && !rewritten_range {
@@ -1059,6 +1095,7 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
         }
         // The reader identifies the cited row only if its declaration and
         // verdict qualify and no later run voided it.
+        let mut uncovered = Vec::new();
         if range_pass
             && !rewritten_range
             && let (Some(index), Some(from)) = (recorded, unproved_range_base.as_deref())
@@ -1072,15 +1109,32 @@ fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Re
             && from != base
             && ancestor(&r.id.worktree, from, base)?
             && ancestor(&r.id.worktree, from, &run.head)?
-            && earlier_pass(settings, &r.id.worktree, &rows, &declared, from, index)?
         {
-            require_selected_run(settings, r)?;
-            return Ok(tree);
+            if earlier_pass(settings, &r.id.worktree, &rows, &declared, from, index)? {
+                require_selected_run(settings, r)?;
+                return Ok(tree);
+            }
+            // The branch holds no work before its merge base, so a range from
+            // there reaches every path the round changed except one the round
+            // put back to the base branch's content.
+            if merge_base(settings, &r.id.worktree, commit)?.as_deref() == Some(from) {
+                uncovered = uncovered_paths(&r.id.worktree, base, from, &tree)?;
+                if uncovered.is_empty() {
+                    require_selected_run(settings, r)?;
+                    return Ok(tree);
+                }
+            }
         }
         match unproved_range_base {
-            Some(from) => format!(
-                "the range base differs from the round base and its tree has no applicable proof. range-base={from} round-base={base}"
-            ),
+            Some(from) => {
+                let mut cause = format!(
+                    "the range base differs from the round base and its tree has no applicable proof. range-base={from} round-base={base}"
+                );
+                for path in &uncovered {
+                    cause.push_str(&format!(" uncovered={path}"));
+                }
+                cause
+            }
             None => "Need::Round has no applicable proof of the tree".to_owned(),
         }
     } else {
