@@ -3639,7 +3639,7 @@ fn conflict_worker_failures_veto_reuse_and_restack_skip() {
                 "--base",
                 &base,
             ],
-            &[],
+            &declaration,
         );
         let answer = text(&restack);
         if veto {

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::settings::ValidateSettings;
 use crate::state::{Exception, Proof, Stage, StageKind, StageOutcome, ValidateMode};
+use crate::validate::ci_declined;
 use crate::validate::files::is_ci_only;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,14 +67,16 @@ impl Declaration {
             ValidateMode::Docs => self.docs_cmd.as_deref(),
             ValidateMode::Range => {
                 // Under a declared CI context, publication waits for required
-                // CI. A range row stands in only where its own run read CI
-                // admission and ran locally because required CI does not
-                // take that snapshot; the fallback says nothing about a tree
-                // the row reaches across a restack.
+                // CI. A range row stands in only at the snapshot its own run
+                // validated, where that run recorded that required CI
+                // declined the snapshot; the decline says nothing about a
+                // tree the row reaches across a restack.
                 let local = match need {
                     Need::Round | Need::Recovery => true,
                     Need::Submit | Need::Restack => {
-                        !self.ci_declared || (reach == Reach::Own && proof.ci_fallback.is_some())
+                        !self.ci_declared
+                            || (reach == Reach::Own
+                                && proof.ci_fallback.as_deref().is_some_and(ci_declined))
                     }
                 };
                 self.range_cmd.as_deref().filter(|_| local)
@@ -1593,13 +1596,16 @@ mod tests {
         };
         let direct = [range_pass(20, "validated", "old-main")];
         // A run that read CI admission and ran locally records why.
-        let fell_back = |mut stage: Stage| {
-            stage.proof.as_mut().unwrap().ci_fallback = Some("push-base".into());
+        let fell_back = |mut stage: Stage, cause: &str| {
+            stage.proof.as_mut().unwrap().ci_fallback = Some(cause.into());
             stage
         };
-        let direct_fallback = [fell_back(direct[0].clone())];
+        let direct_fallback = [fell_back(direct[0].clone(), "push-base")];
         let own = [range_pass(30, "restacked", "new-main")];
-        let own_fallback = [fell_back(own[0].clone())];
+        let own_fallback = [fell_back(own[0].clone(), "push-base")];
+        // Required CI takes the head; the worker's selection ran locally.
+        let own_admitted = [fell_back(own[0].clone(), "selection-unread")];
+        let own_unread = [fell_back(own[0].clone(), "rules-unread")];
         let red = |tree| {
             stage(
                 30,
@@ -1678,52 +1684,74 @@ mod tests {
                 &[30],
             ),
             ("own range without fallback under CI", &own, &[], true, &[]),
+            (
+                "own range under CI admission",
+                &own_admitted,
+                &[],
+                true,
+                &[],
+            ),
+            ("own range, admission unread", &own_unread, &[], true, &[]),
             ("full pass", &full, &unknown_base, true, &[20]),
             ("docs pass", &docs, &matching, true, &[20]),
         ];
+        // Only a recorded skip separates the restack need from submit, so a
+        // row with none reads the same for both.
+        let submit = ReadProof {
+            need: Need::Submit,
+            ..request.clone()
+        };
         for &(name, stages, evidence, ci_declared, expected) in cases {
-            let read = read(
-                stages,
-                evidence,
-                &request,
-                &Declaration {
-                    ci_declared,
-                    docs_cmd: Some("docs".into()),
-                    ..range_declared()
-                },
-                &mut |_| None,
-                &mut |_| Some(false),
-            );
-            let mode = if ci_declared {
-                ValidateMode::Ci
+            let needs: &[&ReadProof] = if evidence.is_empty() {
+                &[&request, &submit]
             } else {
-                ValidateMode::Range
+                &[&request]
             };
-            if expected.is_empty() {
-                assert_eq!(read.proof, Verdict::Missing, "{name}");
-                assert_eq!(
-                    read.lacks,
-                    Some(Lacks {
-                        tree: request.tree.clone(),
-                        mode
-                    }),
-                    "{name}"
+            for &request in needs {
+                let name = format!("{name} ({})", request.need.word());
+                let read = read(
+                    stages,
+                    evidence,
+                    request,
+                    &Declaration {
+                        ci_declared,
+                        docs_cmd: Some("docs".into()),
+                        ..range_declared()
+                    },
+                    &mut |_| None,
+                    &mut |_| Some(false),
                 );
-                assert_eq!(read.skip, None, "{name}");
-            } else {
-                assert_eq!(read.proof, Verdict::Complete, "{name}");
-                assert_eq!(read.lacks, None, "{name}");
+                let mode = if ci_declared {
+                    ValidateMode::Ci
+                } else {
+                    ValidateMode::Range
+                };
+                if expected.is_empty() {
+                    assert_eq!(read.proof, Verdict::Missing, "{name}");
+                    assert_eq!(
+                        read.lacks,
+                        Some(Lacks {
+                            tree: request.tree.clone(),
+                            mode
+                        }),
+                        "{name}"
+                    );
+                    assert_eq!(read.skip, None, "{name}");
+                } else {
+                    assert_eq!(read.proof, Verdict::Complete, "{name}");
+                    assert_eq!(read.lacks, None, "{name}");
+                    assert_eq!(
+                        read.skip.as_ref(),
+                        evidence.first().map(|e| &e.skip),
+                        "{name}"
+                    );
+                }
                 assert_eq!(
-                    read.skip.as_ref(),
-                    evidence.first().map(|e| &e.skip),
+                    read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
+                    expected,
                     "{name}"
                 );
             }
-            assert_eq!(
-                read.rows.iter().map(|row| row.start).collect::<Vec<_>>(),
-                expected,
-                "{name}"
-            );
         }
     }
 }

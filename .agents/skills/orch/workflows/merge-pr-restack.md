@@ -256,7 +256,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [PREPARED_BASE] --restack
    ```
 
-   - The entry reads CI admission. Where required CI takes the head, it records CI pending and runs nothing. Where CI admission falls back, it runs the local range command.
+   - Where required CI takes the head, the entry records CI pending and runs nothing. Otherwise it runs the project's local validation route: the range command where declared, else the full battery, and a docs-only branch's docs command.
    - Follow step 2's wait and record reads, and route the result as step 2 does. A record for a head other than `[PREPARED_HEAD]` hands back with the run's verdict, head and log path.
    - Import the run and repeat `read-proof` as the range route above does. Resume on `complete`, or on `pending` after a `validate-mode=ci` record.
 

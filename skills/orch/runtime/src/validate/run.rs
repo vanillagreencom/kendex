@@ -1914,13 +1914,9 @@ pub(super) fn host_copy(
     };
     let run = super::files::RunFile::read(run_dir)?;
     let mut proof = run.proof()?;
-    let word = |key: &str| {
-        Some(run.get(key))
-            .filter(|v| !v.is_empty())
-            .map(str::to_owned)
-    };
-    proof.ci_fallback = word("ci-fallback");
-    proof.ci_event = word("ci-event");
+    proof.ci_event = Some(run.get("ci-event"))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned);
     let start = run
         .get("start")
         .parse::<u64>()
