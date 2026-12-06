@@ -2936,6 +2936,61 @@ fn a_key_reaches_the_dialog_a_lane_shows_through_its_recorded_window() {
     );
 }
 
+/// A lane confirmed on a tmux server that neither the controller record,
+/// the watch nor any retained endpoint names is reached on the exact
+/// endpoint its confirmation saved.
+#[test]
+fn a_key_reaches_a_lane_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
+    let mut fleet = Fleet::new();
+    fleet.set_overseer(json!({"generation": 1}));
+    fleet.settings.reach = Some(agent_runtime::effects::Reach {
+        mail_program: lane_mail().to_path_buf(),
+        mail_root: fleet.cwd.clone(),
+        notice_to: agent_runtime::effects::NoticeAudience::Owner,
+        socket: None,
+    });
+    let bin = fleet.root.join("own");
+    std::fs::create_dir(&bin).unwrap();
+    let typed = bin.join("typed");
+    let program = bin.join("claude");
+    write_executable(
+        &program,
+        format!(
+            "#!/bin/bash\nprintf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n\\nEsc to cancel\\n'\nwhile IFS= read -r line; do printf '[%s]\\n' \"$line\" >> '{}'; done\n",
+            typed.display()
+        ),
+    );
+    let own = Server::start(&bin, "own");
+    let pane = own.open_window(
+        "lead-2",
+        &fleet.cwd,
+        &format!("exec {} --session-id lead-2", program.display()),
+    );
+    own.await_composer(&pane);
+    let pid = own.pane_pid(&pane);
+    let stub = StubPane {
+        id: pane,
+        pid,
+        start: start_of(pid),
+        session: "lead-2".to_owned(),
+    };
+    let mut lane = fleet.lane("KEN-2", "claude", &stub);
+    lane["launch"]["server"] = json!(own.pid);
+    lane["launch"]["server_start"] = json!(own.start);
+    lane["tmux_reach"] = json!({"socket": own.socket, "pid": own.pid, "start": own.start});
+    fleet.set_lanes(vec![lane]);
+    let pressed = wake::press_key(&fleet.settings, &fleet.fleet_file(), "KEN-2", "Enter")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pressed["delivery"], "pressed", "{pressed}");
+    let read = || std::fs::read_to_string(&typed).unwrap_or_default();
+    let deadline = Instant::now() + secs(5);
+    while read().is_empty() {
+        assert!(Instant::now() < deadline, "the dialog took no key");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read(), "[]\n");
+}
+
 /// A `pane=verb` lane on the planted provider `box` under the fleet's
 /// root, which answers from `answers` (`lane-host.json` beside it):
 /// [`hosted_lane`]'s record, its window a viewer's (`viewer: true`), a live
@@ -4120,6 +4175,138 @@ fn a_running_watch_whose_agent_runtime_answers_setup_required_fails_the_step_and
     );
 }
 
+struct WakeCore {
+    root: tempfile::TempDir,
+}
+
+impl WakeCore {
+    fn start() -> Self {
+        let core = Self {
+            root: tempfile::tempdir().unwrap(),
+        };
+        let root = core.root.path();
+        let guard = root.join(".local/bin/agent-terminal-shell");
+        let config = root.join("config/herdr-core");
+        std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&config).unwrap();
+        write_executable(&guard, "#!/bin/sh\nexec sleep 60\n");
+        std::fs::write(
+            config.join("config.toml"),
+            format!("shell = {}\n", json!([guard])),
+        )
+        .unwrap();
+        let out = core
+            .command("hc")
+            .args(["server", "start"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        core
+    }
+
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let root = self.root.path();
+        let mut command = Command::new(program);
+        command
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("XDG_RUNTIME_DIR", root)
+            .env("HC_SOCKET", root.join("hc.sock"))
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("HC_SCOPE")
+            .env_remove("HC_SESSION");
+        command
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        let out = self.command("hc").args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+impl Drop for WakeCore {
+    fn drop(&mut self) {
+        let _ = self.command("hc").args(["server", "stop"]).output();
+    }
+}
+
+/// Join the recorded socket to a private core. Re-adoption happens after
+/// the real read, before delivery receives the screen and locks its input.
+struct WakeRelay {
+    socket: PathBuf,
+    upstream: PathBuf,
+    child: std::process::Child,
+}
+
+impl WakeRelay {
+    fn start(core: &WakeCore, on_read: &Path, gate: &Path) -> Self {
+        let root = core.root.path();
+        let socket = root.join("relay.sock");
+        let upstream = root.join("relay-upstream");
+        std::fs::write(&upstream, root.join("hc.sock").to_str().unwrap()).unwrap();
+        let script = root.join("relay.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"import json, os, socket, subprocess, threading
+def relay(client):
+    with client, socket.socket(socket.AF_UNIX) as real:
+        with open({upstream:?}) as route:
+            real.connect(route.read())
+        with client.makefile("rb") as requests, real.makefile("rb") as replies:
+            for request in requests:
+                real.sendall(request)
+                reply = replies.readline()
+                if not reply:
+                    return
+                if json.loads(request)["method"] == "terminal.read" and "result" in json.loads(reply):
+                    try:
+                        os.unlink({gate:?})
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        subprocess.run([{on_read:?}], check=True)
+                client.sendall(reply)
+with socket.socket(socket.AF_UNIX) as server:
+    server.bind({socket:?})
+    server.listen()
+    while True:
+        client, _ = server.accept()
+        threading.Thread(target=relay, args=(client,), daemon=True).start()
+"#,
+            ),
+        )
+        .unwrap();
+        let child = core.command("python3").arg(script).spawn().unwrap();
+        let relay = Self {
+            socket,
+            upstream,
+            child,
+        };
+        let deadline = Instant::now() + secs(8);
+        while !relay.socket.exists() {
+            assert!(Instant::now() < deadline, "the fixture relay did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        relay
+    }
+
+    fn forward_to(&self, core: &WakeCore) {
+        let socket = core.root.path().join("hc.sock");
+        std::fs::write(&self.upstream, socket.to_str().unwrap()).unwrap();
+    }
+}
+
+impl Drop for WakeRelay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[test]
 fn herdr_wake_fences_the_native_lookup_before_reading_or_typing() {
     if !Command::new("hc")
@@ -4129,114 +4316,15 @@ fn herdr_wake_fences_the_native_lookup_before_reading_or_typing() {
     {
         return;
     }
-    struct Core {
-        root: tempfile::TempDir,
-    }
-
-    impl Core {
-        fn start() -> Self {
-            let core = Self {
-                root: tempfile::tempdir().unwrap(),
-            };
-            let root = core.root.path();
-            let guard = root.join(".local/bin/agent-terminal-shell");
-            let config = root.join("config/herdr-core");
-            std::fs::create_dir_all(guard.parent().unwrap()).unwrap();
-            std::fs::create_dir_all(&config).unwrap();
-            write_executable(&guard, "#!/bin/sh\nexec sleep 60\n");
-            std::fs::write(
-                config.join("config.toml"),
-                format!("shell = {}\n", json!([guard])),
-            )
-            .unwrap();
-            let out = core
-                .command("hc")
-                .args(["server", "start"])
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{}", stderr(&out));
-            core
-        }
-
-        fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
-            let root = self.root.path();
-            let mut command = Command::new(program);
-            command
-                .env("HOME", root)
-                .env("XDG_CONFIG_HOME", root.join("config"))
-                .env("XDG_STATE_HOME", root.join("state"))
-                .env("XDG_RUNTIME_DIR", root)
-                .env("HC_SOCKET", root.join("hc.sock"))
-                .env_remove("HC_TERMINAL_ID")
-                .env_remove("HC_TERMINAL_SOCKET")
-                .env_remove("HC_SCOPE")
-                .env_remove("HC_SESSION");
-            command
-        }
-
-        fn json(&self, args: &[&str]) -> Value {
-            let out = self.command("hc").args(args).output().unwrap();
-            assert!(out.status.success(), "{}", stderr(&out));
-            serde_json::from_slice(&out.stdout).unwrap()
-        }
-    }
-
-    impl Drop for Core {
-        fn drop(&mut self) {
-            let _ = self.command("hc").args(["server", "stop"]).output();
-        }
-    }
-
-    let core = Core::start();
-    let second = Core::start();
+    let core = WakeCore::start();
+    let second = WakeCore::start();
     let root = core.root.path();
     let runtime = agent_runtime();
-    let selector = root.join("selected-socket");
-    std::fs::write(&selector, root.join("hc.sock").display().to_string()).unwrap();
     let race = root.join("stale-on-paste");
+    let gate = root.join("move-home-on-read");
     let moved_home = root.join("moved-home");
     let change_home = root.join("change-home");
-    write_executable(
-        &change_home,
-        format!(
-            r#"#!/usr/bin/env python3
-import json, os, subprocess
-path = os.environ["FIXTURE_FLEET"]
-with open(path) as file:
-    saved = json.load(file)["controller"]
-subprocess.run([{runtime:?}, "controller", "adopt", "--record", path,
-    "--terminal", saved["herdr"]["terminal"]["address"], "--harness", saved["harness"],
-    "--cwd", saved["cwd"], "--home", {moved_home:?}, "--session-id", saved["session_id"]],
-    check=True, stdout=subprocess.DEVNULL)
-"#,
-        ),
-    );
-
-    // The relay runs re-adoption after the real screen read, when delivery
-    // has already loaded its snapshot but has not acquired the input lock.
-    let relay = root.join("relay");
-    std::fs::create_dir(&relay).unwrap();
-    write_executable(
-        &relay.join("hc"),
-        format!(
-            r#"#!/usr/bin/env python3
-import json, os, subprocess, sys
-os.environ["PATH"] = os.environ["FIXTURE_PATH"]
-with subprocess.Popen(["hc", "connect"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:
-    try:
-        for line in sys.stdin.buffer:
-            core.stdin.write(line)
-            core.stdin.flush()
-            reply = core.stdout.readline()
-            if json.loads(line)["method"] == "terminal.read" and "result" in json.loads(reply):
-                subprocess.run([{change_home:?}], check=True)
-            sys.stdout.buffer.write(reply)
-            sys.stdout.buffer.flush()
-    finally:
-        core.terminate()
-"#,
-        ),
-    );
+    let relay = WakeRelay::start(&core, &change_home, &gate);
     let wrapper = root.join("runtime");
     write_executable(
         &wrapper,
@@ -4248,25 +4336,42 @@ os.environ["HOME"] = {home:?}
 os.environ["XDG_CONFIG_HOME"] = {config:?}
 os.environ["XDG_STATE_HOME"] = {state:?}
 os.environ["XDG_RUNTIME_DIR"] = {home:?}
-with open({selector:?}) as file:
-    os.environ["HC_SOCKET"] = file.read()
+os.environ["HC_SOCKET"] = {socket:?}
 if "--line" in args and os.path.exists({race:?}):
-    os.environ["FIXTURE_FLEET"] = args[args.index("--controller-record") + 1]
     with open({race:?}) as file:
         point = file.read()
     if point == "before-delivery":
         subprocess.run([{change_home:?}], check=True)
     elif point == "before-input":
-        os.environ["FIXTURE_PATH"] = os.environ["PATH"]
-        os.environ["PATH"] = {relay:?} + os.pathsep + os.environ["PATH"]
+        with open({gate:?}, "w"):
+            pass
 os.execv({runtime:?}, [{runtime:?}] + args)
 "#,
+            socket = relay.socket,
             home = root,
             config = root.join("config"),
             state = root.join("state"),
         ),
     );
     let fleet = Fleet::with_agent_runtime(&wrapper);
+    write_executable(
+        &change_home,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, subprocess
+os.environ["HC_SOCKET"] = {socket:?}
+path = {record:?}
+with open(path) as file:
+    saved = json.load(file)["controller"]
+subprocess.run([{runtime:?}, "controller", "adopt", "--record", path,
+    "--terminal", saved["herdr"]["terminal"]["address"], "--harness", saved["harness"],
+    "--cwd", saved["cwd"], "--home", {moved_home:?}, "--session-id", saved["session_id"]],
+    check=True, stdout=subprocess.DEVNULL)
+"#,
+            socket = relay.socket,
+            record = fleet.fleet_file(),
+        ),
+    );
     let cwd = fleet.cwd.to_str().unwrap();
     let home = fleet.home.to_str().unwrap();
     let program = fixtures().join("stub-turns/claude");
@@ -4292,6 +4397,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     let adopt = |home: &str| {
         let adopted = core
             .command(runtime)
+            .env("HC_SOCKET", &relay.socket)
             .args([
                 "controller",
                 "adopt",
@@ -4401,11 +4507,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         std::thread::sleep(Duration::from_millis(20));
     }
     let neighbour = second.json(&["get", "--json", address]);
-    std::fs::write(
-        &selector,
-        second.root.path().join("hc.sock").display().to_string(),
-    )
-    .unwrap();
+    relay.forward_to(&second);
     let wrong_core = run_once(&mut body, &baseline, &clock).unwrap();
     assert!(wrong_core.failed.is_none(), "{:?}", wrong_core.failed);
     assert_eq!(fleet.mark(OVERSEER_TARGET).unwrap().unread, "m-1");
@@ -4416,7 +4518,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         neighbour["pid"]
     );
 
-    std::fs::write(&selector, root.join("hc.sock").display().to_string()).unwrap();
+    relay.forward_to(&core);
     claim_in(&fleet, &fleet.cwd);
     let follower = follow_from(&fleet.cwd, "hc", "1");
     assert!(pass(&mut body, &clock).is_empty());

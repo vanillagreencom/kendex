@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
+use crate::ops::lane::{TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
@@ -827,14 +828,17 @@ fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str) {
 /// reconcile can re-observe it, and written on the observation. The server
 /// start travels with the pane, so the lane's pane key carries it.
 fn with_pane(opened: &OpenedPane, outcome: EffectOutcome) -> EffectOutcome {
+    let Some(tmux) = opened.tmux() else {
+        return outcome;
+    };
     let mut outcome = outcome;
-    outcome.annotate("pane", json!(opened.pane));
-    outcome.annotate("server", json!(opened.server));
+    outcome.annotate("pane", json!(tmux.pane));
+    outcome.annotate("server", json!(tmux.server));
     outcome.with_wire(Wire {
         launch: Some(LaunchIdentity {
-            pane: Some(opened.pane.clone()),
-            server: Some(opened.server),
-            server_start: Some(opened.server_start),
+            pane: Some(tmux.pane.clone()),
+            server: Some(tmux.server),
+            server_start: Some(tmux.server_start),
             pid: None,
             start: None,
         }),
@@ -925,12 +929,13 @@ const LAUNCHER_READINGS: [&str; 4] = [
 
 pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Result<EffectOutcome> {
     let operation = super::lane_operation::open(run, intent)?;
-    let (lane, _) = lane_for_intent(run.engine.path, &intent.id)?;
+    let snapshot = super::lane_snapshot_for_intent(run.engine.path, &intent.id)?;
+    let lane = &snapshot.lane;
     // A local window's fleet server is resolved before the route, which
     // reads a record with no home under the home that server hands its
     // panes; one that cannot be resolved fails before anything opens.
     let surface = match surface_of(r.host.as_deref()) {
-        Surface::Local(()) => match local_fleet(run, &operation, r) {
+        Surface::Local(()) => match local_fleet(run, &operation, r, &snapshot) {
             Ok(fleet) => Surface::Local(fleet),
             Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&e))),
         },
@@ -941,7 +946,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         Surface::Local(fleet) => fleet.served.as_deref(),
         Surface::Cloud | Surface::Hosted(_) => None,
     };
-    let mut route = relaunch_route(run, &operation, &lane, r, served)?;
+    let mut route = relaunch_route(run, &operation, lane, r, served)?;
     // A destination session store that could not be read, or a bound
     // session another directory owns, refuses before any window opens,
     // nothing recorded.
@@ -959,11 +964,11 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         .selection
         .is_some_and(|s| s.relaunch);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, &lane, fleet, &route)?,
+        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route)?,
         Surface::Hosted(provider) => {
             let mut sandbox = HostSandbox::default();
             let mut outcome =
-                hosted_launch(run, operation, r, &lane, provider, relaunch, &mut sandbox)?;
+                hosted_launch(run, operation, r, lane, provider, relaunch, &mut sandbox)?;
             if sandbox.stands {
                 outcome.annotate(SANDBOX, json!(STANDING));
             }
@@ -993,7 +998,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             }
             outcome
         }
-        Surface::Cloud => cloud_launch(run, operation, &lane, r)?,
+        Surface::Cloud => cloud_launch(run, operation, lane, r)?,
     };
     outcome.annotate("route", json!(route.word()));
     if let Some(cause) = route.cause() {
@@ -1124,7 +1129,7 @@ fn open_and_confirm(
             return Ok(outcome);
         }
     };
-    let mut opened = opening.into_opened(pane.id.clone(), None);
+    let mut opened = opening.into_opened(pane.id.clone(), None)?;
     // The window exists and the line is typed: the window-opened phase is
     // recorded before the wait, the receipt standing until it is read.
     operation.record_phase(Phase::WindowOpened {
@@ -1150,9 +1155,47 @@ fn open_and_confirm(
 /// The fleet server a local lane's window opens on, and the home it hands
 /// an accountless Codex or Claude pane, read from the server's own
 /// environment.
-fn local_fleet(run: &Run, operation: &Operation, r: &LaunchLane) -> Result<Fleet> {
+fn local_fleet(
+    run: &Run,
+    operation: &Operation,
+    r: &LaunchLane,
+    snapshot: &super::LaneIntentSnapshot,
+) -> Result<Fleet> {
     let doc_session = fleet_tmux_session(run.engine.path)?;
-    let (server, session) = operation.fleet_server(None, doc_session.as_deref())?;
+    let exact = if snapshot.intent.transfer_socket().is_none() {
+        let route: Option<TmuxLaunchRoute> =
+            record::field(run.engine.path, &snapshot.intent.extra, TMUX_LAUNCH_ROUTE)?;
+        match route {
+            Some(route) => super::local_launch_endpoint(
+                run,
+                route,
+                snapshot.overseer.as_ref(),
+                &snapshot.lane_tmux_servers,
+                matches!(
+                    run.settings.lane_relaunch,
+                    Some(super::relaunch::LaunchReach::AfterClose)
+                ),
+            )?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let (server, session) = match exact {
+        Some(super::LaunchEndpoint::Exact {
+            server,
+            create_session,
+        }) => operation.live_fleet_server(server, doc_session.as_deref(), create_session)?,
+        Some(super::LaunchEndpoint::Restart {
+            previous,
+            controller,
+        }) => operation.restart_fleet_server(
+            &previous,
+            controller.as_ref(),
+            doc_session.as_deref(),
+        )?,
+        None => operation.fleet_server(None, doc_session.as_deref())?,
+    };
     let served = match (Harness::parse(&r.harness), &r.account) {
         (Some(harness @ (Harness::Codex | Harness::Claude)), None) => {
             agent_runtime::effects::server_home(&server, &session, harness)?
@@ -2594,9 +2637,12 @@ fn launch_outcome(
     opened: &OpenedPane,
     polled: Polled,
 ) -> Result<EffectOutcome> {
+    let tmux = opened
+        .tmux()
+        .ok_or_else(|| refused("controller-phase-on-item", &[]))?;
     Ok(match polled {
         Polled::Ready { identity } => {
-            let mut observation = json!({"pane": opened.pane, "server": opened.server});
+            let mut observation = json!({"pane": tmux.pane, "server": tmux.server});
             // The id the launch fixed, else the one lead session that
             // appeared for the cwd since the window opened, under the
             // account home or the harness's default home. Zero or several
@@ -2675,9 +2721,9 @@ fn launch_outcome(
             match operation.publish(Published::Target, opened, &identity, observation.clone())? {
                 Ok(outcome) => outcome.with_wire(Wire {
                     launch: Some(LaunchIdentity {
-                        pane: Some(opened.pane.clone()),
-                        server: Some(opened.server),
-                        server_start: Some(opened.server_start),
+                        pane: Some(tmux.pane.clone()),
+                        server: Some(tmux.server),
+                        server_start: Some(tmux.server_start),
                         pid: Some(wire_identity.pid as u64),
                         start: Some(wire_identity.start.clone()),
                     }),
@@ -2808,13 +2854,14 @@ fn reconcile_window(run: &Run, intent: &Intent) -> Result<EffectOutcome> {
                 "at": at,
             })));
         }
+        phase if phase.is_herdr() => return Err(refused("controller-phase-on-item", &[])),
         Phase::Opening { opening } => match operation.recover_opening(opening)? {
             Recovered::Adopted {
                 pane,
                 identity,
                 registered,
             } => {
-                let opened = opening.into_opened(pane.id.clone(), Some(identity));
+                let opened = opening.into_opened(pane.id.clone(), Some(identity))?;
                 operation.record_phase(Phase::WindowOpened {
                     opened: opened.clone(),
                 })?;
@@ -2985,6 +3032,170 @@ mod tests {
 
     use super::*;
     use crate::state::{LaneStatus, ModelClass};
+
+    /// A tmux server the row started on its own socket, ended when the row
+    /// ends.
+    struct OwnServer(agent_runtime::intent::TmuxEndpoint);
+
+    impl OwnServer {
+        fn start(dir: &Path) -> OwnServer {
+            let socket = dir.join("tmux.sock");
+            let tmux = |args: &[&str]| {
+                let out = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(&socket)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            };
+            tmux(&[
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "t",
+                "exec sleep 600",
+            ]);
+            let identity = tmux(&["display-message", "-p", "#{pid} #{start_time}"]);
+            let (pid, start) = identity.trim().split_once(' ').unwrap();
+            OwnServer(agent_runtime::intent::TmuxEndpoint {
+                socket,
+                pid: pid.parse().unwrap(),
+                start: start.parse().unwrap(),
+            })
+        }
+
+        /// End the server and wait for its process to go.
+        fn end(&self) {
+            let _ = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&self.0.socket)
+                .arg("kill-server")
+                .output();
+            let pid = u32::try_from(self.0.pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !matches!(
+                agent_runtime::process::identity(pid),
+                agent_runtime::reading::Reading::Gone
+            ) {
+                assert!(std::time::Instant::now() < deadline, "the server ended");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for OwnServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&self.0.socket)
+                .arg("kill-server")
+                .output();
+        }
+    }
+
+    /// A fresh local launch under a Herdr controller opens on the newest
+    /// departed tmux server still standing. One that ended is passed over,
+    /// and with none standing the run's own reach serves; one that cannot be
+    /// read refuses.
+    #[test]
+    fn a_fresh_launch_under_herdr_passes_over_departed_servers_that_ended() {
+        use agent_runtime::intent::TmuxEndpoint;
+        type Opened = std::result::Result<Option<TmuxEndpoint>, &'static str>;
+        let dir = tempfile::tempdir().unwrap();
+        let roots = agent_runtime::settings::Roots {
+            project: dir.path().into(),
+            common: dir.path().into(),
+        };
+        let settings = crate::settings::load(
+            &roots,
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().into()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let env = agent_runtime::journal::Env {
+            now_secs: 1_769_700_000,
+            now_nanos: 1_769_700_000_000_000_000,
+            nonce: 77,
+            owner: None,
+        };
+        let path = dir.path().join(agent_runtime::record::FLEET_FILE_NAME);
+        let run = super::super::Run::with_reach(
+            &path,
+            &settings,
+            agent_runtime::effects::Reach {
+                mail_program: dir.path().join("lane-mail"),
+                mail_root: dir.path().into(),
+                notice_to: agent_runtime::effects::NoticeAudience::Owner,
+                socket: None,
+            },
+            &env,
+            agent_runtime::record::Locking::FLOCK,
+            &agent_runtime::clock::SystemClock,
+        );
+        let overseer: agent_runtime::controller::Overseer = serde_json::from_value(json!({
+            "generation": 3,
+            "runtime": "herdr",
+            "herdr": {
+                "terminal": {"core": {"id": "fixture-core"}, "address": "t1"},
+                "original": {"pid": 302, "start": "ticks:4"},
+                "foreground": {"pid": 303, "start": "ticks:5"},
+            },
+        }))
+        .unwrap();
+        let live_dir = dir.path().join("live");
+        let ended_dir = dir.path().join("ended");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&ended_dir).unwrap();
+        let live = OwnServer::start(&live_dir);
+        let ended = OwnServer::start(&ended_dir);
+        ended.end();
+        let ended = ended.0.clone();
+        // A live process, this test's own, that no socket answers for.
+        let unread = TmuxEndpoint {
+            socket: ended.socket.clone(),
+            pid: u64::from(std::process::id()),
+            start: ended.start,
+        };
+        let rows: [(Vec<TmuxEndpoint>, Opened); 4] = [
+            (vec![ended.clone()], Ok(None)),
+            (
+                vec![ended.clone(), live.0.clone()],
+                Ok(Some(live.0.clone())),
+            ),
+            (vec![live.0.clone(), ended], Ok(Some(live.0.clone()))),
+            (vec![unread], Err("server-unreachable")),
+        ];
+        for (departed, expected) in rows {
+            let opened = super::super::local_launch_endpoint(
+                &run,
+                TmuxLaunchRoute::Fresh,
+                Some(&overseer),
+                &departed,
+                false,
+            );
+            let opened = match opened {
+                Ok(None) => Ok(None),
+                Ok(Some(super::super::LaunchEndpoint::Exact {
+                    server,
+                    create_session: true,
+                })) => Ok(Some(TmuxEndpoint::from(&server))),
+                Ok(Some(_)) => panic!("{departed:?}: not an exact endpoint with its session"),
+                Err(error) => Err(error.key()),
+            };
+            assert_eq!(opened, expected, "{departed:?}");
+        }
+    }
 
     fn bound_lane(account: &str, mail_root: Option<&Path>) -> Lane {
         Lane {

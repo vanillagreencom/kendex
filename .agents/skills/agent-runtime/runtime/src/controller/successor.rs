@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::transition::OverseerExpected;
-use super::views::{AccountState, Caller, MarkKind, Record};
+use super::views::{AccountState, Caller, MarkKind, Record, RecordHost};
 use super::{MEMBER, Overseer, Pending};
 use crate::accounts::walk::{Preference, Scope, Source, WalkAnswer, WalkRequest, Walked};
 use crate::accounts::wall::canon;
@@ -246,8 +246,7 @@ fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
     let harness = caller
         .harness
         .ok_or_else(|| refused("harness-unnamed", &[("pane", pane)]))?;
-    let mut expected = record.expected();
-    expected.pane = json!(pane);
+    let expected = record.expected_predecessor(pane)?;
     Ok(Recorded {
         caller,
         harness,
@@ -601,17 +600,14 @@ pub fn hold_unproved(request: &mut WalkRequest, marked: Option<&Value>, now: u64
 pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Result<Value> {
     let missing = || refused("record-missing", &[("path", &path.display().to_string())]);
     let doc = record::read_document(path)?.ok_or_else(missing)?;
-    let record = record::field::<Overseer>(path, &doc, MEMBER)
-        .ok()
-        .flatten()
-        .and_then(|overseer| Record::read(Some(&overseer)))
-        .ok_or_else(missing)?;
+    let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
+    overseer.herdr()?;
+    let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
     let mut successor = record
         .own_successor()
         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;
     posture(&mut successor, launch)?;
-    let mut expected = record.expected();
-    expected.pane = json!(predecessor);
+    let expected = record.expected_predecessor(predecessor)?;
     let recorded = doc.get(MEMBER).cloned().unwrap_or(Value::Null);
     let binding = super::model::launch_of(&super::model::Place::Controller, &recorded);
     Ok(json!({
@@ -635,10 +631,16 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
     let missing = || refused("record-missing", &[("path", &path.display().to_string())]);
     let doc = record::read_document(path)?.ok_or_else(missing)?;
     let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
+    overseer.herdr()?;
     let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
+    let target = record.predecessor_name();
+    let field = match &record.host {
+        RecordHost::Tmux { .. } => "pane",
+        RecordHost::Herdr(_) => "terminal",
+    };
     let mut successor = record
         .own_successor()
-        .ok_or_else(|| refused("harness-unnamed", &[("pane", &record.pane)]))?;
+        .ok_or_else(|| refused("harness-unnamed", &[(field, &target)]))?;
     posture(&mut successor, launch)?;
     let id = overseer
         .session_id
@@ -646,7 +648,7 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
         .ok_or_else(|| {
             refused(
                 "session-unrecorded",
-                &[("field", "session_id"), ("pane", &record.pane)],
+                &[("field", "session_id"), (field, &target)],
             )
         })?;
     // An accountless session's store is the home its record keeps, which
@@ -715,7 +717,7 @@ fn controller_record(path: &Path) -> Result<Option<Record>> {
     };
     let overseer: Option<Overseer> = record::field(path, &doc, MEMBER)?;
     if let Some(overseer) = &overseer {
-        overseer.require_tmux_actions()?;
+        overseer.herdr()?;
     }
     Ok(Record::read(overseer.as_ref()))
 }

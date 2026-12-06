@@ -17,14 +17,15 @@ use serde_json::{Map, Value, json};
 
 use super::successor::provider;
 use super::{
-    MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
+    HERDR_BINDING, MEMBER, OVERSEER_COMPARE_KEYS, Overseer, PREDECESSOR_SESSION_KEYS, Pending,
     SUCCESSOR_BINDING_KEYS, SUCCESSOR_IDENTITY_KEYS, TransferCause,
 };
 use crate::accounts::wall::canon;
 use crate::error::{Error, Result};
 use crate::harness::Harness;
 use crate::intent::{
-    EffectOp, Held, Intent, Obligation, ObligationRecord, Phase, Reconciled, Role, TmuxTransfer,
+    EffectOp, Held, Intent, MixedReach, Obligation, ObligationRecord, Phase, Reconciled, Role,
+    TmuxEndpoint, TmuxTransfer,
 };
 use crate::journal::{
     self, ClaimIntent, Effect, Env, IntentClaimed, ProgressRecorded, RecordOutcome, RecordProgress,
@@ -32,7 +33,7 @@ use crate::journal::{
 };
 use crate::protocol::Outcome;
 use crate::record::{self, Document, Locking, null_held};
-use crate::settings::{ControllerSettings, Succession};
+use crate::settings::{ControllerSettings, LaunchHost, Succession};
 
 /// The overseer record the requester saw: the succession compare-and-swap
 /// set. A key left out compares as `null`, which is what
@@ -40,6 +41,10 @@ use crate::settings::{ControllerSettings, Succession};
 /// recorded one; `pending` left out requires none to stand.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverseerExpected {
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub herdr: Value,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub runtime: Value,
     #[serde(default)]
     pub server: Value,
     #[serde(default)]
@@ -64,10 +69,11 @@ impl OverseerExpected {
             "server" => &self.server,
             "server_start" => &self.server_start,
             "pane" => &self.pane,
+            HERDR_BINDING => &self.herdr,
             "generation" => &self.generation,
             "launch_line" => &self.launch_line,
             "cwd" => &self.cwd,
-            _ => unreachable!("OVERSEER_COMPARE_KEYS names the six fields above"),
+            _ => unreachable!("OVERSEER_COMPARE_KEYS names the fields above"),
         }
     }
 }
@@ -135,6 +141,12 @@ impl DeathCause {
 /// compares as `null`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Recovery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedRecovery>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub herdr: Value,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub runtime: Value,
     #[serde(default)]
     pub server: Value,
     #[serde(default)]
@@ -151,8 +163,19 @@ pub struct Recovery {
     pub session_id: Value,
 }
 
+/// A switch the controller hook observed and the private body for its
+/// handoff. The transfer reserves the launch and records this check together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedRecovery {
+    #[serde(default)]
+    pub expected_check: Value,
+    pub check: super::model::Check,
+    pub handoff_body: PathBuf,
+}
+
 /// The launch fields a model recovery must match.
 pub const MODEL_LAUNCH_KEYS: &[&str] = &[
+    HERDR_BINDING,
     "server",
     "server_start",
     "pane",
@@ -163,16 +186,22 @@ pub const MODEL_LAUNCH_KEYS: &[&str] = &[
 ];
 
 impl Recovery {
+    pub fn launch_identity(&self) -> Value {
+        super::model::controller_launch(|key| self.field(key))
+    }
+
     fn field(&self, key: &str) -> &Value {
         match key {
             "server" => &self.server,
             "server_start" => &self.server_start,
             "pane" => &self.pane,
+            HERDR_BINDING => &self.herdr,
+            "runtime" => &self.runtime,
             "generation" => &self.generation,
             "launch_line" => &self.launch_line,
             "cwd" => &self.cwd,
             "session_id" => &self.session_id,
-            _ => unreachable!("MODEL_LAUNCH_KEYS names the seven fields above"),
+            _ => unreachable!("MODEL_LAUNCH_KEYS names the fields above"),
         }
     }
 }
@@ -182,12 +211,24 @@ impl Recovery {
 /// the recorded session, and that check's `launch_identity` is the record's
 /// launch. The cause names the first clause that fails.
 fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result<(), &'static str> {
-    let launch = |key: &str| record.get(key).cloned().unwrap_or(Value::Null);
-    if MODEL_LAUNCH_KEYS
-        .iter()
-        .any(|key| &launch(key) != recovery.field(key))
-    {
+    let record_value = Value::Object(record.clone());
+    let identity = super::model::launch_of(&super::model::Place::Controller, &record_value);
+    if identity != recovery.launch_identity() {
         return Err("launch-changed");
+    }
+    if let Some(prepared) = &recovery.prepared {
+        let check = &prepared.check;
+        return if record.get("model_check").unwrap_or(&Value::Null) != &prepared.expected_check {
+            Err("model-check-changed")
+        } else if check.outcome != "switched" {
+            Err("model-check-not-switched")
+        } else if recovery.session_id.as_str() != Some(check.session.as_str()) {
+            Err("model-check-session")
+        } else if record.get("model").and_then(Value::as_str) != Some(check.launched.as_str()) {
+            Err("model-check-identity")
+        } else {
+            Ok(())
+        };
     }
     let Some(check) = record.get("model_check").filter(|v| v.is_object()) else {
         return Err("model-check-missing");
@@ -195,14 +236,10 @@ fn recovery_bound(record: &Document, recovery: &Recovery) -> std::result::Result
     if check.get("outcome").and_then(Value::as_str) != Some("switched") {
         return Err("model-check-not-switched");
     }
-    if check.get("session_id").unwrap_or(&Value::Null) != &launch("session_id") {
+    if check.get("session_id").unwrap_or(&Value::Null) != &recovery.session_id {
         return Err("model-check-session");
     }
-    let identity: serde_json::Map<String, Value> = MODEL_LAUNCH_KEYS
-        .iter()
-        .map(|key| ((*key).to_owned(), launch(key)))
-        .collect();
-    if check.get("launch_identity") != Some(&Value::Object(identity)) {
+    if check.get("launch_identity") != Some(&identity) {
         return Err("model-check-identity");
     }
     Ok(())
@@ -321,7 +358,11 @@ pub fn admit_transfer(r: &RequestTransfer, settings: &ControllerSettings) -> Res
         return Err(Error::SuccessionOff);
     }
     brief_named(&r.successor, r.brief_file.as_deref())?;
-    if r.cause == TransferCause::Live {
+    let prepares_handoff = r
+        .recovery
+        .as_ref()
+        .is_some_and(|recovery| recovery.prepared.is_some());
+    if r.cause == TransferCause::Live && !prepares_handoff {
         handoff_current(r)?;
     }
     Ok(())
@@ -352,15 +393,79 @@ fn brief_named(pending: &Pending, brief_file: Option<&Path>) -> Result<()> {
 /// `launch-missing` for the member it lacks: the published record is the
 /// successor's own, and its watch start keeps only a record naming its pane
 /// on its server.
-fn successor_binding<'a>(intent: &str, r: &'a RecordOutcome) -> Result<(&'a str, u64)> {
+enum SuccessorBinding<'a> {
+    Tmux { pane: &'a str, server: u64 },
+    Herdr(crate::host::HerdrController),
+}
+
+fn successor_binding<'a>(intent: &Intent, r: &'a RecordOutcome) -> Result<SuccessorBinding<'a>> {
     let missing = |field| Error::LaunchMissing {
-        intent: intent.to_owned(),
+        intent: intent.id.clone(),
         field,
     };
     let launch = r.launch.as_ref().ok_or_else(|| missing("launch"))?;
+    if intent.mixed_reach().is_some()
+        && (r.session_id.as_deref().is_none_or(str::is_empty)
+            || intent.transfer_core().is_some()
+                != intent.phase.as_ref().is_some_and(Phase::is_herdr))
+    {
+        return Err(missing("proved-successor"));
+    }
+    if let Some(phase) = intent.phase.as_ref().filter(|phase| phase.is_herdr()) {
+        let Phase::IdentityRead { opened, pid, start } = phase else {
+            return Err(missing("identity-read"));
+        };
+        let herdr = opened.host.herdr().ok_or_else(|| missing("herdr"))?;
+        if launch.pid != Some(*pid)
+            || launch.start.as_deref() != Some(start)
+            || r.session_id != opened.session_id
+            || intent
+                .transfer_core()
+                .is_some_and(|core| core != &herdr.terminal.core)
+        {
+            return Err(missing("proved-successor"));
+        }
+        let pid = u32::try_from(*pid)
+            .ok()
+            .filter(|pid| *pid != 0)
+            .ok_or_else(|| missing("pid"))?;
+        return Ok(SuccessorBinding::Herdr(crate::host::HerdrController {
+            terminal: herdr.terminal.clone(),
+            original: herdr.original.clone(),
+            foreground: crate::process::Identity {
+                pid,
+                start: start.clone(),
+            },
+        }));
+    }
     let pane = launch.pane.as_deref().ok_or_else(|| missing("pane"))?;
     let server = launch.server.ok_or_else(|| missing("server"))?;
-    Ok((pane, server))
+    if let Some(MixedReach::HerdrToTmux {
+        destination,
+        session,
+        ..
+    }) = intent.mixed_reach()
+    {
+        let Some(Phase::IdentityRead { opened, pid, start }) = &intent.phase else {
+            return Err(missing("identity-read"));
+        };
+        let opened_tmux = opened.tmux().ok_or_else(|| missing("tmux"))?;
+        if opened_tmux.pane != pane
+            || opened_tmux.server != server
+            || server != destination.pid
+            || opened_tmux.server_start != destination.start
+            || r.server_start != Some(destination.start)
+            || std::path::Path::new(&opened_tmux.socket) != destination.socket
+            || r.server_socket.as_ref() != Some(&opened_tmux.socket)
+            || r.members.get("tmux_session").and_then(Value::as_str) != Some(session)
+            || launch.pid != Some(*pid)
+            || launch.start.as_deref() != Some(start)
+            || r.session_id != opened.session_id
+        {
+            return Err(missing("proved-successor"));
+        }
+    }
+    Ok(SuccessorBinding::Tmux { pane, server })
 }
 
 /// The overseer view and its document, or `overseer-missing`.
@@ -535,6 +640,46 @@ fn pending_harness(pending: &Pending) -> Result<()> {
     Ok(())
 }
 
+/// Reach selected before a fresh transfer is dispatched to its job.
+#[derive(Default)]
+pub struct TransferReach {
+    socket: Option<PathBuf>,
+    core: Option<crate::host::HerdrCore>,
+    source: Option<crate::host::HerdrRetirement>,
+    tmux_session: Option<String>,
+}
+
+impl TransferReach {
+    pub fn resolve(
+        host: LaunchHost,
+        socket: Option<PathBuf>,
+        current: &Overseer,
+        settings: &crate::settings::EngineSettings,
+    ) -> Result<Self> {
+        let predecessor = current.herdr()?;
+        let core = match host {
+            LaunchHost::Tmux if socket.is_none() => {
+                return Err(Error::refused("tmux-server-unnamed", &[]));
+            }
+            LaunchHost::Tmux => None,
+            LaunchHost::Herdr => Some(match &predecessor {
+                Some(binding) => binding.terminal.core.checked_guarded()?,
+                None => crate::host::HerdrCore::local_guarded()?,
+            }),
+        };
+        let source = predecessor
+            .as_ref()
+            .map(|binding| crate::effects::herdr_transfer_retirement(binding, settings))
+            .transpose()?;
+        Ok(Self {
+            socket,
+            core,
+            source,
+            tmux_session: settings.tmux_session.clone(),
+        })
+    }
+}
+
 pub fn request_transfer(
     path: &Path,
     doc: &mut Document,
@@ -560,7 +705,40 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
         E,
     >,
 ) -> std::result::Result<TransferRequested, E> {
+    request_transfer_routed(path, doc, r, env, |current| {
+        current.herdr()?.map_or(Ok(()), |_| {
+            Err(Error::refused("hc-destination-unadmitted", &[]))
+        })?;
+        let (ready, socket) = prepare(current)?;
+        Ok((
+            ready,
+            TransferReach {
+                socket,
+                ..TransferReach::default()
+            },
+        ))
+    })
+}
+
+/// Resolve any open intent before admitting a fresh launch on its selected host.
+pub fn request_transfer_routed<'a, E: From<Error>>(
+    path: &Path,
+    doc: &mut Document,
+    r: &'a RequestTransfer,
+    env: &Env,
+    prepare: impl FnOnce(
+        &Overseer,
+    ) -> std::result::Result<
+        (std::borrow::Cow<'a, RequestTransfer>, TransferReach),
+        E,
+    >,
+) -> std::result::Result<TransferRequested, E> {
     let current = overseer(path, doc)?;
+    let fleet_session = doc
+        .get("tmux")
+        .and_then(|tmux| tmux.get("session"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let generation = current.generation.unwrap_or(0);
     let target = overseer_target(generation);
     let intents = journal::intents_matching(path, doc, |_| true)?;
@@ -573,12 +751,34 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     }
     // An open operation on an earlier generation still owns its effects.
     no_other_controller_intent(&intents, EffectOp::RequestTransfer, &target)?;
-    let (ready, resolved_socket) = prepare(&current)?;
+    // Released before admission judges a destination against them, so a
+    // server that ended frees its socket for its replacement.
+    let recorded = crate::effects::lane_tmux_servers(path, doc)?;
+    let open: Vec<Intent> = intents.into_iter().filter(Intent::open).collect();
+    let lane_tmux_servers = retained_lane_servers(recorded.clone(), &open, None);
+    if lane_tmux_servers != recorded {
+        record::set(
+            doc,
+            crate::effects::LANE_TMUX_SERVERS,
+            value(path, &lane_tmux_servers)?,
+        );
+    }
+    let (ready, reach) = prepare(&current)?;
+    let predecessor = current.herdr()?;
     let r = ready.as_ref();
     pending_harness(&r.successor)?;
-    current.require_tmux_actions()?;
     refuse_off(path, &current)?;
     check_cause(r, &current)?;
+    if predecessor.is_some() {
+        match reach.source {
+            None => return Err(Error::refused("hc-source-unadmitted", &[]).into()),
+            Some(crate::host::HerdrRetirement::Standing) => {}
+            Some(_) if r.cause == TransferCause::Live => {
+                return Err(Error::refused("predecessor-not-live", &[]).into());
+            }
+            Some(_) => {}
+        }
+    }
     // A model recovery's binding, judged in the same transition that
     // installs the pending, so a recovery whose authorization no longer
     // holds writes nothing.
@@ -606,6 +806,16 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
     {
         changed.push("session_id".to_owned());
     }
+    if predecessor.is_some() {
+        if record.get("runtime").unwrap_or(&Value::Null) != &r.expected.runtime {
+            changed.push("runtime".to_owned());
+        }
+        if r.expected.session_id != current.session_id
+            && !changed.iter().any(|key| key == "session_id")
+        {
+            changed.push("session_id".to_owned());
+        }
+    }
     let standing = record.get("pending").cloned().unwrap_or(Value::Null);
     if r.cause != TransferCause::Dead && standing != r.expected.pending {
         changed.push("pending".to_owned());
@@ -617,18 +827,103 @@ pub fn request_transfer_prepared<'a, E: From<Error>>(
         }
         .into());
     }
-    record::set(record, "pending", value(path, &r.successor)?);
     let mut intent = new_intent(EffectOp::RequestTransfer, &target, env)?;
-    let socket = resolved_socket.or_else(|| crate::effects::overseer_socket(&current));
+    let progress = TmuxTransfer {
+        socket: reach
+            .socket
+            .or_else(|| crate::effects::overseer_socket(&current)),
+        predecessor: crate::effects::predecessor_identity(&current),
+        ..TmuxTransfer::default()
+    };
+    let mixed = match (predecessor, reach.core) {
+        (None, Some(destination)) => {
+            let (predecessor, pane, worker) = crate::effects::dedicated_tmux_predecessor(
+                &current,
+                r.cause == TransferCause::Dead,
+            )?;
+            Some(MixedReach::TmuxToHerdr {
+                predecessor,
+                pane,
+                worker,
+                destination,
+            })
+        }
+        (Some(predecessor), None) => {
+            let socket = progress
+                .socket
+                .as_deref()
+                .ok_or_else(|| Error::refused("tmux-server-unnamed", &[]))?;
+            let server = crate::host::server(socket)?;
+            let session = r
+                .session
+                .as_deref()
+                .or(reach.tmux_session.as_deref())
+                .or(fleet_session.as_deref())
+                .filter(|session| !session.is_empty())
+                .ok_or_else(|| Error::refused("tmux-session-unnamed", &[]))?;
+            if !crate::host::session_present(&server, session)? {
+                return Err(Error::refused("tmux-session-missing", &[("session", session)]).into());
+            }
+            Some(MixedReach::HerdrToTmux {
+                predecessor,
+                destination: TmuxEndpoint::from(&server),
+                session: session.to_owned(),
+            })
+        }
+        (None, None) => None,
+        (Some(predecessor), Some(destination))
+            if predecessor.terminal.core.id() == destination.id() =>
+        {
+            Some(MixedReach::HerdrToHerdr {
+                predecessor,
+                destination,
+            })
+        }
+        (Some(_), Some(_)) => return Err(Error::refused("hc-core-mismatch", &[]).into()),
+    };
+    let obligation = match mixed {
+        Some(reach) => {
+            crate::effects::validate_lane_tmux_servers(
+                path,
+                &lane_tmux_servers,
+                reach.tmux_endpoint(),
+            )?;
+            Obligation::MixedTransfer {
+                progress,
+                reach: Box::new(reach),
+                lane_tmux_servers,
+            }
+        }
+        None => Obligation::TmuxTransfer { progress },
+    };
+    let prepared = r
+        .recovery
+        .as_ref()
+        .and_then(|recovery| recovery.prepared.as_ref());
+    let expected_check = prepared.map(|prepared| (prepared, Value::Object(record.clone())));
+    record::set(record, "pending", value(path, &r.successor)?);
+    if let Some((prepared, expected)) = expected_check {
+        let place = super::model::Place::Controller;
+        let result = super::model::record_model_check(
+            path,
+            doc,
+            &env.iso(),
+            &place,
+            &prepared.check,
+            &expected,
+        )?;
+        if result["result"] != "acquired" {
+            return Err(Error::RecoveryUnbound {
+                path: path.to_path_buf(),
+                cause: "model-check-unacquired",
+            }
+            .into());
+        }
+        super::model::start_model_recovery(path, doc, &place, &prepared.check.session)?;
+    }
     intent.obligations = Some(ObligationRecord {
         standing: vec![Held {
-            obligation: Obligation::TmuxTransfer {
-                progress: TmuxTransfer {
-                    socket,
-                    predecessor: crate::effects::predecessor_identity(&current),
-                    ..TmuxTransfer::default()
-                },
-            },
+            obligation,
             role: Some(Role::Runner),
             harness: None,
         }],
@@ -658,7 +953,7 @@ pub fn start_controller(
     pending_harness(&r.controller)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
     if let Some(current) = &current {
-        current.require_tmux_actions()?;
+        current.herdr()?;
     }
     let generation = current.as_ref().and_then(|o| o.generation).unwrap_or(0);
     let target = overseer_target(generation);
@@ -856,8 +1151,9 @@ fn record_transfer_outcome(
 ) -> Result<()> {
     match r.outcome {
         Outcome::Confirmed => {
-            let (pane, server) = successor_binding(&intent.id, r)?;
+            let binding = successor_binding(intent, r)?;
             let generation = overseer(path, doc)?.generation.unwrap_or(0);
+            record_lane_departure(path, doc, intent)?;
             let record = record::object_mut(path, doc, MEMBER)?;
             let Some(Value::Object(pending)) = record.get("pending").cloned() else {
                 return Err(Error::PendingMissing {
@@ -926,25 +1222,63 @@ fn record_transfer_outcome(
                 }
             }
             record::set(record, "generation", generation + 1);
-            // The controller record compares the server as a string;
-            // the launch identity carries it as a number.
-            record::set(record, "pane", pane);
-            record::set(record, "server", server.to_string());
-            match r.server_start {
-                Some(start) => record::set(record, "server_start", start),
-                None => null_held(record, "server_start"),
-            }
-            if let Some(socket) = &r.server_socket {
-                record::set(record, "server_socket", socket.as_str());
+            let mixed = intent.mixed_reach().is_some();
+            match binding {
+                SuccessorBinding::Tmux { pane, server } => {
+                    record::delete(record, HERDR_BINDING);
+                    if record.get("runtime").and_then(Value::as_str) == Some("herdr") {
+                        record::set(record, "runtime", "tmux");
+                    }
+                    record::set(record, "pane", pane);
+                    record::set(record, "server", server.to_string());
+                    match r.server_start {
+                        Some(start) => record::set(record, "server_start", start),
+                        None => null_held(record, "server_start"),
+                    }
+                    if mixed {
+                        match r.members.get("tmux_session").and_then(Value::as_str) {
+                            Some(session) => record::set(record, "tmux_session", session),
+                            None => {
+                                record::delete(record, "tmux_session");
+                            }
+                        }
+                    }
+                    if let Some(socket) = &r.server_socket {
+                        record::set(record, "server_socket", socket.as_str());
+                    }
+                }
+                SuccessorBinding::Herdr(binding) => {
+                    for key in [
+                        "pane",
+                        "server",
+                        "server_start",
+                        "server_socket",
+                        "tmux_session",
+                        "window",
+                        "session_rows",
+                    ] {
+                        record::delete(record, key);
+                    }
+                    record::set(record, "runtime", "herdr");
+                    record::set(record, HERDR_BINDING, value(path, binding)?);
+                }
             }
             for key in SUCCESSOR_BINDING_KEYS {
                 match (*key, &r.window) {
                     ("window", Some(window)) => record::set(record, key, window.as_str()),
+                    (_, _) if mixed => {
+                        record::delete(record, key);
+                    }
                     (_, _) => null_held(record, key),
                 }
             }
             for key in PREDECESSOR_SESSION_KEYS {
                 record::delete(record, key);
+            }
+            if record.get("runtime") == Some(&json!("herdr"))
+                && let Some(rows) = r.members.get("session_rows").and_then(Value::as_str)
+            {
+                record::set(record, "session_rows", rows);
             }
             // The successor's own native session, where the confirmation
             // bound it: written as the heal appends it, so the turn-end hook
@@ -1003,21 +1337,21 @@ fn record_transfer_outcome(
                 let record = record::object_mut(path, doc, MEMBER)?;
                 if let Some(Value::Object(pending)) = record.get_mut("pending") {
                     let mut runner_obj = serde_json::Map::new();
-                    runner_obj.insert("pane".to_owned(), json!(runner.pane));
-                    runner_obj.insert(
-                        "server".to_owned(),
-                        runner.server.map(Value::from).unwrap_or(Value::Null),
-                    );
+                    if let Some(state) = intent.phase.as_ref().filter(|phase| phase.is_herdr()) {
+                        if let Some(herdr) = state.opened().and_then(|opened| opened.host.herdr()) {
+                            runner_obj.insert("herdr".to_owned(), json!(herdr));
+                        }
+                    } else {
+                        runner_obj.insert("pane".to_owned(), json!(runner.pane));
+                        runner_obj.insert("server".to_owned(), json!(runner.server));
+                        runner_obj.insert("server_start".to_owned(), json!(r.server_start));
+                        runner_obj.insert("socket".to_owned(), json!(r.server_socket));
+                    }
                     runner_obj.insert(
                         "pid".to_owned(),
                         runner.pid.map(Value::from).unwrap_or(Value::Null),
                     );
                     runner_obj.insert("start".to_owned(), json!(runner.start));
-                    runner_obj.insert(
-                        "server_start".to_owned(),
-                        r.server_start.map(Value::from).unwrap_or(Value::Null),
-                    );
-                    runner_obj.insert("socket".to_owned(), json!(r.server_socket));
                     runner_obj.insert("session_id".to_owned(), json!(r.session_id));
                     pending.insert("runner".to_owned(), Value::Object(runner_obj));
                 }
@@ -1026,6 +1360,63 @@ fn record_transfer_outcome(
         Outcome::NotStarted => {}
     }
     Ok(())
+}
+
+fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Result<()> {
+    let Some((reach, admitted)) = intent.mixed_transfer() else {
+        return Ok(());
+    };
+    let endpoints = crate::effects::lane_tmux_servers(path, doc)?;
+    if endpoints != admitted {
+        return Err(Error::refused(
+            "lane-tmux-reach-changed",
+            &[("intent", &intent.id)],
+        ));
+    }
+    let (departing, continuing) = match reach {
+        MixedReach::TmuxToHerdr { predecessor, .. } => (Some(predecessor), None),
+        MixedReach::HerdrToTmux { destination, .. } => (None, Some(destination)),
+        MixedReach::HerdrToHerdr { .. } => (None, None),
+    };
+    let open = journal::intents_matching(path, doc, |row| row.open() && row.id != intent.id)?;
+    let mut kept: Vec<TmuxEndpoint> = departing.into_iter().cloned().collect();
+    for endpoint in retained_lane_servers(endpoints, &open, continuing) {
+        if !kept.contains(&endpoint) {
+            kept.push(endpoint);
+        }
+    }
+    if kept.as_slice() != admitted {
+        record::set(doc, crate::effects::LANE_TMUX_SERVERS, value(path, &kept)?);
+    }
+    Ok(())
+}
+
+/// The one release of retained lane servers. An endpoint leaves once its
+/// exact server reads gone and no open intent in `open` names it: a gone
+/// server comes back for no lane, and a lane row keeps its own exact reach,
+/// so neither a closed lane nor a same-socket replacement holds a dead entry.
+/// An unread server stays, as does `continuing`, the endpoint the acting
+/// transfer moves onto.
+fn retained_lane_servers(
+    endpoints: Vec<TmuxEndpoint>,
+    open: &[Intent],
+    continuing: Option<&TmuxEndpoint>,
+) -> Vec<TmuxEndpoint> {
+    endpoints
+        .into_iter()
+        .filter(|endpoint| {
+            continuing == Some(endpoint)
+                || open.iter().any(|row| row.references_tmux(endpoint))
+                || !matches!(
+                    crate::effects::server_at(
+                        std::slice::from_ref(&endpoint.socket),
+                        endpoint.pid,
+                        Some(endpoint.start),
+                    ),
+                    crate::effects::Observed::Gone { .. }
+                )
+        })
+        .collect()
 }
 
 /// The controller arm of `record-outcome`, by the generation its intent
@@ -1044,31 +1435,50 @@ pub fn outcome_arm(
     target: &mut Map<String, Value>,
 ) -> Result<Option<Reconciled>> {
     let generation = overseer(path, doc)?.generation.unwrap_or(0);
-    if terminal
-        && intent.op == EffectOp::RequestTransfer
-        && let Some(obligations) = &mut intent.obligations
-        && obligations.tmux_transfer().is_some()
-    {
-        // Keep older readers fenced until the same write that closes the
-        // intent. They deserialize completed history as well as open rows.
-        obligations
-            .standing
-            .retain(|held| !matches!(held.obligation, Obligation::TmuxTransfer { .. }));
+    let binding_changed = match intent.mixed_reach() {
+        Some(reach) => !crate::effects::mixed_predecessor_matches(reach, &overseer(path, doc)?)?,
+        None => false,
+    };
+    if binding_changed && r.outcome == Outcome::Confirmed {
+        return Err(Error::refused("predecessor-binding-changed", &[]));
+    }
+    let stale = target_generation(&intent.target) != Some(generation) || binding_changed;
+    if stale {
+        intent.observed_generation = Some(generation);
+    } else {
+        let mut moved = None;
+        record_controller_outcome(path, doc, intent, r, at, &mut moved)?;
+        if let Some(generation) = moved {
+            target.insert("generation".to_owned(), Value::from(generation));
+        }
+    }
+    if terminal {
+        let strip = |obligation: &Obligation| {
+            matches!(
+                obligation,
+                Obligation::TmuxTransfer { .. }
+                    | Obligation::MixedTransfer { .. }
+                    | Obligation::HerdrOpen { .. }
+                    | Obligation::HerdrProgram { .. }
+            )
+        };
         let (index, _) = journal::find_intent(path, doc, &intent.id)?;
         let rows = record::array_mut(path, doc, "intents")?;
         let row = record::element_mut(path, rows, index, "intents")?;
-        record::set(row, "obligations", value(path, obligations)?);
+        // The same write closes the effect and leaves history that the prior runtime decodes.
+        if let Some(obligations) = &mut intent.obligations {
+            obligations.standing.retain(|held| !strip(&held.obligation));
+            obligations
+                .discharged
+                .retain(|held| !strip(&held.obligation));
+            record::set(row, "obligations", value(path, obligations)?);
+        }
+        if intent.phase.as_ref().is_some_and(Phase::is_herdr) {
+            intent.phase = None;
+            record::delete(row, "phase");
+        }
     }
-    if target_generation(&intent.target) != Some(generation) {
-        intent.observed_generation = Some(generation);
-        return Ok(terminal.then_some(Reconciled::IntentStale));
-    }
-    let mut moved = None;
-    record_controller_outcome(path, doc, intent, r, at, &mut moved)?;
-    if let Some(generation) = moved {
-        target.insert("generation".to_owned(), Value::from(generation));
-    }
-    Ok(None)
+    Ok((stale && terminal).then_some(Reconciled::IntentStale))
 }
 
 /// One controller request, tagged by `op`: the three transitions, and the
@@ -1158,7 +1568,7 @@ pub enum Report {
     reason = "the controller requests' application of the journal's claim, progress and outcome transitions"
 )]
 pub fn transition(path: &Path, doc: &mut Document, request: &Request, env: &Env) -> Result<Report> {
-    transition_at(path, doc, request, env, None)
+    transition_at(path, doc, request, env, |_| Ok(TransferReach::default()))
 }
 
 fn transition_at(
@@ -1166,14 +1576,16 @@ fn transition_at(
     doc: &mut Document,
     request: &Request,
     env: &Env,
-    socket: Option<&Path>,
+    prepare: impl FnOnce(&Overseer) -> Result<TransferReach>,
 ) -> Result<Report> {
     Ok(match request {
-        Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(
-            request_transfer_prepared(path, doc, r, env, |_| {
-                Ok::<_, Error>((std::borrow::Cow::Borrowed(r), socket.map(Path::to_path_buf)))
-            })?,
-        )),
+        Request::RequestTransfer(r) => Report::RequestTransfer(Box::new(request_transfer_routed(
+            path,
+            doc,
+            r,
+            env,
+            |current| Ok::<_, Error>((std::borrow::Cow::Borrowed(r), prepare(current)?)),
+        )?)),
         Request::StartController(r) => {
             Report::StartController(Box::new(start_controller(path, doc, r, env)?))
         }
@@ -1198,7 +1610,13 @@ fn transition_at(
 /// record another writer moved between the read and the store, so a claim
 /// that landed in the gap is answered with the claimant's state.
 pub fn apply(path: &Path, request: &Request, env: &Env, locking: Locking) -> Result<Report> {
-    apply_at(path, request, env, locking, None)
+    apply_at(
+        path,
+        request,
+        env,
+        locking,
+        |_| Ok(TransferReach::default()),
+    )
 }
 
 pub(super) fn apply_at(
@@ -1206,9 +1624,9 @@ pub(super) fn apply_at(
     request: &Request,
     env: &Env,
     locking: Locking,
-    socket: Option<&Path>,
+    prepare: impl Fn(&Overseer) -> Result<TransferReach>,
 ) -> Result<Report> {
-    apply_interleaved_at(path, request, env, locking, socket, &|| {})
+    apply_interleaved_at(path, request, env, locking, prepare, &|| {})
 }
 
 /// [`apply`] with `between` run after the transition and before the store
@@ -1226,7 +1644,14 @@ pub(super) fn apply_interleaved(
     locking: Locking,
     between: &dyn Fn(),
 ) -> Result<Report> {
-    apply_interleaved_at(path, request, env, locking, None, between)
+    apply_interleaved_at(
+        path,
+        request,
+        env,
+        locking,
+        |_| Ok(TransferReach::default()),
+        between,
+    )
 }
 
 #[allow(
@@ -1238,12 +1663,12 @@ fn apply_interleaved_at(
     request: &Request,
     env: &Env,
     locking: Locking,
-    socket: Option<&Path>,
+    prepare: impl Fn(&Overseer) -> Result<TransferReach>,
     between: &dyn Fn(),
 ) -> Result<Report> {
     let commit = || {
         journal::commit(path, locking, between, |doc| {
-            transition_at(path, doc, request, env, socket)
+            transition_at(path, doc, request, env, &prepare)
         })
     };
     let reread = match request {
@@ -1273,6 +1698,170 @@ mod tests {
 
     use super::super::testing::*;
     use super::*;
+
+    #[test]
+    fn mixed_publication_compares_retained_reach_and_commits_the_new_binding_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let source = TmuxEndpoint {
+            socket: dir.path().join("a.sock"),
+            pid: 101,
+            start: 10,
+        };
+        // A live process with no server answering on the socket reads
+        // unobservable, which a publication keeps.
+        let retained = TmuxEndpoint {
+            socket: dir.path().join("b.sock"),
+            pid: u64::from(std::process::id()),
+            start: 20,
+        };
+        let core = json!({"id": "fixture-core", "socket": dir.path().join("core.sock")});
+        let worker = json!({"pid": 301, "start": "ticks:3"});
+        let terminal = json!({"core": core, "address": "t1"});
+        let original = json!({"pid": 302, "start": "ticks:4"});
+        let intent = "request-transfer:overseer:3:1-1";
+        let body = json!({
+            "controller": {
+                "generation": 3, "server": source.pid, "server_start": source.start,
+                "server_socket": source.socket, "pane": "%1", "harness_pid": worker["pid"],
+                "harness_start": worker["start"], "pending": {"harness": "claude"},
+            },
+            "lane_tmux_servers": [retained],
+            "intents": [{
+                "id": intent, "op": "request-transfer", "target": "overseer:3",
+                "created_at": "2026-12-05T10:00:00Z", "outcome": "unconfirmed",
+                "phase": {"phase": "herdr", "state": {
+                    "phase": "identity-read", "since_ms": 0, "session_id": "native-2",
+                    "pid": original["pid"], "start": original["start"],
+                    "herdr": {"terminal": terminal, "original": original, "attempt": "1-1"},
+                }},
+                "obligations": {"standing": [{
+                    "kind": "mixed-transfer", "role": "runner",
+                    "reach": {"direction": "tmux-to-herdr", "predecessor": source, "pane": "%1",
+                        "worker": worker, "destination": core},
+                    "progress": {"stop": {"state": "sent"}},
+                    "lane_tmux_servers": [retained],
+                }]},
+            }],
+        });
+        let Request::RecordOutcome(mut confirmation) = outcome(intent, Outcome::Confirmed) else {
+            unreachable!();
+        };
+        confirmation.launch = Some(LaunchIdentity {
+            pid: original["pid"].as_u64(),
+            start: original["start"].as_str().map(str::to_owned),
+            pane: None,
+            server: None,
+            server_start: None,
+        });
+        confirmation.session_id = Some("native-2".into());
+        let confirm = Request::RecordOutcome(confirmation);
+
+        let mut moved = body.clone();
+        moved["lane_tmux_servers"] = json!([]);
+        fs::write(&path, moved.to_string()).unwrap();
+        let error = run(&path, &confirm).unwrap_err();
+        assert_eq!(error.key(), "lane-tmux-reach-changed", "{error:?}");
+        assert_eq!(Value::Object(object(&path)), moved);
+
+        fs::write(&path, body.to_string()).unwrap();
+        let competing = || fs::write(&path, moved.to_string()).unwrap();
+        let error =
+            apply_interleaved(&path, &confirm, &env(), Locking::FLOCK, &competing).unwrap_err();
+        assert_eq!(error.key(), "record-changed");
+        assert_eq!(Value::Object(object(&path)), moved);
+
+        fs::write(&path, body.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        let written = Value::Object(object(&path));
+        assert_eq!(written["controller"]["generation"], json!(4));
+        assert_eq!(written["controller"]["herdr"]["terminal"], terminal);
+        assert!(written["controller"].get("server_socket").is_none());
+        assert_eq!(written["lane_tmux_servers"], json!([source, retained]));
+        assert_eq!(written["intents"][0]["outcome"], "confirmed");
+        assert!(written["intents"][0].get("phase").is_none());
+        assert_eq!(written["intents"][0]["obligations"]["standing"], json!([]));
+        run(&path, &confirm).unwrap();
+        assert_eq!(Value::Object(object(&path)), written);
+    }
+
+    /// A retained server that ended no longer holds its socket: a return
+    /// transfer onto the server that replaced it there is admitted, and
+    /// the admission records the release with the intent.
+    #[test]
+    fn a_return_transfer_replaces_a_retained_server_that_ended_on_its_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let departed = crate::host::Private::start(dir.path());
+        let gone = TmuxEndpoint::from(&departed.0);
+        drop(departed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(
+            crate::process::identity(u32::try_from(gone.pid).unwrap()),
+            crate::reading::Reading::Gone
+        ) {
+            assert!(std::time::Instant::now() < deadline, "the server ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let replacement = crate::host::Private::start(dir.path());
+        assert_eq!(replacement.0.socket, gone.socket);
+        let herdr = json!({
+            "terminal": {"core": {"id": "fixture-core"}, "address": "t1"},
+            "original": {"pid": 302, "start": "ticks:4"},
+            "foreground": {"pid": 303, "start": "ticks:5"},
+        });
+        fs::write(
+            &path,
+            json!({
+                "controller": {"generation": 3, "herdr": herdr},
+                "lanes": [{"status": "done", "tmux_reach": gone}],
+                "lane_tmux_servers": [gone],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let Request::RequestTransfer(mut request) = transfer(OverseerExpected {
+            herdr,
+            server: Value::Null,
+            server_start: Value::Null,
+            pane: Value::Null,
+            launch_line: Value::Null,
+            cwd: Value::Null,
+            ..expected()
+        }) else {
+            unreachable!();
+        };
+        request.session = Some("t".into());
+        let socket = gone.socket.clone();
+        let applied = apply_interleaved_at(
+            &path,
+            &Request::RequestTransfer(request),
+            &env(),
+            LOCK,
+            |_| {
+                Ok(TransferReach {
+                    socket: Some(socket.clone()),
+                    source: Some(crate::host::HerdrRetirement::Standing),
+                    ..TransferReach::default()
+                })
+            },
+            &|| {},
+        )
+        .unwrap();
+        let Report::RequestTransfer(requested) = applied else {
+            panic!("{applied:?}");
+        };
+        let Effect::Persisted { intent } = &requested.effect else {
+            panic!("{:?}", requested.effect);
+        };
+        let (reach, admitted) = intent.mixed_transfer().unwrap();
+        assert_eq!(
+            reach.tmux_endpoint(),
+            Some(&TmuxEndpoint::from(&replacement.0))
+        );
+        assert!(admitted.is_empty(), "{admitted:?}");
+        assert_eq!(object(&path)["lane_tmux_servers"], json!([]));
+    }
 
     /// The compare-and-swap judges the recorded identity set, and a standing
     /// `pending` the requester names is overwritten and kept for restore.
@@ -1845,21 +2434,25 @@ mod tests {
         );
         // A phase recorded: the prior owner opened something.
         let opened = crate::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: None,
-            socket: "/tmp/tmux-1000/default".into(),
-            since_ms: 1,
-            session_rows_at_launch: None,
-            brief: None,
-            session_id: None,
-            baseline: Vec::new(),
+            host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: None,
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
+            meta: crate::intent::OpeningMeta {
+                since_ms: 1,
+                session_rows_at_launch: None,
+                brief: None,
+                session_id: None,
+                baseline: Vec::new(),
+                home: None,
+                home_implicit: false,
+                hosted_mail_root: None,
+            },
             identity: None,
-            home: None,
-            home_implicit: false,
-            idle_shell: None,
-            hosted_mail_root: None,
         };
         run(
             &path,
@@ -2489,6 +3082,9 @@ mod tests {
     /// The fixture record's launch fields that a recovery must match.
     fn bound_recovery() -> Recovery {
         Recovery {
+            prepared: None,
+            herdr: Value::Null,
+            runtime: Value::Null,
             server: json!("41020"),
             server_start: json!(1769590000),
             pane: json!("%7"),

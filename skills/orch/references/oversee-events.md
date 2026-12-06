@@ -486,6 +486,18 @@ Handle the line under [lane-reach.md § Ended lanes](lane-reach.md#ended-lanes) 
 
 `EVENT stray-window [PANE] window=[ID] server=[PID] name=[NAME]`: a window of the fleet's tmux session that no lane record, overseer record, open intent or receipt names. The watch judges each window against those records as it reads them after it lists the session, so a window a launch or a succession opened during the pass is not reported. If an open launch has asked for a window on that server and has not recorded its pane, the watch holds each unnamed window for one pass and reports it on the next pass that still finds it unnamed. The watch reports it once while it stands, and never closes or adopts it. Find what opened it, such as a person or a launch whose record was lost. Then close it or register it.
 
+The sweep lists each retained `lane_tmux_servers` endpoint by its exact pid and start, and the one server that answers at the controller record's socket, else the fleet's reach. A server two of them reach is listed once. A record owns a pane only on the server the record names, so a pane id on one server says nothing about the same id on another.
+
+A read the sweep cannot make is the pass's `watch-step-failed` cause, in one of these forms:
+
+- `stray-sweep-unread server=[PID]:[START] cause=[CAUSE]`: a retained endpoint's listing.
+- `stray-sweep-unread socket=[PATH] cause=[CAUSE]`: the controller's or the reach's server listing.
+- `stray-sweep-unread intent=[ID] cause=[CAUSE]`: an open intent's receipt.
+- `stray-sweep-unread controller cause=[CAUSE]`: the controller record's server identity.
+- `stray-sweep-unread fleet cause=[CAUSE]`: the fleet state.
+
+That pass reports no window and clears no row on the server the failed read concerns. An unread controller or reach listing, or an unread fleet state, holds every server's rows that pass.
+
 ### `handoff`
 
 `EVENT handoff [ITEM]`: the item's lane recorded its handoff and exited. The record follows the line.

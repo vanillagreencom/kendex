@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use agent_runtime::clock::SystemClock;
+use agent_runtime::effects::{Server, fleet_view, overseer_socket};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
 use agent_runtime::record::Locking;
@@ -13,7 +14,7 @@ use agent_runtime::record::Locking;
 use super::refused;
 use crate::error::Result;
 use crate::ops;
-use crate::ops::lane::RecoveryReason;
+use crate::ops::lane::{RecoveryReason, tmux_launch_route};
 use crate::settings::Settings;
 use crate::state::Lane;
 use crate::watch::lanes::{
@@ -34,6 +35,15 @@ pub struct Relaunch {
     pub account: Option<String>,
 }
 
+/// The reach carried only by the manual command. A preflight binds the
+/// launch to the server it authorized. A prior close leaves the launch to
+/// resolve its own endpoint and report a refusal against that close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchReach {
+    Preflight(Server),
+    AfterClose,
+}
+
 /// What retires the lane's last attempt before the launch.
 pub enum Close {
     /// The `restart-recovery` close request, sent first.
@@ -42,6 +52,23 @@ pub enum Close {
     /// launch failed, by its intent id: the lane stands stopped, so the
     /// launch goes alone.
     Confirmed(String),
+}
+
+/// The standalone relaunch command requires the fleet's recorded socket
+/// or a guarded Herdr controller. The launch still resolves the lane itself.
+pub fn require_controller_socket(settings: &Settings, path: &Path) -> Result<()> {
+    if settings.reach.is_some() {
+        return Ok(());
+    }
+    if let Some(controller) = fleet_view(path)?.overseer
+        && (controller.herdr()?.is_some() || overseer_socket(&controller).is_some())
+    {
+        return Ok(());
+    }
+    Err(refused(
+        "server-socket-unrecorded",
+        &[("field", "server_socket")],
+    ))
 }
 
 /// The relaunch of `item`'s local lane from its record, once its session
@@ -137,20 +164,45 @@ pub fn composed<'a>(
     })
 }
 
-/// The tmux server and session the relaunch's launch opens on, asked of the
-/// launch's own resolve over the same run before the close is sent, so a
-/// launch that would refuse there refuses with nothing closed. That resolve
-/// acts as the launch's would: it starts a server gone from the recorded
-/// socket and makes the fleet's session in one standing there without it,
-/// which the launch then finds.
+/// Resolve the tmux server and session before sending the close. The close
+/// can reach that socket and the launch carries the preflight identity.
 #[allow(
     clippy::disallowed_methods,
     reason = "a relaunch has no launch intent before its close, so it asks the engine run's fleet server, the very resolve its launch's operation handle asks"
 )]
-pub fn launch_server(settings: &Settings, path: &Path, locking: Locking) -> Result<()> {
+pub fn launch_server(
+    settings: &Settings,
+    path: &Path,
+    item: &str,
+    locking: Locking,
+) -> Result<Server> {
     let env = Env::system()?;
     let run = super::Run::new(path, settings, &env, locking, &SystemClock)?;
-    run.engine
-        .fleet_server(None, super::fleet_tmux_session(path)?.as_deref())?;
-    Ok(())
+    let fleet = super::fleet(path)?;
+    let lane = fleet.lanes.iter().find(|lane| lane.item == item);
+    let route = tmux_launch_route(path, lane, &fleet.intents, &fleet.fleet_log)?;
+    let session = super::fleet_tmux_session(path)?;
+    let (server, _) = match super::local_launch_endpoint(
+        &run,
+        route,
+        fleet.overseer.as_ref(),
+        &fleet.lane_tmux_servers,
+        true,
+    )? {
+        Some(super::LaunchEndpoint::Exact {
+            server,
+            create_session,
+        }) => run
+            .engine
+            .live_fleet_server(server, session.as_deref(), create_session)?,
+        Some(super::LaunchEndpoint::Restart {
+            previous,
+            controller,
+        }) => {
+            run.engine
+                .restart_fleet_server(&previous, controller.as_ref(), session.as_deref())?
+        }
+        None => run.engine.fleet_server(None, session.as_deref())?,
+    };
+    Ok(server)
 }

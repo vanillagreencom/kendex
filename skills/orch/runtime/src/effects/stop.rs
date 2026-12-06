@@ -73,6 +73,7 @@ pub(super) fn stop_effect(
         intent,
         fleet_log,
         overseer,
+        ..
     } = lane_snapshot_for_intent(run.engine.path, intent_id)?;
     let item = &intent.target;
     let members = LaneMembers::of(run.engine.path, &intent)?;
@@ -906,7 +907,13 @@ impl Close<'_> {
         let socket = self
             .overseer
             .and_then(agent_runtime::effects::overseer_socket);
-        lanes::judge(run.settings, self.lane, socket.as_deref(), None)
+        lanes::judge(
+            run.settings,
+            run.engine.path,
+            self.lane,
+            socket.as_deref(),
+            None,
+        )
     }
 
     /// The live harness's mailbox holds no unanswered ask; the `Err` is the
@@ -1628,6 +1635,7 @@ pub(super) fn reconcile_close(
         intent,
         fleet_log,
         overseer,
+        ..
     } = lane_snapshot_for_intent(run.engine.path, &queued.id)?;
     let intent = &intent;
     let item = &intent.target;

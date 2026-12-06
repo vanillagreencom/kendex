@@ -61,7 +61,7 @@ pub mod job;
 mod obligations;
 pub mod prepare;
 mod receipt;
-pub use receipt::HerdrReceipt;
+pub use receipt::{HerdrOpened as HerdrOpenedReceipt, HerdrReceipt, tmux_receipt_pane};
 #[cfg(test)]
 mod testing;
 mod window;
@@ -80,6 +80,7 @@ pub use crate::observe::{ProcessReading, State};
 pub use crate::process::{Identity, Stop};
 pub use crate::reading::Reading;
 pub use host::Recorded;
+pub(crate) use host::Runner;
 pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,
@@ -87,23 +88,30 @@ pub use host::{
 pub use host::{
     CallerHost, caller_host, herdr_caller, herdr_tool_caller, process_var, register_controller,
 };
-pub use host::{Observed, fleet_sockets, overseer_socket, proof_of, server_at};
+pub use host::{FleetSockets, Observed, fleet_sockets, overseer_socket, proof_of, server_at};
+pub(crate) use host::{
+    PaneRetirement, TmuxRetirement, dedicated_tmux_predecessor, herdr_transfer_retirement,
+    mixed_predecessor_matches,
+};
 pub use host::{poll_until, server_home, session_owner};
 pub use job::{Claimant, Companion};
 pub use obligations::{EffectOutcome, Published, Wire, Word};
 pub use obligations::{JobHandle, SidecarRead};
+pub(crate) use window::ControllerRecovered;
 pub use window::{
     OpenRefusal, Polled, Recovered, TurnConfirm, close_idle_shell, opening_observation,
 };
 
-use obligations::{Discharge, Obligations, PaneRef, Terminal};
+use obligations::{Discharge, Obligations, Terminal, opened_obligation};
 
 use crate::clock::Clock;
 use crate::controller::Overseer;
 use crate::error::{Error, Result};
 use crate::intent::Intent;
 use crate::intent::LaunchIdentity;
-use crate::intent::{EffectOp, Obligation, OpenedPane, Phase, Role, TmuxTransfer};
+use crate::intent::{
+    ControllerPhaseHost, EffectOp, Obligation, OpenedPane, Phase, Role, TmuxTransfer,
+};
 use crate::journal::{Env, OutcomeArm, OutcomeWritten, Progress, RecordOutcome, RecordProgress};
 use crate::record::Locking;
 use crate::settings::{EngineSettings, Judged};
@@ -211,6 +219,179 @@ impl Target {
 pub struct FleetView {
     pub intents: Vec<Intent>,
     pub overseer: Option<Overseer>,
+    pub lane_tmux_servers: Vec<crate::intent::TmuxEndpoint>,
+}
+
+pub const LANE_TMUX_SERVERS: &str = "lane_tmux_servers";
+
+pub fn lane_tmux_servers(
+    path: &Path,
+    doc: &crate::record::Document,
+) -> Result<Vec<crate::intent::TmuxEndpoint>> {
+    let Some(field) = doc.get(LANE_TMUX_SERVERS) else {
+        return Ok(Vec::new());
+    };
+    let servers: Vec<crate::intent::TmuxEndpoint> =
+        crate::record::decode_field(path, LANE_TMUX_SERVERS, field)?;
+    validate_lane_tmux_servers(path, &servers, None)?;
+    Ok(servers)
+}
+
+pub(crate) fn validate_lane_tmux_servers(
+    path: &Path,
+    servers: &[crate::intent::TmuxEndpoint],
+    endpoint: Option<&crate::intent::TmuxEndpoint>,
+) -> Result<()> {
+    for (index, endpoint) in servers.iter().chain(endpoint).enumerate() {
+        let conflicting = servers[..index].iter().any(|other| {
+            (other.socket == endpoint.socket || other.names(endpoint.pid, Some(endpoint.start)))
+                && other != endpoint
+        });
+        let key = match (endpoint.valid(), conflicting) {
+            (false, _) => "lane-tmux-endpoint-invalid",
+            (true, true) => "lane-tmux-endpoint-conflict",
+            (true, false) => continue,
+        };
+        return Err(Error::refused(
+            key,
+            &[
+                ("path", &path.display().to_string()),
+                ("row", &index.to_string()),
+                ("socket", &endpoint.socket.display().to_string()),
+            ],
+        ));
+    }
+    Ok(())
+}
+
+/// Recorded controller reach, including the tmux socket a Herdr controller
+/// may retain for the fleet. A new launch chooses only when no effect is open.
+#[derive(Default)]
+pub struct ControllerReach {
+    fleet_socket: Option<PathBuf>,
+    departed_socket: Option<PathBuf>,
+    transfer_socket: Option<PathBuf>,
+    transfer_host: Option<crate::settings::LaunchHost>,
+    bound: Option<crate::settings::LaunchHost>,
+    open: Option<(EffectOp, Option<ControllerPhaseHost>)>,
+}
+
+impl ControllerReach {
+    pub fn recorded_with_departures(
+        overseer: Option<&Overseer>,
+        intents: &[Intent],
+        departures: &[crate::intent::TmuxEndpoint],
+    ) -> Result<Self> {
+        let mut reach = Self::recorded(overseer, intents)?;
+        if reach.bound == Some(crate::settings::LaunchHost::Herdr) {
+            reach.departed_socket = departures.first().map(|server| server.socket.clone());
+        }
+        Ok(reach)
+    }
+
+    pub fn recorded(overseer: Option<&Overseer>, intents: &[Intent]) -> Result<Self> {
+        use crate::settings::LaunchHost;
+        let bound = match overseer {
+            Some(row) if row.herdr()?.is_some() => Some(LaunchHost::Herdr),
+            Some(row) if row.extra.get("pane").is_some_and(|pane| pane.is_string()) => {
+                Some(LaunchHost::Tmux)
+            }
+            _ => None,
+        };
+        let open_intent = intents
+            .iter()
+            .find(|intent| intent.open() && intent.op.on_controller());
+        let open = open_intent.map(|intent| {
+            (
+                intent.op,
+                intent
+                    .phase
+                    .as_ref()
+                    .and_then(Phase::controller_host)
+                    .or_else(|| intent.transfer_core().map(|_| ControllerPhaseHost::Herdr)),
+            )
+        });
+        Ok(Self {
+            fleet_socket: overseer.and_then(overseer_socket),
+            departed_socket: None,
+            transfer_socket: open_intent
+                .and_then(Intent::transfer_socket)
+                .map(Path::to_path_buf),
+            transfer_host: open_intent.and_then(Intent::transfer_launch_host),
+            bound,
+            open,
+        })
+    }
+
+    pub fn transfer_socket(&self) -> Option<&Path> {
+        self.transfer_socket.as_deref()
+    }
+
+    pub fn bound_host(&self) -> Option<crate::settings::LaunchHost> {
+        self.bound
+    }
+
+    pub fn current_host(&self) -> Option<crate::settings::LaunchHost> {
+        use crate::settings::LaunchHost;
+        match self.open_host() {
+            Some(ControllerPhaseHost::Tmux(_)) => Some(LaunchHost::Tmux),
+            Some(ControllerPhaseHost::Herdr) => Some(LaunchHost::Herdr),
+            None => self.transfer_host.or(self.bound),
+        }
+    }
+
+    fn open_host(&self) -> Option<&ControllerPhaseHost> {
+        self.open.as_ref().and_then(|(_, host)| host.as_ref())
+    }
+
+    pub fn fleet_socket(&self) -> Option<&Path> {
+        self.fleet_socket
+            .as_deref()
+            .or(self.departed_socket.as_deref())
+    }
+
+    pub fn current_socket(&self) -> Option<&Path> {
+        self.transfer_socket().or_else(|| match self.open_host() {
+            Some(ControllerPhaseHost::Tmux(socket)) => Some(socket),
+            Some(ControllerPhaseHost::Herdr) | None => self.fleet_socket(),
+        })
+    }
+
+    pub fn request_socket(&self, op: EffectOp) -> Option<&Path> {
+        if self.needs_launch_host(op) {
+            self.fleet_socket()
+        } else {
+            self.current_socket()
+        }
+    }
+
+    fn needs_launch_host(&self, op: EffectOp) -> bool {
+        !self.open.as_ref().is_some_and(|(open, _)| *open == op)
+    }
+
+    pub fn launch_host(
+        &self,
+        op: crate::intent::EffectOp,
+        preference: &Judged<crate::settings::LaunchHost>,
+    ) -> Result<crate::settings::LaunchHost> {
+        if self.needs_launch_host(op) {
+            preference.get()
+        } else {
+            Ok(self
+                .current_host()
+                .unwrap_or(crate::settings::LaunchHost::Tmux))
+        }
+    }
+}
+
+impl FleetView {
+    pub fn controller_reach(&self) -> Result<ControllerReach> {
+        ControllerReach::recorded_with_departures(
+            self.overseer.as_ref(),
+            &self.intents,
+            &self.lane_tmux_servers,
+        )
+    }
 }
 
 /// The fleet record at `path`, read through the store's reader; a missing
@@ -219,19 +400,31 @@ pub fn fleet_view(path: &Path) -> Result<FleetView> {
     let doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
-    Ok(FleetView {
-        intents: crate::journal::intents(path, &doc)?,
-        overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
-    })
+    let intents = crate::journal::intents(path, &doc)?;
+    fleet_view_with_intents(path, &doc, intents)
 }
 
-fn fleet_view_matching(path: &Path, matches: impl FnMut(&Intent) -> bool) -> Result<FleetView> {
+pub(crate) fn fleet_view_matching(
+    path: &Path,
+    matches: impl FnMut(&Intent) -> bool,
+) -> Result<FleetView> {
     let mut doc = crate::record::read_document(path)?.ok_or_else(|| Error::RecordMissing {
         path: path.to_path_buf(),
     })?;
+    let intents = crate::journal::take_intents_matching(path, &mut doc, matches)?;
+    fleet_view_with_intents(path, &doc, intents)
+}
+
+fn fleet_view_with_intents(
+    path: &Path,
+    doc: &crate::record::Document,
+    intents: Vec<Intent>,
+) -> Result<FleetView> {
+    let overseer = crate::record::field(path, doc, crate::controller::MEMBER)?;
     Ok(FleetView {
-        intents: crate::journal::take_intents_matching(path, &mut doc, matches)?,
-        overseer: crate::record::field(path, &doc, crate::controller::MEMBER)?,
+        intents,
+        lane_tmux_servers: lane_tmux_servers(path, doc)?,
+        overseer,
     })
 }
 
@@ -549,8 +742,11 @@ impl<'a> Operation<'a> {
         (self.op == EffectOp::RequestTransfer).then(|| self.obligations.transfer())
     }
 
-    pub(crate) fn phase(&self) -> Option<&Phase> {
-        self.phase.as_ref()
+    pub(crate) fn admitted_lane_tmux_servers(&self) -> Option<&[crate::intent::TmuxEndpoint]> {
+        self.obligations
+            .record()
+            .mixed_transfer()
+            .map(|(_, servers)| servers)
     }
 
     pub(crate) fn record_transfer(&mut self, progress: TmuxTransfer) -> Result<()> {
@@ -648,6 +844,10 @@ impl<'a> Operation<'a> {
     }
 
     /// Move the intent to `phase`, written before the wait that follows.
+    pub(crate) fn controller_phase(&self) -> Option<&Phase> {
+        self.phase.as_ref()
+    }
+
     pub fn record_phase(&mut self, phase: Phase) -> Result<()> {
         self.phase = Some(phase);
         self.write()
@@ -807,11 +1007,21 @@ impl<'a> Operation<'a> {
         identity: &Recorded<Identity>,
         observation: Value,
     ) -> Result<std::result::Result<EffectOutcome, Box<Operation<'a>>>> {
+        self.publish_controller(published, opened, identity, observation)
+    }
+
+    pub(crate) fn publish_controller(
+        self,
+        published: Published,
+        opened: &OpenedPane,
+        identity: &Recorded<Identity>,
+        observation: Value,
+    ) -> Result<std::result::Result<EffectOutcome, Box<Operation<'a>>>> {
         let identity = identity.identity();
         self.publish_handles(
             published,
             vec![
-                PaneRef::of_opened(opened).obligation(),
+                opened_obligation(opened),
                 Obligation::Process(identity.clone()),
             ],
             observation,

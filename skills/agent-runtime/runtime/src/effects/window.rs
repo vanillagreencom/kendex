@@ -16,11 +16,14 @@ use crate::process::{self, Identity};
 use crate::reading::Reading;
 use serde_json::{Value, json};
 
-use super::host::{Foreground, Observed, Recorded, SessionFloor, unanswering};
+use super::host::{Foreground, Observed, Recorded, Runner, SessionFloor, unanswering};
 use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
 use crate::error::Result;
-use crate::intent::{Obligation, Opening, Phase, Role};
+use crate::intent::{
+    HerdrAttempt, HerdrOpened, HerdrOpening, Obligation, OpenedPane, Opening, OpeningMeta, Phase,
+    Role, TerminalHost, TmuxOpening,
+};
 use crate::session::{self, BriefProgress};
 use crate::stop::Kind;
 
@@ -85,10 +88,15 @@ pub enum TurnConfirm {
 const RESUBMIT_GAP: Duration = Duration::from_secs(2);
 const RESUBMITS: u32 = 5;
 
-fn retry_brief_submit(pane: &Pane, presses: &mut u32, submit_error: &mut Option<Value>) {
-    // Charge the attempt if tmux cannot confirm its send.
+fn retry_brief_submit(
+    terminal: &Runner,
+    identity: Option<&Identity>,
+    presses: &mut u32,
+    submit_error: &mut Option<Value>,
+) {
+    // Charge the attempt if the host cannot confirm its send.
     *presses += 1;
-    if let Err(e) = host::send_key(pane, "Enter") {
+    if let Err(e) = terminal.press_enter(identity) {
         *submit_error = Some(json!(crate::protocol::Refusal::from(&e)));
     }
 }
@@ -99,7 +107,10 @@ struct BriefDeadline {
 }
 
 enum BriefWait<'a> {
-    Poll(Option<Duration>),
+    Poll {
+        answer: Option<Duration>,
+        runner: Option<&'a Identity>,
+    },
     Observe {
         answer: Duration,
         previous: Option<&'a Value>,
@@ -118,6 +129,33 @@ impl BriefDeadline {
 
 /// What a reconcile at `opening` settled on, the same reading
 /// for a launch and a succession.
+pub(crate) enum ControllerRecovered {
+    /// The pane the receipt names and the identity recovered for its session.
+    /// `registered` keeps the receipt's evidence for the record.
+    Adopted {
+        pane: Pane,
+        identity: Identity,
+        registered: Value,
+    },
+    /// The guarded Herdr opening resolved to the exact terminal and its
+    /// original program. The phase now owns the terminal by that proof.
+    Herdr { opened: Box<OpenedPane> },
+    /// Nothing settled: the intent stays open with `note` and, where one
+    /// names the reading, `cause`; the next reconcile reads again.
+    Pending {
+        note: &'static str,
+        cause: Option<String>,
+    },
+    /// The effect failed before any harness held a pane this record names:
+    /// `note` says how, every obligation the phase recorded discharged.
+    Failed {
+        note: &'static str,
+        cause: Option<&'static str>,
+    },
+}
+
+/// The observation a reconcile at `opening` records for `op` when it does
+/// not adopt: the note and, where the reading has one, its cause.
 pub enum Recovered {
     /// The pane the receipt names and the identity recovered for its session.
     /// `registered` keeps the receipt's evidence for the record.
@@ -187,11 +225,11 @@ fn recovered_failed(
     note: &'static str,
     cause: Option<&'static str>,
     obligations: &Obligations,
-) -> Recovered {
+) -> ControllerRecovered {
     if !obligations.has_resources() {
-        Recovered::Failed { note, cause }
+        ControllerRecovered::Failed { note, cause }
     } else {
-        Recovered::Pending {
+        ControllerRecovered::Pending {
             note,
             cause: Some(
                 obligations
@@ -256,34 +294,74 @@ impl Operation<'_> {
         home: Option<&Path>,
         home_implicit: bool,
     ) -> std::result::Result<Opening, crate::Error> {
+        let server_process_start = self.server_process_start(server)?;
+        Ok(self.launch_opening(
+            TerminalHost::Tmux(TmuxOpening {
+                server: server.pid as u64,
+                server_start: server.start,
+                server_process_start: Some(server_process_start),
+                socket: server.socket.display().to_string(),
+                pane: None,
+                adopted: false,
+                idle_shell: None,
+                asked: false,
+            }),
+            floor,
+            brief,
+            home,
+            home_implicit,
+        ))
+    }
+
+    pub(crate) fn herdr_opening(
+        &self,
+        core: host::HerdrCore,
+        floor: &SessionFloor,
+        brief: Option<&Path>,
+        home: Option<&Path>,
+        home_implicit: bool,
+    ) -> Opening {
+        self.launch_opening(
+            TerminalHost::Herdr {
+                herdr: HerdrOpening { core, asked: None },
+            },
+            floor,
+            brief,
+            home,
+            home_implicit,
+        )
+    }
+
+    fn launch_opening(
+        &self,
+        host: TerminalHost<TmuxOpening, HerdrOpening>,
+        floor: &SessionFloor,
+        brief: Option<&Path>,
+        home: Option<&Path>,
+        home_implicit: bool,
+    ) -> Opening {
         let (session_id, baseline) = match floor {
             SessionFloor::Fixed(id) => (Some(id.clone()), Vec::new()),
             SessionFloor::Baseline(ids) => (None, ids.clone()),
         };
-        let server_process_start = self.server_process_start(server)?;
-        Ok(Opening {
-            server: server.pid as u64,
-            server_start: server.start,
-            server_process_start: Some(server_process_start),
-            socket: server.socket.display().to_string(),
-            since_ms: self
-                .clock
-                .wall()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0),
-            session_rows_at_launch: None,
-            brief: brief.map(|b| b.display().to_string()),
-            session_id,
-            baseline,
-            pane: None,
-            adopted: false,
-            idle_shell: None,
-            asked: false,
-            home: home.map(|h| h.display().to_string()),
-            home_implicit,
-            hosted_mail_root: None,
-        })
+        Opening {
+            host,
+            meta: OpeningMeta {
+                since_ms: self
+                    .clock
+                    .wall()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                session_rows_at_launch: None,
+                brief: brief.map(|b| b.display().to_string()),
+                session_id,
+                baseline,
+                home: home.map(|h| h.display().to_string()),
+                home_implicit,
+                hosted_mail_root: None,
+            },
+        }
     }
 
     /// Hold `text` as this intent's brief, `intents/<intent id>.brief`
@@ -338,7 +416,7 @@ impl Operation<'_> {
     /// whose line could not be typed, or whose `new-window` failed after
     /// printing its pane, has its one pane closed again by exact
     /// id and that close discharged by its own answer.
-    pub fn open_window(
+    pub(crate) fn open_controller_window(
         &mut self,
         server: &Server,
         session: &str,
@@ -363,6 +441,12 @@ impl Operation<'_> {
         opening: &Opening,
         before_line: impl FnOnce(&Pane) -> std::result::Result<(), E>,
     ) -> Result<std::result::Result<Pane, OpenRefusal<E>>> {
+        let Some(tmux) = opening.tmux() else {
+            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
+                "opening-host-mismatch",
+                &[],
+            ))));
+        };
         let receipt_path = self.receipt_path();
         self.write()?;
         let line = match receipt::arm(&receipt_path)
@@ -371,14 +455,14 @@ impl Operation<'_> {
             Ok(line) => line,
             Err(e) => return Ok(Err(OpenRefusal::Refused(e))),
         };
-        let asked = Opening {
+        let asked = crate::intent::TmuxOpening {
             asked: true,
-            ..opening.clone()
+            ..tmux.clone()
         };
         let role = self.principal_role();
         self.obligations
             .add(Obligation::Receipt, role, self.harness);
-        let at = (opening.server, opening.server_start);
+        let at = (tmux.server, tmux.server_start);
         let acquired = self.acquire_window(
             server,
             session,
@@ -387,12 +471,12 @@ impl Operation<'_> {
             at,
             |operation, pane| {
                 operation.record_phase(Phase::Opening {
-                    opening: match pane {
-                        Some(pane) => Opening {
-                            pane: Some(pane.to_owned()),
+                    opening: Opening {
+                        host: crate::intent::TerminalHost::Tmux(crate::intent::TmuxOpening {
+                            pane: pane.map(str::to_owned),
                             ..asked.clone()
-                        },
-                        None => asked.clone(),
+                        }),
+                        ..opening.clone()
                     },
                 })
             },
@@ -425,6 +509,225 @@ impl Operation<'_> {
         Ok(Err(refusal))
     }
 
+    /// Open a managed terminal under the journal's exclusive reservation.
+    /// A lost response leaves the same attempt for recovery.
+    pub(crate) fn open_herdr(
+        &mut self,
+        opening: &Opening,
+        command: &LaunchCommand,
+    ) -> Result<std::result::Result<OpenedPane, OpenRefusal>> {
+        let TerminalHost::Herdr { herdr } = &opening.host else {
+            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
+                "opening-host-mismatch",
+                &[],
+            ))));
+        };
+        if herdr.asked.is_some()
+            || !matches!(&self.controller_phase(), Some(Phase::Opening { opening: saved }) if saved == opening)
+        {
+            return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
+                "hc-opening-reserved",
+                &[],
+            ))));
+        }
+
+        let token = crate::journal::Env::system()?.round_id();
+        let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &token)?;
+        let argv = receipt.argv(command.herdr_argv(herdr.core.id()))?;
+        let core = &herdr.core;
+        let mut asked = HerdrAttempt {
+            token,
+            acknowledged: None,
+        };
+        let mut reserved = false;
+        let mut reservation_failed = false;
+        let persist = |op: &mut Self, asked: HerdrAttempt| {
+            op.record_phase(Phase::Opening {
+                opening: Opening {
+                    host: TerminalHost::Herdr {
+                        herdr: HerdrOpening {
+                            core: core.clone(),
+                            asked: Some(asked),
+                        },
+                    },
+                    ..opening.clone()
+                },
+            })
+        };
+        let result = core.run_controller_guarded(&command.cwd, &argv, &asked.token, || {
+            self.write()?;
+            receipt.arm()?;
+            let role = self.principal_role();
+            self.obligations
+                .add(Obligation::Receipt, role, self.harness);
+            self.obligations.add(
+                Obligation::HerdrOpen {
+                    core: core.clone(),
+                    attempt: asked.token.clone(),
+                },
+                role,
+                self.harness,
+            );
+            let saved = persist(self, asked.clone());
+            reservation_failed = saved.is_err();
+            saved?;
+            reserved = true;
+            Ok(())
+        });
+        let terminal = match result {
+            Ok(terminal) => terminal,
+            Err(error) if reservation_failed => return Err(error),
+            Err(refusal) if reserved && refusal.key() == "hc-launch-refused" => {
+                self.discharge_herdr_opening(core, &asked, refusal.key(), ReceiptEnd::Absent);
+                return Ok(Err(OpenRefusal::Refused(refusal)));
+            }
+            Err(refusal) if reserved => return Ok(Err(OpenRefusal::Unanswered { refusal })),
+            Err(refusal) => return Ok(Err(OpenRefusal::Refused(refusal))),
+        };
+        asked.acknowledged = Some(terminal.address);
+        persist(self, asked.clone())?;
+        let deadline = self.verify_deadline()?;
+        let exact = loop {
+            match self.read_herdr_opening(core, &receipt, &asked) {
+                Ok(Some(receipt::HerdrOpened::Live { terminal, original })) => {
+                    break HerdrOpened {
+                        terminal,
+                        original,
+                        attempt: asked.token.clone(),
+                    };
+                }
+                Ok(Some(receipt::HerdrOpened::Ended { cause })) => {
+                    self.discharge_herdr_opening(core, &asked, cause, ReceiptEnd::Read);
+                    return Ok(Err(OpenRefusal::Refused(crate::Error::refused(cause, &[]))));
+                }
+                Ok(None) if self.now() < deadline => self.clock.sleep(POLL),
+                Ok(None) => {
+                    return Ok(Err(OpenRefusal::Unanswered {
+                        refusal: crate::Error::refused("receipt-missing", &[]),
+                    }));
+                }
+                Err(refusal) if refusal.key() == crate::confine::HERDR_SOCKET_DIRECTORY_UNSAFE => {
+                    self.discharge_herdr_opening(core, &asked, refusal.key(), ReceiptEnd::Read);
+                    return Ok(Err(OpenRefusal::Refused(refusal)));
+                }
+                Err(refusal) => return Ok(Err(OpenRefusal::Unanswered { refusal })),
+            }
+        };
+        Ok(Ok(self.record_herdr_opening(opening, core, &asked, exact)?))
+    }
+
+    fn discharge_herdr_opening(
+        &mut self,
+        core: &host::HerdrCore,
+        asked: &HerdrAttempt,
+        cause: &'static str,
+        receipt: ReceiptEnd,
+    ) {
+        self.obligations.discharge(Discharge::HerdrOpenRefused {
+            core: core.clone(),
+            attempt: asked.token.clone(),
+            cause,
+        });
+        self.obligations.discharge(Discharge::Receipt(receipt));
+    }
+
+    fn read_herdr_opening(
+        &self,
+        core: &host::HerdrCore,
+        receipt: &receipt::HerdrReceipt,
+        asked: &HerdrAttempt,
+    ) -> Result<Option<receipt::HerdrOpened>> {
+        let key = Obligation::HerdrOpen {
+            core: core.clone(),
+            attempt: asked.token.clone(),
+        };
+        if !self.obligations.stands(&key) {
+            return Err(crate::Error::refused("hc-opening-unowned", &[]));
+        }
+        let acknowledged = asked
+            .acknowledged
+            .as_ref()
+            .map(|address| host::HerdrTerminal {
+                core: core.clone(),
+                address: address.clone(),
+            });
+        receipt.read_opened(core, acknowledged.as_ref())
+    }
+
+    fn record_herdr_opening(
+        &mut self,
+        opening: &Opening,
+        core: &host::HerdrCore,
+        asked: &HerdrAttempt,
+        exact: HerdrOpened,
+    ) -> Result<OpenedPane> {
+        let role = self.principal_role();
+        self.obligations.replace(
+            &Obligation::HerdrOpen {
+                core: core.clone(),
+                attempt: asked.token.clone(),
+            },
+            "terminal-receipted",
+            Obligation::HerdrProgram {
+                opened: exact.clone(),
+            },
+            role,
+            self.harness,
+        );
+        self.obligations
+            .discharge(Discharge::Receipt(ReceiptEnd::Read));
+        let opened = opening.opened(TerminalHost::Herdr { herdr: exact }, None);
+        self.record_phase(Phase::WindowOpened {
+            opened: opened.clone(),
+        })?;
+        Ok(opened)
+    }
+
+    fn recover_herdr_opening(
+        &mut self,
+        opening: &Opening,
+        herdr: &HerdrOpening,
+    ) -> Result<ControllerRecovered> {
+        let Some(asked) = &herdr.asked else {
+            return Ok(recovered_failed("nothing-opened", None, &self.obligations));
+        };
+        let receipt = receipt::HerdrReceipt::for_operation(&self.receipt_path(), &asked.token)?;
+        Ok(
+            match self.read_herdr_opening(&herdr.core, &receipt, asked) {
+                Ok(Some(receipt::HerdrOpened::Live { terminal, original })) => {
+                    ControllerRecovered::Herdr {
+                        opened: Box::new(self.record_herdr_opening(
+                            opening,
+                            &herdr.core,
+                            asked,
+                            HerdrOpened {
+                                terminal,
+                                original,
+                                attempt: asked.token.clone(),
+                            },
+                        )?),
+                    }
+                }
+                Ok(Some(receipt::HerdrOpened::Ended { cause })) => {
+                    self.discharge_herdr_opening(&herdr.core, asked, cause, ReceiptEnd::Read);
+                    recovered_failed("launch-ended", Some(cause), &self.obligations)
+                }
+                Ok(None) => ControllerRecovered::Pending {
+                    note: "receipt-pending",
+                    cause: Some("receipt-missing".to_owned()),
+                },
+                Err(error) if error.key() == crate::confine::HERDR_SOCKET_DIRECTORY_UNSAFE => {
+                    self.discharge_herdr_opening(&herdr.core, asked, error.key(), ReceiptEnd::Read);
+                    recovered_failed("launch-refused", Some(error.key()), &self.obligations)
+                }
+                Err(error) => ControllerRecovered::Pending {
+                    note: "receipt-unread",
+                    cause: Some(error.key().to_owned()),
+                },
+            },
+        )
+    }
+
     /// The window acquisition both openers share, under the principal role:
     /// a window possibly opened on the server keyed `at` (its pid and tmux
     /// start) is recorded and made durable by `persist` before `new-window`
@@ -454,7 +757,15 @@ impl Operation<'_> {
         persist(self, None)?;
         // A failure that printed its pane opened a window: it is recorded as
         // any opened pane is, for the caller to close.
-        let (pane, failed) = match host::new_window(server, session, name, cwd) {
+        let open_window = if matches!(
+            self.obligations.record().mixed_reach(),
+            Some(crate::intent::MixedReach::HerdrToTmux { .. })
+        ) {
+            host::new_window_exact
+        } else {
+            host::new_window
+        };
+        let (pane, failed) = match open_window(server, session, name, cwd) {
             Ok(pane) => (pane, None),
             Err(host::WindowFailed {
                 error,
@@ -613,13 +924,24 @@ impl Operation<'_> {
         recorded: Option<&Identity>,
         accept: &dyn Fn(&State) -> bool,
     ) -> Result<Polled> {
-        let deadline = self.now() + self.run.settings.verify.get()?;
-        self.await_state_until(pane, harness, owns, recorded, accept, deadline)
+        self.await_runner_state(&Runner::Tmux(pane.clone()), harness, owns, recorded, accept)
+    }
+
+    pub(crate) fn await_runner_state(
+        &mut self,
+        terminal: &Runner,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: Option<&Identity>,
+        accept: &dyn Fn(&State) -> bool,
+    ) -> Result<Polled> {
+        let deadline = self.verify_deadline()?;
+        self.await_state_until(terminal, harness, owns, recorded, accept, deadline)
     }
 
     fn await_state_until(
         &mut self,
-        pane: &Pane,
+        terminal: &Runner,
         harness: Harness,
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
@@ -627,7 +949,7 @@ impl Operation<'_> {
         deadline: Instant,
     ) -> Result<Polled> {
         loop {
-            let polled = match self.read_pane_screen(pane, harness, owns, recorded)? {
+            let polled = match self.read_runner_screen(terminal, harness, owns, recorded)? {
                 Reading::Gone => return Ok(Polled::Gone),
                 Reading::Live((Foreground { reading, harness }, state, screen)) => match harness {
                     Some(identity) if accept(&state) => return Ok(Polled::Ready { identity }),
@@ -652,9 +974,9 @@ impl Operation<'_> {
     /// deadline. Without one, read the screen only at the deadline when no
     /// harness holds the pane, to report what it showed. With `recorded`,
     /// only that identity can hold the pane as the harness.
-    pub fn await_held(
+    pub(crate) fn await_held(
         &mut self,
-        pane: &Pane,
+        terminal: &Runner,
         harness: Harness,
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
@@ -663,7 +985,7 @@ impl Operation<'_> {
     ) -> Result<Polled> {
         if let Some(holds) = holds {
             return self.await_state_until(
-                pane,
+                terminal,
                 harness,
                 owns,
                 recorded,
@@ -673,7 +995,7 @@ impl Operation<'_> {
         }
         loop {
             let at_bound = self.now() >= deadline;
-            let pid = match self.pane_pid(pane)? {
+            let pid = match self.runner_pid(terminal)? {
                 Reading::Live(pid) => pid,
                 Reading::Gone => return Ok(Polled::Gone),
                 Reading::Unreadable { cause } if at_bound => {
@@ -691,7 +1013,7 @@ impl Operation<'_> {
             match held {
                 Some(identity) => return Ok(Polled::Ready { identity }),
                 None if at_bound => {
-                    return Ok(match host::capture(pane) {
+                    return Ok(match terminal.capture() {
                         Ok(screen) => Polled::Pending {
                             identity: None,
                             state: observe::judge(&screen, harness, &reading, None),
@@ -718,19 +1040,19 @@ impl Operation<'_> {
     pub(crate) fn await_delivered_turn(
         &mut self,
         harness: Harness,
-        pane: &Pane,
+        (terminal, runner): (&Runner, Option<&Identity>),
         file: &Path,
         turns_before: u64,
         brief: &str,
-        answer_wait: Option<Duration>,
+        answer: Option<Duration>,
     ) -> Result<TurnConfirm> {
         self.check_brief(
             harness,
-            pane,
+            terminal,
             file,
             turns_before,
             brief,
-            BriefWait::Poll(answer_wait),
+            BriefWait::Poll { answer, runner },
         )
     }
 
@@ -740,7 +1062,7 @@ impl Operation<'_> {
     pub(crate) fn observe_delivered_turn(
         &mut self,
         harness: Harness,
-        pane: &Pane,
+        terminal: &Runner,
         file: &Path,
         turns_before: u64,
         brief: &str,
@@ -750,7 +1072,7 @@ impl Operation<'_> {
     ) -> Result<TurnConfirm> {
         self.check_brief(
             harness,
-            pane,
+            terminal,
             file,
             turns_before,
             brief,
@@ -765,15 +1087,15 @@ impl Operation<'_> {
     fn check_brief(
         &mut self,
         harness: Harness,
-        pane: &Pane,
+        terminal: &Runner,
         file: &Path,
         turns_before: u64,
         brief: &str,
         wait: BriefWait<'_>,
     ) -> Result<TurnConfirm> {
-        let answer_wait = match wait {
-            BriefWait::Poll(answer) => answer,
-            BriefWait::Observe { answer, .. } => Some(answer),
+        let (answer_wait, identity) = match wait {
+            BriefWait::Poll { answer, runner } => (answer, runner),
+            BriefWait::Observe { answer, runner, .. } => (Some(answer), runner.map(|(id, _)| id)),
         };
         let verify = self.run.settings.verify.get()?;
         let mut deadline = BriefDeadline {
@@ -813,7 +1135,8 @@ impl Operation<'_> {
                     let row = crate::rows::failure_row(harness, failure);
                     let kind = match crate::rows::stop_of(&row) {
                         wall @ Some(Kind::Auth | Kind::Usage) => wall,
-                        other => host::capture(pane)
+                        other => terminal
+                            .capture()
                             .ok()
                             .and_then(|screen| observe::pane_wall(&screen, harness))
                             .map(|(kind, _)| Kind::from(kind))
@@ -829,7 +1152,7 @@ impl Operation<'_> {
                 }
                 BriefProgress::Delivered | BriefProgress::Missing => {}
             }
-            let pane_pid = match self.pane_pid(pane)? {
+            let pane_pid = match self.runner_pid(terminal)? {
                 Reading::Live(pid) => pid,
                 Reading::Gone => return Ok(TurnConfirm::PaneGone),
                 Reading::Unreadable { cause } => {
@@ -845,7 +1168,7 @@ impl Operation<'_> {
                 None
             };
             let observed_limit = match wait {
-                BriefWait::Poll(_) => None,
+                BriefWait::Poll { .. } => None,
                 BriefWait::Observe {
                     answer, previous, ..
                 } => {
@@ -865,7 +1188,7 @@ impl Operation<'_> {
                 |(wall_ms, until, _)| wall_ms >= until,
             );
             let screen = (observed_limit.is_some() || now >= next_look || at_bound)
-                .then(|| host::capture(pane));
+                .then(|| terminal.capture());
             if answer_wait.is_some()
                 && let Some((kind, _)) = screen
                     .as_ref()
@@ -915,7 +1238,7 @@ impl Operation<'_> {
                         let send_at = wall_ms();
                         at_bound = send_at >= until;
                         if !at_bound {
-                            retry_brief_submit(pane, &mut presses, &mut submit_error);
+                            retry_brief_submit(terminal, identity, &mut presses, &mut submit_error);
                             next_press = send_at.saturating_add(gap_ms);
                         }
                     }
@@ -943,7 +1266,7 @@ impl Operation<'_> {
                     && retry_due
                     && self.now() < deadline.delivery
                 {
-                    retry_brief_submit(pane, &mut presses, &mut submit_error);
+                    retry_brief_submit(terminal, identity, &mut presses, &mut submit_error);
                 }
             }
             if at_bound {
@@ -992,17 +1315,41 @@ impl Operation<'_> {
     /// is three-valued; an adopted pane is recorded as
     /// `window-opened` under the recovered identity before the caller goes
     /// on.
-    pub fn recover_opening(&mut self, opening: &Opening) -> Result<Recovered> {
-        let server = match host::recorded_server(Path::new(&opening.socket), opening.server) {
+    pub fn recover_opening(&mut self, opening: &crate::intent::Opening) -> Result<Recovered> {
+        Ok(match self.recover_controller_opening(opening)? {
+            ControllerRecovered::Adopted {
+                pane,
+                identity,
+                registered,
+            } => Recovered::Adopted {
+                pane,
+                identity,
+                registered,
+            },
+            ControllerRecovered::Failed { note, cause } => Recovered::Failed { note, cause },
+            ControllerRecovered::Pending { note, cause } => Recovered::Pending { note, cause },
+            ControllerRecovered::Herdr { .. } => unreachable!("an item opens on tmux"),
+        })
+    }
+
+    pub(crate) fn recover_controller_opening(
+        &mut self,
+        opening: &Opening,
+    ) -> Result<ControllerRecovered> {
+        let tmux = match &opening.host {
+            TerminalHost::Tmux(tmux) => tmux,
+            TerminalHost::Herdr { herdr } => return self.recover_herdr_opening(opening, herdr),
+        };
+        let server = match host::recorded_server(Path::new(&tmux.socket), tmux.server) {
             Ok(server) => server,
             Err(e) => {
                 return match unanswering(
-                    opening.server,
-                    opening.server_process_start.as_deref(),
+                    tmux.server,
+                    tmux.server_process_start.as_deref(),
                     Some(&e),
                 ) {
-                    Observed::Gone { cause } => self.server_gone(opening, cause),
-                    Observed::Unobservable { cause } => Ok(Recovered::Pending {
+                    Observed::Gone { cause } => self.server_gone(tmux, cause),
+                    Observed::Unobservable { cause } => Ok(ControllerRecovered::Pending {
                         note: "pane-unobservable",
                         cause: Some(cause.to_owned()),
                     }),
@@ -1010,19 +1357,19 @@ impl Operation<'_> {
                 };
             }
         };
-        if server.pid as u64 != opening.server || server.start != opening.server_start {
-            return self.server_gone(opening, "server-replaced");
+        if server.pid as u64 != tmux.server || server.start != tmux.server_start {
+            return self.server_gone(tmux, "server-replaced");
         }
         let recovered = match receipt::read(&self.receipt_path(), &self.intent_id)? {
             receipt::Reading::Present(registered) => {
                 // A receipt naming another pane than the one this effect
                 // recorded is not this pane's own: held, never adopted.
-                if opening
+                if tmux
                     .pane
                     .as_deref()
                     .is_some_and(|recorded| recorded != registered.pane)
                 {
-                    return Ok(Recovered::Pending {
+                    return Ok(ControllerRecovered::Pending {
                         note: "receipt-invalid",
                         cause: Some("pane-mismatch".to_owned()),
                     });
@@ -1032,7 +1379,7 @@ impl Operation<'_> {
             receipt::Reading::Invalid { cause } => {
                 self.obligations
                     .discharge(Discharge::Receipt(ReceiptEnd::Invalid { cause }));
-                Recovered::Pending {
+                ControllerRecovered::Pending {
                     note: "receipt-invalid",
                     cause: Some(cause.to_owned()),
                 }
@@ -1043,9 +1390,9 @@ impl Operation<'_> {
                 // stands unregistered on a server that answers, and no pane
                 // is enumerated to find it, so that obligation
                 // stands until the operator's own close or the server's end.
-                let Some(pane_id) = &opening.pane else {
-                    let recovered = if opening.asked {
-                        Recovered::Pending {
+                let Some(pane_id) = &tmux.pane else {
+                    let recovered = if tmux.asked {
+                        ControllerRecovered::Pending {
                             note: "window-unread",
                             cause: Some("pane-unrecorded".to_owned()),
                         }
@@ -1059,13 +1406,13 @@ impl Operation<'_> {
                 // is not the effect's own until its receipt names it: past the
                 // bound the line never ran there, and the shell stands as it
                 // was.
-                if opening.adopted {
+                if tmux.adopted {
                     let recovered = if within_bound(
                         opening,
                         self.clock.wall(),
                         self.run.settings.verify.get()?,
                     ) {
-                        Recovered::Pending {
+                        ControllerRecovered::Pending {
                             note: "receipt-pending",
                             cause: None,
                         }
@@ -1079,14 +1426,14 @@ impl Operation<'_> {
                 }
                 let key = PaneRef {
                     pane: pane_id.clone(),
-                    server: opening.server,
-                    server_start: Some(opening.server_start),
+                    server: tmux.server,
+                    server_start: Some(tmux.server_start),
                 };
                 match host::pane_fields(&server, pane_id) {
                     Reading::Live(fields) => {
                         if within_bound(opening, self.clock.wall(), self.run.settings.verify.get()?)
                         {
-                            Recovered::Pending {
+                            ControllerRecovered::Pending {
                                 note: "receipt-pending",
                                 cause: None,
                             }
@@ -1119,7 +1466,7 @@ impl Operation<'_> {
                             .discharge(Discharge::Receipt(ReceiptEnd::Absent));
                         recovered_failed("nothing-registered", Some("pane-gone"), &self.obligations)
                     }
-                    Reading::Unreadable { cause } => Recovered::Pending {
+                    Reading::Unreadable { cause } => ControllerRecovered::Pending {
                         note: "pane-unobservable",
                         cause: Some(cause.to_owned()),
                     },
@@ -1147,7 +1494,7 @@ impl Operation<'_> {
         identity: Reading<Identity>,
         registered: &receipt::Receipt,
         server: &Server,
-    ) -> Result<Recovered> {
+    ) -> Result<ControllerRecovered> {
         let registered_pane = PaneRef {
             pane: registered.pane.clone(),
             server: server.pid as u64,
@@ -1176,7 +1523,7 @@ impl Operation<'_> {
                                 identity
                             }
                             ProcessReading::Unread { cause } => {
-                                return Ok(Recovered::Pending {
+                                return Ok(ControllerRecovered::Pending {
                                     note: "identity-unreadable",
                                     cause: Some(cause.to_owned()),
                                 });
@@ -1185,7 +1532,7 @@ impl Operation<'_> {
                             | ProcessReading::HarnessUp
                             | ProcessReading::ForegroundShell { .. }
                             | ProcessReading::ForegroundOther { .. } => {
-                                return Ok(Recovered::Pending {
+                                return Ok(ControllerRecovered::Pending {
                                     note: "identity-pending",
                                     cause: None,
                                 });
@@ -1195,7 +1542,7 @@ impl Operation<'_> {
                         identity
                     };
                     self.add(Obligation::Process(identity.clone()))?;
-                    Recovered::Adopted {
+                    ControllerRecovered::Adopted {
                         pane: fields.pane,
                         identity,
                         registered: json!({
@@ -1216,7 +1563,7 @@ impl Operation<'_> {
                     self.add(Obligation::Pid {
                         pid: registered.pid,
                     })?;
-                    Recovered::Pending {
+                    ControllerRecovered::Pending {
                         note: "pane-gone",
                         cause: Some("pid-live".to_owned()),
                     }
@@ -1225,7 +1572,7 @@ impl Operation<'_> {
                     self.add(Obligation::Pid {
                         pid: registered.pid,
                     })?;
-                    Recovered::Pending {
+                    ControllerRecovered::Pending {
                         note: "pane-unobservable",
                         cause: Some(cause.to_owned()),
                     }
@@ -1235,7 +1582,7 @@ impl Operation<'_> {
                 Reading::Live(host::PaneState::Running(_))
                     if self.op == crate::intent::EffectOp::RequestTransfer =>
                 {
-                    Recovered::Pending {
+                    ControllerRecovered::Pending {
                         note: "harness-exited",
                         cause: Some("pane-foreground-changed".to_owned()),
                     }
@@ -1263,12 +1610,12 @@ impl Operation<'_> {
                     })?;
                     recovered_failed("harness-exited", Some("pane-gone"), &self.obligations)
                 }
-                Reading::Unreadable { cause } => Recovered::Pending {
+                Reading::Unreadable { cause } => ControllerRecovered::Pending {
                     note: "harness-exited",
                     cause: Some(cause.to_owned()),
                 },
             },
-            Reading::Unreadable { cause } => Recovered::Pending {
+            Reading::Unreadable { cause } => ControllerRecovered::Pending {
                 note: "identity-unreadable",
                 cause: Some(cause.to_owned()),
             },
@@ -1279,7 +1626,11 @@ impl Operation<'_> {
     /// the receipt is read first, and a pid it names is read
     /// through the one identity reader; then what the set
     /// names on the server is discharged by that read.
-    fn server_gone(&mut self, opening: &Opening, cause: &'static str) -> Result<Recovered> {
+    fn server_gone(
+        &mut self,
+        tmux: &crate::intent::TmuxOpening,
+        cause: &'static str,
+    ) -> Result<ControllerRecovered> {
         let role = self.principal_role();
         read_receipt_on_gone_server(
             &self.receipt_path(),
@@ -1294,8 +1645,8 @@ impl Operation<'_> {
                 end: PaneEnd::Gone,
             }),
             None => self.obligations.discharge(Discharge::Window {
-                server: opening.server,
-                server_start: opening.server_start,
+                server: tmux.server,
+                server_start: tmux.server_start,
             }),
         }
         let recovered = recovered_failed("nothing-opened", Some(cause), &self.obligations);
@@ -1369,7 +1720,7 @@ mod tests {
             let holds = |state: &State| matches!(state, State::Asking { .. });
             let polled = operation
                 .await_held(
-                    &pane,
+                    &Runner::Tmux(pane.clone()),
                     Harness::Claude,
                     &owns,
                     None,
@@ -1648,11 +1999,11 @@ mod tests {
             copilot_model_list_unavailable: None,
         };
         let pane = operation
-            .open_window(server, "t", "wrapped", &command, &opening)
+            .open_controller_window(server, "t", "wrapped", &command, &opening)
             .unwrap()
             .ok()
             .expect("the wrapper's window opened");
-        let Some(Phase::Opening { opening }) = operation.phase.clone() else {
+        let Some(Phase::Opening { opening }) = operation.controller_phase().cloned() else {
             panic!("the intent is still opening");
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1665,7 +2016,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no pane receipt");
             std::thread::sleep(POLL);
         };
-        let waiting = operation.recover_opening(&opening).unwrap();
+        let waiting = operation.recover_controller_opening(&opening).unwrap();
         host::send_line(&pane, "ready").unwrap();
         let harness = loop {
             let rows = process::table().unwrap();
@@ -1679,11 +2030,11 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no wrapper child");
             std::thread::sleep(POLL);
         };
-        let Recovered::Adopted {
+        let ControllerRecovered::Adopted {
             identity,
             registered: evidence,
             ..
-        } = operation.recover_opening(&opening).unwrap()
+        } = operation.recover_controller_opening(&opening).unwrap()
         else {
             panic!("the foreground harness was not adopted");
         };
@@ -1696,7 +2047,7 @@ mod tests {
         assert_eq!(evidence["pid"], registered.pid);
         assert!(matches!(
             waiting,
-            Recovered::Pending {
+            ControllerRecovered::Pending {
                 note: "identity-pending",
                 ..
             }
@@ -1776,7 +2127,14 @@ mod tests {
                 .collect();
             std::fs::write(&file, rows).unwrap();
             let answer = operation
-                .await_delivered_turn(Harness::Claude, &fields.pane, &file, cursor, "brief", None)
+                .await_delivered_turn(
+                    Harness::Claude,
+                    (&Runner::Tmux(fields.pane.clone()), None),
+                    &file,
+                    cursor,
+                    "brief",
+                    None,
+                )
                 .unwrap();
             if recorded {
                 assert!(
@@ -1794,7 +2152,7 @@ mod tests {
         let answer = operation
             .await_delivered_turn(
                 Harness::Claude,
-                &fields.pane,
+                (&Runner::Tmux(fields.pane.clone()), None),
                 &file,
                 0,
                 "brief",

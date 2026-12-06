@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::effect::{self, Run, Settings};
-use super::transition::{OutcomeRecorded, Report, Request, admit, apply_at};
+use super::transition::{OutcomeRecorded, Report, Request, TransferReach, admit, apply_at};
 use crate::clock::Clock;
 use crate::effects::job::{self, JobStarted, NoticeUnmarked};
 use crate::effects::{Reading, UNCONFIRMED_EXIT, read_intent};
@@ -68,8 +68,8 @@ pub enum Effected {
 }
 
 /// What a controller request answers: its committed report, the live
-/// effect's progress, and the owed notices of closed intents sent before
-/// it whose mark the store refused.
+/// effect's progress, and any older notices whose send succeeded but whose
+/// mark the store refused.
 #[derive(Debug, Serialize)]
 pub struct Answered {
     pub persisted: Report,
@@ -126,15 +126,17 @@ fn persisted(intent: &str, error: Error) -> Error {
 /// Judge, admit and commit `request`, then run, hand off or reconcile the
 /// live effect its intent names.
 pub fn request(run: &Run, request: &Request) -> Result<Answered> {
-    judge_settings(run.settings, &run.engine.close_grace, request)?;
-    admit(request, run.settings.controller)?;
-    let live = matches!(
+    let admit_fresh = || {
+        judge_settings(run.settings, &run.engine.close_grace, request)?;
+        admit(request, run.settings.controller)
+    };
+    if !matches!(request, Request::RequestTransfer(_)) {
+        admit_fresh()?;
+    }
+    let mut notices_unmarked = if matches!(
         request,
-        Request::RequestTransfer(_) | Request::StartController(_) | Request::StopController(_)
-    );
-    // The continuation a crash between an earlier outcome's write and its
-    // send left behind, run before this request's own transition.
-    let notices_unmarked = if live {
+        Request::StartController(_) | Request::StopController(_)
+    ) {
         job::send_owed_notices(&run.engine)?
     } else {
         Vec::new()
@@ -144,7 +146,22 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
         request,
         run.engine.env,
         run.engine.locking,
-        run.engine.reach.socket.as_deref(),
+        |current| {
+            admit_fresh()?;
+            if let Request::RequestTransfer(r) = request
+                && r.recovery
+                    .as_ref()
+                    .is_some_and(|recovery| recovery.prepared.is_some())
+            {
+                return Err(Error::refused("model-handoff-requires-orch", &[]));
+            }
+            TransferReach::resolve(
+                run.settings.engine.launch_host.get()?,
+                run.engine.reach.socket.clone(),
+                current,
+                run.engine.settings,
+            )
+        },
     )?;
     let standing = match &persisted_report {
         Report::RequestTransfer(t) => Some(&t.effect),
@@ -160,6 +177,10 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
                 | Effect::Persisted { intent }
                 | Effect::Supersedes { intent } => intent.id.clone(),
             };
+            if matches!(request, Request::RequestTransfer(_)) {
+                notices_unmarked =
+                    job::send_owed_notices(&run.engine).map_err(|error| persisted(&id, error))?;
+            }
             Some(live_effect(run, request, effect).map_err(|e| persisted(&id, e))?)
         }
     };

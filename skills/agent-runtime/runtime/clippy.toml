@@ -14,14 +14,21 @@
 disallowed-methods = [
     # tmux: a window, a pane, a server
     { path = "agent_runtime::host::kill_pane", reason = "a pane is closed only through the operation handle's token or the session command's own stop" },
+    { path = "agent_runtime::host::tmux::close_dead_pane", reason = "a dead predecessor pane is closed only through the operation handle's token" },
     { path = "agent_runtime::host::kill_window", reason = "a window is closed only through the operation handle's token or the session command's own stop" },
     { path = "agent_runtime::host::kill_server", reason = "no effect ends a tmux server" },
-    { path = "agent_runtime::host::new_session", reason = "a tmux session is made only by the engine run's fleet server, on the socket the controller record names" },
+    { path = "agent_runtime::host::new_session", reason = "a tmux session is made only by the engine fleet server, with no bootstrap on redirected reach" },
+    { path = "agent_runtime::effects::Run::live_fleet_server", reason = "only the launch operation may create a session on an exact live server" },
+    { path = "agent_runtime::effects::Run::restart_fleet_server", reason = "only a manual restart may reauthorize an ended lane's controller socket" },
     { path = "agent_runtime::host::keep_on_exit", reason = "a pane is kept past its process only through the operation handle's token" },
     { path = "agent_runtime::host::new_window", reason = "a window is opened only through the operation handle, its acquisition written first, or the session command's own launch" },
+    { path = "agent_runtime::host::tmux::new_window_exact", reason = "a mixed transfer opens a window only through its operation handle" },
     { path = "agent_runtime::host::send_line", reason = "a pane is typed into only through the operation handle's token or the session command's own delivery" },
     { path = "agent_runtime::host::send_key", reason = "a key is sent only through the operation handle's token or the session command's own delivery" },
     { path = "agent_runtime::effects::close_idle_shell", reason = "the session's idle shell is closed only by the controller's publication, once its runner is published and its pane kept" },
+    { path = "agent_runtime::host::HerdrCore::run_controller_guarded", reason = "a controller terminal is opened only through its journalled operation" },
+    { path = "agent_runtime::host::HerdrTerminal::send_attempt", reason = "the opening operation owns its one guarded delivery" },
+    { path = "agent_runtime::host::HerdrTerminal::enter_attempt", reason = "only the opening operation advances its own guarded input" },
     # processes
     { path = "agent_runtime::process::stop_tree", reason = "a process is signalled only through the operation handle's token, `signalled` written first, or the session command's exact stop" },
     { path = "agent_runtime::process::stop_identities", reason = "a process is signalled only through the operation handle's token, `signalled` written first, or the session command's exact stop" },
@@ -42,4 +49,5 @@ disallowed-methods = [
     # adoption's one write and the record module's own writers
     { path = "agent_runtime::record::store", reason = "the fleet record is written only through the journal's `commit` and the adoption's one write" },
     { path = "agent_runtime::journal::commit", reason = "a journal transition is committed only by the journal's own writes or a caller's one store write" },
+    { path = "agent_runtime::journal::commit_with_handoff", reason = "a journal transition is committed only by the caller's one store write" },
 ]

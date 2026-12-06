@@ -2484,6 +2484,7 @@ pub(crate) const HELD_TRIAGE_VERDICT: &str = "held";
 pub struct FleetState {
     pub lanes: Vec<Lane>,
     pub overseer: Option<Overseer>,
+    pub lane_tmux_servers: Vec<agent_runtime::intent::TmuxEndpoint>,
     pub fleet_log: Vec<Value>,
     pub triaged: Vec<Value>,
     pub alert_verdicts: Vec<Value>,
@@ -2492,6 +2493,54 @@ pub struct FleetState {
 }
 
 impl FleetState {
+    /// The sockets the lanes of this state, read from the fleet record at
+    /// `path`, are searched on. A lane's saved reach that does not decode
+    /// refuses the whole set: a server searched without it may be the wrong
+    /// one.
+    pub fn tmux_sockets(
+        &self,
+        path: &Path,
+        watch: Option<PathBuf>,
+    ) -> Result<agent_runtime::effects::FleetSockets<'_>> {
+        let mut saved = Vec::new();
+        for lane in &self.lanes {
+            saved.extend(crate::ops::lane::saved_tmux_reach(path, lane)?);
+        }
+        Ok(agent_runtime::effects::fleet_sockets(
+            &self.lane_tmux_servers,
+            self.overseer
+                .as_ref()
+                .and_then(agent_runtime::effects::overseer_socket),
+            watch,
+        )
+        .with_saved(saved))
+    }
+
+    pub(crate) fn lane_tmux_server(
+        &self,
+        path: &Path,
+        lane: &Lane,
+        watch: Option<PathBuf>,
+    ) -> Result<agent_runtime::host::Server> {
+        use agent_runtime::effects::Observed;
+        let unrecorded =
+            || agent_runtime::Error::refused("server-socket-unrecorded", &[("item", &lane.item)]);
+        let Some((pid, start)) = lane
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.server.map(|pid| (pid, launch.server_start)))
+        else {
+            return Err(unrecorded().into());
+        };
+        let sockets = self.tmux_sockets(path, watch)?;
+        match sockets.server(pid, start)? {
+            Observed::Present(server) => Ok(server),
+            Observed::Gone { cause } | Observed::Unobservable { cause } => {
+                Err(agent_runtime::Error::refused(cause, &[("item", &lane.item)]).into())
+            }
+        }
+    }
+
     /// The issues waiting on an owner ask, which the watch skips in Triage.
     pub fn held_triage_issues(&self) -> std::collections::BTreeSet<&str> {
         self.triaged
@@ -2518,9 +2567,11 @@ impl FleetState {
         doc: &Document,
         intents: impl FnOnce() -> Result<Vec<Intent>>,
     ) -> Result<Self> {
+        let overseer = field(path, doc, "controller")?;
         Ok(FleetState {
             lanes: fleet_lanes(path, doc)?,
-            overseer: field(path, doc, "controller")?,
+            lane_tmux_servers: agent_runtime::effects::lane_tmux_servers(path, doc)?,
+            overseer,
             fleet_log: field(path, doc, "fleet_log")?.unwrap_or_default(),
             triaged: field(path, doc, "triaged")?.unwrap_or_default(),
             alert_verdicts: alert_verdicts(doc).to_vec(),
@@ -2811,13 +2862,15 @@ pub fn inspect_start(
             && generation.is_some();
         (current || previous)
             && intent.phase.as_ref().and_then(|phase| match phase {
-                Phase::Opening { opening } => opening
-                    .pane
-                    .as_deref()
-                    .map(|pane| (opening.server, opening.socket.as_str(), pane)),
+                Phase::Opening { opening } => opening.tmux().and_then(|tmux| {
+                    tmux.pane
+                        .as_deref()
+                        .map(|pane| (tmux.server, tmux.socket.as_str(), pane))
+                }),
                 _ => phase
                     .opened()
-                    .map(|opened| (opened.server, opened.socket.as_str(), opened.pane.as_str())),
+                    .and_then(|opened| opened.tmux())
+                    .map(|tmux| (tmux.server, tmux.socket.as_str(), tmux.pane.as_str())),
             }) == Some((server, socket, pane))
     })?;
     let start = intents.last().map(|intent| {

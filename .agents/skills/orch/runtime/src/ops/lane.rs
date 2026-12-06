@@ -41,8 +41,8 @@ use crate::state::{
     ModelClass, Reservation, Selection, TerminalVerdict,
 };
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime};
-use agent_runtime::intent::Intent;
 use agent_runtime::intent::{EffectOp, Phase, PrincipalKeys, Role};
+use agent_runtime::intent::{Intent, LaunchIdentity, TmuxOpened};
 use agent_runtime::journal::{self, Env, RecordOutcome, intents};
 use agent_runtime::journal::{new_intent, push_intent};
 
@@ -1729,6 +1729,15 @@ pub(super) fn launch_lane(
             admission: read_admission(),
         })));
     }
+    let tmux_route = if kind == "local" {
+        let log = doc
+            .get("fleet_log")
+            .and_then(Value::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        Some(tmux_launch_route(path, record, &intents, log)?)
+    } else {
+        None
+    };
     // The account boundary: the one thing this op refuses of the account is
     // the one the
     // wall spent, compared the way the claim store compares accounts.
@@ -1983,6 +1992,8 @@ pub(super) fn launch_lane(
                 record::set(lane, "obligation", obligation.clone());
             }
             if relaunch.is_none() {
+                record::delete(lane, TMUX_REACH);
+                record::delete(lane, LEGACY_TMUX_REACH);
                 record::set(lane, "tier", tier.tier);
                 record::set(lane, "tier_inputs", tier.inputs());
                 record::set(lane, state::PHASE_SINCE, at.as_str());
@@ -1991,6 +2002,12 @@ pub(super) fn launch_lane(
                 }
             } else if let Some(since) = legacy_start {
                 record::set(lane, state::PHASE_SINCE, since);
+            }
+            if let Some(route) = &tmux_route
+                && !matches!(route, TmuxLaunchRoute::Fresh)
+                && lane.get(TMUX_REACH).is_none_or(Value::is_null)
+            {
+                record::set(lane, LEGACY_TMUX_REACH, serde_json::to_value(route)?);
             }
             record::set(lane, "launch", Value::Null);
             record::delete(lane, "session_rows_at_launch");
@@ -2054,6 +2071,13 @@ pub(super) fn launch_lane(
         ..LaneMembers::default()
     }
     .write(&mut intent.extra)?;
+    if let Some(route) = tmux_route {
+        record::set(
+            &mut intent.extra,
+            TMUX_LAUNCH_ROUTE,
+            serde_json::to_value(route)?,
+        );
+    }
     if let Some(root) = kept {
         record::set(&mut intent.extra, KEPT_ROOT, root);
     }
@@ -2063,6 +2087,131 @@ pub(super) fn launch_lane(
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+const TMUX_REACH: &str = "tmux_reach";
+const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
+pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
+
+/// The exact endpoint a live lane's confirmed launch saved: the one reading
+/// of `tmux_reach`. A `done` row names none; a value that does not decode
+/// refuses `record-shape` with the fleet record's `path`, never reads as
+/// absent.
+pub(crate) fn saved_tmux_reach(
+    path: &Path,
+    lane: &Lane,
+) -> Result<Option<agent_runtime::intent::TmuxEndpoint>> {
+    if lane.status == LaneStatus::Done {
+        return Ok(None);
+    }
+    Ok(record::field(path, &lane.extra, TMUX_REACH)?)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", tag = "kind")]
+pub(crate) enum TmuxLaunchRoute {
+    Fresh,
+    Recorded { server: agent_runtime::host::Server },
+    Legacy { pid: u64, start: Option<u64> },
+    Unread,
+}
+
+/// Classify before replacing the current launch. Only a confirmed attempt
+/// establishes reach, and only within the same item's phase.
+pub(crate) fn tmux_launch_route(
+    path: &Path,
+    lane: Option<&Lane>,
+    intents: &[Intent],
+    fleet_log: &[Value],
+) -> Result<TmuxLaunchRoute> {
+    let Some(lane) = lane.filter(|lane| lane.status != LaneStatus::Done) else {
+        return Ok(TmuxLaunchRoute::Fresh);
+    };
+    if let Some(endpoint) = saved_tmux_reach(path, lane)? {
+        return Ok(TmuxLaunchRoute::Recorded {
+            server: endpoint.server()?,
+        });
+    }
+    if let Some(route) = record::field(path, &lane.extra, LEGACY_TMUX_REACH)? {
+        return Ok(route);
+    }
+    // A provider's or the Claude cloud's session ran in no tmux pane here,
+    // so its confirmed launch names no server to reach.
+    if lane.mail_host().is_some() || lane.session_channel() {
+        return Ok(TmuxLaunchRoute::Fresh);
+    }
+    // A written fresh route binds this attempt to its phase, even if a
+    // previous phase finished in the same second.
+    if lane.running_at.is_none()
+        && let Some(attempt) = lane.launch_attempt()
+        && let Some(intent) = intents.iter().find(|intent| intent.id == attempt)
+        && matches!(
+            record::field(path, &intent.extra, TMUX_LAUNCH_ROUTE)?,
+            Some(TmuxLaunchRoute::Fresh)
+        )
+    {
+        return Ok(TmuxLaunchRoute::Fresh);
+    }
+    let current = lane.running_at.as_ref().and(lane.launch.as_ref());
+    let phase = super::cycle::phase_window(lane, fleet_log);
+    let confirmed = intents.iter().rev().find(|intent| {
+        intent.op == EffectOp::LaunchSession
+            && intent.target == lane.item
+            && intent.outcome == Outcome::Confirmed
+            && clock::epoch_secs(&intent.created_at).is_some_and(|at| {
+                phase.map_or_else(
+                    || {
+                        lane.launched_at
+                            .as_deref()
+                            .and_then(clock::epoch_secs)
+                            .is_some_and(|start| at >= start)
+                    },
+                    |phase| phase.contains(at),
+                )
+            })
+    });
+    let opened = confirmed
+        .and_then(|intent| intent.phase.as_ref()?.opened())
+        .filter(|opened| opened.hosted_mail_root.is_none())
+        .and_then(|opened| opened.tmux());
+    if let Some(opened) =
+        opened.filter(|opened| current.is_none_or(|launch| launch_names_opening(launch, opened)))
+        && let Some(server) = server_in_receipt(opened)
+    {
+        return Ok(TmuxLaunchRoute::Recorded { server });
+    }
+    if let Some(launch) = current
+        && let Some(pid) = launch.server
+    {
+        return Ok(TmuxLaunchRoute::Legacy {
+            pid,
+            start: launch.server_start,
+        });
+    }
+    Ok(if lane.running_at.is_some() || confirmed.is_some() {
+        TmuxLaunchRoute::Unread
+    } else {
+        TmuxLaunchRoute::Fresh
+    })
+}
+
+fn launch_names_opening(launch: &LaunchIdentity, opened: &TmuxOpened) -> bool {
+    launch.server == Some(opened.server)
+        && launch
+            .server_start
+            .is_none_or(|start| start == opened.server_start)
+        && launch.pane.as_deref() == Some(opened.pane.as_str())
+}
+
+fn server_in_receipt(opened: &TmuxOpened) -> Option<agent_runtime::host::Server> {
+    if opened.socket.is_empty() {
+        return None;
+    }
+    Some(agent_runtime::host::Server {
+        socket: PathBuf::from(&opened.socket),
+        pid: u32::try_from(opened.server).ok()?,
+        start: opened.server_start,
+    })
 }
 
 /// The launch intent's member naming the root a relaunch's failure gives
@@ -3329,8 +3478,8 @@ pub(super) fn record_launch_outcome(
             if let Some(session) = &members.tmux_session {
                 record_tmux_session(path, doc, session)?;
             }
-            let hosted_root =
-                members.mail_root.is_some() && lane_at(path, doc, index)?.mail_host().is_some();
+            let local = lane_at(path, doc, index)?.mail_host().is_none();
+            let hosted_root = members.mail_root.is_some() && !local;
             let lane = lane_doc_mut(path, doc, index)?;
             // The whole selection, null where the request named none: the
             // session that runs is this request's, so no account, model or
@@ -3384,6 +3533,19 @@ pub(super) fn record_launch_outcome(
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
             record::set(lane, "launch", serde_json::to_value(&r.launch)?);
+            if local
+                && let Some(launch) = &r.launch
+                && let Some(opened) = intent
+                    .phase
+                    .as_ref()
+                    .and_then(Phase::opened)
+                    .and_then(|opened| opened.tmux())
+                && launch_names_opening(launch, opened)
+                && let Some(server) = server_in_receipt(opened)
+            {
+                record::set(lane, TMUX_REACH, serde_json::to_value(server)?);
+                record::delete(lane, LEGACY_TMUX_REACH);
+            }
             if let Some(position) = members.session_rows_at_launch {
                 record::set(lane, "session_rows_at_launch", position);
             } else {
@@ -5322,21 +5484,25 @@ mod tests {
         fs::write(&path, fleet_fixture()).unwrap();
         let id = intend(&path, &transfer(expected()));
         let opened = agent_runtime::intent::OpenedPane {
-            pane: "%12".into(),
-            server: 41020,
-            server_start: 1_769_590_000,
-            server_process_start: Some("ticks:7".into()),
-            socket: "/tmp/tmux-1000/default".into(),
-            since_ms: 1,
-            session_rows_at_launch: None,
-            brief: Some("/h/handoff.md".into()),
-            session_id: Some("0f6e".into()),
-            baseline: Vec::new(),
+            host: agent_runtime::intent::TerminalHost::Tmux(agent_runtime::intent::TmuxOpened {
+                pane: "%12".into(),
+                server: 41020,
+                server_start: 1_769_590_000,
+                server_process_start: Some("ticks:7".into()),
+                socket: "/tmp/tmux-1000/default".into(),
+                idle_shell: None,
+            }),
+            meta: agent_runtime::intent::OpeningMeta {
+                since_ms: 1,
+                session_rows_at_launch: None,
+                brief: Some("/h/handoff.md".into()),
+                session_id: Some("0f6e".into()),
+                baseline: Vec::new(),
+                home: None,
+                home_implicit: false,
+                hosted_mail_root: None,
+            },
             identity: None,
-            home: None,
-            home_implicit: false,
-            idle_shell: None,
-            hosted_mail_root: None,
         };
         let session = agent_runtime::intent::BoundSession {
             session_id: "0f6e".into(),

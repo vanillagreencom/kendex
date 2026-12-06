@@ -3842,12 +3842,13 @@ fn confirmed_session<'a>(
             && intent.reconciled.is_none()
     })?;
     let opened = intent.phase.as_ref()?.opened()?;
+    let tmux = opened.tmux()?;
     let identity = opened.identity.as_ref()?;
-    (opened.pane == pane
-        && launch.server == Some(opened.server)
+    (tmux.pane == pane
+        && launch.server == Some(tmux.server)
         && launch
             .server_start
-            .is_none_or(|start| start == opened.server_start)
+            .is_none_or(|start| start == tmux.server_start)
         && launch.pid == Some(u64::from(identity.pid))
         && launch.start.as_deref() == Some(identity.start.as_str()))
     .then_some(opened)

@@ -552,28 +552,47 @@ fn target_of(
 
 type RootReads<'a> = BTreeMap<&'a str, std::result::Result<Cow<'a, Lane>, String>>;
 
+#[derive(Clone)]
+struct LaneSocket {
+    path: PathBuf,
+    start: Option<u64>,
+}
+
+impl LaneSocket {
+    fn bind(&self, mut target: Target) -> Target {
+        if let WakeTarget::Tmux { server_start, .. } = &mut target.key {
+            *server_start = server_start.or(self.start);
+        }
+        target
+    }
+}
+
 fn wake_target<'a>(
     scripts: &Path,
     lane: &'a Lane,
     intents: &[Intent],
     rows_root: RowsRoot,
-    socket: &Path,
+    socket: &LaneSocket,
     caps: Option<Capabilities>,
     roots: &mut RootReads<'a>,
 ) -> Option<Target> {
     if rows_root == RowsRoot::Recorded {
-        if let Some(target) = lane_target(lane, socket) {
-            return Some(target);
+        if let Some(target) = lane_target(lane, &socket.path) {
+            return Some(socket.bind(target));
         }
         if !hosted::needs_mail_root(lane) {
-            return hosted_target(lane, caps?, socket);
+            return hosted_target(lane, caps?, &socket.path).map(|target| socket.bind(target));
         }
     }
     let caps = caps?;
     let rooted = roots
         .entry(&lane.item)
         .or_insert_with(|| hosted::with_session_root(scripts, lane, intents, caps));
-    let mut target = hosted_target(rooted.as_deref().unwrap_or(lane), caps, socket)?;
+    let mut target = socket.bind(hosted_target(
+        rooted.as_deref().unwrap_or(lane),
+        caps,
+        &socket.path,
+    )?);
     if let Err(cause) = rooted
         && target.prompt_rows.is_some()
     {
@@ -921,17 +940,18 @@ pub fn press_key(settings: &Settings, fleet_path: &Path, item: &str, key: &str) 
         settings: settings.clone(),
         clock: Box::new(agent_runtime::clock::SystemClock),
     };
-    let socket = wake.socket(&fleet)?;
+    let socket = wake.lane_socket(&fleet, lane)?;
     let host_name = hosted::host_of(lane);
     let target = if host_name == crate::provider::LOCAL {
-        lane_target(lane, &socket)
+        lane_target(lane, &socket.path)
     } else {
         let scripts = super::overseer::scripts_dir(&settings.roots.project);
         let caps = hosted::capabilities(&scripts, host_name).map_err(|cause| {
             unreachable(&[("item", item), ("host", host_name), ("cause", &cause)])
         })?;
-        hosted_target(lane, caps, &socket)
-    };
+        hosted_target(lane, caps, &socket.path)
+    }
+    .map(|target| socket.bind(target));
     let target = match target {
         Some(Target {
             route: Route::Send { .. },
@@ -1066,6 +1086,26 @@ impl Wake {
         })
     }
 
+    fn lane_socket(&self, fleet: &FleetState, lane: &Lane) -> Result<LaneSocket> {
+        if fleet.lane_tmux_servers.is_empty()
+            && crate::ops::lane::saved_tmux_reach(&self.fleet, lane)?.is_none()
+        {
+            return Ok(LaneSocket {
+                path: self.socket(fleet)?,
+                start: None,
+            });
+        }
+        let server = fleet.lane_tmux_server(
+            &self.fleet,
+            lane,
+            crate::effects::fleet_reach(&self.settings)?.socket,
+        )?;
+        Ok(LaneSocket {
+            path: server.socket,
+            start: Some(server.start),
+        })
+    }
+
     fn controller_target(&self, fleet: &FleetState) -> Result<Option<Target>> {
         let Some(overseer) = fleet.overseer.as_ref().filter(|overseer| {
             overseer.extra.get("off").is_none_or(Value::is_null)
@@ -1118,16 +1158,23 @@ impl Wake {
         let Some(fleet) = load_fleet(&self.fleet)? else {
             return Ok(produced);
         };
-        let needs_lane_socket = !pending.is_empty()
-            || unread
-                .iter()
-                .chain(&resumes)
-                .any(|(name, _)| name != OVERSEER_TARGET);
-        let socket = needs_lane_socket.then(|| self.socket(&fleet)).transpose()?;
-        let lane_socket = || {
-            socket
-                .as_deref()
-                .expect("lane requests resolve their socket")
+        let mut sockets = BTreeMap::new();
+        let mut lane_socket = |lane: &Lane, produced: &mut Produced| {
+            let launch = lane.launch.as_ref();
+            let identity = (
+                launch.and_then(|launch| launch.server),
+                launch.and_then(|launch| launch.server_start),
+            );
+            match sockets
+                .entry(identity)
+                .or_insert_with(|| self.lane_socket(&fleet, lane).map_err(|e| e.key()))
+            {
+                Ok(socket) => Some(socket.clone()),
+                Err(cause) => {
+                    super::lanes::fail(produced, format!("lane-wake {}: cause={cause}", lane.item));
+                    None
+                }
+            }
         };
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
         // Each host's line is shared by new sends and open receipt reads
@@ -1142,19 +1189,31 @@ impl Wake {
         // already covered by the continuation.
         for (key, mark, resume) in pending {
             let item = &resume.lane;
-            let Some(lane) = fleet.lanes.iter().find(|lane| {
-                lane.item == *item
-                    && lane.status == LaneStatus::Running
-                    && lane.launch.as_ref().is_some_and(|launch| {
-                        mark.target
-                            .tmux(launch.pane.as_deref(), launch.server, launch.server_start)
-                    })
-            }) else {
+            let Some(lane) = fleet
+                .lanes
+                .iter()
+                .find(|lane| lane.item == *item && lane.status == LaneStatus::Running)
+            else {
                 if RetiredReceipt::from_key(&key).is_some() {
                     self.write(&mut record, &key, None)?;
                 }
                 continue;
             };
+            let Some(socket) = lane_socket(lane, &mut produced) else {
+                continue;
+            };
+            if !lane.launch.as_ref().is_some_and(|launch| {
+                mark.target.tmux(
+                    launch.pane.as_deref(),
+                    launch.server,
+                    launch.server_start.or(socket.start),
+                )
+            }) {
+                if RetiredReceipt::from_key(&key).is_some() {
+                    self.write(&mut record, &key, None)?;
+                }
+                continue;
+            }
             let rows_root = resume.rows_root(lane);
             if rows_root != RowsRoot::Confirmed {
                 continue;
@@ -1179,7 +1238,7 @@ impl Wake {
                     lane,
                     &fleet.intents,
                     rows_root,
-                    lane_socket(),
+                    &socket,
                     caps,
                     &mut roots,
                 )?;
@@ -1225,14 +1284,8 @@ impl Wake {
                         })
                     });
                 if !ordinary_pending
-                    && self.restack(
-                        lane,
-                        &resume,
-                        lane_socket(),
-                        tick,
-                        &mut record,
-                        &mut produced,
-                    )?
+                    && let Some(socket) = lane_socket(lane, &mut produced)
+                    && self.restack(lane, &resume, &socket, tick, &mut record, &mut produced)?
                 {
                     provider_resumes.insert(item.to_owned());
                 }
@@ -1288,6 +1341,9 @@ impl Wake {
             let marked = record.get(&lane.item);
             if let Some(mark) = marked.filter(|m| m.resume.as_deref() == Some(row.as_str())) {
                 if mark.outcome.is_none() {
+                    let Some(socket) = lane_socket(lane, &mut produced) else {
+                        continue;
+                    };
                     let mark = mark.clone();
                     let caps = host_line(&mut lines, &scripts, lane);
                     let target = wake_target(
@@ -1295,7 +1351,7 @@ impl Wake {
                         lane,
                         &fleet.intents,
                         resume.rows_root(lane),
-                        lane_socket(),
+                        &socket,
                         caps,
                         &mut roots,
                     );
@@ -1325,12 +1381,15 @@ impl Wake {
             {
                 target
             } else {
+                let Some(socket) = lane_socket(lane, &mut produced) else {
+                    continue;
+                };
                 let Some(target) = wake_target(
                     &scripts,
                     lane,
                     &fleet.intents,
                     rows_root,
-                    lane_socket(),
+                    &socket,
                     caps,
                     &mut roots,
                 ) else {
@@ -1405,6 +1464,9 @@ impl Wake {
                 let Some(lane) = fleet.lanes.iter().find(|l| l.item == name) else {
                     continue;
                 };
+                let Some(socket) = lane_socket(lane, &mut produced) else {
+                    continue;
+                };
                 let caps = (!marked(&record, lane, &state)
                     || record.get(&lane.item).is_some_and(hosted_open))
                 .then(|| host_line(&mut lines, &scripts, lane))
@@ -1414,7 +1476,7 @@ impl Wake {
                     lane,
                     &fleet.intents,
                     RowsRoot::Recorded,
-                    lane_socket(),
+                    &socket,
                     caps,
                     &mut roots,
                 );
@@ -1453,12 +1515,13 @@ impl Wake {
         &self,
         lane: &Lane,
         resume: &Resume,
-        socket: &Path,
+        socket: &LaneSocket,
         tick: &Tick,
         record: &mut WakeRecord,
         produced: &mut Produced,
     ) -> Result<bool> {
-        let Some(mut target) = lane_target(lane, socket) else {
+        let Some(mut target) = lane_target(lane, &socket.path).map(|target| socket.bind(target))
+        else {
             return Ok(false);
         };
         if let Some(mark) = record
@@ -2051,7 +2114,13 @@ impl Wake {
             }
             Route::Send { lane, .. } => {
                 match (
-                    super::lanes::judge(&self.settings, lane, target.socket.as_deref(), None),
+                    super::lanes::judge(
+                        &self.settings,
+                        &self.fleet,
+                        lane,
+                        target.socket.as_deref(),
+                        None,
+                    ),
                     provider_stop,
                 ) {
                     (LaneState::Idle { .. }, _) => Read::Idle { turns: 0 },

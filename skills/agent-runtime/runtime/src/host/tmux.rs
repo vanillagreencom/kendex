@@ -277,6 +277,10 @@ fn tmux(client: &Client, socket: &Path, operation: &'static str, args: &[&str]) 
     let mut full: Vec<&str> = vec!["-S", &socket];
     full.extend_from_slice(args);
     let output = run(client, operation, &full, None)?;
+    tmux_answer(client, operation, &output)
+}
+
+fn tmux_answer(client: &Client, operation: &'static str, output: &Output) -> Result<String> {
     if output.status.code().is_none() {
         return Err(Error::External {
             program: "tmux",
@@ -285,9 +289,9 @@ fn tmux(client: &Client, socket: &Path, operation: &'static str, args: &[&str]) 
         });
     }
     if !output.status.success() {
-        return Err(refused(client, operation, &stderr_text(&output)));
+        return Err(refused(client, operation, &stderr_text(output)));
     }
-    Ok(stdout_text(&output))
+    Ok(stdout_text(output))
 }
 
 /// The socket tmux derives for this user when nothing names one, under
@@ -302,7 +306,7 @@ pub fn default_socket() -> Result<PathBuf> {
 /// This user's uid, as tmux names it: `$UID` where it is a number, else
 /// `id -u`'s own answer; an `id` that fails, gives no answer or prints no
 /// number refuses `uid-unread`, never a made-up uid.
-fn own_uid() -> Result<String> {
+pub(super) fn own_uid() -> Result<String> {
     let numeric = |uid: &str| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit());
     match std::env::var("UID") {
         Ok(uid) if numeric(&uid) => Ok(uid),
@@ -338,7 +342,7 @@ pub fn server(socket: &Path) -> Result<Server> {
 /// Whether `error`, a tmux call's answer, says no server listens on its
 /// socket ([`refused`]). The bounded client read it, so a server that
 /// stands but does not answer is never taken for gone.
-pub(crate) fn server_absent(error: &Error) -> bool {
+pub fn server_absent(error: &Error) -> bool {
     error.key() == SERVER_ABSENT
 }
 
@@ -403,21 +407,92 @@ pub enum Started {
     /// making sets it on, so the server ends with its last session as one
     /// tmux starts for a client does.
     Here,
+    /// An explicit restart started this server. Guard the session and its
+    /// `exit-empty` option on the acting queue.
+    HereExact,
     /// Something else, such as the user's own tmux service: its options
     /// are its starter's, and the making leaves them as they stand.
     Elsewhere,
+    /// A redirected launch may create the session only while the exact
+    /// server is still live. Its server options belong to its starter.
+    ExistingExact,
 }
 
 /// Make `session` on `server`, its first window in `cwd`.
 pub fn new_session(server: &Server, session: &str, cwd: &Path, started: Started) -> Result<()> {
+    if matches!(started, Started::ExistingExact | Started::HereExact) {
+        return new_session_exact(&Client::of(server.pid), server, session, cwd, started);
+    }
     let client = confirm(server)?;
     let cwd = cwd.display().to_string();
     let mut args = vec!["new-session", "-d", "-s", session, "-c", &cwd];
-    match started {
-        Started::Here => args.extend([";", "set-option", "-s", "exit-empty", "on"]),
-        Started::Elsewhere => {}
+    if started == Started::Here {
+        args.extend([";", "set-option", "-s", "exit-empty", "on"]);
     }
     tmux(&client, &server.socket, "new-session", &args)?;
+    Ok(())
+}
+
+/// A format condition evaluated by the same server queue as the action.
+fn same_server_format(server: &Server) -> String {
+    format!(
+        "#{{&&:#{{==:#{{pid}},{}}},#{{==:#{{start_time}},{}}}}}",
+        server.pid, server.start
+    )
+}
+
+fn new_session_exact(
+    client: &Client,
+    server: &Server,
+    session: &str,
+    cwd: &Path,
+    started: Started,
+) -> Result<()> {
+    use crate::launch::shell_quote;
+
+    const OPERATION: &str = "new-session";
+    const REPLACED: &str = "server-replaced";
+    let socket = server.socket.display().to_string();
+    let mut create = format!(
+        "new-session -d -s {} -c {}",
+        shell_quote(session),
+        shell_quote(&literal(&cwd.display().to_string())),
+    );
+    let condition = same_server_format(server);
+    let mut args = Vec::new();
+    if started == Started::HereExact {
+        create.push_str(" ; set-option -s exit-empty on");
+    } else {
+        args.push("-N");
+    }
+    args.extend([
+        "-S",
+        &socket,
+        "if-shell",
+        "-F",
+        &condition,
+        &create,
+        "display-message -p server-replaced",
+    ]);
+    let output = run(client, OPERATION, &args, None)?;
+    let cause = stderr_text(&output);
+    if !output.status.success()
+        && cause.lines().next().is_some_and(|line| {
+            let line = line.strip_prefix("tmux: ").unwrap_or(line);
+            matches!(
+                line,
+                "unknown option -- N" | "illegal option -- N" | "invalid option -- 'N'"
+            )
+        })
+    {
+        return Err(Error::refused(
+            "tmux-client-no-start-unsupported",
+            &[("cause", &cause)],
+        ));
+    }
+    if tmux_answer(client, OPERATION, &output)?.trim() == REPLACED {
+        return Err(Error::refused(REPLACED, &[("socket", &socket)]));
+    }
     Ok(())
 }
 
@@ -612,6 +687,25 @@ pub fn new_window(
     name: &str,
     cwd: &Path,
 ) -> std::result::Result<Pane, WindowFailed> {
+    open_window(server, session, name, cwd, false)
+}
+
+pub(crate) fn new_window_exact(
+    server: &Server,
+    session: &str,
+    name: &str,
+    cwd: &Path,
+) -> std::result::Result<Pane, WindowFailed> {
+    open_window(server, session, name, cwd, true)
+}
+
+fn open_window(
+    server: &Server,
+    session: &str,
+    name: &str,
+    cwd: &Path,
+    exact: bool,
+) -> std::result::Result<Pane, WindowFailed> {
     let unopened = |error| WindowFailed {
         error,
         opened: None,
@@ -621,27 +715,45 @@ pub fn new_window(
     let target = format!("={session}:");
     let name = literal(name);
     let cwd_display = cwd.display().to_string();
-    let output = run(
-        &client,
+    let window = [
         "new-window",
-        &[
-            "-S",
-            &socket,
-            "new-window",
-            "-d",
-            "-P",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id} #{window_id} #{session_name}",
+        "-t",
+        &target,
+        "-n",
+        &name,
+        "-c",
+        &cwd_display,
+    ];
+    let mut args = vec!["-S", &socket];
+    let guard;
+    let command;
+    if exact {
+        guard = same_server_format(server);
+        command = window
+            .iter()
+            .map(|word| crate::launch::shell_quote(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        args.extend([
+            "if-shell",
             "-F",
-            "#{pane_id} #{window_id} #{session_name}",
             "-t",
             &target,
-            "-n",
-            &name,
-            "-c",
-            &cwd_display,
-        ],
-        None,
-    )
-    .map_err(unopened)?;
+            &guard,
+            &command,
+            "display-message -p server-replaced",
+        ]);
+    } else {
+        args.extend(window);
+    }
+    let output = run(&client, "new-window", &args, None).map_err(unopened)?;
+    if exact && stdout_text(&output) == "server-replaced" {
+        return Err(unopened(Error::refused("server-replaced", &[])));
+    }
     if output.status.code().is_none() {
         return Err(unopened(Error::External {
             program: "tmux",
@@ -1122,6 +1234,100 @@ pub fn kill_pane(pane: &Pane) -> Close {
     close(&pane.server, "kill-pane", &pane.id)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RetiredPane {
+    Closed,
+    Gone { cause: &'static str },
+    Preserved,
+    Unreadable { cause: String },
+}
+
+/// The acting server evaluates every predicate on its command queue. Read
+/// the exact pane afterward because hooks can print or fail after it is gone.
+/// `if-shell` never starts a server (tmux's `cmd-if-shell.c` entry carries no
+/// `CMD_STARTSERVER`), so the call needs no `-N`, which clients before 3.2
+/// refuse.
+pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
+    close_dead_pane_by(&Client::of(pane.server.pid), pane)
+}
+
+fn close_dead_pane_by(client: &Client, pane: &Pane) -> RetiredPane {
+    let id = &pane.id;
+    if !id
+        .strip_prefix('%')
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return RetiredPane::Unreadable {
+            cause: "pane-id-invalid".into(),
+        };
+    }
+    let server = &pane.server;
+    let socket = server.socket.display().to_string();
+    let same_server = same_server_format(server);
+    let dead = format!("#{{&&:#{{==:#{{pane_id}},{id}}},#{{==:#{{pane_dead}},1}}}}");
+    let siblings = "#{||:#{>:#{window_panes},1},#{>:#{session_windows},1}}";
+    let eligible = format!("#{{&&:{same_server},#{{&&:{dead},{siblings}}}}}");
+    let action = format!("kill-pane -t {id}");
+    let output = run(
+        client,
+        "close-dead-pane",
+        &[
+            "-S", &socket, "if-shell", "-F", "-t", id, &eligible, &action,
+        ],
+        None,
+    );
+    match recorded_server(&server.socket, u64::from(server.pid)) {
+        Ok(current) if current.pid != server.pid => {
+            return match crate::process::identity(server.pid) {
+                Reading::Gone => RetiredPane::Gone {
+                    cause: "server-gone",
+                },
+                Reading::Live(_) => RetiredPane::Unreadable {
+                    cause: "server-unreachable".into(),
+                },
+                Reading::Unreadable { cause } => RetiredPane::Unreadable {
+                    cause: cause.into(),
+                },
+            };
+        }
+        Ok(current) if current.start != server.start => {
+            return RetiredPane::Gone {
+                cause: "server-replaced",
+            };
+        }
+        Err(error) => {
+            return match crate::process::identity(server.pid) {
+                Reading::Gone => RetiredPane::Gone {
+                    cause: "server-gone",
+                },
+                Reading::Live(_) | Reading::Unreadable { .. } => RetiredPane::Unreadable {
+                    cause: error.key().into(),
+                },
+            };
+        }
+        Ok(_) => {}
+    }
+    match pane_state(server, id) {
+        Reading::Gone => RetiredPane::Closed,
+        Reading::Live(PaneState::Running(_)) => RetiredPane::Preserved,
+        Reading::Live(PaneState::Dead(_))
+            if sole_pane(client, server, id).as_deref() == Some(id) =>
+        {
+            RetiredPane::Preserved
+        }
+        Reading::Live(PaneState::Dead(_)) => RetiredPane::Unreadable {
+            cause: match output {
+                Ok(output) if output.status.success() => "pane-still-dead".into(),
+                Ok(output) => refused(client, "close-dead-pane", &stderr_text(&output)).to_string(),
+                Err(error) => error.to_string(),
+            },
+        },
+        Reading::Unreadable { cause } => RetiredPane::Unreadable {
+            cause: cause.into(),
+        },
+    }
+}
+
 /// The pane's visible screen, one line per drawn row, each row's trailing
 /// blanks kept (`-N`). The judge's rules are over drawn rows anchored at the
 /// row start, and every consumer (`inspect`, orch's pane read) is the judge
@@ -1459,6 +1665,67 @@ impl Drop for Private {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirected_session_creation_refuses_a_server_lost_or_replaced_after_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = Private::start(dir.path());
+        let read = server(&original.0.socket).unwrap();
+        let departed = dir.path().join("departed.sock");
+        std::fs::rename(&read.socket, &departed).unwrap();
+        original.0.socket = departed;
+
+        let lost = new_session(&read, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(lost.key(), "tmux-server-absent", "{lost}");
+        assert!(
+            !read.socket.exists(),
+            "creating a session restarted the server"
+        );
+
+        let replacement = Private::start(dir.path());
+        assert_ne!(replacement.0.pid, read.pid);
+        let replaced = new_session(&read, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(replaced.key(), "server-replaced", "{replaced}");
+        assert_eq!(
+            replacement.ask(&["list-sessions", "-F", "#{session_name}"]),
+            "t"
+        );
+
+        let mut wrong_start = replacement.0.clone();
+        wrong_start.start = wrong_start.start.saturating_sub(1);
+        let reused =
+            new_session(&wrong_start, "fleet", dir.path(), Started::ExistingExact).unwrap_err();
+        assert_eq!(reused.key(), "server-replaced", "{reused}");
+        assert_eq!(
+            replacement.ask(&["list-sessions", "-F", "#{session_name}"]),
+            "t"
+        );
+    }
+
+    #[test]
+    fn redirected_session_creation_refuses_a_client_without_no_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("tmux");
+        super::super::write_executable(
+            &fake,
+            "#!/bin/sh\n[ \"$1\" = '-N' ] || exit 2\nprintf '%s\\n' 'tmux: unknown option -- N' >&2\nexit 1\n",
+        );
+        let server = Server {
+            socket: dir.path().join("t.sock"),
+            pid: 1,
+            start: 1,
+        };
+        let error = new_session_exact(
+            &Client::Own(fake),
+            &server,
+            "fleet",
+            dir.path(),
+            Started::ExistingExact,
+        )
+        .unwrap_err();
+        assert_eq!(error.key(), "tmux-client-no-start-unsupported", "{error}");
+        assert!(!server.socket.exists());
+    }
 
     #[test]
     fn an_identity_timeout_remains_unavailable() {
@@ -1948,6 +2215,153 @@ esac
             "the sibling stands"
         );
         assert_eq!(kill_pane(&sibling.pane), Close::AlreadyGone);
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the host test drives the guarded close on an owned private server"
+    )]
+    fn retired_pane_cleanup_requires_dead_state_at_the_acting_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = Private::start(dir.path());
+        let server = &private.0;
+        let exit = |id| {
+            private.ask(&["set-option", "-p", "-t", id, "remain-on-exit", "on"]);
+            private.ask(&["send-keys", "-t", id, "exit", "Enter"]);
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Reading::Live(PaneState::Dead(pane)) = pane_state(server, id) {
+                    break pane;
+                }
+                assert!(std::time::Instant::now() < deadline, "{id} never exited");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let sole = exit("%0");
+        private.ask(&["respawn-pane", "-t", &sole.id]);
+        let revived = pane_fields(server, &sole.id);
+        assert!(matches!(revived, Reading::Live(_)));
+        assert_eq!(close_dead_pane(&sole), RetiredPane::Preserved);
+        assert_eq!(pane_fields(server, &sole.id), revived);
+
+        let second = private.ask(&[
+            "split-window",
+            "-d",
+            "-t",
+            &sole.id,
+            "-P",
+            "-F",
+            "#{pane_id}",
+        ]);
+        let Reading::Live(second_live) = pane_fields(server, &second) else {
+            panic!("the second pane stands while its sibling is live");
+        };
+        assert_eq!(close_dead_pane(&second_live.pane), RetiredPane::Preserved);
+        assert_eq!(pane_fields(server, &second), Reading::Live(second_live));
+        let dead = exit(&second);
+        let mut different_server = dead.clone();
+        different_server.server.start += 1;
+        assert_eq!(
+            close_dead_pane(&different_server),
+            RetiredPane::Gone {
+                cause: "server-replaced"
+            }
+        );
+        assert_eq!(
+            pane_state(server, &second),
+            Reading::Live(PaneState::Dead(dead.clone()))
+        );
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = Private::start(other_dir.path());
+        let mut different_socket = dead.clone();
+        different_socket.server.socket = other.0.socket.clone();
+        assert_eq!(
+            close_dead_pane(&different_socket),
+            RetiredPane::Unreadable {
+                cause: "server-unreachable".into()
+            }
+        );
+        assert_eq!(
+            pane_state(server, &second),
+            Reading::Live(PaneState::Dead(dead.clone()))
+        );
+        let hook_seen = dir.path().join("close-hook-ran");
+        let script = format!(
+            "printf hook-ran > {}; exit 7",
+            crate::launch::shell_quote(&hook_seen.display().to_string())
+        );
+        let hook = format!(
+            "display-message -p close-hook-noise ; run-shell {}",
+            crate::launch::shell_quote(&script)
+        );
+        private.ask(&["set-hook", "-g", "after-kill-pane", &hook]);
+        // A client before 3.2 refuses `-N`; the close never passes it.
+        let older = dir.path().join("tmux");
+        super::super::write_executable(
+            &older,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -N ]; then printf '%s\\n' 'tmux: unknown option -- N' >&2; exit 1; fi\nexec {} \"$@\"\n",
+                crate::launch::shell_quote(&own_program(server.pid).unwrap().display().to_string())
+            ),
+        );
+        assert_eq!(
+            close_dead_pane_by(&Client::Own(older), &dead),
+            RetiredPane::Closed
+        );
+        assert_eq!(pane_state(server, &second), Reading::Gone);
+        assert_eq!(pane_fields(server, &sole.id), revived);
+        assert_eq!(std::fs::read_to_string(&hook_seen).unwrap(), "hook-ran");
+
+        assert_eq!(close_dead_pane(&exit(&sole.id)), RetiredPane::Preserved);
+        assert!(matches!(
+            pane_state(server, &sole.id),
+            Reading::Live(PaneState::Dead(_))
+        ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the reach test owns both private tmux servers and retires one to prove the no-fallback case"
+    )]
+    fn retained_reach_pins_each_lane_to_its_exact_tmux_server() {
+        use crate::effects::{Observed, fleet_sockets};
+        use crate::intent::TmuxEndpoint;
+
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = Private::start(a_dir.path());
+        let b = Private::start(b_dir.path());
+        let endpoints = [TmuxEndpoint::from(&a.0)];
+        let sockets = fleet_sockets(&endpoints, Some(b.0.socket.clone()), None);
+        for server in [&a.0, &b.0] {
+            let Observed::Present(found) = sockets
+                .server(u64::from(server.pid), Some(server.start))
+                .unwrap()
+            else {
+                panic!("the lane did not resolve its own server");
+            };
+            assert_eq!(found, *server);
+            assert!(matches!(pane_state(&found, "%0"), Reading::Live(_)));
+        }
+        let unreachable = [TmuxEndpoint {
+            socket: a_dir.path().join("away.sock"),
+            ..endpoints[0].clone()
+        }];
+        let hidden = fleet_sockets(&unreachable, Some(b.0.socket.clone()), None);
+        assert!(matches!(
+            hidden.server(u64::from(a.0.pid), Some(a.0.start)).unwrap(),
+            Observed::Unobservable {
+                cause: "server-unreachable"
+            },
+        ));
+        kill_server(&a.0).unwrap();
+        assert!(matches!(
+            sockets.server(u64::from(a.0.pid), Some(a.0.start)).unwrap(),
+            Observed::Gone { .. },
+        ));
+        assert!(matches!(pane_state(&b.0, "%0"), Reading::Live(_)));
     }
 
     /// A server that stands holding no session, its `exit-empty` off as

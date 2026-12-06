@@ -465,12 +465,13 @@ enum Verb {
         #[arg(long)]
         account: Option<String>,
     },
-    /// Resume the recorded controller's own native session once its pane
+    /// Resume the recorded controller's own native session once its terminal
     /// ended, as after a restart: the start's transition, then the checkout
     /// brought to the landed base by `sync-base` once the start's effect
     /// judges its predecessor gone, then the record's own launch with
-    /// `resume` set to its `session_id`, on the record's `server_socket`,
-    /// where a server gone from it is started again, and with the watch
+    /// `resume` set to its `session_id`. A tmux controller resumes on its
+    /// `server_socket`, restarting a missing server. A Herdr controller
+    /// resumes on the recorded core. The companion watch gets the
     /// flags the last claimed runner recorded beside the fleet state. A
     /// base sync that refuses leaves the checkout where it stood, and the
     /// start still runs. A predecessor the start reads running or cannot
@@ -862,9 +863,9 @@ enum LaneOp {
     /// on the start brief, closed by the interrupted sentence where no
     /// handoff stands, admitted before the close, with the tmux server and
     /// session the launch opens on resolved there too; then both applied in
-    /// order on the controller record's `server_socket`, where a server gone
-    /// from it is started again and one standing without the fleet's
-    /// session has it made. Exit 0 prints `resumed item=ITEM
+    /// order on the lane's resolved server. A restart on the controller's
+    /// recorded socket can start the server and make the fleet session.
+    /// Exit 0 prints `resumed item=ITEM
     /// route=resume|fresh account=DIR|-`. A close that failed is
     /// `close-failed` on stderr at exit 3, one still open `close-unconfirmed`
     /// at 75, with nothing launched; a launch that failed or was refused
@@ -1089,20 +1090,6 @@ impl WatchReach {
             notice_to: agent_runtime::effects::NoticeAudience::Owner,
             socket: self.socket.clone(),
         })
-    }
-
-    /// The reach a watch's start named, refused before anything is read or
-    /// asked: `mailbox-unnamed` naming the missing flag, else
-    /// `tmux-server-unnamed`.
-    fn named(&self) -> Result<agent_runtime::effects::Reach> {
-        let reach = self.mailbox()?;
-        if reach.socket.is_none() {
-            return Err(Error::Runtime(agent_runtime::Error::refused(
-                "tmux-server-unnamed",
-                &[],
-            )));
-        }
-        Ok(reach)
     }
 }
 
@@ -2422,6 +2409,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &handoff,
                     keep_prior,
                     &Env::system()?,
+                    locking,
                 )?,
                 None => serde_json::json!({"asks": ops::successor::open_asks(&settings, &path)?}),
             }
@@ -2750,8 +2738,8 @@ fn watch_wall(file: &Path, harness: Option<&str>) -> Result<serde_json::Value> {
 /// and registers every duty, one registration line each: the reconcile of
 /// every open intent on the long cadence and the duties under `watch/`.
 fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json::Value> {
-    // A run's reach is judged before the settings are read: a start that
-    // names none has asked no server and alerted no mailbox.
+    // A run names its mailbox before settings. Its recorded or selected
+    // host determines whether it also needs a tmux socket.
     let named = match &op {
         WatchOp::Wall { file, harness } => return watch_wall(file, harness.as_deref()),
         WatchOp::Retention { mail_root } => {
@@ -2760,7 +2748,7 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 watch_launch,
             ))?);
         }
-        WatchOp::Run { reach, .. } => Some(reach.named()?),
+        WatchOp::Run { reach, .. } => Some(reach.mailbox()?),
         WatchOp::Start { .. }
         | WatchOp::Status { .. }
         | WatchOp::Stop { .. }
@@ -2783,6 +2771,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             fresh,
             reach: _,
         } => {
+            let path = target_path(&target, &settings);
+            settings.reach = Some(effects::watch_reach(&path, &settings)?);
             let origin = repos
                 .is_empty()
                 .then(|| watch_origin(&settings))
@@ -2790,7 +2780,6 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             if !credential_selected {
                 ready::admit(ready::Duty::Watch, &settings)?;
             }
-            let path = target_path(&target, &settings);
             let paths = watch::Paths::of(&path)?;
             // Expose the resolved state to readers on another checkout. A
             // fleet launched through --fleet can inherit its state directory
@@ -4049,10 +4038,11 @@ fn verify_head(
 /// may run from a pane on any server, and the fleet's panes stand on the
 /// recorded one. A record naming none refuses `server-socket-unrecorded`
 /// before anything is asked.
-fn on_recorded_server(mut settings: Settings, path: &Path) -> Result<Settings> {
-    let socket = agent_runtime::effects::fleet_view(path)?
-        .overseer
-        .as_ref()
+fn on_recorded_server(
+    mut settings: Settings,
+    overseer: Option<&agent_runtime::controller::Overseer>,
+) -> Result<Settings> {
+    let socket = overseer
         .and_then(agent_runtime::effects::overseer_socket)
         .ok_or_else(|| {
             agent_runtime::Error::refused("server-socket-unrecorded", &[("field", "server_socket")])
@@ -4072,9 +4062,21 @@ fn resume_controller(
     flags: &Flags,
     locking: Locking,
 ) -> Result<serde_json::Value> {
-    let settings = resolve_settings(flags)?;
+    use agent_runtime::settings::{Judged, LAUNCH_HOST_KEY, LaunchHost};
+
+    let mut settings = resolve_settings(flags)?;
     let path = target_path(target, &settings);
-    let settings = on_recorded_server(settings, &path)?;
+    let view = agent_runtime::effects::fleet_view(&path)?;
+    let launch_host = view
+        .controller_reach()?
+        .bound_host()
+        .unwrap_or(LaunchHost::Tmux);
+    settings.engine.launch_host = Judged::of(LAUNCH_HOST_KEY, Ok(launch_host));
+    if launch_host == LaunchHost::Herdr {
+        settings.reach = Some(effects::watch_reach(&path, &settings)?);
+    } else {
+        settings = on_recorded_server(settings, view.overseer.as_ref())?;
+    }
     let choice = agent_runtime::controller::successor::resumed(&settings.launch, &path)?;
     // The start's companion reach adds the mailbox and server words.
     let recorded = recorded_run_words(&path, &settings)?;
@@ -4216,8 +4218,8 @@ fn applied_live(
     Ok(settled)
 }
 
-/// The local lane `item` relaunched from its record on the controller
-/// record's server: both requests composed and admitted, and the tmux
+/// The local lane `item` relaunched on its recorded server: both requests
+/// composed and admitted, and the tmux
 /// server and session the launch opens on resolved, before the close, so
 /// every refusal at exit 1 leaves the lane as it stood; then the close,
 /// and only after a confirmed close the launch. A lane an earlier
@@ -4228,12 +4230,12 @@ fn applied_live(
 fn relaunch_lane(
     path: &Path,
     item: &str,
-    settings: Settings,
+    mut settings: Settings,
     host: &ops::Host,
     now: u64,
     locking: Locking,
 ) -> Result<serde_json::Value> {
-    let settings = on_recorded_server(settings, path)?;
+    effects::relaunch::require_controller_socket(&settings, path)?;
     let relaunch = effects::relaunch::composed(&settings, path, item, host, now)?;
     let close = match relaunch.close {
         effects::relaunch::Close::Request(request) => {
@@ -4245,12 +4247,22 @@ fn relaunch_lane(
     let launch = admitted(path, read_request(&relaunch.launch)?, &settings)?;
     let close_id = match close {
         Retire::Send(close) => {
-            effects::relaunch::launch_server(&settings, path, locking)?;
-            relaunch_closed(path, item, *close, &settings, locking)?
+            let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
+            let mut close_settings = settings.clone();
+            close_settings.reach = Some(agent_runtime::effects::Reach {
+                socket: Some(server.socket.clone()),
+                ..effects::fleet_mailbox(&settings)
+            });
+            let id = relaunch_closed(path, item, *close, &close_settings, locking)?;
+            settings.lane_relaunch = Some(effects::relaunch::LaunchReach::Preflight(server));
+            id
         }
         // The lane is already closed: the launch resolves its own server and
         // session, so a refusal there is a failed launch naming that close.
-        Retire::Sent(id) => id,
+        Retire::Sent(id) => {
+            settings.lane_relaunch = Some(effects::relaunch::LaunchReach::AfterClose);
+            id
+        }
     };
     // The lane is closed: a refusal of its launch from here on is a failed
     // launch, never an exit 1 that reads as nothing done.
@@ -4416,7 +4428,7 @@ fn prepared(
         return Ok(None);
     }
     let held_brief = ops::successor::overseer_defaults(request, path)?;
-    effects::companion_reach(request, settings)?;
+    effects::companion_reach(path, request, settings)?;
     ops::admit(request, settings)?;
     Ok(held_brief)
 }
@@ -4450,12 +4462,29 @@ fn applied_effect(
     if let Some(reach) = &notice_reach {
         orch_runtime::validate::run::deliver_owed(settings, reach, path, env, locking)?;
     }
-    // A mark the store refused is in the reply and fails nothing.
-    let notices_unmarked =
-        effects::send_owed_notices(path, request, settings, env, locking, &SystemClock)?;
+    // A transfer's fresh admission is inside persist. Its refusal must
+    // precede notice delivery as well as new transfer effects.
+    let notices_unmarked = if matches!(request, Request::RequestTransfer(_)) {
+        None
+    } else {
+        Some(effects::send_owed_notices(
+            path,
+            request,
+            settings,
+            env,
+            locking,
+            &SystemClock,
+        )?)
+    };
     let applied = persist(path, request, env, locking, settings)?;
     let persisted = effects::persisted_intent(&applied.report).map(str::to_owned);
     let effected = || -> Result<OpAnswer> {
+        let notices_unmarked = match notices_unmarked {
+            Some(notices) => notices,
+            None => {
+                effects::send_owed_notices(path, request, settings, env, locking, &SystemClock)?
+            }
+        };
         if let Some(held) = &held_brief {
             held.write()?;
         }

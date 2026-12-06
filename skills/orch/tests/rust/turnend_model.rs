@@ -425,13 +425,9 @@ fn a_replacements_reset_that_cannot_read_bind_or_write_tells_its_cause() {
     }
 }
 
-/// A controller's acquired switch is marked started before its successor
-/// is asked: a successor that cannot be chosen (here, a launch posture the
-/// settings cannot read) leaves the check marked, so the next switch is a
-/// duplicate rather than a second recovery, and the refusal is handed to
-/// the session once.
+/// A refused successor leaves the fleet check and pending reservation free.
 #[test]
-fn a_controllers_switch_marks_its_recovery_started_before_it_asks_its_successor() {
+fn a_controllers_switch_reserves_nothing_when_successor_admission_refuses() {
     let world = TurnWorld::new();
     let account = world.root.join("accounts/claude-1");
     let mut env = world.on_pane(PANE);
@@ -456,9 +452,12 @@ fn a_controllers_switch_marks_its_recovery_started_before_it_asks_its_successor(
         out.stderr
     );
     let fleet = world.fleet();
-    let check = &fleet["controller"]["model_check"];
-    assert_eq!(check["outcome"], "switched", "{fleet}");
-    assert_eq!(check["recovery_started"], true, "{fleet}");
+    assert!(fleet["controller"]["model_check"].is_null(), "{fleet}");
+    assert!(fleet["controller"]["pending"].is_null(), "{fleet}");
+    assert!(
+        fleet["intents"].as_array().is_none_or(Vec::is_empty),
+        "{fleet}"
+    );
     let reads = "display-message -p #{pid} #{start_time}";
     for call in world.tmux_calls() {
         assert_eq!(call, reads, "a tmux call past the server read");

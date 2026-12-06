@@ -258,19 +258,27 @@ fn attempt<T, E>(
     path: &Path,
     locking: Locking,
     between: &dyn Fn(),
-    transition: impl Fn(&mut Document) -> std::result::Result<T, E>,
+    transition: impl Fn(
+        &mut Document,
+    )
+        -> std::result::Result<(T, Option<crate::controller::handoff::Prepared>), E>,
 ) -> Result<std::result::Result<T, E>> {
     let Some((mut doc, read)) = record::DocumentRead::load(path)? else {
         return Err(Error::RecordMissing {
             path: path.to_path_buf(),
         });
     };
-    let report = match transition(&mut doc) {
+    let (report, handoff) = match transition(&mut doc) {
         Ok(report) => report,
         Err(refused) => return Ok(Err(refused)),
     };
     between();
-    read.store(path, &doc, locking)?;
+    read.store(path, &doc, locking, || {
+        if let Some(handoff) = handoff {
+            handoff.install()?;
+        }
+        Ok(())
+    })?;
     Ok(Ok(report))
 }
 
@@ -285,7 +293,167 @@ pub fn commit<T, E: From<Error>>(
     between: &dyn Fn(),
     transition: impl Fn(&mut Document) -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
+    attempt(path, locking, between, |doc| {
+        transition(doc).map(|report| (report, None))
+    })?
+}
+
+/// The orch fleet transition can stage the prepared model-recovery
+/// handoff alongside its in-memory reservation. Install it only after
+/// the locked comparison has accepted that reservation's input.
+pub fn commit_with_handoff<T, E: From<Error>>(
+    path: &Path,
+    locking: Locking,
+    between: &dyn Fn(),
+    transition: impl Fn(
+        &mut Document,
+    )
+        -> std::result::Result<(T, Option<crate::controller::handoff::Prepared>), E>,
+) -> std::result::Result<T, E> {
     attempt(path, locking, between, transition)?
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the journal fixture commits two competing updates to its private fleet record"
+)]
+mod handoff_tests {
+    use super::*;
+    use crate::controller::handoff::{self, Opener};
+
+    #[test]
+    fn a_recovery_snapshot_cannot_install_past_a_lost_fleet_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet.json");
+        let body = dir.path().join("body.md");
+        let handoff = dir.path().join("handoff.md");
+        let old = "Start here: standing generation=1\n\nPrevious state.\n";
+        std::fs::write(&fleet, br#"{"controller":{"generation":1}}"#).unwrap();
+        std::fs::write(&body, "Recovery body.\n").unwrap();
+        std::fs::write(&handoff, old).unwrap();
+        let env = Env::system().unwrap();
+        let opener = Opener {
+            misplaced: &|_| None,
+            amend: &|body| Ok(body.to_owned()),
+        };
+        let prepare = |doc: &mut Document| -> Result<_> {
+            doc["controller"]["pending"] = Value::Bool(true);
+            Ok((
+                (),
+                Some(handoff::prepare_recovery(
+                    &body,
+                    &handoff,
+                    1,
+                    &Value::Null,
+                    &opener,
+                    &env,
+                )?),
+            ))
+        };
+        let refused = commit_with_handoff(
+            &fleet,
+            Locking::FLOCK,
+            &|| {
+                commit::<_, Error>(&fleet, Locking::FLOCK, &|| {}, |doc| {
+                    doc["controller"]["generation"] = Value::from(2);
+                    Ok(())
+                })
+                .unwrap();
+            },
+            prepare,
+        )
+        .unwrap_err();
+        assert_eq!(refused.key(), "record-changed");
+        assert_eq!(std::fs::read_to_string(&handoff).unwrap(), old);
+        let record = record::read_document(&fleet).unwrap().unwrap();
+        assert_eq!(record["controller"], serde_json::json!({"generation":2}));
+    }
+
+    #[test]
+    fn two_prepared_model_requests_for_the_same_check_keep_the_winning_snapshot() {
+        use crate::controller::transition::{RequestTransfer, request_transfer};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join(crate::record::FLEET_FILE_NAME);
+        let handoff = dir.path().join("handoff.md");
+        let first = dir.path().join("first.md");
+        let second = dir.path().join("second.md");
+        std::fs::write(&first, "The winning prepared body.\n").unwrap();
+        std::fs::write(&second, "The competing prepared body.\n").unwrap();
+        let entry = json!({"generation":1,"session_id":"lead","harness":"claude","model":"fable"});
+        std::fs::write(&fleet, json!({"controller":entry}).to_string()).unwrap();
+        let request = |body: &Path| -> RequestTransfer {
+            serde_json::from_value(json!({
+                "expected":entry, "successor":{"harness":"claude"}, "cause":"live",
+                "recovery":{"generation":1,"session_id":"lead","prepared":{
+                    "check":{"session":"lead","outcome":"switched","cause":"model-switched","launched":"fable","observed":"sonnet"},
+                    "handoff_body":body
+                }}
+            })).unwrap()
+        };
+        let first = request(&first);
+        let second = request(&second);
+        let env = Env::system().unwrap();
+        let opener = Opener {
+            misplaced: &|_| None,
+            amend: &|body| Ok(body.to_owned()),
+        };
+        let transition = |request: &RequestTransfer, doc: &mut Document| -> Result<_> {
+            let report = request_transfer(&fleet, doc, request, &env)?;
+            let prepared = if matches!(report.effect, Effect::Persisted { .. }) {
+                let recovery = request.recovery.as_ref().unwrap();
+                let input = recovery.prepared.as_ref().unwrap();
+                Some(handoff::prepare_recovery(
+                    &input.handoff_body,
+                    &handoff,
+                    report.generation,
+                    &json!({"launch":recovery.launch_identity(), "check":input.check}),
+                    &opener,
+                    &env,
+                )?)
+            } else {
+                None
+            };
+            Ok((report, prepared))
+        };
+        let winner_bytes = std::cell::RefCell::new(Vec::new());
+        let raced = commit_with_handoff(
+            &fleet,
+            Locking::FLOCK,
+            &|| {
+                let winner = commit_with_handoff(&fleet, Locking::FLOCK, &|| {}, |doc| {
+                    transition(&first, doc)
+                })
+                .unwrap();
+                assert!(matches!(winner.effect, Effect::Persisted { .. }));
+                *winner_bytes.borrow_mut() = std::fs::read(&handoff).unwrap();
+            },
+            |doc| {
+                let prepared = transition(&second, doc)?;
+                assert!(
+                    prepared.1.is_some(),
+                    "both requests reached the same fresh reservation"
+                );
+                Ok::<_, Error>(prepared)
+            },
+        );
+        assert_eq!(raced.unwrap_err().key(), "record-changed");
+        let joined = commit_with_handoff(&fleet, Locking::FLOCK, &|| {}, |doc| {
+            transition(&second, doc)
+        })
+        .unwrap();
+        assert!(matches!(joined.effect, Effect::Reconciled { .. }));
+        assert_eq!(std::fs::read(&handoff).unwrap(), *winner_bytes.borrow());
+        assert!(
+            String::from_utf8(winner_bytes.into_inner())
+                .unwrap()
+                .contains("The winning prepared body.")
+        );
+        let doc = record::read_document(&fleet).unwrap().unwrap();
+        assert_eq!(intents(&fleet, &doc).unwrap().len(), 1);
+    }
 }
 
 /// The fleet journal a library write acts on: any other file refuses
@@ -354,7 +522,7 @@ pub(crate) fn write_outcome<E: From<Error>>(
     journal_kind(path, "record-outcome")?;
     let once = || {
         attempt(path, locking, &|| {}, |doc| {
-            record_outcome(path, doc, r, env, arm)
+            record_outcome(path, doc, r, env, arm).map(|report| (report, None))
         })
     };
     if r.while_owner.is_some() {
@@ -418,6 +586,9 @@ fn decode_intent<'de>(
 }
 
 pub(crate) fn require_supported_transfer(path: &Path, intent: &Intent) -> Result<()> {
+    if let Some((reach, servers)) = intent.mixed_transfer() {
+        crate::effects::validate_lane_tmux_servers(path, servers, reach.tmux_endpoint())?;
+    }
     if intent.open()
         && intent.op == EffectOp::RequestTransfer
         && intent
@@ -868,6 +1039,12 @@ pub fn record_progress(
                 expected: next.revision,
                 found: current.revision,
             });
+        }
+        if intent.mixed_transfer() != next.mixed_transfer() {
+            return Err(Error::refused(
+                "mixed-transfer-reach-changed",
+                &[("intent", &intent.id)],
+            ));
         }
         next.revision = match &intent.obligations {
             Some(current) if current.same_set(&next) => current.revision,

@@ -72,6 +72,10 @@ pub(super) struct Role {
     pub identity: Option<Identity>,
     pub managed_herdr: Option<String>,
     pub(super) herdr_address: Option<host::HerdrAddress>,
+    /// The managed launch's marker reached this hook, whichever selector
+    /// keys its rows: a live terminal selector beside it keeps the
+    /// launch's standing for the controller roles.
+    pub(super) managed_launch: bool,
     /// Why no key was made for the pane `TMUX_PANE` names: the server
     /// `$TMUX` names did not answer.
     pub unkeyed: Option<String>,
@@ -169,10 +173,12 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
             let role = match terminal {
                 Some(address) if !matches!(turn.arm, Some(Arm::Row { .. })) => Role {
                     herdr_address: Some(address),
+                    managed_launch: true,
                     ..Role::default()
                 },
                 _ => Role {
                     managed_herdr: Some(row_address),
+                    managed_launch: true,
                     ..Role::default()
                 },
             };
@@ -508,8 +514,16 @@ pub(super) fn read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload)
             })
         }
         (Some(Identity::Tmux(_)), Binding::Bound(_), Some(_)) => Kind::Overseer,
+        (Some(Identity::Herdr(_)), Binding::Bound(bound), _)
+            if role.managed_launch && jarvis_seat(turn, payload, bound) =>
+        {
+            Kind::Jarvis(Jarvis {
+                home: PathBuf::from(bound.recorded["cwd"].as_str().unwrap_or_default()),
+                account_home: bound.home.clone(),
+            })
+        }
         (Some(Identity::Herdr(_)), Binding::Bound(bound), Some(_))
-            if turn.harness == Harness::Copilot
+            if (turn.harness == Harness::Copilot || role.managed_launch)
                 && bound.recorded["seat"].as_str() != Some(JARVIS_SEAT) =>
         {
             Kind::Overseer
@@ -582,12 +596,28 @@ fn read_herdr(
         }
         return Ok(());
     };
-    let address = address.ok_or_else(|| unreadable("herdr", "no live Herdr terminal selector"))?;
     let needs_heal = member["session_id"].as_str().is_none_or(str::is_empty)
         || member["home"].as_str().is_none_or(str::is_empty) && !home.is_empty();
-    let binding = prove_herdr(turn, &settings, address, Some(&expected))
-        .map_err(|cause| unreadable("herdr", cause))?;
-    if needs_heal && turn.arm != Some(Arm::Halt) {
+    let binding = if let Some(address) = address {
+        prove_herdr(turn, &settings, address, Some(&expected))
+            .map_err(|cause| unreadable("herdr", cause))?
+    } else {
+        // The guarded launch carries its binding into confined hooks whose
+        // process ancestry is readable even when the core socket is outside the sandbox.
+        if !matches!(turn.arm, Some(Arm::Stop | Arm::ModelSwitch))
+            || turn.harness == Harness::Copilot
+            || member["session_id"].as_str() != Some(payload.session.as_str())
+        {
+            return Ok(());
+        }
+        if !status::proves_herdr_hook(&expected, &settings.engine)
+            .map_err(|error| unreadable("herdr", error.to_string()))?
+        {
+            return Ok(());
+        }
+        expected
+    };
+    if needs_heal && role.managed_herdr.is_none() && turn.arm != Some(Arm::Halt) {
         let write = Write::HealHerdr(HerdrHeal {
             terminal: binding.clone(),
             harness: harness.to_owned(),
