@@ -268,7 +268,8 @@ impl RunFile {
             poll_secs: self.get("poll-secs").parse().unwrap_or(30),
             expected_secs: self.get("expected-secs").parse().ok(),
             class_base: (!self.get("class-base").is_empty()).then(|| self.get("class-base").into()),
-            ci_fallback: None,
+            ci_fallback: (!self.get("ci-fallback").is_empty())
+                .then(|| self.get("ci-fallback").into()),
             ci_event: None,
             class_fallback: None,
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
