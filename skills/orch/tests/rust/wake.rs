@@ -4668,6 +4668,7 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     let observation =
         native::ControllerObservation::new(&fleet.settings.engine).with_wake_record(&path);
     let walks = std::cell::Cell::new(0);
+    let alerts = std::cell::RefCell::new(Vec::<String>::new());
     // A pass at `now`: within a provider patience of the reset's send its
     // receipt holds the wall, so any walk there fails the row.
     let observe_at = |baseline: &Baseline, wanted: &Path, room: bool, now: u64| {
@@ -4724,7 +4725,10 @@ os.execv({runtime:?}, [{runtime:?}] + args)
                 now,
                 transfer: &|_| panic!("the reset does not transfer"),
                 context_record: None,
-                alert: &|_, _| Ok(()),
+                alert: &|_, text| {
+                    alerts.borrow_mut().push(text.to_owned());
+                    Ok(())
+                },
                 server: None,
             },
             &slot,
@@ -4982,6 +4986,66 @@ os.execv({runtime:?}, [{runtime:?}] + args)
     let unmatched = run_once(&mut body, &baseline, &clock).unwrap();
     assert!(unmatched.events.is_empty());
     assert_eq!(std::fs::read_to_string(&input).unwrap(), line);
+
+    // A reset paste no native turn answered, past a provider patience on a
+    // pass that reads the pane idle with room: the resume row goes, so the
+    // controller's mail is no longer held by it, and the owner is told once.
+    // Nothing walks and nothing types the resume again.
+    let held = (
+        std::fs::read(&wake_record).unwrap(),
+        std::fs::read(&calls).unwrap(),
+    );
+    let mut unanswered: WakeRecord = serde_json::from_slice(&held.0).unwrap();
+    unanswered
+        .marks
+        .values_mut()
+        .find(|mark| mark.resume.as_deref() == Some(row.as_str()))
+        .unwrap()
+        .outcome = Some(WakeOutcome::Unconfirmed {
+        cause: "paste-unanswered".into(),
+    });
+    std::fs::write(&wake_record, serde_json::to_vec(&unanswered).unwrap()).unwrap();
+    assert_eq!(
+        baseline.get(wake::RESUME_KIND, OVERSEER_TARGET),
+        Some(row.as_str())
+    );
+    let (walked, told) = (walks.get(), alerts.borrow().len());
+    let mut late = baseline.clone();
+    late.apply(Change::Set {
+        kind: UNREAD_KIND.into(),
+        identity: OVERSEER_TARGET.into(),
+        value: "quota-mail".into(),
+    });
+    for now in [sent + patience, sent + patience + 1] {
+        let pass = observe_at(&late, &second, true, now);
+        apply(&mut late, pass);
+        assert_eq!(late.get(wake::RESUME_KIND, OVERSEER_TARGET), None);
+        assert_eq!(late.get("overseer-walled", &key), Some("pending"));
+    }
+    assert_eq!(walks.get(), walked);
+    let pane = agent_runtime::controller::views::Record::read(load_fleet().overseer.as_ref())
+        .unwrap()
+        .predecessor_name();
+    let sent_notices: Vec<_> = alerts.borrow()[told..].to_vec();
+    assert_eq!(sent_notices.len(), 1, "{sent_notices:?}");
+    assert!(
+        sent_notices[0].starts_with("overseer-reset-unconfirmed:")
+            && sent_notices[0].contains(&pane),
+        "{sent_notices:?}"
+    );
+    let woken = run_once(&mut body, &late, &clock).unwrap();
+    assert!(woken.failed.is_none(), "{:?}", woken.failed);
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), line);
+    let wire = std::fs::read_to_string(&calls).unwrap();
+    let before = String::from_utf8_lossy(&held.1).lines().count();
+    let new_calls: Vec<_> = wire.lines().skip(before).collect();
+    assert!(new_calls.contains(&"read ordinary"), "{wire}");
+    assert!(
+        new_calls.iter().all(|call| !call.starts_with("paste ")),
+        "{wire}"
+    );
+    std::fs::write(&wake_record, held.0).unwrap();
+    std::fs::write(&calls, held.1).unwrap();
 
     let screen = core.command("hc").args(["read", address]).output().unwrap();
     assert!(

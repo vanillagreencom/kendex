@@ -1734,7 +1734,15 @@ fn pass_verdict(
     // the native receipt instead of the wall walk, for one provider
     // patience after the send: a receipt no native turn confirmed by then
     // returns the wall to the walk and tells the owner once.
-    if let Some(receipt) = reset_receipt
+    let lapsed = match reset_receipt {
+        Some(wake::ResetReceipt::Waiting { since })
+            if pass.now.saturating_sub(since) >= stop::PROVIDER_PATIENCE.as_secs() =>
+        {
+            Some(since)
+        }
+        Some(wake::ResetReceipt::Waiting { .. } | wake::ResetReceipt::Delivered) | None => None,
+    };
+    if reset_receipt.is_some()
         && matches!(
             verdict,
             Verdict::Walled {
@@ -1743,16 +1751,9 @@ fn pass_verdict(
             }
         )
     {
-        match receipt {
-            wake::ResetReceipt::Delivered => verdict = Verdict::Live,
-            wake::ResetReceipt::Waiting { since }
-                if pass.now.saturating_sub(since) < stop::PROVIDER_PATIENCE.as_secs() =>
-            {
-                verdict = Verdict::Live;
-            }
-            wake::ResetReceipt::Waiting { since } => {
-                reset_unconfirmed(&record, &key, since, pass, out)
-            }
+        match lapsed {
+            Some(since) => reset_unconfirmed(&record, &key, since, false, pass, out),
+            None => verdict = Verdict::Live,
         }
     }
     let held = pending && working;
@@ -1790,6 +1791,20 @@ fn pass_verdict(
             if let Some(row) = guarded_reset {
                 if reset_receipt == Some(wake::ResetReceipt::Delivered) {
                     end_wall(&key, marks_now.as_ref(), pass, out);
+                } else if let (true, Some(since)) = (resume, lapsed) {
+                    // A send no turn answered within its patience may never
+                    // have reached the composer: its row would hold the
+                    // overseer's mail with no end, so it goes, and the owner
+                    // is told how to resume the idle overseer.
+                    if pass
+                        .baseline
+                        .get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
+                        .is_some()
+                    {
+                        out.changes
+                            .push(clear(wake::RESUME_KIND, wake::OVERSEER_TARGET));
+                    }
+                    reset_unconfirmed(&record, &key, since, true, pass, out);
                 } else if resume || reset_receipt.is_some() {
                     out.changes
                         .push(set(wake::RESUME_KIND, wake::OVERSEER_TARGET, row));
@@ -2968,12 +2983,28 @@ const ACCOUNT_UNREAD_STATE: &str = "account-unread";
 const RESET_UNCONFIRMED_STATE: &str = "reset-unconfirmed";
 
 /// The owner's one notice for a guarded Herdr reset no native turn
-/// confirmed within a provider patience of its send: the wall is walked
-/// again.
-fn reset_unconfirmed(record: &Record, key: &str, since: u64, pass: &Pass, out: &mut Produced) {
+/// confirmed within a provider patience of its send, from whichever pass
+/// reads it first: one that reads the banner or no room walks the wall
+/// again, and one that reads the pane idle with room (`idle_with_room`)
+/// leaves the resume to the owner.
+fn reset_unconfirmed(
+    record: &Record,
+    key: &str,
+    since: u64,
+    idle_with_room: bool,
+    pass: &Pass,
+    out: &mut Produced,
+) {
+    let terminal = record.predecessor_name();
+    let next = if idle_with_room {
+        format!(
+            "Its terminal reads idle and its account reads room, so the watch neither walks nor types the resume again: type a turn in terminal {terminal} to resume it"
+        )
+    } else {
+        "The watch walks the wall again on each pass that reads the usage banner or no room, and a pass that reads the terminal idle with room leaves the resume to you".to_owned()
+    };
     let text = format!(
-        "overseer-reset-unconfirmed: the overseer in terminal {} was sent its usage-limit resume at {}, and no native turn has confirmed it since. The watch walks the wall again on each pass; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
+        "overseer-reset-unconfirmed: the overseer in terminal {terminal} was sent its usage-limit resume at {}, and no native turn has confirmed it since. {next}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
         agent_runtime::clock::iso_utc(since),
     );
     notice(record, key, RESET_UNCONFIRMED_STATE, &text, pass, out);
