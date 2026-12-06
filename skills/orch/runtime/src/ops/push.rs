@@ -692,24 +692,38 @@ fn pushed_shared_tip(
     Ok(Some((reference, oid.to_owned())))
 }
 
-/// Git's NUL-delimited merge-tree output includes conflicted index paths and
-/// structured records for conflicts such as directory renames without stages.
+/// A trial merge as `git merge-tree --write-tree --name-only -z` writes it.
+pub(crate) struct TrialMerge<'a> {
+    pub tree: &'a str,
+    /// Every conflicted path; empty for a clean merge.
+    pub conflicts: BTreeSet<&'a str>,
+}
+
+/// Git's NUL-delimited merge-tree output: a clean merge writes its tree
+/// alone, and a merge with conflicts adds its conflicted index paths and
+/// structured records for conflicts such as directory renames without
+/// stages. Not every conflict kind has a space after `CONFLICT`: git
+/// 2.56.1 names a directory rename split
+/// `CONFLICT(directory rename unclear split)`, so the word alone marks a
+/// conflict. `None` is output of neither shape.
 /// https://git-scm.com/docs/git-merge-tree/2.41.0#_output
-fn trial_conflicts(bytes: &[u8]) -> Option<BTreeSet<&str>> {
+pub(crate) fn trial_merge(bytes: &[u8]) -> Option<TrialMerge<'_>> {
     let mut fields = std::str::from_utf8(bytes)
         .ok()?
         .strip_suffix('\0')?
-        .split('\0');
-    if !publication_oid(fields.next()?) {
-        return None;
+        .split('\0')
+        .peekable();
+    let tree = fields.next().filter(|tree| publication_oid(tree))?;
+    let mut conflicts = BTreeSet::new();
+    if fields.peek().is_none() {
+        return Some(TrialMerge { tree, conflicts });
     }
-    let mut paths = BTreeSet::new();
     loop {
         let field = fields.next()?;
         if field.is_empty() {
             break;
         }
-        paths.insert(field);
+        conflicts.insert(field);
     }
     while let Some(count) = fields.next() {
         let count = count.parse::<usize>().ok()?;
@@ -719,11 +733,11 @@ fn trial_conflicts(bytes: &[u8]) -> Option<BTreeSet<&str>> {
         }
         let kind = fields.next()?;
         fields.next()?; // Human message. Only Git's stable kind classifies it.
-        if kind.starts_with("CONFLICT (") {
-            paths.extend(affected);
+        if kind.starts_with("CONFLICT") {
+            conflicts.extend(affected);
         }
     }
-    (!paths.is_empty()).then_some(paths)
+    (!conflicts.is_empty()).then_some(TrialMerge { tree, conflicts })
 }
 
 #[allow(
@@ -826,19 +840,21 @@ case "$MERGE_TRIAL" in clean) exit 0;; conflicts) exit 1;; *) exit 2;; esac"#;
         READ,
     )
     .map_err(|error| unread(error.key()))?;
+    let trial = trial_merge(&out.stdout);
     match out.status.code() {
         Some(0)
-            if std::str::from_utf8(&out.stdout)
-                .ok()
-                .and_then(|out| out.strip_suffix('\0'))
-                .is_some_and(publication_oid) =>
+            if trial
+                .as_ref()
+                .is_some_and(|trial| trial.conflicts.is_empty()) =>
         {
             Ok(())
         }
         Some(0) => Err(unread("invalid-trial-output")),
         Some(1) => {
-            let paths =
-                trial_conflicts(&out.stdout).ok_or_else(|| unread("invalid-trial-output"))?;
+            let paths = trial
+                .filter(|trial| !trial.conflicts.is_empty())
+                .ok_or_else(|| unread("invalid-trial-output"))?
+                .conflicts;
             if let Some(path) = paths
                 .into_iter()
                 .find(|path| evidence.includes(holder, path))
@@ -1336,11 +1352,41 @@ enum ConflictValidation<'a> {
 struct ConflictNeed<'a> {
     /// The candidate's pinned base; none takes the latest run's own.
     base: Option<&'a str>,
-    /// The declaration the pass must still be admitted under.
-    declaration: Option<&'a proof::Declaration>,
+    admission: ConflictAdmission<'a>,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
+}
+
+/// Which passes the current declaration must still admit exactly.
+#[derive(Clone, Copy, Default)]
+enum ConflictAdmission<'a> {
+    /// None: the reader asks only whether a pass stands.
+    #[default]
+    Unjudged,
+    /// The head's own pass and every source its narrowed runs cite.
+    Exact(&'a proof::Declaration),
+    /// Every cited source alone: the caller judges the head's own pass
+    /// under restacked coverage.
+    Sources(&'a proof::Declaration),
+}
+
+impl<'a> ConflictAdmission<'a> {
+    fn head(self) -> Option<&'a proof::Declaration> {
+        match self {
+            ConflictAdmission::Exact(declaration) => Some(declaration),
+            ConflictAdmission::Unjudged | ConflictAdmission::Sources(_) => None,
+        }
+    }
+
+    fn source(self) -> ConflictAdmission<'a> {
+        match self {
+            ConflictAdmission::Unjudged => ConflictAdmission::Unjudged,
+            ConflictAdmission::Exact(declaration) | ConflictAdmission::Sources(declaration) => {
+                ConflictAdmission::Exact(declaration)
+            }
+        }
+    }
 }
 
 /// Whether `head`'s conflict validation in `worktree` is an exact pass that
@@ -1352,13 +1398,35 @@ pub(crate) fn conflict_source_passed(
     declaration: &proof::Declaration,
 ) -> Result<bool> {
     let need = ConflictNeed {
-        declaration: Some(declaration),
+        admission: ConflictAdmission::Exact(declaration),
         ..ConflictNeed::default()
     };
-    Ok(matches!(
-        conflict_validation(worktree, &files::runs(worktree)?, head, need)?,
-        Some(ConflictValidation::Passed(_))
-    ))
+    source_passed(worktree, &files::runs(worktree)?, head, need)
+}
+
+/// Whether `head`'s conflict validation passed and stands as a narrowing
+/// source: no local run at its tree that started no earlier than that pass
+/// failed or is unfinished. A CI-only pending record is no contrary
+/// evidence.
+fn source_passed(
+    worktree: &Path,
+    runs: &[RunFile],
+    head: &str,
+    need: ConflictNeed<'_>,
+) -> Result<bool> {
+    let Some(ConflictValidation::Passed(pass)) = conflict_validation(worktree, runs, head, need)?
+    else {
+        return Ok(false);
+    };
+    let tree = pass.get("tree");
+    let start = pass.stage()?.start;
+    for run in runs.iter().filter(|run| run.get("tree") == tree) {
+        let stage = run.stage()?;
+        if proof::unpassed_at(tree, &stage, &[]) && proof::starts_at_or_after(stage.start, start) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Ordinary CI pending records have no conflict base and cannot replace a
@@ -1400,7 +1468,7 @@ fn conflict_validation<'a>(
         let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
             return Ok(Some(ConflictValidation::Unproved));
         };
-        if let Some(declaration) = need.declaration {
+        if let Some(declaration) = need.admission.head() {
             declared &= declaration.admits_conflict(pass, proof::ConflictCoverage::Exact);
         }
         // A narrowed run selected only what its resolution changed from its
@@ -1411,19 +1479,16 @@ fn conflict_validation<'a>(
             let mut citing = need.citing.to_vec();
             citing.push(head);
             declared &= !citing.contains(&source)
-                && matches!(
-                    conflict_validation(
-                        worktree,
-                        all_runs,
-                        source,
-                        ConflictNeed {
-                            base: None,
-                            declaration: need.declaration,
-                            citing: &citing,
-                        },
-                    )?,
-                    Some(ConflictValidation::Passed(_))
-                );
+                && source_passed(
+                    worktree,
+                    all_runs,
+                    source,
+                    ConflictNeed {
+                        base: None,
+                        admission: need.admission.source(),
+                        citing: &citing,
+                    },
+                )?;
         }
     }
     Ok(Some(if declared {
@@ -1447,7 +1512,7 @@ fn conflict_candidate<'a>(
     // now owes a new run.
     let exact = ConflictNeed {
         base: Some(base),
-        declaration: Some(&declaration),
+        admission: ConflictAdmission::Exact(&declaration),
         citing: &[],
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
@@ -1459,8 +1524,12 @@ fn conflict_candidate<'a>(
     if previous == candidate {
         return Ok(ConflictValidation::Owed);
     }
+    let reuse = ConflictNeed {
+        admission: ConflictAdmission::Sources(&declaration),
+        ..ConflictNeed::default()
+    };
     let Some(ConflictValidation::Passed(run)) =
-        conflict_validation(worktree, runs, previous, ConflictNeed::default())?
+        conflict_validation(worktree, runs, previous, reuse)?
     else {
         return Ok(ConflictValidation::Owed);
     };
@@ -3552,6 +3621,40 @@ fn run_resolved(
 )]
 mod tests {
     use super::*;
+
+    /// Git 2.56.1's `merge-tree --write-tree --name-only -z` output, as
+    /// recorded: a clean merge, and a merge whose directory rename split
+    /// has a message record and no index stage, beside a content conflict.
+    #[test]
+    fn a_trial_merge_reads_every_conflict_git_records() {
+        let tree = "70047bde8753a9344c1dec76c2c0b0ce49b53087";
+        let split = "1\0a\0CONFLICT(directory rename unclear split)\0CONFLICT (directory rename split): Unclear where to rename a to; it was renamed to multiple other directories, with no destination getting a majority of the files.\n\0";
+        // A record that names two affected paths and holds one.
+        let truncated = "2\0a\0";
+        let content = "1\0c.txt\0Auto-merging\0Auto-merging c.txt\n\x001\0c.txt\0CONFLICT (contents)\0CONFLICT (content): Merge conflict in c.txt\n\0";
+        // (output, conflicts; `None` unreadable)
+        for (output, conflicts) in [
+            (format!("{tree}\0"), Some(vec![])),
+            (
+                format!("{tree}\0c.txt\0\0{split}{content}"),
+                Some(vec!["a", "c.txt"]),
+            ),
+            (format!("{tree}\0c.txt\0\0{truncated}"), None),
+            ("".to_owned(), None),
+        ] {
+            let read = trial_merge(output.as_bytes());
+            assert_eq!(
+                read.as_ref().map(|trial| trial.tree),
+                conflicts.as_ref().map(|_| tree),
+                "{output:?}"
+            );
+            assert_eq!(
+                read.map(|trial| trial.conflicts.into_iter().collect::<Vec<_>>()),
+                conflicts,
+                "{output:?}"
+            );
+        }
+    }
 
     #[test]
     fn conflict_recovery_distinguishes_owed_worker_checks_from_unproved_runs() {

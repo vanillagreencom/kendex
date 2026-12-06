@@ -5076,6 +5076,20 @@ const RECORDING_SELECTOR: &str = r#"
     exit "$WORKER_EXIT"
 "#;
 
+/// The CI world `ci` with its rules read failing, so CI admission falls
+/// back to local validation.
+fn rules_unread(ci: &(String, String, String)) -> (String, String, String) {
+    let (path, replies, log) = ci;
+    let mut answers: Value = serde_json::from_str(&fs::read_to_string(replies).unwrap()).unwrap();
+    let rules = answers
+        .get_mut("repos/o/r/rules/branches/main?per_page=100&page=1")
+        .unwrap();
+    rules["exit"] = json!(1);
+    let unread = format!("{replies}.rules-unread");
+    fs::write(&unread, answers.to_string()).unwrap();
+    (path.clone(), unread, log.clone())
+}
+
 impl World {
     /// The `upstream` branch gains `upstream` again and `main` is the
     /// branch restacked onto it as `resolved` resolves it: the new base.
@@ -5127,8 +5141,15 @@ impl World {
     }
 
     /// Publication's conflict-restack validation status for `head` onto
-    /// `base`, the marker naming `validated` as the saved validated head.
-    fn conflict_publication(&self, validated: &str, head: &str, base: &str) -> Value {
+    /// `base`, the marker naming `validated` as the saved validated head,
+    /// under the declaration `extra` overrides.
+    fn conflict_publication(
+        &self,
+        validated: &str,
+        head: &str,
+        base: &str,
+        extra: &[(&str, &str)],
+    ) -> Value {
         fs::write(
             self.worktree
                 .join(format!("tmp/restack-conflict-{ITEM_ID}")),
@@ -5144,9 +5165,13 @@ impl World {
                 "base": base,
             }),
             &[
-                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
-            ],
+                &[
+                    ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                    ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
+                ],
+                extra,
+            ]
+            .concat(),
         );
         ok(&out)["validation"]["status"].clone()
     }
@@ -5154,27 +5179,42 @@ impl World {
 
 /// A later conflict after an exact pass selects only what its resolution
 /// changed from the validated head merged onto the new base, each
-/// conflicted path counted as resolved, and publication holds that pass to
-/// its source's. With no passing source the run selects the whole branch.
+/// conflicted path as the base holds it, so a diff from that comparison
+/// adds no line the resolution did not write. With no passing source, or
+/// a start that falls back to local validation, the run keeps the whole
+/// branch and class.log names the cause.
 #[test]
 fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch() {
-    // (the second run names the first run's head, the first run's worker
-    // exit, the second run's selected paths, whether it narrowed)
-    for (named, source_exit, selected, narrowed) in [
-        (true, "0", "bin.dat\nshared.rs\n", true),
-        (true, "1", "own.rs\nshared.rs\n", false),
-        (false, "0", "own.rs\nshared.rs\n", false),
+    // (the first run's worker exit, the second run's CI world, the second
+    // run's selected paths where its selector ran, and the cause its
+    // class.log names, empty where it narrowed)
+    for (source_exit, second_ci, selected, cause) in [
+        ("0", "required", Some("shared.rs\n"), ""),
+        (
+            "1",
+            "required",
+            Some("own.rs\nshared.rs\n"),
+            "source-unproved",
+        ),
+        ("0", "rules-unread", None, "rules-unread"),
     ] {
-        let row = format!("named={named} source-exit={source_exit}");
+        let row = format!("source-exit={source_exit} second-ci={second_ci}");
+        let narrowed = cause.is_empty();
         let w = World::new();
         let ci = ci_world(&w, "required");
-        let fork = w.commit_files(&[("shared.rs", "original\n"), ("bin.dat", "orig\0")]);
+        let fork = w.commit_files(&[
+            ("shared.rs", "pre-existing\noriginal\n"),
+            ("bin.dat", "orig\0"),
+        ]);
         let first_base = w.restack_onto(
             &fork,
-            &[("shared.rs", "upstream 1\n"), ("bin.dat", "upstream 1\0")],
+            &[
+                ("shared.rs", "pre-existing\nupstream 1\n"),
+                ("bin.dat", "upstream 1\0"),
+            ],
             &[
                 ("own.rs", "own\n"),
-                ("shared.rs", "resolved 1\n"),
+                ("shared.rs", "pre-existing\nresolved 1\n"),
                 ("bin.dat", "mine\0"),
             ],
         );
@@ -5196,85 +5236,118 @@ fn a_later_conflict_selects_from_its_saved_validated_head_else_the_whole_branch(
             "{row}"
         );
 
-        // The base moves and conflicts again in the same files.
+        // The base moves and conflicts again in the same files; the
+        // resolution keeps the base's side of the binary.
         let second_base = w.move_base(
             &[
-                ("shared.rs", "upstream 2\n"),
+                ("shared.rs", "pre-existing\nupstream 2\n"),
                 ("bin.dat", "upstream 2\0"),
                 ("upstream-only.rs", "pub fn on_base() {}\n"),
             ],
             &[
                 ("own.rs", "own\n"),
-                ("shared.rs", "resolved 2\n"),
+                ("shared.rs", "pre-existing\nresolved 2\n"),
                 ("bin.dat", "upstream 2\0"),
             ],
         );
         let second_head = w.head();
         let second_selected = w.root.join("second-selected");
+        let second_world = match second_ci {
+            "required" => ci.clone(),
+            _ => rules_unread(&ci),
+        };
         let out = w.conflict_run(
-            &ci,
+            &second_world,
             &second_base,
-            named.then_some(first_head.as_str()),
+            Some(&first_head),
             "0",
             &second_selected,
         );
         let dir = directory(&out);
         let record = read_record(&w, &dir);
-        assert_eq!(field(&record, "verdict"), "pending", "{row}: {record}");
-        assert_eq!(field(&record, "head"), second_head, "{row}");
+        assert_eq!(field(&record, "head"), second_head, "{row}: {record}");
         assert_eq!(
-            fs::read_to_string(&second_selected).unwrap(),
+            field(&record, "ci-fallback"),
+            if second_ci == "required" {
+                ""
+            } else {
+                second_ci
+            },
+            "{row}: {record}"
+        );
+        assert_eq!(
+            fs::read_to_string(&second_selected).ok().as_deref(),
             selected,
             "{row}"
         );
-        let selected_base = fs::read_to_string(second_selected.with_extension("base")).unwrap();
-        let selected_base = selected_base.trim();
         let start = run_file(&dir, "start");
-        let start_field = |key: &str| {
-            start
-                .lines()
-                .find_map(|line| line.strip_prefix(&format!("{key}=")))
-                .unwrap_or_default()
-                .to_owned()
-        };
-        assert_eq!(start_field("restack-conflict-base"), second_base, "{row}");
-        assert_eq!(field(&record, "class-base"), selected_base, "{row}");
+        assert_eq!(field(&start, "restack-conflict-base"), second_base, "{row}");
+        let class_base = field(&record, "class-base");
+        let source_line = run_file(&dir, "class.log")
+            .lines()
+            .find_map(|line| line.strip_prefix("restack-conflict-source: "))
+            .unwrap_or_else(|| panic!("{row}: no restack-conflict-source line"))
+            .to_owned();
+        assert_eq!(
+            (
+                field(&source_line, "narrowed"),
+                field(&source_line, "cause")
+            ),
+            (narrowed.to_string(), cause.to_owned()),
+            "{row}"
+        );
+        assert_eq!(field(&source_line, "head"), first_head, "{row}");
         if narrowed {
-            assert_ne!(selected_base, second_base, "{row}");
+            assert_eq!(field(&source_line, "comparison"), class_base, "{row}");
             assert_eq!(
-                git(&w.worktree, &["rev-parse", &format!("{selected_base}^")]),
+                git(&w.worktree, &["rev-parse", &format!("{class_base}^")]),
                 second_base,
                 "{row}: the comparison stands on the pinned base"
             );
-            assert_eq!(start_field("restack-conflict-source"), first_head, "{row}");
+            assert_eq!(
+                field(&start, "restack-conflict-source"),
+                first_head,
+                "{row}"
+            );
+            // The comparison is the base plus what merged clean from the
+            // validated head: each conflicted path is the base's own.
+            assert_eq!(
+                git(
+                    &w.worktree,
+                    &["diff", "--name-only", &second_base, &class_base]
+                ),
+                "own.rs",
+                "{row}"
+            );
         } else {
-            assert_eq!(selected_base, second_base, "{row}");
-            assert_eq!(start_field("restack-conflict-source"), "", "{row}");
+            assert_eq!(class_base, second_base, "{row}");
+            assert_eq!(field(&start, "restack-conflict-source"), "", "{row}");
         }
-        if !narrowed {
+        if selected.is_none() {
             continue;
         }
-
-        // Publication reads the narrowed pass as exact while its source's
-        // pass stands, and owes a run once that pass no longer does.
-        let check = || w.conflict_publication(&first_head, &second_head, &second_base);
-        assert_eq!(check(), "exact", "{row}");
-        git(&w.worktree, &["checkout", "-q", "--detach", &first_head]);
-        let rerun = w.root.join("rerun-selected");
-        let out = w.conflict_run(&ci, &first_base, None, "1", &rerun);
-        assert_eq!(
-            field(&read_record(&w, &directory(&out)), "verdict"),
-            "FAILING"
-        );
-        git(&w.worktree, &["checkout", "-q", "main"]);
-        assert_eq!(check(), "owed", "{row}");
+        // The base the selector reads is the class base, and a rule scoped
+        // to the lines a diff from it adds sees only the resolution's own
+        // line in a conflicted file, never the one already there.
+        let selector_base = fs::read_to_string(second_selected.with_extension("base")).unwrap();
+        assert_eq!(selector_base.trim(), class_base, "{row}");
+        let added: Vec<String> = git(
+            &w.worktree,
+            &["diff", "-U0", &class_base, &second_head, "--", "shared.rs"],
+        )
+        .lines()
+        .filter(|line| line.starts_with('+') && !line.starts_with("+++"))
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(added, ["+resolved 2"], "{row}");
     }
 }
 
 /// Publication follows a narrowed conflict pass through each source it
 /// cites down to a whole-branch pass: two narrowed passes chained onto one
-/// stand, and a chain whose root run failed, whose middle run is gone, or
-/// which cites itself owes a run.
+/// stand, and a chain whose root run failed, whose root tree failed a later
+/// ordinary run, whose middle run is gone, or which cites itself owes a
+/// run.
 #[test]
 fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_pass() {
     // (the change made once the chain a <- b <- c passed, publication's
@@ -5282,6 +5355,7 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
     for (change, status) in [
         ("none", "exact"),
         ("root-failed", "owed"),
+        ("root-rerun-failed", "owed"),
         ("middle-gone", "owed"),
         ("cycle", "owed"),
     ] {
@@ -5329,6 +5403,15 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
                 assert_eq!(run(&base_a, None, "1").0, "FAILING", "{change}");
                 git(&w.worktree, &["checkout", "-q", "main"]);
             }
+            "root-rerun-failed" => {
+                // A local run with no conflict base fails at a's tree.
+                git(&w.worktree, &["checkout", "-q", "--detach", &a]);
+                let out = w.local(&[], &[("DEV_VALIDATE_CMD", "exit 1")]);
+                let record = read_record(&w, &directory(&out));
+                assert_eq!(field(&record, "verdict"), "FAILING", "{change}");
+                assert_eq!(field(&record, "head"), a, "{change}");
+                git(&w.worktree, &["checkout", "-q", "main"]);
+            }
             "middle-gone" => fs::remove_dir_all(&b_dir).unwrap(),
             "cycle" => {
                 // a passes again, narrowed from c, which cites b, which
@@ -5344,7 +5427,120 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
             }
             other => panic!("unknown change {other}"),
         }
-        assert_eq!(w.conflict_publication(&b, &c, &base_c), status, "{change}");
+        assert_eq!(
+            w.conflict_publication(&b, &c, &base_c, &[]),
+            status,
+            "{change}"
+        );
+    }
+}
+
+/// A later conflict whose trial merge names a directory, as git records a
+/// directory rename split with no index stage, keeps the whole branch: one
+/// comparison entry cannot stand for a directory.
+#[test]
+fn a_later_conflict_over_a_directory_keeps_the_whole_branch() {
+    let w = World::new();
+    let ci = ci_world(&w, "required");
+    let selected = w.root.join("selected");
+    fs::create_dir_all(w.worktree.join("dir")).unwrap();
+    let fork = w.commit_files(&[
+        ("dir/x", "x\n"),
+        ("dir/y", "y\n"),
+        ("shared.rs", "original\n"),
+    ]);
+    let base_a = w.restack_onto(
+        &fork,
+        &[("shared.rs", "upstream a\n")],
+        &[("shared.rs", "a\n"), ("dir/z", "z\n")],
+    );
+    let a = w.head();
+    let out = w.conflict_run(&ci, &base_a, None, "0", &selected);
+    assert_eq!(
+        field(&read_record(&w, &directory(&out)), "verdict"),
+        "pending"
+    );
+
+    // The base splits the directory a added to and changes shared.rs.
+    git(&w.worktree, &["checkout", "-q", "upstream"]);
+    for split in ["b", "c"] {
+        fs::create_dir_all(w.worktree.join(split)).unwrap();
+    }
+    git(&w.worktree, &["mv", "dir/x", "b/x"]);
+    git(&w.worktree, &["mv", "dir/y", "c/y"]);
+    let base_b = w.commit_files(&[("shared.rs", "upstream b\n")]);
+    git(&w.worktree, &["checkout", "-q", "-B", "main", &base_b]);
+    fs::create_dir_all(w.worktree.join("dir")).unwrap();
+    w.commit_files(&[("shared.rs", "b\n"), ("dir/z", "z\n")]);
+
+    let dir = directory(&w.conflict_run(&ci, &base_b, Some(&a), "0", &selected));
+    let source_line = run_file(&dir, "class.log")
+        .lines()
+        .find_map(|line| line.strip_prefix("restack-conflict-source: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(
+        (
+            field(&source_line, "narrowed"),
+            field(&source_line, "cause")
+        ),
+        ("false".to_owned(), "conflict-unrepresentable".to_owned())
+    );
+    assert_eq!(
+        field(&run_file(&dir, "start"), "restack-conflict-source"),
+        ""
+    );
+    assert_eq!(fs::read_to_string(&selected).unwrap(), "dir/z\nshared.rs\n");
+}
+
+/// A clean restack reuses a narrowed conflict pass only while the current
+/// declaration still admits every source it cites: a source that passed
+/// under the local fallback command owes a run once that command changes,
+/// though the narrowed run's own selector did not.
+#[test]
+fn a_clean_reuse_of_a_narrowed_pass_owes_a_run_once_its_source_is_no_longer_declared() {
+    // (the fallback command at publication, publication's status)
+    for (command, status) in [("echo full", "reused"), ("echo changed", "owed")] {
+        let w = World::new();
+        let ci = ci_world(&w, "required");
+        let selected = w.root.join("selected");
+        let resolved = |text: &'static str| [("own.rs", "own\n"), ("shared.rs", text)];
+        let fork = w.commit_files(&[("shared.rs", "original\n")]);
+        let base_a = w.restack_onto(&fork, &[("shared.rs", "upstream a\n")], &resolved("a\n"));
+        let a = w.head();
+        let a_dir = directory(&w.conflict_run(&rules_unread(&ci), &base_a, None, "0", &selected));
+        let record = read_record(&w, &a_dir);
+        assert_eq!(
+            (field(&record, "ci-fallback"), field(&record, "verdict")),
+            ("rules-unread".to_owned(), "pass".to_owned()),
+            "{command}"
+        );
+        // a started a second before b: clean reuse refuses a later conflict
+        // attempt the start seconds cannot order before b.
+        let start = run_file(&a_dir, "start");
+        let second = field(&start, "start");
+        let earlier = second.parse::<u64>().unwrap() - 1;
+        fs::write(
+            Path::new(&a_dir).join("start"),
+            start.replace(&format!("start={second}\n"), &format!("start={earlier}\n")),
+        )
+        .unwrap();
+        let base_b = w.move_base(&[("shared.rs", "upstream b\n")], &resolved("b\n"));
+        let b = w.head();
+        let dir = directory(&w.conflict_run(&ci, &base_b, Some(&a), "0", &selected));
+        assert_eq!(
+            field(&run_file(&dir, "start"), "restack-conflict-source"),
+            a,
+            "{command}"
+        );
+        // The base moves on with no conflict and the branch replays clean.
+        let base_d = w.move_base(&[("later.rs", "later\n")], &resolved("b\n"));
+        let d = w.head();
+        assert_eq!(
+            w.conflict_publication(&b, &d, &base_d, &[("DEV_VALIDATE_CMD", command)]),
+            status,
+            "{command}"
+        );
     }
 }
 

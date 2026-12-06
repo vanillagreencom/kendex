@@ -84,7 +84,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict --validated-head [VALIDATED_HEAD]
    ```
 
-   - A run that resolves to scoped CI then selects only what the resolution changed: the paths where the resolved tree differs from the trial merge of `[VALIDATED_HEAD]` onto `[RESTACK_BASE]`, each conflicted path counted as resolved, and what the selector reaches from them.
+   - A run that resolves to scoped CI then selects only what the resolution changed: the paths where the resolved tree differs from the trial merge of `[VALIDATED_HEAD]` onto `[RESTACK_BASE]`, each conflicted path taken as `[RESTACK_BASE]` holds it, and what the selector reaches from them.
    - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it.
    - A head with no exact pass in this worktree, or a run that falls back to local validation, keeps the whole-branch selection.
    - Publication accepts the narrowed pass only while the validated head's own pass still stands.

@@ -762,20 +762,30 @@ struct Narrowed {
     class: Classified,
 }
 
+/// Log that a conflict run naming `named` as its validated head keeps the
+/// whole-branch selection, and why.
+fn whole_branch(log: &mut String, named: &str, cause: &str) {
+    log.push_str(&format!(
+        "restack-conflict-source: head={named} narrowed=false cause={cause}\n"
+    ));
+}
+
 /// The worktree classified against the comparison a later conflict narrows
 /// from: the validated head `named` merged onto the restack base `base` as
-/// `git merge-tree` writes it, each conflicted path replaced by a
-/// placeholder no resolution holds, so every path the resolution settled
-/// differs from it. The comparison is committed on `base` into the
-/// repository's own store, since the selector reads it as
+/// `git merge-tree` writes it, each conflicted path as the base holds it,
+/// absent where the base lacks it. The comparison therefore holds only
+/// versions that stood before, and a conflicted path counts as changed
+/// wherever its resolution differs from the base. It is committed on
+/// `base` into the repository's own store, since the selector reads it as
 /// `DEV_VALIDATE_BASE` once the start's scratch store is gone. The snapshot
 /// is committed on the comparison, so the classifier's range from it holds
 /// the resolution alone. `None`, its cause on `log`, keeps the whole-branch
-/// selection: no exact pass at the named head to narrow from, or a
-/// comparison that could not be built or classified.
+/// selection: no exact pass at the named head to narrow from, a conflicted
+/// path that is a directory on either side, which one index entry cannot
+/// stand for, or a comparison that could not be built or classified.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the conflict comparison reads merge-tree's conflict exit and writes the trial merge, its placeholder and its commit into the repository's store, which the selector reads after the start"
+    reason = "the conflict comparison reads merge-tree's conflict exit and writes the trial merge, its conflicted paths' base versions and its commit into the repository's store, which the selector reads after the start"
 )]
 fn narrow_conflict(
     settings: &Settings,
@@ -786,9 +796,7 @@ fn narrow_conflict(
     log: &mut String,
 ) -> Result<Option<Narrowed>> {
     let whole = |log: &mut String, cause: &str| {
-        log.push_str(&format!(
-            "restack-conflict-source: head={named} narrowed=false cause={cause}\n"
-        ));
+        whole_branch(log, named, cause);
         Ok(None)
     };
     let commit_of = |log: &mut String, rev: &str| -> Result<Option<String>> {
@@ -820,12 +828,9 @@ fn narrow_conflict(
         Path::new("git"),
         "merge-tree-conflict-source",
         &[
-            "-c",
-            "merge.conflictStyle=merge",
             "merge-tree",
             "--write-tree",
             "--name-only",
-            "--no-messages",
             "-z",
             "--",
             base,
@@ -847,24 +852,33 @@ fn narrow_conflict(
     if !merged.status.success() && !conflicted {
         return whole(log, "merge-failed");
     }
-    let mut fields = merged.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
-    let tree = fields.next().and_then(|f| std::str::from_utf8(f).ok());
-    let paths: Option<Vec<&str>> = fields.map(|f| std::str::from_utf8(f).ok()).collect();
-    let (Some(tree), Some(paths)) = (tree.filter(|t| full_object_id(t)), paths) else {
+    let Some(trial) = crate::ops::push::trial_merge(&merged.stdout)
+        .filter(|trial| trial.conflicts.is_empty() != conflicted)
+    else {
         return whole(log, "merge-unreadable");
     };
-    if conflicted == paths.is_empty() {
-        return whole(log, "merge-unreadable");
-    }
-    let mut tree = tree.to_owned();
+    let mut tree = trial.tree.to_owned();
     if conflicted {
-        let placeholder = scratch.0.join("conflict-placeholder");
-        fs::write(
-            &placeholder,
-            "orch-runtime: conflicted in the restack comparison\n",
-        )
-        .map_err(|e| files::unreadable("conflict-placeholder", e))?;
-        let placeholder = placeholder.display().to_string();
+        let paths: Vec<&str> = trial.conflicts.into_iter().collect();
+        let (Some(at_base), Some(at_merge)) = (
+            tree_entries(worktree, base, &paths, log)?,
+            tree_entries(worktree, &tree, &paths, log)?,
+        ) else {
+            return whole(log, "comparison-unread");
+        };
+        let directory = |entries: &[(String, String)], path: &str| {
+            entries.iter().any(|(listed, _)| {
+                listed
+                    .strip_prefix(path)
+                    .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        if paths
+            .iter()
+            .any(|path| directory(&at_base, path) || directory(&at_merge, path))
+        {
+            return whole(log, "conflict-unrepresentable");
+        }
         let index = scratch.0.join("comparison-index");
         let env: [(&str, &OsStr); 1] = [("GIT_INDEX_FILE", index.as_os_str())];
         let indexed = |args: &[&str], log: &mut String| {
@@ -878,29 +892,28 @@ fn narrow_conflict(
                 log,
             )
         };
-        let Some(blob) = git(
-            worktree,
-            "hash-object-placeholder",
-            &["hash-object", "-w", "--", &placeholder],
-            log,
-        )?
-        else {
-            return whole(log, "comparison-unwritten");
-        };
-        let entries: Vec<String> = paths
-            .iter()
-            .map(|path| format!("100644,{},{path}", blob.trim()))
-            .collect();
-        let mut update = vec!["update-index", "--add"];
-        for entry in &entries {
-            update.extend(["--cacheinfo", entry.as_str()]);
+        let mut restore = vec![];
+        let mut remove = vec![];
+        for path in &paths {
+            match at_base.iter().find(|(listed, _)| listed == path) {
+                Some((_, entry)) => restore.extend(["--cacheinfo", entry.as_str()]),
+                None => remove.push(*path),
+            }
         }
-        let written = match indexed(&["read-tree", &tree], log)? {
-            Some(_) => match indexed(&update, log)? {
-                Some(_) => indexed(&["write-tree"], log)?,
-                None => None,
-            },
-            None => None,
+        let updates = [
+            (&["update-index", "--add"][..], restore),
+            (&["update-index", "--force-remove", "--"][..], remove),
+        ];
+        let mut written = indexed(&["read-tree", &tree], log)?.is_some();
+        for (command, operands) in updates {
+            if written && !operands.is_empty() {
+                written = indexed(&[command, operands.as_slice()].concat(), log)?.is_some();
+            }
+        }
+        let written = if written {
+            indexed(&["write-tree"], log)?
+        } else {
+            None
         };
         let Some(written) = written else {
             return whole(log, "comparison-unwritten");
@@ -954,6 +967,41 @@ fn narrow_conflict(
         comparison,
         class,
     }))
+}
+
+/// Each file at or under `paths` in `treeish`, as `ls-tree -r` lists it:
+/// its path and the `mode,object,path` a `--cacheinfo` entry takes. `None`
+/// is a listing that could not be read or parsed.
+fn tree_entries(
+    worktree: &Path,
+    treeish: &str,
+    paths: &[&str],
+    log: &mut String,
+) -> Result<Option<Vec<(String, String)>>> {
+    let mut args = vec![
+        "--literal-pathspecs",
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        treeish,
+        "--",
+    ];
+    args.extend(paths);
+    let Some(listing) = git(worktree, "ls-tree-comparison", &args, log)? else {
+        return Ok(None);
+    };
+    // `<mode> SP <type> SP <object> TAB <path>`, as git-ls-tree documents.
+    Ok(listing
+        .split('\0')
+        .filter(|row| !row.is_empty())
+        .map(|row| {
+            let (meta, path) = row.split_once('\t')?;
+            let mut meta = meta.split(' ');
+            let (mode, _, object) = (meta.next()?, meta.next()?, meta.next()?);
+            Some((path.to_owned(), format!("{mode},{object},{path}")))
+        })
+        .collect())
 }
 
 /// The selector's preview: its `selection=` and `expected-secs=` lines.
@@ -1595,6 +1643,23 @@ fn settle(
         if mode != ValidateMode::Ci && !req.restack_conflict {
             class = read(&class_base, &mut log)?;
         }
+    }
+    // A conflict start that names a validated head and never reached the
+    // narrowing says why it keeps the whole branch; the narrowing runs only
+    // under a CI admission that leaves no fallback, and logs its own
+    // outcome.
+    let unnarrowed = if docs_mode {
+        Some("docs-only")
+    } else if req.reproduce {
+        Some("reproduce")
+    } else {
+        ci_fallback.as_deref()
+    };
+    if req.restack_conflict
+        && let Some(named) = validated_head
+        && let Some(cause) = unnarrowed
+    {
+        whole_branch(&mut log, named, cause);
     }
     if mode != ValidateMode::Full && mode != ValidateMode::Ci {
         // The range command where declared, else the whole battery.
