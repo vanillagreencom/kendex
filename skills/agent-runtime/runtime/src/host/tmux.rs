@@ -1245,9 +1245,13 @@ pub(crate) enum RetiredPane {
 /// The acting server evaluates every predicate on its command queue. Read
 /// the exact pane afterward because hooks can print or fail after it is gone.
 /// `if-shell` never starts a server (tmux's `cmd-if-shell.c` entry carries no
-/// `CMD_STARTSERVER`), so the call needs no `-N`, which clients before 3.1
+/// `CMD_STARTSERVER`), so the call needs no `-N`, which clients before 3.2
 /// refuse.
 pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
+    close_dead_pane_by(&Client::of(pane.server.pid), pane)
+}
+
+fn close_dead_pane_by(client: &Client, pane: &Pane) -> RetiredPane {
     let id = &pane.id;
     if !id
         .strip_prefix('%')
@@ -1258,7 +1262,6 @@ pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
         };
     }
     let server = &pane.server;
-    let client = Client::of(server.pid);
     let socket = server.socket.display().to_string();
     let same_server = same_server_format(server);
     let dead = format!("#{{&&:#{{==:#{{pane_id}},{id}}},#{{==:#{{pane_dead}},1}}}}");
@@ -1266,7 +1269,7 @@ pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
     let eligible = format!("#{{&&:{same_server},#{{&&:{dead},{siblings}}}}}");
     let action = format!("kill-pane -t {id}");
     let output = run(
-        &client,
+        client,
         "close-dead-pane",
         &[
             "-S", &socket, "if-shell", "-F", "-t", id, &eligible, &action,
@@ -1308,16 +1311,14 @@ pub(crate) fn close_dead_pane(pane: &Pane) -> RetiredPane {
         Reading::Gone => RetiredPane::Closed,
         Reading::Live(PaneState::Running(_)) => RetiredPane::Preserved,
         Reading::Live(PaneState::Dead(_))
-            if sole_pane(&client, server, id).as_deref() == Some(id) =>
+            if sole_pane(client, server, id).as_deref() == Some(id) =>
         {
             RetiredPane::Preserved
         }
         Reading::Live(PaneState::Dead(_)) => RetiredPane::Unreadable {
             cause: match output {
                 Ok(output) if output.status.success() => "pane-still-dead".into(),
-                Ok(output) => {
-                    refused(&client, "close-dead-pane", &stderr_text(&output)).to_string()
-                }
+                Ok(output) => refused(client, "close-dead-pane", &stderr_text(&output)).to_string(),
                 Err(error) => error.to_string(),
             },
         },
@@ -2295,7 +2296,19 @@ esac
             crate::launch::shell_quote(&script)
         );
         private.ask(&["set-hook", "-g", "after-kill-pane", &hook]);
-        assert_eq!(close_dead_pane(&dead), RetiredPane::Closed);
+        // A client before 3.2 refuses `-N`; the close never passes it.
+        let older = dir.path().join("tmux");
+        super::super::write_executable(
+            &older,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = -N ]; then printf '%s\\n' 'tmux: unknown option -- N' >&2; exit 1; fi\nexec {} \"$@\"\n",
+                crate::launch::shell_quote(&own_program(server.pid).unwrap().display().to_string())
+            ),
+        );
+        assert_eq!(
+            close_dead_pane_by(&Client::Own(older), &dead),
+            RetiredPane::Closed
+        );
         assert_eq!(pane_state(server, &second), Reading::Gone);
         assert_eq!(pane_fields(server, &sole.id), revived);
         assert_eq!(std::fs::read_to_string(&hook_seen).unwrap(), "hook-ran");

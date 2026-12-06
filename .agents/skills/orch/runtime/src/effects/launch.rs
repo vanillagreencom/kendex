@@ -3033,6 +3033,174 @@ mod tests {
     use super::*;
     use crate::state::{LaneStatus, ModelClass};
 
+    /// A tmux server the row started on its own socket, ended when the row
+    /// ends.
+    struct OwnServer(agent_runtime::intent::TmuxEndpoint);
+
+    impl OwnServer {
+        fn start(dir: &Path) -> OwnServer {
+            let socket = dir.join("tmux.sock");
+            let tmux = |args: &[&str]| {
+                let out = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(&socket)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8(out.stdout).unwrap()
+            };
+            tmux(&[
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "t",
+                "exec sleep 600",
+            ]);
+            let identity = tmux(&["display-message", "-p", "#{pid} #{start_time}"]);
+            let (pid, start) = identity.trim().split_once(' ').unwrap();
+            OwnServer(agent_runtime::intent::TmuxEndpoint {
+                socket,
+                pid: pid.parse().unwrap(),
+                start: start.parse().unwrap(),
+            })
+        }
+
+        /// End the server and wait for its process to go.
+        fn end(&self) {
+            let _ = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&self.0.socket)
+                .arg("kill-server")
+                .output();
+            let pid = u32::try_from(self.0.pid).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !matches!(
+                agent_runtime::process::identity(pid),
+                agent_runtime::reading::Reading::Gone
+            ) {
+                assert!(std::time::Instant::now() < deadline, "the server ended");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for OwnServer {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&self.0.socket)
+                .arg("kill-server")
+                .output();
+        }
+    }
+
+    /// A fresh local launch under a Herdr controller opens on the newest
+    /// departed tmux server still standing. One that ended, or whose pid a
+    /// process started after it now holds, is passed over, and with none
+    /// standing the run's own reach serves; one that cannot be read refuses.
+    #[test]
+    fn a_fresh_launch_under_herdr_passes_over_departed_servers_that_ended() {
+        use agent_runtime::intent::TmuxEndpoint;
+        type Opened = std::result::Result<Option<TmuxEndpoint>, &'static str>;
+        let dir = tempfile::tempdir().unwrap();
+        let roots = agent_runtime::settings::Roots {
+            project: dir.path().into(),
+            common: dir.path().into(),
+        };
+        let settings = crate::settings::load(
+            &roots,
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().into()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let env = agent_runtime::journal::Env {
+            now_secs: 1_769_700_000,
+            now_nanos: 1_769_700_000_000_000_000,
+            nonce: 77,
+            owner: None,
+        };
+        let path = dir.path().join(agent_runtime::record::FLEET_FILE_NAME);
+        let run = super::super::Run::with_reach(
+            &path,
+            &settings,
+            agent_runtime::effects::Reach {
+                mail_program: dir.path().join("lane-mail"),
+                mail_root: dir.path().into(),
+                notice_to: agent_runtime::effects::NoticeAudience::Owner,
+                socket: None,
+            },
+            &env,
+            agent_runtime::record::Locking::FLOCK,
+            &agent_runtime::clock::SystemClock,
+        );
+        let overseer: agent_runtime::controller::Overseer = serde_json::from_value(json!({
+            "generation": 3,
+            "runtime": "herdr",
+            "herdr": {
+                "terminal": {"core": {"id": "fixture-core"}, "address": "t1"},
+                "original": {"pid": 302, "start": "ticks:4"},
+                "foreground": {"pid": 303, "start": "ticks:5"},
+            },
+        }))
+        .unwrap();
+        let live_dir = dir.path().join("live");
+        let ended_dir = dir.path().join("ended");
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::create_dir_all(&ended_dir).unwrap();
+        let live = OwnServer::start(&live_dir);
+        let ended = OwnServer::start(&ended_dir);
+        ended.end();
+        let ended = ended.0.clone();
+        let held_by = |start| TmuxEndpoint {
+            socket: ended.socket.clone(),
+            pid: u64::from(std::process::id()),
+            start,
+        };
+        // This test process holds the pid: started long after start 1, and
+        // before start 4_000_000_000, where it may still be that server.
+        let reused = held_by(1);
+        let unread = held_by(4_000_000_000);
+        let rows: [(Vec<TmuxEndpoint>, Opened); 5] = [
+            (vec![ended.clone()], Ok(None)),
+            (vec![reused.clone()], Ok(None)),
+            (
+                vec![ended.clone(), reused, live.0.clone()],
+                Ok(Some(live.0.clone())),
+            ),
+            (vec![live.0.clone(), ended], Ok(Some(live.0.clone()))),
+            (vec![unread], Err("server-unreachable")),
+        ];
+        for (departed, expected) in rows {
+            let opened = super::super::local_launch_endpoint(
+                &run,
+                TmuxLaunchRoute::Fresh,
+                Some(&overseer),
+                &departed,
+                false,
+            );
+            let opened = match opened {
+                Ok(None) => Ok(None),
+                Ok(Some(super::super::LaunchEndpoint::Exact {
+                    server,
+                    create_session: true,
+                })) => Ok(Some(TmuxEndpoint::from(&server))),
+                Ok(Some(_)) => panic!("{departed:?}: not an exact endpoint with its session"),
+                Err(error) => Err(error.key()),
+            };
+            assert_eq!(opened, expected, "{departed:?}");
+        }
+    }
+
     fn bound_lane(account: &str, mail_root: Option<&Path>) -> Lane {
         Lane {
             item: "KEN-7".to_owned(),

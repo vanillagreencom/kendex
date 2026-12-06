@@ -2493,23 +2493,32 @@ pub struct FleetState {
 }
 
 impl FleetState {
-    pub fn tmux_sockets(&self, watch: Option<PathBuf>) -> agent_runtime::effects::FleetSockets<'_> {
-        agent_runtime::effects::fleet_sockets(
+    /// The sockets the lanes of this state, read from the fleet record at
+    /// `path`, are searched on. A lane's saved reach that does not decode
+    /// refuses the whole set: a server searched without it may be the wrong
+    /// one.
+    pub fn tmux_sockets(
+        &self,
+        path: &Path,
+        watch: Option<PathBuf>,
+    ) -> Result<agent_runtime::effects::FleetSockets<'_>> {
+        let mut saved = Vec::new();
+        for lane in &self.lanes {
+            saved.extend(crate::ops::lane::saved_tmux_reach(path, lane)?);
+        }
+        Ok(agent_runtime::effects::fleet_sockets(
             &self.lane_tmux_servers,
             self.overseer
                 .as_ref()
                 .and_then(agent_runtime::effects::overseer_socket),
             watch,
         )
-        .with_saved(
-            self.lanes
-                .iter()
-                .filter_map(crate::ops::lane::saved_tmux_reach),
-        )
+        .with_saved(saved))
     }
 
     pub(crate) fn lane_tmux_server(
         &self,
+        path: &Path,
         lane: &Lane,
         watch: Option<PathBuf>,
     ) -> Result<agent_runtime::host::Server> {
@@ -2523,7 +2532,7 @@ impl FleetState {
         else {
             return Err(unrecorded().into());
         };
-        let sockets = self.tmux_sockets(watch);
+        let sockets = self.tmux_sockets(path, watch)?;
         match sockets.server(pid, start)? {
             Observed::Present(server) => Ok(server),
             Observed::Gone { cause } | Observed::Unobservable { cause } => {

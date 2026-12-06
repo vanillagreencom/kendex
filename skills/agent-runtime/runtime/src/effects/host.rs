@@ -110,6 +110,17 @@ pub enum WindowClose {
     },
 }
 
+/// How a retired tmux pane is closed. A mixed transfer's tmux pane, the
+/// tmux predecessor's or the tmux successor's, closes only once dead, by
+/// one conditional command on its server, so a running pane is preserved;
+/// a tmux transfer closes the pane alone; any other operation its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneRetirement {
+    DeadOnly,
+    Pane,
+    Window,
+}
+
 impl WindowClose {
     pub(crate) fn unreadable_cause(&self) -> Option<&str> {
         match self {
@@ -258,13 +269,24 @@ pub fn owner(intent: &Intent) -> Reading<Identity> {
     })
 }
 
+/// How far the derived start of the process on a recorded server's pid may
+/// pass that server's tmux `start_time` and still be read as the server.
+/// Both are whole seconds; the kernel derives `/proc/stat` `btime` from two
+/// clocks on each read, so it moves by a second; and NTP slews the wall
+/// clock under a long-lived server. A pid a reboot or a wrap handed on is
+/// held by a process started well past it.
+const SERVER_START_SLACK_SECS: u64 = 60;
+
 /// The reading of a socket that does not answer, from the recorded server
 /// process through the one identity reader: gone with its process, else
 /// unobservable, as a client of another tmux build where `refused` says so.
-/// A record carrying the pid alone is read by that pid.
+/// A record carrying the pid alone is read by that pid, and a process on it
+/// that started after the server's tmux start `server_start` is a reused
+/// pid, the server gone (`server-replaced`).
 pub fn unanswering(
     server: u64,
     process_start: Option<&str>,
+    server_start: Option<u64>,
     refused: Option<&Error>,
 ) -> Observed<Pane> {
     let Ok(pid) = u32::try_from(server) else {
@@ -280,6 +302,13 @@ pub fn unanswering(
         None => process::identity(pid),
     };
     match reading {
+        Reading::Live(identity)
+            if process_start.is_none() && started_after(&identity, server_start) =>
+        {
+            Observed::Gone {
+                cause: "server-replaced",
+            }
+        }
         Reading::Live(_) if refused.is_some_and(|e| e.key() == host::VERSION_MISMATCH) => {
             Observed::Unobservable {
                 cause: host::VERSION_MISMATCH,
@@ -293,6 +322,19 @@ pub fn unanswering(
         },
         Reading::Unreadable { cause } => Observed::Unobservable { cause },
     }
+}
+
+/// Whether `identity` started after a tmux server that started at epoch
+/// second `server_start`, by more than [`SERVER_START_SLACK_SECS`]. A start
+/// that cannot be read as an epoch second, as on a host without `/proc`,
+/// proves nothing.
+fn started_after(identity: &Identity, server_start: Option<u64>) -> bool {
+    server_start.is_some_and(|server_start| {
+        matches!(
+            observe::start_epoch(identity),
+            Reading::Live(started) if started > server_start.saturating_add(SERVER_START_SLACK_SECS)
+        )
+    })
 }
 
 /// The pane `id` on a server that answered, by its exact id. A pane the
@@ -323,6 +365,7 @@ fn observe_tmux_pane(opened: &crate::intent::TmuxOpened) -> Observed<Pane> {
             return unanswering(
                 opened.server,
                 opened.server_process_start.as_deref(),
+                Some(opened.server_start),
                 Some(&e),
             );
         }
@@ -351,8 +394,9 @@ fn observe_key(sockets: &FleetSockets<'_>, key: &PaneRef) -> Result<Observed<Pan
 /// one answering with that pid under another start is a reused pid, the
 /// recorded server gone with every pane it held (`server-unmatched`); none
 /// answering with that pid is read by the pid alone through the one
-/// identity reader: dead, the server and its panes are gone; live or
-/// unreadable, it is unobservable.
+/// identity reader: dead, or held by a process started after the recorded
+/// start, the server and its panes are gone; otherwise live or unreadable,
+/// it is unobservable.
 pub fn server_at(
     sockets: &[PathBuf],
     server_pid: u64,
@@ -379,7 +423,7 @@ pub fn server_at(
         Some(_) => Observed::Gone {
             cause: "server-unmatched",
         },
-        None => match unanswering(server_pid, None, refused.as_ref()) {
+        None => match unanswering(server_pid, None, server_start, refused.as_ref()) {
             Observed::Gone { cause } => Observed::Gone { cause },
             Observed::Unobservable { cause } => Observed::Unobservable { cause },
             Observed::Present(_) => unreachable!("unanswering never returns a pane"),
@@ -521,11 +565,7 @@ pub(crate) fn dedicated_tmux_predecessor(
     let socket = controller_socket(overseer, None)?;
     let key = TmuxEndpoint { socket, pid, start };
     let worker = predecessor_identity(overseer).ok_or_else(|| refuse("predecessor-unrecorded"))?;
-    if let DedicatedTmux::Ended { by } = read_dedicated_tmux(&key, &pane, &worker)?
-        && !dead_recovery
-    {
-        return Err(refuse(by));
-    }
+    read_dedicated_tmux(&key, &pane, &worker).require(dead_recovery)?;
     Ok((key, pane, worker))
 }
 
@@ -555,41 +595,61 @@ pub(crate) fn mixed_predecessor_matches(
     })
 }
 
-#[derive(PartialEq, Eq)]
-pub(crate) enum DedicatedTmux {
+/// A tmux predecessor's retirement, read from its exact server, its
+/// dedicated pane and its worker's identity.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TmuxRetirement {
     Standing,
     /// The worker is proved gone, and `by` names what became of its pane: kept
     /// dead, gone from its server, or gone with its exact server.
     Ended {
         by: &'static str,
     },
+    /// Neither standing nor ended is proved: the read failed, or the pane
+    /// holds something other than the recorded worker.
+    Unproven {
+        cause: &'static str,
+    },
 }
 
-fn read_dedicated_tmux(key: &TmuxEndpoint, pane: &str, worker: &Identity) -> Result<DedicatedTmux> {
-    let refuse = |key| Error::refused(key, &[]);
+impl TmuxRetirement {
+    /// The read as a step that needs the worker standing takes it: an ended
+    /// worker passes only where `ended_admits`, as the dead recovery's
+    /// admission does, and otherwise refuses with what became of its pane.
+    pub(crate) fn require(self, ended_admits: bool) -> Result<()> {
+        match self {
+            Self::Standing => Ok(()),
+            Self::Ended { .. } if ended_admits => Ok(()),
+            Self::Ended { by: cause } | Self::Unproven { cause } => Err(Error::refused(cause, &[])),
+        }
+    }
+}
+
+fn read_dedicated_tmux(key: &TmuxEndpoint, pane: &str, worker: &Identity) -> TmuxRetirement {
+    let unproven = |cause| TmuxRetirement::Unproven { cause };
     let ended = |by| match process::still_runs(worker) {
-        Reading::Gone => Ok(DedicatedTmux::Ended { by }),
-        Reading::Live(_) => Err(refuse("predecessor-foreground-mismatch")),
-        Reading::Unreadable { cause } => Err(refuse(cause)),
+        Reading::Gone => TmuxRetirement::Ended { by },
+        Reading::Live(_) => unproven("predecessor-foreground-mismatch"),
+        Reading::Unreadable { cause } => unproven(cause),
     };
     let server = match server_at(std::slice::from_ref(&key.socket), key.pid, Some(key.start)) {
         Observed::Present(server) => server,
         Observed::Gone { cause } => return ended(cause),
-        Observed::Unobservable { cause } => return Err(refuse(cause)),
+        Observed::Unobservable { cause } => return unproven(cause),
     };
     match host::pane_state(&server, pane) {
         Reading::Live(host::PaneState::Running(fields)) if fields.pid == worker.pid => {}
         Reading::Live(host::PaneState::Running(_)) => {
-            return Err(refuse("predecessor-pane-not-dedicated"));
+            return unproven("predecessor-pane-not-dedicated");
         }
         Reading::Live(host::PaneState::Dead(_)) => return ended(host::PANE_DEAD),
         Reading::Gone => return ended("pane-gone"),
-        Reading::Unreadable { cause } => return Err(refuse(cause)),
+        Reading::Unreadable { cause } => return unproven(cause),
     }
     match observe::foreground(worker.pid, &|_| false, Some(worker)) {
-        ProcessReading::Harness { identity } if identity == *worker => Ok(DedicatedTmux::Standing),
-        ProcessReading::Unread { cause } => Err(refuse(cause)),
-        _ => Err(refuse("predecessor-foreground-mismatch")),
+        ProcessReading::Harness { identity } if identity == *worker => TmuxRetirement::Standing,
+        ProcessReading::Unread { cause } => unproven(cause),
+        _ => unproven("predecessor-foreground-mismatch"),
     }
 }
 
@@ -684,7 +744,7 @@ pub fn proof_of(overseer: &Overseer, target: Option<&Target>, named: Option<&Pat
         Ok(_) => Proof::Unproven {
             cause: "server-replaced",
         },
-        Err(e) => match unanswering(server, None, Some(&e)) {
+        Err(e) => match unanswering(server, None, Some(start), Some(&e)) {
             Observed::Gone { cause } => Proof::Unproven { cause },
             Observed::Unobservable { cause } => Proof::Unreadable { cause },
             Observed::Present(_) => unreachable!("unanswering never returns a pane"),
@@ -2105,6 +2165,27 @@ impl Operation<'_> {
         self.obligations.record().mixed_reach().is_some()
     }
 
+    /// How this operation closes a tmux pane it retires, chosen once from
+    /// its recorded reach and op.
+    pub(crate) fn pane_retirement(&self) -> PaneRetirement {
+        if self.mixed() {
+            PaneRetirement::DeadOnly
+        } else if self.transfer().is_some() {
+            PaneRetirement::Pane
+        } else {
+            PaneRetirement::Window
+        }
+    }
+
+    /// Retire the standing pane as [`Self::pane_retirement`] chooses.
+    pub(crate) fn retire_pane(&mut self, pane: Standing<Pane>) -> Result<WindowClose> {
+        match self.pane_retirement() {
+            PaneRetirement::DeadOnly => self.close_retired_pane(pane),
+            PaneRetirement::Pane => Ok(WindowClose::Window(self.close_pane(pane)?)),
+            PaneRetirement::Window => Ok(WindowClose::Window(self.close_window(pane)?)),
+        }
+    }
+
     pub(crate) fn preserves_destination_shell(&self) -> bool {
         matches!(
             self.obligations.record().mixed_reach(),
@@ -2116,7 +2197,7 @@ impl Operation<'_> {
         clippy::disallowed_methods,
         reason = "retirement closes the exact dead predecessor through its recorded pane token"
     )]
-    pub(crate) fn close_retired_pane(&mut self, pane: Standing<Pane>) -> Result<WindowClose> {
+    fn close_retired_pane(&mut self, pane: Standing<Pane>) -> Result<WindowClose> {
         self.check_pane_token(&pane)?;
         self.write_signal()?;
         let (end, disposition) = match host::close_dead_pane(pane.key()) {
@@ -2202,37 +2283,22 @@ impl Operation<'_> {
                 Ok(_) => Observed::Gone {
                     cause: "server-replaced",
                 },
-                Err(e) => match unanswering(key.server, None, Some(&e)) {
+                Err(e) => match unanswering(key.server, None, Some(server_start), Some(&e)) {
                     Observed::Gone { cause } => Observed::Gone { cause },
                     Observed::Unobservable { cause } => Observed::Unobservable { cause },
                     Observed::Present(_) => unreachable!("unanswering never returns a pane"),
                 },
             }
         };
-        let transfer = source.is_some();
         Ok(match observed {
-            Observed::Present(state) => {
-                let pane = match state {
-                    host::PaneState::Running(_) if transfer => {
-                        self.discharge(Discharge::Pane {
-                            pane: key,
-                            end: PaneEnd::Preserved,
-                        })?;
-                        return Ok(WindowClose::Preserved);
-                    }
-                    host::PaneState::Running(fields) => fields.pane,
-                    host::PaneState::Dead(pane) => pane,
-                };
+            Observed::Present(
+                host::PaneState::Running(host::PaneFields { pane, .. })
+                | host::PaneState::Dead(pane),
+            ) => {
                 let token = self
                     .standing_pane(pane)
                     .unwrap_or_else(|_| unreachable!("the pane read by its standing key stands"));
-                if transfer {
-                    self.close_retired_pane(token)?
-                } else if self.op == crate::intent::EffectOp::RequestTransfer {
-                    WindowClose::Window(self.close_pane(token)?)
-                } else {
-                    WindowClose::Window(self.close_window(token)?)
-                }
+                self.retire_pane(token)?
             }
             Observed::Gone { cause } => {
                 self.discharge(Discharge::Pane {
@@ -2328,15 +2394,19 @@ impl Operation<'_> {
         Ok(true)
     }
 
-    pub(crate) fn read_transfer_tmux(&self) -> Option<Result<DedicatedTmux>> {
-        match self.obligations.record().mixed_reach() {
-            Some(crate::intent::MixedReach::TmuxToHerdr {
+    /// The tmux predecessor's retirement where this operation's recorded
+    /// reach has one: the one read every step of a tmux-to-Herdr transfer
+    /// takes of its predecessor.
+    pub(crate) fn read_predecessor_tmux(&self) -> Option<TmuxRetirement> {
+        use crate::intent::MixedReach;
+        match self.obligations.record().mixed_reach()? {
+            MixedReach::TmuxToHerdr {
                 predecessor,
                 pane,
                 worker,
                 ..
-            }) => Some(read_dedicated_tmux(predecessor, pane, worker)),
-            _ => None,
+            } => Some(read_dedicated_tmux(predecessor, pane, worker)),
+            MixedReach::HerdrToTmux { .. } | MixedReach::HerdrToHerdr { .. } => None,
         }
     }
 
@@ -2396,22 +2466,13 @@ impl Operation<'_> {
         self.write_signal()?;
 
         let guard_proof = match self.obligations.record().mixed_reach() {
-            Some(crate::intent::MixedReach::TmuxToHerdr {
-                predecessor,
-                pane,
-                worker,
-                ..
-            }) => {
-                read_dedicated_tmux(predecessor, pane, worker).and_then(|reading| match reading {
-                    DedicatedTmux::Standing => Ok(()),
-                    DedicatedTmux::Ended { by } => Err(Error::refused(by, &[])),
-                })
-            }
             Some(
                 crate::intent::MixedReach::HerdrToTmux { predecessor, .. }
                 | crate::intent::MixedReach::HerdrToHerdr { predecessor, .. },
             ) => predecessor.require_retirement_target(),
-            None => Ok(()),
+            Some(crate::intent::MixedReach::TmuxToHerdr { .. }) | None => self
+                .read_predecessor_tmux()
+                .map_or(Ok(()), |reading| reading.require(false)),
         };
         let answer = match guard_proof {
             Ok(_) => process::stop_tree_in(token.key(), owns, grace, Some(&guard))?,
@@ -3909,6 +3970,90 @@ pub fn fixed_id_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Rea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retired tmux pane closes by one choice from the operation's
+    /// recorded reach and op: every mixed direction only once dead, a tmux
+    /// transfer the pane alone, any other operation its window.
+    #[test]
+    fn a_retired_pane_closes_as_the_recorded_reach_and_op_choose() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = super::super::testing::settings(dir.path());
+        let env = crate::journal::Env {
+            now_secs: 1_769_700_000,
+            now_nanos: 1_769_700_000_000_000_000,
+            nonce: 77,
+            owner: None,
+        };
+        let path = dir.path().join(crate::record::FLEET_FILE_NAME);
+        let endpoint = json!({"socket": dir.path().join("t.sock"), "pid": 101, "start": 10});
+        let core = json!({"id": "fixture-core", "socket": dir.path().join("core.sock")});
+        let herdr = json!({
+            "terminal": {"core": core, "address": "t1"},
+            "original": {"pid": 302, "start": "ticks:4"},
+            "foreground": {"pid": 303, "start": "ticks:5"},
+        });
+        let mixed = |reach: Value| {
+            json!([{"kind": "mixed-transfer", "role": "runner", "reach": reach,
+                "progress": {"stop": {"state": "unsent"}}, "lane_tmux_servers": []}])
+        };
+        let rows = [
+            ("stop-controller", json!([]), PaneRetirement::Window),
+            (
+                "request-transfer",
+                json!([{"kind": "tmux-transfer", "role": "runner",
+                    "progress": {"stop": {"state": "unsent"}}}]),
+                PaneRetirement::Pane,
+            ),
+            (
+                "request-transfer",
+                mixed(
+                    json!({"direction": "tmux-to-herdr", "predecessor": endpoint,
+                    "pane": "%1", "worker": {"pid": 301, "start": "ticks:3"},
+                    "destination": core}),
+                ),
+                PaneRetirement::DeadOnly,
+            ),
+            (
+                "request-transfer",
+                mixed(json!({"direction": "herdr-to-tmux", "predecessor": herdr,
+                    "destination": endpoint, "session": "fleet"})),
+                PaneRetirement::DeadOnly,
+            ),
+            (
+                "request-transfer",
+                mixed(json!({"direction": "herdr-to-herdr", "predecessor": herdr,
+                    "destination": core})),
+                PaneRetirement::DeadOnly,
+            ),
+        ];
+        for (op, standing, expected) in rows {
+            let id = format!("{op}:overseer:3:1-1");
+            let intent: Intent = serde_json::from_value(json!({
+                "id": id, "op": op, "target": "overseer:3",
+                "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed",
+                "obligations": {"standing": standing, "discharged": [], "signalled": false},
+            }))
+            .unwrap();
+            let mut fleet: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
+            fleet["intents"] = json!([intent]);
+            std::fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
+            let run = super::super::testing::run(
+                &path,
+                &settings,
+                &env,
+                dir.path(),
+                dir.path().join("lane-mail"),
+                &crate::clock::SystemClock,
+            );
+            let operation = Operation::open(
+                &run,
+                &intent,
+                super::super::Bootstrap::controller(intent.op).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(operation.pane_retirement(), expected, "{op} {standing}");
+        }
+    }
 
     /// A dead recovery from a tmux controller to Herdr retires a worker
     /// proved gone whatever became of its pane: removed from its server, or

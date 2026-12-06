@@ -4836,7 +4836,9 @@ fn a_register_never_takes_a_record_another_live_or_unjudged_server_may_hold() {
     record.remove("harness_pid");
     record.remove("harness_start");
     record.insert("server".into(), json!(unjudged.pid().to_string()));
-    record.insert("server_start".into(), json!(1));
+    // A recorded start after the live process's own: that process may
+    // still be the server, so nothing judges it gone.
+    record.insert("server_start".into(), json!(4_000_000_000_u64));
     record.insert(
         "server_socket".into(),
         json!(dir_b.path().join("none.sock").display().to_string()),
@@ -7035,6 +7037,9 @@ fn a_signalled_controller_stop_never_refuses() {
     plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
     let mut fleet = runner.fleet();
     fleet["controller"]["server"] = json!(std::process::id().to_string());
+    // A recorded start after this process's own: it may still be the
+    // server, never one a reused pid replaced.
+    fleet["controller"]["server_start"] = json!(4_000_000_000_u64);
     runner.write_fleet(&fleet);
     runner.tools = Some(fixtures().join("kill-noop"));
     runner
@@ -8150,6 +8155,9 @@ fn a_notice_whose_send_got_no_answer_is_sent_once_more_by_the_heartbeat_and_neve
     // says nothing and sends no death alert of its own.
     let mut fleet = runner.fleet();
     fleet["controller"]["server"] = json!(predecessor.pid().to_string());
+    // A recorded start after that process's own: it may still be the
+    // server, never one a reused pid replaced.
+    fleet["controller"]["server_start"] = json!(4_000_000_000_u64);
     runner.write_fleet(&fleet);
     // The watch's heartbeat sends it once more, and marks it.
     let state = work.join(agent_runtime::record::FLEET_FILE_NAME);

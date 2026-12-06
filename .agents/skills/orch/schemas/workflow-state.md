@@ -269,7 +269,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 |---|---|---|---|
 | `lanes` | object[] | `launch-lane`, `close-lane`, `park-lane`, `reserve-lane`, `release-lane`, `admit`, `state merge`, `record-surface-lane`, the watch | One record per lane ([§ Lane records](#lane-records)). |
 | `tmux` | object | `launch-lane` | `{session}`: the tmux session the fleet's lane windows open in. |
-| `lane_tmux_servers` | object[] | agent-runtime's transfer outcome | Retained tmux endpoints `{socket, pid, start}`, newest departure first. |
+| `lane_tmux_servers` | object[] | agent-runtime's transfer request and transfer outcome | Retained tmux endpoints `{socket, pid, start}`, newest departure first. |
 | `controller` | object | agent-runtime's controller transitions, `orch-runtime register --fleet` | The overseer session ([§ Controller](#controller)). |
 | `intents` | object[] | agent-runtime's journal | Operation rows with phase, obligations and outcome. The watch prunes settled rows under [§ Prune](#prune). |
 | `handoff` | object | `record-overseer-ledger` entry `handoff` | The overseer's own hand-off: `{handoff_file, pane_key, session_id, context, written_at}`. |

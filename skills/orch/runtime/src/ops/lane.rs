@@ -2093,14 +2093,18 @@ const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
 
-/// The exact endpoint a live lane's confirmed launch saved. A row that does
-/// not decode gives none, so readers search by the launch's own pid and
-/// start; [`tmux_launch_route`] refuses that row before any relaunch.
-pub(crate) fn saved_tmux_reach(lane: &Lane) -> Option<agent_runtime::intent::TmuxEndpoint> {
+/// The exact endpoint a live lane's confirmed launch saved: the one reading
+/// of `tmux_reach`. A `done` row names none; a value that does not decode
+/// refuses `record-shape` with the fleet record's `path`, never reads as
+/// absent.
+pub(crate) fn saved_tmux_reach(
+    path: &Path,
+    lane: &Lane,
+) -> Result<Option<agent_runtime::intent::TmuxEndpoint>> {
     if lane.status == LaneStatus::Done {
-        return None;
+        return Ok(None);
     }
-    serde_json::from_value(lane.extra.get(TMUX_REACH)?.clone()).ok()
+    Ok(record::field(path, &lane.extra, TMUX_REACH)?)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2123,8 +2127,10 @@ pub(crate) fn tmux_launch_route(
     let Some(lane) = lane.filter(|lane| lane.status != LaneStatus::Done) else {
         return Ok(TmuxLaunchRoute::Fresh);
     };
-    if let Some(server) = record::field(path, &lane.extra, TMUX_REACH)? {
-        return Ok(TmuxLaunchRoute::Recorded { server });
+    if let Some(endpoint) = saved_tmux_reach(path, lane)? {
+        return Ok(TmuxLaunchRoute::Recorded {
+            server: endpoint.server()?,
+        });
     }
     if let Some(route) = record::field(path, &lane.extra, LEGACY_TMUX_REACH)? {
         return Ok(route);

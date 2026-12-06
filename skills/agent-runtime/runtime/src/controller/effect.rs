@@ -33,9 +33,10 @@ use crate::effects::prepare::{
 };
 use crate::effects::{
     Binding, Bootstrap, Claimant, Companion, ControllerRecovered as Recovered, EffectOutcome,
-    Foreground, Identity, Observed, OpenRefusal, Operation, Polled, ProcessRead, Proof, Published,
-    Recorded, Server, SessionFloor, State, Stop, Target, TurnConfirm, WindowClose, Wire, Word,
-    close_idle_shell, opening_observation, overseer_target_of, read_intent, read_overseer,
+    Foreground, Identity, Observed, OpenRefusal, Operation, PaneRetirement, Polled, ProcessRead,
+    Proof, Published, Recorded, Server, SessionFloor, State, Stop, Target, TurnConfirm,
+    WindowClose, Wire, Word, close_idle_shell, opening_observation, overseer_target_of,
+    read_intent, read_overseer,
 };
 use crate::error::{Error, Result};
 use crate::harness::Harness;
@@ -342,15 +343,9 @@ fn successor_exited(
     let mut observation = json!({"cause": cause, "note": "successor-exited"});
     if let Observed::Present(Runner::Tmux(pane)) = operation.observe_runner(opened)?
         && let Ok(token) = operation.standing_pane(pane)
+        && let Some(cause) = operation.retire_pane(token)?.unreadable_cause()
     {
-        let close = if operation.transfer().is_some() {
-            operation.close_pane(token)?
-        } else {
-            operation.close_window(token)?
-        };
-        if let host::Close::Unreadable { cause } = close {
-            observation["cleanup"] = json!({"cause": cause});
-        }
+        observation["cleanup"] = json!({"cause": cause});
     }
     failed_after_retirement(
         operation,
@@ -963,17 +958,17 @@ fn resolve_predecessor(
             Err(cause) => Err(("predecessor-unreadable", Some(cause))),
         });
     }
-    if mode == Mode::Transfer
-        && let Some(reading) = operation.read_transfer_tmux()
-    {
-        use crate::effects::DedicatedTmux;
+    if let Some(reading) = operation.read_predecessor_tmux() {
+        use crate::effects::TmuxRetirement;
         match reading {
-            Ok(DedicatedTmux::Standing) => {}
-            Ok(DedicatedTmux::Ended { .. }) if live => {
+            TmuxRetirement::Standing => {}
+            TmuxRetirement::Ended { .. } if live => {
                 return Ok(Err(("predecessor-not-live", None)));
             }
-            Ok(DedicatedTmux::Ended { by }) => return Ok(Ok(Predecessor::Absent { by })),
-            Err(error) => return Ok(Err(("predecessor-unreadable", Some(error.key())))),
+            TmuxRetirement::Ended { by } => return Ok(Ok(Predecessor::Absent { by })),
+            TmuxRetirement::Unproven { cause } => {
+                return Ok(Err(("predecessor-unreadable", Some(cause))));
+            }
         }
     }
     Ok(
@@ -2951,17 +2946,12 @@ fn stop_runner(
     };
     match &stop {
         Stop::Stopped { .. } | Stop::AlreadyGone | Stop::IdentityStale => {
-            if operation.mixed()
-                && let Ok(token) = operation.standing_pane(pane.clone())
+            // A pane closed alone is killed whatever runs in it, so a stop
+            // that did not end the identity itself first proves the pane
+            // still holds it.
+            if operation.pane_retirement() == PaneRetirement::Pane
+                && !matches!(stop, Stop::Stopped { .. })
             {
-                return Ok(match operation.close_retired_pane(token)? {
-                    WindowClose::Preserved => "gone",
-                    WindowClose::Unobservable { cause } => cause,
-                    WindowClose::Window(host::Close::Unreadable { .. }) => "pane-unreadable",
-                    _ => word,
-                });
-            }
-            if operation.transfer().is_some() && !matches!(stop, Stop::Stopped { .. }) {
                 match operation.pane_pid(pane)? {
                     Reading::Live(pid) if identity.is_some_and(|id| id.pid != pid) => {
                         return Ok("pane-foreground-changed");
@@ -2971,13 +2961,16 @@ fn stop_runner(
                 }
             }
             if let Ok(token) = operation.standing_pane(pane.clone()) {
-                let close = if operation.transfer().is_some() {
-                    operation.close_pane(token)?
-                } else {
-                    operation.close_window(token)?
-                };
-                if matches!(close, host::Close::Unreadable { .. }) {
-                    return Ok("close-unreadable");
+                match operation.retire_pane(token)? {
+                    WindowClose::Preserved => return Ok("gone"),
+                    WindowClose::Unobservable { cause } => return Ok(cause),
+                    WindowClose::Window(host::Close::Unreadable { .. }) => {
+                        return Ok("close-unreadable");
+                    }
+                    WindowClose::Window(host::Close::Closed | host::Close::AlreadyGone)
+                    | WindowClose::Gone { .. }
+                    | WindowClose::Unrecorded
+                    | WindowClose::Herdr { .. } => {}
                 }
             }
         }

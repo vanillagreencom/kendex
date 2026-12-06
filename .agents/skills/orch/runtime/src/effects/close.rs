@@ -329,7 +329,7 @@ fn read_lane(path: &Path, item: &str, watch: Option<PathBuf>) -> Result<LaneSnap
                             .is_some_and(Value::is_null)
                 }
             };
-            let sockets = fleet.tmux_sockets(watch);
+            let sockets = fleet.tmux_sockets(path, watch)?;
             let socket = if let Some((server, start)) = lane
                 .launch
                 .as_ref()
@@ -1075,7 +1075,7 @@ impl Close<'_> {
     /// provider where it is hosted, then closed, kept or parked.
     fn running(mut self) -> Result<Closed> {
         let socket = self.socket.as_deref();
-        let mut judged = lanes::judge(self.settings, self.lane, socket, None);
+        let mut judged = lanes::judge(self.settings, self.path, self.lane, socket, None);
         // A limit banner stays on a parked lane's screen after its window
         // resets, since the lane takes no turn to scroll it away: a usage
         // wall is weighed against the record's account and lifts only where
@@ -1089,7 +1089,7 @@ impl Close<'_> {
         {
             let read = self.wall(banner);
             if read.lifts() {
-                judged = lanes::judge(self.settings, self.lane, socket, Some(true));
+                judged = lanes::judge(self.settings, self.path, self.lane, socket, Some(true));
             }
             wall = Some(read);
         }
@@ -2221,7 +2221,7 @@ impl Close<'_> {
             return Ok(());
         }
         let socket = self.socket.as_deref();
-        let read = || match lanes::judge(self.settings, self.lane, socket, None) {
+        let read = || match lanes::judge(self.settings, self.path, self.lane, socket, None) {
             LaneState::Exited | LaneState::Gone => Some(Ok(())),
             LaneState::Unreadable { cause } => Some(Err(refused(
                 "pane-read-failed",

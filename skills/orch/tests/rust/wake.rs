@@ -2936,6 +2936,61 @@ fn a_key_reaches_the_dialog_a_lane_shows_through_its_recorded_window() {
     );
 }
 
+/// A lane confirmed on a tmux server that neither the controller record,
+/// the watch nor any retained endpoint names is reached on the exact
+/// endpoint its confirmation saved.
+#[test]
+fn a_key_reaches_a_lane_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
+    let mut fleet = Fleet::new();
+    fleet.set_overseer(json!({"generation": 1}));
+    fleet.settings.reach = Some(agent_runtime::effects::Reach {
+        mail_program: lane_mail().to_path_buf(),
+        mail_root: fleet.cwd.clone(),
+        notice_to: agent_runtime::effects::NoticeAudience::Owner,
+        socket: None,
+    });
+    let bin = fleet.root.join("own");
+    std::fs::create_dir(&bin).unwrap();
+    let typed = bin.join("typed");
+    let program = bin.join("claude");
+    write_executable(
+        &program,
+        format!(
+            "#!/bin/bash\nprintf 'Do you want to proceed?\\n\\xe2\\x9d\\xaf 1. Yes\\n  2. No\\n\\nEsc to cancel\\n'\nwhile IFS= read -r line; do printf '[%s]\\n' \"$line\" >> '{}'; done\n",
+            typed.display()
+        ),
+    );
+    let own = Server::start(&bin, "own");
+    let pane = own.open_window(
+        "lead-2",
+        &fleet.cwd,
+        &format!("exec {} --session-id lead-2", program.display()),
+    );
+    own.await_composer(&pane);
+    let pid = own.pane_pid(&pane);
+    let stub = StubPane {
+        id: pane,
+        pid,
+        start: start_of(pid),
+        session: "lead-2".to_owned(),
+    };
+    let mut lane = fleet.lane("KEN-2", "claude", &stub);
+    lane["launch"]["server"] = json!(own.pid);
+    lane["launch"]["server_start"] = json!(own.start);
+    lane["tmux_reach"] = json!({"socket": own.socket, "pid": own.pid, "start": own.start});
+    fleet.set_lanes(vec![lane]);
+    let pressed = wake::press_key(&fleet.settings, &fleet.fleet_file(), "KEN-2", "Enter")
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(pressed["delivery"], "pressed", "{pressed}");
+    let read = || std::fs::read_to_string(&typed).unwrap_or_default();
+    let deadline = Instant::now() + secs(5);
+    while read().is_empty() {
+        assert!(Instant::now() < deadline, "the dialog took no key");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(read(), "[]\n");
+}
+
 /// A `pane=verb` lane on the planted provider `box` under the fleet's
 /// root, which answers from `answers` (`lane-host.json` beside it):
 /// [`hosted_lane`]'s record, its window a viewer's (`viewer: true`), a live
@@ -4887,6 +4942,43 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         "{:?}",
         released.get("overseer-notice", &key)
     );
+    // An idle pane whose account reads room again at the deadline is
+    // walked and told the same way: the receipt never sends its resume
+    // twice, so a pass that only asked it again would wait for ever.
+    let mut roomy = baseline.clone();
+    apply(
+        &mut roomy,
+        observe_at(&baseline, &second, true, sent + patience),
+    );
+    assert_eq!(walks.get(), 2);
+    assert!(
+        roomy
+            .get("overseer-notice", &key)
+            .is_some_and(|told| told.split(' ').any(|state| state == "reset-unconfirmed")),
+        "{:?}",
+        roomy.get("overseer-notice", &key)
+    );
+    // The walk's reading moves the wall's reset. The receipt owns the
+    // episode's one send whatever reset its row names: room returning
+    // after that types nothing more.
+    let moved_reset = row.replacen("\"reset_at\":\"100\"", "\"reset_at\":\"200\"", 1);
+    assert_ne!(moved_reset, row);
+    let mut moved = baseline.clone();
+    moved.apply(Change::Set {
+        kind: "overseer-wall-reset".into(),
+        identity: key.clone(),
+        value: "200".into(),
+    });
+    let walked = observe_at(&moved, &second, true, sent + patience);
+    apply(&mut moved, walked);
+    assert_eq!(walks.get(), 3);
+    moved.apply(Change::Set {
+        kind: wake::RESUME_KIND.into(),
+        identity: OVERSEER_TARGET.into(),
+        value: moved_reset,
+    });
+    run_once(&mut body, &moved, &clock).unwrap();
+    assert_eq!(std::fs::read_to_string(&input).unwrap(), line);
     let old_transcript = transcript.with_extension("saved");
     std::fs::rename(&transcript, &old_transcript).unwrap();
     std::fs::create_dir(&transcript).unwrap();

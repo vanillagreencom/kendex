@@ -166,6 +166,21 @@ impl HerdrReset {
         serde_json::from_str(row.strip_prefix(HERDR_RESET_PREFIX)?).ok()
     }
 
+    /// Whether `mark` is this reset's receipt: a send for the same wall
+    /// episode on the same native target and account binding. The reset
+    /// instant is no part of it, since a later account reading moves it
+    /// and the episode still owns its one send.
+    fn owns(&self, mark: &WakeMark) -> bool {
+        mark.resume
+            .as_deref()
+            .and_then(Self::from_row)
+            .is_some_and(|sent| {
+                sent.wake == self.wake
+                    && sent.account_digest == self.account_digest
+                    && sent.walled_at == self.walled_at
+            })
+    }
+
     /// A receipt without a confirmation still owns its one possible send.
     /// `Ok(None)` is no mark of this row and target; a wake record that
     /// cannot be read or parsed is its error, never that absence.
@@ -177,7 +192,7 @@ impl HerdrReset {
         let Some(mark) = record.get(HERDR_RESET_RECEIPT) else {
             return Ok(None);
         };
-        if mark.resume.as_deref() != Some(row)
+        if !reset.owns(mark)
             || !matches!(&mark.target, WakeTarget::Herdr { herdr } if *herdr == reset.wake)
         {
             return Ok(None);
@@ -1164,15 +1179,19 @@ impl Wake {
     }
 
     fn lane_socket(&self, fleet: &FleetState, lane: &Lane) -> Result<LaneSocket> {
-        if fleet.lane_tmux_servers.is_empty() && crate::ops::lane::saved_tmux_reach(lane).is_none()
+        if fleet.lane_tmux_servers.is_empty()
+            && crate::ops::lane::saved_tmux_reach(&self.fleet, lane)?.is_none()
         {
             return Ok(LaneSocket {
                 path: self.socket(fleet)?,
                 start: None,
             });
         }
-        let server =
-            fleet.lane_tmux_server(lane, crate::effects::fleet_reach(&self.settings)?.socket)?;
+        let server = fleet.lane_tmux_server(
+            &self.fleet,
+            lane,
+            crate::effects::fleet_reach(&self.settings)?.socket,
+        )?;
         Ok(LaneSocket {
             path: server.socket,
             start: Some(server.start),
@@ -1926,8 +1945,9 @@ impl Wake {
     ) -> Result<bool> {
         let standing = record.get(HERDR_RESET_RECEIPT).cloned();
         let cause = || Some(WALL_CAUSE.to_owned());
+        let reset = HerdrReset::from_row(&resume.row);
         if let Some(mut mark) = standing.clone().filter(|mark| {
-            mark.resume.as_deref() == Some(resume.row.as_str()) && mark.target == target.key
+            reset.as_ref().is_some_and(|reset| reset.owns(mark)) && mark.target == target.key
         }) {
             if matches!(mark.outcome, Some(WakeOutcome::Delivered { .. })) {
                 return Ok(mark.unread == unread);
@@ -2284,7 +2304,13 @@ impl Wake {
             }
             Route::Send { lane, .. } => {
                 match (
-                    super::lanes::judge(&self.settings, lane, target.socket.as_deref(), None),
+                    super::lanes::judge(
+                        &self.settings,
+                        &self.fleet,
+                        lane,
+                        target.socket.as_deref(),
+                        None,
+                    ),
                     provider_stop,
                 ) {
                     (LaneState::Idle { .. }, _) => Read::Idle { turns: 0 },

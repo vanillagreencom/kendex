@@ -534,11 +534,12 @@ fn a_lane_is_found_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
     lane["tmux_reach"] = json!({
         "socket": server.socket, "pid": server.pid, "start": server.start,
     });
-    fleet.set_lanes(vec![lane]);
+    fleet.set_lanes(vec![lane.clone()]);
     fleet.set_overseer(json!({"generation": 1}));
     let state = fleet.read();
     let found = state
-        .tmux_sockets(None)
+        .tmux_sockets(&fleet.path(), None)
+        .unwrap()
         .server(u64::from(server.pid), Some(server.start))
         .unwrap();
     let agent_runtime::effects::Observed::Present(found) = found else {
@@ -548,6 +549,15 @@ fn a_lane_is_found_on_its_saved_endpoint_when_no_fleet_socket_names_it() {
         (found.socket, found.pid, found.start),
         (server.socket.clone(), server.pid, server.start)
     );
+
+    // A saved reach that does not decode refuses the search: a server
+    // searched without it may be the wrong one.
+    lane["tmux_reach"] = json!({"socket": server.socket, "pid": "unread", "start": server.start});
+    fleet.set_lanes(vec![lane]);
+    let Err(error) = fleet.read().tmux_sockets(&fleet.path(), None) else {
+        panic!("an undecodable saved reach refuses");
+    };
+    assert_eq!(error.key(), "record-shape", "{error}");
 }
 
 /// The pane gone from its server, its server ended, and its server's pid

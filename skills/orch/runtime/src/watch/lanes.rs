@@ -1154,7 +1154,7 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
         Ok(caps) => (HostRead::of(&scripts, lane, caps), Some(caps.files)),
     };
     let readers = Readers::kernel();
-    let sockets = fleet.tmux_sockets(crate::effects::fleet_reach(settings)?.socket);
+    let sockets = fleet.tmux_sockets(path, crate::effects::fleet_reach(settings)?.socket)?;
     let observed = read_lane(lane, &readers, &sockets, host, None, &scripts);
     let mut said = Produced::default();
     let (counters, doc, _) = lane_state(
@@ -1196,10 +1196,19 @@ pub fn status(settings: &Settings, path: &Path, item: &str) -> crate::error::Res
 /// observation duty looks.
 pub(crate) fn judge(
     settings: &Settings,
+    fleet_path: &Path,
     lane: &Lane,
     socket: Option<&Path>,
     account_room: Option<bool>,
 ) -> LaneState {
+    let saved = match crate::ops::lane::saved_tmux_reach(fleet_path, lane) {
+        Ok(saved) => saved,
+        Err(error) => {
+            return LaneState::Unreadable {
+                cause: error.to_string(),
+            };
+        }
+    };
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
     let hosts = Hosts::read(&scripts, [lane]);
     let host = match hosts.of(lane) {
@@ -1214,7 +1223,7 @@ pub(crate) fn judge(
             .ok()
             .and_then(|reach| reach.socket),
     )
-    .with_saved(crate::ops::lane::saved_tmux_reach(lane));
+    .with_saved(saved);
     read_lane(lane, &readers, &sockets, host, account_room, &scripts).state
 }
 
@@ -1362,7 +1371,16 @@ pub(super) fn observe_with_runner(pass: &Pass, runner: Option<(&TmuxEndpoint, &s
     }
     hosted::prune_close_markers(pass, &mut out);
     hosted::complete_parks(pass, &mut out);
-    let sockets = pass.fleet.tmux_sockets(pass.server.map(Path::to_path_buf));
+    let sockets = match pass
+        .fleet
+        .tmux_sockets(pass.fleet_path, pass.server.map(Path::to_path_buf))
+    {
+        Ok(sockets) => sockets,
+        Err(cause) => {
+            fail(&mut out, format!("lane-reach-unread cause={cause}"));
+            return out;
+        }
+    };
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
@@ -5118,6 +5136,93 @@ mod tests {
         let mut value: Value = serde_json::from_str(text).unwrap();
         edit(&mut value);
         value.to_string()
+    }
+
+    /// A lane confirmed on a tmux server that neither the caller's socket,
+    /// the fleet's reach nor any retained endpoint names is judged on the
+    /// exact endpoint its confirmation saved, never read gone.
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the row starts and ends its own private tmux server, which the judge reads"
+    )]
+    fn a_lane_is_judged_on_its_saved_endpoint_when_no_socket_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("own.sock");
+        let tmux = |args: &[&str]| {
+            let out = std::process::Command::new("tmux")
+                .arg("-S")
+                .arg(&socket)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        tmux(&[
+            "-f",
+            "/dev/null",
+            "new-session",
+            "-d",
+            "-s",
+            "t",
+            "exec sleep 600",
+        ]);
+        struct Ends<'a>(&'a Path);
+        impl Drop for Ends<'_> {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(self.0)
+                    .arg("kill-server")
+                    .output();
+            }
+        }
+        let _ends = Ends(&socket);
+        let identity = tmux(&["display-message", "-p", "#{pid} #{start_time} #{pane_id}"]);
+        let [pid, start, pane] = identity.split_whitespace().collect::<Vec<_>>()[..] else {
+            panic!("{identity}")
+        };
+        let (pid, start) = (pid.parse::<u64>().unwrap(), start.parse::<u64>().unwrap());
+        let roots = agent_runtime::settings::Roots {
+            project: dir.path().into(),
+            common: dir.path().into(),
+        };
+        let settings = crate::settings::load(
+            &roots,
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(dir.path().into()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let path = dir.path().join("workflow-state-oversee.json");
+        let lane = |saved: bool| -> Lane {
+            let mut lane = json!({
+                "item": "KEN-2", "harness": "claude", "model": "opus", "status": "running",
+                "window": "ken-2",
+                "launch": {"pane": pane, "server": pid, "server_start": start},
+            });
+            if saved {
+                lane["tmux_reach"] = json!({"socket": socket, "pid": pid, "start": start});
+            }
+            serde_json::from_value(lane).unwrap()
+        };
+        let unsaved = judge(&settings, &path, &lane(false), None, None);
+        assert!(
+            matches!(unsaved, LaneState::Gone | LaneState::Unreadable { .. }),
+            "{unsaved:?}"
+        );
+        let saved = judge(&settings, &path, &lane(true), None, None);
+        assert!(
+            !matches!(saved, LaneState::Gone | LaneState::Unreadable { .. }),
+            "{saved:?}"
+        );
     }
 
     /// A lane's recovery walks stay on its own host: the wall walk keeps the
