@@ -19383,6 +19383,11 @@ fn a_controller_launched_over_the_sessions_idle_shell_leaves_its_window_alone_un
         Row {
             name: "start, the record naming a pane on this server",
             plant: |server, runner| {
+                // No startup file runs: a login shell's profile runs
+                // programs in the pane's foreground group after its name
+                // reads `bash`, and the start's proof reads such a program
+                // as the predecessor standing.
+                let shell = format!("exec {} --noprofile --norc -i", pane_shell());
                 let out = tmux(
                     &server.socket,
                     &[
@@ -19393,6 +19398,7 @@ fn a_controller_launched_over_the_sessions_idle_shell_leaves_its_window_alone_un
                         "-P",
                         "-F",
                         "#{pane_id}",
+                        &shell,
                     ],
                 );
                 assert!(out.status.success(), "new-session: {}", stderr(&out));
