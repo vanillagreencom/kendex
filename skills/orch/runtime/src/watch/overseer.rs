@@ -75,7 +75,7 @@ use agent_runtime::controller::views::{
 };
 use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{
-    DEFAULT_CONTROLLER_PREFERENCE, DEFAULT_CONTROLLER_RESET_WAIT_SECS, EngineSettings, Succession,
+    DEFAULT_CONTROLLER_PREFERENCE, DEFAULT_CONTROLLER_RESET_WAIT_SECS, Succession,
 };
 
 use crate::settings::{Settings, WatchSettings};
@@ -1166,7 +1166,6 @@ fn judge(
 /// turn that returns ends the episode and its rows.
 fn continue_overseer(
     record: &Record,
-    terminal: &str,
     reads: &Reads,
     idle: IdleTurn,
     pass: &Pass,
@@ -1180,7 +1179,7 @@ fn continue_overseer(
     // A wall's resume is the walled case's, asked on a turn that already
     // returned: that return does not answer it.
     let prior = pass.baseline.get(wake::RESUME_KIND, target).filter(|row| {
-        wake::resume_cause(row, terminal).is_some_and(|cause| cause != wake::WALL_CAUSE)
+        wake::resume_cause(row, &pane_key).is_some_and(|cause| cause != wake::WALL_CAUSE)
     });
     let row = match &reads.rows {
         Some(Reading::Live(row)) if row.harness.as_deref() == Some(harness.name()) => Some(row),
@@ -1219,10 +1218,10 @@ fn continue_overseer(
     let key = match harness {
         Harness::Claude | Harness::Pi => {
             let Some(row) = row else { return };
-            format!("{terminal}|row:{}", row.position)
+            format!("{pane_key}|row:{}", row.position)
         }
         Harness::Codex | Harness::Copilot => format!(
-            "{terminal}|{:?}|{}",
+            "{pane_key}|{:?}|{}",
             row.map(|row| row.position),
             agent_runtime::session::text_digest(screen)
         ),
@@ -1439,35 +1438,17 @@ const TRANSFER_ROW: &str = "overseer-transfer";
 /// The duty's pass: the one verdict, stored in `slot`, then the count, the
 /// line and the request.
 pub fn observe(pass: &Pass, slot: &Slot) -> Produced {
-    ControllerObservation::default().read(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
+    observe_with_reset_bound(pass, slot, DEFAULT_CONTROLLER_RESET_WAIT_SECS)
 }
 
-#[derive(Default)]
-pub struct ControllerObservation<'a> {
-    engine: Option<&'a EngineSettings>,
+fn observe_with_reset_bound(pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
+    let mut out = Produced::default();
+    let judged = pass_verdict(pass, &mut out, reset_wait_secs);
+    slot.store(judged);
+    out
 }
 
-impl<'a> ControllerObservation<'a> {
-    pub fn new(engine: &'a EngineSettings) -> Self {
-        Self {
-            engine: Some(engine),
-        }
-    }
-
-    pub fn read(&self, pass: &Pass, slot: &Slot, reset_wait_secs: u64) -> Produced {
-        let mut out = Produced::default();
-        let judged = pass_verdict(pass, &mut out, reset_wait_secs, self);
-        slot.store(judged);
-        out
-    }
-}
-
-fn pass_verdict(
-    pass: &Pass,
-    out: &mut Produced,
-    reset_wait_secs: u64,
-    runtime: &ControllerObservation<'_>,
-) -> Judged {
+fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged {
     let at = pass.now;
     let judged = |verdict: Verdict, pane_key: Option<String>| Judged {
         verdict,
@@ -1497,16 +1478,21 @@ fn pass_verdict(
                 None,
             );
         }
-        if let Err(error) = overseer.herdr() {
-            return judged(
-                Verdict::Unreadable {
-                    cause: error.key().to_owned(),
-                },
-                None,
-            );
+        let verdict = match agent_runtime::controller::status::observe_herdr(overseer) {
+            Ok(Some(true)) => Some(Verdict::Live),
+            Ok(Some(false)) => Some(Verdict::Exited {
+                source: Source::Pane,
+            }),
+            Ok(None) => None,
+            Err(error) => Some(Verdict::Unreadable {
+                cause: error.key().to_owned(),
+            }),
+        };
+        if let Some(verdict) = verdict {
+            return judged(verdict, None);
         }
     }
-    let Some(mut record) = Record::read(pass.fleet.overseer.as_ref()) else {
+    let Some(record) = Record::read(pass.fleet.overseer.as_ref()) else {
         return judged(
             Verdict::Unwatched {
                 cause: "record-unnamed",
@@ -1514,17 +1500,16 @@ fn pass_verdict(
             None,
         );
     };
-    let key = record.terminal_key();
-    let resume_key = match &record.host {
-        RecordHost::Tmux { .. } => Some(key.clone()),
-        RecordHost::Herdr(_) => None,
+    let RecordHost::Tmux {
+        server,
+        server_start,
+        pane: pane_id,
+        ..
+    } = &record.host
+    else {
+        unreachable!("a Herdr controller is judged by its binding alone")
     };
-    if record.session_rows.is_none()
-        && let RecordHost::Herdr(binding) = &record.host
-        && let Some(dir) = pass.context_record.and_then(Path::parent)
-    {
-        record.session_rows = Some(rows::herdr_session_file(dir, binding));
-    }
+    let key = record.terminal_key();
     // Rows of a pane that is no longer the controller's go with it.
     for kind in ROWS {
         for identity in pass.baseline.identities(kind) {
@@ -1533,10 +1518,47 @@ fn pass_verdict(
             }
         }
     }
-    let (reads, pane_pid) = match observe_controller_terminal(&record, pass, runtime) {
-        Ok(read) => read,
-        Err(cause) => return judged(Verdict::Unreadable { cause }, Some(key)),
-    };
+    // `None` is the pane id gone from the very server the record names,
+    // confirmed by pid and start, kept there dead after its process exited,
+    // or that server proven gone, its pid dead or reused: no session runs in
+    // a pane that is gone or dead.
+    let sockets = agent_runtime::effects::fleet_sockets(
+        &[],
+        pass.fleet.overseer.as_ref().and_then(overseer_socket),
+        pass.server.map(Path::to_path_buf),
+    );
+    let (reads, pane_pid) =
+        match (pass.readers.pane)(sockets.fallback(), *server, *server_start, pane_id) {
+            Reading::Live(PaneState::Running(fields)) => {
+                let process =
+                    (pass.readers.foreground)(fields.pid, record.harness, record.identity.as_ref());
+                let harness_gone = matches!(process, ProcessReading::ShellsOnly)
+                    && match record.identity.as_ref() {
+                        Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
+                        None => record.harness.is_some(),
+                    };
+                let (rows, record_failure) = session_rows(&record, pass);
+                (
+                    Some(Reads {
+                        process,
+                        screen: (pass.readers.capture)(&fields.pane),
+                        rows,
+                        record_failure,
+                        harness_gone,
+                    }),
+                    Some(fields.pid),
+                )
+            }
+            Reading::Live(PaneState::Dead(_)) | Reading::Gone => (None, None),
+            Reading::Unreadable { cause } => {
+                return judged(
+                    Verdict::Unreadable {
+                        cause: cause.to_owned(),
+                    },
+                    Some(key),
+                );
+            }
+        };
     // The overseer's own context record, read once per pass where the
     // fleet has a mailbox root: the reading the judge is handed, the
     // wedge and the stale and gap judgements all read this one record.
@@ -1748,12 +1770,8 @@ fn pass_verdict(
             if let Some(pid) = pane_pid {
                 oom_baseline(&key, pid, pass, out);
             }
-            if let (Some(reads), Some(idle), Some(terminal)) = (
-                &reads,
-                pane.and_then(|pane| pane.idle),
-                resume_key.as_deref(),
-            ) {
-                continue_overseer(&record, terminal, reads, idle, pass, out);
+            if let (Some(reads), Some(idle)) = (&reads, pane.and_then(|pane| pane.idle)) {
+                continue_overseer(&record, reads, idle, pass, out);
             }
         }
         return judged(verdict, Some(key));
@@ -1846,10 +1864,9 @@ fn pass_verdict(
     }
     // The line, with the wall's own words under it, before anything moves.
     let record_field = match case {
-        OverseerCase::Dead if record.held_successor().is_none() => Some(match &record.host {
-            RecordHost::Tmux { server, pane, .. } => format!("{server}:{pane}"),
-            RecordHost::Herdr(_) => record.terminal_key(),
-        }),
+        OverseerCase::Dead if record.held_successor().is_none() => {
+            Some(format!("{server}:{pane_id}"))
+        }
         OverseerCase::Dead | OverseerCase::Walled | OverseerCase::Reserve => None,
     };
     // A new episode counts its own transfers, owes its own alerts and keeps
@@ -1934,83 +1951,6 @@ fn pass_verdict(
     }
     out.next_due = (plan_relaunch || case == OverseerCase::Dead).then_some(pass_next_due());
     judged(verdict, Some(key))
-}
-
-/// Both recorded hosts feed the same screen and recovery judgement. A
-/// failed proof supplies no replacement screen or proof of retirement.
-fn observe_controller_terminal(
-    record: &Record,
-    pass: &Pass,
-    runtime: &ControllerObservation<'_>,
-) -> Result<(Option<Reads>, Option<u32>), String> {
-    match &record.host {
-        RecordHost::Tmux {
-            server,
-            server_start,
-            pane,
-            ..
-        } => {
-            let sockets = agent_runtime::effects::fleet_sockets(
-                &[],
-                pass.fleet.overseer.as_ref().and_then(overseer_socket),
-                pass.server.map(Path::to_path_buf),
-            );
-            match (pass.readers.pane)(sockets.fallback(), *server, *server_start, pane) {
-                Reading::Live(PaneState::Running(fields)) => {
-                    let process = (pass.readers.foreground)(
-                        fields.pid,
-                        record.harness,
-                        record.identity.as_ref(),
-                    );
-                    let harness_gone = matches!(process, ProcessReading::ShellsOnly)
-                        && match record.identity.as_ref() {
-                            Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
-                            None => record.harness.is_some(),
-                        };
-                    let (rows, record_failure) = session_rows(record, pass);
-                    Ok((
-                        Some(Reads {
-                            process,
-                            screen: (pass.readers.capture)(&fields.pane),
-                            rows,
-                            record_failure,
-                            harness_gone,
-                        }),
-                        Some(fields.pid),
-                    ))
-                }
-                Reading::Live(PaneState::Dead(_)) | Reading::Gone => Ok((None, None)),
-                Reading::Unreadable { cause } => Err(cause.to_owned()),
-            }
-        }
-        RecordHost::Herdr(binding) => {
-            let binaries = runtime
-                .engine
-                .map(|engine| engine.harness_binaries.get())
-                .transpose()
-                .map_err(|error| error.key().to_owned())?
-                .unwrap_or_default();
-            let screen = match agent_runtime::effects::observe_herdr_controller(binding, &binaries)
-            {
-                Reading::Live(screen) => screen,
-                Reading::Gone => return Ok((None, None)),
-                Reading::Unreadable { cause } => return Err(cause.to_owned()),
-            };
-            let (rows, record_failure) = session_rows(record, pass);
-            Ok((
-                Some(Reads {
-                    process: ProcessReading::Harness {
-                        identity: binding.foreground.clone(),
-                    },
-                    screen: Ok(screen),
-                    rows,
-                    record_failure,
-                    harness_gone: false,
-                }),
-                Some(binding.original.pid),
-            ))
-        }
-    }
 }
 
 fn terminal_window(record: &Record) -> &str {
@@ -4044,8 +3984,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             )
             .map_err(|e| e.to_string())
         };
-        let runtime = ControllerObservation::new(&ctx.settings.engine);
-        let mut produced = runtime.read(
+        let mut produced = observe_with_reset_bound(
             &Pass {
                 fleet: &fleet,
                 readers: &readers,

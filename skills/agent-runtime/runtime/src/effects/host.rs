@@ -637,19 +637,6 @@ fn owns_controller_process(
         .any(|harness| harness.owns_process_of(binaries.get(harness).map(PathBuf::as_path), name))
 }
 
-/// Observe the published controller under the same exact terminal proof
-/// as a transfer. Lack of a screen alone supplies no retirement authority.
-pub fn observe_herdr_controller(
-    binding: &host::HerdrController,
-    binaries: &std::collections::BTreeMap<Harness, PathBuf>,
-) -> Reading<String> {
-    match binding.controller_screen(&|name| owns_controller_process(binaries, name)) {
-        Ok(Some(screen)) => Reading::Live(screen),
-        Ok(None) => Reading::Gone,
-        Err(error) => Reading::Unreadable { cause: error.key() },
-    }
-}
-
 fn checked_transfer_server(key: &TmuxEndpoint) -> Result<Server> {
     let server = host::recorded_server(&key.socket, key.pid)?;
     if u64::from(server.pid) != key.pid || server.start != key.start {

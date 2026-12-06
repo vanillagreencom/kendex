@@ -1022,42 +1022,6 @@ mod herdr {
             })
         }
 
-        /// Read a controller's screen only while its exact guarded foreground
-        /// holds the recorded terminal. Proved retirement has no screen.
-        pub(crate) fn controller_screen(
-            &self,
-            owns: &dyn Fn(&str) -> bool,
-        ) -> Result<Option<String>> {
-            with_connection(Some(&self.terminal.core), |rpc, core| {
-                let live = |detail: Option<&Detail>| {
-                    TerminalRef::guarded_live_at(detail, &self.original, Some(&self.foreground))
-                        .is_ok_and(|standing| standing)
-                };
-                let without_screen =
-                    |rpc: &mut Rpc, detail: Option<&Detail>, entry_checked| match self
-                        .transfer_retirement_at(rpc, &core, detail, entry_checked, owns)?
-                    {
-                        Retirement::Standing => {
-                            Err(Error::refused("hc-foreground-unreadable", &[]))
-                        }
-                        Retirement::ForegroundEnded
-                        | Retirement::OriginalEnded
-                        | Retirement::TerminalAbsent => Ok(None),
-                    };
-                let before = self.terminal.exact_detail_on(rpc)?;
-                if !live(before.as_ref()) {
-                    return without_screen(rpc, before.as_ref(), false);
-                }
-                guarded_entry(rpc, &core)?;
-                let screen = self.terminal.capture_on(rpc);
-                let after = self.terminal.exact_detail_on(rpc)?;
-                if !live(after.as_ref()) {
-                    return without_screen(rpc, after.as_ref(), true);
-                }
-                screen.map(Some)
-            })
-        }
-
         /// Bind a confined local hook to the already published foreground.
         /// The hook may read its process ancestry without reaching the core.
         pub fn serves_hook(&self, owns: &dyn Fn(&str) -> bool) -> Result<bool> {
