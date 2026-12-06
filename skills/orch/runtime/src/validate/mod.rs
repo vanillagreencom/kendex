@@ -2821,4 +2821,38 @@ mod tests {
             assert_eq!(got, want, "{case}");
         }
     }
+
+    /// A range row proves publication under CI only where CI declined the
+    /// snapshot, so a cause that flips arms lets a local run stand in for
+    /// a CI the head still owes, or refuses one CI never takes.
+    #[test]
+    fn each_ci_fallback_cause_word_reads_as_a_decline_only_where_ci_declined() {
+        let rows = [
+            (CiFallback::PushBase, "push-base", true),
+            (CiFallback::SettingEmpty, "setting-empty", false),
+            (CiFallback::BaseUnresolved, "base-unresolved", false),
+            (CiFallback::ClassUncovered, "class-uncovered", true),
+            (CiFallback::PrNotOpen, "pr-not-open", true),
+            (CiFallback::RulesUnread, "rules-unread", false),
+            (CiFallback::ContextUnrequired, "context-unrequired", true),
+            (
+                CiFallback::SelectionUndeclared,
+                "selection-undeclared",
+                false,
+            ),
+            (CiFallback::SelectionUnread, "selection-unread", false),
+        ];
+        for cause in CiFallback::ALL {
+            assert!(
+                rows.iter().any(|(c, _, _)| *c == cause),
+                "{cause:?} has no row"
+            );
+        }
+        for (cause, word, want) in rows {
+            assert_eq!(cause.word(), word, "{cause:?}");
+            assert_eq!(cause.declined(), want, "{word}");
+            assert_eq!(ci_declined(word), want, "{word}");
+        }
+        assert!(!ci_declined("base-unread"));
+    }
 }
