@@ -82,7 +82,7 @@ CI waiting is the orch skill's:
 
 Contracts: `git-https-auth --help`, `git-diff-summary --help`.
 
-Worker App dispatch uses the assigned Fleet export for GitHub.com. Git selects its effective remote and push URL, converts standard GitHub SSH URLs to HTTPS and accepts the App credential only for the assigned repository. This route requires Git 2.46 or newer. The `gh` dispatcher reads the current export for each authenticated call. A successful worker auth probe selects managed dispatch and the auth ladder emits empty token assignments. A failed worker probe exits 2 without assignments. Stderr carries any diagnostic from the managed probe. The lane host enables provider-side bootstrap and refuses Fleet-bound workload launches.
+Worker App dispatch uses the assigned Fleet export for GitHub.com. Git selects its effective remote and push URL, converts standard GitHub SSH URLs to HTTPS and accepts the App credential only for the assigned repository. This route requires Git 2.46 or newer. The `gh` dispatcher reads the current export for each authenticated call. A successful worker auth probe selects managed dispatch and the auth ladder emits empty token assignments. A failed worker probe exits 2 without assignments. Stderr carries any diagnostic from the managed probe. The lane host bootstraps with the export and starts a Fleet-bound workload only on Fleet's qualified network route, as the orch skill's `schemas/lane-host.md` sets out.
 
 ### PR Merge Outcomes
 
