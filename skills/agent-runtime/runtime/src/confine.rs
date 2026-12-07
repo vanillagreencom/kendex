@@ -84,15 +84,14 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
 
-/// The installed launcher and the worker's base view. The provider's
-/// assignment record supplies the native seat and Fleet export it grants.
+/// The installed launcher and the worker's base view.
 pub struct WorkerView<'a> {
     pub bwrap: &'a Path,
     pub image: &'a Path,
     pub checkout: &'a Path,
 }
 
-/// The worker's environment without an assignment grant.
+/// The worker's environment without a grant.
 const WORKER_ENVIRONMENT: [(&str, &str); 4] = [
     ("HOME", "/tmp"),
     ("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -100,13 +99,79 @@ const WORKER_ENVIRONMENT: [(&str, &str); 4] = [
     (CONFINED_VAR, "1"),
 ];
 
-/// What an assignment record adds to the base view: its mounts under
-/// `/run` and the variables that name them. The view builder and the
-/// in-view gate read this one description.
+/// The grant lane-host-worker checked and passes with its qualified
+/// network route: host directories to bind, private directories, entries
+/// ahead of the base `PATH` and the variables that name them. The runtime
+/// applies it whole; the in-view gate holds what bubblewrap mounted to the
+/// identities it pins.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerGrant {
+    mounts: Vec<WorkerSource>,
+    directories: Vec<String>,
+    path: Vec<String>,
+    environment: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSource {
+    source: PathBuf,
+    point: String,
+    object: WorkerObject,
+    writable: bool,
+}
+
+impl std::str::FromStr for WorkerGrant {
+    type Err = Error;
+
+    fn from_str(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|_| worker_network_refusal("grant-contract"))
+    }
+}
+
+impl WorkerGrant {
+    /// Bind the granted directories. The host source paths stay outside
+    /// the description the gate carries into the view.
+    fn bind(&self, args: &mut Vec<OsString>) -> GrantedView {
+        for mount in &self.mounts {
+            let bind = if mount.writable {
+                "--bind"
+            } else {
+                "--ro-bind"
+            };
+            args.extend([
+                bind.into(),
+                mount.source.clone().into(),
+                mount.point.clone().into(),
+            ]);
+        }
+        for directory in &self.directories {
+            args.extend(["--dir".into(), directory.into()]);
+        }
+        GrantedView {
+            mounts: self
+                .mounts
+                .iter()
+                .map(|mount| WorkerMount {
+                    point: mount.point.clone(),
+                    object: mount.object,
+                    writable: mount.writable,
+                })
+                .collect(),
+            path: self.path.clone(),
+            environment: self.environment.clone(),
+        }
+    }
+}
+
+/// What a grant adds to the base view, as the view builder applies it and
+/// the in-view gate checks it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct WorkerGrant {
+struct GrantedView {
     mounts: Vec<WorkerMount>,
+    path: Vec<String>,
     environment: Vec<(String, String)>,
 }
 
@@ -118,25 +183,25 @@ struct WorkerMount {
     writable: bool,
 }
 
-impl WorkerGrant {
+impl GrantedView {
     fn is_empty(&self) -> bool {
-        self.mounts.is_empty() && self.environment.is_empty()
+        self.mounts.is_empty() && self.path.is_empty() && self.environment.is_empty()
     }
 
-    /// The complete workload environment: the base, with each granted
-    /// variable added or replacing the base value of the same name.
+    /// The complete workload environment: the base, its `PATH` behind the
+    /// granted entries, then each granted variable.
     fn environment(&self) -> Vec<(String, String)> {
-        let mut environment: Vec<(String, String)> = WORKER_ENVIRONMENT
+        WORKER_ENVIRONMENT
             .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-            .collect();
-        for (name, value) in &self.environment {
-            match environment.iter_mut().find(|(base, _)| base == name) {
-                Some(entry) => entry.1.clone_from(value),
-                None => environment.push((name.clone(), value.clone())),
-            }
-        }
-        environment
+            .map(|(name, value)| {
+                let value = match (*name, self.path.is_empty()) {
+                    ("PATH", false) => format!("{}:{value}", self.path.join(":")),
+                    _ => (*value).to_owned(),
+                };
+                ((*name).to_owned(), value)
+            })
+            .chain(self.environment.iter().cloned())
+            .collect()
     }
 }
 
@@ -144,10 +209,15 @@ impl WorkerView<'_> {
     /// Build an isolated workload before the existing group owner records
     /// and executes it. The recorded provider root never enters the view.
     pub fn command(&self, record: &Path, argv: &[OsString]) -> Result<Vec<OsString>> {
-        self.build(record, argv).map(|(args, _)| args)
+        self.build(record, argv, None).map(|(args, _)| args)
     }
 
-    fn build(&self, record: &Path, argv: &[OsString]) -> Result<(Vec<OsString>, WorkerGrant)> {
+    fn build(
+        &self,
+        record: &Path,
+        argv: &[OsString],
+        grant: Option<&WorkerGrant>,
+    ) -> Result<(Vec<OsString>, GrantedView)> {
         if Host::this() != Host::Linux {
             return Err(unavailable("worker-linux-required", None));
         }
@@ -200,305 +270,15 @@ impl WorkerView<'_> {
             .map(OsString::from),
         );
         args.extend([self.checkout.as_os_str(), OsStr::new("/workspace")].map(OsString::from));
-        #[cfg(target_os = "linux")]
-        let grant = self.assignment_grant(provider, record, &mut args)?;
-        #[cfg(not(target_os = "linux"))]
-        let grant = WorkerGrant::default();
+        let granted = grant.map_or_else(GrantedView::default, |grant| grant.bind(&mut args));
         args.extend(["--chdir", "/workspace"].map(OsString::from));
-        for (name, value) in grant.environment() {
+        for (name, value) in granted.environment() {
             args.extend(["--setenv".into(), name.into(), value.into()]);
         }
         args.push("--".into());
         args.extend_from_slice(argv);
-        Ok((args, grant))
+        Ok((args, granted))
     }
-
-    /// Mount what the provider's assignment record grants. The provider
-    /// holds its inherited lease across this lookup and the exec.
-    #[cfg(target_os = "linux")]
-    fn assignment_grant(
-        &self,
-        provider: &Path,
-        process: &Path,
-        args: &mut Vec<OsString>,
-    ) -> Result<WorkerGrant> {
-        use std::os::unix::fs::MetadataExt;
-
-        let mut grant = WorkerGrant::default();
-        // Other process record names do not address a provider assignment.
-        let Some(stem) = process
-            .file_name()
-            .and_then(OsStr::to_str)
-            .and_then(|name| name.strip_suffix(".process"))
-        else {
-            return Ok(grant);
-        };
-        let Some((item, generation)) = stem.rsplit_once('.') else {
-            return Ok(grant);
-        };
-        if self.checkout.file_name() != Some(OsStr::new(&format!("{stem}.checkout"))) {
-            return Ok(grant);
-        }
-        let unread = || Error::refused("worker-view-assignment", &[]);
-        let path = provider.join(format!("{item}.json"));
-        let entry = match std::fs::symlink_metadata(&path) {
-            Ok(entry) => entry,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(grant),
-            Err(_) => return Err(unread()),
-        };
-        let root = std::fs::metadata(provider).map_err(|_| unread())?;
-        if !entry.is_file()
-            || entry.nlink() != 1
-            || entry.uid() != root.uid()
-            || entry.mode() & 0o077 != 0
-            || root.mode() & 0o777 != 0o700
-        {
-            return Err(unread());
-        }
-        let raw = std::fs::read(&path).map_err(|_| unread())?;
-        let assignment: WorkerAssignment = serde_json::from_slice(&raw).map_err(|_| unread())?;
-        if assignment.github.is_none() && assignment.seat.is_none() {
-            return Ok(grant);
-        }
-        if assignment.version != 1
-            || assignment.item != item
-            || assignment.assignment != generation
-            || assignment.uid != root.uid()
-            || !matches!(assignment.phase.as_str(), "prepared" | "task-launching")
-        {
-            return Err(unread());
-        }
-        if let Some(seat) = &assignment.seat {
-            let harness = seat.check(assignment.uid)?;
-            if paths_overlap(&seat.path, provider)
-                || paths_overlap(&seat.path, self.image)
-                || assignment
-                    .github
-                    .as_ref()
-                    .is_some_and(|github| paths_overlap(&seat.path, &github.export))
-                || !worker_protected_path(self.bwrap, assignment.uid)
-            {
-                return Err(Error::refused("worker-seat-untrusted", &[]));
-            }
-            let point = "/run/kendex-seat";
-            args.extend(
-                [
-                    OsStr::new("--bind"),
-                    seat.path.as_os_str(),
-                    OsStr::new(point),
-                ]
-                .map(OsString::from),
-            );
-            grant.mounts.push(WorkerMount {
-                point: point.to_owned(),
-                object: WorkerObject {
-                    dev: seat.device,
-                    ino: seat.inode,
-                },
-                writable: true,
-            });
-            grant
-                .environment
-                .push((harness.home_var().to_owned(), point.to_owned()));
-        }
-        if let Some(github) = &assignment.github {
-            github.check(&assignment.repo, assignment.uid)?;
-            self.github_mount(github, &assignment.repo, assignment.uid, args, &mut grant)?;
-        }
-        Ok(grant)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn github_mount(
-        &self,
-        github: &WorkerGitHubGrant,
-        repo: &str,
-        uid: u32,
-        args: &mut Vec<OsString>,
-        grant: &mut WorkerGrant,
-    ) -> Result<()> {
-        let kit = self.image.join("opt/kendex/github");
-        if !worker_protected_path(self.bwrap, uid) || !worker_protected_path(&kit, uid) {
-            return Err(Error::refused("worker-github-kit", &[]));
-        }
-        for command in [
-            "native/git",
-            "native/gh",
-            "scripts/lane-bin/git",
-            "scripts/lane-bin/gh",
-            "exec/git-remote-http",
-            "exec/git-remote-https",
-        ] {
-            if !kit.join(command).canonicalize().is_ok_and(|path| {
-                path.starts_with(&kit) && executable(&path) && worker_protected_path(&path, uid)
-            }) {
-                return Err(Error::refused("worker-github-kit", &[]));
-            }
-        }
-        let ca = kit.join("ca.pem");
-        if !kit.join("native/git-core").is_dir()
-            || !ca.is_file()
-            || !worker_protected_path(&ca, uid)
-        {
-            return Err(Error::refused("worker-github-kit", &[]));
-        }
-
-        let point = "/run/kendex-fleet";
-        args.extend(
-            [
-                OsStr::new("--ro-bind"),
-                github.export.as_os_str(),
-                OsStr::new(point),
-                OsStr::new("--dir"),
-                OsStr::new("/run/kendex-gh"),
-            ]
-            .map(OsString::from),
-        );
-        grant.mounts.push(WorkerMount {
-            point: point.to_owned(),
-            object: WorkerObject {
-                dev: github.device,
-                ino: github.inode,
-            },
-            writable: false,
-        });
-        for (name, value) in [
-            (
-                "PATH",
-                "/opt/kendex/github/scripts/lane-bin:/usr/local/bin:/usr/bin:/bin",
-            ),
-            ("ORCH_LANE_GH_MODE", "worker"),
-            ("ORCH_LANE_GH_REPO", repo),
-            ("ORCH_LANE_GH_TOKEN_FILE", "/run/kendex-fleet/token"),
-            ("ORCH_LANE_NATIVE_GIT", "/opt/kendex/github/native/git"),
-            (
-                "ORCH_LANE_NATIVE_GIT_EXEC_DIR",
-                "/opt/kendex/github/native/git-core",
-            ),
-            ("ORCH_LANE_NATIVE_GH", "/opt/kendex/github/native/gh"),
-            (
-                "ORCH_LANE_GIT_DISPATCHER",
-                "/opt/kendex/github/scripts/lane-bin/git",
-            ),
-            (
-                "ORCH_LANE_GH_DISPATCHER",
-                "/opt/kendex/github/scripts/lane-bin/gh",
-            ),
-            ("ORCH_LANE_GIT_EXEC_DIR", "/opt/kendex/github/exec"),
-            ("ORCH_LANE_TLS_CA_FILE", "/opt/kendex/github/ca.pem"),
-            ("ORCH_LANE_GH_CONFIG_DIR", "/run/kendex-gh"),
-        ] {
-            grant.environment.push((name.to_owned(), value.to_owned()));
-        }
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-struct WorkerAssignment {
-    version: u8,
-    item: String,
-    assignment: String,
-    uid: u32,
-    repo: String,
-    phase: String,
-    github: Option<WorkerGitHubGrant>,
-    seat: Option<WorkerSeat>,
-}
-
-#[cfg(target_os = "linux")]
-fn paths_overlap(left: &Path, right: &Path) -> bool {
-    left.starts_with(right) || right.starts_with(left)
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-struct WorkerSeat {
-    path: PathBuf,
-    harness: String,
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl WorkerSeat {
-    fn check(&self, uid: u32) -> Result<Harness> {
-        use std::os::unix::fs::MetadataExt;
-
-        let refused = || Error::refused("worker-seat-untrusted", &[]);
-        let harness = Harness::parse(&self.harness).ok_or_else(refused)?;
-        let parent = self.path.parent().ok_or_else(refused)?;
-        if parent.file_name() != Some(OsStr::new(harness.name()))
-            || !worker_protected_path(parent, uid)
-            || !worker_directory(&self.path)
-        {
-            return Err(refused());
-        }
-        let entry = std::fs::symlink_metadata(&self.path).map_err(|_| refused())?;
-        if entry.uid() != uid
-            || entry.mode() & 0o777 != 0o700
-            || (entry.dev(), entry.ino()) != (self.device, self.inode)
-        {
-            return Err(refused());
-        }
-        let home = self.path.to_str().ok_or_else(refused)?;
-        let file = crate::accounts::usage::credential_path(harness, home);
-        let credential = std::fs::symlink_metadata(file).map_err(|_| refused())?;
-        if !credential.is_file()
-            || credential.uid() != uid
-            || credential.nlink() != 1
-            || credential.mode() & 0o077 != 0
-        {
-            return Err(refused());
-        }
-        Ok(harness)
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[derive(Deserialize)]
-struct WorkerGitHubGrant {
-    export: PathBuf,
-    publisher: u32,
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl WorkerGitHubGrant {
-    fn check(&self, repo: &str, worker: u32) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-
-        let refused = || Error::refused("worker-github-export", &[]);
-        if repo.is_empty()
-            || !self.export.ends_with(repo)
-            || self.publisher == worker
-            || !worker_directory(&self.export)
-            || !worker_protected_path(&self.export, worker)
-        {
-            return Err(refused());
-        }
-        let entry = std::fs::symlink_metadata(&self.export).map_err(|_| refused())?;
-        if entry.uid() != self.publisher || (entry.dev(), entry.ino()) != (self.device, self.inode)
-        {
-            return Err(refused());
-        }
-        Ok(())
-    }
-}
-
-/// Bubblewrap opens a source by name. The worker cannot replace a protected
-/// entry or ancestor between validation and that open.
-#[cfg(target_os = "linux")]
-fn worker_protected_path(path: &Path, worker: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    path.ancestors().all(|ancestor| {
-        std::fs::symlink_metadata(ancestor).is_ok_and(|entry| {
-            !entry.file_type().is_symlink() && entry.uid() != worker && entry.mode() & 0o022 == 0
-        })
-    })
 }
 
 /// Enrollment inputs from lane-host-worker. Paths and descriptors belong
@@ -562,8 +342,8 @@ pub struct WorkerGate {
     proof: WorkerPipe,
     release: WorkerPipe,
     release_deadline_ns: u64,
-    #[serde(default, skip_serializing_if = "WorkerGrant::is_empty")]
-    grant: WorkerGrant,
+    #[serde(default, skip_serializing_if = "GrantedView::is_empty")]
+    grant: GrantedView,
 }
 
 impl std::str::FromStr for WorkerNetwork {
@@ -593,6 +373,7 @@ impl WorkerView<'_> {
         _record: &Path,
         _argv: &[OsString],
         _network: &WorkerNetwork,
+        _grant: Option<&WorkerGrant>,
     ) -> Result<(Vec<OsString>, [std::fs::File; 2])> {
         Err(unavailable("worker-linux-required", None))
     }
@@ -617,8 +398,8 @@ impl WorkerGate {
 )]
 mod worker_network {
     use super::{
-        WorkerGate, WorkerGrant, WorkerMount, WorkerNetwork, WorkerObject, WorkerPipe, WorkerView,
-        worker_close_on_exec, worker_network_refusal as refuse,
+        GrantedView, WorkerGate, WorkerGrant, WorkerMount, WorkerNetwork, WorkerObject, WorkerPipe,
+        WorkerView, worker_close_on_exec, worker_network_refusal as refuse,
     };
     use crate::error::{Error, Result};
     use std::collections::BTreeSet;
@@ -801,8 +582,9 @@ mod worker_network {
             record: &Path,
             argv: &[OsString],
             network: &WorkerNetwork,
+            grant: Option<&WorkerGrant>,
         ) -> Result<(Vec<OsString>, [File; 2])> {
-            let (mut args, grant) = self.build(record, &[])?;
+            let (mut args, grant) = self.build(record, &[], grant)?;
             let WorkerNetwork {
                 binding,
                 net_fd,
@@ -1057,7 +839,7 @@ mod worker_network {
         Ok(())
     }
 
-    fn environment(grant: &WorkerGrant) -> Result<()> {
+    fn environment(grant: &GrantedView) -> Result<()> {
         let expected = grant.environment();
         let pwd = std::env::var_os("PWD");
         if std::env::vars_os().count() != expected.len() + usize::from(pwd.is_some())

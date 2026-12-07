@@ -5655,7 +5655,9 @@ def worker_fleet_fixture(runtime):
     interpreter = Path("/bin/bash").resolve()
     auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink", "mv"))
     image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
-                                     extra=(native_gh, http, interpreter, *auxiliary))
+                                     extra=(native_gh, http, interpreter, *auxiliary, runtime))
+    # The in-image gate is the installed runtime, entered by its canonical path.
+    (image / "bin" / runtime.name).rename(image / "bin/agent-runtime")
     (image / "usr/bin").mkdir(parents=True)
     (image / "usr/bin/env").symlink_to("/bin/env")
     (image / "etc").mkdir()
@@ -5675,26 +5677,19 @@ def worker_fleet_fixture(runtime):
     host_kit = fixture / "github"
     kit(host_kit, native_git, native_gh, git_core)
     image_kit = image / "opt/kendex/github"
-    # The image contract keeps executable resolution inside the kit.
-    kit(image_kit, "../native/git-image", "../native/gh-image", "../native/git-core-image")
+    kit(image_kit, "/opt/kendex/github/native/git-image", "../native/gh-image", "../native/git-core-image")
     shutil.copy2(image / "bin" / native_git.name, image_kit / "native/git-image")
     shutil.copy2(image / "bin" / native_gh.name, image_kit / "native/gh-image")
     helpers = image_kit / "native/git-core-image"
     helpers.mkdir()
     shutil.copy2(image / "bin" / http.name, helpers / "git-remote-http")
     (helpers / "git-remote-https").symlink_to("git-remote-http")
-    observed = fixture / "observed-runtime"
-    observed_runtime = fixture / "observed-runtime-entry"
-    observed_runtime.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {shlex.quote(str(observed))}/argv\n")
     for root, _, files in os.walk(fixture):
         Path(root).chmod(0o755)
         for name in files:
             path = Path(root) / name
             if not path.is_symlink():
                 path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
-    observed_runtime.chmod(0o755)
-    observed.mkdir()
-    os.chown(observed, 1, 1)
 
     entry = fixture / "lane-host-worker"
     runtime_entry = fixture / "agent-runtime"
@@ -5709,31 +5704,21 @@ def worker_fleet_fixture(runtime):
     refusing.write_text(f"#!/bin/sh\nprintf entered > {shlex.quote(str(marker))}\nexit 1\n")
     refusing.chmod(0o755)
     bwrap = Path(shutil.which("bwrap")).resolve()
-    network = fixture / "fixture-network-bwrap"
-    # This callback already runs in the forge's disposable network namespace.
-    # Fleet's route stands in as that loopback for the credentialed view.
-    network.write_text(f"""#!{sys.executable}
-import os, sys
-args = sys.argv[1:]
-if "ORCH_LANE_GH_MODE" in args:
-    args.remove("--unshare-net")
-os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
-""")
-    network.chmod(0o755)
+    route_proof = fixture / "route-proof.json"
     worker = [shutil.which("setpriv"), "--reuid", "1", "--regid", "1", "--clear-groups"]
 
-    def command(verb, item="worker", *, grant=True, selected_export=directory, seat=None):
-        words = [
-            *worker, sys.executable, entry, "--root", pool, "--uid", "1", "--repo", repo,
-            "--git", native_git, "--agent-runtime", runtime_entry, verb,
-            "--item", item, "--assignment", "first",
-        ]
+    def options(verb, item, grant, selected_export, seat):
+        words = ["--root", pool, "--uid", "1", "--repo", repo, "--git", native_git,
+                 "--agent-runtime", runtime_entry, verb, "--item", item, "--assignment", "first"]
         if grant:
             words.extend(["--fleet-export", selected_export, "--fleet-publisher-uid", "0", "--github-kit", host_kit])
         if seat is not None:
             harness, path = seat
             words.extend(["--seat-harness", harness, "--seat-dir", path])
         return words
+
+    def command(verb, item="worker", *, grant=True, selected_export=directory, seat=None):
+        return [*worker, sys.executable, entry, *options(verb, item, grant, selected_export, seat)]
 
     def invoke(words, *, request=None):
         return subprocess.run(words, input=request, capture_output=True, text=True, timeout=40)
@@ -5746,21 +5731,21 @@ os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
             assert result.returncode == 0, result.stderr
         return json.loads(result.stdout) if result.stdout else None
 
-    def exec_words(item, workload, *, wrapper=network, **kwargs):
-        return [*command("exec", item, **kwargs), "--bwrap", wrapper, "--image", image,
+    def exec_words(item, workload, **kwargs):
+        return [*command("exec", item, **kwargs), "--bwrap", refusing, "--image", image,
                 "--", "/bin/bash", "-ec", workload]
 
-    def lead(prepared, workload):
-        # The runtime's own view builder, entered without lane-host-worker's
-        # activation gate, which admits a Fleet grant only on Fleet's route.
-        # The provider writes its records under umask 077.
-        return [*worker, "/bin/sh", "-c", 'umask 077; exec "$@"', "lead",
-                runtime_entry, "process", "lead", "--file", prepared["process"],
-                "--worker-view", network, image, prepared["checkout"], "--", "/bin/bash", "-ec", workload]
+    def route_words(item, workload, *, seat=None):
+        # The root launcher's route with Fleet's supervisor left out. The
+        # forge's namespace is the network the workload joins.
+        return [sys.executable, "-B", Path(__file__).resolve(), "--worker-fleet-route", entry,
+                *options("exec", item, True, directory, seat), "--bwrap", bwrap, "--image", image,
+                "--worker-network", route_proof, "--", "/bin/bash", "-ec", workload]
 
-    def runtime_refusal(result):
+    def refusal(result):
+        # The runtime's own diagnostic shares stderr on the route.
         assert result.returncode == 1, result
-        return json.loads(result.stdout)["refusal"]["key"]
+        return [line for line in result.stderr.splitlines() if line.startswith("lane-host-worker: ")][-1].split()[1:]
 
     def wire_since(offset):
         log = Path(os.environ["FIXTURE_WIRE_LOG"])
@@ -5789,17 +5774,29 @@ os.execv({str(bwrap)!r}, [{str(bwrap)!r}, *args])
         return harness, seat
 
     def seat_workload(harness, name, other):
+        # A fresh assignment directory holds the sign-in file alone. The
+        # planted file must not reach the enrolled seat or a later assignment.
         variable, filename = native_seats[harness]
         unused = "".join("${" + key + ":-}" for key, _ in native_seats.values() if key != variable)
         return f"""
 test "${variable}" = /run/kendex-seat
 test -z "{unused}"
 test ! -e {shlex.quote(str(other))} || {{ printf '%s\\n' 'another native seat backing is visible' >&2; exit 43; }}
+shopt -s nullglob dotglob
+entries=("${variable}"/*)
+test "${{entries[*]}}" = "${variable}/{filename}" || {{ printf '%s\\n' "seat view carried ${{entries[*]}}" >&2; exit 44; }}
 read -r current < "${variable}/{filename}"
 test "$current" = {shlex.quote(name)}
 printf '%s\\n' {shlex.quote(name + "-renewed")} > "${variable}/next"
 mv "${variable}/next" "${variable}/{filename}"
+printf planted > "${variable}/settings.json"
 """
+
+    def closed_seat(item, seat, expected):
+        call("close", item, seat=seat)
+        assert not (pool / f"{item}.first.seat").exists()
+        assert (seat[1] / native_seats[seat[0]][1]).read_text() == expected
+        assert not (seat[1] / "settings.json").exists()
 
     directory.parent.chmod(0o777)
     call("create", refused="worker-github-export")
@@ -5828,12 +5825,22 @@ mv "${variable}/next" "${variable}/{filename}"
     parent_seat = enroll("codex", "parent")
     sibling_seat = enroll("pi", "delegate")
     call("create", "wrong-seat", grant=False, seat=("pi", parent_seat[1]), refused="worker-seat-enrollment")
-    task = [*command("task-launch", "wrong-harness", grant=False, seat=parent_seat), "--provider", provider,
-            "--bwrap", refusing, "--image", image, "--task-program", "/bin/sh"]
-    request = {"harness": "pi", "model": "fixture", "effort": "default", "brief": "", "inputs": []}
-    rejected = invoke(task, request=json.dumps(request))
-    assert rejected.returncode == 1 and json.loads(rejected.stdout)["refusal"]["key"] == "worker-seat-harness", rejected
-    assert not (pool / "wrong-harness.json").exists()
+    # A matching harness passes the seat comparison and reaches the route refusal.
+    for item, harness, key in (("wrong-harness", "pi", "worker-seat-harness"),
+                               ("matching-harness", "codex", "worker-mode-disabled")):
+        task = [*command("task-launch", item, grant=False, seat=parent_seat), "--provider", provider,
+                "--bwrap", refusing, "--image", image, "--task-program", "/bin/sh"]
+        request = {"harness": harness, "model": "fixture", "effort": "default", "brief": "", "inputs": []}
+        answer = invoke(task, request=json.dumps(request))
+        assert answer.returncode == 1 and json.loads(answer.stdout)["refusal"]["key"] == key, answer
+        assert not (pool / f"{item}.json").exists() and not marker.exists()
+
+    # A seat alone is a grant: it never launches without Fleet's route.
+    call("create", "seat-only", grant=False, seat=sibling_seat)
+    assert refusal(invoke(exec_words("seat-only", "exit 0", grant=False, seat=sibling_seat))) == \
+        ["worker-mode-disabled"]
+    call("close", "seat-only", grant=False, seat=sibling_seat)
+    assert not marker.exists()
 
     prepared = call("create", seat=parent_seat)
     checkout = Path(prepared["checkout"])
@@ -5846,52 +5853,25 @@ mv "${variable}/next" "${variable}/{filename}"
     assert set(json.loads(record)["seat"]) == {"path", "harness", "device", "inode"}
     assert call("status", seat=parent_seat)["state"] == "prepared"
 
-    # Without Fleet's qualified route, a Fleet-bound launch never reaches the runtime.
+    # Without Fleet's qualified route, a bound launch never reaches the runtime.
     for enrolled in (True, False):
-        execution = invoke(exec_words("worker", "exit 0", wrapper=refusing, grant=enrolled, seat=parent_seat))
-        assert execution.returncode == 1 and execution.stderr.split() == [
-            "lane-host-worker:", "worker-mode-disabled",
-        ], execution
+        execution = invoke(exec_words("worker", "exit 0", grant=enrolled, seat=parent_seat))
+        assert refusal(execution) == ["worker-mode-disabled"], execution
     assert record_path.read_bytes() == record and not process.exists() and not marker.exists()
 
-    # The root launcher's worker hands operate the qualified route.
-    driver = fixture / "qualified-route-driver"
-    driver.write_text(f"""
-import json, os, runpy, sys
-# run_path returns a copy. Replace the name main itself resolves.
-namespace = runpy.run_path({str(entry)!r}, run_name="lane-host-worker-fixture")["main"].__globals__
-operate = namespace["operate"]
-grant = {{"binding": {{"assignment": "first"}}, "gate_program": "/bin/gate", "release_deadline_ns": 1,
-         "proof_object": {{"dev": 1, "ino": 2}}}}
-for name in ("net_fd", "user_fd"):
-    grant[name] = os.open("/dev/null", os.O_RDONLY)
-grant["proof_fd"], grant["release_fd"] = os.pipe()
-print(json.dumps(grant), flush=True)
+    # The image resolves its kit's links: a host-only exec-path link is incomplete there.
+    helper_link = image_kit / "native/git-core"
+    helper_link.unlink()
+    helper_link.symlink_to(git_core, target_is_directory=True)
+    try:
+        assert refusal(invoke(route_words("worker", ": > entered", seat=parent_seat))) == ["worker-github-kit"]
+    finally:
+        helper_link.unlink()
+        helper_link.symlink_to("../native/git-core-image", target_is_directory=True)
+    assert not process.exists() and not (checkout / "entered").exists()
 
-def qualified(args, words, has_boundary):
-    args.network_grant = grant
-    return operate(args, words, has_boundary)
-
-namespace["operate"] = qualified
-sys.argv = sys.argv[1:]
-namespace["main"]()
-""")
-    activated = command("exec", seat=parent_seat)
-    activated[activated.index("--agent-runtime") + 1] = observed_runtime
-    started = invoke([*activated[:len(worker)], sys.executable, driver, *activated[len(worker) + 1:],
-                      "--bwrap", refusing, "--image", image, "--", "/bin/sh", "-c", "exit 0"])
-    assert started.returncode == 0, started
-    handed = (observed / "argv").read_text().splitlines()
-    boundary = handed.index("--")
-    assert handed[:boundary - 1] == [
-        "process", "lead", "--file", str(process), "--worker-view", str(refusing), str(image), str(checkout),
-        "--worker-network",
-    ], handed
-    assert json.loads(handed[boundary - 1]) == json.loads(started.stdout), handed
-    assert handed[boundary + 1:] == ["/bin/sh", "-c", "exit 0"], handed
-    assert record_path.read_bytes() == record and not process.exists()
-
-    script = seat_workload("codex", "parent", sibling_seat[1]) + f"""
+    script = ": > entered\ngit config gc.auto 0\ngit config maintenance.auto false\n" + \
+        seat_workload("codex", "parent", sibling_seat[1]) + f"""
 test "$ORCH_LANE_GH_REPO" = {shlex.quote(repo)}
 test -z "${{GH_TOKEN:-}}${{GITHUB_TOKEN:-}}${{SSH_AUTH_SOCK:-}}"
 test ! -e {shlex.quote(str(sibling_export / "token"))}
@@ -5916,8 +5896,9 @@ for generation in first second; do
     read -r continue_work
 done
 """
-    child = subprocess.Popen(lead(prepared, script), cwd=pool, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, text=True, env={"PATH": os.defpath, "LC_ALL": "C"})
+    child = subprocess.Popen(route_words("worker", script, seat=parent_seat), cwd=pool, stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env={"PATH": os.defpath, "LC_ALL": "C"})
     try:
         def read_generation(name):
             assert select.select([child.stdout], [], [], 20)[0], name
@@ -5927,17 +5908,15 @@ done
                 raise AssertionError((name, observed_line, child.stderr.read()))
 
         read_generation("first")
+        assert (checkout / "entered").exists()
         call("create", "duplicate-seat", grant=False, seat=parent_seat, refused="worker-seat-in-use")
         for harness in ("claude", "copilot", "pi"):
             sibling = sibling_seat if harness == "pi" else enroll(harness, harness)
             name = sibling[1].name
-            offline = 'test -z "${ORCH_LANE_GH_MODE:-}"; test ! -e /run/kendex-fleet\n'
-            call("create", harness, grant=False, seat=sibling)
-            ran = invoke(exec_words(harness, offline + seat_workload(harness, name, parent_seat[1]),
-                                    grant=False, seat=sibling))
+            call("create", harness, seat=sibling)
+            ran = invoke(route_words(harness, seat_workload(harness, name, parent_seat[1]), seat=sibling))
             assert ran.returncode == 0, ran
-            call("close", harness, grant=False, seat=sibling)
-            assert (sibling[1] / native_seats[harness][1]).read_text() == name + "-renewed\n"
+            closed_seat(harness, sibling, name + "-renewed\n")
         successor = directory / "next"
         successor.write_text("ghs_fixture_second")
         successor.chmod(0o644)
@@ -5947,10 +5926,9 @@ done
         read_generation("second")
 
         shutil.rmtree(checkout)
-        call("close", seat=parent_seat)
+        closed_seat("worker", parent_seat, "parent-renewed\n")
         assert child.wait(timeout=10) != 0
         assert token.read_text() == "ghs_fixture_second"
-        assert (parent_seat[1] / "auth.json").read_text() == "parent-renewed\n"
         assert not record_path.exists() and not process.exists()
     finally:
         if child.poll() is None:
@@ -5959,33 +5937,44 @@ done
         for stream in (child.stdin, child.stdout, child.stderr):
             stream.close()
 
-    unsigned = enroll("claude", "unsigned")
-    (unsigned[1] / ".credentials.json").unlink()
-    (unsigned[1] / ".credentials.json").symlink_to(parent_seat[1] / "auth.json")
-    call("create", "unsigned", grant=False, seat=unsigned)
-    assert runtime_refusal(invoke(exec_words("unsigned", "exit 0", grant=False, seat=unsigned))) == \
-        "worker-seat-untrusted"
-    call("close", "unsigned", grant=False, seat=unsigned)
+    # A later assignment starts from the refreshed sign-in file and nothing else.
+    call("create", "reuse", seat=parent_seat)
+    ran = invoke(route_words("reuse", seat_workload("codex", "parent-renewed", sibling_seat[1]), seat=parent_seat))
+    assert ran.returncode == 0, ran
+    closed_seat("reuse", parent_seat, "parent-renewed-renewed\n")
 
-    call("create", "seat-replacement", grant=False, seat=parent_seat)
+    unsigned = enroll("claude", "unsigned")
+    credential = unsigned[1] / ".credentials.json"
+    credential.unlink()
+    call("create", "unsigned", seat=unsigned)
+    for cause in ("sign-in-missing", "sign-in-untrusted"):
+        assert refusal(invoke(route_words("unsigned", "exit 0", seat=unsigned))) == \
+            ["worker-seat-untrusted", f"cause={cause}"]
+        if not credential.is_symlink():
+            credential.symlink_to(parent_seat[1] / "auth.json")
+    call("close", "unsigned", seat=unsigned)
+    assert credential.is_symlink()
+
+    call("create", "seat-replacement", seat=parent_seat)
     original_seat = parent_seat[1].with_name("prior-parent")
     parent_seat[1].rename(original_seat)
     enroll("codex", "parent")
-    replaced = invoke(exec_words("seat-replacement", "exit 0", wrapper=refusing, grant=False, seat=parent_seat))
-    assert replaced.returncode == 1 and replaced.stderr.split() == [
-        "lane-host-worker:", "worker-seat-untrusted",
-    ], replaced
-    call("close", "seat-replacement", grant=False, seat=parent_seat)
-    assert (original_seat / "auth.json").read_text() == "parent-renewed\n"
+    assert refusal(invoke(route_words("seat-replacement", "exit 0", seat=parent_seat))) == \
+        ["worker-seat-untrusted", "cause=seat-replaced"]
+    call("close", "seat-replacement", seat=parent_seat)
+    assert (original_seat / "auth.json").read_text() == "parent-renewed-renewed\n"
     assert (parent_seat[1] / "auth.json").read_text() == "parent\n"
 
+    # The gate holds the view to the identity the record pins.
     replacement = call("create", "replacement")
     previous = directory.with_name("previous")
     directory.rename(previous)
     directory.mkdir(mode=0o755)
     token.write_text("ghs_fixture_second")
     token.chmod(0o644)
-    assert runtime_refusal(invoke(lead(replacement, "exit 0"))) == "worker-github-export"
+    replaced = invoke(route_words("replacement", ": > entered"))
+    assert refusal(replaced) == ["worker-network-unavailable", "cause=view-identity"], replaced
+    assert not (Path(replacement["checkout"]) / "entered").exists()
     call("close", "replacement")
     assert token.exists() and (previous / "token").exists()
 
@@ -6010,6 +5999,60 @@ done
     print("worker-fleet-fixture: passed")
 
 
+def worker_fleet_route(entry, words):
+    """Run lane-host-worker's own worker hand, network contract and release
+    around the real runtime and in-image gate. Fleet's supervisor, transport
+    and qualification files stay out: the caller's namespace is the network."""
+    namespace = runpy.run_path(entry, run_name="lane-host-worker-fixture")["main"].__globals__
+    identity = namespace["object_identity"]
+
+    class Route(namespace["WorkerNetwork"]):
+        def __init__(self, args):
+            self.probe, self.probe_program, self.gate = False, None, "/bin/agent-runtime"
+            self.binding = {"assignment": args.assignment.lower(), "policy": "fixture", "image": "fixture",
+                            "launcher": "fixture", "worker_uid": 1, "worker_gid": 1,
+                            "transport_uid": 2, "transport_gid": 2}
+            self.proof_path = args.worker_network
+            self.entered = args.root / f"{args.item.lower()}.{args.assignment.lower()}.checkout/entered"
+
+        def run(self, args, command):
+            descriptors = {name: os.open(f"/proc/self/ns/{kind}", os.O_RDONLY)
+                           for name, kind in (("net_fd", "net"), ("user_fd", "user"))}
+            identities = {"netns": identity(os.fstat(descriptors["net_fd"])),
+                          "userns": identity(os.fstat(descriptors["user_fd"]))}
+            proof_read, descriptors["proof_fd"] = os.pipe()
+            descriptors["release_fd"], release_write = os.pipe()
+            deadline = time.monotonic_ns() + namespace["NETWORK_TIMEOUT"] * 1_000_000_000
+            proof_object = identity(os.fstat(proof_read))
+            parent = os.getpid()
+            child = os.fork()
+            if child == 0:
+                self.start_worker(args, command, descriptors, proof_object, parent, deadline)
+            os.close(descriptors["proof_fd"])
+            os.close(descriptors["release_fd"])
+            child_fd = os.pidfd_open(child)
+            try:
+                self.gate_proof(proof_read, child_fd, identities, deadline)
+                if self.entered.exists():
+                    raise AssertionError("the workload ran before release")
+                with os.fdopen(release_write, "wb", buffering=0) as release:
+                    release.write(namespace["NETWORK_RELEASE"])
+                _, status = os.waitpid(child, 0)
+                child = None
+                if (namespace["process_poll"](proof_read, timeout=0)
+                        and namespace["worker_view_frame"](proof_read, allow_eof=True) is not None):
+                    raise namespace["network_refusal"]("view-unconfirmed")
+                return os.waitstatus_to_exitcode(status)
+            finally:
+                if child is not None:
+                    os.kill(child, signal.SIGKILL)
+                    os.waitpid(child, 0)
+
+    namespace["WorkerNetwork"] = Route
+    sys.argv = [entry, *words]
+    namespace["main"]()
+
+
 def run_required_worker_fixture(required, *additional):
     """Fail selected CI unless unittest reports success for the named fixture."""
     class Result(unittest.TextTestResult):
@@ -6031,6 +6074,8 @@ def run_required_worker_fixture(required, *additional):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 3 and sys.argv[1] == "--worker-fleet-route":
+        worker_fleet_route(sys.argv[2], sys.argv[3:])
     if len(sys.argv) == 3 and sys.argv[1] == "--worker-fleet-fixture":
         worker_fleet_fixture(Path(sys.argv[2]))
         sys.exit(0)

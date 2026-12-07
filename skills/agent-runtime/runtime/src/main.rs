@@ -1384,6 +1384,9 @@ enum ProcessOp {
             hide = true
         )]
         worker_network: Option<agent_runtime::confine::WorkerNetwork>,
+        /// The grant lane-host-worker checked, applied only on its network route.
+        #[arg(long, requires = "worker_network", hide = true)]
+        worker_grant: Option<agent_runtime::confine::WorkerGrant>,
         /// PROGRAM and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<std::ffi::OsString>,
@@ -1492,6 +1495,7 @@ fn lead_worker(
     command: &[OsString],
     status_fd: Option<i32>,
     network: Option<agent_runtime::confine::WorkerNetwork>,
+    grant: Option<&agent_runtime::confine::WorkerGrant>,
 ) -> Result<Value> {
     let mut status = status_fd.map(worker_status_pipe).transpose()?;
     let result = (|| {
@@ -1504,7 +1508,7 @@ fn lead_worker(
             checkout,
         };
         let (mut args, _gate_pipes) = if let Some(network) = &network {
-            let (args, pipes) = view.network_command(file, command, network)?;
+            let (args, pipes) = view.network_command(file, command, network, grant)?;
             (args, Some(pipes))
         } else {
             let args = view.command(file, command)?;
@@ -3553,6 +3557,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 worker_view,
                 worker_status_fd,
                 worker_network,
+                worker_grant,
                 command,
             } => {
                 let (program, args) = command
@@ -3575,7 +3580,14 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     record => record.path()?,
                 };
                 if let Some(paths) = worker_view {
-                    return lead_worker(&file, &paths, &command, worker_status_fd, worker_network);
+                    return lead_worker(
+                        &file,
+                        &paths,
+                        &command,
+                        worker_status_fd,
+                        worker_network,
+                        worker_grant.as_ref(),
+                    );
                 }
                 Err(agent_runtime::group::lead(
                     &file,
