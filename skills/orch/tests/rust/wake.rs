@@ -3660,13 +3660,15 @@ fn a_provider_held_lane_on_an_ended_retained_server_gets_its_mail_and_settles_it
     );
 }
 
-/// A lane whose route types into its window here, that window on an ended
-/// retained server, refuses with the server's cause: a local lane's window
-/// and a hosted lane's ssh-client window alike are typed nothing, and no
-/// mark is written.
+/// A lane whose route types into or reads its window here, that window on
+/// an ended retained server, refuses with the server's cause: a local
+/// lane's window, new to its mail or holding the open receipt of a line
+/// typed before the server ended, and a hosted lane's ssh-client window
+/// alike are typed nothing, and the record stays as it stood.
 #[test]
 fn a_window_route_on_an_ended_retained_server_refuses_with_its_cause() {
-    for route in ["pane", "transport"] {
+    for (route, receipt) in [("pane", false), ("pane", true), ("transport", false)] {
+        let row = format!("{route} receipt={receipt}");
         let fleet = Fleet::new();
         let lane = if route == "pane" {
             let pane = fleet.open("KEN-1", "claude", "lead-1", &[]);
@@ -3688,6 +3690,29 @@ fn a_window_route_on_an_ended_retained_server_refuses_with_its_cause() {
             hosted_lane(&fleet, &named_host(&fleet.root, "box"))
         };
         on_ended_server(&fleet, lane);
+        let planted = receipt.then(|| {
+            let launch = &fleet.read_fleet()["lanes"][0]["launch"];
+            let mark = WakeMark {
+                target: WakeTarget::Tmux {
+                    pane: launch["pane"].as_str().unwrap().to_owned(),
+                    server: launch["server"].as_u64().unwrap(),
+                    server_start: launch["server_start"].as_u64(),
+                },
+                unread: "m-1".to_owned(),
+                turns_before: 0,
+                line_digest: agent_runtime::session::text_digest(inbox_line()),
+                at: 1,
+                outcome: Some(WakeOutcome::Unconfirmed {
+                    cause: "turn-pending".into(),
+                }),
+                owner: None,
+                resume: None,
+            };
+            let mut record = WakeRecord::default();
+            record.set("KEN-1", mark.clone());
+            std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
+            mark
+        });
         let produced = run_once(
             &mut fleet.body(),
             &unread(&[("KEN-1", "m-1")]),
@@ -3697,11 +3722,11 @@ fn a_window_route_on_an_ended_retained_server_refuses_with_its_cause() {
         assert_eq!(
             produced.failed.as_deref(),
             Some("lane-wake KEN-1: cause=server-gone"),
-            "{route}"
+            "{row}"
         );
-        assert_eq!(rendered(&produced), Vec::<String>::new(), "{route}");
-        assert_eq!(fleet.mark("KEN-1"), None, "{route}");
-        assert_eq!(fleet.turns("lead-1"), Vec::<String>::new(), "{route}");
+        assert_eq!(rendered(&produced), Vec::<String>::new(), "{row}");
+        assert_eq!(fleet.mark("KEN-1"), planted, "{row}");
+        assert_eq!(fleet.turns("lead-1"), Vec::<String>::new(), "{row}");
     }
 }
 
