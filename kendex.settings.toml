@@ -41,7 +41,7 @@ COMMUNICATION_TECHNICAL = "off" # keep-default
 ORCH_REPORT_QUIET_HOURS = "21-8"
 
 # Minutes between two overseer status reports.
-ORCH_REPORT_EVERY_MINUTES = "120"
+ORCH_REPORT_EVERY_MINUTES = "0"
 
 # Rebuild the installed CLI only when the synchronized range changes a build
 # input, with the commit it was built from in its --version. tools/harness-smoke
