@@ -6,6 +6,16 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 ## [Unreleased]
 
+## [1.27.1] - 2026-12-07
+
+### Fixed
+
+- Consumer refresh publishes and arms its rolling pull request when the default branch's merge queue is busy, so the update can merge without another refresh run.
+
+### Security
+
+- The kendex app and CLI build with serde_json 1.0.157, which fixes JSON validation skipped when reading a raw value from a map (RUSTSEC-2026-0649) and a stack overflow when parsing deeply nested untrusted JSON (RUSTSEC-2026-0650).
+
 ## [1.27.0] - 2026-12-03
 
 ### Added
@@ -3253,7 +3263,8 @@ Each change lands as a fragment under `changelog.d/`, per [changelog.d/README.md
 
 Releases before 1.0.0 (the vstack-era numbering up to 5.0.1) are not listed here; their history is in git.
 
-[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.27.0..HEAD
+[Unreleased]: https://github.com/vanillagreencom/kendex/compare/v1.27.1..HEAD
+[1.27.1]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.1
 [1.27.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.27.0
 [1.26.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.26.0
 [1.25.0]: https://github.com/vanillagreencom/kendex/releases/tag/v1.25.0
