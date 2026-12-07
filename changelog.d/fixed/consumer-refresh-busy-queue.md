@@ -1,1 +1,0 @@
-- Consumer refresh publishes and arms its rolling pull request when the default branch's merge queue is busy, so the update can merge without another refresh run.
