@@ -1,0 +1,1 @@
+- The kendex app and CLI build with serde_json 1.0.157, which fixes JSON validation skipped when reading a raw value from a map (RUSTSEC-2026-0649) and a stack overflow when parsing deeply nested untrusted JSON (RUSTSEC-2026-0650).
