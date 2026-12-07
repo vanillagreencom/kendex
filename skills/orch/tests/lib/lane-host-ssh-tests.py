@@ -5453,6 +5453,9 @@ echo 'fixture raw diagnostic' >&2
         self.assertEqual(self.worker_answer("status")["state"], "prepared")
 
     def worker_image(self, extra=()):
+        # A program lands under its path's own file name, so pass the path a name lookup gives, never its
+        # resolved file: on a multicall host (uutils coreutils) every tool name resolves to one binary that
+        # picks its tool from argv[0].
         image = self.root / "image"
         for name in ("bin", "dev", "proc", "run", "tmp", "workspace"):
             (image / name).mkdir(parents=True)
@@ -5653,7 +5656,7 @@ def worker_fleet_fixture(runtime):
     git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
     http = (git_core / "git-remote-http").resolve()
     interpreter = Path("/bin/bash").resolve()
-    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink", "mv", "ln"))
+    auxiliary = tuple(Path(shutil.which(name)) for name in ("env", "dirname", "readlink", "mv", "ln"))
     image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
                                      extra=(native_gh, http, interpreter, *auxiliary, runtime))
     # The in-image gate is the installed runtime, entered by its canonical path.
