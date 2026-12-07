@@ -3901,7 +3901,10 @@ const STRAY_HELD: &str = "held";
 /// pane before that pass, and a lost launch's window is reported then. A
 /// listing, receipt, controller record or fleet state that cannot be read is
 /// the pass's failure with its cause, and the server it concerns is judged
-/// by no row this pass.
+/// by no row this pass. The sweep lists tmux servers alone, under either
+/// launch host: a core's terminal list holds other repositories' terminals
+/// and a connected machine's, and no label yet names a terminal this
+/// repository's, so no engine terminal is ever listed, reported or closed.
 fn strays(session: &str, pass: &Pass, runner: Option<(&TmuxEndpoint, &str)>, out: &mut Produced) {
     let ambient = pass
         .fleet

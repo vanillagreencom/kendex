@@ -564,12 +564,16 @@ fn progress_reports(dir: &Path, cutoff: u64) -> Result<Vec<Unit>> {
     Ok(out)
 }
 
-/// The overseer mailbox's session rows files, `session-<server pid>-<pane
-/// number>.jsonl` under `overseer`, whose pane is gone: the server answering
-/// at `server` is that pid and holds no such pane. A file the
-/// fleet record names (`controller.session_rows`, `controller.pending.
-/// session_rows`, `pending.session_rows`), a link, a server that does not
-/// answer there and a pane that cannot be read each keep the file.
+/// The overseer mailbox's session rows files under `overseer` that leave.
+/// A tmux file, `session-<server pid>-<pane number>.jsonl`, leaves once its
+/// pane is gone: the server answering at `server` is that pid and holds no
+/// such pane; a server that does not answer there and a pane that cannot
+/// be read keep it. An engine file, `session-hc-<hash>.jsonl`, names only a
+/// hash of its terminal's core and address, so no read finds its terminal:
+/// it leaves once its own last write is before `cutoff`. A live session
+/// whose file left writes a new one at its next row. A file the fleet
+/// record names (`controller.session_rows`, `controller.pending.
+/// session_rows`, `pending.session_rows`) and a link always stay.
 #[allow(
     clippy::disallowed_methods,
     reason = "the retention duty's pane read, the answering server's exact pane by id, judged beside the record and never acted on"
@@ -578,6 +582,7 @@ fn dead_session_rows(
     overseer: &Path,
     server: Option<&Path>,
     record: &Document,
+    cutoff: u64,
 ) -> Result<Vec<PathBuf>> {
     let controller = record.get("controller");
     let named: Vec<PathBuf> = [
@@ -595,10 +600,26 @@ fn dead_session_rows(
     let mut dead = Vec::new();
     let mut answered: Option<Option<host::Server>> = None;
     for file in read_dir(overseer)? {
-        let Some((pid, pane)) = name_of(&file)
+        let name = name_of(&file);
+        let Some(stem) = name
             .strip_prefix("session-")
             .and_then(|n| n.strip_suffix(".jsonl"))
-            .and_then(|n| n.split_once('-'))
+        else {
+            continue;
+        };
+        if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
+            || named.contains(&crate::archive::resolve(&file))
+        {
+            continue;
+        }
+        if engine_rows(stem) {
+            if written(&file)?.is_some_and(|at| at < cutoff) {
+                dead.push(file);
+            }
+            continue;
+        }
+        let Some((pid, pane)) = stem
+            .split_once('-')
             .filter(|(s, p)| {
                 [s, p]
                     .iter()
@@ -608,11 +629,6 @@ fn dead_session_rows(
         else {
             continue;
         };
-        if !std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file())
-            || named.contains(&crate::archive::resolve(&file))
-        {
-            continue;
-        }
         let answering =
             answered.get_or_insert_with(|| server.and_then(|socket| host::server(socket).ok()));
         let Some(live) = answering.as_ref().filter(|live| live.pid == pid) else {
@@ -623,6 +639,16 @@ fn dead_session_rows(
         }
     }
     Ok(dead)
+}
+
+/// Whether a session rows file's stem is an engine terminal's: agent-runtime
+/// names it `hc-` or `hc-managed-` and the SHA-256 of the key in hex.
+fn engine_rows(stem: &str) -> bool {
+    stem.strip_prefix("hc-")
+        .map(|hash| hash.strip_prefix("managed-").unwrap_or(hash))
+        .is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
 }
 
 /// What a pass removes, the closed list of kinds: nothing else leaves.
@@ -656,8 +682,9 @@ enum Unit {
     /// judgement and the removal finds its write in the archive.
     Scratch(PathBuf),
     /// A session rows file of the overseer mailbox (see
-    /// [`dead_session_rows`]): only its pane's own session writes it, and
-    /// that pane is gone.
+    /// [`dead_session_rows`]): only its terminal's own session writes it,
+    /// and that pane is gone or that terminal wrote nothing within the
+    /// retention.
     SessionRows(PathBuf),
 }
 
@@ -867,7 +894,7 @@ fn plan(
     };
     units.extend(scratch.paths.into_iter().map(Unit::Scratch));
     units.extend(
-        dead_session_rows(&places.overseer, places.server.as_deref(), record)?
+        dead_session_rows(&places.overseer, places.server.as_deref(), record, cutoff)?
             .into_iter()
             .map(Unit::SessionRows),
     );

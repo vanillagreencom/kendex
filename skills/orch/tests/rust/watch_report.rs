@@ -3705,6 +3705,97 @@ fn retention_keeps_a_session_rows_file_the_fleet_names() {
     }
 }
 
+/// Two cores can hand out the same local address, and an engine rows file
+/// is named by a hash of the core and the address, so no read finds its
+/// terminal. The fleet names `c1/t1`'s file, which stays past the
+/// retention; `c2/t1`'s file stays while its last write is within the
+/// retention and leaves once that write is past it.
+#[test]
+fn retention_keeps_an_engine_rows_file_the_fleet_names_and_ages_out_another_cores() {
+    let world = World::new();
+    let wall = FakeClock::new().wall_secs();
+    let day = 86_400;
+    let overseer = world.path().join("tmp/lane-mail/overseer");
+    std::fs::create_dir_all(&overseer).unwrap();
+    let rows = |key: &str| {
+        let file = agent_runtime::rows::managed_herdr_session_file(&overseer, key).unwrap();
+        std::fs::write(&file, "{}\n").unwrap();
+        file
+    };
+    let named = rows("c1/t1");
+    let other = rows("c2/t1");
+    set_modified(&named, wall - 10 * day);
+    set_modified(&other, wall - day);
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
+        "controller": {"session_rows": named.display().to_string()},
+    }));
+    let pruned = world.pass(wall).unwrap();
+    assert!(pruned.paths.is_empty(), "{:?}", pruned.paths);
+    assert!(named.exists() && other.exists());
+    set_modified(&other, wall - 10 * day);
+    let pruned = world.pass(wall).unwrap();
+    assert_eq!(pruned.paths, vec![other.clone()]);
+    assert!(named.exists(), "the named file left");
+    assert!(!other.exists(), "the aged file stands");
+}
+
+/// Under the `hc` launch host the watch reads the controller's engine
+/// terminal, so its readiness asks the core `hc` reaches: a core below
+/// agent-runtime's version floor leaves the watch unready by that
+/// refusal's key, one at the floor passes it. Under tmux the watch asks
+/// the engine nothing, whatever `hc` is on the path.
+#[test]
+fn the_watch_needs_a_core_at_the_engine_version_floor_under_hc_alone() {
+    let cases = [
+        (
+            Some("hc"),
+            "0.1.20",
+            vec!["unready duty=watch program=hc cause=hc-version-unsupported fix=update-hc"],
+        ),
+        (Some("hc"), "0.1.21", vec![]),
+        (None, "0.1.20", vec![]),
+    ];
+    for (host, version, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = dir.path().join("hc-calls");
+        let hc = bin.join("hc");
+        std::fs::write(
+            &hc,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n[ \"$1\" = connect ] || exit 1\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"core\":{{\"id\":\"c1\"}},\"version\":\"{version}\",\"generation\":1,\"framed\":false}}}}'\ncat >/dev/null\n",
+                calls = calls.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut command = isolated();
+        command
+            .args(["ready", "--duty", "watch"])
+            .current_dir(dir.path())
+            .env("PATH", tool_path(&[&bin]));
+        if let Some(host) = host {
+            command.env("AGENT_RUNTIME_HOST", host);
+        }
+        let out = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let engine: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.contains(" program=hc "))
+            .collect();
+        assert_eq!(
+            engine,
+            expected,
+            "{host:?} {version}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(asked.is_empty(), host.is_none(), "{host:?}: {asked}");
+    }
+}
+
 /// An ended lane's row leaves once its item's files are gone, though no
 /// file names the item any more. An ended lane whose item `state remove`
 /// closed out: two duty passes, and the row has left.

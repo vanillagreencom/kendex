@@ -26,8 +26,8 @@ use super::{Arm, Flow, Turn, Vars};
 /// and the subagent checks, so those checks cannot hide an unavailable key.
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
-    let key = match (&role.identity, role.managed_herdr.as_deref()) {
-        (_, Some(address)) => SessionKey::ManagedHerdr(address),
+    let key = match (&role.identity, role.managed_herdr.as_ref()) {
+        (_, Some(terminal)) => SessionKey::ManagedHerdr(terminal),
         (Some(Identity::Tmux(key)), None) => SessionKey::Tmux(key),
         (Some(Identity::Herdr(binding)), None) => SessionKey::Herdr(binding),
         (None, None) => {
@@ -79,7 +79,7 @@ struct Written<'a> {
 enum SessionKey<'a> {
     Tmux(&'a TmuxKey),
     Herdr(&'a agent_runtime::host::HerdrController),
-    ManagedHerdr(&'a str),
+    ManagedHerdr(&'a agent_runtime::host::HerdrTerminal),
 }
 
 impl Written<'_> {
@@ -140,8 +140,8 @@ impl Written<'_> {
         let file = match self.key {
             SessionKey::Tmux(key) => rows::session_file(&dir, key.server, &key.pane),
             SessionKey::Herdr(binding) => rows::herdr_session_file(&dir, binding),
-            SessionKey::ManagedHerdr(address) => {
-                match rows::managed_herdr_session_file(&dir, address) {
+            SessionKey::ManagedHerdr(terminal) => {
+                match rows::managed_herdr_session_file(&dir, &terminal.local_name()) {
                     Ok(file) => file,
                     Err(error) => return turn.note(&unwritten, error.key()),
                 }

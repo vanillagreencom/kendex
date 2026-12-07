@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use agent_runtime::confine::{Answer, Host, WRAPPER, answer};
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
+use agent_runtime::settings::LaunchHost;
 
 use crate::error::{Error, Result};
 use crate::settings::{ORCH_SETUP, Settings};
@@ -94,7 +95,8 @@ pub fn unbuilt(duty: Duty, program: &str, settings: &Settings, build: Option<Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Duty {
     /// `watch run`: the fleet's scheduler, which wakes the overseer through
-    /// agent-runtime and reads its mailbox and its panes.
+    /// agent-runtime and reads its mailbox and its panes, and under the
+    /// `hc` launch host its engine terminals.
     Watch,
     /// A lane's launch: a window on the fleet's server, a worktree's git,
     /// and the detached jobs its waiters run as.
@@ -173,6 +175,9 @@ enum Need {
     Confined,
     /// The missing keys for an opted-in owner-ask projection.
     OwnerAsks,
+    /// The Herdr core this computer's `hc` reaches, at a version
+    /// agent-runtime speaks to.
+    Engine,
 }
 
 /// What a duty lacks: a program, or a key its settings leave unset.
@@ -235,25 +240,34 @@ impl Unready {
     }
 }
 
-/// The table: what `duty` needs, as `settings` name each program.
-fn needs(duty: Duty, settings: &Settings) -> Vec<Need> {
+/// The table: what `duty` needs, as `settings` name each program. Under
+/// the `hc` launch host the watch reads the controller's engine terminal
+/// and its turn ends' keys; lanes still open on tmux, so a launch needs no
+/// engine.
+fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
     let mail = settings.reach.as_ref().map_or_else(
         || settings.lane_mail_cli.clone(),
         |r| r.mail_program.clone(),
     );
-    match duty {
-        Duty::Watch => vec![
-            Need::Built {
-                name: "agent-runtime",
-                wrapper: settings.agent_runtime.clone(),
-            },
-            Need::Entry {
-                name: "lane-mail",
-                path: mail,
-            },
-            Need::OnPath("tmux"),
-            Need::OnPath("git"),
-        ],
+    Ok(match duty {
+        Duty::Watch => {
+            let mut needs = vec![
+                Need::Built {
+                    name: "agent-runtime",
+                    wrapper: settings.agent_runtime.clone(),
+                },
+                Need::Entry {
+                    name: "lane-mail",
+                    path: mail,
+                },
+                Need::OnPath("tmux"),
+                Need::OnPath("git"),
+            ];
+            if settings.engine.launch_host.get()? == LaunchHost::Herdr {
+                needs.push(Need::Engine);
+            }
+            needs
+        }
         Duty::Launch => vec![
             Need::OnPath("tmux"),
             Need::OnPath("git"),
@@ -272,7 +286,7 @@ fn needs(duty: Duty, settings: &Settings) -> Vec<Need> {
             Need::OnPath("git"),
         ],
         Duty::Overseer => vec![Need::OwnerAsks],
-    }
+    })
 }
 
 /// What `duty` lacks on this computer, every program it needs judged.
@@ -283,7 +297,7 @@ pub fn judge(duty: Duty, settings: &Settings) -> Result<Vec<Unready>> {
 fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Unready>> {
     let setup = settings.roots.project.join(ORCH_SETUP);
     let mut lacking = Vec::new();
-    for need in needs(duty, settings) {
+    for need in needs(duty, settings)? {
         let program = |name: &str| Lack::Program(name.to_owned());
         let mut build = None;
         let found: Vec<(Lack, &'static str, String)> = match &need {
@@ -314,6 +328,10 @@ fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Un
                 .owner_asks
                 .missing()
                 .map(|key| (Lack::Setting(key), "unset", format!("set-{key}")))
+                .collect(),
+            Need::Engine => engine_lacking()
+                .map(|(cause, fix)| (program(HC), cause, fix.to_owned()))
+                .into_iter()
                 .collect(),
         };
         lacking.extend(found.into_iter().map(|(lacks, cause, fix)| Unready {
@@ -366,6 +384,28 @@ pub fn report(duties: &[Duty], settings: &Settings) -> Result<(Vec<String>, bool
         }
     }
     Ok((lines, ready))
+}
+
+/// The engine's command line.
+const HC: &str = "hc";
+
+/// What the engine lacks on this computer: `hc` absent from `PATH`, or the
+/// core its `hello` reaches refused, by agent-runtime's own version floor
+/// (`hc-version-unsupported`) or any other cause, named by its key.
+/// `hc connect` starts the core where none runs, as every engine call does.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "readiness reads the core's `hello` alone through agent-runtime's own discovery and version floor, before any duty claims"
+)]
+fn engine_lacking() -> Option<(&'static str, &'static str)> {
+    if on_path(HC).is_none() {
+        return Some(("absent", "install-hc"));
+    }
+    let error = host::HerdrCore::local().err()?;
+    Some(match error.key() {
+        key @ "hc-version-unsupported" => (key, "update-hc"),
+        key => (key, "hc-server-status"),
+    })
 }
 
 /// What the confinement lacks on this computer, by agent-runtime's probe

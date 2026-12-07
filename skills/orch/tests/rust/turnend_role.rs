@@ -426,3 +426,306 @@ fn a_session_in_tmux_with_no_pane_takes_its_controllers_pane_and_one_neither_nam
     assert!(out.keyed().is_empty(), "manual compact: {}", out.stderr);
     assert!(fs::metadata(&cache).is_err(), "manual compact: told");
 }
+
+/// A Herdr core stand-in serving at `socket`: its `hello` names the core
+/// `id` at a supported version, and it answers every other call that no
+/// such terminal stands, so no proof past the `hello` holds.
+fn core_named(socket: &std::path::Path, id: &'static str) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            std::thread::spawn(move || {
+                let Ok(mut writer) = stream.try_clone() else {
+                    return;
+                };
+                for line in BufReader::new(stream).lines() {
+                    let Ok(request) = line.map(|line| serde_json::from_str::<Value>(&line)) else {
+                        return;
+                    };
+                    let Ok(request) = request else { return };
+                    let reply = if request["method"] == "hello" {
+                        json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                            "core": {"id": id}, "version": "0.1.23", "generation": 1, "framed": false,
+                        }})
+                    } else {
+                        json!({"jsonrpc": "2.0", "id": request["id"], "error": {
+                            "code": -32004, "message": "no such terminal", "data": {"kind": "not_found"},
+                        }})
+                    };
+                    if writeln!(writer, "{reply}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Two cores hand out the same local address, so a terminal is its core id
+/// and its address together. The fleet binds `c1/t1`. A caller at `t1` on
+/// `c1` is judged against that binding: these stand-in cores prove no
+/// terminal, so its binding reads unjudged. A caller at `t1` on `c2` is
+/// another terminal: the record binds it nothing, nothing reads unjudged,
+/// and a managed one writes its Stop row under its own launch key. A
+/// managed caller names its core in `AGENT_RUNTIME_TERMINAL`; one started
+/// by hand names its address alone, and the `hello` on its own terminal
+/// socket names its core.
+#[test]
+fn two_cores_holding_one_address_keep_separate_bindings_and_rows() {
+    struct Case {
+        name: &'static str,
+        managed: bool,
+        core: &'static str,
+        judged: bool,
+    }
+    let cases = [
+        Case {
+            name: "managed on the recorded core",
+            managed: true,
+            core: "c1",
+            judged: true,
+        },
+        Case {
+            name: "managed on another core",
+            managed: true,
+            core: "c2",
+            judged: false,
+        },
+        Case {
+            name: "by hand on the recorded core",
+            managed: false,
+            core: "c1",
+            judged: true,
+        },
+        Case {
+            name: "by hand on another core",
+            managed: false,
+            core: "c2",
+            judged: false,
+        },
+    ];
+    for case in cases {
+        let world = TurnWorld::new();
+        let (tmux, account) = claude_on(&world, PANE);
+        let socket = world.root.join(format!("{}.sock", case.core));
+        core_named(&socket, case.core);
+        let overseer = world.checkout.join("tmp/lane-mail/overseer");
+        fs::create_dir_all(&overseer).unwrap();
+        let tmux_member = world.controller(PANE, "claude", &account, SESSION);
+        let process = json!({
+            "pid": tmux_member["harness_pid"].as_str().unwrap().parse::<u32>().unwrap(),
+            "start": tmux_member["harness_start"],
+        });
+        let member = json!({
+            "runtime": "herdr",
+            "generation": 1,
+            "harness": "claude",
+            "home": account.display().to_string(),
+            "cwd": world.checkout.display().to_string(),
+            "session_id": SESSION,
+            "herdr": {
+                "terminal": {"core": {"id": "c1"}, "address": "t1"},
+                "original": process,
+                "foreground": process,
+            },
+        });
+        world.plant_fleet(member);
+        let before = world.fleet();
+        let mut env: Vec<(String, String)> = tmux
+            .into_iter()
+            .filter(|(name, _)| name == "CLAUDE_CONFIG_DIR")
+            .collect();
+        let socket = socket.display().to_string();
+        for (name, value) in [
+            ("AGENT_RUNTIME_HOST", "hc"),
+            ("HC_TERMINAL_ID", "t1"),
+            ("HC_TERMINAL_SOCKET", &socket),
+            ("HC_SOCKET", &socket),
+        ] {
+            env.push((name.to_owned(), value.to_owned()));
+        }
+        let key = format!("{}/t1", case.core);
+        if case.managed {
+            env.push((
+                agent_runtime::host::HERDR_TERMINAL_VAR.to_owned(),
+                key.clone(),
+            ));
+        }
+        let out = stop(&world, &env);
+        assert_eq!(out.code, 0, "{}: {}", case.name, out.stderr);
+        assert_eq!(
+            out.keyed().contains(&"controller-unjudged=herdr"),
+            case.judged,
+            "{}: {}",
+            case.name,
+            out.stderr
+        );
+        assert_eq!(world.fleet(), before, "{}: the record moved", case.name);
+        let rows = |key: &str| agent_runtime::rows::managed_herdr_session_file(&overseer, key);
+        if case.managed {
+            let own = rows(&key).unwrap();
+            assert_eq!(
+                own.is_file(),
+                !case.judged,
+                "{}: its own rows: {}",
+                case.name,
+                out.stderr
+            );
+        }
+        if case.core == "c2" {
+            assert!(
+                !rows("c1/t1").unwrap().exists(),
+                "{}: the recorded terminal's rows",
+                case.name
+            );
+        }
+    }
+}
+
+/// A Herdr core of this row's own under `root`, its home, configuration,
+/// state and socket all there, so no row reaches the operator's core.
+struct OwnCore {
+    root: PathBuf,
+}
+
+impl OwnCore {
+    fn hc(&self, args: &[&str]) -> std::process::Output {
+        let mut command = std::process::Command::new("hc");
+        command.args(args).env("HOME", &self.root);
+        for (name, dir) in [
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_DATA_HOME", "data"),
+            ("XDG_CACHE_HOME", "cache"),
+            ("XDG_STATE_HOME", "state"),
+        ] {
+            command.env(name, self.root.join(dir));
+        }
+        command
+            .env("XDG_RUNTIME_DIR", &self.root)
+            .env("HC_SOCKET", self.socket())
+            .env_remove("HC_TERMINAL_ID")
+            .env_remove("HC_TERMINAL_SOCKET")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .unwrap()
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.root.join("hc.sock")
+    }
+}
+
+impl Drop for OwnCore {
+    fn drop(&mut self) {
+        let _ = self.hc(&["server", "stop"]);
+    }
+}
+
+/// An engine rows file names a hash of its terminal, so the retention
+/// removes an unnamed one by its age alone, even while its session lives.
+/// A session started by hand in a terminal of a real core writes its Stop
+/// row, the file goes, and its next turn end writes the file again.
+#[test]
+fn a_live_session_started_by_hand_whose_rows_file_left_writes_it_at_its_next_turn_end() {
+    if !std::process::Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let world = TurnWorld::new();
+    let core_dir = tempfile::tempdir().unwrap();
+    let core = OwnCore {
+        root: core_dir.path().to_path_buf(),
+    };
+    let started = core.hc(&["server", "start"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let overseer = world.checkout.join("tmp/lane-mail/overseer");
+    fs::create_dir_all(&overseer).unwrap();
+    let harness = world.root.join("claude");
+    let payload = world.root.join("stop.json");
+    fs::write(
+        &payload,
+        json!({ "session_id": SESSION, "cwd": world.checkout }).to_string(),
+    )
+    .unwrap();
+    let gate = world.root.join("gate");
+    let ended = |n: u32| world.root.join(format!("turn-{n}"));
+    let quoted =
+        |path: &std::path::Path| agent_runtime::launch::shell_quote(&path.display().to_string());
+    let script = format!(
+        "#!/bin/bash\nexport HC_SOCKET=\"$HC_TERMINAL_SOCKET\" AGENT_RUNTIME_HOST=hc\nexport CLAUDE_CONFIG_DIR={home} CLAUDE_PROJECT_DIR={checkout}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nturn() {{ {orch} --no-private-env turn-end --hook-dir {hooks} <{payload} 2>\"$1.err\"; : >\"$1\"; }}\nturn {first}\nwhile [ ! -f {gate} ]; do sleep 0.02; done\nturn {second}\nexec sleep 30\n",
+        home = quoted(&world.root.join("accounts/claude-1")),
+        checkout = quoted(&world.checkout),
+        harness = quoted(&harness),
+        orch = quoted(&binary()),
+        hooks = quoted(&world.hooks("claude")),
+        payload = quoted(&payload),
+        first = quoted(&ended(1)),
+        gate = quoted(&gate),
+        second = quoted(&ended(2)),
+    );
+    fs::write(&harness, script).unwrap();
+    fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = core.hc(&[
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        world.checkout.to_str().unwrap(),
+        "--",
+        harness.to_str().unwrap(),
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let turned = |n: u32| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ended(n).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "turn {n} never ended: {}",
+                String::from_utf8_lossy(&core.hc(&["read", "t1"]).stdout)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        fs::read_to_string(world.root.join(format!("turn-{n}.err"))).unwrap_or_default()
+    };
+    let engine_rows = || -> Vec<PathBuf> {
+        fs::read_dir(&overseer)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("session-hc-"))
+            })
+            .collect()
+    };
+    let said = turned(1);
+    let first = engine_rows();
+    assert_eq!(first.len(), 1, "{first:?}: {said}");
+    fs::remove_file(&first[0]).unwrap();
+    fs::write(&gate, "").unwrap();
+    let said = turned(2);
+    assert_eq!(engine_rows(), first, "{said}");
+    let row: Value = serde_json::from_str(
+        fs::read_to_string(&first[0])
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(row["event"], "Stop", "{row}");
+}

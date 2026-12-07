@@ -266,6 +266,10 @@ pub const REVIEW_TARGETS_KEY: &str = "SECOND_OPINION_MODELS";
 /// A repository's own tool folders a confined lane writes, `:`-separated
 /// absolute or `~/` paths, read from the overseer's settings alone.
 pub const LANE_WRITABLE_KEY: &str = "ORCH_LANE_WRITABLE";
+/// The fleet's merge consent, `ask` or `auto`, which every lane's launch
+/// carries from the overseer's settings: no terminal session environment
+/// reaches a lane on every launch host.
+pub const MERGE_AUTONOMY_KEY: &str = "ORCH_MERGE_AUTONOMY";
 /// Seconds the provider's `accounts` verb may take; 0 asks for no bound.
 pub const HOST_ACCOUNTS_TIMEOUT_KEY: &str = "ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S";
 const DEFAULT_HOST_ACCOUNTS_TIMEOUT: u64 = 30;
@@ -377,6 +381,7 @@ const READ_KEYS: &[&str] = &[
     PI_ROOT_KEY,
     REVIEW_TARGETS_KEY,
     LANE_WRITABLE_KEY,
+    MERGE_AUTONOMY_KEY,
     HOST_ACCOUNTS_TIMEOUT_KEY,
     crate::provider::MAX_CALLS_KEY,
     crate::provider::BUSY_WAIT_KEY,
@@ -686,6 +691,9 @@ pub struct Settings {
     pub review_targets: Option<String>,
     /// `ORCH_LANE_WRITABLE` as written.
     pub lane_writable: Option<String>,
+    /// `ORCH_MERGE_AUTONOMY` as written, which the lane's own settings read
+    /// judges.
+    pub merge_autonomy: Option<String>,
     /// The provider calls' host and bound, judged at each call.
     pub dispatch: crate::provider::Dispatch,
     pub store: StoreSettings,
@@ -1271,6 +1279,7 @@ pub fn load(
         pi_root: get(PI_ROOT_KEY).map(str::to_owned),
         review_targets: get(REVIEW_TARGETS_KEY).map(str::to_owned),
         lane_writable: get(LANE_WRITABLE_KEY).map(str::to_owned),
+        merge_autonomy: get(MERGE_AUTONOMY_KEY).map(str::to_owned),
         dispatch: crate::provider::Dispatch::read(|key| get(key).map(str::to_owned)),
         lane_output: Judged::word(
             LANE_OUTPUT_KEY,
