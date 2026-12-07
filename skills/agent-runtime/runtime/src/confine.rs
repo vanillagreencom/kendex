@@ -111,6 +111,18 @@ pub struct WorkerGrant {
     directories: Vec<String>,
     path: Vec<String>,
     environment: Vec<(String, String)>,
+    #[serde(default)]
+    seat: Option<WorkerSeatGrant>,
+}
+
+/// A granted native config directory: the runtime names it to the harness
+/// by the variable it keeps for that harness, so the caller holds no copy
+/// of that table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSeatGrant {
+    harness: Harness,
+    point: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,7 +172,16 @@ impl WorkerGrant {
                 })
                 .collect(),
             path: self.path.clone(),
-            environment: self.environment.clone(),
+            environment: self
+                .environment
+                .iter()
+                .cloned()
+                .chain(
+                    self.seat
+                        .iter()
+                        .map(|seat| (seat.harness.home_var().to_owned(), seat.point.clone())),
+                )
+                .collect(),
         }
     }
 }

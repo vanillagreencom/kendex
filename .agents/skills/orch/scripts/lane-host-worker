@@ -26,15 +26,6 @@ STARTUP_REPLY_LIMIT = 8192
 TASK_STARTING = {"task-launching", "task"}
 TASK_PHASES = TASK_STARTING | {"task-start-refused", "task-succeeded", "task-failed"}
 TASK_HARNESSES = {"claude", "codex", "copilot", "pi"}
-# Each harness's config variable and native sign-in file, as agent-runtime
-# names them in Harness::home_var and accounts::usage::credential_path.
-SEAT_SIGN_IN = {
-    "claude": ("CLAUDE_CONFIG_DIR", ".credentials.json"),
-    "codex": ("CODEX_HOME", "auth.json"),
-    "copilot": ("COPILOT_HOME", "config.json"),
-    "pi": ("PI_CODING_AGENT_DIR", "auth.json"),
-}
-SEAT_SIGN_IN_LIMIT = 1024 * 1024
 # Where a granted workload finds its grants: the image's GitHub kit and the
 # directories the view binds under its private /run.
 VIEW_GITHUB_KIT = Path("/opt/kendex/github")
@@ -67,7 +58,7 @@ RUNTIME_REFUSALS = {
     "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
     "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
     "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-status-pipe", "worker-view-arguments",
-    "worker-network-unavailable",
+    "worker-network-unavailable", "worker-seat-untrusted",
 }
 TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing", "checkout-untrusted", "record-untrusted"}
 
@@ -978,42 +969,6 @@ def view_mount(source, point, entry, *, writable):
             "object": {"dev": entry[0], "ino": entry[1]}, "writable": writable}
 
 
-def sign_in_bytes(path, worker_uid):
-    """A native sign-in file the worker owns alone, never through a link."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        raise Refusal("worker-seat-untrusted", "sign-in-missing") from None
-    except OSError:
-        raise Refusal("worker-seat-untrusted", "sign-in-untrusted") from None
-    with os.fdopen(fd, "rb") as source:
-        entry = os.fstat(source.fileno())
-        if (not stat.S_ISREG(entry.st_mode) or entry.st_uid != worker_uid or entry.st_nlink != 1
-                or stat.S_IMODE(entry.st_mode) & 0o077):
-            raise Refusal("worker-seat-untrusted", "sign-in-untrusted")
-        data = source.read(SEAT_SIGN_IN_LIMIT + 1)
-    if len(data) > SEAT_SIGN_IN_LIMIT:
-        raise Refusal("worker-seat-untrusted", "sign-in-untrusted")
-    return data
-
-
-def replace_private_file(directory, name, data):
-    with tempfile.NamedTemporaryFile(dir=directory, prefix=".sign-in-", delete=False) as stream:
-        staged = Path(stream.name)
-        try:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.replace(staged, directory / name)
-            folder = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
-        finally:
-            staged.unlink(missing_ok=True)
-
-
 class FleetGrant:
     def __init__(self, args, repo):
         self.export = args.fleet_export
@@ -1112,7 +1067,6 @@ class WorkerSeat:
     def __init__(self, args, provider):
         self.path = args.seat_dir
         self.harness = args.seat_harness
-        self.variable, self.sign_in = SEAT_SIGN_IN[self.harness]
         self.uid = args.uid
         self.identity = None
         if (not self.path.is_absolute() or self.path.parent.name != self.harness
@@ -1310,19 +1264,32 @@ class Assignment:
         shutil.rmtree(self.checkout)
         os.fsync(self.root_fd)
 
+    def copy_sign_in(self, source, target):
+        """agent-runtime owns each harness's sign-in file and copies it alone."""
+        failure = "worker-seat-unconfirmed"
+        answer = run(self.runtime, ["process", "worker-seat", "--harness", self.seat.harness,
+                                    "--from", source, "--to", target], self.root, self.root_fd, failure)
+        reply = runtime_reply(answer.stdout)
+        if answer.returncode or reply.get("ok") is not True:
+            raise runtime_refusal(reply, failure)
+
     def seat_mount(self):
-        """The assignment's config directory as a view mount. While it lacks a
-        sign-in file, the enrolled seat's file is copied in."""
+        """The assignment's config directory as a view mount. The first launch
+        stages it with the enrolled seat's sign-in file alone; later launches
+        reuse it, so native refresh carries between them."""
         if metadata(self.seat_view) is None:
-            self.seat_view.mkdir(mode=0o700)
-            os.fsync(self.root_fd)
+            self.seat.check()
+            stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
+            try:
+                self.copy_sign_in(self.seat.path, stage)
+                os.rename(stage, self.seat_view)
+                os.fsync(self.root_fd)
+            finally:
+                if metadata(stage) is not None:
+                    shutil.rmtree(stage)
         entry = metadata(self.seat_view)
         if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
             raise Refusal("worker-seat-untrusted", "seat-view")
-        if metadata(self.seat_view / self.seat.sign_in) is None:
-            self.seat.check()
-            replace_private_file(self.seat_view, self.seat.sign_in,
-                                 sign_in_bytes(self.seat.path / self.seat.sign_in, self.uid))
         return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino), writable=True)
 
     def return_seat(self):
@@ -1330,14 +1297,14 @@ class Assignment:
         if self.seat is None or metadata(self.seat_view) is None:
             return
         try:
-            data = sign_in_bytes(self.seat_view / self.seat.sign_in, self.uid)
             self.seat.check()
-        except Refusal:
+            self.copy_sign_in(self.seat_view, self.seat.path)
+        except Refusal as refusal:
             # A missing or untrusted copy, or a replaced enrolled seat,
             # keeps the enrolled sign-in as it was; release still proceeds.
-            data = None
-        if data is not None:
-            replace_private_file(self.seat.path, self.seat.sign_in, data)
+            # An unconfirmed copy keeps the directory for the next close.
+            if refusal.key != "worker-seat-untrusted":
+                raise
         self.discard_tree(self.seat_view)
 
     def view_grant(self, image):
@@ -1346,7 +1313,7 @@ class Assignment:
             self.fleet.view(image, grant)
         if self.seat is not None:
             grant["mounts"].append(self.seat_mount())
-            grant["environment"].append((self.seat.variable, str(VIEW_SEAT)))
+            grant["seat"] = {"harness": self.seat.harness, "point": str(VIEW_SEAT)}
         return grant
 
     def create(self, phase):
@@ -1666,7 +1633,7 @@ def main():
     parser.add_argument("--fleet-export", type=Path, help="enrolled Fleet directory for this repository")
     parser.add_argument("--fleet-publisher-uid", type=int, help="enrolled Fleet publisher UID")
     parser.add_argument("--github-kit", type=Path, help="installed host GitHub dispatch kit")
-    parser.add_argument("--seat-harness", choices=sorted(SEAT_SIGN_IN), help="enrolled native harness seat")
+    parser.add_argument("--seat-harness", choices=sorted(TASK_HARNESSES), help="enrolled native harness seat")
     parser.add_argument("--seat-dir", type=Path, help="enrolled private native config directory")
     parser.add_argument("--bwrap", type=Path, help="trusted installed Bubblewrap for exec")
     parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")

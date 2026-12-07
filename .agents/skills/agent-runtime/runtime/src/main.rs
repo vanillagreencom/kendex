@@ -1398,6 +1398,20 @@ enum ProcessOp {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// Copy HARNESS's native sign-in file, and no other file, from the
+    /// config directory FROM into TO: lane-host-worker's enrolled seat into
+    /// an assignment's own directory at launch, and back at close. Refuses
+    /// `worker-seat-untrusted` with `seat-directory`, `sign-in-missing` or
+    /// `sign-in-untrusted`.
+    #[command(hide = true)]
+    WorkerSeat {
+        #[arg(long, value_parser = harness_word)]
+        harness: Harness,
+        #[arg(long)]
+        from: PathBuf,
+        #[arg(long)]
+        to: PathBuf,
+    },
     /// The recorded group: `live` with the leader and its member count,
     /// `gone` (no record included) or `unreadable`; with `--member PID`,
     /// whether PID is in that group.
@@ -1536,6 +1550,85 @@ fn lead_worker(
         }
     }
     result
+}
+
+/// The most a native sign-in file holds; a larger file is not one.
+const SIGN_IN_LIMIT: u64 = 1024 * 1024;
+
+/// The copy runs as the worker on its own seat and assignment
+/// directories. The assignment's workload can write FROM before a close,
+/// so the source is read only as one private regular file of the caller's,
+/// never through a link or a second name, and lands whole before its
+/// rename.
+#[allow(
+    unsafe_code,
+    reason = "read the effective uid both seat directories and the sign-in file must belong to"
+)]
+fn worker_seat(harness: Harness, from: &Path, to: &Path) -> Result<Value> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let untrusted = |cause| Error::refused("worker-seat-untrusted", &[("cause", cause)]);
+    // SAFETY: geteuid takes no arguments, touches no caller memory and
+    // cannot fail.
+    let owner = unsafe { libc::geteuid() };
+    let sign_in = |dir: &Path| {
+        let private = std::fs::symlink_metadata(dir).is_ok_and(|entry| {
+            entry.is_dir() && entry.uid() == owner && entry.mode() & 0o7777 == 0o700
+        });
+        match dir.to_str() {
+            Some(dir) if private => Ok(PathBuf::from(accounts::usage::credential_path(
+                harness, dir,
+            ))),
+            _ => Err(untrusted("seat-directory")),
+        }
+    };
+    let (source, target) = (sign_in(from)?, sign_in(to)?);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&source)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(untrusted("sign-in-missing"));
+        }
+        Err(_) => return Err(untrusted("sign-in-untrusted")),
+    };
+    let entry = file.metadata().map_err(|e| Error::io("stat", &source, e))?;
+    if !entry.is_file() || entry.nlink() != 1 || entry.uid() != owner || entry.mode() & 0o077 != 0 {
+        return Err(untrusted("sign-in-untrusted"));
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take(SIGN_IN_LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| Error::io("read", &source, e))?;
+    if data.len() as u64 > SIGN_IN_LIMIT {
+        return Err(untrusted("sign-in-untrusted"));
+    }
+    let temp = to.join(format!(".sign-in.{}.tmp", std::process::id()));
+    let mut staged = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&temp)
+        .map_err(|e| Error::io("create-temp", &temp, e))?;
+    let placed = staged
+        .write_all(&data)
+        .and_then(|()| staged.sync_all())
+        .and_then(|()| std::fs::rename(&temp, &target));
+    drop(staged);
+    if let Err(e) = placed {
+        // This call created the temporary file exclusively.
+        let _ = std::fs::remove_file(&temp);
+        return Err(Error::io("write-temp", &target, e));
+    }
+    File::open(to)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| Error::io("sync-dir", to, e))?;
+    Ok(Value::Object(Map::new()))
 }
 
 /// Where a process group is recorded: a file the caller names, or a
@@ -3597,6 +3690,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 ))
             }
             ProcessOp::WorkerGate { gate, command } => Err(gate.exec(&command)),
+            ProcessOp::WorkerSeat { harness, from, to } => worker_seat(harness, &from, &to),
             ProcessOp::Group { record, member } => {
                 agent_runtime::group::reading(&record.path()?, member)
             }
@@ -4292,6 +4386,132 @@ mod tests {
         assert!(
             matches!(opener().named(&fleet, None), Err(Error::RecordShape { field, .. }) if field == "intents")
         );
+    }
+
+    #[test]
+    fn a_worker_seat_copy_carries_only_a_private_sign_in_between_private_directories() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let private = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        type Plant = fn(&Path, &Path);
+        let rows: [(&str, Plant, Option<&str>); 10] = [
+            ("copied", |_, _| {}, None),
+            (
+                "missing",
+                |from, _| std::fs::remove_file(from.join("auth.json")).unwrap(),
+                Some("sign-in-missing"),
+            ),
+            (
+                "linked",
+                |from, _| {
+                    std::fs::remove_file(from.join("auth.json")).unwrap();
+                    symlink(from.join("settings.json"), from.join("auth.json")).unwrap();
+                },
+                Some("sign-in-untrusted"),
+            ),
+            (
+                "second name",
+                |from, _| {
+                    std::fs::hard_link(from.join("auth.json"), from.join("other")).unwrap();
+                },
+                Some("sign-in-untrusted"),
+            ),
+            (
+                "shared mode",
+                |from, _| {
+                    let file = from.join("auth.json");
+                    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+                },
+                Some("sign-in-untrusted"),
+            ),
+            (
+                "oversized",
+                |from, _| {
+                    let size = usize::try_from(SIGN_IN_LIMIT).unwrap() + 1;
+                    std::fs::write(from.join("auth.json"), vec![b'x'; size]).unwrap();
+                },
+                Some("sign-in-untrusted"),
+            ),
+            (
+                "fifo",
+                |from, _| {
+                    let file = from.join("auth.json");
+                    std::fs::remove_file(&file).unwrap();
+                    let made = std::process::Command::new("mkfifo")
+                        .arg("-m")
+                        .arg("600")
+                        .arg(&file)
+                        .status()
+                        .unwrap();
+                    assert!(made.success());
+                },
+                Some("sign-in-untrusted"),
+            ),
+            (
+                "open source directory",
+                |from, _| {
+                    std::fs::set_permissions(from, std::fs::Permissions::from_mode(0o755)).unwrap();
+                },
+                Some("seat-directory"),
+            ),
+            (
+                "linked target directory",
+                |_, to| {
+                    let real = to.with_file_name("real");
+                    std::fs::rename(to, &real).unwrap();
+                    symlink(&real, to).unwrap();
+                },
+                Some("seat-directory"),
+            ),
+            (
+                "missing target directory",
+                |_, to| std::fs::remove_dir_all(to).unwrap(),
+                Some("seat-directory"),
+            ),
+        ];
+        for (name, plant, refused) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (from, to) = (root.join("seat"), root.join("assignment"));
+            for folder in [&from, &to] {
+                std::fs::create_dir(folder).unwrap();
+                private(folder, 0o700);
+            }
+            for (path, text) in [
+                (from.join("auth.json"), "fresh\n"),
+                (from.join("settings.json"), "planted\n"),
+                (to.join("auth.json"), "stale\n"),
+            ] {
+                std::fs::write(&path, text).unwrap();
+                private(&path, 0o600);
+            }
+            plant(&from, &to);
+            let copied = worker_seat(Harness::Codex, &from, &to);
+            let target = to.join("auth.json");
+            match (copied, refused) {
+                (Ok(_), None) => {
+                    let mut entries: Vec<_> = std::fs::read_dir(&to)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    entries.sort();
+                    assert_eq!(entries, ["auth.json"], "{name}");
+                    assert_eq!(std::fs::read_to_string(&target).unwrap(), "fresh\n");
+                    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+                    assert_eq!(mode & 0o777, 0o600, "{name}");
+                }
+                (Err(Error::Refused { key, fields }), Some(cause)) => {
+                    assert_eq!(key, "worker-seat-untrusted", "{name}");
+                    assert_eq!(fields, [("cause".to_owned(), cause.to_owned())], "{name}");
+                    if target.exists() {
+                        assert_eq!(std::fs::read_to_string(&target).unwrap(), "stale\n");
+                    }
+                }
+                (other, _) => panic!("{name}: {other:?}"),
+            }
+        }
     }
 
     #[test]
