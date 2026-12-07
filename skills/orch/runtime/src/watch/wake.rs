@@ -330,14 +330,14 @@ impl Resume {
 /// the lanes duty asks an API error's resume for such a lane alone.
 pub fn reaches(lane: &Lane, caps: Option<Capabilities>) -> bool {
     // The socket only names where a paste would go.
-    target_of(lane, Path::new(""), || caps).is_some()
+    target_of(lane, &Ok(LaneSocket::default()), || caps).is_some()
 }
 
 /// Whether the wake resumes `lane` at a passed wall: a lane it types into,
 /// spending an account the wall's account reading measures. The lanes duty
 /// asks a wall's resume for such a lane alone.
 pub fn resumable(lane: &Lane) -> bool {
-    lane_target(lane, Path::new(""))
+    lane_target(lane, &Ok(LaneSocket::default()))
         .is_some_and(|target| crate::effects::room_measured(lane, Some(target.harness)).is_some())
 }
 
@@ -413,7 +413,9 @@ struct Target {
     name: String,
     harness: Harness,
     key: WakeTarget,
-    socket: Option<PathBuf>,
+    /// The tmux socket its pane is on, or the refusal key of a lane's own
+    /// server that could not be resolved; none for a Herdr binding.
+    socket: Option<std::result::Result<PathBuf, &'static str>>,
     identity: Option<(u64, String)>,
     home: Option<PathBuf>,
     cwd: PathBuf,
@@ -434,6 +436,16 @@ impl Target {
         match &self.key {
             WakeTarget::Tmux { pane, server, .. } => mark.stands_for(unread, pane, *server),
             WakeTarget::Herdr { .. } => mark.unread == unread && self.key == mark.target,
+        }
+    }
+
+    /// The refusal of the lane's own server, where the route types into or
+    /// reads the pane here. A provider-held session's line goes through its
+    /// provider, so it never needs that server.
+    fn unreached(&self) -> Option<&'static str> {
+        match (&self.route, &self.socket) {
+            (Route::Pane | Route::Transport { .. }, Some(Err(cause))) => Some(cause),
+            (Route::Send { .. }, _) | (_, None | Some(Ok(_))) => None,
         }
     }
 
@@ -501,7 +513,7 @@ fn u64_of(value: &Value) -> Option<u64> {
 /// for the unread wake alone. Nor is a lane that is not running: it is
 /// relaunched, never woken, and the mail duty's unread row for it stands
 /// until that duty's next turn.
-fn lane_target(lane: &Lane, socket: &Path) -> Option<Target> {
+fn lane_target(lane: &Lane, socket: &LaneReach) -> Option<Target> {
     if lane.host.as_deref().is_some_and(|h| h != "local") {
         return None;
     }
@@ -515,7 +527,7 @@ fn lane_target(lane: &Lane, socket: &Path) -> Option<Target> {
 /// here a viewer's. It names no identity, home or session: the pane's
 /// foreground is the client or a viewer, and the session's file is on the
 /// host.
-fn hosted_target(lane: &Lane, caps: Capabilities, socket: &Path) -> Option<Target> {
+fn hosted_target(lane: &Lane, caps: Capabilities, socket: &LaneReach) -> Option<Target> {
     let host = hosted::host_of(lane).to_owned();
     let route = match caps.pane {
         PaneKind::Local if caps.status == Status::Verb => Route::Transport {
@@ -544,7 +556,7 @@ fn hosted_target(lane: &Lane, caps: Capabilities, socket: &Path) -> Option<Targe
 /// the line `line` gives, asked only where no local window answers.
 fn target_of(
     lane: &Lane,
-    socket: &Path,
+    socket: &LaneReach,
     line: impl FnOnce() -> Option<Capabilities>,
 ) -> Option<Target> {
     lane_target(lane, socket).or_else(|| hosted_target(lane, line()?, socket))
@@ -552,47 +564,39 @@ fn target_of(
 
 type RootReads<'a> = BTreeMap<&'a str, std::result::Result<Cow<'a, Lane>, String>>;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct LaneSocket {
     path: PathBuf,
     start: Option<u64>,
 }
 
-impl LaneSocket {
-    fn bind(&self, mut target: Target) -> Target {
-        if let WakeTarget::Tmux { server_start, .. } = &mut target.key {
-            *server_start = server_start.or(self.start);
-        }
-        target
-    }
-}
+/// A lane's own server as [`Wake::lane_socket`] resolved it, or the key it
+/// refused with. Only a route that uses the pane here refuses on it
+/// ([`Target::unreached`]).
+type LaneReach = std::result::Result<LaneSocket, &'static str>;
 
 fn wake_target<'a>(
     scripts: &Path,
     lane: &'a Lane,
     intents: &[Intent],
     rows_root: RowsRoot,
-    socket: &LaneSocket,
+    socket: &LaneReach,
     caps: Option<Capabilities>,
     roots: &mut RootReads<'a>,
 ) -> Option<Target> {
     if rows_root == RowsRoot::Recorded {
-        if let Some(target) = lane_target(lane, &socket.path) {
-            return Some(socket.bind(target));
+        if let Some(target) = lane_target(lane, socket) {
+            return Some(target);
         }
         if !hosted::needs_mail_root(lane) {
-            return hosted_target(lane, caps?, &socket.path).map(|target| socket.bind(target));
+            return hosted_target(lane, caps?, socket);
         }
     }
     let caps = caps?;
     let rooted = roots
         .entry(&lane.item)
         .or_insert_with(|| hosted::with_session_root(scripts, lane, intents, caps));
-    let mut target = socket.bind(hosted_target(
-        rooted.as_deref().unwrap_or(lane),
-        caps,
-        &socket.path,
-    )?);
+    let mut target = hosted_target(rooted.as_deref().unwrap_or(lane), caps, socket)?;
     if let Err(cause) = rooted
         && target.prompt_rows.is_some()
     {
@@ -726,8 +730,10 @@ fn hosted_rows_refused(cause: &str) -> bool {
     cause.split_ascii_whitespace().next() == Some(hosted::SESSION_ROWS_READ_FAILED)
 }
 
-/// A running lane's recorded window as a target, wherever its harness runs.
-fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
+/// A running lane's recorded window as a target, wherever its harness runs,
+/// on the server `socket` names; a launch with no recorded server start
+/// takes the start the socket was resolved with.
+fn window_target(lane: &Lane, socket: &LaneReach) -> Option<Target> {
     if lane.status != LaneStatus::Running {
         return None;
     }
@@ -749,9 +755,16 @@ fn window_target(lane: &Lane, socket: &Path) -> Option<Target> {
         key: WakeTarget::Tmux {
             pane: launch.pane.clone()?,
             server: launch.server?,
-            server_start: launch.server_start,
+            server_start: launch
+                .server_start
+                .or(socket.as_ref().ok().and_then(|socket| socket.start)),
         },
-        socket: Some(socket.to_path_buf()),
+        socket: Some(
+            socket
+                .as_ref()
+                .map(|socket| socket.path.clone())
+                .map_err(|cause| *cause),
+        ),
         identity,
         home,
         cwd: PathBuf::from(lane.mail_root.as_deref()?),
@@ -797,7 +810,7 @@ fn overseer_target(
         name: OVERSEER_TARGET.to_owned(),
         harness,
         key,
-        socket,
+        socket: socket.map(Ok),
         identity,
         home: text("home").map(PathBuf::from),
         cwd: PathBuf::from(text("cwd")?),
@@ -940,18 +953,18 @@ pub fn press_key(settings: &Settings, fleet_path: &Path, item: &str, key: &str) 
         settings: settings.clone(),
         clock: Box::new(agent_runtime::clock::SystemClock),
     };
-    let socket = wake.lane_socket(&fleet, lane)?;
+    let saved = crate::ops::lane::saved_tmux_reach(fleet_path, lane)?;
+    let socket: LaneReach = Ok(wake.lane_socket(&fleet, lane, saved.is_some())?);
     let host_name = hosted::host_of(lane);
     let target = if host_name == crate::provider::LOCAL {
-        lane_target(lane, &socket.path)
+        lane_target(lane, &socket)
     } else {
         let scripts = super::overseer::scripts_dir(&settings.roots.project);
         let caps = hosted::capabilities(&scripts, host_name).map_err(|cause| {
             unreachable(&[("item", item), ("host", host_name), ("cause", &cause)])
         })?;
-        hosted_target(lane, caps, &socket.path)
-    }
-    .map(|target| socket.bind(target));
+        hosted_target(lane, caps, &socket)
+    };
     let target = match target {
         Some(Target {
             route: Route::Send { .. },
@@ -1086,10 +1099,11 @@ impl Wake {
         })
     }
 
-    fn lane_socket(&self, fleet: &FleetState, lane: &Lane) -> Result<LaneSocket> {
-        if fleet.lane_tmux_servers.is_empty()
-            && crate::ops::lane::saved_tmux_reach(&self.fleet, lane)?.is_none()
-        {
+    /// The server `lane`'s pane is on: the fleet's socket where nothing
+    /// retains a server and the lane saved no reach of its own (`saved`),
+    /// else its exact server among those the fleet keeps.
+    fn lane_socket(&self, fleet: &FleetState, lane: &Lane, saved: bool) -> Result<LaneSocket> {
+        if fleet.lane_tmux_servers.is_empty() && !saved {
             return Ok(LaneSocket {
                 path: self.socket(fleet)?,
                 start: None,
@@ -1158,23 +1172,23 @@ impl Wake {
         let Some(fleet) = load_fleet(&self.fleet)? else {
             return Ok(produced);
         };
+        // Keyed on every input of `lane_socket` a lane's record carries;
+        // the fleet's own inputs hold for the whole pass.
         let mut sockets = BTreeMap::new();
-        let mut lane_socket = |lane: &Lane, produced: &mut Produced| {
+        let mut lane_socket = |lane: &Lane| -> LaneReach {
+            let saved =
+                crate::ops::lane::saved_tmux_reach(&self.fleet, lane).map_err(|e| e.key())?;
             let launch = lane.launch.as_ref();
             let identity = (
                 launch.and_then(|launch| launch.server),
                 launch.and_then(|launch| launch.server_start),
+                saved.map(|saved| (saved.socket, saved.pid, saved.start)),
             );
-            match sockets
+            let saved = identity.2.is_some();
+            sockets
                 .entry(identity)
-                .or_insert_with(|| self.lane_socket(&fleet, lane).map_err(|e| e.key()))
-            {
-                Ok(socket) => Some(socket.clone()),
-                Err(cause) => {
-                    super::lanes::fail(produced, format!("lane-wake {}: cause={cause}", lane.item));
-                    None
-                }
-            }
+                .or_insert_with(|| self.lane_socket(&fleet, lane, saved).map_err(|e| e.key()))
+                .clone()
         };
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
         // Each host's line is shared by new sends and open receipt reads
@@ -1199,14 +1213,14 @@ impl Wake {
                 }
                 continue;
             };
-            let Some(socket) = lane_socket(lane, &mut produced) else {
-                continue;
-            };
+            let socket = lane_socket(lane);
             if !lane.launch.as_ref().is_some_and(|launch| {
                 mark.target.tmux(
                     launch.pane.as_deref(),
                     launch.server,
-                    launch.server_start.or(socket.start),
+                    launch
+                        .server_start
+                        .or(socket.as_ref().ok().and_then(|socket| socket.start)),
                 )
             }) {
                 if RetiredReceipt::from_key(&key).is_some() {
@@ -1284,8 +1298,14 @@ impl Wake {
                         })
                     });
                 if !ordinary_pending
-                    && let Some(socket) = lane_socket(lane, &mut produced)
-                    && self.restack(lane, &resume, &socket, tick, &mut record, &mut produced)?
+                    && self.restack(
+                        lane,
+                        &resume,
+                        &lane_socket(lane),
+                        tick,
+                        &mut record,
+                        &mut produced,
+                    )?
                 {
                     provider_resumes.insert(item.to_owned());
                 }
@@ -1341,9 +1361,7 @@ impl Wake {
             let marked = record.get(&lane.item);
             if let Some(mark) = marked.filter(|m| m.resume.as_deref() == Some(row.as_str())) {
                 if mark.outcome.is_none() {
-                    let Some(socket) = lane_socket(lane, &mut produced) else {
-                        continue;
-                    };
+                    let socket = lane_socket(lane);
                     let mark = mark.clone();
                     let caps = host_line(&mut lines, &scripts, lane);
                     let target = wake_target(
@@ -1381,9 +1399,7 @@ impl Wake {
             {
                 target
             } else {
-                let Some(socket) = lane_socket(lane, &mut produced) else {
-                    continue;
-                };
+                let socket = lane_socket(lane);
                 let Some(target) = wake_target(
                     &scripts,
                     lane,
@@ -1464,9 +1480,7 @@ impl Wake {
                 let Some(lane) = fleet.lanes.iter().find(|l| l.item == name) else {
                     continue;
                 };
-                let Some(socket) = lane_socket(lane, &mut produced) else {
-                    continue;
-                };
+                let socket = lane_socket(lane);
                 let caps = (!marked(&record, lane, &state)
                     || record.get(&lane.item).is_some_and(hosted_open))
                 .then(|| host_line(&mut lines, &scripts, lane))
@@ -1515,13 +1529,12 @@ impl Wake {
         &self,
         lane: &Lane,
         resume: &Resume,
-        socket: &LaneSocket,
+        socket: &LaneReach,
         tick: &Tick,
         record: &mut WakeRecord,
         produced: &mut Produced,
     ) -> Result<bool> {
-        let Some(mut target) = lane_target(lane, &socket.path).map(|target| socket.bind(target))
-        else {
+        let Some(mut target) = lane_target(lane, socket) else {
             return Ok(false);
         };
         if let Some(mark) = record
@@ -1698,6 +1711,10 @@ impl Wake {
         // The paste may have gone in: the file alone says whether the turn
         // arrived, and nothing is typed again for this mark.
         let confirmation = if matches!(target.route, Route::Pane) {
+            if let Some(cause) = target.unreached() {
+                unreached(produced, &name, cause);
+                return Ok(());
+            }
             match self.read(target, false)? {
                 Read::Idle { .. } => self.confirm(target, &mark)?,
                 Read::Limit { harness, cause } => Confirmation::Limit { harness, cause },
@@ -2092,6 +2109,10 @@ impl Wake {
             self.untyped(target, standing.as_ref(), resume, &mark, record, produced)?;
             return Ok(());
         }
+        if let Some(cause) = target.unreached() {
+            unreached(produced, &name, cause);
+            return Ok(());
+        }
         let read = match &target.route {
             // This read separates a refused probe for a provider stop
             // from an exited harness before starting the rows cursor read.
@@ -2118,7 +2139,10 @@ impl Wake {
                         &self.settings,
                         &self.fleet,
                         lane,
-                        target.socket.as_deref(),
+                        target
+                            .socket
+                            .as_ref()
+                            .and_then(|socket| socket.as_deref().ok()),
                         None,
                     ),
                     provider_stop,
@@ -2496,12 +2520,16 @@ impl Wake {
             "--harness".to_owned(),
             target.harness.name().to_owned(),
             "--socket".to_owned(),
-            target
-                .socket
-                .as_ref()
-                .expect("tmux target resolved its socket")
-                .display()
-                .to_string(),
+            match &target.socket {
+                Some(Ok(socket)) => socket.display().to_string(),
+                // A route that uses the pane refuses before it asks.
+                Some(Err(cause)) => {
+                    return Err(
+                        agent_runtime::Error::refused(cause, &[("item", &target.name)]).into(),
+                    );
+                }
+                None => unreachable!("a tmux target resolved its socket"),
+            },
             "--server-pid".to_owned(),
             server.to_string(),
             "--pane".to_owned(),
@@ -2610,6 +2638,12 @@ impl Wake {
         }
         Err(protocol_error("refused", &reply))
     }
+}
+
+/// A target whose route uses the pane here, on a lane server that could not
+/// be resolved: the pass's failure with its cause, and nothing read or typed.
+fn unreached(produced: &mut Produced, name: &str, cause: &str) {
+    super::lanes::fail(produced, format!("lane-wake {name}: cause={cause}"));
 }
 
 fn wake_unread<'a>(

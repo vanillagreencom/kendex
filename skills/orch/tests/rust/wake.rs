@@ -3570,6 +3570,202 @@ fn an_api_error_resume_of_a_pane_verb_lane_is_sent_once_and_a_refused_one_is_tol
     }
 }
 
+/// `lane` as the one lane of the fleet record, its window's server one the
+/// record retains (`lane_tmux_servers`) and that has since ended, as the
+/// tmux server an overseer left for Herdr ends.
+fn on_ended_server(fleet: &Fleet, mut lane: Value) {
+    let server = Server::start(&fleet.root.join("departed"), "fleet");
+    let killed = tmux(&server.socket, &["kill-server"]);
+    assert!(killed.status.success(), "{}", stderr(&killed));
+    let deadline = Instant::now() + secs(10);
+    while live(server.pid) {
+        assert!(Instant::now() < deadline, "the departed server never ended");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    lane["launch"]["server"] = json!(server.pid);
+    lane["launch"]["server_start"] = json!(server.start);
+    let mut doc = fleet.read_fleet();
+    doc["lanes"] = json!([lane]);
+    doc["lane_tmux_servers"] = json!([{
+        "socket": server.socket, "pid": server.pid, "start": server.start,
+    }]);
+    fleet.write_fleet(&doc);
+}
+
+/// A provider-held lane (`pane=verb`) whose viewer window is on an ended
+/// retained server, with an open continuation receipt and new unread mail:
+/// the receipt is confirmed from its prompt row, the inbox line goes
+/// through the provider's `send` and is confirmed, and the pass fails
+/// nothing, since neither goes through the server here.
+#[test]
+fn a_provider_held_lane_on_an_ended_retained_server_gets_its_mail_and_settles_its_receipt() {
+    let fleet = Fleet::new();
+    let continuation = format!(
+        "Resume the orch workflow for KEN-1 from where this session stopped: your last turn ended on a provider error. {}",
+        inbox_line()
+    );
+    let mut answers = receipt_answers(&fleet);
+    let before = format!("{{\"event\":\"Stop\"}}\n{}", prompt_row(&continuation));
+    answers[hosted_rows_key(&fleet)] = json!({"stdout": before});
+    answers[format!("{}#3", hosted_rows_key(&fleet))] =
+        json!({"stdout": format!("{before}{}", prompt_row(inbox_line()))});
+    let (mut lane, _) = viewed_lane(&fleet, answers);
+    lane["mail_root_confirmed"] = json!(true);
+    let pane = lane["launch"]["pane"].as_str().unwrap().to_owned();
+    on_ended_server(&fleet, lane);
+    let launch = &fleet.read_fleet()["lanes"][0]["launch"];
+    let row = "server_error|%1|42|cause=server_error";
+    let mut record = WakeRecord::default();
+    record.set(
+        "KEN-1",
+        WakeMark {
+            target: WakeTarget::Tmux {
+                pane,
+                server: launch["server"].as_u64().unwrap(),
+                server_start: launch["server_start"].as_u64(),
+            },
+            unread: String::new(),
+            turns_before: 1,
+            line_digest: agent_runtime::session::text_digest(&continuation),
+            at: 1,
+            outcome: Some(WakeOutcome::Unconfirmed {
+                cause: "turn-pending".into(),
+            }),
+            owner: None,
+            resume: Some(row.to_owned()),
+        },
+    );
+    std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
+    let produced = run_once(
+        &mut fleet.body(),
+        &unread(&[("KEN-1", "m-1")]),
+        &FakeClock::new(),
+    )
+    .unwrap();
+    assert_eq!(produced.failed, None);
+    assert_eq!(
+        rendered(&produced),
+        vec![
+            "EVENT wake-delivered KEN-1 resume=server_error",
+            "EVENT idle-unread KEN-1",
+            "EVENT wake-delivered KEN-1",
+        ]
+    );
+    assert_eq!(sent(&fleet), vec![inbox_line().to_owned()]);
+    let mark = fleet.mark("KEN-1").unwrap();
+    assert_eq!(mark.unread, "m-1");
+    assert_eq!(
+        mark.outcome,
+        Some(WakeOutcome::Delivered { turns_after: 3 })
+    );
+}
+
+/// A lane whose route types into or reads its window here, that window on
+/// an ended retained server, refuses with the server's cause: a local
+/// lane's window, new to its mail or holding the open receipt of a line
+/// typed before the server ended, and a hosted lane's ssh-client window
+/// alike are typed nothing, and the record stays as it stood.
+#[test]
+fn a_window_route_on_an_ended_retained_server_refuses_with_its_cause() {
+    for (route, receipt) in [("pane", false), ("pane", true), ("transport", false)] {
+        let row = format!("{route} receipt={receipt}");
+        let fleet = Fleet::new();
+        let lane = if route == "pane" {
+            let pane = fleet.open("KEN-1", "claude", "lead-1", &[]);
+            fleet.server.await_composer(&pane.id);
+            fleet.lane("KEN-1", "claude", &pane)
+        } else {
+            let transport = VERB_LINE
+                .replace("pane=verb", "pane=local")
+                .replace("files=verb", "files=none");
+            std::fs::write(
+                fleet.root.join("lane-host.json"),
+                json!({
+                    "capabilities": {"stdout": transport},
+                    "status --item KEN-1 --harness claude": {"stdout": "running\n"},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            hosted_lane(&fleet, &named_host(&fleet.root, "box"))
+        };
+        on_ended_server(&fleet, lane);
+        let planted = receipt.then(|| {
+            let launch = &fleet.read_fleet()["lanes"][0]["launch"];
+            let mark = WakeMark {
+                target: WakeTarget::Tmux {
+                    pane: launch["pane"].as_str().unwrap().to_owned(),
+                    server: launch["server"].as_u64().unwrap(),
+                    server_start: launch["server_start"].as_u64(),
+                },
+                unread: "m-1".to_owned(),
+                turns_before: 0,
+                line_digest: agent_runtime::session::text_digest(inbox_line()),
+                at: 1,
+                outcome: Some(WakeOutcome::Unconfirmed {
+                    cause: "turn-pending".into(),
+                }),
+                owner: None,
+                resume: None,
+            };
+            let mut record = WakeRecord::default();
+            record.set("KEN-1", mark.clone());
+            std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
+            mark
+        });
+        let produced = run_once(
+            &mut fleet.body(),
+            &unread(&[("KEN-1", "m-1")]),
+            &FakeClock::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            produced.failed.as_deref(),
+            Some("lane-wake KEN-1: cause=server-gone"),
+            "{row}"
+        );
+        assert_eq!(rendered(&produced), Vec::<String>::new(), "{row}");
+        assert_eq!(fleet.mark("KEN-1"), planted, "{row}");
+        assert_eq!(fleet.turns("lead-1"), Vec::<String>::new(), "{row}");
+    }
+}
+
+/// Two lanes on the fleet server with no server retained, under an
+/// overseer record naming another server's socket: one, read first, saved
+/// no endpoint of its own, the other saved its exact endpoint. The second
+/// is typed its mail on its saved endpoint, never on the socket the first
+/// resolved to.
+#[test]
+fn a_saved_endpoint_reaches_its_lane_beside_a_lane_on_the_same_server_without_one() {
+    let fleet = Fleet::new();
+    let other = Server::start(&fleet.root.join("other"), "other");
+    fleet.set_overseer(json!({
+        "server_socket": other.socket.display().to_string(),
+    }));
+    let unsaved = fleet.open("KEN-1", "claude", "lead-1", &[]);
+    let saved = fleet.open("KEN-2", "claude", "lead-2", &[]);
+    fleet.server.await_composer(&saved.id);
+    let mut first = fleet.lane("KEN-1", "claude", &unsaved);
+    first["status"] = json!("stopped");
+    let mut second = fleet.lane("KEN-2", "claude", &saved);
+    second["tmux_reach"] = json!({
+        "socket": fleet.server.socket, "pid": fleet.server.pid, "start": fleet.server.start,
+    });
+    fleet.set_lanes(vec![first, second]);
+    let produced = run_once(
+        &mut fleet.body(),
+        &unread(&[("KEN-1", "m-1"), ("KEN-2", "m-1")]),
+        &FakeClock::new(),
+    )
+    .unwrap();
+    assert_eq!(produced.failed, None);
+    assert_eq!(
+        rendered(&produced),
+        vec!["EVENT idle-unread KEN-2", "EVENT wake-delivered KEN-2"]
+    );
+    assert_eq!(fleet.turns("lead-2").len(), 1);
+}
+
 /// The idle overseer is the one reader of the log, so mail no wake reaches
 /// it with goes to the owner. An overseer whose record binds no session,
 /// with unread mail: pass one says `idle-unread` and `wake-limit` (the
