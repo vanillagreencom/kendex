@@ -789,59 +789,103 @@ fn conflict_source(
     Ok(None)
 }
 
-/// The worktree classified against the comparison a later conflict narrows
-/// from: the tree `git merge-tree --write-tree` writes for the conflict
-/// source merged onto the restack base `base`, unchanged, committed on
-/// `base` into the repository's own store, since the selector reads it as
-/// `DEV_VALIDATE_BASE` once the start's scratch store is gone. The
-/// snapshot is committed on the comparison, so the classifier's range from
-/// it holds the resolution alone.
+/// Why a conflict run keeps the whole branch: the source it read, if any,
+/// and a stable cause.
+struct Whole {
+    source: String,
+    cause: String,
+}
+
+/// The worktree's selection narrowed to the comparison a later conflict
+/// narrows from, or the whole branch with its cause on `log`. Narrowing is
+/// advisory: no read it makes fails the start.
+fn narrow_conflict(
+    settings: &Settings,
+    scratch: &Scratch,
+    worktree: &Path,
+    base: &str,
+    branch: &Classified,
+    log: &mut String,
+) -> Option<Narrowed> {
+    match comparison(settings, scratch, worktree, base, branch, log) {
+        Ok(narrowed) => {
+            log.push_str(&format!(
+                "restack-conflict-source: head={} narrowed=true comparison={}\n",
+                narrowed.source, narrowed.comparison
+            ));
+            Some(narrowed)
+        }
+        Err(Whole { source, cause }) => {
+            log.push_str(&format!(
+                "restack-conflict-source: head={source} narrowed=false cause={cause}\n"
+            ));
+            None
+        }
+    }
+}
+
+/// The comparison a later conflict narrows from: the tree `git merge-tree
+/// --write-tree` writes for the conflict source merged onto the restack
+/// base `base`, unchanged, committed on `base` into the repository's own
+/// store, since the selector reads it as `DEV_VALIDATE_BASE` once the
+/// start's scratch store is gone. The snapshot is committed on the
+/// comparison, so the range from it holds the resolution alone.
+///
+/// The comparison is only the diff endpoint. The classifier reads its
+/// trusted settings at the commit `--base` names, and the comparison holds
+/// the source's own settings changes, so the class, docs verdict and
+/// queue-only record stay `branch`'s, the whole branch classified against
+/// the pinned base, which CI admitted as covered. Only the changed paths
+/// and their comparison base come from the comparison's reading.
 ///
 /// A conflicted path holds conflict markers or one side's version there,
 /// so the selection holds it only where the resolution wrote something
 /// else. The run narrows only when every conflicted path is among the
 /// changed paths: a resolution equal to git's pick, or a conflict on a
 /// directory, keeps the whole branch. So does every read that fails or
-/// disagrees with itself, with its cause on `log`.
+/// disagrees with itself.
 #[allow(
     clippy::disallowed_methods,
     reason = "the comparison reads merge-tree's conflict exit, whose trial merge it writes into the repository's store with its commit, which the selector reads after the start"
 )]
-fn narrow_conflict(
+fn comparison(
     settings: &Settings,
     scratch: &Scratch,
     worktree: &Path,
     base: &str,
+    branch: &Classified,
     log: &mut String,
-) -> Result<Option<Narrowed>> {
-    let whole = |log: &mut String, source: &str, cause: &str| {
-        log.push_str(&format!(
-            "restack-conflict-source: head={source} narrowed=false cause={cause}\n"
-        ));
-        Ok(None)
+) -> std::result::Result<Narrowed, Whole> {
+    let whole = |source: &str, cause: String| Whole {
+        source: source.to_owned(),
+        cause,
+    };
+    // An error's own text rides on the log; the cause keeps a stable key.
+    let unread = |log: &mut String, source: &str, read: &str, error: Error| {
+        log.push_str(&format!("{error}\n"));
+        whole(source, format!("{read}-unread:{}", error.key()))
     };
     if !full_object_id(base) {
-        return whole(log, "", "base-unpinned");
+        return Err(whole("", "base-unpinned".to_owned()));
     }
-    let Some(head) = git(
+    let head = match git(
         worktree,
         "rev-parse-conflict-head",
         &["rev-parse", "--verify", "-q", "HEAD^{commit}"],
         log,
-    )?
-    .map(|sha| sha.trim().to_owned()) else {
-        return whole(log, "", "head-unread");
+    ) {
+        Ok(Some(sha)) => sha.trim().to_owned(),
+        Ok(None) => return Err(whole("", "head-unread".to_owned())),
+        Err(error) => return Err(unread(log, "", "head", error)),
     };
     let declaration = crate::ops::proof::Declaration::of(&settings.validate);
-    // A record that cannot be read is no source; it never fails the start,
-    // which keeps the whole branch instead.
     let source = match conflict_source(worktree, &head, &declaration) {
         Ok(Some(source)) => source,
-        Ok(None) => return whole(log, "", "no-source"),
-        Err(error) => return whole(log, "", &format!("source-unread:{}", error.key())),
+        Ok(None) => return Err(whole("", "no-source".to_owned())),
+        Err(error) => return Err(unread(log, "", "source", error)),
     };
     // Exit 1 is a merge with conflicts, whose tree merge-tree still writes.
-    let merged = host::run_tagged_in(
+    let merged = match host::run_tagged_in(
         "validate",
         "git",
         Path::new("git"),
@@ -857,11 +901,16 @@ fn narrow_conflict(
         ],
         at(worktree, &[]),
         READ_TIMEOUT,
-    )
-    .map_err(|e| Error::ValidateUnreadable {
-        read: "merge-tree-conflict-source",
-        cause: e.to_string(),
-    })?;
+    ) {
+        Ok(merged) => merged,
+        Err(e) => {
+            let error = Error::ValidateUnreadable {
+                read: "merge-tree-conflict-source",
+                cause: e.to_string(),
+            };
+            return Err(unread(log, &source, "merge", error));
+        }
+    };
     let err = host::stderr_text(&merged);
     if !err.is_empty() {
         log.push_str(&err);
@@ -870,12 +919,12 @@ fn narrow_conflict(
     let conflicted = match merged.status.code() {
         Some(0) => false,
         Some(1) => true,
-        _ => return whole(log, &source, "merge-failed"),
+        _ => return Err(whole(&source, "merge-failed".to_owned())),
     };
     let Some(trial) = crate::ops::push::trial_merge(&merged.stdout)
         .filter(|trial| trial.conflicts.is_empty() != conflicted)
     else {
-        return whole(log, &source, "merge-unreadable");
+        return Err(whole(&source, "merge-unreadable".to_owned()));
     };
     let author: Vec<(&str, &OsStr)> = [
         ("GIT_AUTHOR_NAME", "dev-validate-run"),
@@ -886,7 +935,7 @@ fn narrow_conflict(
     .into_iter()
     .map(|(name, value)| (name, OsStr::new(value)))
     .collect();
-    let Some(comparison) = run_in(
+    let comparison = match run_in(
         "git",
         Path::new("git"),
         "commit-tree-comparison",
@@ -901,39 +950,46 @@ fn narrow_conflict(
         at(worktree, &author),
         READ_TIMEOUT,
         log,
-    )?
-    .map(|sha| sha.trim().to_owned()) else {
-        return whole(log, &source, "comparison-unwritten");
+    ) {
+        Ok(Some(sha)) => sha.trim().to_owned(),
+        Ok(None) => return Err(whole(&source, "comparison-unwritten".to_owned())),
+        Err(error) => return Err(unread(log, &source, "comparison", error)),
     };
-    let class = classify(
+    let read = match classify(
         settings,
         scratch,
         worktree,
         Some(&comparison),
         &comparison,
         log,
-    )?;
-    if let Some(cause) = &class.fallback {
-        return whole(log, &source, &format!("classification-{cause}"));
+    ) {
+        Ok(read) => read,
+        Err(error) => return Err(unread(log, &source, "classification", error)),
+    };
+    if let Some(cause) = &read.fallback {
+        return Err(whole(&source, format!("classification-{cause}")));
     }
-    if !class.paths_read {
-        return whole(log, &source, "paths-unread");
+    if !read.paths_read {
+        return Err(whole(&source, "paths-unread".to_owned()));
     }
     if let Some(path) = trial
         .conflicts
         .iter()
-        .find(|path| !class.paths.iter().any(|changed| changed == *path))
+        .find(|path| !read.paths.iter().any(|changed| changed == *path))
     {
-        return whole(log, &source, &format!("conflict-unchanged:{path:?}"));
+        return Err(whole(&source, format!("conflict-unchanged:{path:?}")));
     }
-    log.push_str(&format!(
-        "restack-conflict-source: head={source} narrowed=true comparison={comparison}\n"
-    ));
-    Ok(Some(Narrowed {
+    Ok(Narrowed {
         source,
         comparison,
-        class,
-    }))
+        class: Classified {
+            paths: read.paths,
+            paths_read: read.paths_read,
+            empty_diff: read.empty_diff,
+            base: read.base,
+            ..branch.clone()
+        },
+    })
 }
 
 /// The selector's preview: its `selection=` and `expected-secs=` lines.
@@ -1590,8 +1646,9 @@ fn settle(
                             scratch,
                             worktree,
                             &round_class_base,
+                            &class,
                             &mut log,
-                        )?
+                        )
                     {
                         base_sha.clone_from(&narrowed.comparison);
                         class_base = narrowed.comparison;

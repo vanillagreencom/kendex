@@ -5482,6 +5482,56 @@ fn a_later_conflict_the_resolution_leaves_as_the_trial_merge_wrote_it_keeps_the_
     }
 }
 
+/// The classifier takes its trusted settings from its base endpoint, and a
+/// narrowed run's comparison holds the source's own settings: a source that
+/// puts the resolved path on a trivial allowlist the restack base lacks
+/// still narrows the selection, but the class stays the one the base's
+/// settings give the whole branch.
+#[test]
+fn a_later_conflict_classifies_under_the_restack_bases_settings_not_its_sources() {
+    let w = World::new();
+    let ci = ci_world(&w, "required");
+    let settings = fs::read_to_string(w.worktree.join("kendex.settings.toml")).unwrap();
+    let widened = format!("{settings}HARNESS_CI_TRIVIAL_PATHS = \"shared.rs\"\n");
+    let fork = w.commit_files(&[("shared.rs", "original\n"), (INVENTORY, "[]\n")]);
+    let first_base = w.restack_onto(
+        &fork,
+        &[("shared.rs", "upstream 1\n")],
+        &[
+            ("own.rs", "own\n"),
+            ("shared.rs", "resolved 1\n"),
+            ("kendex.settings.toml", &widened),
+        ],
+    );
+    let first_head = w.head();
+    let selected = w.root.join("selected");
+    let out = w.conflict_run(&ci, &first_base, "0", &selected);
+    assert_eq!(
+        field(&read_record(&w, &directory(&out)), "verdict"),
+        "pending"
+    );
+
+    let second_base = w.move_base(
+        &[("shared.rs", "upstream 2\n")],
+        &[
+            ("own.rs", "own\n"),
+            ("shared.rs", "resolved 2\n"),
+            ("kendex.settings.toml", &widened),
+        ],
+    );
+    let dir = directory(&w.conflict_run(&ci, &second_base, "0", &selected));
+    let start = run_file(&dir, "start");
+    assert_eq!(
+        field(&start, "restack-conflict-source"),
+        first_head,
+        "{start}"
+    );
+    assert_eq!(fs::read_to_string(&selected).unwrap(), "shared.rs\n");
+    // The restack base names no trivial path, so the whole branch, one new
+    // production line beside a settings change, is micro.
+    assert_eq!(field(&start, "class"), "micro", "{start}");
+}
+
 /// Publication follows a narrowed conflict pass through each source it
 /// cites down to a whole-branch pass: two narrowed passes chained onto one
 /// stand, and a chain whose root run failed, whose root tree failed a later
