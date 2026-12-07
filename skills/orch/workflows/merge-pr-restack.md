@@ -46,7 +46,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/worktree/scripts/worktree create [ISSUE] --restack --report-disposition
    ```
 
-   - At every new conflict pause for PR delivery, write `conflict` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool, replacing any saved validated head. Keep the file through restack and publication retries. An abort may remove it only when the abort restores the branch to its head from before the first conflict. An unreadable file hands back before publication.
+   - At every new conflict pause for PR delivery where `[WT_PATH]/tmp/restack-conflict-[ISSUE]` does not stand, write `conflict` to it with the harness file tool. A standing file keeps its saved validated head, `conflict <head>`, through a later conflict. Keep the file through restack and publication retries. An abort may remove it only when the abort restores the branch to its head from before the first conflict. An unreadable file hands back before publication.
    - Follow [Paused restacks](../references/lane-launch.md#paused-restacks) at each conflict pause. Use this command to continue:
 
    ```bash
@@ -78,9 +78,14 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
    ```
 
+   - A run that CI admits with a declared selector narrows when a head other than `[RESTACK_HEAD]` has a standing conflict pass in this worktree. The start takes the newest such head as its source and records it as `restack-conflict-source=` in the run's start record.
+   - The narrowed run compares the resolved tree with the tree `git merge-tree --write-tree` writes for that source merged onto `[RESTACK_BASE]`, committed on `[RESTACK_BASE]`. It selects the paths that differ and what the selector reaches from them. The run records that comparison as `class-base` and gives it to the selector as `DEV_VALIDATE_BASE`. The class and docs verdict stay the whole branch's against `[RESTACK_BASE]`.
+   - The run keeps the whole-branch selection when no other head has a standing pass, when a read the narrowing makes fails, or when a path the trial merge conflicts on is not among the changed paths. A run that falls back to local validation keeps it too.
+   - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it. Publication accepts a narrowed pass only while its source's own conflict pass still stands.
+
    Follow the common wait and record steps below. With CI admission, a declared selector with a readable classification runs the worker checks and required CI stays pending. The entry uses the project's local validation route when CI declines admission or the selector is undeclared, and it stops validation before selector launch and follows the handback below if it cannot build or verify the merge-group context. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
 
-   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head as the source of validation through clean retries.
+   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head through clean retries and later conflicts. It supplies a clean retry's candidate pass, which the retry reuses only when the proof check answers `status=reused`. A `status=owed` answer, for example after the source's declared validation command changes, runs validation again.
 
    **Clean restack.** With no conflict file, resolve `[BASE_BRANCH]` and read the mode a range run in the worktree records:
 
