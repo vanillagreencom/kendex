@@ -888,14 +888,19 @@ def worker_view_frame(read_fd, *, allow_eof=False):
     return frame
 
 
-def immutable_directory(path, worker_uid, refusal, cause=None):
+def immutable_directory(path, worker_uid, refusal, prefix=None):
+    """Refuse REFUSAL with PREFIX and the failed probe as its cause."""
+    def refused(probe):
+        return Refusal(refusal, f"{prefix}-{probe}" if prefix else None)
+
     if not path.is_absolute() or path.resolve() != path:
-        raise Refusal(refusal, cause)
+        raise refused("not-canonical")
     for directory in reversed((path, *path.parents)):
         entry = metadata(directory)
-        if (entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid == worker_uid
-                or stat.S_IMODE(entry.st_mode) & 0o022):
-            raise Refusal(refusal, cause)
+        if entry is None or not stat.S_ISDIR(entry.st_mode):
+            raise refused("missing")
+        if entry.st_uid == worker_uid or stat.S_IMODE(entry.st_mode) & 0o022:
+            raise refused("writable")
     return entry
 
 
@@ -998,7 +1003,7 @@ class FleetGrant:
 
     def check(self):
         refused = "worker-github-export"
-        entry = immutable_directory(self.export, self.uid, refused, "export-writable")
+        entry = immutable_directory(self.export, self.uid, refused, "export")
         identity = (entry.st_dev, entry.st_ino)
         if entry.st_uid != self.publisher:
             raise Refusal(refused, "export-owner")
@@ -1069,6 +1074,8 @@ class WorkerSeat:
         self.harness = args.seat_harness
         self.uid = args.uid
         self.identity = None
+        # The sign-in file's name and SHA-256 as the first launch copied it in.
+        self.sign_in = None
         if (not self.path.is_absolute() or self.path.parent.name != self.harness
                 or self.path.parent.parent.name != provider or self.path == args.root
                 or args.root in self.path.parents or self.path in args.root.parents):
@@ -1076,7 +1083,10 @@ class WorkerSeat:
 
     def record(self):
         device, inode = self.identity
-        return {"path": str(self.path), "harness": self.harness, "device": device, "inode": inode}
+        record = {"path": str(self.path), "harness": self.harness, "device": device, "inode": inode}
+        if self.sign_in is not None:
+            record["sign_in"] = self.sign_in
+        return record
 
     @staticmethod
     def pin(record):
@@ -1089,11 +1099,30 @@ class WorkerSeat:
         if not isinstance(record, dict):
             raise Refusal("assignment-mismatch")
         self.identity = self.pin(record)
+        sign_in = record.get("sign_in")
+        if sign_in is not None and not (
+                isinstance(sign_in, dict) and set(sign_in) == {"name", "sha256"}
+                and isinstance(sign_in["name"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", sign_in["name"])
+                and sign_in["name"] not in (".", "..")
+                and isinstance(sign_in["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", sign_in["sha256"])):
+            raise Refusal("assignment-unreadable")
+        self.sign_in = sign_in
         if record != self.record():
             raise Refusal("assignment-mismatch")
 
+    def unchanged(self):
+        """Whether the enrolled sign-in file still holds what the first launch copied in."""
+        if self.sign_in is None:
+            return False
+        try:
+            fd = os.open(self.path / self.sign_in["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return False
+        with os.fdopen(fd, "rb") as stream:
+            return hashlib.sha256(stream.read()).hexdigest() == self.sign_in["sha256"]
+
     def check(self):
-        immutable_directory(self.path.parent, self.uid, "worker-seat-untrusted", "seat-parent-writable")
+        immutable_directory(self.path.parent, self.uid, "worker-seat-untrusted", "seat-parent")
         entry = metadata(self.path)
         if (entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid
                 or stat.S_IMODE(entry.st_mode) != 0o700):
@@ -1132,6 +1161,7 @@ class Assignment:
 
     def phase(self, *, launching=False):
         self.startup_refusal = None
+        self.current_phase = None
         record = self.read_record(self.record)
         if launching:
             self.require_route(record)
@@ -1154,6 +1184,7 @@ class Assignment:
             self.startup_refusal = Refusal(key, refusal.get("cause"))
         elif refusal is not None:
             raise Refusal("assignment-unreadable")
+        self.current_phase = phase
         return phase
 
     def require_route(self, record=None):
@@ -1208,6 +1239,7 @@ class Assignment:
         return True
 
     def write_phase(self, phase, refusal=None):
+        self.current_phase = phase
         data = {**self.binding, "phase": phase}
         if self.fleet is not None:
             data["github"] = self.fleet.record()
@@ -1282,6 +1314,14 @@ class Assignment:
             stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
             try:
                 self.copy_sign_in(self.seat.path, stage)
+                staged = os.listdir(stage)
+                if len(staged) != 1:
+                    raise Refusal("worker-seat-unconfirmed")
+                # Close compares the enrolled file with this record, so the
+                # record lands before the directory any close would find.
+                self.seat.sign_in = {"name": staged[0],
+                                     "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
+                self.write_phase(self.current_phase)
                 os.rename(stage, self.seat_view)
                 os.fsync(self.root_fd)
             finally:
@@ -1293,19 +1333,27 @@ class Assignment:
         return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino), writable=True)
 
     def return_seat(self):
-        """After confirmed stop, carry only the checked sign-in file back to the enrolled seat."""
+        """After confirmed stop, carry only the checked sign-in file back to
+        the enrolled seat, and answer close's `seat` reply field."""
         if self.seat is None or metadata(self.seat_view) is None:
-            return
+            return None
+        cause = None
         try:
             self.seat.check()
-            self.copy_sign_in(self.seat_view, self.seat.path)
+            # A native refresh or sign-out on the host since the copy-in wins.
+            if self.seat.unchanged():
+                self.copy_sign_in(self.seat_view, self.seat.path)
+            else:
+                cause = "sign-in-changed"
         except Refusal as refusal:
             # A missing or untrusted copy, or a replaced enrolled seat,
             # keeps the enrolled sign-in as it was; release still proceeds.
             # An unconfirmed copy keeps the directory for the next close.
             if refusal.key != "worker-seat-untrusted":
                 raise
+            cause = refusal.cause
         self.discard_tree(self.seat_view)
+        return {"returned": True} if cause is None else {"returned": False, "cause": cause}
 
     def view_grant(self, image):
         grant = {"mounts": [], "directories": [], "path": [], "environment": []}
@@ -1578,19 +1626,20 @@ class Assignment:
         return "stopped"
 
     def close(self, phase):
+        """The close state and the seat outcome, None where no config directory was found."""
         if phase is None:
-            return "absent"
+            return "absent", None
         if phase != "closing":
             self.stop(phase)
             # Only this durable transition permits finishing a release
             # after the process record has been removed.
             self.write_phase("closing")
         self.discard_checkout(stopped=True)
-        self.return_seat()
+        seat = self.return_seat()
         self.process.unlink(missing_ok=True)
         self.record.unlink()
         os.fsync(self.root_fd)
-        return "closed"
+        return "closed", seat
 
 
 def read_task():
@@ -1703,7 +1752,9 @@ def operate(args, command, has_boundary):
     fleet_options = (args.fleet_export, args.fleet_publisher_uid, args.github_kit)
     if any(option is not None for option in fleet_options) and any(option is None for option in fleet_options):
         raise Refusal("worker-github-arguments")
-    if (args.seat_harness is None) != (args.seat_dir is None):
+    # A seat reaches a workload only on Fleet's route, which needs the Fleet enrollment.
+    if ((args.seat_harness is None) != (args.seat_dir is None)
+            or args.seat_dir is not None and args.fleet_export is None):
         raise Refusal("worker-seat-arguments")
     if not args.root.is_absolute() or args.root != args.root.resolve(strict=True):
         raise Refusal("worker-root-untrusted")
@@ -1738,16 +1789,24 @@ def operate(args, command, has_boundary):
             elif args.verb == "task-status":
                 result["state"] = assignment.status(phase)
             elif args.verb == "task-close":
-                result["state"] = assignment.close(phase)
+                result["state"], seat = assignment.close(phase)
+                if seat is not None:
+                    result["seat"] = seat
             else:
                 result.update(state="result", data=assignment.task_result(phase))
             print(json.dumps(result))
             return
-        operation = {"create": assignment.create, "status": assignment.status,
-                     "stop": assignment.stop, "close": assignment.close}[args.verb]
-        state = operation(phase)
-        print(json.dumps({"state": state, "item": assignment.item, "assignment": assignment.generation,
-                          "checkout": str(assignment.checkout), "process": str(assignment.process)}))
+        seat = None
+        if args.verb == "close":
+            state, seat = assignment.close(phase)
+        else:
+            state = {"create": assignment.create, "status": assignment.status,
+                     "stop": assignment.stop}[args.verb](phase)
+        reply = {"state": state, "item": assignment.item, "assignment": assignment.generation,
+                 "checkout": str(assignment.checkout), "process": str(assignment.process)}
+        if seat is not None:
+            reply["seat"] = seat
+        print(json.dumps(reply))
     finally:
         os.close(assignment.root_fd if assignment else root_fd)
 

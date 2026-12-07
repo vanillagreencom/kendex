@@ -5653,7 +5653,7 @@ def worker_fleet_fixture(runtime):
     git_core = Path(subprocess.check_output([native_git, "--exec-path"], text=True).strip())
     http = (git_core / "git-remote-http").resolve()
     interpreter = Path("/bin/bash").resolve()
-    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink", "mv"))
+    auxiliary = tuple(Path(shutil.which(name)).resolve() for name in ("env", "dirname", "readlink", "mv", "ln"))
     image = SshHostTests.worker_image(SimpleNamespace(root=fixture, env={"REAL_GIT": str(native_git)}),
                                      extra=(native_gh, http, interpreter, *auxiliary, runtime))
     # The in-image gate is the installed runtime, entered by its canonical path.
@@ -5793,13 +5793,22 @@ printf planted > "${variable}/settings.json"
 """
 
     def closed_seat(item, seat, expected):
-        call("close", item, seat=seat)
+        assert call("close", item, seat=seat)["seat"] == {"returned": True}
         assert not (pool / f"{item}.first.seat").exists()
         assert (seat[1] / native_seats[seat[0]][1]).read_text() == expected
         assert not (seat[1] / "settings.json").exists()
 
-    directory.parent.chmod(0o777)
-    call("create", refused="worker-github-export")
+    # Each probe of the export path names its own cause.
+    linked = fixture / "linked-export"
+    linked.symlink_to(export)
+    for selected, writable, cause in (
+        (directory, True, "export-writable"),
+        (fixture / "absent" / repo, False, "export-missing"),
+        (linked / repo, False, "export-not-canonical"),
+    ):
+        directory.parent.chmod(0o777 if writable else 0o755)
+        refused = refusal(invoke(command("create", selected_export=selected)))
+        assert refused == ["worker-github-export", f"cause={cause}"], refused
     directory.parent.chmod(0o755)
     call("create", selected_export=sibling_export, refused="worker-github-export")
 
@@ -5824,23 +5833,20 @@ printf planted > "${variable}/settings.json"
 
     parent_seat = enroll("codex", "parent")
     sibling_seat = enroll("pi", "delegate")
-    call("create", "wrong-seat", grant=False, seat=("pi", parent_seat[1]), refused="worker-seat-enrollment")
+    call("create", "wrong-seat", seat=("pi", parent_seat[1]), refused="worker-seat-enrollment")
     # A matching harness passes the seat comparison and reaches the route refusal.
     for item, harness, key in (("wrong-harness", "pi", "worker-seat-harness"),
                                ("matching-harness", "codex", "worker-mode-disabled")):
-        task = [*command("task-launch", item, grant=False, seat=parent_seat), "--provider", provider,
+        task = [*command("task-launch", item, seat=parent_seat), "--provider", provider,
                 "--bwrap", refusing, "--image", image, "--task-program", "/bin/sh"]
         request = {"harness": harness, "model": "fixture", "effort": "default", "brief": "", "inputs": []}
         answer = invoke(task, request=json.dumps(request))
         assert answer.returncode == 1 and json.loads(answer.stdout)["refusal"]["key"] == key, answer
         assert not (pool / f"{item}.json").exists() and not marker.exists()
 
-    # A seat alone is a grant: it never launches without Fleet's route.
-    call("create", "seat-only", grant=False, seat=sibling_seat)
-    assert refusal(invoke(exec_words("seat-only", "exit 0", grant=False, seat=sibling_seat))) == \
-        ["worker-mode-disabled"]
-    call("close", "seat-only", grant=False, seat=sibling_seat)
-    assert not marker.exists()
+    # A seat alone is a grant: it never launches without Fleet's route and its enrollment.
+    call("create", "seat-only", grant=False, seat=sibling_seat, refused="worker-seat-arguments")
+    assert not (pool / "seat-only.json").exists() and not marker.exists()
 
     prepared = call("create", seat=parent_seat)
     checkout = Path(prepared["checkout"])
@@ -5855,7 +5861,7 @@ printf planted > "${variable}/settings.json"
 
     # Without Fleet's qualified route, a bound launch never reaches the runtime.
     for enrolled in (True, False):
-        execution = invoke(exec_words("worker", "exit 0", grant=enrolled, seat=parent_seat))
+        execution = invoke(exec_words("worker", "exit 0", grant=enrolled, seat=parent_seat if enrolled else None))
         assert refusal(execution) == ["worker-mode-disabled"], execution
     assert record_path.read_bytes() == record and not process.exists() and not marker.exists()
 
@@ -5909,7 +5915,7 @@ done
 
         read_generation("first")
         assert (checkout / "entered").exists()
-        call("create", "duplicate-seat", grant=False, seat=parent_seat, refused="worker-seat-in-use")
+        call("create", "duplicate-seat", seat=parent_seat, refused="worker-seat-in-use")
         for harness in ("claude", "copilot", "pi"):
             sibling = sibling_seat if harness == "pi" else enroll(harness, harness)
             name = sibling[1].name
@@ -5964,6 +5970,33 @@ done
     call("close", "seat-replacement", seat=parent_seat)
     assert (original_seat / "auth.json").read_text() == "parent-renewed-renewed\n"
     assert (parent_seat[1] / "auth.json").read_text() == "parent\n"
+
+    def host_refresh():
+        # The harness on the host renews the enrolled file by atomic replacement.
+        renewed = parent_seat[1] / "auth.json.next"
+        renewed.write_text("host-renewed\n")
+        os.chown(renewed, 1, 1)
+        renewed.chmod(0o600)
+        renewed.replace(parent_seat[1] / "auth.json")
+
+    # A refused copy-back keeps the enrolled sign-in, names its cause and
+    # still releases the assignment.
+    for item, workload, change, cause, kept in (
+        ("signed-out", 'mv "$CODEX_HOME/auth.json" "$CODEX_HOME/signed-out"', None, "sign-in-missing", "parent\n"),
+        ("linked", 'mv "$CODEX_HOME/auth.json" "$CODEX_HOME/kept"\nln -s kept "$CODEX_HOME/auth.json"',
+         None, "sign-in-untrusted", "parent\n"),
+        ("host-refreshed", seat_workload("codex", "parent", sibling_seat[1]), host_refresh,
+         "sign-in-changed", "host-renewed\n"),
+    ):
+        call("create", item, seat=parent_seat)
+        ran = invoke(route_words(item, workload, seat=parent_seat))
+        assert ran.returncode == 0, ran
+        if change is not None:
+            change()
+        closed = call("close", item, seat=parent_seat)
+        assert closed["state"] == "closed" and closed["seat"] == {"returned": False, "cause": cause}, closed
+        assert not (pool / f"{item}.json").exists() and not (pool / f"{item}.first.seat").exists()
+        assert (parent_seat[1] / "auth.json").read_text() == kept
 
     # The gate holds the view to the identity the record pins.
     replacement = call("create", "replacement")
