@@ -85,7 +85,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    Follow the common wait and record steps below. With CI admission, a declared selector with a readable classification runs the worker checks and required CI stays pending. The entry uses the project's local validation route when CI declines admission or the selector is undeclared, and it stops validation before selector launch and follows the handback below if it cannot build or verify the merge-group context. Advance to step 3 only when a successful record names `[RESTACK_HEAD]` as `head=` and `[RESTACK_TREE]` as `tree=`.
 
-   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head through clean retries and later conflicts: a clean retry reuses its pass.
+   After an exact pass, write `conflict [RESTACK_HEAD]` to `[WT_PATH]/tmp/restack-conflict-[ISSUE]` with the harness file tool. Keep this head through clean retries and later conflicts. It supplies a clean retry's candidate pass, which the retry reuses only when the proof check answers `status=reused`. A `status=owed` answer, for example after the source's declared validation command changes, runs validation again.
 
    **Clean restack.** With no conflict file, resolve `[BASE_BRANCH]` and read the mode a range run in the worktree records:
 
