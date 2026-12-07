@@ -26,6 +26,22 @@ STARTUP_REPLY_LIMIT = 8192
 TASK_STARTING = {"task-launching", "task"}
 TASK_PHASES = TASK_STARTING | {"task-start-refused", "task-succeeded", "task-failed"}
 TASK_HARNESSES = {"claude", "codex", "copilot", "pi"}
+# Where a granted workload finds its grants: the image's GitHub kit and the
+# directories the view binds under its private /run.
+VIEW_GITHUB_KIT = Path("/opt/kendex/github")
+VIEW_FLEET = Path("/run/kendex-fleet")
+VIEW_GH_CONFIG = Path("/run/kendex-gh")
+VIEW_SEAT = Path("/run/kendex-seat")
+GITHUB_KIT_DIRECTORIES = ("scripts/lane-bin", "scripts/lib", "native", "native/git-core", "exec")
+GITHUB_KIT_PROGRAMS = (
+    "scripts/lane-bin/git", "scripts/lane-bin/gh", "native/git", "native/gh",
+    "native/git-core/git-remote-http", "native/git-core/git-remote-https",
+    "exec/git-remote-http", "exec/git-remote-https",
+)
+GITHUB_KIT_FILES = (
+    "scripts/lib/gh-auth.sh", "scripts/lib/gh-origin.sh", "scripts/lib/bounded.sh",
+    "scripts/lib/group-leader.sh", "ca.pem",
+)
 FLEET_PROBE_FAILURES = {
     "malformed_response", "malformed_token", "permission_refusal", "probe_unavailable",
     "rate_limited", "rejected_credential", "server_failure", "timeout",
@@ -42,7 +58,7 @@ RUNTIME_REFUSALS = {
     "confinement-unavailable", "exec-failed", "group-live", "group-shared", "group-unmade",
     "group-unread", "io-failed", "json-invalid", "process-failed", "record-shape",
     "worker-checkout-path", "worker-image-path", "worker-record-path", "worker-status-pipe", "worker-view-arguments",
-    "worker-network-unavailable",
+    "worker-network-unavailable", "worker-seat-untrusted",
 }
 TASK_START_REFUSALS = RUNTIME_REFUSALS | {"task-start-failed", "checkout-missing", "checkout-untrusted", "record-untrusted"}
 
@@ -872,14 +888,19 @@ def worker_view_frame(read_fd, *, allow_eof=False):
     return frame
 
 
-def immutable_directory(path, worker_uid, refusal):
+def immutable_directory(path, worker_uid, refusal, prefix=None):
+    """Refuse REFUSAL with PREFIX and the failed probe as its cause."""
+    def refused(probe):
+        return Refusal(refusal, f"{prefix}-{probe}" if prefix else None)
+
     if not path.is_absolute() or path.resolve() != path:
-        raise Refusal(refusal)
+        raise refused("not-canonical")
     for directory in reversed((path, *path.parents)):
         entry = metadata(directory)
-        if (entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid == worker_uid
-                or stat.S_IMODE(entry.st_mode) & 0o022):
-            raise Refusal(refusal)
+        if entry is None or not stat.S_ISDIR(entry.st_mode):
+            raise refused("missing")
+        if entry.st_uid == worker_uid or stat.S_IMODE(entry.st_mode) & 0o022:
+            raise refused("writable")
     return entry
 
 
@@ -890,6 +911,67 @@ def immutable_file(path, worker_uid, refusal, *, may_execute=False):
     if (entry is None or not stat.S_ISREG(entry.st_mode) or entry.st_uid == worker_uid
             or stat.S_IMODE(entry.st_mode) & 0o022 or may_execute and not os.access(resolved, os.X_OK)):
         raise Refusal(refusal)
+
+
+def rooted_path(root, path):
+    """PATH resolved as a process whose root directory is ROOT resolves it."""
+    pending = list(path.parts[1:])
+    resolved = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part == "..":
+            resolved = resolved[:-1]
+            continue
+        if part == ".":
+            continue
+        candidate = root.joinpath(*resolved, part)
+        if not candidate.is_symlink():
+            resolved.append(part)
+            continue
+        links += 1
+        if links > 40:
+            raise Refusal("worker-github-kit")
+        target = Path(os.readlink(candidate))
+        if target.is_absolute():
+            resolved = []
+            pending = [*target.parts[1:], *pending]
+        else:
+            pending = [*target.parts, *pending]
+    return root.joinpath(*resolved)
+
+
+def check_github_kit(root, kit, worker_uid):
+    """Check the dispatch kit at KIT as a process rooted at ROOT resolves it."""
+    for name in ("", *GITHUB_KIT_DIRECTORIES):
+        immutable_directory(rooted_path(root, kit / name), worker_uid, "worker-github-kit")
+    for name in GITHUB_KIT_PROGRAMS:
+        immutable_file(rooted_path(root, kit / name), worker_uid, "worker-github-kit", may_execute=True)
+    for name in GITHUB_KIT_FILES:
+        immutable_file(rooted_path(root, kit / name), worker_uid, "worker-github-kit")
+
+
+def github_kit_environment(kit, repo, token, config):
+    """The lane-bin directory and the dispatch variables skills/github/scripts/lane-bin reads."""
+    lane_bin = kit / "scripts/lane-bin"
+    return lane_bin, {
+        "ORCH_LANE_GH_MODE": "worker",
+        "ORCH_LANE_GH_REPO": repo,
+        "ORCH_LANE_GH_TOKEN_FILE": str(token),
+        "ORCH_LANE_NATIVE_GIT": str(kit / "native/git"),
+        "ORCH_LANE_NATIVE_GIT_EXEC_DIR": str(kit / "native/git-core"),
+        "ORCH_LANE_NATIVE_GH": str(kit / "native/gh"),
+        "ORCH_LANE_GIT_DISPATCHER": str(lane_bin / "git"),
+        "ORCH_LANE_GH_DISPATCHER": str(lane_bin / "gh"),
+        "ORCH_LANE_GIT_EXEC_DIR": str(kit / "exec"),
+        "ORCH_LANE_TLS_CA_FILE": str(kit / "ca.pem"),
+        "ORCH_LANE_GH_CONFIG_DIR": str(config),
+    }
+
+
+def view_mount(source, point, entry, *, writable):
+    return {"source": str(source), "point": str(point),
+            "object": {"dev": entry[0], "ino": entry[1]}, "writable": writable}
 
 
 class FleetGrant:
@@ -920,45 +1002,36 @@ class FleetGrant:
         self.identity = (device, inode)
 
     def check(self):
-        entry = immutable_directory(self.export, self.uid, "worker-github-export")
+        refused = "worker-github-export"
+        entry = immutable_directory(self.export, self.uid, refused, "export")
+        identity = (entry.st_dev, entry.st_ino)
+        if entry.st_uid != self.publisher:
+            raise Refusal(refused, "export-owner")
+        if self.identity not in (None, identity):
+            raise Refusal(refused, "export-replaced")
         token = self.export / "token"
         current = metadata(token)
-        identity = (entry.st_dev, entry.st_ino)
-        if (entry.st_uid != self.publisher or self.identity not in (None, identity)
-                or current is None or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
-                or current.st_uid != self.publisher or stat.S_IMODE(current.st_mode) & 0o022
-                or not os.access(token, os.R_OK)):
-            raise Refusal("worker-github-export")
+        if current is None:
+            raise Refusal(refused, "token-missing")
+        if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or current.st_uid != self.publisher
+                or stat.S_IMODE(current.st_mode) & 0o022 or not os.access(token, os.R_OK)):
+            raise Refusal(refused, "token-untrusted")
         self.identity = identity
 
     def environment(self, scratch):
-        immutable_directory(self.kit, self.uid, "worker-github-kit")
-        lane_bin = self.kit / "scripts/lane-bin"
-        for path in (lane_bin, self.kit / "native", self.kit / "exec", self.kit / "scripts/lib",
-                     (self.kit / "native/git-core").resolve()):
-            immutable_directory(path, self.uid, "worker-github-kit")
-        for path in (lane_bin / "git", lane_bin / "gh", self.kit / "native/git", self.kit / "native/gh",
-                     self.kit / "exec/git-remote-http", self.kit / "exec/git-remote-https",
-                     self.kit / "native/git-core/git-remote-http", self.kit / "native/git-core/git-remote-https"):
-            immutable_file(path, self.uid, "worker-github-kit", may_execute=True)
-        for name in ("gh-auth.sh", "gh-origin.sh", "bounded.sh", "group-leader.sh"):
-            immutable_file(self.kit / "scripts/lib" / name, self.uid, "worker-github-kit")
-        immutable_file(self.kit / "ca.pem", self.uid, "worker-github-kit")
-        return {
-            **installed_environment(),
-            "PATH": str(lane_bin) + os.pathsep + os.defpath,
-            "ORCH_LANE_GH_MODE": "worker",
-            "ORCH_LANE_GH_REPO": self.repo,
-            "ORCH_LANE_GH_TOKEN_FILE": str(self.export / "token"),
-            "ORCH_LANE_NATIVE_GIT": str(self.kit / "native/git"),
-            "ORCH_LANE_NATIVE_GIT_EXEC_DIR": str(self.kit / "native/git-core"),
-            "ORCH_LANE_NATIVE_GH": str(self.kit / "native/gh"),
-            "ORCH_LANE_GIT_DISPATCHER": str(lane_bin / "git"),
-            "ORCH_LANE_GH_DISPATCHER": str(lane_bin / "gh"),
-            "ORCH_LANE_GIT_EXEC_DIR": str(self.kit / "exec"),
-            "ORCH_LANE_TLS_CA_FILE": str(self.kit / "ca.pem"),
-            "ORCH_LANE_GH_CONFIG_DIR": scratch,
-        }
+        check_github_kit(Path("/"), self.kit, self.uid)
+        lane_bin, variables = github_kit_environment(self.kit, self.repo, self.export / "token", scratch)
+        return {**installed_environment(), "PATH": str(lane_bin) + os.pathsep + os.defpath, **variables}
+
+    def view(self, image, grant):
+        """Add the pinned export and the image kit's dispatch to a view grant."""
+        check_github_kit(image, VIEW_GITHUB_KIT, self.uid)
+        lane_bin, variables = github_kit_environment(VIEW_GITHUB_KIT, self.repo, VIEW_FLEET / "token",
+                                                     VIEW_GH_CONFIG)
+        grant["mounts"].append(view_mount(self.export, VIEW_FLEET, self.identity, writable=False))
+        grant["directories"].append(str(VIEW_GH_CONFIG))
+        grant["path"].append(str(lane_bin))
+        grant["environment"].extend(sorted(variables.items()))
 
     def bootstrap(self, checkout, lease, provider):
         with tempfile.TemporaryDirectory(dir=provider, prefix=".github-") as scratch:
@@ -993,6 +1066,73 @@ class FleetGrant:
                 raise Refusal("bootstrap-fetch-failed", fleet_fetch_cause(fetch))
 
 
+class WorkerSeat:
+    """One enrolled native config directory. Only its sign-in file crosses into an assignment."""
+
+    def __init__(self, args, provider):
+        self.path = args.seat_dir
+        self.harness = args.seat_harness
+        self.uid = args.uid
+        self.identity = None
+        # The sign-in file's name and SHA-256 as the first launch copied it in.
+        self.sign_in = None
+        if (not self.path.is_absolute() or self.path.parent.name != self.harness
+                or self.path.parent.parent.name != provider or self.path == args.root
+                or args.root in self.path.parents or self.path in args.root.parents):
+            raise Refusal("worker-seat-enrollment")
+
+    def record(self):
+        device, inode = self.identity
+        record = {"path": str(self.path), "harness": self.harness, "device": device, "inode": inode}
+        if self.sign_in is not None:
+            record["sign_in"] = self.sign_in
+        return record
+
+    @staticmethod
+    def pin(record):
+        device, inode = record.get("device"), record.get("inode")
+        if type(device) is not int or device < 0 or type(inode) is not int or inode <= 0:
+            raise Refusal("assignment-unreadable")
+        return device, inode
+
+    def restore(self, record):
+        if not isinstance(record, dict):
+            raise Refusal("assignment-mismatch")
+        self.identity = self.pin(record)
+        sign_in = record.get("sign_in")
+        if sign_in is not None and not (
+                isinstance(sign_in, dict) and set(sign_in) == {"name", "sha256"}
+                and isinstance(sign_in["name"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", sign_in["name"])
+                and sign_in["name"] not in (".", "..")
+                and isinstance(sign_in["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", sign_in["sha256"])):
+            raise Refusal("assignment-unreadable")
+        self.sign_in = sign_in
+        if record != self.record():
+            raise Refusal("assignment-mismatch")
+
+    def unchanged(self):
+        """Whether the enrolled sign-in file still holds what the first launch copied in."""
+        if self.sign_in is None:
+            return False
+        try:
+            fd = os.open(self.path / self.sign_in["name"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return False
+        with os.fdopen(fd, "rb") as stream:
+            return hashlib.sha256(stream.read()).hexdigest() == self.sign_in["sha256"]
+
+    def check(self):
+        immutable_directory(self.path.parent, self.uid, "worker-seat-untrusted", "seat-parent")
+        entry = metadata(self.path)
+        if (entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid
+                or stat.S_IMODE(entry.st_mode) != 0o700):
+            raise Refusal("worker-seat-untrusted", "seat-directory")
+        identity = (entry.st_dev, entry.st_ino)
+        if self.identity not in (None, identity):
+            raise Refusal("worker-seat-untrusted", "seat-replaced")
+        self.identity = identity
+
+
 class Assignment:
     def __init__(self, args, root_fd):
         self.root = args.root
@@ -1003,14 +1143,17 @@ class Assignment:
         self.uid = args.uid
         self.network_grant = getattr(args, "network_grant", None)
         self.fleet = FleetGrant(args, self.repo) if args.fleet_export is not None else None
+        self.seat = WorkerSeat(args, self.provider_identity()) if args.seat_dir is not None else None
         self.git = trusted_program(args.git, self.root)
         self.runtime = trusted_program(args.agent_runtime, self.root)
-        if self.fleet is not None:
+        if self.fleet is not None or self.seat is not None:
             immutable_file(self.runtime, self.uid, "program-untrusted", may_execute=True)
         self.record = self.root / f"{self.item}.json"
         stem = f"{self.item}.{self.generation}"
         self.checkout = self.root / f"{stem}.checkout"
         self.process = self.root / f"{stem}.process"
+        # The assignment's own native config directory, never another's.
+        self.seat_view = self.root / f"{stem}.seat"
         self.binding = {"version": 1, "uid": self.uid, "repo": self.repo,
                         "item": self.item, "assignment": self.generation}
         if args.verb.startswith("task-"):
@@ -1018,17 +1161,18 @@ class Assignment:
 
     def phase(self, *, launching=False):
         self.startup_refusal = None
+        self.current_phase = None
         record = self.read_record(self.record)
-        # FLT-2013 owns bound workload activation. A caller omitting the
-        # enrollment flags must not start an existing Fleet assignment either.
-        if launching and self.network_grant is None and (self.fleet is not None or record is not None and "github" in record):
-            raise Refusal("worker-mode-disabled")
+        if launching:
+            self.require_route(record)
         if record is None:
             return None
         phase = record.pop("phase", None)
         refusal = record.pop("refusal", None)
         if self.fleet is not None:
             self.fleet.restore(record.pop("github", None))
+        if self.seat is not None:
+            self.seat.restore(record.pop("seat", None))
         if record != self.binding:
             raise Refusal("assignment-mismatch")
         if not isinstance(phase, str) or phase not in TASK_PHASES | {"preparing", "prepared", "stopping", "stopped", "closing"}:
@@ -1040,7 +1184,17 @@ class Assignment:
             self.startup_refusal = Refusal(key, refusal.get("cause"))
         elif refusal is not None:
             raise Refusal("assignment-unreadable")
+        self.current_phase = phase
         return phase
+
+    def require_route(self, record=None):
+        # A grant reaches a view only through Fleet's qualified route and
+        # its in-view gate. A caller omitting the enrollment flags must not
+        # start an existing bound assignment either.
+        bound = (self.fleet is not None or self.seat is not None
+                 or record is not None and ("github" in record or "seat" in record))
+        if bound and self.network_grant is None:
+            raise Refusal("worker-mode-disabled")
 
     def read_record(self, path):
         if not self.private_file(path):
@@ -1052,6 +1206,23 @@ class Assignment:
         if not isinstance(record, dict):
             raise Refusal("assignment-unreadable")
         return record
+
+    def reserve_seat(self):
+        # The pool lease serializes writes and this read. A second live
+        # assignment must never share a refreshable credential file.
+        for path in self.root.iterdir():
+            if path == self.record or path.suffix != ".json":
+                continue
+            record = self.read_record(path)
+            if record is None:
+                raise Refusal("assignment-unreadable")
+            if "seat" not in record:
+                continue
+            other = record["seat"]
+            if not isinstance(other, dict) or not isinstance(other.get("path"), str):
+                raise Refusal("assignment-unreadable")
+            if other["path"] == str(self.seat.path) or WorkerSeat.pin(other) == self.seat.identity:
+                raise Refusal("worker-seat-in-use")
 
     def provider_identity(self):
         root = os.fstat(self.root_fd)
@@ -1068,9 +1239,12 @@ class Assignment:
         return True
 
     def write_phase(self, phase, refusal=None):
+        self.current_phase = phase
         data = {**self.binding, "phase": phase}
         if self.fleet is not None:
             data["github"] = self.fleet.record()
+        if self.seat is not None:
+            data["seat"] = self.seat.record()
         if refusal is not None:
             data["refusal"] = refusal.reply()
         with tempfile.NamedTemporaryFile(mode="w", dir=self.root, prefix=".assignment-", delete=False) as stream:
@@ -1103,23 +1277,102 @@ class Assignment:
             os.chmod(name, stat.S_IMODE(entry.st_mode) | stat.S_IRWXU,
                      dir_fd=parent_fd, follow_symlinks=False)
 
+    def discard_tree(self, path):
+        # The recorded group has ended. Restore traversal only on owned
+        # directories, relative to open parents. Links are only unlinked.
+        self.allow_directory_removal(path.name, self.root_fd)
+        for _, directories, _, parent_fd in os.fwalk(path.name, dir_fd=self.root_fd):
+            for name in directories:
+                self.allow_directory_removal(name, parent_fd)
+        shutil.rmtree(path)
+        os.fsync(self.root_fd)
+
     def discard_checkout(self, *, stopped=False):
         if not self.checkout_exists(private=not stopped):
             return
         if stopped:
-            # The recorded group has ended. Restore traversal only on owned
-            # directories, relative to open parents. Links are only unlinked.
-            self.allow_directory_removal(self.checkout.name, self.root_fd)
-            for _, directories, _, parent_fd in os.fwalk(self.checkout.name, dir_fd=self.root_fd):
-                for name in directories:
-                    self.allow_directory_removal(name, parent_fd)
+            self.discard_tree(self.checkout)
+            return
         shutil.rmtree(self.checkout)
         os.fsync(self.root_fd)
+
+    def copy_sign_in(self, source, target):
+        """agent-runtime owns each harness's sign-in file and copies it alone."""
+        failure = "worker-seat-unconfirmed"
+        answer = run(self.runtime, ["process", "worker-seat", "--harness", self.seat.harness,
+                                    "--from", source, "--to", target], self.root, self.root_fd, failure)
+        reply = runtime_reply(answer.stdout)
+        if answer.returncode or reply.get("ok") is not True:
+            raise runtime_refusal(reply, failure)
+
+    def seat_mount(self):
+        """The assignment's config directory as a view mount. The first launch
+        stages it with the enrolled seat's sign-in file alone; later launches
+        reuse it, so native refresh carries between them."""
+        if metadata(self.seat_view) is None:
+            self.seat.check()
+            stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
+            try:
+                self.copy_sign_in(self.seat.path, stage)
+                staged = os.listdir(stage)
+                if len(staged) != 1:
+                    raise Refusal("worker-seat-unconfirmed")
+                # Close compares the enrolled file with this record, so the
+                # record lands before the directory any close would find.
+                self.seat.sign_in = {"name": staged[0],
+                                     "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
+                self.write_phase(self.current_phase)
+                os.rename(stage, self.seat_view)
+                os.fsync(self.root_fd)
+            finally:
+                if metadata(stage) is not None:
+                    shutil.rmtree(stage)
+        entry = metadata(self.seat_view)
+        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
+            raise Refusal("worker-seat-untrusted", "seat-view")
+        return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino), writable=True)
+
+    def return_seat(self):
+        """After confirmed stop, carry only the checked sign-in file back to
+        the enrolled seat, and answer close's `seat` reply field."""
+        if self.seat is None or metadata(self.seat_view) is None:
+            return None
+        cause = None
+        try:
+            self.seat.check()
+            # A native refresh or sign-out on the host since the copy-in wins.
+            if self.seat.unchanged():
+                self.copy_sign_in(self.seat_view, self.seat.path)
+            else:
+                cause = "sign-in-changed"
+        except Refusal as refusal:
+            # A missing or untrusted copy, or a replaced enrolled seat,
+            # keeps the enrolled sign-in as it was; release still proceeds.
+            # An unconfirmed copy keeps the directory for the next close.
+            if refusal.key != "worker-seat-untrusted":
+                raise
+            cause = refusal.cause
+        self.discard_tree(self.seat_view)
+        return {"returned": True} if cause is None else {"returned": False, "cause": cause}
+
+    def view_grant(self, image):
+        grant = {"mounts": [], "directories": [], "path": [], "environment": []}
+        if self.fleet is not None:
+            self.fleet.view(image, grant)
+        if self.seat is not None:
+            grant["mounts"].append(self.seat_mount())
+            grant["seat"] = {"harness": self.seat.harness, "point": str(VIEW_SEAT)}
+        return grant
 
     def create(self, phase):
         if self.fleet is not None:
             self.fleet.check()
+        if self.fleet is not None or self.seat is not None:
             immutable_file(self.git, self.uid, "program-untrusted", may_execute=True)
+        if self.seat is not None:
+            self.seat.check()
+            if phase is None:
+                self.reserve_seat()
         if phase == "prepared":
             if not self.checkout_exists():
                 raise Refusal("checkout-missing")
@@ -1127,7 +1380,7 @@ class Assignment:
         if phase in TASK_PHASES | {"stopping", "stopped", "closing"}:
             raise Refusal(f"assignment-{phase}")
         if phase is None:
-            if metadata(self.checkout) is not None or metadata(self.process) is not None:
+            if any(metadata(path) is not None for path in (self.checkout, self.process, self.seat_view)):
                 raise Refusal("assignment-path-occupied")
             # Claim the generation before Git makes any files. A retry owns
             # that same destination even if Git stopped halfway through.
@@ -1192,7 +1445,8 @@ class Assignment:
         if status_fd is not None:
             argv.extend(("--worker-status-fd", str(status_fd)))
         if self.network_grant is not None:
-            argv.extend(("--worker-network", json.dumps(self.network_grant, separators=(",", ":"))))
+            argv.extend(("--worker-network", json.dumps(self.network_grant, separators=(",", ":")),
+                         "--worker-grant", json.dumps(self.view_grant(image), separators=(",", ":"))))
         return [*argv, "--", *command]
 
     def exec(self, phase, bwrap, image, command):
@@ -1215,6 +1469,9 @@ class Assignment:
             # Replay the assignment's durable outcome without starting again.
             return self.status(phase)
         request, files = read_task()
+        if self.seat is not None and request["harness"] != self.seat.harness:
+            raise Refusal("worker-seat-harness")
+        self.require_route()
         image = args.image.resolve(strict=True)
         launcher = (image / args.task_program.relative_to("/")).resolve(strict=True)
         replaced = ("dev", "proc", "run", "tmp", "workspace")
@@ -1369,18 +1626,20 @@ class Assignment:
         return "stopped"
 
     def close(self, phase):
+        """The close state and the seat outcome, None where no config directory was found."""
         if phase is None:
-            return "absent"
+            return "absent", None
         if phase != "closing":
             self.stop(phase)
             # Only this durable transition permits finishing a release
             # after the process record has been removed.
             self.write_phase("closing")
         self.discard_checkout(stopped=True)
+        seat = self.return_seat()
         self.process.unlink(missing_ok=True)
         self.record.unlink()
         os.fsync(self.root_fd)
-        return "closed"
+        return "closed", seat
 
 
 def read_task():
@@ -1423,6 +1682,8 @@ def main():
     parser.add_argument("--fleet-export", type=Path, help="enrolled Fleet directory for this repository")
     parser.add_argument("--fleet-publisher-uid", type=int, help="enrolled Fleet publisher UID")
     parser.add_argument("--github-kit", type=Path, help="installed host GitHub dispatch kit")
+    parser.add_argument("--seat-harness", choices=sorted(TASK_HARNESSES), help="enrolled native harness seat")
+    parser.add_argument("--seat-dir", type=Path, help="enrolled private native config directory")
     parser.add_argument("--bwrap", type=Path, help="trusted installed Bubblewrap for exec")
     parser.add_argument("--image", type=Path, help="enrolled read-only runtime image for exec")
     parser.add_argument("--task-program", type=Path, help="enrolled task launcher inside the runtime image")
@@ -1491,6 +1752,10 @@ def operate(args, command, has_boundary):
     fleet_options = (args.fleet_export, args.fleet_publisher_uid, args.github_kit)
     if any(option is not None for option in fleet_options) and any(option is None for option in fleet_options):
         raise Refusal("worker-github-arguments")
+    # A seat reaches a workload only on Fleet's route, which needs the Fleet enrollment.
+    if ((args.seat_harness is None) != (args.seat_dir is None)
+            or args.seat_dir is not None and args.fleet_export is None):
+        raise Refusal("worker-seat-arguments")
     if not args.root.is_absolute() or args.root != args.root.resolve(strict=True):
         raise Refusal("worker-root-untrusted")
     os.umask(0o077)
@@ -1509,7 +1774,8 @@ def operate(args, command, has_boundary):
         provider = assignment.provider_identity() if task else None
         if args.provider is not None and args.provider != provider:
             raise Refusal("provider-mismatch")
-        phase = assignment.phase(launching=args.verb in ("exec", "task-launch"))
+        # task-launch first answers a malformed or mismatched request.
+        phase = assignment.phase(launching=args.verb == "exec")
         if args.verb == "exec":
             assignment.exec(phase, args.bwrap, args.image, command)
         if task:
@@ -1523,16 +1789,24 @@ def operate(args, command, has_boundary):
             elif args.verb == "task-status":
                 result["state"] = assignment.status(phase)
             elif args.verb == "task-close":
-                result["state"] = assignment.close(phase)
+                result["state"], seat = assignment.close(phase)
+                if seat is not None:
+                    result["seat"] = seat
             else:
                 result.update(state="result", data=assignment.task_result(phase))
             print(json.dumps(result))
             return
-        operation = {"create": assignment.create, "status": assignment.status,
-                     "stop": assignment.stop, "close": assignment.close}[args.verb]
-        state = operation(phase)
-        print(json.dumps({"state": state, "item": assignment.item, "assignment": assignment.generation,
-                          "checkout": str(assignment.checkout), "process": str(assignment.process)}))
+        seat = None
+        if args.verb == "close":
+            state, seat = assignment.close(phase)
+        else:
+            state = {"create": assignment.create, "status": assignment.status,
+                     "stop": assignment.stop}[args.verb](phase)
+        reply = {"state": state, "item": assignment.item, "assignment": assignment.generation,
+                 "checkout": str(assignment.checkout), "process": str(assignment.process)}
+        if seat is not None:
+            reply["seat"] = seat
+        print(json.dumps(reply))
     finally:
         os.close(assignment.root_fd if assignment else root_fd)
 

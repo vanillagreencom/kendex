@@ -84,17 +84,161 @@ const NO_DISPLAY: &str = ".agent-runtime-no-display";
 /// How long the probe's trial run may take before it reads as refused.
 const TRIAL: Duration = Duration::from_secs(30);
 
-/// The installed launcher and the only two host trees a worker can reach.
+/// The installed launcher and the worker's base view.
 pub struct WorkerView<'a> {
     pub bwrap: &'a Path,
     pub image: &'a Path,
     pub checkout: &'a Path,
 }
 
+/// The worker's environment without a grant.
+const WORKER_ENVIRONMENT: [(&str, &str); 4] = [
+    ("HOME", "/tmp"),
+    ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+    ("XDG_RUNTIME_DIR", "/run"),
+    (CONFINED_VAR, "1"),
+];
+
+/// The grant lane-host-worker checked and passes with its qualified
+/// network route: host directories to bind, private directories, entries
+/// ahead of the base `PATH` and the variables that name them. The runtime
+/// applies it whole; the in-view gate holds what bubblewrap mounted to the
+/// identities it pins.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerGrant {
+    mounts: Vec<WorkerSource>,
+    directories: Vec<String>,
+    path: Vec<String>,
+    environment: Vec<(String, String)>,
+    #[serde(default)]
+    seat: Option<WorkerSeatGrant>,
+}
+
+/// A granted native config directory: the runtime names it to the harness
+/// by the variable it keeps for that harness, so the caller holds no copy
+/// of that table.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSeatGrant {
+    harness: Harness,
+    point: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerSource {
+    source: PathBuf,
+    point: String,
+    object: WorkerObject,
+    writable: bool,
+}
+
+impl std::str::FromStr for WorkerGrant {
+    type Err = Error;
+
+    fn from_str(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|_| worker_network_refusal("grant-contract"))
+    }
+}
+
+impl WorkerGrant {
+    /// Bind the granted directories. The host source paths stay outside
+    /// the description the gate carries into the view.
+    fn bind(&self, args: &mut Vec<OsString>) -> GrantedView {
+        for mount in &self.mounts {
+            let bind = if mount.writable {
+                "--bind"
+            } else {
+                "--ro-bind"
+            };
+            args.extend([
+                bind.into(),
+                mount.source.clone().into(),
+                mount.point.clone().into(),
+            ]);
+        }
+        for directory in &self.directories {
+            args.extend(["--dir".into(), directory.into()]);
+        }
+        GrantedView {
+            mounts: self
+                .mounts
+                .iter()
+                .map(|mount| WorkerMount {
+                    point: mount.point.clone(),
+                    object: mount.object,
+                    writable: mount.writable,
+                })
+                .collect(),
+            path: self.path.clone(),
+            environment: self
+                .environment
+                .iter()
+                .cloned()
+                .chain(
+                    self.seat
+                        .iter()
+                        .map(|seat| (seat.harness.home_var().to_owned(), seat.point.clone())),
+                )
+                .collect(),
+        }
+    }
+}
+
+/// What a grant adds to the base view, as the view builder applies it and
+/// the in-view gate checks it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct GrantedView {
+    mounts: Vec<WorkerMount>,
+    path: Vec<String>,
+    environment: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerMount {
+    point: String,
+    object: WorkerObject,
+    writable: bool,
+}
+
+impl GrantedView {
+    fn is_empty(&self) -> bool {
+        self.mounts.is_empty() && self.path.is_empty() && self.environment.is_empty()
+    }
+
+    /// The complete workload environment: the base, its `PATH` behind the
+    /// granted entries, then each granted variable.
+    fn environment(&self) -> Vec<(String, String)> {
+        WORKER_ENVIRONMENT
+            .iter()
+            .map(|(name, value)| {
+                let value = match (*name, self.path.is_empty()) {
+                    ("PATH", false) => format!("{}:{value}", self.path.join(":")),
+                    _ => (*value).to_owned(),
+                };
+                ((*name).to_owned(), value)
+            })
+            .chain(self.environment.iter().cloned())
+            .collect()
+    }
+}
+
 impl WorkerView<'_> {
     /// Build an isolated workload before the existing group owner records
     /// and executes it. The recorded provider root never enters the view.
     pub fn command(&self, record: &Path, argv: &[OsString]) -> Result<Vec<OsString>> {
+        self.build(record, argv, None).map(|(args, _)| args)
+    }
+
+    fn build(
+        &self,
+        record: &Path,
+        argv: &[OsString],
+        grant: Option<&WorkerGrant>,
+    ) -> Result<(Vec<OsString>, GrantedView)> {
         if Host::this() != Host::Linux {
             return Err(unavailable("worker-linux-required", None));
         }
@@ -147,28 +291,14 @@ impl WorkerView<'_> {
             .map(OsString::from),
         );
         args.extend([self.checkout.as_os_str(), OsStr::new("/workspace")].map(OsString::from));
-        args.extend(
-            [
-                "--chdir",
-                "/workspace",
-                "--setenv",
-                "HOME",
-                "/tmp",
-                "--setenv",
-                "PATH",
-                "/usr/local/bin:/usr/bin:/bin",
-                "--setenv",
-                "XDG_RUNTIME_DIR",
-                "/run",
-                "--setenv",
-                CONFINED_VAR,
-                "1",
-                "--",
-            ]
-            .map(OsString::from),
-        );
+        let granted = grant.map_or_else(GrantedView::default, |grant| grant.bind(&mut args));
+        args.extend(["--chdir", "/workspace"].map(OsString::from));
+        for (name, value) in granted.environment() {
+            args.extend(["--setenv".into(), name.into(), value.into()]);
+        }
+        args.push("--".into());
         args.extend_from_slice(argv);
-        Ok(args)
+        Ok((args, granted))
     }
 }
 
@@ -233,6 +363,8 @@ pub struct WorkerGate {
     proof: WorkerPipe,
     release: WorkerPipe,
     release_deadline_ns: u64,
+    #[serde(default, skip_serializing_if = "GrantedView::is_empty")]
+    grant: GrantedView,
 }
 
 impl std::str::FromStr for WorkerNetwork {
@@ -262,6 +394,7 @@ impl WorkerView<'_> {
         _record: &Path,
         _argv: &[OsString],
         _network: &WorkerNetwork,
+        _grant: Option<&WorkerGrant>,
     ) -> Result<(Vec<OsString>, [std::fs::File; 2])> {
         Err(unavailable("worker-linux-required", None))
     }
@@ -286,8 +419,8 @@ impl WorkerGate {
 )]
 mod worker_network {
     use super::{
-        CONFINED_VAR, WorkerGate, WorkerNetwork, WorkerObject, WorkerPipe, WorkerView,
-        worker_close_on_exec, worker_network_refusal as refuse,
+        GrantedView, WorkerGate, WorkerGrant, WorkerMount, WorkerNetwork, WorkerObject, WorkerPipe,
+        WorkerView, worker_close_on_exec, worker_network_refusal as refuse,
     };
     use crate::error::{Error, Result};
     use std::collections::BTreeSet;
@@ -470,8 +603,9 @@ mod worker_network {
             record: &Path,
             argv: &[OsString],
             network: &WorkerNetwork,
+            grant: Option<&WorkerGrant>,
         ) -> Result<(Vec<OsString>, [File; 2])> {
-            let mut args = self.command(record, &[])?;
+            let (mut args, grant) = self.build(record, &[], grant)?;
             let WorkerNetwork {
                 binding,
                 net_fd,
@@ -546,6 +680,7 @@ mod worker_network {
                     object: pipe(release.as_raw_fd(), libc::O_RDONLY)?,
                 },
                 release_deadline_ns: *release_deadline_ns,
+                grant,
             };
             gate.check_pipes()?;
             let contract = serde_json::to_string(&gate).map_err(|_| refuse("gate-contract"))?;
@@ -582,8 +717,9 @@ mod worker_network {
 
     // Bubblewrap's --dev and --proc create these subordinate mounts, as
     // specified by v0.9.0 bubblewrap.c setup_newroot. Any other mount in
-    // the recursive binds would extend the worker's enrolled view.
-    fn mount_layout(table: &[u8]) -> Result<()> {
+    // the recursive binds, a grant's included, would extend the worker's
+    // enrolled view.
+    fn mount_layout(table: &[u8], granted: &[WorkerMount]) -> Result<()> {
         let expected: [&[u8]; 7] = [
             b"/",
             b"/workspace",
@@ -612,7 +748,12 @@ mod worker_network {
                     .split(|byte| *byte == b',')
                     .any(|value| value == name)
             };
+            let access = granted
+                .iter()
+                .find(|mount| mount.point.as_bytes() == point)
+                .map(|mount| if mount.writable { b"rw" } else { b"ro" });
             let allowed = match point {
+                _ if access.is_some() => access.is_some_and(|access| option(access)),
                 b"/" => option(b"ro"),
                 b"/workspace" => option(b"rw"),
                 b"/dev" | b"/run" | b"/tmp" => kind == b"tmpfs" && root == b"/",
@@ -635,7 +776,11 @@ mod worker_network {
                 return Err(refuse("mount-layout"));
             }
         }
-        if !expected.iter().all(|point| seen.contains(point)) {
+        if !expected
+            .into_iter()
+            .chain(granted.iter().map(|mount| mount.point.as_bytes()))
+            .all(|point| seen.contains(point))
+        {
             return Err(refuse("mount-layout"));
         }
         Ok(())
@@ -715,13 +860,8 @@ mod worker_network {
         Ok(())
     }
 
-    fn environment() -> Result<()> {
-        let expected = [
-            ("HOME", "/tmp"),
-            ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-            ("XDG_RUNTIME_DIR", "/run"),
-            (CONFINED_VAR, "1"),
-        ];
+    fn environment(grant: &GrantedView) -> Result<()> {
+        let expected = grant.environment();
         let pwd = std::env::var_os("PWD");
         if std::env::vars_os().count() != expected.len() + usize::from(pwd.is_some())
             || pwd.is_some_and(|value| value != "/workspace")
@@ -866,11 +1006,19 @@ mod worker_network {
             {
                 return Err(refuse("view-identity"));
             }
-            mount_layout(&fs::read("/proc/self/mountinfo").map_err(|_| refuse("mount-table"))?)?;
+            mount_layout(
+                &fs::read("/proc/self/mountinfo").map_err(|_| refuse("mount-table"))?,
+                &self.grant.mounts,
+            )?;
+            for mount in &self.grant.mounts {
+                if path_object(&mount.point)? != mount.object {
+                    return Err(refuse("view-identity"));
+                }
+            }
             for path in ["/", "/workspace", "/dev", "/run", "/tmp"] {
                 inspect_tree(Path::new(path))?;
             }
-            environment()?;
+            environment(&self.grant)?;
             safe_exec_credentials()?;
             checked_unix_inventory()?;
             if streams()? != self.streams {
@@ -939,8 +1087,8 @@ mod worker_network {
     #[cfg(test)]
     mod tests {
         use super::{
-            RELEASE, descriptor_layout, inspect_tree, mount_layout, pipe, proof_writer,
-            report_refusal, wait_release,
+            RELEASE, WorkerMount, WorkerObject, descriptor_layout, inspect_tree, mount_layout,
+            pipe, proof_writer, report_refusal, wait_release,
         };
         use crate::error::Error;
         use std::fs::{self, File};
@@ -1051,11 +1199,57 @@ mod worker_network {
 15 14 0:3 /sys /proc/sys ro - proc proc rw\n\
 16 10 0:4 / /tmp rw - tmpfs tmpfs rw\n\
 17 10 0:5 / /run rw - tmpfs tmpfs rw\n";
-            mount_layout(normal).unwrap();
+            mount_layout(normal, &[]).unwrap();
             let mut planted = normal.to_vec();
             planted.extend_from_slice(b"18 11 8:1 /run /workspace/hidden rw - ext4 /dev/mock rw\n");
-            assert!(mount_layout(&planted).is_err());
-            assert!(mount_layout(&fs::read("/proc/self/mountinfo").unwrap()).is_err());
+            assert!(mount_layout(&planted, &[]).is_err());
+            assert!(mount_layout(&fs::read("/proc/self/mountinfo").unwrap(), &[]).is_err());
+        }
+
+        #[test]
+        fn only_the_granted_mounts_with_their_granted_access_are_admitted() {
+            let base = "10 0 8:1 /image / ro - ext4 /dev/mock rw\n\
+11 10 8:1 /tree /workspace rw - ext4 /dev/mock rw\n\
+12 10 0:1 / /dev rw - tmpfs tmpfs rw\n\
+13 12 0:2 / /dev/pts rw - devpts devpts rw\n\
+14 10 0:3 / /proc rw - proc proc rw\n\
+16 10 0:4 / /tmp rw - tmpfs tmpfs rw\n\
+17 10 0:5 / /run rw - tmpfs tmpfs rw\n";
+            let fleet_ro = "18 17 8:1 /fleet /run/kendex-fleet ro,nosuid - ext4 /dev/mock rw\n";
+            let fleet_rw = "18 17 8:1 /fleet /run/kendex-fleet rw,nosuid - ext4 /dev/mock rw\n";
+            let seat_rw = "19 17 8:1 /seat /run/kendex-seat rw - ext4 /dev/mock rw\n";
+            let seat_ro = "19 17 8:1 /seat /run/kendex-seat ro - ext4 /dev/mock rw\n";
+            let below = "20 18 0:6 / /run/kendex-fleet/nested ro - tmpfs tmpfs rw\n";
+            let mount = |point: &str, writable| WorkerMount {
+                point: point.to_owned(),
+                object: WorkerObject { dev: 1, ino: 2 },
+                writable,
+            };
+            let both = [
+                mount("/run/kendex-fleet", false),
+                mount("/run/kendex-seat", true),
+            ];
+            for (case, rows, granted, admitted) in [
+                ("both granted", vec![fleet_ro, seat_rw], &both[..], true),
+                ("export writable", vec![fleet_rw, seat_rw], &both[..], false),
+                ("seat read-only", vec![fleet_ro, seat_ro], &both[..], false),
+                ("granted seat missing", vec![fleet_ro], &both[..], false),
+                (
+                    "mount below a grant",
+                    vec![fleet_ro, seat_rw, below],
+                    &both[..],
+                    false,
+                ),
+                ("export alone granted", vec![fleet_ro], &both[..1], true),
+                ("ungranted export", vec![fleet_ro], &[][..], false),
+            ] {
+                let table = format!("{base}{}", rows.concat());
+                assert_eq!(
+                    mount_layout(table.as_bytes(), granted).is_ok(),
+                    admitted,
+                    "{case}"
+                );
+            }
         }
     }
 }
