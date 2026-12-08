@@ -24,7 +24,7 @@ A run has no time limit: its executor ends it as stalled only after the start's 
 
 An admitted --run-id uses the runtime's declaration and base to resolve the mode. An ad-hoc start defaults to full. Every start but --reproduce and a docs-only snapshot asks whether required CI takes the change, at an open pull request's base or, before one opens, the resolved base branch; ORCH_PR_ORDER is no input. Range and ci requests require --base; full ignores a carried base with a notice. --reproduce forces fresh local work without CI admission or selector preview. --restack is a ci request for a clean restack. Add --restack-conflict to validate a restack after conflict resolution. See the Conflict resolution section in merge-pr-restack.md for local validation and handback.
 
-A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. The entry runs the declared selector on the publication tree and reuses an earlier pass of the same selector and inputs on that tree. Intermediate review checkpoints preview the selection. A successful run leaves required CI pending.
+A dev start that resolves to ci prints validate-mode=ci local-checks=targeted-only after state=started. A start admitted by the orchestrator (--run-id) previews a declared selector without running it only when required merge-group CI covers the change and the classifier confirms queue-only policy on that same target branch. With a usable preview and required CI coverage, standalone publication starts and those with per-push or unreadable target policy run the selector or reuse a qualifying pass. Intermediate review checkpoints only preview. An unreadable preview keeps the local fallback; an unreadable merge-group context fails validation. A successful CI-covered run leaves required CI pending.
 
 A docs-only snapshot runs the declared selector scoped, else DEV_VALIDATE_TEXT_CMD. Without either declaration it uses the range/full command and records that mode. A scoped docs pass proves that snapshot. Required CI records pending, never a local CI pass.
 
@@ -141,7 +141,14 @@ pub fn mode(
         });
     }
     let scratch = super::Scratch::new(env)?;
-    Ok(super::settle(settings, &scratch, worktree, &request(base), false)?.mode)
+    Ok(super::settle(
+        settings,
+        &scratch,
+        worktree,
+        &request(base),
+        super::RunSource::Standalone,
+    )?
+    .mode)
 }
 
 fn arguments(args: &Args) -> Result<()> {

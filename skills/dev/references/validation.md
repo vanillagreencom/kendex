@@ -32,8 +32,9 @@ When the delegation carries a `Validation admission:` line, run that exact comma
 
 Start `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] [--run-id [RUN_ID]]` against the round's final worktree contents as [dev SKILL.md § Long-Running Validation](../SKILL.md#long-running-validation) sets out. Include `--run-id` exactly when the admission step ran.
 
-- The agent never chooses a class or a narrower command.
-- A run that needs `DEV_VALIDATE_CMD` refuses an empty declaration before starting: a validation failure, never a fallback. Run nothing in its place.
+- The agent never chooses a class or a narrower command. The entry checks required CI coverage on the open pull request's target branch, or the resolved base branch before one opens. When the orchestrator admits the round (`--run-id`), required merge-group CI covers it, and the classifier confirms no per-push opt-in (`HARNESS_CI_PER_PUSH_REASON`) on that same target, the entry previews a declared selector without running it. The record is unscoped with required CI pending.
+- With a usable preview and required CI coverage, a standalone publication start or one with per-push or unreadable target policy runs the selector, or reuses a pass on the same tree and inputs. Intermediate review checkpoints only preview. The docs-only and restack routes are unchanged.
+- If required CI does not take the change or the preview cannot establish a selection, the entry keeps its local validation route. An unreadable merge-group context fails validation. A run that needs `DEV_VALIDATE_CMD` refuses an empty declaration before starting: a validation failure, never a fallback. Run nothing in its place.
 
 ## Verification scope
 
@@ -41,8 +42,7 @@ Run the delegation's required verification commands and follow the Visual QA rul
 
 - `validate-mode=ci local-checks=targeted-only` limits verification outside the entry to the fixture rows and must-fail controls the change needs, including delegated verification within that scope. These checks prove the round's changes and show that its regression tests catch the original defect. The other gates in this list still apply.
 - When resuming this round's own run without its startup output, read `.agents/skills/orch/scripts/orch-runtime validate entry --record --run-dir [RUN_DIR]`. Use the same targeted scope if the record says `validate-mode=ci`. If the read fails or the mode is missing or unrecognized, record a validation failure with its cause and stop before choosing verification commands.
-- Where the project sets `DEV_VALIDATE_SELECTION_CMD`, the entry previews selection for admission and runs the selected suites on the publication tree. A failed selector fails validation. The entry reuses an earlier pass for the same selector inputs on that tree.
-- Intermediate review checkpoints preview the selection and run the round's targeted checks.
+- After a preview-only entry, run only the targeted fixture rows and must-fail controls the change needs, not the suites selected for required CI. Where the entry runs the selector, a failed execution fails validation.
 - For `validate-mode=ci`, prove formatting, compilation and lint for the changed code before handing it to review. Credit each check the commit hook runs. The project names its existing commands for any checks the hook omits alongside its validation declaration. Run those commands once for the round. If a required command is missing or fails, record a validation failure and stop before handing the round to review.
 - A successful CI run records required CI as pending. The [accepted CI receipt route](../../orch/workflows/submit-pr.md#11-preflight) assigns downstream proof.
 

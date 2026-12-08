@@ -581,7 +581,7 @@ fn classify(
     };
     out.tree = tree;
     // The classifier: one `change_class=<word>` line on stdout; its stderr
-    // carries `class: class=X measured=Y` and the queue-only record.
+    // carries `class: class=X measured=Y` and the change's queue-only record.
     let (program, extra) = classifier(settings);
     let mut args: Vec<&str> = extra;
     args.extend([
@@ -1087,6 +1087,7 @@ enum CiAdmission {
     /// The base requires the context: the event CI proves the head on.
     Admitted {
         event: String,
+        preview_only: bool,
     },
     Fallback(CiFallback),
 }
@@ -1328,17 +1329,16 @@ fn ladder_gh(settings: &Settings, worktree: &Path, log: &mut String) -> Option<G
     )
 }
 
-/// The contexts the base branch requires and whether a merge queue rule
-/// stands, from the one reader of that fact (`verify::required_contexts`),
-/// read under `gh`; `None` where the read gave no answer, its cause in the
-/// log.
+/// The base's required contexts, merge queue rule and observed tip from
+/// `verify::required_contexts`; `None` where the read gave no answer, its
+/// cause in the log.
 fn required_contexts_under(
     settings: &Settings,
     worktree: &Path,
     gh: &Gh<'_>,
     base: &str,
     log: &mut String,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(Vec<String>, bool, String)> {
     let repo = match crate::repo::of(&crate::repo::resolver(&settings.roots.project), worktree) {
         Ok(repo) => repo,
         Err(unread) => {
@@ -1377,6 +1377,102 @@ fn class_covered(class: &Classified, queue: bool) -> bool {
     }
 }
 
+// The harness-ci change-class wrapper emits per-push state from its base
+// endpoint's settings even on an empty diff. Pin both ends to the same commit
+// so the policy read neither classifies the worker's diff nor runs a queue selector.
+fn queue_policy_at(
+    settings: &Settings,
+    worktree: &Path,
+    sha: &str,
+    log: &mut String,
+) -> Result<Option<bool>> {
+    let (program, mut args) = classifier(settings);
+    let wt = worktree.display().to_string();
+    args.extend([
+        "--event",
+        "pull_request",
+        "--base",
+        sha,
+        "--head",
+        sha,
+        "--repo",
+        &wt,
+    ]);
+    let log_start = log.len();
+    let verdict = run_in(
+        "change-scope",
+        &program,
+        "ci-target-policy",
+        &args,
+        at(worktree, &[]),
+        READ_TIMEOUT,
+        log,
+    )?;
+    let policy = if verdict.is_some() {
+        match log[log_start..]
+            .lines()
+            .rfind(|line| line.starts_with("per-push:"))
+        {
+            Some("per-push: state=unset") => Some(true),
+            Some("per-push: state=set") => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if policy.is_none() {
+        log.push_str(&format!("queue-policy-unread: commit={sha}\n"));
+    }
+    Ok(policy)
+}
+
+fn target_queue_only(
+    settings: &Settings,
+    worktree: &Path,
+    target: &str,
+    target_sha: &str,
+    log: &mut String,
+) -> Result<bool> {
+    let commit = |rev: &str, log: &mut String| {
+        git(
+            worktree,
+            "rev-parse-ci-target",
+            &["rev-parse", "--verify", "-q", "--end-of-options", rev],
+            log,
+        )
+    };
+    if commit(&format!("{target_sha}^{{commit}}"), log)?.is_none_or(|sha| sha.trim() != target_sha)
+    {
+        log.push_str(&format!(
+            "queue-policy-unread: target={target} commit={target_sha}\n"
+        ));
+        return Ok(false);
+    }
+    let Some(live) = queue_policy_at(settings, worktree, target_sha, log)? else {
+        return Ok(false);
+    };
+    // Base freshness may have fetched a different branch. A policy change
+    // since the cached target was read cannot stand down the selector.
+    let Some(cached) = commit(&format!("refs/remotes/origin/{target}^{{commit}}"), log)? else {
+        log.push_str(&format!("queue-policy-unread: target=origin/{target}\n"));
+        return Ok(false);
+    };
+    let cached = cached.trim();
+    if cached == target_sha {
+        return Ok(live);
+    }
+    match queue_policy_at(settings, worktree, cached, log)? {
+        Some(policy) if policy == live => Ok(live),
+        Some(_) => {
+            log.push_str(&format!(
+                "queue-policy-mismatch: target={target} live={target_sha} cached={cached}\n"
+            ));
+            Ok(false)
+        }
+        None => Ok(false),
+    }
+}
+
 /// Whether required CI validates the change (`ci_runs_validation`): the
 /// context is declared, delivery is not direct, an open pull request names
 /// the base (or the resolved base branch before one exists), and that base
@@ -1387,6 +1483,7 @@ fn ci_admission(
     settings: &Settings,
     worktree: &Path,
     branch_class: &Classified,
+    may_defer_selector: bool,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1415,7 +1512,8 @@ fn ci_admission(
         }
         PrView::NotOpen => return Ok(CiAdmission::Fallback(CiFallback::PrNotOpen)),
     };
-    let Some((contexts, queue)) = required_contexts_under(settings, worktree, &gh, &base, log)
+    let Some((contexts, queue, target_sha)) =
+        required_contexts_under(settings, worktree, &gh, &base, log)
     else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
@@ -1431,13 +1529,23 @@ fn ci_admission(
     if !class_covered(branch_class, queue) {
         return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
     }
+    let merge_group = branch_class.queue_only != Some(false);
+    // Missing or changed target policy cannot stand down worker checks,
+    // but it does not change the CI event already selected above.
+    let preview_only = merge_group
+        && may_defer_selector
+        && target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(|error| {
+            log.push_str(&format!("{error}\n"));
+            false
+        });
     Ok(CiAdmission::Admitted {
-        event: if branch_class.queue_only != Some(false) {
+        event: if merge_group {
             "merge_group"
         } else {
             "pull_request"
         }
         .to_owned(),
+        preview_only,
     })
 }
 
@@ -1505,7 +1613,7 @@ fn settle(
     scratch: &Scratch,
     worktree: &Path,
     req: &StartRequest,
-    checkpoint: bool,
+    source: RunSource,
 ) -> Result<Settled> {
     let mut log = String::new();
     let fix_round = req.base.is_some();
@@ -1610,6 +1718,7 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
+    let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
     let mut preview = Preview::default();
     let mut merge_group = None;
     let mut conflict_source = None;
@@ -1626,13 +1735,20 @@ fn settle(
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
-        match ci_admission(settings, worktree, &branch, &mut log)? {
+        let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
+            && !req.restack
+            && settings.validate.selection_cmd.is_some();
+        match ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)? {
             CiAdmission::Admitted { .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
             }
-            CiAdmission::Admitted { event } => {
+            CiAdmission::Admitted {
+                event,
+                preview_only: defer_selector,
+            } => {
+                preview_only |= defer_selector;
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
                     mode = ValidateMode::Ci;
@@ -1730,10 +1846,10 @@ fn settle(
         merge_group = None;
     }
     let context_failed = matches!(merge_group, Some(Err(_)));
-    // Intermediate review checkpoints preview the selection. An ordinary
-    // worker round runs it, as does the existing conflict restack route.
+    // A queue-only round or intermediate review checkpoint previews the
+    // selection, but neither can turn an unreadable context into a pass.
     let mut scoped = mode == ValidateMode::Ci
-        && (req.restack_conflict || (!req.restack && (!checkpoint || context_failed)))
+        && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
@@ -1941,13 +2057,7 @@ fn resolve(
         preview,
         merge_group,
         mut log,
-    } = settle(
-        settings,
-        scratch,
-        worktree,
-        req,
-        matches!(source, RunSource::Admitted { checkpoint: true }),
-    )?;
+    } = settle(settings, scratch, worktree, req, source)?;
     let finding_prefix = settings.validate.finding_prefix.clone().unwrap_or_default();
     let head = git(
         worktree,
