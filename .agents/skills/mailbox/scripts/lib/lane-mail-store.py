@@ -9,8 +9,9 @@ original logical lines; subsequent appends continue after the logical count.
 import json
 import errno
 import os
+import selectors
 import sqlite3
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 import stat
 import sys
@@ -18,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import zlib
 
 
 # The shared class and timestamp definitions come from mailbox-append.sh.
@@ -210,10 +212,10 @@ BOXES = ("to-overseer", "to-lane")
 CLASSIFY_EVENTS_JQ = r'''
 inputs as [$box, $line, $raw]
 | ($raw | mailbox_line_invalid) as $damaged
-| (if $damaged then [$box, $line, null, null, null] else empty end),
+| (if $damaged then [$box, $line, null, null] else empty end),
   ($raw | fromjson? | objects
-    | if owner_private then [$box, $line, true, (.re | tojson), $raw]
-      elif $damaged then empty else [$box, $line, false, (.id | tojson), $raw] end)
+    | if owner_private then [$box, $line, true, (.re | tojson)]
+      elif $damaged then empty else [$box, $line, false, (.id | tojson)] end)
 '''
 EVENTS_JQ = r'''
 inputs as [$box, $line, $row, $own]
@@ -232,13 +234,28 @@ def scratch_db():
     # The mailbox is the durable store. SQLite's unnamed temporary database
     # lets a snapshot outlive a poll without keeping its bodies in RAM.
     db = sqlite3.connect("")
-    db.execute("PRAGMA temp_store=FILE")
+    try:
+        db.execute("PRAGMA temp_store=FILE")
+    except BaseException:
+        db.close()
+        raise
     return db
+
+
+def unpack_event(header, body):
+    row = json.loads(header)
+    if body is not None:
+        text = zlib.decompress(body)
+        row["text"] = text.decode("utf-8") if isinstance(row["text"], str) else json.loads(text)
+    return row
 
 
 class EventRows:
     def __init__(self, db):
         self.db = db
+
+    def __del__(self):
+        self.db.close()
 
     def __iter__(self):
         return self.find()
@@ -247,8 +264,24 @@ class EventRows:
         column = {None: None, "id": "id", "ref": "ref", "re": "reply"}[field]
         where = f" AND {column} = ?" if column else ""
         args = (value,) if column else ()
-        for raw, in self.db.execute("SELECT raw FROM events WHERE raw IS NOT NULL" + where + " ORDER BY box, line", args):
-            yield json.loads(raw)
+        query = """SELECT header, body FROM events LEFT JOIN bodies USING (box, line)
+                   WHERE header IS NOT NULL"""
+        for header, body in self.db.execute(query + where + " ORDER BY events.box, events.line", args):
+            yield unpack_event(header, body)
+
+    def headers(self, field=None, value=None):
+        where, args = {
+            None: ("", ()),
+            "ref": (" AND ref = ?", (value,)),
+            "delivered": (" AND box = 1 AND delivered", ()),
+        }[field]
+        for header, in self.db.execute("SELECT header FROM events WHERE header IS NOT NULL" + where + " ORDER BY box, line", args):
+            yield json.loads(header)
+
+    def body(self, box, line):
+        index = BOXES.index(box)
+        found = self.db.execute("SELECT body FROM bodies WHERE box = ? AND line = ?", (index, line)).fetchone()
+        return zlib.decompress(found[0]).decode("utf-8") if found else ""
 
 
 def text_field(row, field):
@@ -295,11 +328,15 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
         retry = False
         output = spool() if spool is not None else None
         if output is not None:
-            output.seek(0)
-            output.truncate()
+            output.execute("DELETE FROM source")
         for index, path in enumerate(paths):
             try:
-                with path.open("rb") as stream:
+                stream = path.open("rb")
+            except FileNotFoundError:
+                snapshots.append({"count": 0, "first": ""})
+                continue
+            try:
+                with stream:
                     try:
                         fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                     except OSError as error:
@@ -308,8 +345,6 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
                         retry = True
                         break
                     snapshots.append(scan_committed(stream, path, index, (output, deadline)))
-            except FileNotFoundError:
-                snapshots.append({"count": 0, "first": ""})
             except (OSError, ValueError, KeyError, TypeError):
                 if writer() or before != stamp():
                     retry = True
@@ -339,8 +374,9 @@ def spool_numbering(path, numbers, deadline):
                            env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
         except subprocess.TimeoutExpired as error:
             raise StoreRefusal("snapshot-timeout", path) from error
-        except subprocess.CalledProcessError as error:
-            raise ValueError(invalid) from error
+        except (OSError, subprocess.CalledProcessError) as error:
+            stderr = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()
+            raise ValueError(f"numbering reader: {path}: {error}" + (f": {stderr}" if stderr else "")) from error
         events.seek(0)
         for raw in events:
             keys, *value = json.loads(raw)
@@ -387,8 +423,7 @@ def scan_committed(stream, path, box_index, projection):
                 first = first_envelope_id(raw)
             if output is not None:
                 number = int(numbers.readline()) if count <= numbered else count + dropped
-                entry = json.dumps((box_index, number, raw.decode(errors="replace").rstrip("\n")))
-                output.write(entry.encode("ascii") + b"\n")
+                output.execute("INSERT INTO source VALUES (?, ?, ?)", (box_index, number, zlib.compress(raw, 1)))
     if numbered > count:
         raise ValueError(f"invalid numbering: {record_path}")
     return {"count": count + dropped, "first": first}
@@ -457,7 +492,12 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
         def spool():
             nonlocal source
             if source is None:
-                source = files.enter_context(tempfile.TemporaryFile())
+                source = files.enter_context(closing(scratch_db()))
+                source.executescript("""
+                    CREATE TABLE source (box, line, raw, PRIMARY KEY(box, line)) WITHOUT ROWID;
+                    CREATE TABLE public (box, line, key, PRIMARY KEY(box, line)) WITHOUT ROWID;
+                    CREATE TABLE private (box, key, line, PRIMARY KEY(box, key, line)) WITHOUT ROWID;
+                """)
             return source
 
         before, snapshots = stable_snapshots(box, deadline, cached, spool)
@@ -496,61 +536,130 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
     return (rows if stream else list(rows)), receipt
 
 
-def project_events(source, jq_defs, counts, deadline):
-    """Fold one envelope and its linked private records at a time."""
-    db = scratch_db()
-    db.executescript("""
-        CREATE TABLE damage (box, line, PRIMARY KEY(box, line));
-        CREATE TABLE public (box, line, key, raw, PRIMARY KEY(box, line));
-        CREATE TABLE private (box, key, line, raw, PRIMARY KEY(box, key, line));
-        CREATE TABLE events (box, line, id, ref, reply, raw, answer, lane_id, directive, PRIMARY KEY(box, line));
-        CREATE INDEX events_id ON events (id);
-        CREATE INDEX events_ref ON events (ref);
-        CREATE INDEX events_reply ON events (reply);
-        CREATE INDEX events_answer ON events (answer);
-        CREATE INDEX events_lane_id ON events (lane_id);
-    """)
+def projection_lines(args, chunks, deadline):
+    # Drain jq while feeding it: either pipe may fill before jq reads or
+    # writes another envelope. Keep only the unfinished row and bounded I/O.
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          bufsize=0, env=env) as child, selectors.DefaultSelector() as ready:
+        try:
+            for stream, mask in ((child.stdin, selectors.EVENT_WRITE), (child.stdout, selectors.EVENT_READ),
+                                 (child.stderr, selectors.EVENT_READ)):
+                os.set_blocking(stream.fileno(), False)
+                ready.register(stream, mask)
+            pending = memoryview(b"")
+            partial = bytearray()
+            stderr = bytearray()
+            while ready.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, 0)
+                for entry, _ in ready.select(remaining):
+                    stream = entry.fileobj
+                    try:
+                        if stream is child.stdin:
+                            if not pending:
+                                pending = memoryview(next(chunks, b""))
+                            if pending:
+                                pending = pending[os.write(entry.fd, pending[:65536]):]
+                                continue
+                        else:
+                            data = os.read(entry.fd, 65536)
+                            if data:
+                                if stream is child.stderr:
+                                    stderr.extend(data[:max(0, 4096 - len(stderr))])
+                                else:
+                                    lines = data.split(b"\n")
+                                    partial.extend(lines[0])
+                                    if len(lines) > 1:
+                                        yield bytes(partial)
+                                        yield from lines[1:-1]
+                                        partial = bytearray(lines[-1])
+                                continue
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pass
+                    ready.unregister(stream)
+                    stream.close()
+            code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if code:
+                raise ValueError(f"event projection: jq exited {code}: {stderr.decode(errors='replace').strip()}")
+            if partial:
+                raise ValueError("event projection: incomplete jq output")
+        finally:
+            if child.poll() is None:
+                child.kill()
 
+
+def numbered_input(source):
+    for box, line, compressed in source.execute("SELECT * FROM source ORDER BY box, line"):
+        raw = zlib.decompress(compressed).decode(errors="replace").rstrip("\n")
+        yield json.dumps((box, line, raw), ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def fold_input(source):
+    for box, line, key, raw in source.execute("SELECT box, line, key, raw FROM public JOIN source USING (box, line) ORDER BY box, line"):
+        yield f"[{box},{line},".encode("ascii") + snapshot_row(raw) + b",["
+        sep = b""
+        query = """SELECT raw FROM private JOIN source USING (box, line)
+                   WHERE box = ? AND key = ? ORDER BY line"""
+        for record, in source.execute(query, (box, key)):
+            yield sep + snapshot_row(record)
+            sep = b","
+        yield b"]]\n"
+
+
+def snapshot_row(compressed):
+    return zlib.decompress(compressed).decode(errors="replace").encode("utf-8")
+
+
+def project_events(source, jq_defs, counts, deadline):
+    """Fold the compressed snapshot without materializing jq's input or output."""
     now = str(time.time())
 
-    def run(script, output):
-        source.seek(0)
-        output.seek(0)
-        output.truncate()
-        subprocess.run(["jq", "-nc", "--argjson", "now", now, "--argjson", "counts", json.dumps(counts),
-                        jq_defs + OBJECTS_JQ + script], stdin=source, stdout=output, stderr=subprocess.PIPE,
-                       text=True, check=True, timeout=max(0, deadline - time.monotonic()),
-                       env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
-        output.seek(0)
+    def run(script, chunks):
+        return closing(projection_lines(["jq", "-nc", "--argjson", "now", now, "--argjson", "counts",
+                                         json.dumps(counts), jq_defs + OBJECTS_JQ + script], chunks, deadline))
 
     release_at = None
+    db = scratch_db()
     try:
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
-            run(CLASSIFY_EVENTS_JQ, output)
+        db.executescript("""
+            CREATE TABLE damage (box, line, PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE TABLE events (box, line, id, ref, reply, header, answer, lane_id, directive, delivered,
+                                 PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE TABLE bodies (box, line, body, PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE INDEX events_id ON events (id);
+            CREATE INDEX events_ref ON events (ref);
+            CREATE INDEX events_reply ON events (reply);
+            CREATE INDEX events_answer ON events (answer);
+            CREATE INDEX events_lane_id ON events (lane_id);
+        """)
+        with run(CLASSIFY_EVENTS_JQ, numbered_input(source)) as output:
             for raw in output:
-                box, line, private, key, row = json.loads(raw)
+                box, line, private, key = json.loads(raw)
                 if private is None:
                     db.execute("INSERT INTO damage VALUES (?, ?)", (box, line))
                 elif private:
-                    db.execute("INSERT INTO private VALUES (?, ?, ?, ?)", (box, key, line, row))
+                    source.execute("INSERT INTO private VALUES (?, ?, ?)", (box, key, line))
                 else:
-                    db.execute("INSERT INTO public VALUES (?, ?, ?, ?)", (box, line, key, row))
-            source.seek(0)
-            source.truncate()
-            for box, line, key, raw in db.execute("SELECT * FROM public ORDER BY box, line"):
-                source.write(f"[{box},{line},{raw},[".encode("utf-8"))
-                sep = b""
-                for record, in db.execute("SELECT raw FROM private WHERE box = ? AND key = ? ORDER BY line", (box, key)):
-                    source.write(sep + record.encode("utf-8"))
-                    sep = b","
-                source.write(b"]]\n")
-            db.executescript("DROP TABLE public; DROP TABLE private;")
-            run(EVENTS_JQ, output)
+                    source.execute("INSERT INTO public VALUES (?, ?, ?)", (box, line, key))
+        with run(EVENTS_JQ, fold_input(source)) as output:
             for raw in output:
                 box, line, row, answer, lane_id, directive, release = json.loads(raw)
-                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                if row is not None and "text" in row:
+                    text = row["text"]
+                    if isinstance(text, str) and text:
+                        db.execute("INSERT INTO bodies VALUES (?, ?, ?)", (box, line, zlib.compress(text.encode(), 1)))
+                        row["text"] = ""
+                    elif not isinstance(text, str):
+                        db.execute("INSERT INTO bodies VALUES (?, ?, ?)", (box, line, zlib.compress(json.dumps(text).encode(), 1)))
+                        row["text"] = None
+                delivered = row is not None and row.get("kind") == "directive" and "delivery_id" in row
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (box, line, text_field(row, "id"), text_field(row, "ref"), text_field(row, "re"),
-                            json.dumps(row, ensure_ascii=False) if row is not None else None, answer, lane_id, directive))
+                            json.dumps(row, ensure_ascii=False) if row is not None else None, answer, lane_id, directive, delivered))
                 if release is not None and (release_at is None or release < release_at):
                     release_at = release
         db.commit()

@@ -98,6 +98,19 @@ class EventView:
                 else (row for row in self.rows if row.get(field) == value))
         return self._validated(rows)
 
+    def headers(self, field=None, value=None):
+        if hasattr(self.rows, "headers"):
+            return self._validated(self.rows.headers(field, value))
+        return self.find(field, value) if field == "ref" else iter(self)
+
+    def with_body(self, header):
+        if not hasattr(self.rows, "headers"):
+            return header
+        try:
+            return dict(header, text=self.rows.body(header["box"], header["line"]))
+        except sqlite3.Error as error:
+            raise Refusal("lane-mail-failed", str(error)) from error
+
     def _validated(self, rows):
         try:
             yield from self.mail._validated(rows)

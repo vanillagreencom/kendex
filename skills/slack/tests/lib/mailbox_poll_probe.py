@@ -2,7 +2,9 @@
 """Run the production worker loop for one minute with an injected clock."""
 
 import json
+import os
 import resource
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,7 @@ from store import format_at
 
 root = Path(sys.argv[2])
 mode = sys.argv[3] if len(sys.argv) > 3 else "idle"
-assert mode in ("idle", "reconnect", "eyes", "projection")
+assert mode in ("idle", "reconnect", "eyes", "projection", "snapshot")
 settings = load()
 start = time.time()
 now = start
@@ -100,8 +102,69 @@ def projection_probe(scale):
         bound.hold_lock.release()
 
 
-if mode == "projection":
-    projection_probe(int(sys.argv[4]))
+def snapshot_probe():
+    box = root / "tmp" / "lane-mail" / "overseer"
+    box.mkdir(parents=True, exist_ok=True)
+    lane = box / "to-lane.jsonl"
+    mailbox_rows(lane, 2, 1000, "directive", "owner", 0, format_at(now))
+    number_compacted_rows(lane, 2, "original-lane")
+    relay = Relay([root], settings, Slack(settings.token, settings.api_url), lambda: now)
+    bound = relay.roots[0]
+    bound.mail._load(time.monotonic() + 5)
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        path = os.environ["PATH"]
+        os.environ["PATH"] = scratch
+        try:
+            for reason in ("No such file or directory", "SIGTERM"):
+                bound.seed_mailbox()
+                assert bound.state.start is None
+                assert bound.post_failed.key == "lane-mail-failed"
+                assert reason in bound.post_failed.value and str(lane) + ".numbering" in bound.post_failed.value
+                fake = Path(scratch) / "jq"
+                fake.write_text('#!/bin/sh\nkill -TERM "$$"\n')
+                fake.chmod(0o700)
+        finally:
+            os.environ["PATH"] = path
+    bound.seed_mailbox()
+    assert bound.state.start["to-lane"] == {"count": 4, "first": "original-lane"}
+
+    view = bound.mail.event_view()
+    db = view.rows.db
+    iterating = iter(view)
+    first = next(iterating)
+    assert first["id"] == "owner-0" and bound.started_before(first)
+    mailbox_rows(lane, 1, 500, "directive", "owner", 2, format_at(now))
+    bound.mail.read_receipts(ids={"owner-2"})
+    assert db is not bound.mail.snapshots["rows"].db
+    del view
+    assert next(iterating)["id"] == "owner-1"
+    assert next(iterating, None) is None, "the reader retains the old snapshot, not the append"
+    try:
+        db.execute("SELECT 1")
+    except sqlite3.ProgrammingError as error:
+        assert "closed database" in str(error)
+    else:
+        raise AssertionError("the last reader released a snapshot without closing it")
+
+    bound.post_pending()
+    assert "owner-2" in bound.skipped
+    rows = bound.mail.snapshots["rows"]
+    sql = []
+    rows.db.set_trace_callback(sql.append)
+    try:
+        bound.post_pending()
+    finally:
+        rows.db.set_trace_callback(None)
+    assert bound.mail.snapshots["rows"] is rows and sql
+    assert not any("bodies" in statement for statement in sql), sql
+    print(json.dumps({"numbering_refusal": True, "retired_connection_closed": True, "unchanged_body_reads": 0}))
+
+
+if mode in ("projection", "snapshot"):
+    if mode == "projection":
+        projection_probe(int(sys.argv[4]))
+    else:
+        snapshot_probe()
     sys.exit(0)
 
 

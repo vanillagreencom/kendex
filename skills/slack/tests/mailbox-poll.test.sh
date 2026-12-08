@@ -45,6 +45,19 @@ production|eyes|current
 subprocess|eyes|current
 ROWS
 
+ROOT="$(sk_new_root snapshot)" || exit 1
+sk_bind "$ROOT"
+assert_eq "$RC" 0 'snapshot: one root binds before probing'
+PROBE_RC=0
+RESULT="$(env -i PATH="$PATH" HOME="$SK_TMP/home" LANG=C PYTHONDONTWRITEBYTECODE=1 \
+  GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" \
+  SLACK_ORCH_DIR="$SK_ROOT/skills/orch" SLACK_BOT_TOKEN="$SK_TOKEN" \
+  SLACK_OWNERS="$OWNERS" SLACK_API_URL="$SK_URL" \
+  python3 "$SK_ROOT/skills/slack/tests/lib/mailbox_poll_probe.py" "${SK_BIN%/*}/lib" "$ROOT" snapshot)" || PROBE_RC=$?
+assert_eq "$PROBE_RC" 0 'snapshot: failed numbering does not seed; a retired snapshot closes after its last reader'
+assert_eq "$RESULT" '{"numbering_refusal": true, "retired_connection_closed": true, "unchanged_body_reads": 0}' \
+  'snapshot: unchanged routing reads no unrelated bodies'
+
 projection_peak() {
   local mode="$1" scale="$2" root result probe_rc=0
   root="$(sk_new_root "projection-$mode-$scale")" || return 1
