@@ -1512,17 +1512,35 @@ pub(crate) enum LaunchPlace {
     Join,
 }
 
-/// Advisory room under the ordinary cap, before any request can replace its own slot.
-pub(crate) fn free_launch_places(
+/// A snapshot of ordinary worker charges for the heartbeat, not an admission.
+pub(crate) fn ordinary_occupancy(
     path: &Path,
     fleet: &FleetState,
     env: &Env,
     host: &Host,
-) -> Result<u32> {
+) -> Result<Occupancy> {
     let (cap, _) = launch_cap(path, host, false)?;
-    let occupied =
-        occupancy::occupancy(&fleet.lanes, &fleet.intents, None, env.now_secs, host, cap);
-    Ok(cap.saturating_sub(occupied.occupancy))
+    Ok(occupancy::occupancy(
+        &fleet.lanes,
+        &fleet.intents,
+        None,
+        env.now_secs,
+        host,
+        cap,
+    ))
+}
+
+/// An idle relaunch drops its ordinary reservation. A wall handoff needs
+/// its exact replacement request before the locked launch can credit it.
+pub(crate) fn replaces_ordinary_reservation(occupied: &Occupancy, record: Option<&Lane>) -> bool {
+    record.is_some_and(|lane| {
+        matches!(lane.status, LaneStatus::Stopped | LaneStatus::Parked)
+            && !lane.extra.contains_key(WALL_TRANSFER)
+            && occupied.charges.iter().any(|charge| {
+                let occupancy::ChargeSource::Lane { item } = &charge.source;
+                item == &lane.item && charge.reason == occupancy::ChargeReason::Reservation
+            })
+    })
 }
 
 /// Read-only admission using the inputs known before preparing a launch request.

@@ -128,6 +128,7 @@ pub enum OpenHold {
 #[derive(Debug, Default)]
 pub struct Latest {
     pub tracker: Option<TrackerInventory>,
+    pub ranking_current: bool,
     /// Triage IDs from the same read as `tracker`, before local holds.
     pub triage: Vec<String>,
     pub fleet_inputs: FleetInventoryInputs,
@@ -1205,6 +1206,11 @@ struct TrackerRead {
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
+    // Keep the last good inventory for display, not for deferring a launch.
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ranking_current = false;
     let fleet = load_fleet(&ctx.fleet)?;
     let fleet_inputs = FleetInventoryInputs::of(&fleet);
     let github_terminal = OnceCell::new();
@@ -1329,6 +1335,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     produced.failed = (!failed.is_empty()).then(|| failed.join("\n"));
     {
         let mut latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+        latest.ranking_current = held.is_none() && ctx.settings.linear_team.is_some();
         if let Some(read) = tracker {
             latest.tracker = Some(read.open.inventory);
             latest.triage = read.open.triage;

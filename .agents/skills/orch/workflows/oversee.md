@@ -188,7 +188,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    - [lane-directive.md § Launch gate](../references/lane-directive.md#launch-gate) holds its refusals; a relaunch is judged as [§ Recovery relaunch](../references/lane-directive.md#recovery-relaunch) states.
 3. Choose from ready queued work, eligible owed work and due parked or stopped resumes in one order: lowest tracker priority number first (Urgent is 1), unset last. Never stop a running worker for higher-priority work.
    - At equal priority, a resume nearer its merge may go first. Between queue entries put the item with more distinct open waiters first, then the older entry.
-   - Defer a row with `verdict=outranked by=[ITEM]` for this pass. Use the same order to choose among the higher-priority candidates. Recheck holds and room after each launch; start lower-priority work when places remain.
+   - Treat `verdict=outranked by=[ITEM]` as a provisional deferral, not a forecast that all higher rows can launch together. After each launch or refusal, use current holds and room to choose the next row in the same order. Start lower-priority work if a place remains.
    - Keep parked records out of `launch_queue`. Check that a park is due to end before ranking its resume, including a manual decision for a hold park.
    - Count an open item once if its `blocked_by_open` includes the candidate or its current launch refusal names the candidate as holder. Read blocking relations across the open tracker items, including those held out of selection. Use the current heartbeat's launch refusals.
    - Read the recorded enqueue order with `orch-runtime state get --fleet /launch_queue_age` for the age tie. If the field is absent, use the current `launch_queue` order. Put new entries behind existing entries with equal priority and waiter count.
@@ -197,7 +197,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    - Before leaving an item waiting on a file whose holder has a published pull request, read the holder's hunks in the same pass. Use the heartbeat's `compare=pulls/N/files` or `holder=#N` when present. Compare both sets of hunks where both heads are pushed. Where the waiting item has no pushed head, judge the work described by its Location and brief against the holder's hunks.
    - Also judge each held item in the same pass when the cap has room and every queued item meets a holder.
    - For each judgement, narrow the item's Location to the paths it changes. Where the work can run beside the holder on a shared file, admit the path and name it in `in_scope` under [lane-launch.md § Shared files](../references/lane-launch.md#shared-files). An item waits when the edits overlap or the available evidence leaves the scope unresolved. Record the reason for that wait.
-   - Use the heartbeat's priority-ordered `owed` lines with its `launch-queue` lines ([oversee-events.md § Event kinds](../references/oversee-events.md#event-kinds), `heartbeat`).
+   - Read the heartbeat's [interleaved `owed` and `launch-queue` rows](../references/oversee-events.md#heartbeat) for the live order. Without current tracker evidence, check the order in the tracker before choosing.
 4. Launch only where the cap has room.
    - One oversee session runs per repository.
    - The launch enforces both caps ([lane-directive.md § Caps](../references/lane-directive.md#caps)).

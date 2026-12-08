@@ -114,6 +114,9 @@ const SIGN_IN_ALERT_FILE: &str = "github-auth-failed.txt";
 pub struct Inventory {
     /// The merged keys (`<repo>#<n>`) of each item that has any.
     pub merged: BTreeMap<String, Vec<String>>,
+    /// The exact park records whose wait target released on this pass.
+    #[serde(skip)]
+    pub released_parks: BTreeMap<String, Value>,
     /// Items whose latest merge is unproved. Confirmed keys can coexist
     /// with this marker, and verification waits for the whole answer.
     pub merge_unread: BTreeSet<String>,
@@ -131,6 +134,16 @@ pub struct Inventory {
     pub bot_fix: BTreeMap<String, String>,
     /// The GitHub-tracked items the verification judges ([`issue_items`]).
     pub verifying: Vec<IssueItem>,
+}
+
+impl Inventory {
+    pub(super) fn park_released(&self, lane: &Lane) -> bool {
+        lane.extra.get("parked").is_some_and(|park| {
+            park.get("hold").and_then(Value::as_bool) != Some(true)
+                && park.get("ask").is_none()
+                && self.released_parks.get(&lane.item) == Some(park)
+        })
+    }
 }
 
 /// An open GitHub issue its own merged pull request left open with a
@@ -1495,6 +1508,9 @@ fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
 /// that could not be renewed is the owner's turn ([`sign_in_turn`]) and the
 /// pass's failure; a pass whose reads answered clears the turn.
 fn run(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
+    if let Some(inventory) = &mut ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github {
+        inventory.released_parks.clear();
+    }
     retry_renewal();
     match pass_reads(ctx, passes, tick) {
         Ok(mut produced) => {
@@ -2256,30 +2272,39 @@ fn merged(
         open,
     } = read;
     let items = merge_items(inputs.lanes);
-    let parked_merged =
-        |entry: &MergeItem, key: &str, allow_unread, produced: &mut Produced| -> bool {
-            // A park can advance from the GitHub read when the fleet publishes
-            // no tracker verdict. An explicit terminal verdict owns the close.
-            match (inputs.terminal.get(&entry.item), allow_unread) {
-                (None, false) => false,
-                (Some(TerminalState::Completed | TerminalState::Canceled), _) => true,
-                (Some(TerminalState::Open), _) | (None, true) => {
-                    let (repo, pr) = key.rsplit_once('#').unwrap_or((key, ""));
-                    produced.events.push(Event::ParkedMerged {
-                        item: entry.item.clone(),
-                        pr: pr.to_owned(),
-                        repo: repo.to_owned(),
-                    });
-                    true
+    let parked_merged = |entry: &MergeItem,
+                         key: &str,
+                         produced: &mut Produced,
+                         inventory: &mut Inventory|
+     -> bool {
+        let allow_unread = entry.parked && inputs.settings.linear_team.is_none();
+        // A park can advance from the GitHub read when the fleet publishes
+        // no tracker verdict. An explicit terminal verdict owns the close.
+        match (inputs.terminal.get(&entry.item), allow_unread) {
+            (None, false) => false,
+            (Some(TerminalState::Completed | TerminalState::Canceled), _) => true,
+            (Some(TerminalState::Open), _) | (None, true) => {
+                if entry.parked
+                    && let Some(park) = entry.lane.extra.get("parked")
+                {
+                    inventory
+                        .released_parks
+                        .insert(entry.item.clone(), park.clone());
                 }
+                let (repo, pr) = key.rsplit_once('#').unwrap_or((key, ""));
+                produced.events.push(Event::ParkedMerged {
+                    item: entry.item.clone(),
+                    pr: pr.to_owned(),
+                    repo: repo.to_owned(),
+                });
+                true
             }
-        };
+        }
+    };
     let mut parked_items = BTreeSet::new();
     for entry in &items {
         // A close or a relaunch ends the park and with it the report.
         let repeat_parked = entry.parked;
-        // An observed merge does not establish that a park was released.
-        let allow_unread = entry.parked && inputs.settings.linear_team.is_none();
         let mut deferred = false;
         if let Some((repo, until)) = &entry.until {
             parked_items.insert(entry.item.clone());
@@ -2305,19 +2330,14 @@ fn merged(
                     ));
                 }
             };
-            let parked_key = entry.parked_key.clone().unwrap_or_default();
-            let key = format!("{parked_key} {state}");
+            let target = format!("{repo}#{until}");
+            let key = format!("{target} {state}");
             if baseline.get(PARKED_UNTIL_ROW, &entry.item) != Some(key.as_str())
                 || (repeat_parked && state == "MERGED")
             {
                 match state {
                     "MERGED" => {
-                        deferred = !parked_merged(
-                            entry,
-                            &format!("{repo}#{until}"),
-                            allow_unread,
-                            produced,
-                        );
+                        deferred = !parked_merged(entry, &target, produced, inventory);
                     }
                     "CLOSED" => produced.events.push(Event::ParkedClosed {
                         item: entry.item.clone(),
@@ -2384,12 +2404,12 @@ fn merged(
             dated.push(format!("{key}@{at}"));
             keys.push(key);
         }
-        if entry.own.is_none()
+        if entry.until.is_none()
             && let Some(parked_key) = entry.parked_key.as_deref()
             && keys.iter().any(|key| key == parked_key)
             && (repeat_parked || !merge_row(prior).any(|(known, _)| known == parked_key))
         {
-            parked_merged(entry, parked_key, allow_unread, produced);
+            parked_merged(entry, parked_key, produced, inventory);
         }
         // A failed prefix cannot clear earlier proof from that repository.
         for token in prior.split_whitespace() {
