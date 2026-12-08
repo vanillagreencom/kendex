@@ -918,40 +918,36 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                     Ok(occupied) => {
                         let free = occupied.cap.saturating_sub(occupied.occupancy);
                         let replaces =
-                            |record| lane::replaces_ordinary_reservation(&occupied, record);
-                        let has_room = |record| {
-                            free > 0 || (occupied.occupancy == occupied.cap && replaces(record))
-                        };
+                            |record| lane::replaces_ordinary_charge(&occupied, record, &host);
+                        let has_room =
+                            |replaces| free > 0 || (occupied.occupancy == occupied.cap && replaces);
                         let judge = |candidate| {
                             lane::queued_launch_check(
                                 &ctx.path, fleet, candidate, &env, &host, &reads,
                             )
                         };
-                        let eligible = |candidate: &lane::QueuedLaunchCandidate<'_>| {
-                            ranking_current
-                                && open_items
-                                    .as_ref()
-                                    .and_then(|open| open.get(candidate.item))
-                                    == Some(&OpenHold::Unblocked)
-                                && candidate.record.is_none_or(|record| {
-                                    record.kind.as_deref() != Some(CLOUD_KIND)
-                                        && !record.extra.contains_key(state::PARK_OWED)
-                                        && match record.status {
-                                            LaneStatus::Parked => {
-                                                terminal.get(candidate.item)
-                                                    == Some(&TerminalState::Open)
-                                                    && github
-                                                        .as_ref()
-                                                        .is_some_and(|g| g.park_released(record))
-                                            }
-                                            LaneStatus::Stopped => {
-                                                terminal.get(candidate.item)
-                                                    == Some(&TerminalState::Open)
-                                            }
-                                            LaneStatus::Done => true,
-                                            LaneStatus::Running | LaneStatus::Preparing => false,
+                        let open_hold =
+                            |item: &str| open_items.as_ref().and_then(|open| open.get(item));
+                        let due = |candidate: &lane::QueuedLaunchCandidate<'_>| {
+                            candidate.record.is_none_or(|record| {
+                                record.kind.as_deref() != Some(CLOUD_KIND)
+                                    && !record.extra.contains_key(state::PARK_OWED)
+                                    && match record.status {
+                                        LaneStatus::Parked => {
+                                            terminal.get(candidate.item)
+                                                == Some(&TerminalState::Open)
+                                                && github
+                                                    .as_ref()
+                                                    .is_some_and(|g| g.park_released(record))
                                         }
-                                })
+                                        LaneStatus::Stopped => {
+                                            terminal.get(candidate.item)
+                                                == Some(&TerminalState::Open)
+                                        }
+                                        LaneStatus::Done => true,
+                                        LaneStatus::Running | LaneStatus::Preparing => false,
+                                    }
+                            })
                         };
                         let mut checks = Vec::new();
                         let mut startable = Vec::new();
@@ -960,10 +956,14 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                         for candidate in queued {
                             let item = candidate.item;
                             let record = candidate.record;
-                            if !has_room(record) {
+                            let replaces = replaces(record);
+                            if !has_room(replaces) {
                                 continue;
                             }
-                            let competes = eligible(&candidate) && !replaces(record);
+                            let competes = ranking_current
+                                && due(&candidate)
+                                && open_hold(item) == Some(&OpenHold::Unblocked)
+                                && !replaces;
                             let mut verdict = judge(candidate);
                             if matches!(verdict, Ok(lane::LaunchPlace::Worker)) {
                                 let account = recovery_account(ctx, &host, record, time);
@@ -1005,7 +1005,17 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                                 continue;
                             };
                             let record = candidate.record;
-                            if !eligible(&candidate) || !has_room(record) || item.delivery.is_some()
+                            let hold = open_hold(candidate.item);
+                            let resume = record.is_some_and(|r| {
+                                matches!(r.status, LaneStatus::Stopped | LaneStatus::Parked)
+                            });
+                            let replaces = replaces(record);
+                            if !ranking_current
+                                || !due(&candidate)
+                                || !has_room(replaces)
+                                || item.delivery.is_some()
+                                || !(hold == Some(&OpenHold::Unblocked)
+                                    || (hold == Some(&OpenHold::Relation) && resume))
                             {
                                 continue;
                             }
@@ -1038,10 +1048,18 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                                 continue;
                             }
                             match judge(candidate) {
-                                Ok(lane::LaunchPlace::Worker) if !replaces(record) => {
+                                Ok(lane::LaunchPlace::Worker)
+                                    if !replaces && hold == Some(&OpenHold::Unblocked) =>
+                                {
                                     let rank = rank(&item.id);
                                     owed_checks.push((index, rank));
                                     startable.push((rank, item.id.as_str()));
+                                }
+                                Err(Error::LaunchBlocked { blockers, .. }) if resume => {
+                                    *verdict = format!(
+                                        "verdict=launch-blocked blockers={}",
+                                        blockers.join(",").escape_debug()
+                                    );
                                 }
                                 Err(error) if queued_unread(&error) => {
                                     fail(format!(
@@ -1111,6 +1129,9 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         .map(|(item, verdict)| (rank(&item.id), owed_line(item, &verdict)))
         .chain(ranked_queue)
         .collect();
+    if !ranking_current && !ranked_rows.is_empty() {
+        body("launch-order advisory cause=ranking-evidence-not-current".to_owned());
+    }
     // Keep tracker ID order among owed ties and existing selection order among queued ties.
     ranked_rows.sort_by_key(|&(rank, _)| rank);
     for (_, line) in ranked_rows {

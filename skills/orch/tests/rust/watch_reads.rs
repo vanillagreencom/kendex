@@ -4663,14 +4663,22 @@ fn priority_queue_outranks_lower_parked_resume() {
     if !isolated_row("priority_queue_outranks_lower_parked_resume") {
         return;
     }
-    for (queued, parked_priority, cap, due, expected) in [
-        (1, 2, "1", true, "verdict=outranked by=KEN-Q"),
-        (2, 2, "1", true, "verdict=queue"),
-        (2, 3, "1", true, "verdict=outranked by=KEN-Q"),
-        (2, 3, "2", true, "verdict=queue"),
-        (1, 2, "1", false, "verdict=queue"),
-        (3, 1, "1", false, "verdict=queue"),
-        (3, 1, "1", true, "verdict=queue"),
+    for (queued, parked_priority, cap, due, parent_held, expected) in [
+        (1, 2, "1", true, false, "verdict=outranked by=KEN-Q"),
+        (2, 2, "1", true, false, "verdict=queue"),
+        (2, 3, "1", true, false, "verdict=outranked by=KEN-Q"),
+        (2, 3, "2", true, false, "verdict=queue"),
+        (1, 2, "1", false, false, "verdict=queue"),
+        (3, 1, "1", false, false, "verdict=queue"),
+        (3, 1, "1", true, false, "verdict=queue"),
+        (
+            3,
+            1,
+            "1",
+            true,
+            true,
+            "verdict=launch-blocked blockers=KEN-B",
+        ),
     ] {
         let mut world = parked_merge_world();
         world.linear("teams get", json!({"body": {"key": "KEN"}}));
@@ -4686,22 +4694,29 @@ fn priority_queue_outranks_lower_parked_resume() {
         world.write_fleet(
             &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [parked]}),
         );
-        let lines = priority_heartbeat(
-            &mut world,
-            &[
-                item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
-                item(
-                    "KEN-8",
-                    SINCE,
-                    "In Progress",
-                    "started",
-                    json!(parked_priority),
-                    &[],
-                ),
-            ],
-            cap,
-            false,
-        );
+        let mut items = vec![
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
+            item(
+                "KEN-8",
+                SINCE,
+                "In Progress",
+                "started",
+                json!(parked_priority),
+                &[],
+            ),
+        ];
+        if parent_held {
+            items[1]["parent_id"] = json!("KEN-P");
+            items.push(item(
+                "KEN-P",
+                SINCE,
+                "Todo",
+                "unstarted",
+                Value::Null,
+                &["KEN-B"],
+            ));
+        }
+        let lines = priority_heartbeat(&mut world, &items, cap, false);
         assert_eq!(
             lines
                 .iter()
@@ -4710,7 +4725,7 @@ fn priority_queue_outranks_lower_parked_resume() {
             usize::from(due),
             "{lines:?}"
         );
-        let queue_verdict = if due && parked_priority < queued {
+        let queue_verdict = if due && !parent_held && parked_priority < queued {
             "outranked by=KEN-8"
         } else {
             "ready"
@@ -4751,13 +4766,33 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         ("blocker", Some(2), Some(3), "1", "ready"),
         ("stopped", Some(2), Some(3), "1", "outranked by=KEN-9"),
         ("reserved", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox queued", Some(2), Some(3), "1", "no room"),
+        ("stopped with own hold", Some(2), Some(3), "1", "ready"),
+        ("stopped with held parent", Some(2), Some(3), "1", "ready"),
+        ("queued with held parent", Some(2), Some(3), "1", "ready"),
+        ("stopped with unread parent", Some(2), Some(3), "1", "ready"),
         ("walled", Some(2), Some(3), "1", "ready"),
         ("running", Some(2), Some(3), "2", "ready"),
     ] {
         let mut world = queued_world();
         let running = (case == "running").then(Owned::sleep);
+        let queued_resume = matches!(case, "queued with held parent" | "standing sandbox queued");
+        let launch_queue = if queued_resume {
+            json!(["KEN-Q", "KEN-9"])
+        } else {
+            json!(["KEN-Q"])
+        };
         let lanes = match case {
-            "walled" | "stopped" | "reserved" => {
+            "walled"
+            | "stopped"
+            | "reserved"
+            | "standing sandbox owed"
+            | "standing sandbox queued"
+            | "stopped with own hold"
+            | "stopped with held parent"
+            | "queued with held parent"
+            | "stopped with unread parent" => {
                 let mut stopped = queue_lane(&world, "KEN-9", "stopped", None, &["src/b.sh"]);
                 stopped["checkout"] = json!(world.dir.path());
                 if case == "walled" {
@@ -4768,6 +4803,26 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
                 if case == "reserved" {
                     stopped["reservation"] =
                         json!({"reason": "resume", "until": "2099-01-01T00:00:00Z"});
+                }
+                if case.starts_with("standing sandbox") {
+                    let provider = world.dir.path().join("sandbox-provider");
+                    std::fs::write(
+                        &provider,
+                        r#"#!/bin/sh
+case "$1" in
+  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local\n';;
+  list) printf 'owner/repo/KEN-9\tstarted\t1h\tlane-9\n';;
+  accounts) exit 2;;
+  *) exit 1;;
+esac
+"#,
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                    stopped["kind"] = json!("ssh");
+                    stopped["host"] = json!(provider);
+                    stopped["sandbox"] = json!("standing");
                 }
                 vec![stopped]
             }
@@ -4781,9 +4836,13 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
             _ => Vec::new(),
         };
         world.write_fleet(
-            &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": lanes}),
+            &json!({"issue_id": "oversee", "launch_queue": launch_queue, "lanes": lanes}),
         );
-        let blockers: &[&str] = if case == "blocker" { &["KEN-B"] } else { &[] };
+        let blockers: &[&str] = if matches!(case, "blocker" | "stopped with own hold") {
+            &["KEN-B"]
+        } else {
+            &[]
+        };
         let mut owed = item(
             "KEN-9",
             SINCE,
@@ -4796,19 +4855,64 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
             owed["labels"] = json!(["blocked"]);
         }
         owed["owner_ask"] = json!(case == "owner ask");
-        let lines = priority_heartbeat(
-            &mut world,
-            &[
-                item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
-                owed,
-            ],
-            cap,
-            case == "walled",
-        );
-        assert!(
-            lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
-            "{case}: {lines:?}"
-        );
+        let mut items = vec![
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
+            owed,
+        ];
+        if case.ends_with("held parent") || case.ends_with("unread parent") {
+            items[1]["parent_id"] = json!("KEN-P");
+        }
+        if case.ends_with("held parent") {
+            items.push(item(
+                "KEN-P",
+                SINCE,
+                "Todo",
+                "unstarted",
+                Value::Null,
+                &["KEN-B"],
+            ));
+        }
+        let lines = priority_heartbeat(&mut world, &items, cap, case == "walled");
+        if expected == "no room" {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("launch-queue KEN-Q ")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
+                "{lines:?}"
+            );
+        } else {
+            assert!(
+                lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
+                "{case}: {lines:?}"
+            );
+        }
+        if case == "standing sandbox owed" {
+            assert!(
+                lines.contains(
+                    &"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=queue"
+                        .to_owned()
+                ),
+                "{lines:?}"
+            );
+        }
+        if case == "queued with held parent" {
+            assert!(
+                lines.contains(
+                    &"launch-queue KEN-9 verdict=launch-blocked blockers=KEN-B".to_owned()
+                ),
+                "{lines:?}"
+            );
+        }
+        if matches!(case, "stopped with own hold" | "stopped with held parent") {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=launch-blocked blockers=KEN-B".to_owned()), "{lines:?}");
+        }
+        if case == "stopped with unread parent" {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude".to_owned()), "{lines:?}");
+        }
         if case == "walled" {
             assert!(lines.iter().any(|line| line.starts_with("owed KEN-9 state=in-progress priority=2 lane=stopped verdict=dated harness=claude")), "{lines:?}");
         }
@@ -4915,8 +5019,13 @@ fn priority_keeps_ready_work_visible_when_ranking_evidence_is_unread() {
     let observe = |heartbeat: &mut watch::Body<'_>, baseline: &mut Baseline, wall| {
         pass_as(Duty::Heartbeat, heartbeat, baseline, &clock, wall).unwrap()
     };
-    let good = observe(&mut heartbeat, &mut baseline, wall);
-    assert!(rendered(&good).contains(&"launch-queue KEN-Q verdict=outranked by=KEN-U".to_owned()));
+    let good = rendered(&observe(&mut heartbeat, &mut baseline, wall));
+    assert!(good.contains(&"launch-queue KEN-Q verdict=outranked by=KEN-U".to_owned()));
+    assert!(
+        !good
+            .iter()
+            .any(|line| line.starts_with("launch-order advisory "))
+    );
 
     let detail = world.dir.path().join("priority-items.json");
     let bytes = std::fs::read(&detail).unwrap();
@@ -4934,8 +5043,20 @@ fn priority_keeps_ready_work_visible_when_ranking_evidence_is_unread() {
     std::fs::write(&detail, bytes).unwrap();
     world.linear("issues list", json!({"body": "unread"}));
     assert!(pass(&mut tracker, &mut baseline, &clock, wall + 240).is_err());
-    let stale = observe(&mut heartbeat, &mut baseline, wall + 240);
-    assert!(rendered(&stale).contains(&"launch-queue KEN-Q verdict=ready".to_owned()));
+    let stale = rendered(&observe(&mut heartbeat, &mut baseline, wall + 240));
+    let advisory = stale
+        .iter()
+        .position(|line| line == "launch-order advisory cause=ranking-evidence-not-current");
+    let ready = stale
+        .iter()
+        .position(|line| line == "launch-queue KEN-Q verdict=ready");
+    let retained = stale
+        .iter()
+        .position(|line| line.starts_with("owed KEN-U state=todo priority=1 "));
+    assert!(
+        matches!((advisory, retained, ready), (Some(a), Some(u), Some(q)) if a < u && u < q),
+        "{stale:?}"
+    );
 }
 
 fn priority_contexts(

@@ -348,6 +348,19 @@ fn retained_charge(lane: &Lane, ids: &Identities) -> Option<Charge> {
     execution_charge(lane, ids.wake.as_ref(), ChargeReason::Wake)
 }
 
+/// Credit only a known replaceable charge. Unread occupancy is not room,
+/// and a detached wake that still owns execution keeps its place.
+pub(super) fn replaces_ordinary_charge(occupied: &Occupancy, lane: &Lane, host: &Host) -> bool {
+    occupied.charges.iter().any(|charge| {
+        let ChargeSource::Lane { item } = &charge.source;
+        item == &lane.item
+            && matches!(
+                charge.reason,
+                ChargeReason::Reservation | ChargeReason::Sandbox
+            )
+    }) && retained_charge(lane, &read_identities(lane, host)).is_none()
+}
+
 /// The fleet's one spelling, which its launch lock is named by: the state
 /// file's directory resolved physically, else its own spelling with
 /// trailing slashes off, then the file name.
@@ -776,6 +789,19 @@ mod tests {
             Some(ChargeReason::Wake),
             "a live wake is owned execution the relaunch does not replace"
         );
+        for wake in [
+            json!({"pid": 300, "start": "ticks:3"}),
+            json!({"pid": 400, "start": "ticks:4"}),
+        ] {
+            wake_only.extra.insert("wake".into(), wake);
+            wake_only.reservation = Some(Reservation {
+                reason: "resume".into(),
+                until: "2099-01-01T00:00:00Z".into(),
+            });
+            let occupied = occupancy(std::slice::from_ref(&wake_only), &[], None, 0, &host, 1);
+            assert_eq!(occupied.occupancy, 1);
+            assert!(!replaces_ordinary_charge(&occupied, &wake_only, &host));
+        }
     }
 
     /// A deliberate reservation holds its slot to its term and no longer:
@@ -918,6 +944,11 @@ mod tests {
             assert_eq!(count.charges, expected, "{power:?}");
             assert_eq!(count.occupancy as usize, expected.len(), "{power:?}");
             assert_eq!(calls.get(), 1, "{power:?}");
+            assert_eq!(
+                replaces_ordinary_charge(&count, &lanes[0], &host),
+                power == Ok("started"),
+                "{power:?}"
+            );
         }
     }
 

@@ -1530,16 +1530,17 @@ pub(crate) fn ordinary_occupancy(
     ))
 }
 
-/// An idle relaunch drops its ordinary reservation. A wall handoff needs
-/// its exact replacement request before the locked launch can credit it.
-pub(crate) fn replaces_ordinary_reservation(occupied: &Occupancy, record: Option<&Lane>) -> bool {
+/// A wall handoff needs its exact replacement request before the locked
+/// launch can credit it.
+pub(crate) fn replaces_ordinary_charge(
+    occupied: &Occupancy,
+    record: Option<&Lane>,
+    host: &Host,
+) -> bool {
     record.is_some_and(|lane| {
         matches!(lane.status, LaneStatus::Stopped | LaneStatus::Parked)
             && !lane.extra.contains_key(WALL_TRANSFER)
-            && occupied.charges.iter().any(|charge| {
-                let occupancy::ChargeSource::Lane { item } = &charge.source;
-                item == &lane.item && charge.reason == occupancy::ChargeReason::Reservation
-            })
+            && occupancy::replaces_ordinary_charge(occupied, lane, host)
     })
 }
 
