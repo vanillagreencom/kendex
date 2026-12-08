@@ -159,17 +159,61 @@ fn a_bundle_the_catalog_lacks_is_refused() {
 fn the_jarvis_bundle_installs_the_carrier_beside_its_judge() {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
+    // The must-fail control re-enters with a disposable catalog without
+    // the hook group; it must run the same install and carrier assertions.
+    if let Some(path) = std::env::var_os("JARVIS_TEST_CATALOG") {
+        assert_jarvis_install(Path::new(&path), &home);
+    } else {
+        let catalog = test_util::checkout_root();
+        assert_jarvis_install(&catalog, &home);
+        assert_jarvis_hook_group_control(&catalog, &home);
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn the_jarvis_bundle_is_unchanged_by_ignored_orch_build_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let catalog = home.join("source-catalog");
+    crate::install_ux::guarding::copy_tracked(
+        &test_util::checkout_root(),
+        &catalog,
+        &[".gitignore", "kendex.toml", "skills", "agents", "hooks"],
+    );
+    test_util::git(&catalog, &["init", "--quiet"]);
+    test_util::git(&catalog, &["add", "--", "."]);
+    let target = catalog.join("skills/orch/runtime/target");
+    fs::create_dir_all(target.join("tmp")).unwrap();
+    // Cargo tags the output so the real install can prune it. A raw copy
+    // still reaches scratch links whose destinations have been reaped.
+    fs::write(
+        target.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("missing", target.join("tmp/packages")).unwrap();
+    test_util::git(
+        &catalog,
+        &[
+            "check-ignore",
+            "--quiet",
+            "--",
+            "skills/orch/runtime/target/tmp/packages",
+        ],
+    );
+
+    assert_jarvis_install(&catalog, &home);
+    assert_jarvis_hook_group_control(&catalog, &home);
+}
+
+#[allow(clippy::unwrap_used)]
+fn assert_jarvis_install(catalog: &Path, home: &Path) {
     let project = home.join("dev/jarvis");
     fs::create_dir_all(&project).unwrap();
-    // The override belongs to the test boundary: the must-fail control
-    // removes the hook group from a disposable copy of this real catalog.
-    let catalog = match std::env::var_os("JARVIS_TEST_CATALOG") {
-        Some(path) => kendex_core::source_read::SealedSource::open(Path::new(&path)),
-        None => kendex_core::source_read::SealedSource::open(&crate::test_util::checkout_root()),
-    }
-    .unwrap();
+    let catalog = kendex_core::source_read::SealedSource::open(catalog).unwrap();
     let output = kendex(
-        &home,
+        home,
         &project,
         &[
             "add",
@@ -214,18 +258,13 @@ fn the_jarvis_bundle_installs_the_carrier_beside_its_judge() {
             assert!(path.parent().unwrap().join("lane-mail-check.sh").is_file());
         }
     }
-    if std::env::var_os("JARVIS_TEST_CATALOG").is_none() {
-        assert_jarvis_hook_group_control(catalog.root(), &home);
-    }
 }
 
 /// The control removes the bundle hooks and reruns the actual install row.
 #[allow(clippy::unwrap_used)]
 fn assert_jarvis_hook_group_control(catalog: &Path, home: &Path) {
     let mutant = home.join("mutant-catalog");
-    for directory in ["skills", "agents", "hooks"] {
-        crate::install_ux::guarding::copy_tree(&catalog.join(directory), &mutant.join(directory));
-    }
+    crate::install_ux::guarding::copy_tracked(catalog, &mutant, &["skills", "agents", "hooks"]);
     let mut document: toml::Table = fs::read_to_string(catalog.join("kendex.toml"))
         .unwrap()
         .parse()

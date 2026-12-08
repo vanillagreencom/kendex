@@ -14,43 +14,38 @@
 //! says nothing about the rules. What is asserted is the score and every
 //! finding's rule, severity and file.
 
-use std::path::{Path, PathBuf};
+use std::{fs, path::Path};
 
 use kendex_core::model::ItemKind;
 use kendex_core::quality::{AuditInput, AuditResult, Content, Publisher, Severity, audit, observe};
 
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills")
-}
+use crate::test_util::{checkout_root, git, rooted};
 
-/// Every file under a skill in this repository, read as the audit reads an
-/// installed tree.
-fn shipped(name: &str) -> AuditResult {
-    let mut files = Vec::new();
-    walk(&root().join(name), Path::new(""), &mut files);
-    assert!(!files.is_empty(), "skills/{name} holds no files");
+// The corpus intentionally includes shipped test sources as well as the
+// files an install renders. Read their current bytes, not their index blobs.
+fn shipped(checkout: &Path, name: &str) -> AuditResult {
+    let location = format!("skills/{name}");
+    let listing = git(checkout, &["ls-files", "-z", "--", &location]);
+    let files: Vec<_> = listing
+        .split_terminator('\0')
+        .map(|entry| {
+            let relative = Path::new(entry)
+                .strip_prefix(&location)
+                .unwrap_or_else(|why| panic!("{entry} is not under {location}: {why}"));
+            let path = checkout.join(entry);
+            let bytes = fs::read(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+            (relative.to_path_buf(), bytes)
+        })
+        .collect();
+    assert!(!files.is_empty(), "{location} holds no tracked files");
     audit(AuditInput {
         kind: ItemKind::Skill,
         name: name.to_owned(),
         harness: None,
         publisher: Publisher::Kendex,
-        location: format!("skills/{name}"),
+        location,
         content: observe::tree_content_from_bytes(&files),
     })
-}
-
-#[allow(clippy::unwrap_used)]
-fn walk(dir: &Path, rel: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
-    let entries = std::fs::read_dir(dir).unwrap_or_else(|why| panic!("{}: {why}", dir.display()));
-    for entry in entries {
-        let entry = entry.unwrap();
-        let path = entry.path();
-        let under = rel.join(entry.file_name());
-        match path.is_dir() {
-            true => walk(&path, &under, files),
-            false => files.push((under, std::fs::read(&path).unwrap())),
-        }
-    }
 }
 
 /// What was found, without the line numbers: rule, severity, file.
@@ -81,7 +76,7 @@ fn found_in(findings: &[kendex_core::quality::Finding]) -> Vec<(&str, Severity, 
 /// a verbose reading shows.
 #[test]
 fn commit_guards_scans_clean_and_names_the_switch_only_where_it_names_it() {
-    let result = shipped("commit-guards");
+    let result = shipped(&checkout_root(), "commit-guards");
     assert_eq!(found(&result), vec![], "{:#?}", result.findings);
     assert_eq!(result.safety.score, 100);
     let helper = "skills/commit-guards/scripts/lib/helper-body.sh";
@@ -110,10 +105,11 @@ fn commit_guards_scans_clean_and_names_the_switch_only_where_it_names_it() {
 /// script, each scans clean.
 #[test]
 fn the_guard_hooks_scan_clean() {
+    let hooks = checkout_root().join("hooks");
     for hook in ["block-unsafe-rm.sh", "pre-commit-check.sh"] {
-        let path = root().join("../hooks").join(hook);
-        let script = std::fs::read_to_string(&path)
-            .unwrap_or_else(|why| panic!("{}: {why}", path.display()));
+        let path = hooks.join(hook);
+        let script =
+            fs::read_to_string(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
         let result = audit(AuditInput {
             kind: ItemKind::Hook,
             name: hook.to_owned(),
@@ -143,7 +139,7 @@ fn the_guard_hooks_scan_clean() {
 /// that fails.
 #[test]
 fn orch_reads_its_fixtures_as_mentions() {
-    let result = shipped("orch");
+    let result = shipped(&checkout_root(), "orch");
     let fixtures = [
         "skills/orch/tests/rust/fixtures/stub-bypass-gated/claude",
         "skills/orch/tests/rust/accounts.rs",
@@ -181,6 +177,36 @@ fn orch_reads_its_fixtures_as_mentions() {
     assert_eq!(elsewhere, Vec::<&str>::new(), "{:#?}", result.mentions);
 }
 
+#[test]
+#[allow(clippy::unwrap_used)]
+fn ignored_orch_build_output_does_not_change_the_audit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let checkout = rooted(&tmp);
+    let source = checkout_root();
+    let tracked = "skills/orch/tests/rust/fixtures/stub-bypass-gated/claude";
+    fs::create_dir_all(checkout.join(tracked).parent().unwrap()).unwrap();
+    for file in [".gitignore", tracked] {
+        fs::copy(source.join(file), checkout.join(file)).unwrap();
+    }
+    git(&checkout, &["init", "--quiet"]);
+    git(&checkout, &["add", "--", ".gitignore", tracked]);
+    let clean = shipped(&checkout, "orch");
+    assert!(
+        clean
+            .mentions
+            .iter()
+            .any(|mention| mention.location == tracked)
+    );
+
+    let ignored = "skills/orch/runtime/target/tmp/packages";
+    let link = checkout.join(ignored);
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    // Cargo test scratch can hold links whose destinations have been reaped.
+    std::os::unix::fs::symlink("missing", &link).unwrap();
+    git(&checkout, &["check-ignore", "--quiet", "--", ignored]);
+    assert_eq!(shipped(&checkout, "orch"), clean);
+}
+
 /// The iced-rs keyboard reference spells a Cyrillic letter inside the code
 /// block of its `to_latin` example, the letter the example is about; the
 /// review-gate decline corpus holds a reason written in Russian, the text
@@ -189,8 +215,9 @@ fn orch_reads_its_fixtures_as_mentions() {
 /// running anything, so none is a finding.
 #[test]
 fn a_quoted_letter_a_corpus_and_a_function_named_for_eval_are_not_findings() {
+    let checkout = checkout_root();
     for name in ["iced-rs", "review-gate", "harness-ci"] {
-        let result = shipped(name);
+        let result = shipped(&checkout, name);
         assert_eq!(found(&result), vec![], "{name}: {:#?}", result.findings);
         assert_eq!(result.safety.score, 100, "{name}");
     }

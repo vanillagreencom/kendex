@@ -16,29 +16,24 @@ use super::{World, git, read, said};
 /// catalog where `kendex add` will find it.
 #[allow(clippy::unwrap_used)]
 pub fn offer(world: &World, skill: &str) {
-    let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills")
-        .canonicalize()
-        .unwrap();
-    copy_tree(
-        &source.join(skill),
-        &world.catalog.join("skills").join(skill),
+    copy_tracked(
+        &crate::test_util::checkout_root(),
+        &world.catalog,
+        &[&format!("skills/{skill}")],
     );
 }
 
 #[allow(clippy::unwrap_used)]
-pub(crate) fn copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap().flatten() {
-        let target = to.join(entry.file_name());
-        match entry.file_type().unwrap().is_dir() {
-            true => copy_tree(&entry.path(), &target),
-            false => {
-                fs::copy(entry.path(), &target).unwrap();
-                let mode = fs::metadata(entry.path()).unwrap().permissions();
-                fs::set_permissions(&target, mode).unwrap();
-            }
-        }
+pub(crate) fn copy_tracked(from: &Path, to: &Path, pathspecs: &[&str]) {
+    let mut args = vec!["ls-files", "-z", "--"];
+    args.extend_from_slice(pathspecs);
+    let listing = crate::test_util::git(from, &args);
+    assert!(!listing.is_empty(), "no tracked files for {pathspecs:?}");
+    for path in listing.split_terminator('\0') {
+        let source = from.join(path);
+        let target = to.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(&source, &target).unwrap_or_else(|why| panic!("{}: {why}", source.display()));
     }
 }
 
