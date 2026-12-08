@@ -25,13 +25,14 @@ import os
 import selectors
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from refusals import Refusal, keyed
 from store import parse_at
@@ -49,11 +50,89 @@ LANE_MAIL_CLEANUP_SECONDS = 5
 FIELD_CHOICES = {"box": ("to-overseer", "to-lane"), "kind": ("ask", "notice", "answer", "directive", "resolution", "data"), "answer_source": ("send", "resolve")}
 
 
+class ScratchKeys:
+    """Relay-lifetime membership without a history-sized Python set."""
+
+    def __init__(self):
+        self.db = None
+
+    def _execute(self, sql, *args):
+        try:
+            if self.db is None:
+                self.db = sqlite3.connect("", isolation_level=None)
+                self.db.execute("CREATE TABLE keys (key TEXT PRIMARY KEY) WITHOUT ROWID")
+            return self.db.execute(sql, args)
+        except sqlite3.Error as error:
+            raise Refusal("lane-mail-failed", str(error)) from error
+
+    def __contains__(self, key):
+        return self.db is not None and self._execute("SELECT 1 FROM keys WHERE key = ?", key).fetchone() is not None
+
+    def add(self, key):
+        self._execute("INSERT OR IGNORE INTO keys VALUES (?)", key)
+
+    def discard(self, key):
+        if self.db is not None:
+            self._execute("DELETE FROM keys WHERE key = ?", key)
+
+
+class EventMembers:
+    def __init__(self, matches):
+        self.matches = matches
+
+    def __contains__(self, value):
+        return self.matches(value)
+
+
+class EventView:
+    def __init__(self, mail, rows):
+        self.mail, self.rows = mail, rows
+
+    def __iter__(self):
+        return self._validated(iter(self.rows))
+
+    def find(self, field, value):
+        if not isinstance(value, str):
+            return iter(())
+        rows = (self.rows.find(field, value) if hasattr(self.rows, "find")
+                else (row for row in self.rows if row.get(field) == value))
+        return self._validated(rows)
+
+    def headers(self, field=None, value=None):
+        if hasattr(self.rows, "headers"):
+            return self._validated(self.rows.headers(field, value))
+        return self.find(field, value) if field == "ref" else iter(self)
+
+    def with_body(self, header):
+        if not hasattr(self.rows, "headers"):
+            return header
+        try:
+            return dict(header, text=self.rows.body(header["box"], header["line"]))
+        except sqlite3.Error as error:
+            raise Refusal("lane-mail-failed", str(error)) from error
+
+    def _validated(self, rows):
+        try:
+            yield from self.mail._validated(rows)
+        except sqlite3.Error as error:
+            raise Refusal("lane-mail-failed", str(error)) from error
+
+    def members(self, field, predicate):
+        return EventMembers(lambda key: any(predicate(row) for row in self.find(field, key)))
+
+    def get(self, key, predicate=None):
+        found = None
+        for row in self.find("id", key):
+            if predicate is None or predicate(row):
+                found = row
+        return found
+
+
 class LaneMail:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.script = root / LANE_MAIL
-        self.reported_fields: Set[Tuple[str, str]] = set()
+        self.reported_fields = ScratchKeys()
         self.reader = None
         self.store = None
         self.snapshots: Dict = {}
@@ -114,25 +193,37 @@ class LaneMail:
             self.store = module
             self.reader = reader
 
-    def _read_events(self, receipts: bool = False, strict_receipts: bool = False) -> Tuple[List[Dict], Optional[Tuple[int, Set[str]]]]:
+    def _read_events(self, receipts: bool = False, strict_receipts: bool = False, *,
+                     stream: bool = False, receipt_ids: Optional[Set[str]] = None):
         deadline = time.monotonic() + LANE_MAIL_TIMEOUT_SECONDS
         self._load(deadline)
         try:
             options = {}
+            parameters = inspect.signature(self.reader).parameters if stream or strict_receipts else {}
+            if stream and "stream" in parameters:
+                options["stream"] = True
+                if receipt_ids is not None:
+                    options["receipt_ids"] = receipt_ids
             if strict_receipts:
-                if "strict_receipts" not in inspect.signature(self.reader).parameters:
+                if "strict_receipts" not in parameters:
                     raise Refusal("lane-mail-failed", "reader=read_events capability=strict_receipts unavailable")
                 options["strict_receipts"] = True
             return self.reader(self.box, self.jq_defs, self.snapshots,
                                receipts=receipts, timeout=max(0, deadline - time.monotonic()), **options)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
             raise Refusal("lane-mail-failed", str(error)) from error
 
     def events(self) -> List[Dict]:
         """Validated envelopes from the mailbox store; absent position metadata
         disables Jarvis-read suppression, never delivery of that envelope."""
         rows, _ = self._read_events()
-        envelopes = []
+        return list(self._validated(rows))
+
+    def event_view(self) -> EventView:
+        rows, _ = self._read_events(stream=True)
+        return EventView(self, rows)
+
+    def _validated(self, rows: Iterable[Dict]) -> Iterable[Dict]:
         for envelope in rows:
             # lane-mail writes these fields; optional owner-channel fields
             # are checked here before routing or formatting consumes them.
@@ -179,14 +270,13 @@ class LaneMail:
                 if type(value) is not int or value < 1:
                     self.bad_field(envelope["id"], field)
                     envelope[field] = None
-            envelopes.append(envelope)
-        return envelopes
+            yield envelope
 
     def bad_field(self, env_id: object, field: str) -> None:
         """One keyed system journal diagnostic per envelope field per process.
         Envelope bodies never enter the diagnostic."""
         env_id = env_id if isinstance(env_id, str) and env_id else "unknown"
-        pair = (env_id, field)
+        pair = field + ":" + env_id
         if pair not in self.reported_fields:
             self.reported_fields.add(pair)
             print(keyed("envelope-field", f"{self.root} id={env_id} field={field}"), file=sys.stderr, flush=True)
@@ -236,13 +326,14 @@ class LaneMail:
             return "absent", err.strip()
         raise Refusal("lane-mail-failed", err.strip() or first)
 
-    def read_receipts(self, strict: bool = False) -> Tuple[int, Set[str]]:
+    def read_receipts(self, strict: bool = False, *, ids: Optional[Set[str]] = None) -> Tuple[int, Set[str]]:
         """The mailbox store's read cursor and directives at or below it.
         Directive ids also judge older producers without line metadata.
         A missed cursor has read none unless strict, which refuses it."""
-        _, receipts = self._read_events(receipts=True, strict_receipts=strict)
+        _, receipts = self._read_events(receipts=True, strict_receipts=strict, stream=True, receipt_ids=ids)
         assert receipts is not None, "the mailbox store must return requested receipts"
-        return receipts
+        cursor, read = receipts
+        return cursor, read if ids is None else read & ids
 
     def _position_rule(self, name: str):
         # A mailbox package from before committed positions has neither

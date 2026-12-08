@@ -9,7 +9,9 @@ original logical lines; subsequent appends continue after the logical count.
 import json
 import errno
 import os
-from contextlib import ExitStack
+import selectors
+import sqlite3
+from contextlib import ExitStack, closing
 from pathlib import Path
 import stat
 import sys
@@ -17,6 +19,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+import zlib
 
 
 # The shared class and timestamp definitions come from mailbox-append.sh.
@@ -204,31 +207,86 @@ def receipt_cursor(box, value, seen, absent, count, files=None):
 BOXES = ("to-overseer", "to-lane")
 
 
-# A null terminator separates the private-record index pass from the public
-# row fold. Both passes read the same committed snapshot.
-EVENTS_JQ = r'''
-def decoded: .[2] | (fromjson? // null);
-(first(foreach inputs as $entry ([{}, {}];
-  if $entry == null then .
-  else
-    ($entry | decoded) as $row
-    | if (($row | type) == "object" and ($row | owner_private))
-      then .[$entry[0]][$row.re | tojson] += [$row] else . end
-  end;
-  select($entry == null)))) as $private
-| inputs | select(. != null) as $entry
-| $entry[0] as $box | $entry[1] as $line
-| if ($entry[2] | mailbox_line_invalid) then {damaged: [$box, $line]}
-  else ($entry | decoded) | objects | owner_tracker_fold($private[$box])
-    | . + {box: (if $box == 0 then "to-overseer" else "to-lane" end), line: $line, count: $counts[$box]}
-    | if $box == 1 then . + {mail_class: overseer_mail_class} else . end
-    | {row: ([owner_tracker_snapshot($now)] | first),
-       answer: (if $box == 0 then ([.] | mailbox_answers | keys_unsorted | first) else null end),
-       lane_id: (if $box == 1 and (.id | type) == "string" then .id else null end),
-       directive: (if $box == 1 and mailbox_directive_receipt then {line, id} else null end),
-       release_at: (if .tracker_pending == true then [owner_tracker_release_at | select(. > $now)] | first else null end)}
-  end
+# Keep JQ's deployed predicates authoritative, including what counts as
+# damage. Private records may follow the public row they modify.
+CLASSIFY_EVENTS_JQ = r'''
+inputs as [$box, $line, $raw]
+| ($raw | mailbox_line_invalid) as $damaged
+| (if $damaged then [$box, $line, null, null] else empty end),
+  ($raw | fromjson? | objects
+    | if owner_private then [$box, $line, true, (.re | tojson)]
+      elif $damaged then empty else [$box, $line, false, (.id | tojson)] end)
 '''
+EVENTS_JQ = r'''
+inputs as [$box, $line, $row, $own]
+| $row | owner_tracker_fold({($row.id | tojson): $own})
+| . + {box: (if $box == 0 then "to-overseer" else "to-lane" end), line: $line, count: $counts[$box]}
+| if $box == 1 then . + {mail_class: overseer_mail_class} else . end
+| [$box, $line, ([owner_tracker_snapshot($now)] | first),
+   (if $box == 0 then ([.] | mailbox_answers | keys_unsorted | first) else null end),
+   (if $box == 1 and (.id | type) == "string" then .id else null end),
+   ($box == 1 and mailbox_directive_receipt),
+   (if .tracker_pending == true then [owner_tracker_release_at | select(. > $now)] | first else null end)]
+'''
+
+
+def scratch_db():
+    # The mailbox is the durable store. SQLite's unnamed temporary database
+    # lets a snapshot outlive a poll without keeping its bodies in RAM.
+    db = sqlite3.connect("")
+    try:
+        db.execute("PRAGMA temp_store=FILE")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def unpack_event(header, body):
+    row = json.loads(header)
+    if body is not None:
+        text = zlib.decompress(body)
+        row["text"] = text.decode("utf-8") if isinstance(row["text"], str) else json.loads(text)
+    return row
+
+
+class EventRows:
+    def __init__(self, db):
+        self.db = db
+
+    def __del__(self):
+        self.db.close()
+
+    def __iter__(self):
+        return self.find()
+
+    def find(self, field=None, value=None):
+        column = {None: None, "id": "id", "ref": "ref", "re": "reply"}[field]
+        where = f" AND {column} = ?" if column else ""
+        args = (value,) if column else ()
+        query = """SELECT header, body FROM events LEFT JOIN bodies USING (box, line)
+                   WHERE header IS NOT NULL"""
+        for header, body in self.db.execute(query + where + " ORDER BY events.box, events.line", args):
+            yield unpack_event(header, body)
+
+    def headers(self, field=None, value=None):
+        where, args = {
+            None: ("", ()),
+            "ref": (" AND ref = ?", (value,)),
+            "delivered": (" AND box = 1 AND delivered", ()),
+        }[field]
+        for header, in self.db.execute("SELECT header FROM events WHERE header IS NOT NULL" + where + " ORDER BY box, line", args):
+            yield json.loads(header)
+
+    def body(self, box, line):
+        index = BOXES.index(box)
+        found = self.db.execute("SELECT body FROM bodies WHERE box = ? AND line = ?", (index, line)).fetchone()
+        return zlib.decompress(found[0]).decode("utf-8") if found else ""
+
+
+def text_field(row, field):
+    value = row.get(field) if row is not None else None
+    return value if isinstance(value, str) else None
 
 
 def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
@@ -270,11 +328,15 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
         retry = False
         output = spool() if spool is not None else None
         if output is not None:
-            output.seek(0)
-            output.truncate()
+            output.execute("DELETE FROM source")
         for index, path in enumerate(paths):
             try:
-                with path.open("rb") as stream:
+                stream = path.open("rb")
+            except FileNotFoundError:
+                snapshots.append({"count": 0, "first": ""})
+                continue
+            try:
+                with stream:
                     try:
                         fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
                     except OSError as error:
@@ -282,9 +344,7 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
                             raise
                         retry = True
                         break
-                    snapshots.append(scan_committed(stream, path, index, output))
-            except FileNotFoundError:
-                snapshots.append({"count": 0, "first": ""})
+                    snapshots.append(scan_committed(stream, path, index, (output, deadline)))
             except (OSError, ValueError, KeyError, TypeError):
                 if writer() or before != stamp():
                     retry = True
@@ -293,27 +353,78 @@ def stable_snapshots(box, deadline, cached=lambda stamp: False, spool=None):
         if retry or writer() or before != stamp():
             time.sleep(min(0.1, max(0, deadline - time.monotonic())))
             continue
-        if output is not None:
-            output.write(b"null\n")
         return before, snapshots
 
 
-def scan_committed(stream, path, box_index, output):
+def spool_numbering(path, numbers, deadline):
+    try:
+        metadata = path.open("rb")
+    except FileNotFoundError:
+        return None
+    invalid = f"invalid numbering: {path}"
+    dropped = first = None
+    count = last = 0
+    saw_lines = ended = False
+    # Compaction's one JSON array can name every retained row. Stream its
+    # entries to a spool rather than holding the line map beside the mail.
+    with metadata, tempfile.TemporaryFile(mode="w+", encoding="utf-8") as events:
+        try:
+            subprocess.run(["jq", "-nc", "--stream", "inputs"], stdin=metadata, stdout=events,
+                           stderr=subprocess.PIPE, check=True, timeout=max(0, deadline - time.monotonic()),
+                           env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
+        except subprocess.TimeoutExpired as error:
+            raise StoreRefusal("snapshot-timeout", path) from error
+        except (OSError, subprocess.CalledProcessError) as error:
+            stderr = (getattr(error, "stderr", None) or b"").decode(errors="replace").strip()
+            raise ValueError(f"numbering reader: {path}: {error}" + (f": {stderr}" if stderr else "")) from error
+        events.seek(0)
+        for raw in events:
+            keys, *value = json.loads(raw)
+            if ended or not keys:
+                raise ValueError(invalid)
+            if not value:
+                ended = len(keys) == 1
+                continue
+            key, *tail = keys
+            item = value[0]
+            if key == "dropped" and not tail:
+                dropped = item
+            elif key == "first" and not tail:
+                first = item
+            elif key == "lines":
+                saw_lines = True
+                if not tail and item == [] and count == 0:
+                    continue
+                if tail != [count] or type(item) is not int or item <= last:
+                    raise ValueError(invalid)
+                count += 1
+                last = item
+                numbers.write(f"{item}\n")
+    if (not ended or not saw_lines or type(dropped) is not int or dropped < 0
+            or not valid_first_id(first) or last > count + dropped):
+        raise ValueError(invalid)
+    numbers.seek(0)
+    return first, dropped, count
+
+
+def scan_committed(stream, path, box_index, projection):
+    output, deadline = projection
     record_path = Path(str(path) + ".numbering")
-    record = numbering_record(record_path)
-    first, dropped, lines = ("", 0, []) if record is None else (record["first"], record["dropped"], record["lines"])
-    count = 0
-    for raw in stream:
-        if not raw.endswith(b"\n"):
-            break
-        count += 1
-        if count == 1 and record is None:
-            first = first_envelope_id(raw)
-        if output is not None:
-            number = lines[count - 1] if count <= len(lines) else count + dropped
-            entry = json.dumps((box_index, number, raw.decode(errors="replace").rstrip("\n")))
-            output.write(entry.encode("ascii") + b"\n")
-    if len(lines) > count:
+    with ExitStack() as files:
+        numbers = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="ascii")) if record_path.exists() else None
+        record = spool_numbering(record_path, numbers, deadline) if numbers is not None else None
+        first, dropped, numbered = ("", 0, 0) if record is None else record
+        count = 0
+        for raw in stream:
+            if not raw.endswith(b"\n"):
+                break
+            count += 1
+            if count == 1 and record is None:
+                first = first_envelope_id(raw)
+            if output is not None:
+                number = int(numbers.readline()) if count <= numbered else count + dropped
+                output.execute("INSERT INTO source VALUES (?, ?, ?)", (box_index, number, zlib.compress(raw, 1)))
+    if numbered > count:
         raise ValueError(f"invalid numbering: {record_path}")
     return {"count": count + dropped, "first": first}
 
@@ -347,7 +458,8 @@ def passed(position, row, previous):
             and type(line) is int and line <= taken["count"])
 
 
-def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_receipts=False):
+def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_receipts=False,
+                stream=False, receipt_ids=None):
     """Cache numbered snapshots; read cursor changes without launching lane-mail.
 
     strict_receipts lets a paging caller refuse a missed receipt instead of
@@ -372,9 +484,6 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
         release_at = previous.get("release_at")
         if "stamp" in previous and previous["stamp"] == stamp and (release_at is None or time.time() < release_at):
             return True
-        # Do not keep the old projection alive while decoding its replacement.
-        previous.pop("rows", None)
-        previous.pop("stamp", None)
         return False
 
     with ExitStack() as files:
@@ -383,7 +492,12 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
         def spool():
             nonlocal source
             if source is None:
-                source = files.enter_context(tempfile.TemporaryFile())
+                source = files.enter_context(closing(scratch_db()))
+                source.executescript("""
+                    CREATE TABLE source (box, line, raw, PRIMARY KEY(box, line)) WITHOUT ROWID;
+                    CREATE TABLE public (box, line, key, PRIMARY KEY(box, line)) WITHOUT ROWID;
+                    CREATE TABLE private (box, key, line, PRIMARY KEY(box, key, line)) WITHOUT ROWID;
+                """)
             return source
 
         before, snapshots = stable_snapshots(box, deadline, cached, spool)
@@ -393,12 +507,15 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
             previous.update(stamp=before, count=counts[1],
                             firsts={name: snapshot["first"] for name, snapshot in zip(BOXES, snapshots)},
                             **projected)
+    rows = previous["rows"]
+    db = rows.db
     floors = (lambda: read_seen(box), lambda: read_cursor(box)[1])
-    for name, lines, floor in zip(("to-overseer", "to-lane"), previous["damaged"], floors):
-        seen = floor() if lines else 0
-        past = [line for line in lines if line > seen]
-        if past:
-            raise StoreRefusal("envelope-invalid", box / f"{name}.jsonl", line=past[0])
+    for index, (name, floor) in enumerate(zip(BOXES, floors)):
+        if db.execute("SELECT 1 FROM damage WHERE box = ? LIMIT 1", (index,)).fetchone():
+            past = db.execute("SELECT line FROM damage WHERE box = ? AND line > ? ORDER BY line LIMIT 1",
+                              (index, floor())).fetchone()
+            if past:
+                raise StoreRefusal("envelope-invalid", box / f"{name}.jsonl", line=past[0])
     receipt = None
     if receipts:
         value, seen, absent = read_cursor(box)
@@ -407,55 +524,149 @@ def read_events(box, jq_defs, previous, receipts=False, timeout=30, strict_recei
         if strict_receipts and cursor == "missed":
             raise StoreRefusal("receipt-missed", box / "to-lane.cursor")
         count = 0 if cursor == "missed" else int(cursor)
-        read = {row["id"] for row in previous["directives"] if row["line"] <= count}
-        receipt = count, read | previous["answered"]
-    return [dict(row) for row in previous["rows"]], receipt
+        query = """SELECT lane_id FROM events WHERE lane_id IS NOT NULL
+                   AND ((directive AND line <= ?) OR EXISTS (SELECT 1 FROM events AS reply
+                       WHERE reply.answer = events.lane_id))"""
+        if receipt_ids is None:
+            read = {key for key, in db.execute(query, (count,))}
+        else:
+            read = {key for key in receipt_ids if db.execute(query + " AND lane_id = ? LIMIT 1",
+                                                             (count, key)).fetchone()}
+        receipt = count, read
+    return (rows if stream else list(rows)), receipt
+
+
+def projection_lines(args, chunks, deadline):
+    # Drain jq while feeding it: either pipe may fill before jq reads or
+    # writes another envelope. Keep only the unfinished row and bounded I/O.
+    env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          bufsize=0, env=env) as child, selectors.DefaultSelector() as ready:
+        try:
+            for stream, mask in ((child.stdin, selectors.EVENT_WRITE), (child.stdout, selectors.EVENT_READ),
+                                 (child.stderr, selectors.EVENT_READ)):
+                os.set_blocking(stream.fileno(), False)
+                ready.register(stream, mask)
+            pending = memoryview(b"")
+            partial = bytearray()
+            stderr = bytearray()
+            while ready.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(args, 0)
+                for entry, _ in ready.select(remaining):
+                    stream = entry.fileobj
+                    try:
+                        if stream is child.stdin:
+                            if not pending:
+                                pending = memoryview(next(chunks, b""))
+                            if pending:
+                                pending = pending[os.write(entry.fd, pending[:65536]):]
+                                continue
+                        else:
+                            data = os.read(entry.fd, 65536)
+                            if data:
+                                if stream is child.stderr:
+                                    stderr.extend(data[:max(0, 4096 - len(stderr))])
+                                else:
+                                    lines = data.split(b"\n")
+                                    partial.extend(lines[0])
+                                    if len(lines) > 1:
+                                        yield bytes(partial)
+                                        yield from lines[1:-1]
+                                        partial = bytearray(lines[-1])
+                                continue
+                    except BlockingIOError:
+                        continue
+                    except BrokenPipeError:
+                        pass
+                    ready.unregister(stream)
+                    stream.close()
+            code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if code:
+                raise ValueError(f"event projection: jq exited {code}: {stderr.decode(errors='replace').strip()}")
+            if partial:
+                raise ValueError("event projection: incomplete jq output")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def numbered_input(source):
+    for box, line, compressed in source.execute("SELECT * FROM source ORDER BY box, line"):
+        raw = zlib.decompress(compressed).decode(errors="replace").rstrip("\n")
+        yield json.dumps((box, line, raw), ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def fold_input(source):
+    for box, line, key, raw in source.execute("SELECT box, line, key, raw FROM public JOIN source USING (box, line) ORDER BY box, line"):
+        yield f"[{box},{line},".encode("ascii") + snapshot_row(raw) + b",["
+        sep = b""
+        query = """SELECT raw FROM private JOIN source USING (box, line)
+                   WHERE box = ? AND key = ? ORDER BY line"""
+        for record, in source.execute(query, (box, key)):
+            yield sep + snapshot_row(record)
+            sep = b","
+        yield b"]]\n"
+
+
+def snapshot_row(compressed):
+    return zlib.decompress(compressed).decode(errors="replace").encode("utf-8")
 
 
 def project_events(source, jq_defs, counts, deadline):
-    """Collect projected rows without decoding either mailbox as one string."""
-    # Replay through the same anonymous spool so a killed relay leaves no
-    # named copy of the mailbox. pread leaves the append position alone.
-    size = source.tell()
-    source.flush()
-    offset = 0
-    while offset < size:
-        chunk = os.pread(source.fileno(), min(65536, size - offset), offset)
-        if not chunk:
-            raise OSError("mailbox snapshot ended before its recorded size")
-        source.write(chunk)
-        offset += len(chunk)
-    source.seek(0)
+    """Fold the compressed snapshot without materializing jq's input or output."""
+    now = str(time.time())
 
-    rows, directives, damaged = [], [], [[], []]
-    replies, lane_ids = set(), set()
+    def run(script, chunks):
+        return closing(projection_lines(["jq", "-nc", "--argjson", "now", now, "--argjson", "counts",
+                                         json.dumps(counts), jq_defs + OBJECTS_JQ + script], chunks, deadline))
+
     release_at = None
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
-        subprocess.run(["jq", "-nc", "--argjson", "now", str(time.time()), "--argjson", "counts", json.dumps(counts),
-                        jq_defs + OBJECTS_JQ + EVENTS_JQ], stdin=source, stdout=output, stderr=subprocess.PIPE,
-                       text=True, check=True, timeout=max(0, deadline - time.monotonic()),
-                       env={key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ})
-        source.close()
-        output.seek(0)
-        for raw in output:
-            event = json.loads(raw)
-            if "damaged" in event:
-                box, line = event["damaged"]
-                damaged[box].append(line)
-                continue
-            if event["row"] is not None:
-                rows.append(event["row"])
-            if event["answer"] is not None:
-                replies.add(event["answer"])
-            if event["lane_id"] is not None:
-                lane_ids.add(event["lane_id"])
-            if event["directive"] is not None:
-                directives.append(event["directive"])
-            release = event["release_at"]
-            if release is not None and (release_at is None or release < release_at):
-                release_at = release
-    return {"rows": rows, "answered": replies & lane_ids, "directives": directives,
-            "damaged": damaged, "release_at": release_at}
+    db = scratch_db()
+    try:
+        db.executescript("""
+            CREATE TABLE damage (box, line, PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE TABLE events (box, line, id, ref, reply, header, answer, lane_id, directive, delivered,
+                                 PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE TABLE bodies (box, line, body, PRIMARY KEY(box, line)) WITHOUT ROWID;
+            CREATE INDEX events_id ON events (id);
+            CREATE INDEX events_ref ON events (ref);
+            CREATE INDEX events_reply ON events (reply);
+            CREATE INDEX events_answer ON events (answer);
+            CREATE INDEX events_lane_id ON events (lane_id);
+        """)
+        with run(CLASSIFY_EVENTS_JQ, numbered_input(source)) as output:
+            for raw in output:
+                box, line, private, key = json.loads(raw)
+                if private is None:
+                    db.execute("INSERT INTO damage VALUES (?, ?)", (box, line))
+                elif private:
+                    source.execute("INSERT INTO private VALUES (?, ?, ?)", (box, key, line))
+                else:
+                    source.execute("INSERT INTO public VALUES (?, ?, ?)", (box, line, key))
+        with run(EVENTS_JQ, fold_input(source)) as output:
+            for raw in output:
+                box, line, row, answer, lane_id, directive, release = json.loads(raw)
+                if row is not None and "text" in row:
+                    text = row["text"]
+                    if isinstance(text, str) and text:
+                        db.execute("INSERT INTO bodies VALUES (?, ?, ?)", (box, line, zlib.compress(text.encode(), 1)))
+                        row["text"] = ""
+                    elif not isinstance(text, str):
+                        db.execute("INSERT INTO bodies VALUES (?, ?, ?)", (box, line, zlib.compress(json.dumps(text).encode(), 1)))
+                        row["text"] = None
+                delivered = row is not None and row.get("kind") == "directive" and "delivery_id" in row
+                db.execute("INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (box, line, text_field(row, "id"), text_field(row, "ref"), text_field(row, "re"),
+                            json.dumps(row, ensure_ascii=False) if row is not None else None, answer, lane_id, directive, delivered))
+                if release is not None and (release_at is None or release < release_at):
+                    release_at = release
+        db.commit()
+    except BaseException:
+        db.close()
+        raise
+    return {"rows": EventRows(db), "release_at": release_at}
 
 
 def read_snapshot(fd, path, files=None):

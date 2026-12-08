@@ -121,13 +121,19 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from itertools import chain, islice
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, NoReturn, Optional, Set, Tuple, Union
 
 from api import MARKDOWN_LIMIT, RETRIES, Slack, markdown_checked
-from mailbox import CommandSetupError, LANE_MAIL_TIMEOUT_SECONDS, MAILBOX_READ_FILES, LaneMail, run_bounded
+from mailbox import (
+    CommandSetupError, EventMembers, EventView, LANE_MAIL_TIMEOUT_SECONDS, MAILBOX_READ_FILES,
+    LaneMail, ScratchKeys, run_bounded,
+)
 from markup import Verbatim, continuations, escape, outbound, plain
 from refusals import LockRefusal, Refusal, keyed, notice, print_refusal
 from secret import check as secret_check
@@ -622,6 +628,18 @@ def reader_generation(root: Path) -> int:
     return int(generation)
 
 
+def owner_notice(row: Dict) -> bool:
+    return (row.get("box") == "to-overseer" and row.get("kind") == "notice"
+            and row.get("from") == "overseer" and row.get("to") == "owner")
+
+
+def closes_ask(events: EventView, env_id: str) -> bool:
+    return (any(row.get("box") == "to-lane" and row.get("mail_class") == "close"
+                for row in events.find("re", env_id))
+            or any(row.get("owner_followup") in ("resolution", "replacement")
+                   for row in events.find("ref", env_id)))
+
+
 class RootRelay:
     def __init__(self, path: Path, settings: Settings, presence: Presence, api: Slack, clock: Callable[[], float],
                  bot_user: str = "") -> None:
@@ -642,7 +660,7 @@ class RootRelay:
         self.journal = Journal(path, self.state)
         self.lock = RelayLock(path)
         self.hold_lock = RelayLock(path, JARVIS_LOCK)
-        self.skipped: set = set()
+        self.skipped = ScratchKeys()
         self.last_ok: Optional[float] = None
         self.post_failed: Optional[Refusal] = None
         self.names: Dict[str, str] = {}
@@ -817,14 +835,18 @@ class RootRelay:
         if presence_fresh(touched, self.presence, now):
             if not self.state.held:
                 self.journal.append(t="hold", at=format_at(touched))
-            self.post_events([routed for routed in self.routes(self.mail.events())
-                              if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution")])
+            events = self.mail.event_view()
+            routes = (routed for routed in self.routes(events)
+                      if routed[1] in ("reply", "confirm", "presentation", "presentation-skipped", "owner-followup", "resolution"))
+            with self.route_snapshot(events, routes) as replay:
+                self.post_events(replay())
         else:
-            events = self.mail.events()
+            events = self.mail.event_view()
             if self.state.held:
                 self.resume(events)
             else:
-                self.post_events(self.routes(events))
+                with self.route_snapshot(events, self.routes(events)) as replay:
+                    self.post_events(replay())
             self.post_owner_unread(events)
 
     def prepare_hold(self) -> None:
@@ -1163,22 +1185,27 @@ class RootRelay:
                 self.journal.append(t="mark", ts=ts, name=READ)
 
     def read_membership(self, strict: bool = False, references: Iterable[Dict] = ()) -> Set[str]:
-        cursor, read = self.mail.read_receipts(strict=True) if strict else self.mail.read_receipts()
+        references = tuple(references)
+        ids = ({e["id"] for e in references} if strict else
+               {self.state.delivered[ts] for ts, name in self.state.marks.items()
+                if name == SEEN and ts in self.state.delivered})
+        cursor, read = self.mail.read_receipts(strict=strict, ids=ids)
+        events = self.mail.event_view()
+        retained = (row for key in ids for row in events.find("id", key))
         # Compaction can remove a read original while its unread batch remains.
         # Its snapshot's logical position still belongs to this read cursor.
-        return read | {e["id"] for e in [*self.mail.events(), *references]
+        return read | {e["id"] for e in chain(retained, references)
                        if e["box"] == "to-lane" and e["line"] is not None and e["line"] <= cursor}
 
-    def post_owner_unread(self, events: List[Dict]) -> None:
+    def post_owner_unread(self, events: EventView) -> None:
         """Consume Jarvis's delivered deadline decision; receipts only veto it.
         The mailbox remains the retained candidate store, including on refusal.
         """
-        originals = {e["id"]: e for e in events if e.get("box") == "to-lane"
-                     and e.get("mail_class") in ("owner-note", "resolution")}
-        for batch in events:
+        for batch in events.headers("delivered"):
             if (batch.get("box") != "to-lane" or batch.get("kind") != "directive"
                     or not re.fullmatch(r"jarvis-[0-9a-f]{64}", batch.get("delivery_id", ""))):
                 continue
+            batch = events.with_body(batch)
             # watch.py::line_value defines the producer's token encoding. Match
             # the serialized bound root without decoding literal escapes. Only
             # a page batch needs this metadata; idle and reaction reads do not.
@@ -1192,7 +1219,8 @@ class RootRelay:
                 if fields is None or fields[3] != root:
                     notice("owner-unread-unadmitted", f"batch={batch['id']} reason=event-binding")
                     continue
-                original = originals.get(fields[1])
+                original = events.get(fields[1], lambda e: e.get("box") == "to-lane"
+                                      and e.get("mail_class") in ("owner-note", "resolution"))
                 if original is None or original["at"] != fields[2]:
                     notice("owner-unread-unadmitted", f"batch={batch['id']} reason=original-missing")
                     continue
@@ -1281,7 +1309,7 @@ class RootRelay:
         self.replaced_session_file = ""
         return touched
 
-    def jarvis_session_read(self, events: List[Dict]) -> Optional[int]:
+    def jarvis_session_read(self, events: EventView) -> Optional[int]:
         """The Jarvis session's seen line count, clamped to this mailbox snapshot;
         None when absent, unreadable or not a bare nonnegative integer."""
         assert self.mail.box is not None, "mailbox events must resolve the mailbox before its read marker"
@@ -1293,33 +1321,55 @@ class RootRelay:
             count = int(text)
         except (OSError, UnicodeError, ValueError):
             return None
-        counts = [e["count"] for e in events if e["box"] == "to-overseer"]
-        if None in counts:
-            return None
-        lines = max(counts, default=0)
+        all_counts = (e["count"] for e in events.headers() if e["box"] == "to-overseer")
+        lines = 0
+        while counts := list(islice(all_counts, 128)):
+            if None in counts:
+                return None
+            lines = max(lines, max(counts))
         return min(count, lines)
 
-    def resume(self, events: List[Dict]) -> None:
+    @contextmanager
+    def route_snapshot(self, events: EventView, routes):
+        # Freeze routing before Slack posts or journal writes change thread
+        # state. Presentation predecessors still resolve against this same view.
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as spool:
+            for envelope, route, record in routes:
+                if route in ("skip", "seen"):
+                    envelope = {"id": envelope["id"]}
+                spool.write(json.dumps((envelope, route, None if route == "presentation" else record)) + "\n")
+
+            def replay():
+                spool.seek(0)
+                for raw in spool:
+                    envelope, route, record = json.loads(raw)
+                    yield envelope, route, events if route == "presentation" else record
+
+            yield replay
+
+    def resume(self, events: EventView | List[Dict]) -> None:
         """End a hold, post unread notices and asks, then journal the seen
         count, skipped notice and ask ids and asks whose posts landed."""
+        if not isinstance(events, EventView):
+            events = EventView(self.mail, events)
         seen = self.jarvis_session_read(events)
-        routed = self.routes(events, seen or 0)
-        skipped = [str(envelope["id"]) for envelope, route, _ in routed if route == "seen"]
-        asks: List[str] = []
-        # Stamp the resume now, not when presence expired: skipped notices
-        # can be newer, and must stay carried until their age bars a post.
-        at = format_at(self.clock())
-        # A dead token can stop before a read notice; suppression is complete
-        # before any post, while asks records only the posts that landed.
-        try:
-            self.post_events(routed, asks)
-        finally:
-            self.journal.append(
-                t="resume", from_at=self.state.hold_at, at=at,
-                seen=seen if seen is not None else "none", skipped=skipped, asks=asks
-            )
+        with self.route_snapshot(events, self.routes(events, seen or 0)) as replay:
+            skipped = [str(envelope["id"]) for envelope, route, _ in replay() if route == "seen"]
+            asks: List[str] = []
+            # Stamp the resume now, not when presence expired: skipped notices
+            # can be newer, and must stay carried until their age bars a post.
+            at = format_at(self.clock())
+            # A dead token can stop before a read notice; suppression is complete
+            # before any post, while asks records only the posts that landed.
+            try:
+                self.post_events(replay(), asks)
+            finally:
+                self.journal.append(
+                    t="resume", from_at=self.state.hold_at, at=at,
+                    seen=seen if seen is not None else "none", skipped=skipped, asks=asks
+                )
 
-    def routes(self, events: List[Dict], seen: int = 0) -> List[Tuple[Dict, str, Dict]]:
+    def routes(self, events: EventView | List[Dict], seen: int = 0) -> Iterable[Tuple[Dict, str, Dict | EventView]]:
         """Each envelope not yet carried and what it takes: `ask`, `notice`, `reply`,
         `answer`, `resolution`, `seen` for an ask or notice the Jarvis session read on resume,
         `confirm` for a recorded presentation thread,
@@ -1327,51 +1377,40 @@ class RootRelay:
         `overdue` for a posted reserved ask open past its deadline, or `skip`
         for another that never posts; answers carry their ask's record, and a
         reply to a forwarded directive carries that directive with its `citation`."""
-        closures = {str(e["id"]): e for e in events
-                    if e.get("box") == "to-lane" and e.get("mail_class") == "close"}
-        closed = {e.get("re") for e in closures.values()}
-        closed.update(e.get("ref") for e in events if e.get("owner_followup") in ("resolution", "replacement"))
-        # An owner answer leaves its ask open until the overseer closes it,
-        # but the owner is no longer the one it waits on.
-        answered = {e.get("re") for e in events
-                    if e.get("box") == "to-lane" and e.get("mail_class") == "resolution"}
-        # handle writes channel:ts on Slack answers; lane-mail tags each
-        # answer's producing verb. Only resolve notes lose their outbound
-        # post after a Slack answer, never independent send revisions.
-        slack_answered = {e.get("re") for e in events
-                          if e.get("box") == "to-lane" and e.get("kind") == "answer"
-                          and str(e.get("delivery_id", "")).startswith(self.channel + ":")}
-        by_id = {str(e["id"]): e for e in events}
+        if not isinstance(events, EventView):
+            events = EventView(self.mail, events)
         horizon = self.settings.horizon(self.clock())
         state = self.state
-        owner_notices = {str(e["id"]): e for e in events
-                         if e.get("box") == "to-overseer" and e.get("kind") == "notice"
-                         and e.get("from") == "overseer" and e.get("to") == "owner"}
-        closed.update(e["ref"] for e in owner_notices.values() if e.get("ref")
-                      and (e.get("presentation") or {}).get("route"))
-        # An unread follow-up keeps its parent eligible even if an earlier
-        # hold already carried that parent as read by the Jarvis session.
-        notice_parents = {e["ref"] for env_id, e in owner_notices.items()
-                          if e.get("ref") in owner_notices and env_id not in state.carried
-                          and env_id not in self.skipped and (e["line"] is None or e["line"] > seen)
-                          and at_epoch(str(e["at"])) >= horizon
-                          and not self.started_before(e)}
         pending_files = set(state.pending_files.values())
 
-        routed = []
-        for envelope in events:
+        # Only resolve notes lose their outbound post after a Slack answer,
+        # never independent send revisions.
+        slack_answered = events.members("re", lambda row: row.get("box") == "to-lane"
+                                        and row.get("kind") == "answer"
+                                        and str(row.get("delivery_id", "")).startswith(self.channel + ":"))
+        answered = events.members("re", lambda row: row.get("box") == "to-lane"
+                                  and row.get("mail_class") == "resolution")
+        replacements = events.members("ref", lambda row: owner_notice(row) and (row.get("presentation") or {}).get("route"))
+        closed = EventMembers(lambda key: closes_ask(events, key) or key in replacements)
+
+        def unread_child(env_id):
+            return any(owner_notice(row) and row["id"] not in state.carried and row["id"] not in self.skipped
+                       and (row["line"] is None or row["line"] > seen)
+                       and at_epoch(str(row["at"])) >= horizon and not self.started_before(row)
+                       for row in events.headers("ref", env_id))
+        for envelope in events.headers():
             env_id = str(envelope["id"])
             presentation = envelope.get("presentation") or {}
             presenting = envelope.get("kind") == "notice" and "route" in presentation
             thread = state.threads.get(state.by_envelope.get(env_id, ""))
             post = thread.presentations.get(env_id, thread) if thread is not None else None
-            legacy_ask = (envelope.get("kind") == "ask" and env_id not in closed
-                          and not presentation and thread is not None and thread.kind == "ask")
+            legacy_ask = (envelope.get("kind") == "ask" and not presentation
+                          and thread is not None and thread.kind == "ask" and env_id not in closed)
             if (thread is not None and not thread.missing
                     and (presentation.get("thread_ts") != post.ts or not post.permalink)
                     and (presenting or presentation.get("presenter") == self.presenter
                          or legacy_ask and self.mail.retains_presentations())):
-                routed.append((envelope, "confirm", {}))
+                yield events.with_body(envelope), "confirm", {}
             if presenting:
                 # New notices were admitted by the delegate's retention check.
                 # An old notice can recover its confirmed binding above.
@@ -1383,23 +1422,23 @@ class RootRelay:
                         if (state.seeded and (isinstance(state.start, ClockFloor) or envelope["line"] is not None)
                                 and not self.started_before(envelope) and env_id not in state.progress
                                 and not presentation.get("thread_ts") and not presentation.get("thread")):
-                            routed.append((envelope, "presentation-skipped", {}))
+                            yield events.with_body(envelope), "presentation-skipped", {}
                     elif at_epoch(str(envelope["at"])) >= horizon:
-                        routed.append((envelope, "presentation", owner_notices))
+                        yield events.with_body(envelope), "presentation", events
                 continue
             if (envelope.get("owner_followup") in ("resolution", "replacement") and env_id not in state.resolutions
                     and state.post_thread(str(envelope.get("ref"))) is not None):
-                routed.append((dict(envelope, re=envelope["ref"]), "resolution", {}))
-            if envelope.get("kind") == "ask" and env_id not in closed and post is not None:
+                yield dict(events.with_body(envelope), re=envelope["ref"]), "resolution", {}
+            if envelope.get("kind") == "ask" and post is not None and env_id not in closed:
                 link = projected_ask_link(envelope)
                 link_id = ask_issue_id(env_id)
                 if link and link_id not in state.carried:
                     followup = dict(envelope, id=link_id, ref=env_id, text=link, owner_followup="issue")
-                    routed.append((followup, "owner-followup", {"question": envelope}))
-            if env_id in closures:
+                    yield followup, "owner-followup", {"question": events.with_body(envelope)}
+            if envelope.get("box") == "to-lane" and envelope.get("mail_class") == "close":
                 thread_ts = state.by_envelope.get(str(envelope.get("re", "")))
                 if thread_ts in state.threads and env_id not in state.resolutions:
-                    routed.append((envelope, "resolution", {}))
+                    yield events.with_body(envelope), "resolution", {}
                 if envelope["kind"] == "resolution":
                     continue
             # The original post must be confirmed before a reminder can post.
@@ -1407,10 +1446,12 @@ class RootRelay:
                     and env_id in state.by_envelope
                     and env_id not in answered and overdue_id(env_id) not in state.carried
                     and at_epoch(str(envelope["deadline"])) <= self.clock()):
-                routed.append((envelope, "overdue", {}))
-            parent_needed = (env_id in notice_parents and env_id not in state.by_envelope
+                yield events.with_body(envelope), "overdue", {}
+            # An unread follow-up keeps its parent eligible even if an earlier
+            # hold already carried that parent as read by the Jarvis session.
+            parent_needed = (owner_notice(envelope) and env_id not in state.by_envelope
                              and env_id not in state.unknown and env_id not in state.refused
-                             and env_id not in pending_files)
+                             and env_id not in pending_files and unread_child(env_id))
             if (env_id in self.skipped or env_id in state.carried) and not parent_needed:
                 continue
             at = at_epoch(str(envelope["at"]))
@@ -1418,7 +1459,7 @@ class RootRelay:
             kind = envelope.get("kind")
             owner = box == "to-overseer" and envelope.get("to") == "owner"
             ref = envelope.get("ref")
-            reference = by_id.get(ref, {})
+            reference = (events.get(ref) or {}) if owner and kind == "notice" and ref else {}
             # A notice whose ref is a directive the owner typed in Slack:
             # send_directive writes a message's thread pointer and channel:ts,
             # `report` a /report's COMMAND_KEY. It is a reply, posted while
@@ -1434,14 +1475,15 @@ class RootRelay:
                 recorded = reference.get("presentation") or {}
                 if (envelope["owner_followup"] == "issue" and recorded.get("route")
                         and ref in state.by_envelope and at >= horizon):
-                    routed.append((envelope, "owner-followup", {"question": self.presentation_question(reference)}))
+                    yield events.with_body(envelope), "owner-followup", {"question": self.presentation_question(reference)}
                 elif reference.get("kind") != "ask" or not recorded.get("presenter", "").startswith("jarvis-"):
                     if self.state.post_thread(str(ref)) is not None and at >= horizon:
-                        routed.append((envelope, "owner-followup", {}))
+                        yield events.with_body(envelope), "owner-followup", {}
                 continue
             delivery_id = str(reference.get("delivery_id", ""))
             citation = forwarded(reference) if owner and kind == "notice" else None
-            notice_parent = ref in owner_notices or envelope.get("re_owner_notice") is True
+            previous_notice = events.get(ref, owner_notice) if owner and kind == "notice" and ref else None
+            notice_parent = previous_notice is not None or envelope.get("re_owner_notice") is True
             reply = owner and kind == "notice" and bool(
                 citation is not None or reference.get("thread_ts") or delivery_id.startswith(COMMAND_KEY)
                 or re.fullmatch(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+", delivery_id))
@@ -1469,18 +1511,17 @@ class RootRelay:
             else:
                 route = "skip"
             if route == "answer":
-                record = by_id.get(str(envelope.get("re", "")), {})
+                record = events.get(envelope.get("re")) or {}
             elif route == "reply" and citation is not None:
                 record = dict(reference, citation=citation)
             elif route == "notice" and notice_parent:
-                record = {"notice_parent": owner_notices.get(ref)}
+                record = {"notice_parent": previous_notice}
             else:
                 record = {}
-            routed.append((envelope, route, record))
-        return routed
+            yield envelope if route in ("skip", "seen") else events.with_body(envelope), route, record
 
     def post_events(
-        self, routed: List[Tuple[Dict, str, Dict]], landed: Optional[List[str]] = None
+        self, routed: Iterable[Tuple[Dict, str, Dict | EventView]], landed: Optional[List[str]] = None
     ) -> None:
         """Posts what `routes` gives each envelope; `landed`, when given,
         collects the ids of the asks whose post landed."""
@@ -1687,9 +1728,7 @@ class RootRelay:
     def recover_confirmed_presentations(self, thread_ts: Optional[str] = None) -> None:
         # The originating mailbox keeps a confirmed binding even when the
         # relay has lost its journal. A refused read leaves the reply due.
-        events = self.mail.events()
-        closed = {e.get("re") for e in events if e["box"] == "to-lane" and e.get("mail_class") == "close"}
-        closed.update(e.get("ref") for e in events if e.get("owner_followup") in ("resolution", "replacement"))
+        events = self.mail.event_view()
         for envelope in events:
             if envelope["box"] != "to-overseer" or envelope.get("to") != "owner":
                 continue
@@ -1707,20 +1746,21 @@ class RootRelay:
             thread = self.state.threads.get(root)
             if root != ts:
                 if thread is None or envelope["id"] not in thread.presentations:
-                    state = "resolved" if envelope["id"] in closed else "open"
+                    state = "resolved" if closes_ask(events, envelope["id"]) else "open"
                     self._out(envelope, "notice", state, thread=root, message_ts=ts)
                 continue
             if thread is None or thread.kind == "parent":
                 env_id = envelope["id"]
                 reminder = overdue_id(env_id)
-                if (envelope.get("reserved") is True and env_id not in closed
+                closed = closes_ask(events, env_id)
+                if (envelope.get("reserved") is True and not closed
                         and reminder not in self.state.carried and at_epoch(str(envelope["deadline"])) <= self.clock()):
                     # The lost journal may have recorded a reminder. Refuse
                     # its resend before this binding makes it eligible.
                     self._out(dict(envelope, id=reminder), "overdue", "refused", reason=OVERDUE_HISTORY_UNKNOWN)
                 # Link publication still requires a Slack permalink read.
                 kind = "presentation" if delegated else "ask"
-                self.bind_presentation(envelope, {"ts": ts}, kind, closed=env_id in closed)
+                self.bind_presentation(envelope, {"ts": ts}, kind, closed=closed)
 
     def bind_presentation(self, envelope: Dict, message: Dict, kind: str, retained: bool = True,
                           *, closed: bool = False) -> None:
@@ -1911,14 +1951,14 @@ class RootRelay:
             return
         self._out(followup, "notice", "resolved", thread=thread.ts)
 
-    def predecessor_thread(self, predecessor: str, notices: Dict[str, Dict]) -> Optional[str]:
-        seen = set()
+    def predecessor_thread(self, predecessor: str, notices: EventView) -> Optional[str]:
+        seen = ScratchKeys()
         while predecessor and predecessor not in seen:
             seen.add(predecessor)
             thread = self.state.post_thread(predecessor)
             if thread:
                 return thread
-            previous = notices.get(predecessor)
+            previous = notices.get(predecessor, owner_notice)
             if previous is None:
                 return None
             if predecessor in self.state.unknown:
@@ -1943,7 +1983,7 @@ class RootRelay:
     def presentation_question(self, envelope: Dict) -> Dict:
         return dict(envelope["presentation"]["question"], id=envelope["id"], at=envelope["at"])
 
-    def post_presentation(self, envelope: Dict, notices: Dict[str, Dict]) -> None:
+    def post_presentation(self, envelope: Dict, notices: EventView) -> None:
         question = self.presentation_question(envelope)
         header = self.ask_header(question)
         pieces = self.ask_pieces(question, header)
