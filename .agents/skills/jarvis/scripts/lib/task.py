@@ -119,14 +119,14 @@ class Task(Session):
         with self.path.open() as stream:
             record = json.load(stream)
         if record["home"] != self.home or record["id"] != self.path.stem:
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", cause="task-record-names-another-task")
         if record["v"] == 2:
             self.worker_binding(record)
             if inspect_worker and record["completion"] is None:
                 self.observe_worker(record)
             return record
         if record["v"] != 1 or "worker" in record:
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", cause="task-record-version-unknown")
         if record["completion"] is None and record["terminal"]:
             try:
                 ended = self.ended(self.inspected(), require_read=require_terminal)
@@ -321,33 +321,21 @@ class Task(Session):
                     intent_file = scratch / "intent.json"
                     intent_file.write_text(json.dumps(intent))
                     self.launched.parent.mkdir(mode=0o700, exist_ok=True)
-                    seat = controller["herdr"]
-                    # A task opens beside the controller: a window of its tmux
-                    # session, or a terminal on its Herdr core.
-                    where = [] if seat else ["--socket", terminal["server"], "--session", SESSION_NAME]
+                    # A task opens beside the controller, on its host.
+                    where, host = controller["seat"].task_place(terminal)
                     opened, code, refusal, errors = self.runtime(
                         "launch", "--intent", intent_file, "--record", self.launched, *where,
-                        "--window-name", args.name, host=seat)
+                        "--window-name", args.name, host=host)
                     if refusal == "hc-program-exited":
                         # A Herdr launch reads the harness that ended before
                         # it drew as its own refusal; a tmux one reads it below.
                         raise Refusal("native-exited", errors.strip())
                     if code:
                         raise Refusal("launch-refused", errors.strip())
-                    pane = opened["pane"]
-                    if seat:
-                        # Herdr has no session or window: the core stands for
-                        # the server and the address for the rest.
-                        core, address = pane["terminal"]["core"]["id"], pane["terminal"]["address"]
-                        record["terminal"] = {"host": "herdr", "server": core, "session": address,
-                                              "window": address, "pane": address}
-                        self.write(record)
-                        if core != seat.core:
-                            raise Refusal("launch-refused", "core-mismatch core=" + core)
-                    else:
-                        record["terminal"] = {"server": terminal["server"], "session": pane["session"],
-                                              "window": pane["window"], "pane": pane["id"]}
-                        self.write(record)
+                    record["terminal"] = controller["seat"].task_terminal(terminal, opened["pane"])
+                    self.write(record)
+                    if record["terminal"]["server"] != terminal["server"]:
+                        raise Refusal("launch-refused", "server-mismatch server=" + record["terminal"]["server"])
                     # A started harness can still stop on a first-run, trust
                     # or selection dialog, or a sign-in or usage wall, or end
                     # before it draws. A reading that failed decides nothing

@@ -1064,7 +1064,7 @@ print(json.dumps(session.terminal(status)))
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout),
-                         {"server": socket, "session": name, "window": window, "pane": pane})
+                         {"host": "tmux", "server": socket, "session": name, "window": window, "pane": pane})
 
     def test_start_status_stop_and_resume_on_the_controller_record(self):
         # The failure each step stops: a controller opened on the caller's own
@@ -1094,9 +1094,12 @@ print(json.dumps(session.terminal(status)))
                          (False, launched[0]["id"], first["terminal"]["pane"]))
         self.assertEqual((launched[0]["cwd"], launched[0]["account"]), (str(self.home), str(self.account)))
         # Jarvis acts on the owner's desktop: its session keeps the live
-        # display. hc 0.1.23's core clears WAYLAND_DISPLAY from every terminal
-        # it opens, so a Herdr controller keeps the X display alone.
-        self.assertEqual(launched[0]["display"], [None if self.HOST_SETTINGS else "fixture-wayland", ":fixture"])
+        # display. On Herdr only DISPLAY is held: WAYLAND_DISPLAY in a Herdr
+        # controller's terminal is the open Herdr display Proposal's.
+        if self.HOST_SETTINGS:
+            self.assertEqual(launched[0]["display"][1], ":fixture")
+        else:
+            self.assertEqual(launched[0]["display"], ["fixture-wayland", ":fixture"])
         self.assertIn("--session-id", launched[0]["argv"])
         (prompt,) = self.prompts()
         self.assertIn(START_SECTION_COMMAND, prompt)

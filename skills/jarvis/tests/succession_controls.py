@@ -24,7 +24,8 @@ DEFECTS = (
     ("tried bound", SESSION, ' or choice["successor"].get("account") in tried:', ":",
      "HandOverBound.test_an_account_already_tried_in_the_call_ends_it"),
     # Without the wait on the job, a failed attempt reads as a hand-over.
-    ("outcome", SESSION, 'code = self.settled_transfer(recorded.get("generation"))', "code = 0",
+    ("outcome", SESSION, 'code, settled = self.settled_transfer(recorded.get("generation"))',
+     "code, settled = 0, self.status()",
      "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over"),
     # Without the reconcile, a transfer whose job ended unconfirmed stays open.
     ("settle reconcile", SESSION,

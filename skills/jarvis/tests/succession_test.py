@@ -518,7 +518,8 @@ class SuccessionContract(SessionContract):
                                  self.stderr)
                 if case != "occupied":
                     cause = {"finished": "terminal-finished", "not-pid": "pid-not-harness"}[case]
-                    self.assertIn("jarvis-session: adopt=refused cause=" + cause + " ", self.stderr)
+                    self.assertIn("jarvis-session: start=refused reason=selection-conflict cause=adopt cause=" + cause
+                                  + " ", self.stderr)
                 self.assertEqual([path.read_text() if path.exists() else None for path in (self.fleet, self.record)],
                                  records)
                 if case != "finished":
@@ -594,10 +595,11 @@ class HandOverBound(unittest.TestCase):
         # unconfirmed, as one that reads a Herdr predecessor's kept terminal
         # while its guard recovers it does, or that ends past the call's
         # deadline, answered as handing-over, read with no reconcile, or
-        # ended by one unread status read: the intent stays open and the
-        # hand-over never answers its outcome.
+        # ended by one unread status read after the transfer or after the
+        # settle: the intent stays open, or a published hand-over answers
+        # blocked.
         module = self.session_module()
-        test, seen = self, {"transferred": False, "settled": False, "unreconciled": 0, "unread": 0}
+        test, seen = self, {"transferred": False, "settled": False, "unreconciled": 0, "unread": 0, "answered": False}
 
         class World(module.Session):
             def __init__(self, home):
@@ -622,9 +624,13 @@ class HandOverBound(unittest.TestCase):
                 if seen["transferred"] and not seen["unread"]:
                     seen["unread"] += 1
                     raise module.Refusal("record-unreadable", "agent-runtime controller status: unread")
+                # Any read after the one that showed the settled transfer is unread.
+                if seen["answered"]:
+                    raise module.Refusal("record-unreadable", "agent-runtime controller status: unread after the settle")
                 # agent-runtime leaves the unconfirmed intent open until a reconcile settles it.
                 if seen["transferred"] and reconcile:
                     seen["settled"] = True
+                    seen["answered"] = True
                 if seen["transferred"] and not seen["settled"]:
                     seen["unreconciled"] += 1
                     if seen["unreconciled"] > 3:
@@ -770,7 +776,7 @@ class ProviderStopDecision(unittest.TestCase):
                 ("move, then walk unread", idle, "move-provider", [{}, unread], [long, None],
                  ("failed", "handover-failed", "walk-unread"), False)):
             with self.subTest(row=name):
-                calls = {"decisions": [], "lines": 0, "transfers": []}
+                calls = {"decisions": [], "lines": 0, "transfers": [], "settled": None}
                 unproved = []
 
                 class World(module.Session):
@@ -789,7 +795,8 @@ class ProviderStopDecision(unittest.TestCase):
                         return {"recorded": dict(recorded, unproved=list(unproved)), "open_intents": []}
 
                     def settled_transfer(self, generation):
-                        return 0
+                        # The transfer's job settled as its reply said.
+                        return calls["settled"], self.status()
 
                     def ready_successor(self, *args, recorded=None):
                         calls["decisions"].append([str(arg) for arg in args])
@@ -808,7 +815,9 @@ class ProviderStopDecision(unittest.TestCase):
                             if len(calls["transfers"]) < len(successors):
                                 unproved.append({"account": successors[0]["account"], "at": "1",
                                                  "note": "successor-not-signed-in"})
+                                calls["settled"] = 3
                                 return {}, 3, {}, ""
+                            calls["settled"] = 0
                         return {}, 0, {}, ""
 
                 with tempfile.TemporaryDirectory() as home:

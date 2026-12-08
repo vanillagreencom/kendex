@@ -1699,6 +1699,9 @@ HERDR_TASK_SKIPS = {
         "tmux-only: a person closing a task's window; a guarded Herdr terminal recovers its program",
     "test_an_unconfirmed_close_keeps_the_cleanup_pending": "tmux-only fault: the planted close refusal is tmux's kill-window",
     "test_expired_launch_retains_rollback_ownership": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_regression_controls": "host-neutral, runs on tmux",
+    "test_launch_directory_control": "host-neutral, runs on tmux",
+    "test_browser_profile_control": "host-neutral, runs on tmux",
     "test_a_short_task_is_judged_up_to_the_wall_and_on_its_projected_wall":
         "host-neutral: the account judge's seat read; the row seats the tmux record's harness identity",
 }

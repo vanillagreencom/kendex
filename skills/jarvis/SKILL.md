@@ -29,6 +29,9 @@ dependencies:
     - command: tmux
       purpose: Keep the continuing session in a terminal
       optional: true
+    - command: hc
+      purpose: Optional Herdr host for the continuing session
+      optional: true
     - command: git
       purpose: Protect private credential files and read committed document reports
     - command: find
