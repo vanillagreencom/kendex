@@ -3805,7 +3805,7 @@ approved_triage_read() {
 
 approved_triage_record() {
     local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7"
-    local patch reply comment_id checked marker
+    local patch reply comment_id checked marker cause
     patch=$(jq -ce --arg at "$stamp" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
@@ -3824,13 +3824,21 @@ approved_triage_record() {
     marker=$(jq -r '.marker' <<<"$approval") || return 1
     reply=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$issue" \
         --body "## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}") || return 1
-    comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(length > 0)' <<<"$reply") || return 1
-    checked=$(approved_triage_progress "$issue" "$approval") || return 1
-    jq -e --arg id "$comment_id" --argjson patch "$patch" '
+    comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(test("\\S"))' <<<"$reply") || return 1
+    if ! checked=$(approved_triage_progress "$issue" "$approval"); then
+        cause=readback-unread
+    elif jq -e --arg id "$comment_id" --argjson patch "$patch" '
         .records[$id] == $patch and (.boxes as $boxes |
           all($patch.boxes | to_entries[]; $boxes[.key].action == .value.action))
         and ($patch.merged_at == "" or .merged_at == $patch.merged_at)
-    ' <<<"$checked" >/dev/null
+    ' <<<"$checked" >/dev/null; then
+        return 0
+    else
+        cause=readback-unmatched
+    fi
+    jq -cn --arg issue "$issue" --arg id "$comment_id" --arg cause "$cause" \
+        '{error: "approved-triage-proof-committed", issue: $issue, comment_id: $id, cause: $cause}' >&2
+    return 1
 }
 
 # Complete an issue from its checklist and recorded evidence.
