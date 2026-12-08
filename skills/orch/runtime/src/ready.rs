@@ -26,8 +26,9 @@ use std::path::{Path, PathBuf};
 use agent_runtime::confine::{Answer, Host, WRAPPER, answer};
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
-use agent_runtime::settings::LaunchHost;
+use agent_runtime::reading::Reading;
 
+use crate::effects::WatchController;
 use crate::error::{Error, Result};
 use crate::settings::{ORCH_SETUP, Settings};
 
@@ -175,9 +176,11 @@ enum Need {
     Confined,
     /// The missing keys for an opted-in owner-ask projection.
     OwnerAsks,
-    /// The Herdr core this computer's `hc` reaches, at a version
-    /// agent-runtime speaks to.
-    Engine,
+    /// The Herdr core the watch's controller is on, at a version
+    /// agent-runtime speaks to: the core of the terminal the fleet record
+    /// binds, else, where it binds none, the one this computer's `hc`
+    /// reaches.
+    Engine(Option<host::HerdrTerminal>),
 }
 
 /// What a duty lacks: a program, or a key its settings leave unset.
@@ -241,11 +244,11 @@ impl Unready {
 }
 
 /// The table: what `duty` needs, as `settings` name each program. A watch
-/// whose controller is on the engine, `watch_host` as its caller resolved
-/// it from the fleet record the watch runs over, reads that engine terminal
+/// whose controller is on the engine, `watch` as its caller resolved it
+/// from the fleet record the watch runs over, reads that engine terminal
 /// and its turn ends' keys; lanes still open on tmux, so a launch needs no
 /// engine.
-fn needs(duty: Duty, settings: &Settings, watch_host: Option<LaunchHost>) -> Vec<Need> {
+fn needs(duty: Duty, settings: &Settings, watch: Option<&WatchController>) -> Vec<Need> {
     let mail = settings.reach.as_ref().map_or_else(
         || settings.lane_mail_cli.clone(),
         |r| r.mail_program.clone(),
@@ -264,10 +267,9 @@ fn needs(duty: Duty, settings: &Settings, watch_host: Option<LaunchHost>) -> Vec
                 Need::OnPath("tmux"),
                 Need::OnPath("git"),
             ];
-            let host =
-                watch_host.expect("a watch's readiness is judged with its controller's host");
-            if host == LaunchHost::Herdr {
-                needs.push(Need::Engine);
+            match watch.expect("a watch's readiness is judged with its controller") {
+                WatchController::Tmux => {}
+                WatchController::Engine(bound) => needs.push(Need::Engine(bound.clone())),
             }
             needs
         }
@@ -293,25 +295,25 @@ fn needs(duty: Duty, settings: &Settings, watch_host: Option<LaunchHost>) -> Vec
 }
 
 /// What `duty` lacks on this computer, every program it needs judged.
-/// A watch's (`Duty::Watch`) is judged with `watch_host`, the host its
-/// controller is on.
+/// A watch's (`Duty::Watch`) is judged with `watch`, the controller it
+/// reaches.
 pub fn judge(
     duty: Duty,
     settings: &Settings,
-    watch_host: Option<LaunchHost>,
+    watch: Option<&WatchController>,
 ) -> Result<Vec<Unready>> {
-    judge_needs(duty, settings, true, watch_host)
+    judge_needs(duty, settings, true, watch)
 }
 
 fn judge_needs(
     duty: Duty,
     settings: &Settings,
     confined: bool,
-    watch_host: Option<LaunchHost>,
+    watch: Option<&WatchController>,
 ) -> Result<Vec<Unready>> {
     let setup = settings.roots.project.join(ORCH_SETUP);
     let mut lacking = Vec::new();
-    for need in needs(duty, settings, watch_host) {
+    for need in needs(duty, settings, watch) {
         let program = |name: &str| Lack::Program(name.to_owned());
         let mut build = None;
         let found: Vec<(Lack, &'static str, String)> = match &need {
@@ -343,7 +345,7 @@ fn judge_needs(
                 .missing()
                 .map(|key| (Lack::Setting(key), "unset", format!("set-{key}")))
                 .collect(),
-            Need::Engine => engine_lacking()
+            Need::Engine(bound) => engine_lacking(bound.as_ref())
                 .map(|(cause, fix)| (program(HC), cause, fix.to_owned()))
                 .into_iter()
                 .collect(),
@@ -368,10 +370,10 @@ pub fn admit(duty: Duty, settings: &Settings) -> Result<()> {
     }
 }
 
-/// The watch's admission, its controller on `controller_host` as the
-/// watch's own reach resolved it.
-pub fn admit_watch(settings: &Settings, controller_host: LaunchHost) -> Result<()> {
-    match judge(Duty::Watch, settings, Some(controller_host))?.first() {
+/// The watch's admission, its controller as the watch's own reach
+/// resolved it.
+pub fn admit_watch(settings: &Settings, controller: &WatchController) -> Result<()> {
+    match judge(Duty::Watch, settings, Some(controller))?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
@@ -386,17 +388,17 @@ pub(crate) fn admit_launch(request: &crate::ops::LaunchLane, settings: &Settings
 }
 
 /// Every line `orch-runtime ready` prints for `duties`: `ready duty=D`, or
-/// one `unready` line per program or setting a duty lacks; `watch_host` as
+/// one `unready` line per program or setting a duty lacks; `watch` as
 /// [`judge`] takes it.
 pub fn report(
     duties: &[Duty],
     settings: &Settings,
-    watch_host: Option<LaunchHost>,
+    watch: Option<&WatchController>,
 ) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
     let mut ready = true;
     for &duty in duties {
-        let lacking = judge(duty, settings, watch_host)?;
+        let lacking = judge(duty, settings, watch)?;
         if lacking.is_empty() {
             lines.push(format!("ready duty={}", duty.name()));
         }
@@ -418,19 +420,30 @@ pub fn report(
 const HC: &str = "hc";
 
 /// What the engine lacks on this computer: `hc` absent from `PATH`, or the
-/// core its `hello` reaches refused, by agent-runtime's own version floor
-/// (`hc-version-unsupported`) or any other cause, named by its key.
-/// `hc connect` starts the core where none runs, as every engine call does.
+/// core refused, by agent-runtime's own version floor
+/// (`hc-version-unsupported`) or any other cause, named by its key. The
+/// core is the one the bound terminal records, read on its recorded
+/// endpoint through agent-runtime's terminal read, whose connection checks
+/// that core's `hello`, id and floor (no narrower public check of a
+/// recorded core exists); a terminal that core no longer holds leaves the
+/// core ready. With none bound it is the core `hc connect` discovers,
+/// which starts the core where none runs, as every engine call does.
 #[allow(
     clippy::disallowed_methods,
     reason = "readiness reads the core's `hello` alone through agent-runtime's own discovery and version floor, before any duty claims"
 )]
-fn engine_lacking() -> Option<(&'static str, &'static str)> {
+fn engine_lacking(bound: Option<&host::HerdrTerminal>) -> Option<(&'static str, &'static str)> {
     if on_path(HC).is_none() {
         return Some(("absent", "install-hc"));
     }
-    let error = host::HerdrCore::local().err()?;
-    Some(match error.key() {
+    let key = match bound {
+        Some(terminal) => match terminal.detail() {
+            Reading::Live(_) | Reading::Gone => return None,
+            Reading::Unreadable { cause } => cause,
+        },
+        None => host::HerdrCore::local().err()?.key(),
+    };
+    Some(match key {
         key @ "hc-version-unsupported" => (key, "update-hc"),
         key => (key, "hc-server-status"),
     })

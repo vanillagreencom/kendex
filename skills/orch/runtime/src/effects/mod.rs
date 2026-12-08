@@ -366,8 +366,25 @@ fn local_launch_endpoint(
 }
 
 fn recorded_controller_reach(path: &Path) -> Result<agent_runtime::effects::ControllerReach> {
+    recorded_watch(path).map(|(reach, _)| reach)
+}
+
+/// The fleet record's controller reach and, where it binds an engine
+/// terminal, that terminal; a missing record records neither.
+fn recorded_watch(
+    path: &Path,
+) -> Result<(
+    agent_runtime::effects::ControllerReach,
+    Option<agent_runtime::host::HerdrTerminal>,
+)> {
     match agent_runtime::effects::fleet_view(path) {
-        Ok(view) => Ok(view.controller_reach()?),
+        Ok(view) => {
+            let bound = match &view.overseer {
+                Some(overseer) => overseer.herdr()?.map(|binding| binding.terminal),
+                None => None,
+            };
+            Ok((view.controller_reach()?, bound))
+        }
         Err(agent_runtime::Error::RecordMissing { .. }) => Ok(Default::default()),
         Err(error) => Err(error.into()),
     }
@@ -398,21 +415,46 @@ pub fn watch_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::ef
     watch_route(path, settings).map(|(reach, _)| reach)
 }
 
-/// [`watch_reach`] with the host it resolved, read from the one record, so
-/// the watch's readiness judges the controller its delivery reaches.
+/// The controller a watch reaches, as its readiness judges it.
+#[derive(Debug, Clone)]
+pub enum WatchController {
+    Tmux,
+    /// On the engine: the terminal the fleet record binds, whose core the
+    /// watch reads, or none where the record binds none.
+    Engine(Option<agent_runtime::host::HerdrTerminal>),
+}
+
+/// [`watch_reach`] with the controller it resolved, read from the one
+/// record, so the watch's readiness judges the controller its delivery
+/// reaches.
 pub fn watch_route(
     path: &Path,
     settings: &Settings,
-) -> Result<(agent_runtime::effects::Reach, LaunchHost)> {
-    let recorded = recorded_controller_reach(path)?;
+) -> Result<(agent_runtime::effects::Reach, WatchController)> {
+    let (recorded, bound) = recorded_watch(path)?;
     let host = reached_host(&recorded, settings)?;
-    Ok((watch_controller_reach(settings, &recorded, host)?, host))
+    let reach = watch_controller_reach(settings, &recorded, host)?;
+    Ok((reach, watch_controller_on(host, bound)))
 }
 
-/// The host the watch over the fleet record at `path` reaches its
-/// controller on, as [`watch_reach`] resolves it.
-pub fn watch_host(path: &Path, settings: &Settings) -> Result<LaunchHost> {
-    reached_host(&recorded_controller_reach(path)?, settings)
+/// The controller the watch over the fleet record at `path` reaches, as
+/// [`watch_route`] resolves it.
+pub fn watch_controller(path: &Path, settings: &Settings) -> Result<WatchController> {
+    let (recorded, bound) = recorded_watch(path)?;
+    Ok(watch_controller_on(
+        reached_host(&recorded, settings)?,
+        bound,
+    ))
+}
+
+fn watch_controller_on(
+    host: LaunchHost,
+    bound: Option<agent_runtime::host::HerdrTerminal>,
+) -> WatchController {
+    match host {
+        LaunchHost::Tmux => WatchController::Tmux,
+        LaunchHost::Herdr => WatchController::Engine(bound),
+    }
 }
 
 /// The recorded controller's host, else the launch preference where the

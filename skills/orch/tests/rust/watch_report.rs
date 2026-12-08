@@ -3740,9 +3740,27 @@ fn retention_keeps_an_engine_rows_file_the_fleet_names_and_ages_out_another_core
     assert!(!other.exists(), "the aged file stands");
 }
 
-/// An `hc` under `dir/bin` whose core answers `hello` at `version`, each
-/// call logged to the returned file: the bin directory and that log.
+/// A Herdr core's `hello` answer for `core` at `version`.
+fn hello_reply(core: &str, version: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "core": {"id": core}, "version": version, "generation": 1, "framed": false,
+    }})
+    .to_string()
+}
+
+/// A Herdr core's answer to the read of a terminal it does not hold, as
+/// the core's `not_found` kind.
+const TERMINAL_NOT_FOUND: &str = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no such terminal","data":{"kind":"not_found"}}}"#;
+
+/// An `hc` under `dir/bin` whose `connect` reaches a core `c1` answering
+/// `hello` at `version` and holding no terminal, each call logged to the
+/// returned file: the bin directory and that log.
 fn hc_stub(dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+    hc_stub_on(dir, "c1", version)
+}
+
+/// [`hc_stub`] on the core `core`.
+fn hc_stub_on(dir: &Path, core: &str, version: &str) -> (PathBuf, PathBuf) {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let calls = dir.join("hc-calls");
@@ -3750,13 +3768,43 @@ fn hc_stub(dir: &Path, version: &str) -> (PathBuf, PathBuf) {
     std::fs::write(
         &hc,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n[ \"$1\" = connect ] || exit 1\nread -r line\nprintf '%s\\n' '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"core\":{{\"id\":\"c1\"}},\"version\":\"{version}\",\"generation\":1,\"framed\":false}}}}'\ncat >/dev/null\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n[ \"$1\" = connect ] || exit 1\nread -r line\nprintf '%s\\n' '{hello}'\nread -r line || exit 0\nprintf '%s\\n' '{TERMINAL_NOT_FOUND}'\ncat >/dev/null\n",
             calls = calls.display(),
+            hello = hello_reply(core, version),
         ),
     )
     .unwrap();
     std::fs::set_permissions(&hc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     (bin, calls)
+}
+
+/// A stand-in Herdr core `core` at `version` listening at `socket`, which
+/// holds no terminal: each connection is answered `hello` then a read's
+/// `not_found`, and counted in the returned counter.
+fn stand_in_core(
+    socket: &Path,
+    core: &str,
+    version: &str,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, hello) = (served.clone(), hello_reply(core, version));
+    std::thread::spawn(move || {
+        for caller in listener.incoming() {
+            let Ok(caller) = caller else { return };
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut writer = caller.try_clone().unwrap();
+            let mut lines = BufReader::new(caller).lines();
+            for reply in [hello.as_str(), TERMINAL_NOT_FOUND] {
+                if !matches!(lines.next(), Some(Ok(_))) {
+                    break;
+                }
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+    });
+    served
 }
 
 /// A fleet record at `path` whose controller is `controller`.
@@ -3778,6 +3826,52 @@ fn herdr_controller() -> Value {
         "original": {"pid": 302, "start": "ticks:4"},
         "foreground": {"pid": 303, "start": "ticks:5"},
     }})
+}
+
+/// A watch's readiness reads the core its controller's terminal is
+/// recorded on, at that core's recorded endpoint: a controller bound on a
+/// stand-in core `c1` at a supported version leaves the watch ready while
+/// the core this computer's `hc` reaches, `c2`, is below agent-runtime's
+/// floor, and that `hc` is asked nothing. Defect: the ambient core judged
+/// in place of the recorded one, which refuses a healthy watch.
+#[test]
+fn the_watch_reads_its_controllers_recorded_core_not_the_ambient_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, calls) = hc_stub_on(dir.path(), "c2", "0.1.20");
+    let socket = dir.path().join("c1.sock");
+    let served = stand_in_core(&socket, "c1", "0.1.21");
+    let mut controller = herdr_controller();
+    controller["herdr"]["terminal"]["core"]["socket"] = json!(socket);
+    write_controller(&agent_runtime::record::fleet_path(dir.path()), &controller);
+    let out = isolated()
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["ready", "--duty", "watch"])
+        .current_dir(dir.path())
+        .env("PATH", tool_path(&[&bin]))
+        .env_remove("AGENT_RUNTIME_HOST")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let engine: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(" program=hc "))
+        .collect();
+    assert_eq!(
+        engine,
+        Vec::<&str>::new(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        served.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the recorded core was asked nothing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap_or_default(),
+        "",
+        "the ambient hc was asked"
+    );
 }
 
 /// `watch run --file` admits its watch on the controller that file's
