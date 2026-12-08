@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 2.2.2
+
+- Background tasks run again with Git Bash on Windows under Pi 1.8.0. The extension passes the command in the environment as Pi's shell runner expects, so long or multiline commands reach Bash intact.
+
 ### 2.2.1
 
 - Widget lifecycle tests disable Bun's automatic peer downloads. A delayed package registry no longer makes these tests reject unrelated merge-queue changes. Each scenario keeps its own process and widget assertions.

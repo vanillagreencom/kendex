@@ -5,13 +5,8 @@
  * @ifi/pi-background-tasks package. See ../THIRD_PARTY_NOTICES.md.
  */
 
-import {
-	getShellConfig,
-	type ExtensionAPI,
-	type ExtensionCommandContext,
-	type ExtensionContext,
-	type Theme,
-} from "@earendil-works/pi-coding-agent";
+import * as piSdk from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -769,12 +764,12 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		const logFile = logFilePath(laneDir, id, now);
 		writeFileSync(logFile, "");
 
-		const { shell, args } = getShellConfig();
+		const shellConfig = piSdk.getShellConfig();
+		const commandInEnv = "commandTransport" in shellConfig && shellConfig.commandTransport === "env";
 		const spawnPlan = planResourceControlledSpawn({
-			command,
 			cwd,
-			shell,
-			shellArgs: args,
+			shell: shellConfig.shell,
+			shellArgs: commandInEnv ? shellConfig.args : [...shellConfig.args, command],
 			taskId: id,
 			now,
 			origin: options.origin ?? "bg_task",
@@ -802,10 +797,12 @@ export default function backgroundTasks(pi: ExtensionAPI): void {
 		// child handle for stdout/stderr piping and close-event delivery;
 		// the detached flag only affects session/pgid membership, not
 		// whether the parent waits for the child during normal operation.
+		const env = taskEnv();
+		if (commandInEnv) env[piSdk.SHELL_COMMAND_ENV_VAR] = command;
 		const child = spawn(spawnPlan.file, spawnPlan.args, {
 			cwd,
 			detached: process.platform !== "win32",
-			env: taskEnv(),
+			env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 

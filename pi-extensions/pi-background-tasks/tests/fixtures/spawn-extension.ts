@@ -10,7 +10,7 @@ import { waitForSpawnEffects } from "./spawn-child-runner.js";
 import type { BackgroundTaskSnapshot } from "../../extensions/types.js";
 
 interface ExitReadsInput { mode: "exit-reads"; action: "delivered" | "clear" | "shutdown" | "replacement"; producer: "replay" | "live" | "orphan" | "mixed" }
-type Input = ExitReadsInput | { mode: "restored-exit" } | { mode: "spawn" | "stop" | "matcher" | "wake-defaults"; platform?: string; resource?: boolean; caller?: "tool" | "shutdown" | "slash"; command?: string; stopFails?: boolean; killFails?: boolean; signalGone?: boolean };
+type Input = ExitReadsInput | { mode: "restored-exit" } | { mode: "spawn" | "stop" | "matcher" | "wake-defaults"; platform?: string; shellEnvironmentTransport?: boolean; resource?: boolean; caller?: "tool" | "shutdown" | "slash"; command?: string; stopFails?: boolean; killFails?: boolean; signalGone?: boolean };
 const input: Input = JSON.parse(await Bun.stdin.text());
 // The fixture's settings leave outputSettleMs and outputWakeBudgetMaxWakes
 // unset, so output wakes run on the shipped defaults.
@@ -22,7 +22,13 @@ const unused = () => { throw new Error("spawn_fixture.sdk_operation=unexpected_r
 mock.module("@earendil-works/pi-ai", () => ({ StringEnum: (values: readonly string[]) => ({ enum: values }) }));
 mock.module("typebox", () => ({ Type: { Object: (value: unknown) => value, Optional: (value: unknown) => value, Number: () => ({}), String: () => ({}), Boolean: () => ({}) } }));
 mock.module("@earendil-works/pi-tui", () => ({ matchesKey: unused, truncateToWidth: unused, visibleWidth: unused, wrapTextWithAnsi: unused }));
-mock.module("@earendil-works/pi-coding-agent", () => ({ getShellConfig: () => ({ shell: "fixture-shell", args: ["-c"] }) }));
+const shellCommandVariable = "PI_BASH_COMMAND";
+mock.module("@earendil-works/pi-coding-agent", () => ({
+	SHELL_COMMAND_ENV_VAR: shellCommandVariable,
+	getShellConfig: () => input.mode === "spawn" && input.shellEnvironmentTransport
+		? { shell: "fixture-shell", args: ["-c", "fixture runner"], commandTransport: "env" }
+		: { shell: "fixture-shell", args: ["-c"] },
+}));
 const { latestSnapshot } = await import("../../extensions/snapshot.js");
 
 interface ToolResult { content: { type: string; text: string }[]; details: { action: string; task?: BackgroundTaskSnapshot } }
@@ -335,6 +341,7 @@ try {
 	if (!shutDown) { await dispatch("session_shutdown"); shutDown = true; }
 	process.stdout.write(JSON.stringify({
 		spawn: { file: spawn.file, args: spawn.args, detached: spawn.options.detached, stdio: spawn.options.stdio, cwdIsPrivate: spawn.options.cwd === process.cwd(), piRootIsPrivate: (spawn.options.env as NodeJS.ProcessEnv).PI_CODING_AGENT_DIR === process.env.PI_CODING_AGENT_DIR, resultAction: spawned.details.action, resultId: spawned.details.task!.id, resultPid: spawned.details.task!.pid },
+		shellCommand: (spawn.options.env as NodeJS.ProcessEnv)[shellCommandVariable] ?? null,
 		before, outcome, stopResult, after, escalated, final, log, stoppedTimers, stopCalls, signals, childSignals,
 		timerEvents: native.timerEvents, remainingTimers: native.activeTimers(), unexpected: native.unexpected, notifications, messages,
 		fixtureNow, fixturePid, matcherEvidence, wakeEvidence,

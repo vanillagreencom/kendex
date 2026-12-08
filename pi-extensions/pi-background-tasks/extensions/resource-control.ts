@@ -32,7 +32,6 @@ export interface ResourceControlMetadata {
 }
 
 export interface ResourceControlSpawnInput {
-	command: string;
 	cwd: string;
 	shell: string;
 	shellArgs: string[];
@@ -281,7 +280,7 @@ function makeSystemdUnitName(taskId: string, now: number): string {
 }
 
 function basePlan(input: ResourceControlSpawnInput): ResourceControlSpawnPlan {
-	return { file: input.shell, args: [...input.shellArgs, input.command], warnings: [] };
+	return { file: input.shell, args: input.shellArgs, warnings: [] };
 }
 
 type ModeResolution =
@@ -335,7 +334,6 @@ function systemdPlan(input: ResourceControlSpawnInput, settings: ResourceControl
 		"--",
 		input.shell,
 		...input.shellArgs,
-		input.command,
 	];
 	return {
 		file: "systemd-run",
@@ -357,10 +355,10 @@ function niceIonicePlan(
 	warning?: string,
 ): ResourceControlSpawnPlan {
 	let file = input.shell;
-	let args = [...input.shellArgs, input.command];
+	let args = input.shellArgs;
 	if (helpers.ionice) {
 		file = "ionice";
-		args = ["-c", ioniceClassNumber(settings.ioniceClass), ...(settings.ioniceClass === "idle" ? [] : ["-n", String(settings.ioniceLevel)]), input.shell, ...input.shellArgs, input.command];
+		args = ["-c", ioniceClassNumber(settings.ioniceClass), ...(settings.ioniceClass === "idle" ? [] : ["-n", String(settings.ioniceLevel)]), input.shell, ...input.shellArgs];
 	}
 	if (helpers.nice) {
 		args = ["-n", String(settings.nice), file, ...args];
