@@ -1748,7 +1748,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         probe = ('import sys; from pathlib import Path; '
                  'sys.path.insert(0,sys.argv[1]); from relay import RootRelay; from mailbox import LaneMail; '
                  'reader=RootRelay.__new__(RootRelay); reader._mail=LaneMail(Path(sys.argv[2])); '
-                 'events=reader.mail.events(); print(reader.jarvis_session_read(events))')
+                 'events=reader.mail.event_view(); print(reader.jarvis_session_read(events))')
 
         def seen(mailbox):
             marker = mailbox / "tmp/lane-mail/overseer/to-overseer.seen"
