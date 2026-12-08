@@ -4293,6 +4293,10 @@ fn a_foreground_stop_records_intent_before_signalling_and_closes_the_stage_stopp
 }
 
 fn ci_world(w: &World, case: &str) -> (String, String, String) {
+    ci_world_at(w, case, None)
+}
+
+fn ci_world_at(w: &World, case: &str, target: Option<&str>) -> (String, String, String) {
     fs::write(
         w.worktree.join("source.rs"),
         (0..100)
@@ -4351,6 +4355,11 @@ fn ci_world(w: &World, case: &str) -> (String, String, String) {
         view["baseRefName"] = json!("feature/parent");
     } else if case == "release" {
         view["baseRefName"] = json!("release");
+    }
+    if let Some(target) = target {
+        protection["commit"]["sha"] = json!(target);
+    } else if base == "main" {
+        protection["commit"]["sha"] = json!(git(&w.worktree, &["rev-parse", "origin/main"]));
     }
     // The rules as GitHub pages them at the size the reader asks for; a
     // base with more rules than one page holds requires the context on
@@ -4704,7 +4713,7 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 
 #[test]
 fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories() {
-    for (policy, change, rules, preview, event, runner, fallback) in [
+    check_dev_selector_policy(&[
         (
             "target-per-push",
             "source.rs",
@@ -4787,27 +4796,80 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "attached",
             "selection-unread",
         ),
-    ] {
+    ]);
+}
+
+#[test]
+fn target_policy_mismatch_live_per_push_keeps_the_selector() {
+    check_dev_selector_policy(&[(
+        "target-live-per-push",
+        "source.rs",
+        "release",
+        "subset",
+        "merge_group",
+        "attached",
+        "",
+    )]);
+}
+
+#[test]
+fn target_policy_mismatch_live_queue_only_keeps_the_selector() {
+    check_dev_selector_policy(&[(
+        "target-live-queue-only",
+        "source.rs",
+        "release",
+        "subset",
+        "merge_group",
+        "attached",
+        "",
+    )]);
+}
+
+type SelectorPolicyRow<'a> = (
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+    &'a str,
+);
+
+fn check_dev_selector_policy(rows: &[SelectorPolicyRow<'_>]) {
+    for &(policy, change, rules, preview, event, runner, fallback) in rows {
         let case = format!("{policy} {change} {rules} preview={preview}");
         let w = World::new();
         if !matches!(policy, "per-push" | "target-queue-only") {
             w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
         }
-        if let Some(settings) = match policy {
-            "target-per-push" => Some(PER_PUSH_SETTINGS),
-            "target-queue-only" => Some(QUEUE_ONLY_SETTINGS),
-            _ => None,
-        } {
+        let (cached_settings, live_settings) = match policy {
+            "target-per-push" => (Some(PER_PUSH_SETTINGS), None),
+            "target-queue-only" => (Some(QUEUE_ONLY_SETTINGS), None),
+            "target-live-per-push" => (None, Some(PER_PUSH_SETTINGS)),
+            "target-live-queue-only" => (Some(PER_PUSH_SETTINGS), Some(QUEUE_ONLY_SETTINGS)),
+            _ => (None, None),
+        };
+        let target = (cached_settings.is_some() || live_settings.is_some()).then(|| {
             let fork = w.head();
-            let target = w.commit_files(&[("kendex.settings.toml", settings)]);
+            let cached = cached_settings.map_or_else(
+                || fork.clone(),
+                |settings| w.commit_files(&[("kendex.settings.toml", settings)]),
+            );
             git(
                 &w.worktree,
-                &["update-ref", "refs/remotes/origin/release", &target],
+                &["update-ref", "refs/remotes/origin/release", &cached],
+            );
+            // GitHub can see the next release commit before the worker fetches release.
+            let live = live_settings.map_or_else(
+                || cached.clone(),
+                |settings| w.commit_files(&[("kendex.settings.toml", settings)]),
             );
             git(&w.worktree, &["reset", "--hard", &fork]);
-        }
+            (cached, live)
+        });
         let alone = (policy == "classifier-no-policy").then(|| change_scope_only(&w));
-        let (path, replies, log) = ci_world(&w, rules);
+        let (path, replies, log) =
+            ci_world_at(&w, rules, target.as_ref().map(|(_, live)| live.as_str()));
         w.commit(change);
         let admission = ok(&w.op(
             &json!({"op":"record-validation-admission","round_id":ROUND}),
@@ -4869,6 +4931,18 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "{case}"
         );
         assert_eq!(w.worktree.join("tmp/full").exists(), !ci, "{case}");
+        if let Some((cached, live)) = &target
+            && live_settings.is_some()
+        {
+            let log = run_file(&dir, "class.log");
+            assert!(
+                log.lines().any(|line| line
+                    == format!(
+                        "queue-policy-mismatch: target=release live={live} cached={cached}"
+                    )),
+                "{case}: {log}"
+            );
+        }
         if runner == "none" {
             assert_eq!(field(&record, "scoped"), "", "{case}: {record}");
             assert_eq!(field(&record, "selection"), "subset", "{case}: {record}");

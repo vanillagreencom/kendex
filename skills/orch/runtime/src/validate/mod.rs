@@ -1329,17 +1329,16 @@ fn ladder_gh(settings: &Settings, worktree: &Path, log: &mut String) -> Option<G
     )
 }
 
-/// The contexts the base branch requires and whether a merge queue rule
-/// stands, from the one reader of that fact (`verify::required_contexts`),
-/// read under `gh`; `None` where the read gave no answer, its cause in the
-/// log.
+/// The base's required contexts, merge queue rule and observed tip from
+/// `verify::required_contexts`; `None` where the read gave no answer, its
+/// cause in the log.
 fn required_contexts_under(
     settings: &Settings,
     worktree: &Path,
     gh: &Gh<'_>,
     base: &str,
     log: &mut String,
-) -> Option<(Vec<String>, bool)> {
+) -> Option<(Vec<String>, bool, String)> {
     let repo = match crate::repo::of(&crate::repo::resolver(&settings.roots.project), worktree) {
         Ok(repo) => repo,
         Err(unread) => {
@@ -1379,30 +1378,14 @@ fn class_covered(class: &Classified, queue: bool) -> bool {
 }
 
 // The harness-ci change-class wrapper emits per-push state from its base
-// endpoint's settings even on an empty diff. Pin both ends to the target so
-// the policy read neither classifies the worker's diff nor runs a queue selector.
-fn target_queue_only(
+// endpoint's settings even on an empty diff. Pin both ends to the same commit
+// so the policy read neither classifies the worker's diff nor runs a queue selector.
+fn queue_policy_at(
     settings: &Settings,
     worktree: &Path,
-    target: &str,
+    sha: &str,
     log: &mut String,
-) -> Result<bool> {
-    let Some(sha) = git(
-        worktree,
-        "rev-parse-ci-target",
-        &[
-            "rev-parse",
-            "--verify",
-            "-q",
-            &format!("refs/remotes/origin/{target}^{{commit}}"),
-        ],
-        log,
-    )?
-    else {
-        log.push_str(&format!("queue-policy-unread: target=origin/{target}\n"));
-        return Ok(false);
-    };
-    let sha = sha.trim();
+) -> Result<Option<bool>> {
     let (program, mut args) = classifier(settings);
     let wt = worktree.display().to_string();
     args.extend([
@@ -1425,11 +1408,69 @@ fn target_queue_only(
         READ_TIMEOUT,
         log,
     )?;
-    Ok(verdict.is_some()
-        && log[log_start..]
+    let policy = if verdict.is_some() {
+        match log[log_start..]
             .lines()
             .rfind(|line| line.starts_with("per-push:"))
-            == Some("per-push: state=unset"))
+        {
+            Some("per-push: state=unset") => Some(true),
+            Some("per-push: state=set") => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if policy.is_none() {
+        log.push_str(&format!("queue-policy-unread: commit={sha}\n"));
+    }
+    Ok(policy)
+}
+
+fn target_queue_only(
+    settings: &Settings,
+    worktree: &Path,
+    target: &str,
+    target_sha: &str,
+    log: &mut String,
+) -> Result<bool> {
+    let commit = |rev: &str, log: &mut String| {
+        git(
+            worktree,
+            "rev-parse-ci-target",
+            &["rev-parse", "--verify", "-q", "--end-of-options", rev],
+            log,
+        )
+    };
+    if commit(&format!("{target_sha}^{{commit}}"), log)?.is_none_or(|sha| sha.trim() != target_sha)
+    {
+        log.push_str(&format!(
+            "queue-policy-unread: target={target} commit={target_sha}\n"
+        ));
+        return Ok(false);
+    }
+    let Some(live) = queue_policy_at(settings, worktree, target_sha, log)? else {
+        return Ok(false);
+    };
+    // Base freshness may have fetched a different branch. A policy change
+    // since the cached target was read cannot stand down the selector.
+    let Some(cached) = commit(&format!("refs/remotes/origin/{target}^{{commit}}"), log)? else {
+        log.push_str(&format!("queue-policy-unread: target=origin/{target}\n"));
+        return Ok(false);
+    };
+    let cached = cached.trim();
+    if cached == target_sha {
+        return Ok(live);
+    }
+    match queue_policy_at(settings, worktree, cached, log)? {
+        Some(policy) if policy == live => Ok(live),
+        Some(_) => {
+            log.push_str(&format!(
+                "queue-policy-mismatch: target={target} live={target_sha} cached={cached}\n"
+            ));
+            Ok(false)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Whether required CI validates the change (`ci_runs_validation`): the
@@ -1471,7 +1512,8 @@ fn ci_admission(
         }
         PrView::NotOpen => return Ok(CiAdmission::Fallback(CiFallback::PrNotOpen)),
     };
-    let Some((contexts, queue)) = required_contexts_under(settings, worktree, &gh, &base, log)
+    let Some((contexts, queue, target_sha)) =
+        required_contexts_under(settings, worktree, &gh, &base, log)
     else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
@@ -1488,11 +1530,11 @@ fn ci_admission(
         return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
     }
     let merge_group = branch_class.queue_only != Some(false);
-    // Missing target policy cannot stand down worker checks, but it does
-    // not undo the CI coverage already established above.
+    // Missing or changed target policy cannot stand down worker checks,
+    // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
-        && target_queue_only(settings, worktree, &base, log).unwrap_or_else(|error| {
+        && target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(|error| {
             log.push_str(&format!("{error}\n"));
             false
         });

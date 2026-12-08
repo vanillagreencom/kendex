@@ -889,16 +889,16 @@ fn run_level(url: &str) -> bool {
         .is_some_and(|(_, digits)| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The contexts `base` requires, each once, and whether a merge-queue
-/// rule stands, read as the verification reads them (`base_requirement`).
+/// The contexts `base` requires, whether a merge-queue rule stands, and
+/// the branch tip observed by the verification reader (`base_requirement`).
 /// `repo` is `owner/name`.
 pub(crate) fn required_contexts(
     gh: &Gh<'_>,
     repo: &str,
     base: &str,
-) -> std::result::Result<(Vec<String>, bool), Unreadable> {
+) -> std::result::Result<(Vec<String>, bool, String), Unreadable> {
     let set = base_requirement(&Reader { gh }, repo, base)?;
-    Ok((set.contexts.into_iter().collect(), set.queue))
+    Ok((set.contexts.into_iter().collect(), set.queue, set.sha))
 }
 
 /// What a base's rule set and classic protection require, before any run
@@ -910,6 +910,7 @@ struct BaseRequirement {
     gating_rules: usize,
     queue: bool,
     protected: bool,
+    sha: String,
 }
 
 /// The base's requirement from every page of its rules and from its
@@ -1044,6 +1045,7 @@ fn base_requirement(gh: &Reader<'_>, repo: &str, base: &str) -> Read<BaseRequire
         gating_rules,
         queue,
         protected: branch.protected,
+        sha: branch.commit.sha,
     })
 }
 
@@ -1061,6 +1063,7 @@ fn required_set(
         gating_rules,
         queue: _,
         protected,
+        sha: _,
     } = base_requirement(gh, &r.repo, &r.base)?;
     for workflow in &mut workflows {
         workflow.candidates = runs
