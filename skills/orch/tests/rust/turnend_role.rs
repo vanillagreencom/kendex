@@ -730,16 +730,16 @@ fn a_live_session_started_by_hand_whose_rows_file_left_writes_it_at_its_next_tur
     assert_eq!(row["event"], "Stop", "{row}");
 }
 
-/// A managed engine overseer that registers by hand, as
-/// `overseer-session-events.md` routes `home-unnamed` and `home-mismatch`,
-/// is recorded with the rows file its own turn ends write: the one its
-/// launch key `AGENT_RUNTIME_TERMINAL` names, on a terminal of a real core.
-/// Its start row read from there, its Stop row lands there. Defect: the
-/// record names the file a session started by hand would write, which no
-/// turn end of this session writes, so the watch reads no Stop and the
-/// retention ages the written file out.
+/// An engine overseer that registers by hand, as `overseer-session-events.md`
+/// routes `home-unnamed` and `home-mismatch`, is recorded with the rows file
+/// its own turn ends write, on a terminal of a real core: a managed launch's,
+/// the one its launch key `AGENT_RUNTIME_TERMINAL` names; a session started
+/// by hand, with no launch key, the one its proven binding names. Its start
+/// row is read from there and its Stop row lands there. Defect: the record
+/// names the other kind's file, which no turn end of this session writes, so
+/// the watch reads no Stop and the retention ages the written file out.
 #[test]
-fn a_managed_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
+fn an_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
     if !std::process::Command::new("hc")
         .arg("--version")
         .output()
@@ -747,6 +747,13 @@ fn a_managed_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
     {
         return;
     }
+    for managed in [true, false] {
+        engine_registration(managed);
+    }
+}
+
+/// One row of [`an_engine_overseer_registers_the_rows_file_its_turn_ends_write`].
+fn engine_registration(managed: bool) {
     let world = TurnWorld::new();
     let core_dir = tempfile::tempdir().unwrap();
     let core = OwnCore {
@@ -799,8 +806,15 @@ fn a_managed_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
     let quoted =
         |path: &std::path::Path| agent_runtime::launch::shell_quote(&path.display().to_string());
     let script = format!(
-        "#!/bin/bash\nexport HC_SOCKET=\"$HC_TERMINAL_SOCKET\" AGENT_RUNTIME_HOST=hc\nexport {var}={core_id}/\"$HC_TERMINAL_ID\"\nexport CLAUDE_CONFIG_DIR={home} CLAUDE_PROJECT_DIR={checkout} ORCH_STATE_DIR={state}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\n{orch} --no-private-env turn-end --hook-dir {hooks} row SessionStart <{payload}\n{orch} --no-private-env register --fleet >{registration} 2>&1\n{orch} --no-private-env turn-end --hook-dir {hooks} <{payload} 2>{ended}.err\n: >{ended}\nexec sleep 30\n",
-        var = agent_runtime::host::HERDR_TERMINAL_VAR,
+        "#!/bin/bash\nexport HC_SOCKET=\"$HC_TERMINAL_SOCKET\" AGENT_RUNTIME_HOST=hc\n{launch_key}\nexport CLAUDE_CONFIG_DIR={home} CLAUDE_PROJECT_DIR={checkout} ORCH_STATE_DIR={state}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\n{orch} --no-private-env turn-end --hook-dir {hooks} row SessionStart <{payload}\n{orch} --no-private-env register --fleet >{registration} 2>&1\n{orch} --no-private-env turn-end --hook-dir {hooks} <{payload} 2>{ended}.err\n: >{ended}\nexec sleep 30\n",
+        launch_key = if managed {
+            format!(
+                "export {}={core_id}/\"$HC_TERMINAL_ID\"",
+                agent_runtime::host::HERDR_TERMINAL_VAR
+            )
+        } else {
+            String::new()
+        },
         home = quoted(&world.root.join("accounts/claude-1")),
         checkout = quoted(&world.checkout),
         state = quoted(&world.checkout.join("tmp")),
@@ -840,20 +854,25 @@ fn a_managed_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let registered = fs::read_to_string(&registration).unwrap();
-    let rows =
-        agent_runtime::rows::managed_herdr_session_file(&overseer, &format!("{core_id}/{address}"))
-            .unwrap();
-    assert_eq!(
-        world.fleet()["controller"]["session_rows"],
-        rows.display().to_string(),
-        "{registered}"
-    );
-    let last: Value =
-        serde_json::from_str(fs::read_to_string(&rows).unwrap().lines().last().unwrap()).unwrap();
-    assert_eq!(
-        last["event"],
-        "Stop",
-        "{last}: {}",
-        fs::read_to_string(world.root.join("turn-ended.err")).unwrap_or_default()
-    );
+    let said = fs::read_to_string(world.root.join("turn-ended.err")).unwrap_or_default();
+    let recorded = world.fleet()["controller"]["session_rows"]
+        .as_str()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| panic!("managed={managed}: no rows file recorded: {registered}"));
+    if managed {
+        let launched = agent_runtime::rows::managed_herdr_session_file(
+            &overseer,
+            &format!("{core_id}/{address}"),
+        )
+        .unwrap();
+        assert_eq!(recorded, launched, "{registered}");
+    }
+    let text = fs::read_to_string(&recorded).unwrap_or_else(|e| {
+        panic!(
+            "managed={managed}: the recorded {} was never written ({e}): {said}",
+            recorded.display()
+        )
+    });
+    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+    assert_eq!(last["event"], "Stop", "managed={managed}: {last}: {said}");
 }
