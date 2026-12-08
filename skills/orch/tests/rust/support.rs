@@ -2322,6 +2322,35 @@ pub fn await_named(server: &Server, pane: &str, name: &str) -> Identity {
     }
 }
 
+/// The hang backstop on [`release_stub`]: a released `stub-late` harness
+/// polls for its release every 0.1 s and draws at once, so one still short
+/// of its composer this long is hung, never slow. It stays at half the
+/// stub's own 120 s unreleased wait, so a draw inside it is the release's.
+const STUB_RELEASE_BOUND: Duration = Duration::from_secs(60);
+
+/// Release the `stub-late` harness in `pane`, run in `checkout`: write its
+/// `.stub-composer` and return once the pane draws the composer's
+/// `? for shortcuts` line, the stub's own report that it stands at its
+/// composer. A pane still short of the line at [`STUB_RELEASE_BOUND`] fails
+/// the row with its last capture. A failure names the caller's line.
+#[track_caller]
+pub fn release_stub(server: &Server, pane: &str, checkout: &Path) {
+    std::fs::write(checkout.join(".stub-composer"), "").expect("the stub's release");
+    let bound = Instant::now() + STUB_RELEASE_BOUND;
+    loop {
+        let cap = tmux(&server.socket, &["capture-pane", "-p", "-t", pane]);
+        let drawn = String::from_utf8_lossy(&cap.stdout);
+        if drawn.contains("? for shortcuts") {
+            return;
+        }
+        assert!(
+            Instant::now() < bound,
+            "the stub in {pane} drew no composer within {STUB_RELEASE_BOUND:?}:\n{drawn}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Wait until the pane draws `needle`, bounded.
 pub fn await_drawn(server: &Server, pane: &str, needle: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

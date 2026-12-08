@@ -10948,8 +10948,7 @@ fn an_auth_wall_relaunches_on_another_account() {
                 lines(&pass)
             );
             assert!(relaunch.marker.exists());
-            std::fs::write(checkout.join(".stub-composer"), "").unwrap();
-            await_drawn(&server, pane, "? for shortcuts");
+            release_stub(&server, pane, &checkout);
             let settled = fleet.runner.reconcile_one();
             assert_eq!(settled["intent"]["outcome"], "confirmed", "{settled}");
         } else {
@@ -12061,8 +12060,7 @@ fn an_unconfirmed_wall_replacement_keeps_its_marker_until_its_launch_settles_and
             .expect("the open launch names its window")
             .to_owned();
         if confirms {
-            std::fs::write(checkout.join(".stub-composer"), "").unwrap();
-            await_drawn(&server, &replacement, "? for shortcuts");
+            release_stub(&server, &replacement, &checkout);
         } else {
             let ended = tmux(&server.socket, &["kill-pane", "-t", &replacement]);
             assert!(ended.status.success());
