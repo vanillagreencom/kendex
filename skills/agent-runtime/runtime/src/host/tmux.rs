@@ -2362,7 +2362,8 @@ esac
                 panic!("the lane did not resolve its own server");
             };
             assert_eq!(found, *server);
-            assert!(matches!(pane_state(&found, "%0"), Reading::Live(_)));
+            let pane = pane_state(&found, "%0");
+            assert!(matches!(pane, Reading::Live(_)), "{pane:?}");
         }
         let unreachable = [TmuxEndpoint {
             socket: a_dir.path().join("away.sock"),
@@ -2380,7 +2381,8 @@ esac
             sockets.server(u64::from(a.0.pid), Some(a.0.start)).unwrap(),
             Observed::Gone { .. },
         ));
-        assert!(matches!(pane_state(&b.0, "%0"), Reading::Live(_)));
+        let pane = pane_state(&b.0, "%0");
+        assert!(matches!(pane, Reading::Live(_)), "{pane:?}");
     }
 
     /// A server that stands holding no session, its `exit-empty` off as
