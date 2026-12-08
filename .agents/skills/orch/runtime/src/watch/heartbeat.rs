@@ -55,7 +55,7 @@ use crate::ops::Host;
 use crate::ops::admission::{HeartbeatReads, ListedPull, narrow_published_holds};
 use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
-use crate::watch::tracker::{OpenHold, OwedItem, Shared};
+use crate::watch::tracker::{OpenHold, OwedItem, Shared, priority_rank};
 use crate::watch::verifying::Lines;
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime, Roster, text_or_dash};
@@ -752,9 +752,12 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         open: open_items.as_ref(),
         terminal: &terminal,
     };
-    let urgent = |item: &str| priorities.as_ref().and_then(|p| p.get(item)) == Some(&1);
+    let rank = |item: &str| priority_rank(priorities.as_ref().and_then(|p| p.get(item).copied()));
     let compare_owed = owed.as_ref().is_some_and(|items| {
-        items.iter().any(|item| urgent(&item.id)) && items.iter().any(|item| !urgent(&item.id))
+        items
+            .first()
+            .zip(items.last())
+            .is_some_and(|(first, last)| rank(&first.id) != rank(&last.id))
     });
     let mut fleet = read_fleet(&ctx.path, compare_owed);
     match &fleet {
@@ -901,17 +904,16 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                             open_items.as_ref().and_then(|open| open.get(item))
                                 == Some(&OpenHold::Unblocked)
                         };
-                        let mut winners = Vec::new();
                         let mut checks = Vec::new();
-                        let mut winner = None;
+                        let mut startable = Vec::new();
+                        let mut owed_checks = Vec::new();
                         if free > 0 {
                             for candidate in queued {
                                 let item = candidate.item;
                                 let record = candidate.record;
                                 let verdict = judge(candidate);
-                                if urgent(item)
+                                if matches!(verdict, Ok(lane::LaunchPlace::Worker))
                                     && unheld(item)
-                                    && matches!(verdict, Ok(lane::LaunchPlace::Worker))
                                     && record
                                         .is_none_or(|r| !r.extra.contains_key(state::PARK_OWED))
                                     && record
@@ -933,49 +935,46 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                                             })
                                         })
                                 {
-                                    winners.push(item);
+                                    startable.push((rank(item), item));
                                 }
                                 checks.push((item, verdict));
                             }
                             let latest = state::latest_carrying_rows(
                                 fleet.lanes.iter().map(Lane::item_keys),
                             );
-                            for (item, verdict) in &owed_verdicts {
-                                if urgent(&item.id)
-                                    && verdict == "verdict=queue"
+                            for (index, &(item, ref verdict)) in owed_verdicts.iter().enumerate() {
+                                if verdict == "verdict=queue"
                                     && unheld(&item.id)
                                     && let Some(candidate) =
                                         owed_candidate(item, fleet, &latest, repo)
-                                    && candidate.record.is_none_or(|r| {
+                                {
+                                    let released = candidate.record.is_none_or(|r| {
                                         r.status != LaneStatus::Parked
                                             || park_released(r, github.as_ref(), tick)
-                                    })
-                                    && matches!(judge(candidate), Ok(lane::LaunchPlace::Worker))
-                                {
-                                    winners.push(&item.id);
-                                }
-                            }
-                            // Only ready Urgent work that uses a worker place can exhaust the room.
-                            winners.sort_unstable();
-                            winner = winners
-                                .first()
-                                .copied()
-                                .filter(|_| winners.len() >= free as usize);
-                            if let Some(winner) = winner {
-                                for (item, verdict) in &mut owed_verdicts {
-                                    if !urgent(&item.id)
-                                        && verdict == "verdict=queue"
-                                        && unheld(&item.id)
-                                        && let Some(candidate) =
-                                            owed_candidate(item, fleet, &latest, repo)
-                                        && matches!(judge(candidate), Ok(lane::LaunchPlace::Worker))
-                                    {
-                                        *verdict = format!(
-                                            "verdict=outranked by={}",
-                                            winner.escape_debug()
-                                        );
+                                    });
+                                    if matches!(judge(candidate), Ok(lane::LaunchPlace::Worker)) {
+                                        let rank = rank(&item.id);
+                                        owed_checks.push((index, rank));
+                                        if released {
+                                            startable.push((rank, item.id.as_str()));
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        startable.sort_unstable();
+                        // The last free place must go to strictly higher priority work, not a tie.
+                        let cutoff = free.checked_sub(1).and_then(|i| startable.get(i as usize));
+                        let outranked_by = |rank| {
+                            cutoff
+                                .filter(|(cutoff_rank, _)| *cutoff_rank < rank)
+                                .and(startable.first())
+                                .map(|&(_, item)| item)
+                        };
+                        for (index, rank) in owed_checks {
+                            if let Some(winner) = outranked_by(rank) {
+                                owed_verdicts[index].1 =
+                                    format!("verdict=outranked by={}", winner.escape_debug());
                             }
                         }
                         let mut lines = Vec::new();
@@ -993,14 +992,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                                 .as_ref()
                                 .err()
                                 .and_then(|error| queued_compare(ctx, &reads, fleet, error));
-                            let outranked =
-                                matches!(verdict, Ok(lane::LaunchPlace::Worker)) && !urgent(item);
-                            lines.push(queued_line(
-                                item,
-                                verdict,
-                                compare,
-                                winner.filter(|_| outranked),
-                            ));
+                            let winner = match verdict {
+                                Ok(lane::LaunchPlace::Worker) => outranked_by(rank(item)),
+                                _ => None,
+                            };
+                            lines.push(queued_line(item, verdict, compare, winner));
                         }
                         lines.extend(queue_file_waits(
                             tick,

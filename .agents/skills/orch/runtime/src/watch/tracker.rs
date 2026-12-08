@@ -1700,6 +1700,10 @@ fn priority_of(priority: &Nullable<u64>) -> Option<u64> {
     }
 }
 
+pub(super) fn priority_rank(priority: Option<u64>) -> (bool, u64) {
+    priority.map_or((true, 0), |n| (false, n))
+}
+
 /// The inventory the heartbeat and verification read, from the open items
 /// and the fleet: the owed rows (`LANE_RUNNING_JQ`), the Verifying items
 /// and containers, the open unblocked items no lane holds. An item joined to
@@ -1774,7 +1778,7 @@ fn inventory_of(
         });
     }
     owed.sort_by(|a, b| {
-        let rank = |id: &str| priorities.get(id).map_or((true, 0), |&n| (false, n));
+        let rank = |id: &str| priority_rank(priorities.get(id).copied());
         rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
     });
     let held: BTreeSet<&str> = fleet

@@ -4643,11 +4643,16 @@ fn priority_tracker(world: &mut World, items: &[Value]) {
 }
 
 #[test]
-fn priority_urgent_queue_outranks_parked_resume() {
-    if !isolated_row("priority_urgent_queue_outranks_parked_resume") {
+fn priority_queue_outranks_lower_parked_resume() {
+    if !isolated_row("priority_queue_outranks_lower_parked_resume") {
         return;
     }
-    for (priority, expected) in [(2, "verdict=outranked by=KEN-Q"), (1, "verdict=queue")] {
+    for (queued, parked_priority, cap, expected) in [
+        (1, 2, "1", "verdict=outranked by=KEN-Q"),
+        (2, 2, "1", "verdict=queue"),
+        (2, 3, "1", "verdict=outranked by=KEN-Q"),
+        (2, 3, "2", "verdict=queue"),
+    ] {
         let mut world = queued_world();
         let mut parked = queue_lane(&world, "KEN-P", "parked", None, &["src/b.sh"]);
         parked["parked"] = json!({"head": "abc", "repo": "owner/repo", "at": SINCE, "hold": true});
@@ -4658,17 +4663,17 @@ fn priority_urgent_queue_outranks_parked_resume() {
         let lines = priority_heartbeat(
             &mut world,
             &[
-                item("KEN-Q", SINCE, "Todo", "unstarted", json!(1), &[]),
+                item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
                 item(
                     "KEN-P",
                     SINCE,
                     "In Progress",
                     "started",
-                    json!(priority),
+                    json!(parked_priority),
                     &[],
                 ),
             ],
-            "1",
+            cap,
             false,
         );
         assert!(
@@ -4677,7 +4682,7 @@ fn priority_urgent_queue_outranks_parked_resume() {
         );
         assert!(
             lines.contains(&format!(
-                "owed KEN-P state=in-progress priority={priority} lane=parked {expected}"
+                "owed KEN-P state=in-progress priority={parked_priority} lane=parked {expected}"
             )),
             "{lines:?}"
         );
@@ -4685,19 +4690,23 @@ fn priority_urgent_queue_outranks_parked_resume() {
 }
 
 #[test]
-fn priority_urgent_owed_first_launch_outranks_only_ready_work_it_can_displace() {
-    if !isolated_row("priority_urgent_owed_first_launch_outranks_only_ready_work_it_can_displace") {
+fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
+    if !isolated_row("priority_owed_candidate_outranks_only_ready_work_it_can_displace") {
         return;
     }
-    for (case, cap, expected) in [
-        ("first", "1", "outranked by=KEN-U"),
-        ("two places", "2", "ready"),
-        ("blocked label", "1", "ready"),
-        ("owner ask", "1", "ready"),
-        ("blocker", "1", "ready"),
-        ("stopped", "1", "outranked by=KEN-U"),
-        ("walled", "1", "ready"),
-        ("running", "2", "ready"),
+    for (case, priority, queued, cap, expected) in [
+        ("first", Some(1), Some(3), "1", "outranked by=KEN-U"),
+        ("first", Some(2), Some(3), "1", "outranked by=KEN-U"),
+        ("equal", Some(2), Some(2), "1", "ready"),
+        ("unset queue", Some(4), None, "1", "outranked by=KEN-U"),
+        ("unset owed", None, Some(4), "1", "ready"),
+        ("two places", Some(2), Some(3), "2", "ready"),
+        ("blocked label", Some(2), Some(3), "1", "ready"),
+        ("owner ask", Some(2), Some(3), "1", "ready"),
+        ("blocker", Some(2), Some(3), "1", "ready"),
+        ("stopped", Some(2), Some(3), "1", "outranked by=KEN-U"),
+        ("walled", Some(2), Some(3), "1", "ready"),
+        ("running", Some(2), Some(3), "2", "ready"),
     ] {
         let mut world = queued_world();
         let running = (case == "running").then(Owned::sleep);
@@ -4720,16 +4729,23 @@ fn priority_urgent_owed_first_launch_outranks_only_ready_work_it_can_displace() 
             &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": lanes}),
         );
         let blockers: &[&str] = if case == "blocker" { &["KEN-B"] } else { &[] };
-        let mut urgent = item("KEN-U", SINCE, "In Progress", "started", json!(1), blockers);
+        let mut owed = item(
+            "KEN-U",
+            SINCE,
+            "In Progress",
+            "started",
+            json!(priority),
+            blockers,
+        );
         if case == "blocked label" {
-            urgent["labels"] = json!(["blocked"]);
+            owed["labels"] = json!(["blocked"]);
         }
-        urgent["owner_ask"] = json!(case == "owner ask");
+        owed["owner_ask"] = json!(case == "owner ask");
         let lines = priority_heartbeat(
             &mut world,
             &[
-                item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
-                urgent,
+                item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
+                owed,
             ],
             cap,
             case == "walled",
@@ -4739,7 +4755,7 @@ fn priority_urgent_owed_first_launch_outranks_only_ready_work_it_can_displace() 
             "{case}: {lines:?}"
         );
         if case == "walled" {
-            assert!(lines.iter().any(|line| line.starts_with("owed KEN-U state=in-progress priority=1 lane=stopped verdict=dated harness=claude")), "{lines:?}");
+            assert!(lines.iter().any(|line| line.starts_with("owed KEN-U state=in-progress priority=2 lane=stopped verdict=dated harness=claude")), "{lines:?}");
         }
         if case == "running" {
             assert!(
@@ -4748,6 +4764,33 @@ fn priority_urgent_owed_first_launch_outranks_only_ready_work_it_can_displace() 
             );
         }
     }
+}
+
+#[test]
+fn priority_only_strictly_higher_candidates_count_against_free_places() {
+    if !isolated_row("priority_only_strictly_higher_candidates_count_against_free_places") {
+        return;
+    }
+    let mut world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []}));
+    let lines = priority_heartbeat(
+        &mut world,
+        &[
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
+            item("KEN-A", SINCE, "Todo", "unstarted", json!(2), &[]),
+            item("KEN-Z", SINCE, "Todo", "unstarted", json!(1), &[]),
+        ],
+        "2",
+        false,
+    );
+    assert!(
+        lines.contains(&"launch-queue KEN-Q verdict=outranked by=KEN-Z".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"owed KEN-A state=todo priority=2 lane=none verdict=queue".to_owned()),
+        "{lines:?}"
+    );
 }
 
 fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: bool) -> Vec<String> {
