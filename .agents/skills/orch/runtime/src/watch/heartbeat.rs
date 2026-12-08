@@ -47,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::error::Error;
-use crate::state::{self, FleetState, Lane};
+use crate::state::{self, FleetState, Lane, LaneStatus};
 use crate::verify::wire::Pull;
 use agent_runtime::clock;
 
@@ -55,7 +55,7 @@ use crate::ops::Host;
 use crate::ops::admission::{HeartbeatReads, ListedPull, narrow_published_holds};
 use crate::ops::{Clis, accounts, lane};
 use crate::settings::Settings;
-use crate::watch::tracker::{OwedItem, Shared};
+use crate::watch::tracker::{OpenHold, OwedItem, Shared};
 use crate::watch::verifying::Lines;
 use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime, Roster, text_or_dash};
@@ -341,14 +341,15 @@ fn wall_verdict(
     ctx: &Context,
     host: &Host,
     listings: &mut BTreeMap<String, Option<Roster>>,
-    owed: &OwedItem,
+    placement: (&str, &str, &str),
     time: ReadTime<'_>,
 ) -> String {
-    let unjudged = format!("verdict=unjudged harness={}", owed.harness);
+    let (placed_host, harness_word, model) = placement;
+    let unjudged = format!("verdict=unjudged harness={harness_word}");
     // The item's host as recorded, `local` included: the judge reads a
     // local item on this machine's listing whatever provider is set.
-    let listing = listings.entry(owed.host.clone()).or_insert_with(|| {
-        accounts::roster(&ctx.settings, Some(&owed.host), time)
+    let listing = listings.entry(placed_host.to_owned()).or_insert_with(|| {
+        accounts::roster(&ctx.settings, Some(placed_host), time)
             .map_err(|cause| note("accounts", &cause))
             .ok()
     });
@@ -357,26 +358,25 @@ fn wall_verdict(
     };
     // A harness none of the four, or a model whose provider nothing bills,
     // spends no account a listing bills.
-    let harness = Harness::parse(&owed.harness);
-    let (Some(harness), Some(billed)) = (harness, harness.and_then(|h| h.billed(&owed.model)))
-    else {
+    let harness = Harness::parse(harness_word);
+    let (Some(harness), Some(billed)) = (harness, harness.and_then(|h| h.billed(model))) else {
         return "verdict=queue".to_owned();
     };
     // A roster whose provider read failed is partial: an account the
     // provider holds may bill this pick, so the pick judges it, asking the
     // provider again.
-    if listing.provider_failure.is_none() && !listing.bills(billed, harness.pool(&owed.model)) {
+    if listing.provider_failure.is_none() && !listing.bills(billed, harness.pool(model)) {
         return "verdict=queue".to_owned();
     }
     let request = PickRequest {
-        model: (owed.model != "-").then(|| owed.model.clone()),
+        model: (model != "-").then(|| model.to_owned()),
         ..PickRequest::new(harness)
     };
     match accounts::pick_fleet(
         &ctx.settings,
         &ctx.path,
         host,
-        Some(&owed.host),
+        Some(placed_host),
         None,
         &request,
         Naming::Judge,
@@ -389,14 +389,14 @@ fn wall_verdict(
             ..
         } if walled > 0 => format!(
             "verdict=dated harness={} until={}",
-            owed.harness,
+            harness_word,
             walled_resets_at.unwrap_or_else(|| "-".to_owned())
         ),
         PickAnswer::None { .. } => unjudged,
         PickAnswer::Unjudged { cause } => {
             note(
                 "pick",
-                &format!("host={} harness={} {cause}", owed.host, owed.harness),
+                &format!("host={placed_host} harness={harness_word} {cause}"),
             );
             unjudged
         }
@@ -416,18 +416,27 @@ fn wall_verdict(
 
 /// The `owed` line: the record's fields, then the verdict,
 /// a merged delivery or a queue verdict needing no account read.
-fn owed_line(
+fn owed_verdict(
     ctx: &Context,
     host: &Host,
     listings: &mut BTreeMap<String, Option<Roster>>,
     owed: &OwedItem,
     time: ReadTime<'_>,
 ) -> String {
-    let verdict = match &owed.delivery {
+    match &owed.delivery {
         Some(delivery) => format!("verdict=merged {delivery}"),
         None if owed.harness == "-" => "verdict=queue".to_owned(),
-        None => wall_verdict(ctx, host, listings, owed, time),
-    };
+        None => wall_verdict(
+            ctx,
+            host,
+            listings,
+            (&owed.host, &owed.harness, &owed.model),
+            time,
+        ),
+    }
+}
+
+fn owed_line(owed: &OwedItem, verdict: &str) -> String {
     format!(
         "owed {} state={} priority={} lane={} {verdict}",
         owed.id,
@@ -435,6 +444,51 @@ fn owed_line(
         owed.priority,
         owed.lane
     )
+}
+
+/// A parked item can defer another launch only when the watch has seen
+/// its merge wait end. The overseer handles discretionary and ask resumes.
+fn park_released(lane: &Lane, github: Option<&super::github::Inventory>, tick: &Tick) -> bool {
+    let Some(park) = lane.extra.get("parked") else {
+        return false;
+    };
+    if park.get("hold").and_then(serde_json::Value::as_bool) == Some(true)
+        || park.get("ask").is_some()
+    {
+        return false;
+    }
+    let Some((repo, pr)) = super::github::recorded(lane) else {
+        return false;
+    };
+    let key = format!("{}#{pr}", repo.to_ascii_lowercase());
+    if park.get("until_pr").is_some() {
+        tick.baseline
+            .get(super::github::PARKED_UNTIL_ROW, &lane.item)
+            == Some(format!("{key} MERGED").as_str())
+    } else {
+        github
+            .and_then(|g| g.merged.get(&lane.item))
+            .is_some_and(|keys| keys.contains(&key))
+    }
+}
+
+fn owed_candidate<'a>(
+    item: &'a OwedItem,
+    fleet: &'a FleetState,
+    latest: &BTreeMap<&str, usize>,
+    repo: Option<&'a str>,
+) -> Option<lane::QueuedLaunchCandidate<'a>> {
+    let record = latest
+        .get(item.id.as_str())
+        .map(|&index| &fleet.lanes[index]);
+    if record.is_some_and(|r| {
+        r.item != item.id || r.status.in_flight() || r.extra.contains_key(state::PARK_OWED)
+    }) || fleet.launch_queue.contains(&item.id)
+        && record.is_none_or(|r| r.status != LaneStatus::Parked)
+    {
+        return None;
+    }
+    Some(lane::QueuedLaunchCandidate::new(&item.id, record, repo))
 }
 
 /// The comparison hint reuses the open pulls already displayed by this pass.
@@ -468,7 +522,19 @@ fn queued_compare(
     Some(pull.number)
 }
 
-fn queued_line(item: &str, verdict: crate::error::Result<()>, compare: Option<u64>) -> String {
+fn queued_line(
+    item: &str,
+    verdict: &crate::error::Result<lane::LaunchPlace>,
+    compare: Option<u64>,
+    winner: Option<&str>,
+) -> String {
+    if let Some(winner) = winner {
+        return format!(
+            "launch-queue {} verdict=outranked by={}",
+            item.escape_debug(),
+            winner.escape_debug()
+        );
+    }
     let key = verdict.as_ref().err().map_or("ready", |e| e.key());
     let mut line = format!("launch-queue {} verdict={key}", item.escape_debug());
     if let Err(error) = verdict {
@@ -524,7 +590,7 @@ const QUEUE_WAIT_BOUND: u64 = 12 * 60 * 60;
 fn queue_file_waits(
     tick: &Tick,
     queue: &[String],
-    checks: &[(&str, crate::error::Result<()>)],
+    checks: &[(&str, crate::error::Result<lane::LaunchPlace>)],
     changes: &mut Vec<Change>,
 ) -> Vec<String> {
     let clear = |identity| Change::Clear {
@@ -587,7 +653,7 @@ fn queue_file_waits(
     clippy::disallowed_methods,
     reason = "the heartbeat validates one fleet snapshot for lane inventory and read-only queue verdicts"
 )]
-fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
+fn read_fleet(path: &Path, compare_owed: bool) -> crate::error::Result<FleetState> {
     let snapshot = state::load(path)?.ok_or_else(|| {
         agent_runtime::Error::refused("fleet-missing", &[("path", &path.display().to_string())])
     })?;
@@ -596,11 +662,10 @@ fn read_fleet(path: &Path) -> crate::error::Result<FleetState> {
         .get("launch_queue")
         .and_then(serde_json::Value::as_array)
         .is_some_and(|queue| !queue.is_empty());
-    // Queue checks reject any open intent on the item. Join admission reads
-    // the latest launch even if it failed, and occupancy reads the exact
-    // close that owns a wall handoff even after confirmation.
+    // Admission rejects an open intent even for an item outside the queue.
+    // Join admission and occupancy also need some settled launch and close intents.
     snapshot.into_fleet_matching(path, |intent| {
-        has_queue
+        (has_queue || compare_owed)
             && (intent.open()
                 || matches!(
                     intent.op,
@@ -629,10 +694,11 @@ pub(super) fn admission_host<'a>(settings: &'a Settings, gh: &Path) -> Host<'a> 
 
 fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     let host = admission_host(&ctx.settings, &ctx.gh);
-    let (owed, quota, open, github, (open_items, terminal)) = {
+    let (owed, priorities, quota, open, github, (open_items, terminal)) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         (
             latest.tracker.as_ref().map(|t| t.owed.clone()),
+            latest.tracker.as_ref().map(|t| t.priorities.clone()),
             latest.quota.clone(),
             latest.tracker.as_ref().map(|t| t.open_unblocked.clone()),
             latest.github.clone(),
@@ -686,7 +752,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         open: open_items.as_ref(),
         terminal: &terminal,
     };
-    let mut fleet = read_fleet(&ctx.path);
+    let urgent = |item: &str| priorities.as_ref().and_then(|p| p.get(item)) == Some(&1);
+    let compare_owed = owed.as_ref().is_some_and(|items| {
+        items.iter().any(|item| urgent(&item.id)) && items.iter().any(|item| !urgent(&item.id))
+    });
+    let mut fleet = read_fleet(&ctx.path, compare_owed);
     match &fleet {
         Ok(fleet) => {
             let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
@@ -780,16 +850,11 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     {
         body(line.clone());
     }
-    // The owed list, or `owed unread` while the tracker duty has read
-    // nothing, so a standing tracker failure never reads as nothing owed.
-    match &owed {
-        None => body("owed unread".to_owned()),
-        Some(items) => {
-            for item in items {
-                body(owed_line(ctx, &host, &mut listings, item, time));
-            }
-        }
-    }
+    let mut owed_verdicts: Vec<_> = owed
+        .iter()
+        .flatten()
+        .map(|item| (item, owed_verdict(ctx, &host, &mut listings, item, time)))
+        .collect();
     let env = Env {
         now_secs: tick.wall,
         now_nanos: u128::from(tick.wall) * 1_000_000_000,
@@ -809,7 +874,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             Ok(lines) if !lines.is_empty() => {
                 lines.into_iter().for_each(&mut body);
                 drop(fleet);
-                fleet = read_fleet(&ctx.path);
+                fleet = read_fleet(&ctx.path, compare_owed);
             }
             Ok(_) => {}
             Err(error) => fail(format!(
@@ -818,48 +883,150 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             )),
         }
     }
-    match &fleet {
-        Ok(fleet) => match lane::queued_launch_checks(
-            &ctx.path,
-            fleet,
-            &env,
-            // The oversee workflow passes the item repository first.
-            ctx.repos.first().map(String::as_str),
-            &host,
-            &reads,
-        ) {
-            Ok(checks) => {
-                let checks = match checks {
-                    lane::QueuedLaunchChecks::AtCapacity => Vec::new(),
-                    lane::QueuedLaunchChecks::Judged(checks) => checks,
-                };
-                let waits = queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes);
-                for (item, verdict) in checks {
-                    if let Err(error) = &verdict
-                        && queued_unread(error)
-                    {
-                        fail(format!(
-                            "launch-queue-unread item={} key={} {error}",
-                            item.escape_debug(),
-                            error.key()
+    let queue_lines = match &fleet {
+        Ok(fleet) => {
+            let repo = ctx.repos.first().map(String::as_str);
+            let queued: Vec<_> = lane::queued_launch_candidates(fleet, repo).collect();
+            if queued.is_empty() && !compare_owed {
+                queue_file_waits(tick, &fleet.launch_queue, &[], &mut changes)
+            } else {
+                match lane::free_launch_places(&ctx.path, fleet, &env, &host) {
+                    Ok(free) => {
+                        let judge = |candidate| {
+                            lane::queued_launch_check(
+                                &ctx.path, fleet, candidate, &env, &host, &reads,
+                            )
+                        };
+                        let unheld = |item: &str| {
+                            open_items.as_ref().and_then(|open| open.get(item))
+                                == Some(&OpenHold::Unblocked)
+                        };
+                        let mut winners = Vec::new();
+                        let mut checks = Vec::new();
+                        let mut winner = None;
+                        if free > 0 {
+                            for candidate in queued {
+                                let item = candidate.item;
+                                let record = candidate.record;
+                                let verdict = judge(candidate);
+                                if urgent(item)
+                                    && unheld(item)
+                                    && matches!(verdict, Ok(lane::LaunchPlace::Worker))
+                                    && record
+                                        .is_none_or(|r| !r.extra.contains_key(state::PARK_OWED))
+                                    && record
+                                        .filter(|r| r.status == LaneStatus::Stopped)
+                                        .is_none_or(|r| {
+                                            r.harness.as_deref().is_none_or(|harness| {
+                                                let placement = (
+                                                    r.host.as_deref().unwrap_or(LOCAL),
+                                                    harness,
+                                                    r.model.as_deref().unwrap_or("-"),
+                                                );
+                                                wall_verdict(
+                                                    ctx,
+                                                    &host,
+                                                    &mut listings,
+                                                    placement,
+                                                    time,
+                                                ) == "verdict=queue"
+                                            })
+                                        })
+                                {
+                                    winners.push(item);
+                                }
+                                checks.push((item, verdict));
+                            }
+                            let latest = state::latest_carrying_rows(
+                                fleet.lanes.iter().map(Lane::item_keys),
+                            );
+                            for (item, verdict) in &owed_verdicts {
+                                if urgent(&item.id)
+                                    && verdict == "verdict=queue"
+                                    && unheld(&item.id)
+                                    && let Some(candidate) =
+                                        owed_candidate(item, fleet, &latest, repo)
+                                    && candidate.record.is_none_or(|r| {
+                                        r.status != LaneStatus::Parked
+                                            || park_released(r, github.as_ref(), tick)
+                                    })
+                                    && matches!(judge(candidate), Ok(lane::LaunchPlace::Worker))
+                                {
+                                    winners.push(&item.id);
+                                }
+                            }
+                            // Only ready Urgent work that uses a worker place can exhaust the room.
+                            winners.sort_unstable();
+                            winner = winners
+                                .first()
+                                .copied()
+                                .filter(|_| winners.len() >= free as usize);
+                            if let Some(winner) = winner {
+                                for (item, verdict) in &mut owed_verdicts {
+                                    if !urgent(&item.id)
+                                        && verdict == "verdict=queue"
+                                        && unheld(&item.id)
+                                        && let Some(candidate) =
+                                            owed_candidate(item, fleet, &latest, repo)
+                                        && matches!(judge(candidate), Ok(lane::LaunchPlace::Worker))
+                                    {
+                                        *verdict = format!(
+                                            "verdict=outranked by={}",
+                                            winner.escape_debug()
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let mut lines = Vec::new();
+                        for (item, verdict) in &checks {
+                            if let Err(error) = verdict
+                                && queued_unread(error)
+                            {
+                                fail(format!(
+                                    "launch-queue-unread item={} key={} {error}",
+                                    item.escape_debug(),
+                                    error.key()
+                                ));
+                            }
+                            let compare = verdict
+                                .as_ref()
+                                .err()
+                                .and_then(|error| queued_compare(ctx, &reads, fleet, error));
+                            let outranked =
+                                matches!(verdict, Ok(lane::LaunchPlace::Worker)) && !urgent(item);
+                            lines.push(queued_line(
+                                item,
+                                verdict,
+                                compare,
+                                winner.filter(|_| outranked),
+                            ));
+                        }
+                        lines.extend(queue_file_waits(
+                            tick,
+                            &fleet.launch_queue,
+                            &checks,
+                            &mut changes,
                         ));
+                        lines
                     }
-                    let compare = verdict
-                        .as_ref()
-                        .err()
-                        .and_then(|error| queued_compare(ctx, &reads, fleet, error));
-                    body(queued_line(item, verdict, compare));
+                    Err(error) => {
+                        fail(format!("launch-queue-unread cause={} {error}", error.key()));
+                        vec!["launch-queue unread".to_owned()]
+                    }
                 }
-                waits.into_iter().for_each(&mut body);
             }
-            Err(error) => {
-                fail(format!("launch-queue-unread cause={} {error}", error.key()));
-                body("launch-queue unread".to_owned());
-            }
-        },
-        Err(_) => body("launch-queue unread".to_owned()),
+        }
+        Err(_) => vec!["launch-queue unread".to_owned()],
+    };
+    // No successful tracker read is distinct from an empty owed list.
+    if owed.is_none() {
+        body("owed unread".to_owned());
     }
-    drop(fleet);
+    for (item, verdict) in owed_verdicts {
+        body(owed_line(item, &verdict));
+    }
+    queue_lines.into_iter().for_each(&mut body);
     if let Some(quota) = quota {
         body(quota.line(tick.wall));
     }
