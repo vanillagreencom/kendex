@@ -242,6 +242,7 @@ fn read_with(
     };
     let own = std::process::id();
     let uid = OnceCell::new();
+    let read_identity = &read_identity;
     let examine = |proof: &mut Proof, pid: u32, words: &[String]| {
         if !watch_run(words) {
             return;
@@ -253,7 +254,7 @@ fn read_with(
             parse_launch(words)
         };
         if let Some(launch) = launch {
-            inspect(proof, &requested, &uid, pid, launch);
+            inspect(proof, &requested, &uid, read_identity, pid, launch);
         }
     };
     runtime_pids.remove(&own);
@@ -390,6 +391,7 @@ fn inspect(
     proof: &mut Proof,
     requested: &MailboxDirectory,
     uid: &OnceCell<Result<u32, String>>,
+    read_identity: impl Fn(u32) -> Reading<process::Identity>,
     pid: u32,
     launch: Launch,
 ) {
@@ -418,6 +420,9 @@ fn inspect(
     };
     match confirmed {
         Ok(root) => probe(proof, &mut watch, root),
+        // A watch that exited can remove its mailbox and claim before its
+        // process row goes, and it holds no mailbox.
+        Err(_) if matches!(read_identity(pid), Reading::Gone) => return,
         Err(cause) => {
             proof.incomplete(format!("{cause} pid={pid}"));
             watch.cause = Some(cause);

@@ -12062,6 +12062,7 @@ fn an_unconfirmed_wall_replacement_keeps_its_marker_until_its_launch_settles_and
             .to_owned();
         if confirms {
             std::fs::write(checkout.join(".stub-composer"), "").unwrap();
+            await_drawn(&server, &replacement, "? for shortcuts");
         } else {
             let ended = tmux(&server.socket, &["kill-pane", "-t", &replacement]);
             assert!(ended.status.success());
