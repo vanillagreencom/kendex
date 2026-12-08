@@ -57,7 +57,9 @@ Future holds persist privately per credential binding on this host:
 
 A usable future deadline ends the current GraphQL attempt without retry HTTP. Missing, invalid or elapsed resets keep the existing bounded retry. Attachment downloads keep their separate retry loop and do not consult the GraphQL hold.
 
-An `activate` or `complete` that answers with a quota refusal is held:
+If `complete` reports `error:"approved-triage-proof-committed"`, keep its `issue`, `comment_id` and `cause`. Linear acknowledged the proof comment, but the readback was unread or did not match. Do not replay the evidence write, even if stderr also reports quota. Once reads are available, run `issues get [ISSUE_ID] --approved-triage-file [APPROVAL_PATH]`. If the attributed checklist reads `Done`, reconcile with `issues complete [ISSUE_ID] --approved-triage-file [APPROVAL_PATH]` without new proof or a new merge timestamp. Otherwise leave completion unresolved and return the receipt to the owner bound to the approval.
+
+An `activate` or `complete` that answers with a quota refusal without that receipt is held:
 
 1. Keep the held command and its `--summary-file` or body file under `tmp/`. The held command is:
    - After `complete` reports structured `error: supersession-incomplete`: run `retry.action` with `retry.options`. Stdout preserves the successful transition and stderr gives `already_done: true` with `retry.resource`, `retry.action`, `retry.issue`, and `retry.options`. The retry reads the completed checklist from the issue. It needs only `--retry-supersession` and can run after the evidence file is removed.

@@ -251,6 +251,9 @@ fn verdict(
     tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|error| {
         let (cause, detail) = match error {
             VerdictUnread::Cause(cause) => (cause, None),
+            VerdictUnread::Linear(error) if error.key() == "terminal-authority-unread" => {
+                return error;
+            }
             VerdictUnread::Linear(error) => {
                 // Keep the quota cause callers defer on, with the read's own refusal.
                 let cause = if error.key() == "supersession-unsettled" {
@@ -287,6 +290,7 @@ struct LaneSnapshot {
     intents: Vec<Intent>,
     valid_mail_root: bool,
     phase: Option<ops::cycle::PhaseWindow>,
+    decisions: Value,
 }
 
 /// The item's one lane record, with the tmux socket the controller record
@@ -351,6 +355,11 @@ fn read_lane(path: &Path, item: &str, watch: Option<PathBuf>) -> Result<LaneSnap
                 intents: fleet.intents,
                 valid_mail_root,
                 phase: ops::cycle::phase_window(lane, &fleet.fleet_log),
+                decisions: snapshot
+                    .doc
+                    .get("triage_decisions")
+                    .cloned()
+                    .unwrap_or_default(),
             })
         }
         many => Err(refused(
@@ -376,6 +385,7 @@ pub fn close_lane(
         intents,
         valid_mail_root,
         phase,
+        decisions,
     } = read_lane(path, &r.item, super::fleet_reach(settings)?.socket)?;
     let who = Identity::of(&lane, &r.identity)?;
     if (r.require_merge || r.recover_close_out) && r.mode != CloseMode::Close {
@@ -414,6 +424,7 @@ pub fn close_lane(
         &lane,
         who.may_have_linear_primary(&r.item),
         &r.mode,
+        &decisions,
     );
     let asked = match &r.mode {
         CloseMode::TerminalState => {
@@ -816,6 +827,7 @@ struct Landing {
     box_gap: Option<String>,
     box_gap_delivery: Option<state::BoxDelivery>,
     box_check_delivery: Option<state::BoxDelivery>,
+    refresh_primary: bool,
 }
 
 struct BoxCompletion<'a> {
@@ -1309,20 +1321,12 @@ impl Close<'_> {
                 || held_for_boxes
                 || recorded_pr.is_some() && self.delivery_proof.borrow().is_none())
             && (completed || matches!(ground, Ground::Ended("merged")));
-        let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
-            let item = self.item();
-            let unread =
-                |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            let approval = boxes::approved_checklist(self.settings, item).map_err(unread)?;
-            if direct_or_no_pr && let Some(scope) = &approval {
-                scope
-                    .require_complete(self.settings, item)
-                    .map_err(unread)?;
-            }
-            approval.is_some()
-        } else {
-            false
-        };
+        let approved_close =
+            if self.who.may_have_linear_primary(self.item()) && (direct_or_no_pr || implicit_pr) {
+                self.read.primary_approved(direct_or_no_pr)?
+            } else {
+                false
+            };
         let (mut record, mut open) = (false, false);
         if !(held.is_none() && !named && recorded_for_boxes)
             && held.is_none_or(|held| {
@@ -1390,7 +1394,6 @@ impl Close<'_> {
         if delivery.is_some() || box_work.is_some() && recorded_pr.is_some() {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
-        let mut refresh_primary = false;
         if let Some((cause, done)) = box_work
             && let Some(BoxCompletion {
                 item: key,
@@ -1398,7 +1401,7 @@ impl Close<'_> {
                 result: completion,
             }) = self.boxes(cause, done, &mut landing.notes)?
         {
-            refresh_primary = completion.may_have_written();
+            landing.refresh_primary = completion.may_have_written();
             let boxes_disposed = disposal.is_some_and(|d| d.of.boxes());
             let checked = match completion {
                 boxes::Completion::Settled(note) => {
@@ -1450,6 +1453,16 @@ impl Close<'_> {
                         &[("item", self.item()), ("cause", &retry.cause)],
                     ));
                 }
+                boxes::Completion::ProofCommitted(receipt) => {
+                    return Err(refused(
+                        boxes::PROOF_COMMITTED,
+                        &[
+                            ("issue", &receipt.issue),
+                            ("comment_id", &receipt.comment_id),
+                            ("cause", &receipt.cause),
+                        ],
+                    ));
+                }
                 boxes::Completion::Unsettled { note, comment, .. } if boxes_disposed => {
                     if held.is_none_or(|held| held.box_gap.is_none())
                         && let Some(comment) = comment
@@ -1484,15 +1497,6 @@ impl Close<'_> {
             if checked {
                 landing.box_check_delivery = delivery;
             }
-        }
-        if !matches!(
-            ground,
-            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
-        ) && !linear_cli_absent(&self.settings.reads.tracker_cli)
-        {
-            // Close ground can keep the item files after an unread tracker
-            // verdict. A full close still removes the lane's retry route.
-            self.read.settle(self.settings, refresh_primary)?;
         }
         landing.disposed = disposal
             .filter(|_| record || open)
@@ -1572,7 +1576,21 @@ impl Close<'_> {
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        // Terminal approved proof has already been attributed. A delivery
+        // read cannot improve it or authorize a new comment.
+        if self.read.approved_primary_completed()? {
+            return Ok(None);
+        }
+        let approved = self.read.primary_approved(false)?;
+        let result = boxes::complete(
+            self.settings,
+            Path::new("gh"),
+            item,
+            &merged,
+            cause,
+            done,
+            approved,
+        );
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {
             item: Some(item),
@@ -2494,6 +2512,20 @@ impl Close<'_> {
         landing: Landing,
         retry_close: Option<String>,
     ) -> Result<Closed> {
+        if matches!(self.r.mode, CloseMode::Close | CloseMode::IfTerminal)
+            && !matches!(
+                ground,
+                Ground::Keep(_)
+                    | Ground::DoneCleanup(_)
+                    | Ground::Held(state::CloseGround::NoLanding { .. })
+            )
+            && self.lane.status != LaneStatus::Done
+            && (!linear_cli_absent(&self.settings.reads.tracker_cli)
+                || self.read.needs_approval_read())
+        {
+            // Held closes can skip landing, but still remove the lane's retry route.
+            self.read.settle(landing.refresh_primary)?;
+        }
         let close_reads = self.close_reads.take();
         let admitted = self.admitted_intent.borrow().clone().or(retry_close);
         let checklist_done = self.admitted_intent.borrow().is_some().then_some(false);

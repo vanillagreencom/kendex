@@ -54,10 +54,29 @@ case "$query" in
     else
       result='{"commentCreate":{"success":true,"comment":{"id":"comment-id","body":"summary","user":{"name":"Test"},"issue":{"identifier":"PROJ-1"}}}}'
     fi ;;
-  *'query IssueRefs('*)
+  *'query IssueRefs('*'comments {'*)
+    [[ "$query" == *'user { id }'* && "$query" == *'botActor { id }'* ]]
     result=$(jq -cn --argjson issue "$issue" --slurpfile comments "$APPROVED_COMMENTS" '
-      {issues:{nodes:[$issue + {comments:{nodes:$comments,pageInfo:{hasNextPage:false}}}], pageInfo:{hasNextPage:false}}}')
-    ;;
+      {issues:{nodes:[$issue + {comments:{nodes:$comments[:1],pageInfo:{hasNextPage:true,endCursor:"proof-next"}}}],
+        pageInfo:{hasNextPage:false}}}') ;;
+  *'query ContinueConnection('*'comments(first:'*)
+    [[ "$query" == *'user { id }'* && "$query" == *'botActor { id }'* ]]
+    jq -e --arg uuid "$APPROVED_UUID" '.variables.id == $uuid and .variables.after == "proof-next"' <<<"$payload" >/dev/null
+    if [[ "$PROOF_READBACK" == failed-page ]] && jq -se 'any(.[]; .id == "proof-2")' "$APPROVED_COMMENTS" >/dev/null; then
+      printf '%s' '{"errors":[{"message":"fixture proof continuation unread"}]}___HTTP_CODE___200'
+      exit 0
+    fi
+    result=$(jq -cn --arg uuid "$APPROVED_UUID" --arg mode "$PROOF_READBACK" --slurpfile comments "$APPROVED_COMMENTS" '
+      {issue:{id:$uuid,comments:{pageInfo:{hasNextPage:false},nodes:[$comments[1:][] |
+        if .id != "proof-2" then .
+        elif $mode == "wrong-actor" then .botActor.id = "other-app"
+        elif $mode == "different-id" then .id = "other-id"
+        else . end]}}}') ;;
+  *'query IssueRefs('*)
+    if [[ "$query" != *'syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }'* ]]; then
+      issue=$(jq -c 'del(.syncedWith)' <<<"$issue")
+    fi
+    result=$(jq -cn --argjson issue "$issue" '{issues:{nodes:[$issue], pageInfo:{hasNextPage:false}}}') ;;
   *'workflowStates(filter:'*)
     result='{"workflowStates":{"nodes":[{"id":"state-done","type":"completed"}],"pageInfo":{"hasNextPage":false}}}'
     if [[ "$CASE_FORM" == approved && "$payload" == *Verifying* ]]; then
@@ -192,8 +211,13 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
       XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" PATH="$TMP_ROOT/bin:$PATH" \
       LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM= LINEAR_REQUIRE_REACH= SYNC_MODE=synced \
       CASE_FORM=approved APPROVED_UUID="$uuid" APPROVED_COMMENTS="$comments" CURL_PAYLOAD_LOG="$log" \
-      "$BASH" "$LINEAR" issues "$@"
+      PROOF_READBACK="${readback_mode:-readable}" "$BASH" "$LINEAR" issues "$@"
   )
+  raw=$(approved_linear bulk-get PROJ-1 --format=raw)
+  assert_jq "raw bulk issue carries GitHub sync identity" "$raw" '
+    .issues.nodes[0].syncedWith == [{metadata:{owner:"Reporter",repo:"Project",number:42}}]'
+  safe=$(approved_linear bulk-get PROJ-1 --format=safe)
+  assert_jq "safe bulk issue does not expose sync metadata" "$safe" 'length == 1 and (.[0] | has("syncedWith") or has("github_sync") | not)'
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "approved read excludes the edited body and same-user forgery" "$readback" \
     '(.description | contains("- [ ] Prove the approved branch")) and (.description | contains("Outside replacement") or contains("outsider") | not)'
@@ -211,8 +235,10 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
   approved_linear "${branch_args[@]}" >/dev/null
   approved_linear "${branch_args[@]}" >/dev/null
   assert "retry keeps one attributed branch proof" jq -se '[.[] | select(.botActor.id == "proof-app")] | length == 1' "$comments"
-  approved_linear complete PROJ-1 --approved-triage-file "$approval" --done-when-met 2 \
-    --evidence-file "$TMP_ROOT/approved-live-proof" >/dev/null
+  cp -- "$comments" "$TMP_ROOT/branch-comments"
+  live_args=(complete PROJ-1 --approved-triage-file "$approval" --done-when-met 2
+    --evidence-file "$TMP_ROOT/approved-live-proof")
+  approved_linear "${live_args[@]}" >/dev/null
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "both approved proof rows survive live reread" "$readback" '
     .merged_at == "2026-12-01T10:00:00Z" and
@@ -220,4 +246,34 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
   assert "mirror completion wire mutations carry state only" jq -se '
     [.[] | select(.query | contains("issueUpdate")) | .variables.input]
     | length == 3 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
+
+  for readback_mode in failed-page wrong-actor different-id; do
+    cp -- "$TMP_ROOT/branch-comments" "$comments"
+    : >"$log"
+    cause=readback-unmatched
+    args=("${live_args[@]}")
+    case "$readback_mode" in
+      failed-page) cause=readback-unread ;;
+      wrong-actor) args+=(--record-evidence-only) ;;
+    esac
+    rc=0
+    approved_linear "${args[@]}" >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
+    assert_eq "$readback_mode leaves completion unresolved" "$rc" 1
+    receipt=$(jq -Rsc '[split("\n")[] | fromjson? | select(.error == "approved-triage-proof-committed")]' "$TMP_ROOT/err")
+    assert "$readback_mode reports exactly the acknowledged comment and cause" jq -e --arg cause "$cause" '
+      . == [{error:"approved-triage-proof-committed",issue:"PROJ-1",comment_id:"proof-2",cause:$cause}]' <<<"$receipt"
+    if [[ "$readback_mode" == failed-page ]]; then
+      assert_file_contains "receipt preserves the failed continuation diagnostic" "$TMP_ROOT/err" 'fixture proof continuation unread'
+    fi
+    assert "$readback_mode writes one comment and no issue state or description" jq -se '
+      [.[] | select(.query | test("^\\s*mutation")) | .query | test("commentCreate")] == [true]' "$log"
+
+    readback=$(readback_mode=readable approved_linear get PROJ-1 --approved-triage-file "$approval")
+    assert_jq "$readback_mode reconciles by reading the attributed later page" "$readback" '
+      .completion_state == "Done" and (.description | contains("Evidence: observed approved deployment"))'
+    readback_mode=readable approved_linear complete PROJ-1 --approved-triage-file "$approval" >/dev/null
+    assert "$readback_mode reconciles state only without another comment" jq -se '
+      [.[] | select(.query | test("^\\s*mutation")) | {comment:(.query | test("commentCreate")),input:.variables.input}]
+      | length == 2 and .[0].comment and .[1] == {comment:false,input:{stateId:"state-done"}}' "$log"
+  done
 fi

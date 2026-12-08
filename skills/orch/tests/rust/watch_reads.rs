@@ -847,7 +847,7 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             world.linear(
                 "issues bulk-get",
                 json!({"body": {"issues": {"nodes": [
-                    {"identifier": "KEN-1", "state": {"type": "started"}, "children": {"nodes": []}}
+                    {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "started"}, "children": {"nodes": []}}
                 ]}}}),
             );
             let fleet = if trigger == "dequeued" {
@@ -864,7 +864,7 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             world.linear(
                 "issues bulk-get",
                 json!({"body": {"issues": {"nodes": [
-                    {"identifier": "EXT-2", "state": {"type": "started"}, "children": {"nodes": []}}
+                    {"identifier": "EXT-2", "syncedWith": [], "state": {"type": "started"}, "children": {"nodes": []}}
                 ]}}}),
             );
         }
@@ -937,7 +937,7 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             world.linear(
                 "issues bulk-get",
                 json!({"body": {"issues": {"nodes": [
-                    {"identifier": id, "state": {"type": kind}, "children": {"nodes": []}}
+                    {"identifier": id, "syncedWith": [], "state": {"type": kind}, "children": {"nodes": []}}
                 ]}}}),
             );
         }
@@ -1345,7 +1345,7 @@ fn a_dependency_park_with_an_unread_legacy_phase_holds_in_manual_and_watch_close
     world.linear("statuses list", statuses());
     world.linear("issues list", json!({"body": []}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": null, "children": {"nodes": []}}
+        {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "completed"}, "description": null, "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
     world.gh(
@@ -1770,7 +1770,7 @@ fn a_github_pass_keeps_merge_and_audit_lines_with_search_quota_spent() {
         world.linear("statuses list", statuses());
         world.linear("issues list", json!({"body": []}));
         let nodes: Vec<_> = (1..=item_count).map(|n| json!({
-            "identifier": format!("KEN-{n}"),
+            "identifier": format!("KEN-{n}"), "syncedWith": [],
             "state": {"type": if n == 1 { "completed" } else { "started" }},
             "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []},
         })).collect();
@@ -2532,11 +2532,11 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     let open_box = "Intro\n\n## Done when\n- [x] Branch\n  Evidence: yes\n- [ ] Post-merge: Read release; Where: feed; Why after merge: publish; Trigger: release owner/repo v*; Deadline: +24h\n";
     let legacy = "- [ ] Legacy outside box\n\n## Done when\n- [x] Branch\n  Evidence: yes\n\n**Supersedes**:\n- KEN-6 (at-completion): Replaced scope";
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n", "children": {"nodes": []}},
-        {"identifier": "KEN-2", "state": {"type": "completed"}, "description": open_box, "children": {"nodes": []}},
-        {"identifier": "KEN-3", "state": {"type": "canceled"}, "description": null, "children": {"nodes": []}},
-        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
-        {"identifier": "KEN-5", "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
+        {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n", "children": {"nodes": []}},
+        {"identifier": "KEN-2", "syncedWith": [], "state": {"type": "completed"}, "description": open_box, "children": {"nodes": []}},
+        {"identifier": "KEN-3", "syncedWith": [], "state": {"type": "canceled"}, "description": null, "children": {"nodes": []}},
+        {"identifier": "KEN-4", "syncedWith": [], "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
+        {"identifier": "KEN-5", "syncedWith": [], "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
     // The head lists and searches of the four items answer nothing.
@@ -2636,9 +2636,9 @@ fn a_terminal_item_with_no_recorded_close_gets_one_close_request() {
     // only once the key moves.
     let settings = world.settings(&[]);
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-2", "state": {"type": "canceled"}, "description": open_box, "children": {"nodes": []}},
-        {"identifier": "KEN-4", "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
-        {"identifier": "KEN-5", "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
+        {"identifier": "KEN-2", "syncedWith": [], "state": {"type": "canceled"}, "description": open_box, "children": {"nodes": []}},
+        {"identifier": "KEN-4", "syncedWith": [], "state": {"type": "started"}, "description": "", "children": {"nodes": []}},
+        {"identifier": "KEN-5", "syncedWith": [], "state": {"type": "completed"}, "description": legacy, "children": {"nodes": []}}
     ]}}}));
     let mut body = tracker::body(world.context(settings, None));
     // The store cannot land the close's write: the state directory admits
@@ -2941,7 +2941,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         world.linear("statuses list", statuses());
         world.linear("issues list", json!({"body": []}));
         world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-            {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
+            {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
         ]}}}));
         quiet_github(&mut world);
         // The merged index's reads of the item: its head branch's closed
@@ -3155,7 +3155,7 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
     world.linear("statuses list", statuses());
     world.linear("issues list", json!({"body": []}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
+        {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
     ]}}}));
     quiet_github(&mut world);
     world.gh(
@@ -3394,7 +3394,7 @@ fn tracker_retry_keeps_the_manually_held_delivery_when_a_second_pull_lands() {
     world.linear("issues list", json!({"body": []}));
     let tracker = |verdict| {
         json!({"body": {"issues": {"nodes": [
-            {"identifier": "KEN-1", "state": {"type": verdict}, "description": "## Done when\n- [x] Done\n  Evidence: landed\n", "children": {"nodes": []}}
+            {"identifier": "KEN-1", "syncedWith": [], "state": {"type": verdict}, "description": "## Done when\n- [x] Done\n  Evidence: landed\n", "children": {"nodes": []}}
         ]}}})
     };
     world.linear("issues bulk-get", tracker("started"));
@@ -3539,7 +3539,7 @@ fn terminal_close_retries_supersession_after_completion_writes_done() {
                     boxes.to_owned()
                 };
                 let state = if id == target { "started" } else { "completed" };
-                json!({"identifier": id, "state": {"type": state}, "description": description})
+                json!({"identifier": id, "syncedWith": [], "state": {"type": state}, "description": description})
             })
             .collect();
         world.linear("statuses list", statuses());
@@ -3767,7 +3767,7 @@ refuse_cancel() {{
 case "$1 ${{2-}}" in
     'issues bulk-get')
         jq -cn --arg type "$state" --rawfile description "$description" \
-            '{{issues:{{nodes:[{{identifier:"KEN-1",state:{{type:$type}},description:$description}}]}}}}'
+            '{{issues:{{nodes:[{{identifier:"KEN-1",syncedWith:[],state:{{type:$type}},description:$description}}]}}}}'
         ;;
     'graphql --query')
         jq -cn --arg type "$state" --arg name "$name" --rawfile description "$description" \
@@ -8231,11 +8231,11 @@ fn a_github_refusal_leaves_the_trackers_triage_line_and_close_intact() {
     );
     world.linear("issues list", json!({"body": open}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
-        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}},
-        {"identifier": "KEN-2", "state": {"type": "triage"}, "children": {"nodes": []}},
-        {"identifier": "KEN-3", "state": {"type": "unstarted"}, "children": {"nodes": []}},
-        {"identifier": "KEN-4", "state": {"type": "backlog"}, "children": {"nodes": []}},
-        {"identifier": "KEN-5", "state": {"type": "unstarted"}, "children": {"nodes": []}}
+        {"identifier": "KEN-1", "syncedWith": [], "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}},
+        {"identifier": "KEN-2", "syncedWith": [], "state": {"type": "triage"}, "children": {"nodes": []}},
+        {"identifier": "KEN-3", "syncedWith": [], "state": {"type": "unstarted"}, "children": {"nodes": []}},
+        {"identifier": "KEN-4", "syncedWith": [], "state": {"type": "backlog"}, "children": {"nodes": []}},
+        {"identifier": "KEN-5", "syncedWith": [], "state": {"type": "unstarted"}, "children": {"nodes": []}}
     ]}}}));
     world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
         "lanes": [{"item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "harness": "codex", "window": null, "host": null,

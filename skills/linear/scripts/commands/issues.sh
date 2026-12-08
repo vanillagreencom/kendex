@@ -331,13 +331,15 @@ Activate Options:
 
 Complete Options:
   On Done, exact at-completion entries under **Supersedes**: are commented
-  and canceled. Malformed entries are reported and skipped; related links
-  and Related prose grant no cancellation authority.
+  and canceled only for issues without GitHub sync. --synced-description
+  permits description writes, not cancellation. Malformed entries are
+  reported and skipped; related links and prose grant no cancellation authority.
   Pending children require disposition before cancellation. Failed required
   effects exit nonzero even after Done, preserving the transition result and
   structured supersession-incomplete retry options without summary flags.
   --retry-supersession  Retry the supersession effects of an already-Done
-                        issue. Use this option alone.
+                        issue. For GitHub-synced issues, succeed without effects.
+                        Use this option alone.
   --format <fmt>        Output format: ids (identifier only); default is JSON.
   --summary <text>       Post a summary comment, then apply the checklist state
   --summary-file <path>  Read the summary from a file (preferred for markdown)
@@ -884,6 +886,9 @@ bulk_get_issues() {
                 parent { id identifier title }
                 children { pageInfo { hasNextPage endCursor } nodes { id identifier title state { name type } } }
 '"$ISSUE_RELATION_FIELDS"
+    if [[ "$FORMAT" == raw ]]; then
+        fields="$fields"$'\n''syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }'
+    fi
 
     local result
     result=$(linear_issue_refs_read "$fields" "$refs") || return 1
@@ -2184,15 +2189,17 @@ issue_description_write() {
     printf 'false\n'
 }
 
-# Linear's GitHub sync propagates description writes to the linked issue.
-# Classify the internal write read without extending the public bundle format.
-require_unsynced_description() {
-    local issue_id="$1" issue_result="$2" description_write="$3" consent="$4" formatted links
-    [[ "$description_write" == true && "$consent" == false ]] || return 0
-    formatted=$(jq -c '{github_sync: [(.issue.syncedWith // [])[] | (.metadata // {})
+github_sync_links() {
+    jq -r '[(.issue.syncedWith // [])[] | (.metadata // {})
         | select(.owner and .repo and .number)
-        | "\(.owner | ascii_downcase)/\(.repo | ascii_downcase)#\(.number)"]}' <<<"$issue_result") || return 1
-    links=$(jq -r '(.github_sync // []) | join(",")' <<<"$formatted") || return 1
+        | "\(.owner | ascii_downcase)/\(.repo | ascii_downcase)#\(.number)"] | join(",")' <<<"$1"
+}
+
+# Linear's GitHub sync propagates description writes to the linked issue.
+require_unsynced_description() {
+    local issue_id="$1" issue_result="$2" description_write="$3" consent="$4" links
+    [[ "$description_write" == true && "$consent" == false ]] || return 0
+    links=$(github_sync_links "$issue_result") || return 1
     if [ -n "$links" ]; then
         printf 'linear: refused=synced-description issue=%s github=%s override=--synced-description\n' "$issue_id" "$links" >&2
         return 1
@@ -3700,12 +3707,17 @@ complete_superseded_issues() {
 }
 
 retry_issue_supersession() {
-    local issue="$1" result replacement description parsed identity
+    local issue="$1" result replacement description parsed identity links
     linear_guard_issue_team complete "$issue" || return 1
     result=$(get_issue "$issue" --format=raw) || return 1
     if ! jq -e '.issue.state.type == "completed"' <<<"$result" >/dev/null; then
         jq -cn --arg issue "$issue" '{error: "supersession-retry-not-done", issue: $issue}' >&2
         return 1
+    fi
+    links=$(github_sync_links "$result") || return 1
+    if [ -n "$links" ]; then
+        jq -c '.issue | {success: true, identifier, state: .state.name}' <<<"$result"
+        return
     fi
     replacement=$(jq -er '.issue.identifier' <<<"$result") || return 1
     identity=$(jq -er '.issue.id | strings | select(length > 0)' <<<"$result") || return 1
@@ -3805,7 +3817,7 @@ approved_triage_read() {
 
 approved_triage_record() {
     local issue="$1" approval="$2" prior="$3" stamp="$4" met="$5" retire="$6" proof="$7"
-    local patch reply comment_id checked marker
+    local patch reply comment_id checked marker cause
     patch=$(jq -ce --arg at "$stamp" --argjson met "$met" --argjson retire "$retire" \
         --argjson proof "$proof" '
         .boxes as $old
@@ -3824,13 +3836,21 @@ approved_triage_record() {
     marker=$(jq -r '.marker' <<<"$approval") || return 1
     reply=$("$BASH" "$SCRIPT_DIR/comments.sh" create "$issue" \
         --body "## Verification"$'\n\n'"${marker}"$'\n'"Proof: ${patch}") || return 1
-    comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(length > 0)' <<<"$reply") || return 1
-    checked=$(approved_triage_progress "$issue" "$approval") || return 1
-    jq -e --arg id "$comment_id" --argjson patch "$patch" '
+    comment_id=$(jq -er 'select(.success == true) | .data.comment.id | strings | select(test("\\S"))' <<<"$reply") || return 1
+    if ! checked=$(approved_triage_progress "$issue" "$approval"); then
+        cause=readback-unread
+    elif jq -e --arg id "$comment_id" --argjson patch "$patch" '
         .records[$id] == $patch and (.boxes as $boxes |
           all($patch.boxes | to_entries[]; $boxes[.key].action == .value.action))
         and ($patch.merged_at == "" or .merged_at == $patch.merged_at)
-    ' <<<"$checked" >/dev/null
+    ' <<<"$checked" >/dev/null; then
+        return 0
+    else
+        cause=readback-unmatched
+    fi
+    jq -cn --arg issue "$issue" --arg id "$comment_id" --arg cause "$cause" \
+        '{error: "approved-triage-proof-committed", issue: $issue, comment_id: $id, cause: $cause}' >&2
+    return 1
 }
 
 # Complete an issue from its checklist and recorded evidence.
@@ -4210,6 +4230,10 @@ complete_issue() {
         fi
     fi
 
+    local links=""
+    if [[ "$completion_phase" == Done && -z "$approval" ]]; then
+        links=$(github_sync_links "$issue_result") || return 1
+    fi
     [ "$synced_description" != true ] || update_args+=(--synced-description)
     if [[ -n "$post_merge_at" && -z "$approval" ]]; then
         update_args+=(--post-merge-at "$post_merge_at")
@@ -4306,9 +4330,8 @@ complete_issue() {
         return 1
     fi
 
-    # Only the filing's explicit block grants cancellation authority. Related
-    # links are informational, and a Verifying item has not completed yet.
-    if [[ "$completion_phase" == Done && -z "$approval" ]]; then
+    # Synced text carries outside edits, not independent cancellation authority.
+    if [[ "$completion_phase" == Done && -z "$approval" && -z "$links" ]]; then
         local replacement
         replacement=$(jq -er '.issue.identifier' <<<"$issue_result") || return 1
         if ! complete_superseded_issues "$replacement" "${description%.}" "$source_uuid"; then

@@ -655,11 +655,65 @@ pub(super) struct BulkNode {
     state: StateType,
     #[serde(default)]
     children: Nullable<ChildNodes>,
+    #[serde(default, rename = "syncedWith")]
+    synced_with: Value,
 }
 
 impl BulkNode {
+    fn github_synced(&self) -> Option<bool> {
+        let mut synced = false;
+        for link in self.synced_with.as_array()? {
+            let metadata = link.get("metadata")?.as_object()?;
+            if metadata.is_empty() {
+                continue;
+            }
+            for field in ["owner", "repo"] {
+                if metadata.get(field)?.as_str()?.trim().is_empty() {
+                    return None;
+                }
+            }
+            if metadata.get("number")?.as_u64()? == 0 {
+                return None;
+            }
+            synced = true;
+        }
+        Some(synced)
+    }
+
+    fn approval(
+        &self,
+        decisions: &Value,
+    ) -> std::result::Result<Option<boxes::ApprovedChecklist>, String> {
+        let synced = self.github_synced().ok_or("github-sync-metadata-unread")?;
+        boxes::terminal_checklist(decisions, &self.identifier, synced)
+    }
+
+    fn assess(
+        &self,
+        settings: &Settings,
+        decisions: &Value,
+    ) -> std::result::Result<TerminalAssessment, String> {
+        if dropped(&self.state.kind) {
+            return Ok(TerminalAssessment::Dropped);
+        }
+        let Some(approval) = self.approval(decisions)? else {
+            return Ok(TerminalAssessment::Ordinary);
+        };
+        let verdict = if self.state.kind == "completed" {
+            match approval.require_complete(settings, &self.identifier) {
+                Ok(()) => TerminalState::Completed,
+                Err(cause) if cause == boxes::CHECKLIST_OPEN => TerminalState::Open,
+                Err(cause) => return Err(cause),
+            }
+        } else {
+            TerminalState::Open
+        };
+        Ok(TerminalAssessment::Approved(verdict))
+    }
+
     fn may_owe_supersession(&self) -> bool {
         self.state.kind == "completed"
+            && self.github_synced() == Some(false)
             && matches!(&self.description, Nullable::Present(d) if d.lines().any(|line| line == "**Supersedes**:"))
     }
 }
@@ -811,15 +865,32 @@ fn settle_supersessions<'a>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum TerminalAssessment {
+    Dropped,
+    Ordinary,
+    Approved(TerminalState),
+}
+
+fn authority_unread(item: &str, cause: &str) -> Error {
+    refused(
+        "terminal-authority-unread",
+        &[("item", item), ("cause", cause)],
+    )
+}
+
 /// The Linear read shared by a command-line close's verdict, box repair,
 /// and supersession settlement. An `if-terminal` precheck judges the
 /// primary alone before deciding whether to read the carried items.
 pub(crate) struct CloseRead<'a> {
     linear: Linear<'a>,
+    settings: &'a Settings,
+    decisions: &'a Value,
     item: &'a str,
     settlement: Vec<&'a str>,
     precheck_primary: bool,
     reply: OnceCell<Result<BulkReply>>,
+    primary_assessment: OnceCell<std::result::Result<TerminalAssessment, String>>,
 }
 
 impl<'a> CloseRead<'a> {
@@ -828,6 +899,7 @@ impl<'a> CloseRead<'a> {
         lane: &'a Lane,
         primary: bool,
         mode: &CloseMode,
+        decisions: &'a Value,
     ) -> Self {
         let settlement = if matches!(mode, CloseMode::Close | CloseMode::IfTerminal) {
             primary
@@ -842,10 +914,13 @@ impl<'a> CloseRead<'a> {
             linear: Linear {
                 cli: &settings.reads.tracker_cli,
             },
+            settings,
+            decisions,
             item: &lane.item,
             settlement,
             precheck_primary: primary && *mode == CloseMode::IfTerminal,
             reply: OnceCell::new(),
+            primary_assessment: OnceCell::new(),
         }
     }
 
@@ -891,9 +966,59 @@ impl<'a> CloseRead<'a> {
         Ok(&self.primary_node()?.identifier)
     }
 
+    fn assess_primary(&self, node: &BulkNode) -> Result<TerminalAssessment> {
+        self.primary_assessment
+            .get_or_init(|| node.assess(self.settings, self.decisions))
+            .as_ref()
+            .copied()
+            .map_err(|cause| authority_unread(&node.identifier, cause))
+    }
+
+    pub(crate) fn primary_approved(&self, direct: bool) -> Result<bool> {
+        let node = self.primary_node()?;
+        let TerminalAssessment::Approved(verdict) = self.assess_primary(node)? else {
+            return Ok(false);
+        };
+        if verdict == TerminalState::Open && node.state.kind == "completed" {
+            return Err(refused("item-open", &[("item", &node.identifier)]));
+        }
+        if direct
+            && verdict != TerminalState::Completed
+            && let Some(scope) = node
+                .approval(self.decisions)
+                .map_err(|cause| authority_unread(&node.identifier, &cause))?
+        {
+            scope
+                .require_complete(self.settings, &node.identifier)
+                .map_err(|cause| {
+                    refused(
+                        "boxes-unsettled",
+                        &[("item", &node.identifier), ("cause", &cause)],
+                    )
+                })?;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn approved_primary_completed(&self) -> Result<bool> {
+        Ok(matches!(
+            self.assess_primary(self.primary_node()?)?,
+            TerminalAssessment::Approved(TerminalState::Completed)
+        ))
+    }
+
+    // Legacy trackerless cleanup has no Linear CLI. An indicated approval or
+    // an unresolved UUID in a fleet with approvals still needs a live read.
+    pub(crate) fn needs_approval_read(&self) -> bool {
+        self.settlement.iter().any(|item| {
+            self.decisions.get(item.to_ascii_uppercase()).is_some()
+                || (linear_uuid(item) && !self.decisions.is_null())
+        })
+    }
+
     /// Box repair is the only step here that can change the primary item's
     /// state. Re-read that state by the key resolved before repair.
-    pub(crate) fn settle(&self, settings: &Settings, refresh_primary: bool) -> Result<()> {
+    pub(crate) fn settle(&self, refresh_primary: bool) -> Result<()> {
         if self.settlement.is_empty() {
             return Ok(());
         }
@@ -931,7 +1056,21 @@ impl<'a> CloseRead<'a> {
             if node.state.kind.is_empty() {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
-            if node.may_owe_supersession()
+            let assessment = if *item == self.item && !refresh_primary {
+                self.assess_primary(node)?
+            } else {
+                node.assess(self.settings, self.decisions)
+                    .map_err(|cause| authority_unread(key, &cause))?
+            };
+            if matches!(
+                assessment,
+                TerminalAssessment::Approved(TerminalState::Open)
+            ) && (*item != self.item || node.state.kind == "completed")
+            {
+                return Err(refused("item-open", &[("item", key)]));
+            }
+            if matches!(assessment, TerminalAssessment::Ordinary)
+                && node.may_owe_supersession()
                 && let Nullable::Present(description) = &node.description
             {
                 candidates.push((
@@ -940,7 +1079,7 @@ impl<'a> CloseRead<'a> {
                 ));
             }
         }
-        settle_supersessions(settings, candidates.into_iter())
+        settle_supersessions(self.settings, candidates.into_iter())
     }
 }
 
@@ -1004,9 +1143,15 @@ pub(crate) fn lane_verdict(
     match tracker {
         "linear" => {
             let node = read.primary_node().map_err(VerdictUnread::Linear)?;
+            if node.state.kind.is_empty() {
+                return Err(VerdictUnread::Cause("no-state-type"));
+            }
+            match read.assess_primary(node).map_err(VerdictUnread::Linear)? {
+                TerminalAssessment::Dropped => return Ok(TerminalState::Canceled),
+                TerminalAssessment::Approved(verdict) => return Ok(verdict),
+                TerminalAssessment::Ordinary => {}
+            }
             match node.state.kind.as_str() {
-                "" => Err(VerdictUnread::Cause("no-state-type")),
-                kind if dropped(kind) => Ok(TerminalState::Canceled),
                 "completed" if boxes => {
                     let description = match &node.description {
                         Nullable::Present(d) => d,
@@ -1177,18 +1322,27 @@ pub fn register(
 }
 
 /// The fleet record, read once per pass.
+struct FleetRead {
+    state: FleetState,
+    decisions: Value,
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the tracker duty's one read of the fleet record per pass, which it judges and never writes"
 )]
-fn load_fleet(path: &Path) -> Result<FleetState> {
-    state::load(path)?
-        .ok_or_else(|| {
-            Error::Runtime(agent_runtime::Error::RecordMissing {
-                path: path.to_path_buf(),
-            })
-        })?
-        .into_fleet_matching(path, Intent::open)
+fn load_fleet(path: &Path) -> Result<FleetRead> {
+    let mut snapshot = state::load(path)?.ok_or_else(|| {
+        Error::Runtime(agent_runtime::Error::RecordMissing {
+            path: path.to_path_buf(),
+        })
+    })?;
+    let decisions = snapshot
+        .doc
+        .shift_remove("triage_decisions")
+        .unwrap_or_default();
+    let state = snapshot.into_fleet_matching(path, Intent::open)?;
+    Ok(FleetRead { state, decisions })
 }
 
 /// What the tracker reads settle in one pass.
@@ -1197,14 +1351,14 @@ struct TrackerRead {
     /// The tracker's terminal state of each linear-tracked lane item.
     terminal: BTreeMap<String, TerminalState>,
     supersessions: BTreeMap<String, ReplayEligibility>,
-    /// The linear-tracked lane items left out of the terminal read because
-    /// the tracker refuses their key: no verdict, so no close.
-    unread: Vec<String>,
+    /// A failed authority or key read leaves the item without a verdict.
+    unread: BTreeMap<String, String>,
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
-    let fleet = load_fleet(&ctx.fleet)?;
-    let fleet_inputs = FleetInventoryInputs::of(&fleet);
+    let fleet_read = load_fleet(&ctx.fleet)?;
+    let fleet = &fleet_read.state;
+    let fleet_inputs = FleetInventoryInputs::of(fleet);
     let github_terminal = OnceCell::new();
     let mut produced = Produced::default();
     let linear = Linear {
@@ -1234,7 +1388,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     if held.is_none() {
         match read_tracker_if_needed(
             &linear,
-            &fleet,
+            &fleet_read,
             &fleet_inputs,
             ctx,
             tick,
@@ -1310,13 +1464,13 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
         failed.extend(
             read.unread
                 .iter()
-                .map(|item| format!("lane-close-failed item={item} cause=key-not-issue")),
+                .map(|(item, cause)| format!("lane-close-failed item={item} cause={cause}")),
         );
     }
     // The closes, last: every parked or stopped lane whose item the tracker
     // shows ended, with no refused close recorded under the same key.
     let supersessions = tracker.as_ref().map(|read| &read.supersessions);
-    let closes = close_terminal_lanes(ctx, tick, &fleet, &terminal, supersessions)?;
+    let closes = close_terminal_lanes(ctx, tick, fleet, &terminal, supersessions)?;
     produced.events.extend(closes.events);
     produced.changes.extend(closes.changes);
     // A refused terminal read, due-ask close or owner-ask mailbox read is
@@ -1353,13 +1507,14 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
 
 fn read_tracker_if_needed(
     linear: &Linear,
-    fleet: &FleetState,
+    fleet_read: &FleetRead,
     fleet_inputs: &FleetInventoryInputs,
     ctx: &Context,
     tick: &Tick,
     owner: &mut OwnerPass,
     github_terminal: &OnceCell<BTreeMap<String, Result<TerminalState>>>,
 ) -> Result<Answered<Option<TrackerRead>>> {
+    let fleet = &fleet_read.state;
     if let Some(team) = ctx.settings.linear_team.as_deref()
         && let Some((since, stopped)) = idle_probe_cutoff(ctx, fleet, fleet_inputs, tick)
     {
@@ -1375,7 +1530,7 @@ fn read_tracker_if_needed(
             }
         }
     }
-    read_tracker(linear, fleet, ctx, tick, owner)
+    read_tracker(linear, fleet_read, ctx, tick, owner)
 }
 
 fn idle_probe_cutoff<'a>(
@@ -1481,11 +1636,12 @@ fn completed_containers<'a>(
 /// and reconcile owner asks through the mailbox.
 fn read_tracker(
     linear: &Linear,
-    fleet: &FleetState,
+    fleet_read: &FleetRead,
     ctx: &Context,
     tick: &Tick,
     owner: &mut OwnerPass,
 ) -> Result<Answered<Option<TrackerRead>>> {
+    let fleet = &fleet_read.state;
     let team = ctx.settings.linear_team.as_deref();
     let open = match team {
         Some(team) => Some(quota!(read_list(linear, team, fleet, tick.wall)?)),
@@ -1503,6 +1659,10 @@ fn read_tracker(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .partition(|item| bulk_readable(item));
+    let mut unread: BTreeMap<_, _> = unread
+        .into_iter()
+        .map(|item| (item.to_owned(), "key-not-issue".to_owned()))
+        .collect();
     let mut terminal = BTreeMap::new();
     let mut supersessions = BTreeMap::new();
     if !lane_items.is_empty() {
@@ -1510,28 +1670,30 @@ fn read_tracker(
         args.extend(lane_items.iter().copied());
         args.push("--format=raw");
         let reply: BulkReply = quota!(linear.json("terminal", &args)?);
-        let mut nodes: BTreeMap<String, BulkNode> = reply
-            .issues
-            .nodes
-            .into_iter()
-            .map(|n| (n.identifier.clone(), n))
-            .collect();
         for item in &lane_items {
-            let Some(node) = nodes.remove(*item) else {
+            let Some(node) = reply.node(item) else {
                 return Err(refused("tracker-item-unread", &[("item", item)]));
             };
-            let supersession = node.may_owe_supersession();
-            let state = match node.state.kind.as_str() {
-                kind if dropped(kind) => TerminalState::Canceled,
-                "completed" => {
+            if node.state.kind.is_empty() {
+                return Err(invalid("terminal", "state_type", item));
+            }
+            let state = match node.assess(&ctx.settings, &fleet_read.decisions) {
+                Err(cause) => {
+                    unread.insert(node.identifier.clone(), cause);
+                    continue;
+                }
+                Ok(TerminalAssessment::Dropped) => TerminalState::Canceled,
+                Ok(TerminalAssessment::Approved(state)) => state,
+                Ok(TerminalAssessment::Ordinary) if node.state.kind == "completed" => {
+                    let supersession = node.may_owe_supersession();
                     // Done at merge before the lane's close-out ticked its
                     // boxes is not ended: an open box keeps it open.
-                    let description = match node.description {
+                    let description = match &node.description {
                         Nullable::Present(d) => d,
-                        Nullable::Absent | Nullable::Null => String::new(),
+                        Nullable::Absent | Nullable::Null => "",
                     };
                     let parsed = (supersession || description.contains("## Done when"))
-                        .then(|| completion_checklist(linear, &description))
+                        .then(|| completion_checklist(linear, description))
                         .transpose()?;
                     if supersession && let Some(parsed) = &parsed {
                         supersessions.insert((*item).to_owned(), parsed.replay());
@@ -1542,8 +1704,7 @@ fn read_tracker(
                         TerminalState::Open
                     }
                 }
-                "" => return Err(invalid("terminal", "state_type", item)),
-                _ => TerminalState::Open,
+                Ok(TerminalAssessment::Ordinary) => TerminalState::Open,
             };
             terminal.insert((*item).to_owned(), state);
         }
@@ -1553,7 +1714,7 @@ fn read_tracker(
         open,
         terminal,
         supersessions,
-        unread: unread.into_iter().map(str::to_owned).collect(),
+        unread,
     })))
 }
 

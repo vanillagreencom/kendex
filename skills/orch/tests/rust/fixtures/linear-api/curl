@@ -51,7 +51,7 @@ state_of() { # NAME: the state Linear's workflow names it
 
 issue() { # the world's issue as Linear's issue node
   jq -c --arg id "$issue_id" --arg team "$team_id" '{
-    id: $id, identifier: .identifier, title: "t", description: .description,
+    id: $id, identifier: .identifier, title: "t", description: .description, syncedWith: [],
     state: .state, assignee: null, project: null, projectMilestone: null, cycle: null,
     team: {key: .team, id: $team, name: .team},
     labels: {pageInfo: {hasNextPage: false, endCursor: null}, nodes: []},
