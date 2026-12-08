@@ -321,15 +321,29 @@ class Task(Session):
                     intent_file = scratch / "intent.json"
                     intent_file.write_text(json.dumps(intent))
                     self.launched.parent.mkdir(mode=0o700, exist_ok=True)
+                    seat = controller["herdr"]
+                    # A task opens beside the controller: a window of its tmux
+                    # session, or a terminal on its Herdr core.
+                    where = [] if seat else ["--socket", terminal["server"], "--session", SESSION_NAME]
                     opened, code, _, errors = self.runtime(
-                        "launch", "--intent", intent_file, "--record", self.launched, "--socket", terminal["server"],
-                        "--session", SESSION_NAME, "--window-name", args.name)
+                        "launch", "--intent", intent_file, "--record", self.launched, *where,
+                        "--window-name", args.name, host=seat)
                     if code:
                         raise Refusal("launch-refused", errors.strip())
                     pane = opened["pane"]
-                    record["terminal"] = {"server": terminal["server"], "session": pane["session"],
-                                          "window": pane["window"], "pane": pane["id"]}
-                    self.write(record)
+                    if seat:
+                        # Herdr has no session or window: the core stands for
+                        # the server and the address for the rest.
+                        core, address = pane["terminal"]["core"]["id"], pane["terminal"]["address"]
+                        record["terminal"] = {"host": "herdr", "server": core, "session": address,
+                                              "window": address, "pane": address}
+                        self.write(record)
+                        if core != seat.core:
+                            raise Refusal("launch-refused", "core-mismatch core=" + core)
+                    else:
+                        record["terminal"] = {"server": terminal["server"], "session": pane["session"],
+                                              "window": pane["window"], "pane": pane["id"]}
+                        self.write(record)
                     # A started harness can still stop on a first-run, trust
                     # or selection dialog, or a sign-in or usage wall, or end
                     # before it draws. A reading that failed decides nothing
@@ -444,7 +458,8 @@ class Task(Session):
         # other the owner chose stays. Focus is presentation, so an unread
         # answer moves nothing.
         terminal = record["terminal"]
-        if not terminal:
+        # A Herdr terminal is attached on its own, never chosen by a session.
+        if not terminal or terminal.get("host") == "herdr":
             return False
         shown = self.tmux("display-message", "-p", "-t", terminal["pane"], "#{window_active}",
                           socket=terminal["server"], check=False)

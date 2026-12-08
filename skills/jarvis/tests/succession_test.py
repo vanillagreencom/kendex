@@ -1,4 +1,4 @@
-"""Succession over agent-runtime's controller record, with real tmux and the fixture harness."""
+"""Succession over agent-runtime's controller record, with real tmux or a private Herdr core and the fixture harness."""
 import errno
 import hashlib
 import importlib.util
@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 import session_test
-from session_test import START_BRIEF, SessionContract
+from session_test import START_BRIEF, HerdrWorld, SessionContract, herdr_available
 from fixtures.harness import native_launcher, USAGE_WALL
 from fixtures.tmux_scope import SCOPE, reached_through_path
 
@@ -96,7 +96,7 @@ class SuccessionContract(SessionContract):
         successor = self.started()[-1]
         self.assertNotEqual(successor["id"], predecessor["id"])
         self.assertEqual((after["account"], after.get("seat")), (str(self.account), "jarvis"))
-        self.assertEqual(after["pane"] != before["pane"], True)
+        self.assertNotEqual(self.seat_of(after), self.seat_of(before))
         with self.assertRaises(ProcessLookupError):
             os.kill(predecessor["pid"], 0)
         prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
@@ -269,7 +269,7 @@ class SuccessionContract(SessionContract):
                 answer, code = self.succeed(account_walled=True)
                 if not runner_up:
                     self.assertEqual((answer["state"], code), ("failed", 1), self.stderr)
-                    self.assertEqual(self.controller()["pane"], before["pane"])
+                    self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
                 else:
                     self.assertEqual((answer["state"], answer["account"], code), ("running", str(ready), 0), self.stderr)
                     successor = self.started()[-1]
@@ -378,7 +378,7 @@ class SuccessionContract(SessionContract):
                          + " (successor-not-signed-in). Jarvis keeps running.")
         status = self.call("status")[0]
         self.assertEqual((status["state"], status["account"]), ("running", str(self.account)))
-        self.assertEqual(self.controller()["pane"], before["pane"])
+        self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
     def test_failed_successor_notice_reaches_jarvis_inbox(self):
         self.running()
@@ -430,14 +430,33 @@ class SuccessionContract(SessionContract):
         self.assertIn("successor-asking", answer["detail"])
         self.assertNotIn("successor-unproved", self.stderr)
         self.assertEqual([row["account"] for row in self.started()], [str(self.account)] * 2)
-        self.assertEqual(self.controller()["pane"], before["pane"])
+        self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
+
+    def hand_started_harness(self, name, session_id):
+        """The fixture harness a person started by hand on the home's
+        account: the terminal, its caller's environment, and its launch row."""
+        launched = len(self.started())
+        hand = self.hand_started(name, ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
+                                        "claude", "--session-id", session_id])
+        deadline = time.monotonic() + 30
+        while len(self.started()) == launched and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertGreater(len(self.started()), launched, "the hand-started harness never ran\n" + self.diagnostics())
+        return hand, self.started()[-1]
+
+    def adopt(self, hand, pid):
+        argv = [str(session_test.SCRIPT), "start", "--home", str(self.home), "--harness", "claude",
+                "--account", str(self.account), self.ADOPT_FLAG, hand.terminal, "--adopt-pid", str(pid)]
+        result = subprocess.run(argv, env=hand.env, capture_output=True, text=True, timeout=300)
+        self.stderr = result.stderr
+        return session_test.validate(result.stdout, result.returncode, "start", adopt=True), result.returncode
 
     def test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server(self):
         # A session a person runs by hand becomes the home's controller: its
-        # pane is bound, the managed successor opens on the home's own server
-        # under the posture the adopted session was started under, never the
-        # runtime's bypass default, or unattended where the home names its
-        # harness, and the person's server keeps everything but that pane.
+        # terminal is bound, the managed successor opens where a fresh start
+        # opens, under the posture the adopted session was started under,
+        # never the runtime's bypass default, or unattended where the home
+        # names its harness, and the person keeps every other terminal.
         settings = self.home / "kendex.settings.toml"
         base = settings.read_text()
         rows = (("", "native", set()),
@@ -446,43 +465,109 @@ class SuccessionContract(SessionContract):
             with self.subTest(setting=setting):
                 settings.write_text(base + setting)
                 try:
-                    name = "owner-" + permission
-                    owner = self.stand_in(name, "kept-" + permission)
-                    line = ("cd " + shlex.quote(str(self.home)) + " && exec env CLAUDE_CONFIG_DIR="
-                            + shlex.quote(str(self.account)) + " PATH=" + shlex.quote(self.env["PATH"])
-                            + " claude --session-id adopted-" + permission)
-                    launched = len(self.started())
-                    self.tmux_read(owner, "send-keys", "-t", "=" + name + ":", line, "Enter")
-                    deadline = time.monotonic() + 30
-                    while len(self.started()) == launched and time.monotonic() < deadline:
-                        time.sleep(0.1)
-                    adopted = self.started()[-1]
-                    pane = self.pane_of(owner, name)
-                    env = self.inside_env(owner, "kept-" + permission)
-                    argv = [str(session_test.SCRIPT), "start", "--home", str(self.home), "--harness", "claude",
-                            "--account", str(self.account), "--adopt-pane", pane, "--adopt-pid", str(adopted["pid"])]
-                    result = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=300)
-                    answer = session_test.validate(result.stdout, result.returncode, "start", adopt=True)
-                    self.assertEqual(answer["state"], "running", result.stderr)
+                    hand, adopted = self.hand_started_harness("owner-" + permission, "adopted-" + permission)
+                    answer, _ = self.adopt(hand, adopted["pid"])
+                    self.assertEqual(answer["state"], "running", self.stderr)
                     deadline = time.monotonic() + 120
                     while time.monotonic() < deadline:
                         status = self.call("status")[0]
-                        if status["state"] == "running" and status["terminal"] and status["terminal"]["server"] != owner:
+                        # Pane ids repeat across servers: a terminal is its server's and its own.
+                        terminal = status["terminal"] or {}
+                        if status["state"] == "running" and (terminal.get("server"), terminal.get("pane")) != (
+                                hand.server, hand.terminal):
                             break
                         time.sleep(0.2)
                     else:
                         self.fail("the adoption did not settle\n" + self.diagnostics())
+                    self.assertEqual(status["terminal"]["server"], self.home_terminal()[0])
                     controller = self.controller()
                     self.assertEqual((controller.get("seat"), controller.get("permission")), ("jarvis", permission))
                     successor = self.started()[-1]
+                    self.assertNotEqual(successor["pid"], adopted["pid"])
                     self.assertEqual(set(successor["argv"]) & session_test.ANY_PERMISSION_WORD, words, successor["argv"])
                     with self.assertRaises(ProcessLookupError):
                         os.kill(adopted["pid"], 0)
-                    self.assertEqual(self.tmux_read(owner, "has-session", "-t", "=kept-" + permission).returncode, 0)
+                    self.assertTrue(hand.unrelated())
                 finally:
                     # Each row adopts into a home with no running controller.
                     self.call("stop")
                     self.settled()
+
+    def test_an_adoption_refuses_before_it_changes_either_session(self):
+        # The failure it stops: an adoption that binds, stops or replaces a
+        # session the person did not name. Each refusal leaves the home's
+        # records and both sessions as they stood.
+        held = subprocess.Popen(["sleep", "600"])
+        self.addCleanup(held.wait)
+        self.addCleanup(held.kill)
+        for case in ("occupied", "finished", "not-pid"):
+            with self.subTest(case=case):
+                if case == "occupied":
+                    self.running()
+                hand, adopted = self.hand_started_harness("owner-" + case, "adopted-" + case)
+                if case == "finished":
+                    self.finish(hand, adopted["pid"])
+                records = [path.read_text() if path.exists() else None for path in (self.fleet, self.record)]
+                answer, code = self.adopt(hand, held.pid if case == "not-pid" else adopted["pid"])
+                self.assertEqual((answer["state"], answer["reason"], code),
+                                 ("blocked", "name-conflict" if case == "occupied" else "selection-conflict", 1),
+                                 self.stderr)
+                if case != "occupied":
+                    cause = {"finished": "terminal-finished", "not-pid": "pid-not-in-terminal"}[case]
+                    self.assertIn("jarvis-session: adopt=refused cause=" + cause + " ", self.stderr)
+                self.assertEqual([path.read_text() if path.exists() else None for path in (self.fleet, self.record)],
+                                 records)
+                if case != "finished":
+                    os.kill(adopted["pid"], 0)
+                self.assertTrue(hand.unrelated())
+                self.call("stop")
+                self.settled()
+
+@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+class HerdrSuccessionContract(HerdrWorld, SuccessionContract):
+    def on_host(self, settings):
+        self.HOST_SETTINGS = settings
+        self.write_settings()
+
+    def test_succeed_moves_the_seat_from_tmux_to_herdr_and_back(self):
+        # The failure it stops: a hand-over that cannot leave the host its
+        # predecessor runs on, names a Herdr predecessor by a tmux pane it
+        # does not have, or retires the predecessor before the successor
+        # runs. AGENT_RUNTIME_HOST picks where each successor opens.
+        self.on_host({})
+        before = self.running()
+        self.assertIsNone(before.get("herdr"))
+        for settings, host in (({"AGENT_RUNTIME_HOST": "hc"}, "herdr"), ({}, "tmux")):
+            with self.subTest(host=host):
+                predecessor = self.started()[-1]
+                self.on_host(settings)
+                answer, code = self.succeed()
+                self.assertEqual((answer["state"], code), ("running", 0), self.stderr + json.dumps(answer) + self.diagnostics())
+                after = self.handed_over(before)
+                successor = self.started()[-1]
+                self.assertNotEqual(successor["pid"], predecessor["pid"])
+                if host == "herdr":
+                    self.assertEqual(after["herdr"]["terminal"]["core"]["id"], self.core.id)
+                    self.assertEqual(self.call("status")[0]["terminal"]["server"], self.core.id)
+                else:
+                    self.assertIsNone(after.get("herdr"))
+                    self.assertEqual(self.call("status")[0]["terminal"]["server"],
+                                     SessionContract.home_terminal(self)[0])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(predecessor["pid"], 0)
+                before = after
+
+
+# Rows whose surface is tmux's alone: their tmux run is the proof.
+HERDR_SUCCESSION_SKIPS = {
+    "test_usage_wall_with_no_alternative_resumes_the_same_session_after_reset":
+        "tmux-only: Herdr's usage-wall resume is the watch's, outside this suite",
+    "test_a_provider_stop_resumes_the_same_session_and_keeps_its_episode":
+        "tmux-only: Herdr's provider-stop resume is the watch's, outside this suite",
+    "test_live_window_stays_in_front_through_handover": "tmux-only: a session's front window",
+}
+for _name, _reason in HERDR_SUCCESSION_SKIPS.items():
+    setattr(HerdrSuccessionContract, _name, unittest.skip(_reason)(getattr(SuccessionContract, _name)))
 
 
 class HandOverBound(unittest.TestCase):
@@ -746,7 +831,8 @@ if __name__ == "__main__":
     with native_launcher() as native:
         session_test.HARNESS = native
         # The session rows SuccessionContract inherits run in their own suite.
-        unittest.main(defaultTest=["SuccessionContract." + name for name in vars(SuccessionContract) if name.startswith("test_")]
+        unittest.main(defaultTest=[cls.__name__ + "." + name for cls in (SuccessionContract, HerdrSuccessionContract)
+                                   for name in {**vars(SuccessionContract), **vars(cls)} if name.startswith("test_")]
                       + ["ProviderStopDecision." + name for name in vars(ProviderStopDecision) if name.startswith("test_")]
                       + ["HandOverBound.test_an_account_already_tried_in_the_call_ends_it",
                          "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over",

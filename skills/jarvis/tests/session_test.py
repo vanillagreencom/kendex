@@ -1,4 +1,5 @@
-"""Contract rows use real tmux and the real identity carrier, with CLI fixtures."""
+"""Contract rows use real tmux, or a private Herdr core, and the real identity carrier, with CLI fixtures."""
+import atexit
 import fcntl
 import contextlib
 import hashlib
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import runpy
 from unittest.mock import patch
@@ -90,6 +92,88 @@ def validate(output, code, verb, duplicate_boot=False, adopt=False):
         elif verb == "stop":
             assert answer["state"] in ("off", "stopped", "stopping")
     return answer
+
+
+def herdr_available():
+    """Whether Herdr's `hc` runs here: the Herdr rows skip by name where it does not."""
+    hc = shutil.which("hc")
+    return bool(hc) and subprocess.run([hc, "--version"], capture_output=True, timeout=30).returncode == 0
+
+
+# Every private core this run started and has not stopped. The suite's exit
+# and the SIGTERM a battery runner stops an overdue suite with stop each
+# one, so neither the core nor a harness in its terminals outlives the run.
+LIVE_CORES = {}
+
+
+def stop_cores():
+    for core in list(LIVE_CORES.values()):
+        core.stop()
+
+
+def _cores_on_term(previous):
+    def stopped(signum, frame):
+        stop_cores()
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+    return stopped
+
+
+atexit.register(stop_cores)
+signal.signal(signal.SIGTERM, _cores_on_term(signal.getsignal(signal.SIGTERM)))
+
+
+class PrivateHerdr:
+    """A scratch Herdr core whose terminals run under the guarded entry
+    agent-runtime requires (`$HOME/.local/bin/agent-terminal-shell` in the
+    core's `shell` list), on a socket of its own. ENV is the world's
+    environment: the core and every terminal it opens inherit it."""
+
+    def __init__(self, env):
+        login = Path(env["HOME"])
+        # A Unix socket path fits 108 bytes: a lane's deep TMPDIR does not hold one.
+        base = tempfile.gettempdir() if len(tempfile.gettempdir()) < 40 else "/tmp"
+        self.sockets = Path(tempfile.mkdtemp(prefix="jarvis-hc-", dir=base))
+        self.sockets.chmod(0o700)
+        self.env = dict(env, HC_SOCKET=str(self.sockets / "hc.sock"), XDG_RUNTIME_DIR=str(self.sockets))
+        guard = login / ".local/bin/agent-terminal-shell"
+        guard.parent.mkdir(parents=True, exist_ok=True)
+        # A first start runs its launch words with the managed mark cleared.
+        # A recovery holds the terminal and opens no shell.
+        guard.write_text("#!/bin/sh\n"
+                         "if [ \"${AGENT_RUNTIME_MANAGED+x}\" = x ] && [ \"$1\" = --first-start ] && [ \"$2\" = -- ]; then\n"
+                         "  shift 2\n  unset AGENT_RUNTIME_MANAGED\n  exec \"$@\"\nfi\nexec sleep 600\n")
+        guard.chmod(0o755)
+        config = Path(env.get("XDG_CONFIG_HOME") or login / ".config") / "herdr-core/config.toml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("shell = " + json.dumps([str(guard)]) + "\nnotes = false\n")
+        self.engine("server", "start")
+        LIVE_CORES[id(self)] = self
+        self.id = self.engine("server", "status", "--json")["core"]["id"]
+
+    def engine(self, *words, check=True):
+        result = subprocess.run(["hc", *words], env=self.env, capture_output=True, text=True, timeout=30)
+        if check and result.returncode:
+            raise AssertionError("hc " + " ".join(words) + " exit=" + str(result.returncode) + "\n" + result.stderr)
+        try:
+            return json.loads(result.stdout)
+        except ValueError:
+            return result
+
+    def detail(self, address):
+        return self.engine("get", "--json", address)
+
+    def live(self):
+        """The addresses of the core's live terminals."""
+        return [row["address"] for row in self.engine("ls", "--json")["terminals"] if row["state"] == "live"]
+
+    def stop(self):
+        LIVE_CORES.pop(id(self), None)
+        subprocess.run(["hc", "server", "stop"], env=self.env, capture_output=True, timeout=30)
+        shutil.rmtree(self.sockets, ignore_errors=True)
 
 
 class BootReceiptScenario:
@@ -724,6 +808,9 @@ class SessionContract(unittest.TestCase):
     """jarvis-session over agent-runtime's controller record: the built
     runtime opens the fixture harness on the home's private tmux server."""
 
+    # The home's settings that select the host a controller opens on.
+    HOST_SETTINGS = {}
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         # unittest releases later acquisitions first, including on failure.
@@ -798,6 +885,10 @@ class SessionContract(unittest.TestCase):
         os.utime(credential, (now - 60, now - 60))
         self.measure(account, used)
         self.accounts.append(str(account))
+        self.write_settings()
+        return account
+
+    def write_settings(self):
         # The home's state directory is the scratch's own: a home under a
         # checkout would otherwise resolve that checkout's common root.
         # No preference: a context succession keeps its own entry, a wall
@@ -805,10 +896,9 @@ class SessionContract(unittest.TestCase):
         settings = {"ORCH_STATE_DIR": str(self.root / "orch-state"), "AGENT_RUNTIME_CONTROLLER_PREFERENCE": "",
                     "AGENT_RUNTIME_ACCOUNT_STATE_DIR": str(self.account_state),
                     "AGENT_RUNTIME_ACCOUNT_DIRS": ":".join(self.accounts),
-                    "AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR": "0"}
+                    "AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR": "0", **self.HOST_SETTINGS}
         (self.home / "kendex.settings.toml").write_text("[env]\n" + "".join(
             key + " = " + json.dumps(value) + "\n" for key, value in settings.items()))
-        return account
 
     def measure(self, account, used):
         """ACCOUNT's usage record, fresh: `used` percent of its week."""
@@ -898,6 +988,47 @@ class SessionContract(unittest.TestCase):
         return subprocess.run(["tmux", "-L", self.label, "list-windows", "-t", "=jarvis", "-F", "#{window_id}"],
                               capture_output=True, text=True, env=self.env).stdout.split()
 
+    def assert_session_kept(self):
+        self.assertEqual(len(self.windows()), 1, "the stop ended the home's session")
+
+    @staticmethod
+    def seat_of(controller):
+        """The terminal a recorded controller runs in on its host."""
+        return controller.get("pane")
+
+    # The Start flag that names the terminal a person started a session in.
+    ADOPT_FLAG = "--adopt-pane"
+
+    def hand_started(self, name, argv):
+        """ARGV started by hand in the home, in a pane of the owner's own
+        server: the pane, the environment of a caller in another pane
+        there, and whether that other pane still stands. A pane whose
+        program ends stays, dead, as a finished terminal does."""
+        owner = self.stand_in(name, "kept-" + name)
+        self.tmux_read(owner, "set-option", "-w", "-t", "=" + name + ":", "remain-on-exit", "on")
+        self.tmux_read(owner, "send-keys", "-t", "=" + name + ":",
+                       "cd " + shlex.quote(str(self.home)) + " && exec " + shlex.join(argv), "Enter")
+        return SimpleNamespace(terminal=self.pane_of(owner, name), env=self.inside_env(owner, "kept-" + name),
+                               server=owner,
+                               unrelated=lambda: self.tmux_read(owner, "has-session", "-t", "=kept-" + name).returncode == 0)
+
+    def finish(self, hand, pid):
+        """HAND's terminal finished: its program ended, the pane kept dead."""
+        os.kill(pid, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while self.tmux_read(hand.server, "display-message", "-p", "-t", hand.terminal, "#{pane_dead}").stdout.strip() != "1":
+            self.assertLess(time.monotonic(), deadline, "the pane never read dead")
+            time.sleep(0.05)
+
+    def restart_host(self):
+        """A machine restart as the home's host sees it: every session on it ended."""
+        subprocess.run(["tmux", "-L", self.label, "kill-server"], capture_output=True, env=self.env)
+
+    def home_terminal(self):
+        """Where the home's controller runs: the private server and its session."""
+        return (subprocess.run(["tmux", "-L", self.label, "display-message", "-p", "#{socket_path}"], env=self.env,
+                               capture_output=True, text=True, check=True).stdout.strip(), "jarvis")
+
     def test_terminal_reads_the_pane_under_the_c_locale(self):
         name = "café controller"
         socket = self.stand_in(name.encode("utf-8"))
@@ -941,9 +1072,7 @@ print(json.dumps(session.terminal(status)))
         self.assertIn((answer["state"], code), (("starting", 0), ("running", 0)), self.stderr)
         first = self.wait(reason="new-no-record")
         self.assertEqual((first["home"], first["account"], first["harness"]), (str(self.home), str(self.account), "claude"))
-        private = subprocess.run(["tmux", "-L", self.label, "display-message", "-p", "#{socket_path}"], env=self.env,
-                                 capture_output=True, text=True, check=True).stdout.strip()
-        self.assertEqual((first["terminal"]["server"], first["terminal"]["session"]), (private, "jarvis"))
+        self.assertEqual((first["terminal"]["server"], first["terminal"]["session"]), self.home_terminal())
         under_c, _ = self.call("status", env=self.env | {"LC_ALL": "C"})
         self.assertEqual((under_c["state"], under_c["terminal"]), ("running", first["terminal"]))
         caller_panes = self.tmux_read(other, "list-panes", "-a", "-F", "#{pane_id}").stdout.split()
@@ -956,8 +1085,10 @@ print(json.dumps(session.terminal(status)))
         self.assertEqual((unread, first_identity["session_id"], first_identity["pane"]),
                          (False, launched[0]["id"], first["terminal"]["pane"]))
         self.assertEqual((launched[0]["cwd"], launched[0]["account"]), (str(self.home), str(self.account)))
-        # Jarvis acts on the owner's desktop: its session keeps the live display.
-        self.assertEqual(launched[0]["display"], ["fixture-wayland", ":fixture"])
+        # Jarvis acts on the owner's desktop: its session keeps the live
+        # display. hc 0.1.23's core clears WAYLAND_DISPLAY from every terminal
+        # it opens, so a Herdr controller keeps the X display alone.
+        self.assertEqual(launched[0]["display"], [None if self.HOST_SETTINGS else "fixture-wayland", ":fixture"])
         self.assertIn("--session-id", launched[0]["argv"])
         (prompt,) = self.prompts()
         self.assertIn(START_SECTION_COMMAND, prompt)
@@ -978,7 +1109,7 @@ print(json.dumps(session.terminal(status)))
         self.assertEqual(self.call("stop")[0]["state"], "stopping")
         self.wait("stopped", "stopped")
         self.assertEqual((outbox.read_text(), mail.read_text()), ('{"entries":[{"id":"k1"}]}\n', '{"id":"m1"}\n'))
-        self.assertEqual(len(self.windows()), 1, "the stop ended the home's session")
+        self.assert_session_kept()
         self.call("start")
         self.wait(reason="resumed")
         resumed = self.started()[-1]["argv"]
@@ -1380,7 +1511,7 @@ print(json.dumps(session.terminal(status)))
         registry.write_text(json.dumps([{"folder": str(folder), "state": "ok", "worktree": None}
                                         for folder in (self.home, a, b, c)]))
         # The restart: the home's server and the delegate in it are gone.
-        subprocess.run(["tmux", "-L", self.label, "kill-server"], capture_output=True, env=self.env)
+        self.restart_host()
         self.wait("stopped", "ended", seconds=30)
 
         lines, code, err = resume()
@@ -1453,7 +1584,7 @@ print(json.dumps(session.terminal(status)))
         # The delegate's conversation is gone: the start that tried it fails,
         # as status answers it, and no new conversation opens.
         registry.write_text("[]")
-        subprocess.run(["tmux", "-L", self.label, "kill-server"], capture_output=True, env=self.env)
+        self.restart_host()
         self.wait("stopped", "ended", seconds=30)
         for transcript in Path(self.started()[0]["account"]).glob("projects/*/" + self.started()[0]["id"] + ".jsonl"):
             transcript.unlink()
@@ -1833,6 +1964,106 @@ os.waitpid(pid, 0)
                 self.assertEqual(self.record.read_bytes() if self.record.exists() else None, saved)
                 self.assertNotEqual(subprocess.run(["tmux", "-L", self.label, "list-sessions"], capture_output=True,
                                                    env=self.outside_env()).returncode, 0)
+
+
+class HerdrWorld:
+    """A session world on Herdr, before SessionContract among a row class's
+    bases: the home's settings select the host, and the controller opens on
+    a private core's guarded terminal."""
+
+    HOST_SETTINGS = {"AGENT_RUNTIME_HOST": "hc"}
+
+    def setUp(self):
+        super().setUp()
+        self.core = PrivateHerdr(self.env)
+        # Released before the scratch it stands in, after tearDown's stop.
+        self.addCleanup(self.core.stop)
+        self.env = self.core.env
+
+    def windows(self):
+        return self.core.live()
+
+    def assert_session_kept(self):
+        # A Herdr controller has no session around it for a stop to end.
+        pass
+
+    def restart_host(self):
+        # A stopped core parks its kept terminals, ending every program in
+        # them; a restart alone keeps them under their holder.
+        self.core.engine("server", "stop")
+        self.core.engine("server", "start")
+
+    def home_terminal(self):
+        return self.core.id, self.seat_of(self.controller())
+
+    ADOPT_FLAG = "--adopt-terminal"
+
+    def hand_started(self, name, argv):
+        # A kept terminal, as a person's `hc run --keep` opens it, beside
+        # another terminal of theirs on the same core.
+        unrelated = self.core.engine("run", "--json", "--bg", "--keep", "--", "/bin/sleep", "600")["address"]
+        address = self.core.engine("run", "--json", "--bg", "--keep", "--cwd", str(self.home), "--", *argv)["address"]
+        return SimpleNamespace(terminal=address, env=self.core.env, server=self.core.id,
+                               unrelated=lambda: unrelated in self.core.live())
+
+    def finish(self, hand, pid):
+        # A kept terminal recovers a program that dies; hc kill finishes it.
+        self.core.engine("kill", "--json", hand.terminal)
+        deadline = time.monotonic() + 10
+        while self.core.detail(hand.terminal)["state"] != "finished":
+            self.assertLess(time.monotonic(), deadline, "the terminal never finished")
+            time.sleep(0.05)
+
+    @staticmethod
+    def seat_of(controller):
+        return (controller.get("herdr") or {}).get("terminal", {}).get("address")
+
+
+@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+class HerdrSessionContract(HerdrWorld, SessionContract):
+    def test_attach_runs_hc_attach_on_the_recorded_terminal(self):
+        # The failure it stops: an attach that reaches for a tmux server a
+        # Herdr controller never had, or puts the owner's terminal on another
+        # terminal than the recorded one.
+        self.call("start")
+        terminal = self.wait()["terminal"]
+        client = self.pty_client([str(SCRIPT), "attach", "--home", str(self.home)], [])
+        deadline = time.monotonic() + 10
+        argv = None
+        while time.monotonic() < deadline:
+            try:
+                argv = Path("/proc/%d/cmdline" % client.pid).read_bytes().split(b"\0")[:-1]
+            except OSError:
+                argv = None
+            if argv and Path(argv[0].decode()).name == "hc":
+                break
+            time.sleep(0.05)
+        # The attach became stock hc, on the recorded terminal of this core.
+        self.assertEqual([Path(argv[0].decode()).name, *map(bytes.decode, argv[1:])], ["hc", "attach", terminal["pane"]])
+        self.assertEqual(terminal["server"], self.core.id)
+
+
+# Rows whose surface is tmux's alone, or that read no host: their tmux run is the proof.
+HERDR_SKIPS = {
+    "test_terminal_reads_the_pane_under_the_c_locale": "tmux-only: a pane read under the C locale",
+    "test_server_outlives_the_unit_that_started_it": "tmux-only: the private server's scope",
+    "test_a_register_from_the_managed_pane_keeps_jarvis_s_own_succession": "tmux-only: a register from a tmux pane",
+    "test_attach_outside_tmux": "tmux-only: test_attach_runs_hc_attach_on_the_recorded_terminal holds Herdr's attach",
+    "test_attach_opens_a_terminal_window": "tmux-only: a nested tmux client",
+    "test_attach_refuses_a_terminal_that_does_not_open": "tmux-only: a nested tmux client",
+    "test_a_version_1_record_is_read_as_the_previous_version": "host-neutral: a record read",
+    "test_a_record_of_another_form_is_unreadable": "host-neutral: a record read",
+    "test_status_marks_only_a_read_it_could_not_make_unread": "host-neutral: a status read",
+    "test_plain_status_reports_no_local_session_over_a_satellites_saved_start_failure": "host-neutral: a status read",
+    "test_status_without_setup_or_record": "host-neutral: a status read",
+    "test_status_names_runtime_that_failed": "host-neutral: a status read",
+    "test_attach_refuses_without_a_controller": "host-neutral: no controller",
+    "test_stop_and_off_during_start_end_the_pending_controller": "tmux-only fault: the barrier holds tmux's paste",
+    "test_a_start_that_fails_after_its_brief_is_written_settles_and_succeed_runs":
+        "tmux-only fault: the fault is planted on tmux's paste",
+}
+for _name, _reason in HERDR_SKIPS.items():
+    setattr(HerdrSessionContract, _name, unittest.skip(_reason)(getattr(SessionContract, _name)))
 
 
 class FixtureLifetimeContract(unittest.TestCase):

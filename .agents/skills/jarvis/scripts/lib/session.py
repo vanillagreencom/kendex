@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import unicodedata
 import uuid
 
@@ -80,6 +81,54 @@ def auth_controller(status):
 class Refusal(Exception):
     def __init__(self, reason, detail="", state="blocked"):
         self.reason, self.detail, self.state = reason, detail, state
+
+
+class TmuxSeat(NamedTuple):
+    """A controller in a tmux pane: agent-runtime names it by its pane."""
+    pane: str
+    server: object
+    socket: object
+
+    @property
+    def name(self):
+        return self.pane
+
+    @property
+    def key(self):
+        # The watch names a walled or provider-stopped seat by its server and pane.
+        return f"{self.server} {self.pane}"
+
+
+class HerdrSeat(NamedTuple):
+    """A controller in a Herdr terminal: agent-runtime names it by its core
+    id and local terminal address; a recorded socket selects that core."""
+    core: str
+    socket: object
+    address: str
+
+    @property
+    def name(self):
+        return self.core + "/" + self.address
+
+    key = name
+
+
+def predecessor(recorded):
+    """The controller RECORDED names, by its host tag: a `herdr` member is a
+    Herdr terminal, else a tmux pane; None where it records neither."""
+    binding = (recorded or {}).get("herdr")
+    if binding is None:
+        if not (recorded or {}).get("pane"):
+            return None
+        return TmuxSeat(recorded["pane"], recorded.get("server"), recorded.get("server_socket"))
+    try:
+        terminal = binding["terminal"]
+        core, address, socket = terminal["core"]["id"], terminal["address"], terminal["core"].get("socket")
+    except (KeyError, TypeError):
+        raise Refusal("record-unreadable", "herdr-binding-unreadable") from None
+    if not (clean(core) and core and clean(address) and address and (socket is None or clean(socket) and socket)):
+        raise Refusal("record-unreadable", "herdr-binding-unreadable")
+    return HerdrSeat(core, socket, address)
 
 
 class CommandNotStarted(Exception):
@@ -192,6 +241,7 @@ class Session:
         self.env = environment() if env is None else env
         self.emitted = False
         self.fleet_path = None
+        self.host = None
 
     def run(self, argv, *, input=None, check=True, env=None, timeout=None, encoding=None, track_launch=False, cwd=None,
             timeout_answers=False):
@@ -245,20 +295,23 @@ class Session:
         target = ["-S", socket] if socket else ["-L", self.label]
         return self.run(["tmux", *target, *map(str, args)], check=check, encoding=encoding)
 
-    def runtime(self, *args, timeout=None, track_launch=False):
+    def runtime(self, *args, timeout=None, track_launch=False, host=None):
         """agent-runtime's reply to ARGS: (result, status, refusal key, diagnostic)."""
-        result, code, refusal, diagnostic = self.reply(*args, timeout=timeout, track_launch=track_launch)
+        result, code, refusal, diagnostic = self.reply(*args, timeout=timeout, track_launch=track_launch, host=host)
         return result, code, refusal.get("key"), diagnostic
 
-    def reply(self, *args, timeout=None, track_launch=False, timeout_answers=False):
+    def reply(self, *args, timeout=None, track_launch=False, host=None, timeout_answers=False):
         """agent-runtime's reply to ARGS: (result, status, refusal, diagnostic),
         the refusal whole, its key, its fields as pairs and its text, or empty.
 
         The caller's own environment reaches it, since its settings and its
         installed binary are read from there, with the user manager's
         published policy over it; the window a launch opens inherits the
-        private server's environment instead."""
+        private server's environment instead. HOST, a recorded Herdr seat,
+        puts the call on that seat's core."""
         env = dict(os.environ, **{name: self.env[name] for name in POLICY_NAMES if name in self.env})
+        if host is not None:
+            env.update(AGENT_RUNTIME_HOST="hc", **({"HC_SOCKET": host.socket} if host.socket else {}))
         operation = "agent-runtime " + " ".join(map(str, args[:2]))
         reading_status = args[:2] == ("controller", "status")
         try:
@@ -315,8 +368,20 @@ class Session:
                 raise Refusal("record-unreadable")
 
     def reach(self, socket):
+        # A Herdr controller names no tmux server: agent-runtime reads its
+        # core from the record, or from AGENT_RUNTIME_HOST for a new one.
         return ["--record", self.fleet(), "--mail-program", LANE_MAIL, "--notice-to", "overseer",
-                "--mail-root", self.home, "--socket", socket]
+                "--mail-root", self.home, *(["--socket", socket] if socket else [])]
+
+    def recorded_socket(self, recorded):
+        """The tmux server the RECORDED controller's intents act on: its own,
+        none for a Herdr one, else the home's for a controller still to open."""
+        seat = predecessor(recorded)
+        if isinstance(seat, HerdrSeat):
+            return None
+        if seat:
+            return seat.socket or self.socket
+        return None if self.herdr_host() else self.socket
 
     def read(self):
         try:
@@ -401,17 +466,24 @@ class Session:
             raise failed_read("agent-runtime controller status", diagnostic, "exit=" + str(code))
         recorded = result.get("recorded") or {}
         if reconcile and result.get("open_intents"):
-            self.runtime("controller", "reconcile", *self.reach(recorded.get("server_socket") or self.socket))
+            self.runtime("controller", "reconcile", *self.reach(self.recorded_socket(recorded)))
             result, code, _, diagnostic = self.runtime("controller", "status", "--record", fleet)
             if code:
                 raise failed_read("agent-runtime controller status", diagnostic, "exit=" + str(code))
         return result
 
     def terminal(self, status):
-        """The live controller's pane on its server: its session and window read there."""
+        """The live controller's pane on its server: its session and window read
+        there. A Herdr terminal has neither: its core stands for the server and
+        its address for the rest, as the runtime's binding read proved it live."""
         recorded = (status or {}).get("recorded") or {}
-        socket, pane = recorded.get("server_socket"), recorded.get("pane")
-        if not (status or {}).get("live") or not socket or not pane:
+        seat = predecessor(recorded)
+        if not (status or {}).get("live") or not seat:
+            return None
+        if isinstance(seat, HerdrSeat):
+            return {"server": seat.core, "session": seat.address, "window": seat.address, "pane": seat.address}
+        socket, pane = seat.socket, seat.pane
+        if not socket:
             return None
         if not shutil.which("tmux"):
             raise Refusal("tmux-missing")
@@ -430,7 +502,12 @@ class Session:
         if not terminal:
             return None
         recorded = status["recorded"]
-        return {"terminal": terminal, "server_pid": int(recorded["server"]), "server_started_at": int(recorded["server_start"])}
+        seat = predecessor(recorded)
+        if isinstance(seat, HerdrSeat):
+            # A Herdr core has no server process a task could outlive.
+            return {"terminal": terminal, "herdr": seat, "server_pid": None, "server_started_at": None}
+        return {"terminal": terminal, "herdr": None, "server_pid": int(recorded["server"]),
+                "server_started_at": int(recorded["server_start"])}
 
     def answer(self, record=None, status=None, *, state=None, reason=None, detail=""):
         terminal = None
@@ -477,11 +554,15 @@ class Session:
         # Lock-free, as status reads: the answer names the live controller,
         # a predecessor's during succession included.
         try:
-            terminal = self.terminal(self.status())
+            status = self.status()
+            terminal = self.terminal(status)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             raise Refusal("record-unreadable")
         if not terminal:
             raise Refusal("no-controller")
+        seat = predecessor(status["recorded"])
+        if isinstance(seat, HerdrSeat):
+            return self.attach_herdr(seat)
         argv = ["tmux", "-S", terminal["server"], "attach-session", "-t", "=" + terminal["session"]]
         # The caller's own environment holds its live desktop. A window
         # holding its TMUX or TMUX_PANE reads as a pane of
@@ -501,6 +582,26 @@ class Session:
                 raise Refusal("terminal-launch-failed", opened.stderr.strip())
             return
         os.execvp("tmux", argv)
+
+    def attach_herdr(self, seat):
+        """Stock `hc attach` on the recorded terminal, once the core the
+        caller's hc selects is the recorded one: an address alone names a
+        terminal only on its own core. The owner's local seat takes no
+        account check or lifecycle lock."""
+        if not shutil.which("hc"):
+            raise Refusal("hc-missing")
+        env = dict(os.environ, **({"HC_SOCKET": seat.socket} if seat.socket else {}))
+        try:
+            read = subprocess.run(["hc", "server", "status", "--json"], env=env, capture_output=True, text=True,
+                                  timeout=max(1, self.deadline - time.monotonic()))
+            core = json.loads(read.stdout)["core"]["id"] if read.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+            core = None
+        if core is None:
+            raise Refusal("core-unread", short(seat.core))
+        if core != seat.core:
+            raise Refusal("core-mismatch", short("hc selects core " + str(core) + ", not " + seat.core))
+        os.execvpe("hc", ["hc", "attach", seat.address], env)
 
     def _emit(self, answer):
         print(json.dumps(answer, separators=(",", ":")), flush=True)
@@ -603,6 +704,28 @@ class Session:
             raise Refusal("record-unreadable")
         return "named" in result.stdout.split()
 
+    def herdr_host(self):
+        """Whether agent-runtime opens this home's next controller on Herdr:
+        its AGENT_RUNTIME_HOST reads `hc`, the caller's environment over the
+        home's settings, as agent-runtime reads it. Any other word leaves the
+        tmux route, where agent-runtime's own read refuses a word it does
+        not know."""
+        if self.host is None:
+            reader = ('source "$1/jarvis-env.sh"\n'
+                      'kendex_load_project_env "$2" -- AGENT_RUNTIME_HOST || exit 1\n'
+                      'printf "%s" "${AGENT_RUNTIME_HOST-}"\n')
+            result = self.run([BASH, "--noprofile", "--norc", "-c", reader, "launch-host", str(BACKEND.parent),
+                               self.home], check=False, env=dict(os.environ))
+            if result.returncode:
+                print(result.stderr, end="", file=sys.stderr)
+                raise Refusal("record-unreadable", "launch-host-unread")
+            self.host = result.stdout.strip()
+        return self.host == "hc"
+
+    def destination(self, harness):
+        """The tmux server a successor opens on, or None where it opens on Herdr."""
+        return None if self.herdr_host() else self.server(harness)
+
     def ready_successor(self, *args, recorded=None):
         words = list(args)
         while True:
@@ -683,7 +806,7 @@ class Session:
             record = self.read()
             if args.origin == "manual" and record is None:
                 self.initialize()
-            if not shutil.which("tmux"):
+            if not self.herdr_host() and not shutil.which("tmux"):
                 raise Refusal("tmux-missing")
             status = self.status()
             if boot and record and record.get("boot") == boot:
@@ -706,7 +829,7 @@ class Session:
                 raise Refusal("app-missing")
             self.env = environment(args.harness, policy=True)
             recorded = (status or {}).get("recorded") or {}
-            if args.adopt_pane:
+            if args.adopt_pane or args.adopt_terminal:
                 if answer["state"] == "running":
                     # An adopted session would be a second controller beside this one.
                     raise Refusal("name-conflict")
@@ -722,7 +845,7 @@ class Session:
                     return self.answer(record, status, state="running", reason="existing") | {"terminal": answer["terminal"]}, 0
                 # Another selection replaces the running controller: its stop
                 # settles before the new start opens.
-                self.runtime("controller", "stop", *self.reach(recorded["server_socket"]), "--effect-exit")
+                self.runtime("controller", "stop", *self.reach(self.recorded_socket(recorded)), "--effect-exit")
                 status = self.status()
                 recorded = (status or {}).get("recorded") or {}
             self.initialized_fleet()
@@ -744,7 +867,7 @@ class Session:
             problem = setup_problem(pending["harness"], pending.get("account") or self.env["HOME"])
             if problem:
                 raise Refusal("trust-required", problem)
-            socket = self.server(pending["harness"])
+            socket = self.destination(pending["harness"])
             # A restart's resume names no brief, and --keep-brief asks for the
             # recorded one: the recorded one still holds.
             private = record.get("private_brief") if resume_only or args.keep_brief else self.private_brief(args)
@@ -773,7 +896,7 @@ class Session:
         with (state / "session.log").open("a") as log:
             subprocess.Popen([sys.executable, "-B", "-c",
                               "import os, runpy, sys; runpy.run_path(sys.argv[1], run_name='jarvis_start')['Session'](sys.argv[2], dict(os.environ)).started(sys.argv[3], sys.argv[4], sys.argv[5])",
-                              str(Path(__file__).resolve()), self.home, str(request), str(brief_file), socket],
+                              str(Path(__file__).resolve()), self.home, str(request), str(brief_file), socket or ""],
                              stdin=subprocess.DEVNULL, stdout=log, stderr=log, cwd=self.home,
                              env=dict(os.environ, JARVIS_BASH=BASH), start_new_session=True)
         # The answer reads the start's intent once it stands.
@@ -792,7 +915,7 @@ class Session:
             self.deadline = time.monotonic() + 3600
             if (self.read() or {}).get("start_request") != request:
                 return
-            print("jarvis-session: start record=" + str(self.fleet()) + " socket=" + socket, flush=True)
+            print("jarvis-session: start record=" + str(self.fleet()) + " socket=" + (socket or "none"), flush=True)
             try:
                 result, code, refusal, errors = self.runtime("controller", "start", *self.reach(socket),
                                                              "--request", request, "--effect-exit", timeout=3600)
@@ -856,29 +979,72 @@ class Session:
 
     def _adopt(self, args, record):
         # The session a person runs by hand takes the predecessor's place:
-        # the record binds its pane and the posture it was launched under,
-        # then the one hand-over opens the managed successor on the home's
-        # private server, unattended where the home names its harness, as a
-        # fresh start is.
-        if not os.environ.get("TMUX"):
-            print("jarvis-session: adopt=refused cause=no-tmux pane=" + args.adopt_pane, file=sys.stderr)
-            raise Refusal("selection-conflict")
+        # the record binds its terminal and the posture it was launched
+        # under, then the one hand-over opens the managed successor where a
+        # fresh start opens, unattended where the home names its harness, as
+        # a fresh start is. Every refusal before the adoption leaves both
+        # sessions and every record as they were.
+        terminal = args.adopt_pane or args.adopt_terminal
+        refused = lambda cause: self.adopt_refused(cause, terminal)
+        if args.adopt_pane:
+            if not os.environ.get("TMUX"):
+                refused("no-tmux")
+            caller_socket = os.environ["TMUX"].split(",")[0]
+            read = self.tmux("display-message", "-p", "-t", args.adopt_pane, "#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+                             check=False, socket=caller_socket)
+            fields = read.stdout.strip().split("\t")
+            if read.returncode or len(fields) != 3 or fields[0] != args.adopt_pane:
+                refused("terminal-missing")
+            if fields[2] != "0":
+                refused("terminal-finished")
+            root = int(fields[1])
+            where = ["--pane", args.adopt_pane, "--socket", caller_socket]
+        else:
+            # The caller's own hc selects the core the terminal is on.
+            try:
+                read = subprocess.run(["hc", "get", "--json", args.adopt_terminal], env=dict(os.environ),
+                                      capture_output=True, text=True, timeout=max(1, self.deadline - time.monotonic()))
+                detail = json.loads(read.stdout) if read.returncode == 0 else None
+            except (OSError, subprocess.TimeoutExpired, ValueError):
+                detail = None
+            if not isinstance(detail, dict) or detail.get("address") != args.adopt_terminal:
+                refused("terminal-missing")
+            if detail.get("state") != "live" or not isinstance(detail.get("pid"), int):
+                refused("terminal-finished")
+            root = detail["pid"]
+            where = ["--terminal", args.adopt_terminal]
+        if not runs_under(args.adopt_pid, root):
+            refused("pid-not-in-terminal")
         posture = {"permission": "bypass", "extra_args": []} if self.unattended(args.harness) else {}
-        caller_socket = os.environ["TMUX"].split(",")[0]
+        private = self.private_brief(args)
+        destination = self.destination(args.harness)
         self.initialized_fleet()
-        argv = ["controller", "adopt", "--record", self.fleet(), "--pane", args.adopt_pane, "--socket", caller_socket,
-                "--harness", args.harness]
+        argv = ["controller", "adopt", "--record", self.fleet(), *where, "--harness", args.harness]
         if args.account is not None:
             argv += ["--account", str(Path(args.account).resolve(strict=True))]
         result, code, refusal, errors = self.runtime(*argv)
         if code:
             sys.stderr.write(errors)
-            print("jarvis-session: adopt=refused cause=" + str(refusal) + " pane=" + args.adopt_pane, file=sys.stderr)
-            raise Refusal("selection-conflict")
+            refused(str(refusal))
+        # agent-runtime is the one judge of which process in the terminal
+        # runs the harness, and it exposes that reading only through the
+        # adoption: PID must be the harness it bound or run inside it, or
+        # nothing is handed over.
+        recorded = (self.status(reconcile=False) or {}).get("recorded") or {}
+        # A Herdr binding keeps the harness as the terminal's foreground.
+        harness = str(((recorded.get("herdr") or {}).get("foreground") or {}).get("pid")
+                      if isinstance(predecessor(recorded), HerdrSeat) else recorded.get("harness_pid"))
+        if not (harness.isdecimal() and runs_under(args.adopt_pid, int(harness))):
+            refused("pid-not-harness")
         record.update(origin=args.origin, app_off=False, report_started_at=int(time.time()),
-                      private_brief=self.private_brief(args), reason="new-requested", intent="succeed", failure=None)
+                      private_brief=private, reason="new-requested", intent="succeed", failure=None)
         self.write(record)
-        return self._hand_over(record, "context", self.server(args.harness), posture)
+        return self._hand_over(record, "context", destination, posture)
+
+    @staticmethod
+    def adopt_refused(cause, terminal):
+        print("jarvis-session: adopt=refused cause=" + cause + " terminal=" + terminal, file=sys.stderr)
+        raise Refusal("selection-conflict")
 
     def initialize(self):
         # The first manual Start in a home this machine never recorded writes
@@ -936,18 +1102,19 @@ class Session:
                 self.env = environment(recorded.get("harness"), policy=True)
                 record.update(intent="succeed", failure=None, reason="new-requested")
                 self.write(record)
-                return self._hand_over(record, "headroom", self.server(recorded["harness"]), cause="dead")
+                return self._hand_over(record, "headroom", self.destination(recorded["harness"]), cause="dead")
             if answer["state"] != "running":
                 raise Refusal("record-unreadable")
             recorded = status["recorded"]
+            seat = predecessor(recorded)
             self.env = environment(recorded.get("harness"), policy=True)
             if provider_stop:
-                if provider_stop != [recorded.get("session_id"), f'{recorded["server"]} {recorded["pane"]}']:
+                if not seat or provider_stop != [recorded.get("session_id"), seat.key]:
                     raise Refusal("record-unreadable")
                 return self.provider_stop(record, status, episode)
             choice = None
             if usage_wall:
-                if usage_wall != [recorded.get("session_id"), f'{recorded["server"]} {recorded["pane"]}']:
+                if not seat or usage_wall != [recorded.get("session_id"), seat.key]:
                     raise Refusal("record-unreadable")
                 recovery = None
                 if resume_cursor is not None:
@@ -965,13 +1132,21 @@ class Session:
                     return {**answer, **recovery}, 0
             record.update(intent="succeed", failure=None, reason="new-requested")
             self.write(record)
-            return self._hand_over(record, "headroom" if account_walled else "context", recorded["server_socket"],
-                                   choice=choice)
+            return self._hand_over(record, "headroom" if account_walled else "context",
+                                   self.successor_socket(seat, recorded["harness"]), choice=choice)
+
+    def successor_socket(self, seat, harness):
+        """The tmux server a live controller's successor opens on: a tmux
+        controller's own, the home's for one on Herdr, none where the
+        successor opens on Herdr."""
+        if self.herdr_host():
+            return None
+        return seat.socket if isinstance(seat, TmuxSeat) and seat.socket else self.server(harness)
 
     def wall_choice(self, recorded, mark, handoff):
         choice, code, refusal, errors = self.ready_successor(
             "controller", "successor", "--record", self.fleet(), "--cwd", self.home,
-            "--predecessor", recorded["pane"], "--mark", mark, "--handoff", handoff, recorded=recorded)
+            "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff, recorded=recorded)
         if code:
             sys.stderr.write(errors)
             raise Refusal("handover-failed", "The successor could not be chosen: " + str(refusal) + ".", "failed")
@@ -994,9 +1169,14 @@ class Session:
             return None
         return room
 
-    @staticmethod
-    def session_facts(recorded):
-        """`agent-runtime deliver`'s facts of the RECORDED controller's session."""
+    def session_facts(self, recorded):
+        """`agent-runtime deliver`'s facts of the RECORDED controller's session:
+        an adopted or managed Herdr controller is reached through the record
+        at its generation, which agent-runtime checks against the binding."""
+        if isinstance(predecessor(recorded), HerdrSeat):
+            if recorded.get("generation") is None:
+                raise Refusal("record-unreadable")
+            return ["--controller-record", self.fleet(), "--controller-generation", recorded["generation"]]
         args = []
         for flag, field in (("harness", "harness"), ("socket", "server_socket"), ("server-pid", "server"),
                             ("server-start", "server_start"), ("pane", "pane"), ("cwd", "cwd"),
@@ -1036,7 +1216,7 @@ class Session:
         def decide(recorded):
             decision, code, refusal, errors = self.ready_successor(
                 "controller", "successor", "--record", self.fleet(), "--cwd", self.home, "--predecessor",
-                recorded["pane"], "--stop", "provider", *since, "--handoff", handoff, recorded=recorded)
+                predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff, recorded=recorded)
             if code:
                 sys.stderr.write(errors)
                 raise Refusal("handover-failed", "The provider stop was not decided: " + str(refusal) + ".", "failed")
@@ -1049,7 +1229,8 @@ class Session:
             self.write(record)
             # A provider-stopped session is retired as a walled one is: its
             # harness runs and takes no turn.
-            moved, code = self._hand_over(record, "headroom", recorded["server_socket"], choice=decision, choose=decide)
+            moved, code = self._hand_over(record, "headroom", self.successor_socket(predecessor(recorded), recorded["harness"]),
+                                          choice=decision, choose=decide)
             return {**moved, "provider_recovery": "moved", "episode": decision["episode"]}, code
         if action != "resume":
             raise Refusal("handover-failed", "agent-runtime answered " + str(action) + " for a provider stop.", "failed")
@@ -1212,8 +1393,8 @@ class Session:
             recorded = (status or {}).get("recorded") or {}
             if any(intent["op"] == "start-controller" for intent in (status or {}).get("open_intents", [])):
                 return self.answer(record, status, state="stopping", reason="stop-requested"), 0
-            if (status or {}).get("live") and recorded.get("server_socket"):
-                _, code, refusal, errors = self.runtime("controller", "stop", *self.reach(recorded["server_socket"]))
+            if (status or {}).get("live") and predecessor(recorded):
+                _, code, refusal, errors = self.runtime("controller", "stop", *self.reach(self.recorded_socket(recorded)))
                 if code:
                     sys.stderr.write(errors)
                     raise Refusal("record-unreadable")
@@ -1304,7 +1485,7 @@ class Session:
                 return "new-no-record", ()
             args = argparse.Namespace(harness=recorded["harness"], account=None, model=None, effort=None,
                                       mode="resume", origin="manual", brief_file=None, keep_brief=False,
-                                      adopt_pane=None, adopt_pid=None)
+                                      adopt_pane=None, adopt_terminal=None, adopt_pid=None)
             answer, _ = self.start(args, resume_only=True)
             if answer["state"] == "starting":
                 # The detached start removes its request when it ends: the
@@ -1373,6 +1554,23 @@ STILL_RUNNING = {"lane": ("lane-live", ()), "overseer": ("controller-resume-fail
 def still_running(kind, refusal):
     key, fields = STILL_RUNNING[kind]
     return refusal is not None and refusal[0] == key and set(fields) <= set(refusal[1])
+
+
+def runs_under(pid, root):
+    """Whether process PID is ROOT or one of its descendants, by PID's
+    parent chain: /proc where it stands, read so a link that changed
+    meanwhile refuses, else ps. An unread chain is no proof."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import op_fifo
+    try:
+        if Path("/proc/self/stat").exists():
+            return any(step == root for step, _, _ in op_fifo.process_chain(pid, op_fifo.proc_read))
+        while pid > 1 and pid != root:
+            read = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+            pid = int(read.stdout.strip()) if read.returncode == 0 else 0
+        return pid == root
+    except (op_fifo.Refusal, OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return False
 
 
 def walk_unjudged(decision):
@@ -1607,6 +1805,7 @@ def main():
             command.add_argument("--model")
             command.add_argument("--effort")
             command.add_argument("--adopt-pane")
+            command.add_argument("--adopt-terminal")
             command.add_argument("--adopt-pid", type=int)
         elif verb == "stop":
             command.add_argument("--origin", choices=("app-off",))
@@ -1645,13 +1844,16 @@ def main():
             value is None or clean(value) and value and ":" not in value for value in (args.model, args.effort))):
         # One preference entry carries both, colon-separated.
         parser.error("choice")
-    if args.verb == "start" and (args.adopt_pane is None) != (args.adopt_pid is None):
+    adopted = None if args.verb != "start" else args.adopt_pane if args.adopt_terminal is None else args.adopt_terminal
+    if args.verb == "start" and ((args.adopt_pane is not None and args.adopt_terminal is not None)
+                                 or (adopted is None) != (args.adopt_pid is None)):
+        # A tmux pane or a Herdr terminal, with the process the person runs in it.
         parser.error("adopt")
-    if args.verb == "start" and args.keep_brief and (args.brief_file is not None or args.adopt_pane is not None):
+    if args.verb == "start" and args.keep_brief and (args.brief_file is not None or adopted is not None):
         # The stored brief stands in for a new one, on the recorded session only.
         parser.error("keep-brief")
-    if args.verb == "start" and args.adopt_pane is not None and not (
-            clean(args.adopt_pane) and args.adopt_pane and args.adopt_pid > 0 and args.origin == "manual" and args.mode == "new"):
+    if args.verb == "start" and adopted is not None and not (
+            clean(adopted) and adopted and args.adopt_pid > 0 and args.origin == "manual" and args.mode == "new"):
         # Adoption replaces a running session with a new one, at a person's request.
         parser.error("adopt")
     if args.verb == "forward" and not (clean(args.record) and args.record):
@@ -1755,6 +1957,10 @@ def main():
         answer["controller"] = None if unread or not recorded else {
             **{key: recorded.get(key) for key in ("session_id", "pane", "server_start")},
             "auth": auth_controller(status)}
+        seat = None if unread else predecessor(recorded)
+        if isinstance(seat, HerdrSeat):
+            # A Herdr controller's terminal address stands where a pane would.
+            answer["controller"]["pane"] = seat.address
     if not session.emitted:
         session._emit(answer)
     return code

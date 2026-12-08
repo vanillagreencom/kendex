@@ -41,8 +41,8 @@ DEFECTS = (
      "successor = dict(choice[\"successor\"], window=SESSION_NAME, **(posture or {}))",
      "test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server"),
     # The adopted session's successor opens on the person's own server.
-    ("adopted server", SESSION, 'return self._hand_over(record, "context", self.server(args.harness), posture)',
-     'return self._hand_over(record, "context", caller_socket, posture)',
+    ("adopted server", SESSION, '        destination = self.destination(args.harness)\n',
+     '        destination = os.environ["TMUX"].split(",")[0]\n',
      "test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server"),
 )
 
