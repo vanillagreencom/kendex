@@ -1057,6 +1057,14 @@ fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
                 }
             }),
     );
+    let first_owed = want
+        .iter()
+        .position(|line| line.starts_with("owed "))
+        .unwrap();
+    want.insert(
+        first_owed,
+        "launch-order advisory cause=ranking-evidence-not-current".to_owned(),
+    );
     want.extend([
         "tracker-quota status=future reset=2026-10-01T00:10:00Z limit=requests".to_owned(),
         "pr-watch rc=1".to_owned(),
@@ -2582,6 +2590,7 @@ fn an_owed_hosted_item_under_a_failed_accounts_read_is_unjudged() {
             "accounts-unconfigured key=AGENT_RUNTIME_ACCOUNT_DIRS".to_owned()
         });
         expected.extend([
+            "launch-order advisory cause=ranking-evidence-not-current".to_owned(),
             "owed KEN-1 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude"
                 .to_owned(),
             "open-unblocked count=0 items=-".to_owned(),

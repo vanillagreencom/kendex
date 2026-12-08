@@ -1527,6 +1527,7 @@ pub(crate) fn ordinary_occupancy(
         env.now_secs,
         host,
         cap,
+        occupancy::SandboxPower::Advisory,
     ))
 }
 
@@ -1728,7 +1729,15 @@ pub(super) fn launch_lane(
         if cloud {
             occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
         } else {
-            occupancy::occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
+            occupancy::occupancy(
+                &lanes,
+                &intents,
+                replacing,
+                env.now_secs,
+                host,
+                cap,
+                occupancy::SandboxPower::Locked,
+            )
         }
     };
     if let Some(intent) = journal::open_intent(&intents, EffectOp::LaunchSession, &r.item)? {
@@ -5059,7 +5068,16 @@ mod tests {
             let fleet = fleet(&path);
             assert_eq!(fleet.lanes[0].reservation.as_ref(), Some(&reservation));
             let charges_at = |secs| {
-                occupancy::occupancy(&fleet.lanes, &fleet.intents, None, secs, &host, 1).occupancy
+                occupancy::occupancy(
+                    &fleet.lanes,
+                    &fleet.intents,
+                    None,
+                    secs,
+                    &host,
+                    1,
+                    occupancy::SandboxPower::Locked,
+                )
+                .occupancy
             };
             let handoff_end = after_expiry + WALL_RESERVATION_SECS;
             assert_eq!(charges_at(handoff_end - 1), 1);

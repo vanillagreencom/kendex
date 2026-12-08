@@ -4768,16 +4768,32 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         ("reserved", Some(2), Some(3), "2", "ready"),
         ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
         ("standing sandbox queued", Some(2), Some(3), "1", "no room"),
+        ("standing sandbox SSH", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox started", Some(2), Some(3), "2", "ready"),
         ("stopped with own hold", Some(2), Some(3), "1", "ready"),
         ("stopped with held parent", Some(2), Some(3), "1", "ready"),
         ("queued with held parent", Some(2), Some(3), "1", "ready"),
         ("stopped with unread parent", Some(2), Some(3), "1", "ready"),
+        ("parent owner binding", Some(2), Some(3), "1", "ready"),
+        (
+            "unrelated owner binding",
+            Some(2),
+            Some(3),
+            "1",
+            "outranked by=KEN-9",
+        ),
         ("walled", Some(2), Some(3), "1", "ready"),
         ("running", Some(2), Some(3), "2", "ready"),
     ] {
         let mut world = queued_world();
         let running = (case == "running").then(Owned::sleep);
-        let queued_resume = matches!(case, "queued with held parent" | "standing sandbox queued");
+        let queued_resume = matches!(
+            case,
+            "queued with held parent"
+                | "standing sandbox queued"
+                | "standing sandbox SSH"
+                | "standing sandbox started"
+        );
         let launch_queue = if queued_resume {
             json!(["KEN-Q", "KEN-9"])
         } else {
@@ -4789,6 +4805,10 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
             | "reserved"
             | "standing sandbox owed"
             | "standing sandbox queued"
+            | "standing sandbox SSH"
+            | "standing sandbox started"
+            | "parent owner binding"
+            | "unrelated owner binding"
             | "stopped with own hold"
             | "stopped with held parent"
             | "queued with held parent"
@@ -4806,16 +4826,21 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
                 }
                 if case.starts_with("standing sandbox") {
                     let provider = world.dir.path().join("sandbox-provider");
+                    let state = if case == "standing sandbox SSH" {
+                        "hosted"
+                    } else {
+                        "started"
+                    };
                     std::fs::write(
                         &provider,
-                        r#"#!/bin/sh
+                        format!(r#"#!/bin/sh
 case "$1" in
   capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local\n';;
-  list) printf 'owner/repo/KEN-9\tstarted\t1h\tlane-9\n';;
+  list) printf 'owner/repo/KEN-9\t{state}\t1h\tlane-9\n';;
   accounts) exit 2;;
   *) exit 1;;
 esac
-"#,
+"#),
                     )
                     .unwrap();
                     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755))
@@ -4872,7 +4897,45 @@ esac
                 &["KEN-B"],
             ));
         }
-        let lines = priority_heartbeat(&mut world, &items, cap, case == "walled");
+        let owner_settings: &[(&str, &str)] = if case.ends_with("owner binding") {
+            items[1]["parent_id"] = json!("KEN-P");
+            // The completed projection no longer appears in blocked_by_launch.
+            items.push(item("KEN-P", SINCE, "Todo", "unstarted", Value::Null, &[]));
+            let owner_box = world.dir.path().join("tmp/lane-mail/overseer");
+            std::fs::create_dir_all(&owner_box).unwrap();
+            let uuid = if case == "parent owner binding" {
+                "uuid-KEN-P"
+            } else {
+                "uuid-KEN-other"
+            };
+            let ask = json!({"id":"ask-1","kind":"ask","to":"owner","issue":"old-spelling","text":"May we proceed?"});
+            let binding = json!({
+                "kind":"owner-projection","re":"ask-1",
+                "projection":{
+                    "key":"ask-uuid",
+                    "binding":{
+                        "issue_id":"ask-uuid",
+                        "identifier":"OWNER-1",
+                        "url":"https://linear.app/test/issue/OWNER-1",
+                        "relations":[{"id":"relation-uuid","issue_id":uuid}]
+                    }
+                }
+            });
+            std::fs::write(
+                owner_box.join("to-overseer.jsonl"),
+                format!("{ask}\n{binding}\n"),
+            )
+            .unwrap();
+            &[
+                ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
+                ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
+            ]
+        } else {
+            &[]
+        };
+        let (ctx, tracker) =
+            priority_contexts(&mut world, &items, cap, case == "walled", owner_settings);
+        let lines = run_priority_heartbeat(&world, ctx, tracker);
         if expected == "no room" {
             assert!(
                 !lines
@@ -4898,6 +4961,15 @@ esac
                 ),
                 "{lines:?}"
             );
+        }
+        if matches!(case, "standing sandbox SSH" | "standing sandbox started") {
+            assert!(
+                lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
+                "{case}: {lines:?}"
+            );
+        }
+        if case == "parent owner binding" {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=launch-blocked blockers=OWNER-1".to_owned()), "{lines:?}");
         }
         if case == "queued with held parent" {
             assert!(
@@ -5009,7 +5081,7 @@ fn priority_keeps_ready_work_visible_when_ranking_evidence_is_unread() {
         item("KEN-U", SINCE, "Todo", "unstarted", json!(1), &[]),
         item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
     ];
-    let (ctx, tracker) = priority_contexts(&mut world, &items, "1", false);
+    let (ctx, tracker) = priority_contexts(&mut world, &items, "1", false, &[]);
     let mut tracker = tracker::body(tracker);
     let mut heartbeat = heartbeat::body(ctx);
     let mut baseline = Baseline::default();
@@ -5064,6 +5136,7 @@ fn priority_contexts(
     items: &[Value],
     cap: &str,
     walled: bool,
+    heartbeat_env: &[(&str, &str)],
 ) -> (heartbeat::Context, tracker::Context) {
     let wall = SINCE_EPOCH + 1000;
     let mut items = items.to_vec();
@@ -5123,15 +5196,24 @@ exec "$here/linear" "$@"
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str())),
     );
-    let mut ctx = queue_context(world, &extra);
     let tracker = world.context(world.settings(&extra), None);
+    extra.extend_from_slice(heartbeat_env);
+    let mut ctx = queue_context(world, &extra);
     ctx.shared = tracker.shared.clone();
     (ctx, tracker)
 }
 
 fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: bool) -> Vec<String> {
+    let (ctx, tracker) = priority_contexts(world, items, cap, walled, &[]);
+    run_priority_heartbeat(world, ctx, tracker)
+}
+
+fn run_priority_heartbeat(
+    world: &World,
+    ctx: heartbeat::Context,
+    tracker: tracker::Context,
+) -> Vec<String> {
     let wall = SINCE_EPOCH + 1000;
-    let (ctx, tracker) = priority_contexts(world, items, cap, walled);
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
     pass(&mut tracker::body(tracker), &mut baseline, &clock, wall).unwrap();
