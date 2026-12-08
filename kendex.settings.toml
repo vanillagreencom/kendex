@@ -104,8 +104,7 @@ HARNESS_CI_STANDARD_PATHS = "docs/legal/*"
 # Where the decider skill keeps architecture decision records.
 DECISIONS_DIR = "docs/decisions"
 
-# Local rounds validate the branch range. CI holds the full validation
-# record, and the merge waits on the merge-group run.
+# Local fallback for the branch range when required CI cannot take it.
 DEV_VALIDATE_CMD = "base=$(.agents/skills/orch/scripts/resolve-base-branch .) && base=$(git merge-base HEAD origin/$base) && tools/guard --range $base"
 
 # A full run with CARGO_INCREMENTAL=0 writes one artifact set. Measured from a
@@ -121,20 +120,15 @@ GUARD_MIN_FREE_GB = "6"
 # validation log, sentinel, and shell operations.
 GUARD_EXHAUSTED_FREE_MB = "512"
 
-# A review-fix round validates its own changes: the default rules, cargo
-# clippy for the crates they touch, the UI checks, and the suites of the
-# trees they touch, and none of what --full adds beyond that: the workspace
-# test run, cross-target checks, the documentation build, the Bash 3.2 parse,
-# the working-tree bot-instructions check, the decision-ID check, the
-# free-space floor above and the class lane selection.
-# A restack also runs it, as skills/orch/workflows/merge-pr-restack.md sets out.
-# CI runs the selected lanes and the decision-ID check, and the merge waits
-# on the merge-group run.
+# Local range fallback for review fixes and restacks. The conflict-restack
+# route keeps its own local proof, as skills/orch/workflows/merge-pr-restack.md
+# sets out.
 DEV_VALIDATE_RANGE_CMD = "tools/guard --range $DEV_VALIDATE_BASE"
 
-# Preview the same suite selection before launching validation; how a run
-# uses it: `orch-runtime validate entry --help`. CI holds the
-# full record.
+# An admitted queue-only dev round previews this selection, then leaves its
+# suites to required merge-group CI. The round runs targeted fixture rows
+# and must-fail controls; the commit hook's tools/guard checks formatting,
+# compilation and lint for changed Rust code.
 DEV_VALIDATE_SELECTION_CMD = "base=${DEV_VALIDATE_BASE:-}; if test x$base = x; then branch=$(.agents/skills/orch/scripts/resolve-base-branch .) && base=$(git merge-base HEAD origin/$branch) || exit; fi; tools/guard --selection --range $base"
 
 # The required CI context runs the tools/guard lanes through tools/ci-job-set.

@@ -269,6 +269,8 @@ struct Classified {
     /// it printed none or another word. Only `false` proves pull-request CI
     /// covers the work.
     queue_only: Option<bool>,
+    /// The classifier read no per-push opt-in from the base's settings.
+    queue_only_repo: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -581,7 +583,7 @@ fn classify(
     };
     out.tree = tree;
     // The classifier: one `change_class=<word>` line on stdout; its stderr
-    // carries `class: class=X measured=Y` and the queue-only record.
+    // carries `class: class=X measured=Y`, queue-only and per-push records.
     let (program, extra) = classifier(settings);
     let mut args: Vec<&str> = extra;
     args.extend([
@@ -699,6 +701,8 @@ fn classify(
             Some("false") => Some(false),
             _ => None,
         });
+    out.queue_only_repo =
+        class_log.lines().rfind(|l| l.starts_with("per-push:")) == Some("per-push: state=unset");
     Ok(out)
 }
 
@@ -1505,7 +1509,7 @@ fn settle(
     scratch: &Scratch,
     worktree: &Path,
     req: &StartRequest,
-    checkpoint: bool,
+    source: RunSource,
 ) -> Result<Settled> {
     let mut log = String::new();
     let fix_round = req.base.is_some();
@@ -1610,6 +1614,7 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
+    let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
     let mut preview = Preview::default();
     let mut merge_group = None;
     let mut conflict_source = None;
@@ -1633,6 +1638,12 @@ fn settle(
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
             }
             CiAdmission::Admitted { event } => {
+                // Per-path queue coverage in a per-push repository does not
+                // stand down its worker checks. Only the repository-wide
+                // declaration moves the admitted round's suites to CI.
+                preview_only |= branch.queue_only_repo
+                    && event == "merge_group"
+                    && matches!(source, RunSource::Admitted { .. });
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
                     mode = ValidateMode::Ci;
@@ -1730,10 +1741,10 @@ fn settle(
         merge_group = None;
     }
     let context_failed = matches!(merge_group, Some(Err(_)));
-    // Intermediate review checkpoints preview the selection. An ordinary
-    // worker round runs it, as does the existing conflict restack route.
+    // A queue-only round or intermediate review checkpoint previews the
+    // selection, but neither can turn an unreadable context into a pass.
     let mut scoped = mode == ValidateMode::Ci
-        && (req.restack_conflict || (!req.restack && (!checkpoint || context_failed)))
+        && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
@@ -1941,13 +1952,7 @@ fn resolve(
         preview,
         merge_group,
         mut log,
-    } = settle(
-        settings,
-        scratch,
-        worktree,
-        req,
-        matches!(source, RunSource::Admitted { checkpoint: true }),
-    )?;
+    } = settle(settings, scratch, worktree, req, source)?;
     let finding_prefix = settings.validate.finding_prefix.clone().unwrap_or_default();
     let head = git(
         worktree,

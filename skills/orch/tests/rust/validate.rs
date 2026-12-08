@@ -4692,6 +4692,132 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 }
 
 #[test]
+fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories() {
+    for (per_push, change, rules, preview, event, runner, fallback) in [
+        (
+            false,
+            "source.rs",
+            "no-pr",
+            "subset",
+            "merge_group",
+            "none",
+            "",
+        ),
+        (
+            true,
+            "source.rs",
+            "no-pr",
+            "subset",
+            "pull_request",
+            "attached",
+            "",
+        ),
+        // A queue-only change does not make a per-push repository queue-only.
+        (
+            true,
+            "queue.rs",
+            "no-pr",
+            "subset",
+            "merge_group",
+            "attached",
+            "",
+        ),
+        (
+            false,
+            "source.rs",
+            "no-pr-no-queue",
+            "subset",
+            "",
+            "attached",
+            "class-uncovered",
+        ),
+        (
+            false,
+            "source.rs",
+            "no-pr",
+            "unreadable",
+            "",
+            "attached",
+            "selection-unread",
+        ),
+    ] {
+        let case = format!("per-push={per_push} {change} {rules} preview={preview}");
+        let w = World::new();
+        if !per_push {
+            w.base_with(&[(
+                "kendex.settings.toml",
+                "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\n",
+            )]);
+        }
+        let (path, replies, log) = ci_world(&w, rules);
+        w.commit(change);
+        let admission = ok(&w.op(
+            &json!({"op":"record-validation-admission","round_id":ROUND}),
+            &[],
+        ));
+        let id = admission["report"]["run_id"].as_str().unwrap();
+        let out = w.local(
+            &["--run-id", id],
+            &[
+                ("PATH", &path),
+                ("GH_FAKE_REPLIES", &replies),
+                ("GH_FAKE_LOG", &log),
+                ("GH_REPO", "o/r"),
+                ("ORCH_DELIVERY", "pr"),
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                ("DEV_VALIDATE_CMD", "touch tmp/full"),
+                ("FIXTURE_PREVIEW", preview),
+                (
+                    "DEV_VALIDATE_SELECTION_CMD",
+                    r#"
+                    if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                        touch tmp/scoped
+                        echo 'validate: lanes=fixture selection=subset'
+                    else
+                        touch tmp/previewed
+                        echo "selection=$FIXTURE_PREVIEW"
+                    fi
+                "#,
+                ),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{case}: {} {}",
+            text(&out),
+            stderr(&out)
+        );
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        let ci = !event.is_empty();
+        assert_eq!(field(&run_file(&dir, "start"), "ci-event"), event, "{case}");
+        assert_eq!(field(&record, "ci-fallback"), fallback, "{case}: {record}");
+        assert_eq!(
+            field(&record, "validate-mode"),
+            if ci { "ci" } else { "full" },
+            "{case}: {record}"
+        );
+        assert_eq!(
+            field(&record, "verdict"),
+            if ci { "pending" } else { "pass" },
+            "{case}: {record}"
+        );
+        assert_eq!(w.wait_closed(&dir)["job"]["runner"], runner, "{case}");
+        assert!(w.worktree.join("tmp/previewed").exists(), "{case}");
+        assert_eq!(
+            w.worktree.join("tmp/scoped").exists(),
+            ci && runner != "none",
+            "{case}"
+        );
+        assert_eq!(w.worktree.join("tmp/full").exists(), !ci, "{case}");
+        if runner == "none" {
+            assert_eq!(field(&record, "scoped"), "", "{case}: {record}");
+            assert_eq!(field(&record, "selection"), "subset", "{case}: {record}");
+        }
+    }
+}
+
+#[test]
 fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints() {
     for (managed, checkpoint, world, mode, verdict) in [
         (false, false, "required", "ci", "pending"),
