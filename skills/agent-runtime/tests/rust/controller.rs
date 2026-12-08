@@ -1151,6 +1151,147 @@ fn the_flag_forms_reach_the_named_server_and_walk_the_called_preference() {
     assert_eq!(key, "preference-empty", "{fields}");
 }
 
+/// `adopt --check` answers the harness identity the adoption binds, read
+/// in the named pane or Herdr terminal, and writes nothing: the record
+/// keeps its bytes on both hosts and the Herdr terminal takes no
+/// `kendex.launch` label. Jarvis Start refuses a process that is not this
+/// harness on the answer, before any adoption writes.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_adoption_check_answers_the_harness_and_writes_no_record_or_label() {
+    let world = World::new();
+    let record = world.root().join("workflow-state-oversee.json");
+    let empty = r#"{"intents":[]}"#;
+    std::fs::write(&record, empty).unwrap();
+    let identity = |out: &Output| -> u64 {
+        assert!(out.status.success(), "{}", stderr(out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply["result"]["identity"]["pid"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{reply}"))
+    };
+
+    let server = CopiedServer::start(&world, &world.root().join("server-bin/tmux"));
+    // The server's identity is read through the tmux on `PATH`, not the
+    // world's stand-in.
+    let path = tool_path(&[]);
+    let real = [("PATH", path.as_str())];
+    let mut pane = args(&["adopt"], &record, None);
+    pane.extend(["--pane", &server.pane, "--harness", "claude", "--socket"].map(str::to_owned));
+    pane.push(server.socket.display().to_string());
+    let mut check = pane.clone();
+    check.push("--check".to_owned());
+    let checked = identity(&world.controller(world.root(), &check, &real));
+    assert_eq!(checked, u64::from(server.pane_pid));
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), empty);
+    // The adoption itself binds the identity the check answered.
+    let out = world.controller(world.root(), &pane, &real);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let doc: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    assert_eq!(doc["controller"]["harness_pid"], checked, "{doc}");
+
+    if !program("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    std::fs::write(&record, empty).unwrap();
+    let core = ScratchCore::start(world.root());
+    let stub = world.root().join("harness/claude");
+    let reply = core.hc(&[
+        "run",
+        "--json",
+        "--bg",
+        "--keep",
+        "--cwd",
+        &world.root().display().to_string(),
+        "--",
+        &stub.display().to_string(),
+    ]);
+    let address = reply["address"].as_str().unwrap().to_owned();
+    let detail = || core.hc(&["get", "--json", &address]);
+    let pid = detail()["pid"].as_u64().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .unwrap_or_default()
+        .trim()
+        != "claude"
+    {
+        assert!(Instant::now() < deadline, "the terminal never ran the stub");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut check = args(&["adopt"], &record, None);
+    check.extend(["--terminal", &address, "--harness", "claude", "--check"].map(str::to_owned));
+    let selected = core.pairs();
+    let selected: Vec<(&str, &str)> = selected.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let checked = identity(&world.controller(world.root(), &check, &selected));
+    assert_eq!(checked, pid);
+    assert_eq!(std::fs::read_to_string(&record).unwrap(), empty);
+    assert!(
+        detail()["labels"]["kendex.launch"].is_null(),
+        "{}",
+        detail()
+    );
+}
+
+/// A Herdr core of its own under `root`, with no shell entry configured;
+/// stopped on drop.
+#[cfg(target_os = "linux")]
+struct ScratchCore {
+    root: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl ScratchCore {
+    fn start(root: &Path) -> ScratchCore {
+        let sockets = root.join("hc");
+        std::fs::create_dir(&sockets).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sockets, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let core = ScratchCore {
+            root: root.to_path_buf(),
+        };
+        let out = core.command().args(["server", "start"]).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        core
+    }
+
+    /// The environment that selects this core, for `hc` and the runtime.
+    fn pairs(&self) -> Vec<(&'static str, String)> {
+        let at = |path: &str| self.root.join(path).display().to_string();
+        vec![
+            ("HC_SOCKET", at("hc/hc.sock")),
+            ("XDG_RUNTIME_DIR", at("hc")),
+            ("XDG_CONFIG_HOME", at("config")),
+            ("XDG_DATA_HOME", at("data")),
+            ("XDG_STATE_HOME", at("state")),
+            ("XDG_CACHE_HOME", at("cache")),
+            ("AGENT_RUNTIME_HOST", "hc".to_owned()),
+        ]
+    }
+
+    fn command(&self) -> std::process::Command {
+        let mut command = program("hc");
+        command.env("HOME", &self.root).envs(self.pairs());
+        command
+    }
+
+    fn hc(&self, args: &[&str]) -> Value {
+        let out = self.command().args(args).output().unwrap();
+        assert!(out.status.success(), "hc {args:?}: {}", stderr(&out));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ScratchCore {
+    fn drop(&mut self) {
+        let _ = self.command().args(["server", "stop"]).output();
+    }
+}
+
 /// The fixture record with its controller's native id and home unrecorded.
 fn unhealed() -> String {
     let mut doc: Value = serde_json::from_str(FLEET).unwrap();

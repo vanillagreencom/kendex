@@ -990,14 +990,13 @@ class Session:
             if not os.environ.get("TMUX"):
                 refused("no-tmux")
             caller_socket = os.environ["TMUX"].split(",")[0]
-            read = self.tmux("display-message", "-p", "-t", args.adopt_pane, "#{pane_id}\t#{pane_pid}\t#{pane_dead}",
+            read = self.tmux("display-message", "-p", "-t", args.adopt_pane, "#{pane_id}\t#{pane_dead}",
                              check=False, socket=caller_socket)
             fields = read.stdout.strip().split("\t")
-            if read.returncode or len(fields) != 3 or fields[0] != args.adopt_pane:
+            if read.returncode or len(fields) != 2 or fields[0] != args.adopt_pane:
                 refused("terminal-missing")
-            if fields[2] != "0":
+            if fields[1] != "0":
                 refused("terminal-finished")
-            root = int(fields[1])
             where = ["--pane", args.adopt_pane, "--socket", caller_socket]
         else:
             # The caller's own hc selects the core the terminal is on.
@@ -1009,12 +1008,9 @@ class Session:
                 detail = None
             if not isinstance(detail, dict) or detail.get("address") != args.adopt_terminal:
                 refused("terminal-missing")
-            if detail.get("state") != "live" or not isinstance(detail.get("pid"), int):
+            if detail.get("state") != "live":
                 refused("terminal-finished")
-            root = detail["pid"]
             where = ["--terminal", args.adopt_terminal]
-        if not runs_under(args.adopt_pid, root):
-            refused("pid-not-in-terminal")
         posture = {"permission": "bypass", "extra_args": []} if self.unattended(args.harness) else {}
         private = self.private_brief(args)
         destination = self.destination(args.harness)
@@ -1022,20 +1018,19 @@ class Session:
         argv = ["controller", "adopt", "--record", self.fleet(), *where, "--harness", args.harness]
         if args.account is not None:
             argv += ["--account", str(Path(args.account).resolve(strict=True))]
+        # agent-runtime is the one judge of which process in the terminal
+        # runs the harness: PID must be the harness its check reads there,
+        # or run inside it, before the adoption writes anything.
+        checked, code, refusal, errors = self.runtime(*argv, "--check")
+        if code:
+            sys.stderr.write(errors)
+            refused(str(refusal))
+        if not runs_under(args.adopt_pid, checked["identity"]["pid"]):
+            refused("pid-not-harness")
         result, code, refusal, errors = self.runtime(*argv)
         if code:
             sys.stderr.write(errors)
             refused(str(refusal))
-        # agent-runtime is the one judge of which process in the terminal
-        # runs the harness, and it exposes that reading only through the
-        # adoption: PID must be the harness it bound or run inside it, or
-        # nothing is handed over.
-        recorded = (self.status(reconcile=False) or {}).get("recorded") or {}
-        # A Herdr binding keeps the harness as the terminal's foreground.
-        harness = str(((recorded.get("herdr") or {}).get("foreground") or {}).get("pid")
-                      if isinstance(predecessor(recorded), HerdrSeat) else recorded.get("harness_pid"))
-        if not (harness.isdecimal() and runs_under(args.adopt_pid, int(harness))):
-            refused("pid-not-harness")
         record.update(origin=args.origin, app_off=False, report_started_at=int(time.time()),
                       private_brief=private, reason="new-requested", intent="succeed", failure=None)
         self.write(record)
@@ -1344,10 +1339,11 @@ class Session:
                 result, code, refusal, errors = self.runtime("controller", "transfer", *self.reach(socket),
                                                              "--request", request, "--effect-exit", timeout=3600)
                 print(errors, end="", file=sys.stderr)
-                if code == 0:
+                if code in (0, 75):
                     # The runner stands at its composer: the job proves it,
                     # then retires the predecessor, this call's own pane as
-                    # often as not.
+                    # often as not. An open transfer whose outcome is
+                    # unconfirmed (75) is settled by the reconcile.
                     code = self.settled_transfer(recorded.get("generation"))
                 if code == 0:
                     return self.answer(record, self.status()), 0
@@ -1372,10 +1368,17 @@ class Session:
     def settled_transfer(self, generation):
         """How the transfer the job runs ended: 0 its successor published (a
         new generation), 3 failed with the predecessor in control, 75 still
-        open past the bound."""
+        open past the bound. Each read reconciles: a job that ended with
+        its outcome unconfirmed, as a Herdr predecessor's terminal read
+        while its guard recovers it ends, leaves the intent to a reconcile,
+        and a reconcile leaves an intent whose job still runs as it stands.
+        The wait runs to its own bound, past the call's deadline: a Herdr
+        successor that never takes its brief settles failed only after
+        about 90 seconds."""
         deadline = time.monotonic() + 600
+        self.deadline = max(self.deadline, deadline)
         while time.monotonic() < deadline:
-            status = self.status(reconcile=False)
+            status = self.status()
             if not any(intent["op"] == "request-transfer" for intent in status.get("open_intents", [])):
                 return 0 if (status.get("recorded") or {}).get("generation") != generation else 3
             time.sleep(0.5)

@@ -1,4 +1,4 @@
-"""Real tmux and agent-runtime's launch and account judge; native CLIs are fixtures."""
+"""Real tmux, or a private Herdr core, and agent-runtime's launch and account judge; native CLIs are fixtures."""
 import hashlib
 import json
 import os
@@ -17,6 +17,7 @@ import unittest
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
 from fixtures.tmux_scope import isolate, reached_through_path
 isolate()
+from session_test import PrivateHerdr, herdr_available
 
 ROOT = Path(__file__).resolve().parents[3]
 SKILLS = Path(os.environ.get("JARVIS_TEST_SKILLS", ROOT / "skills"))
@@ -122,6 +123,16 @@ class TaskContract(unittest.TestCase):
         key = hashlib.sha256(os.fsencode(str(self.home))).hexdigest()
         self.record_path = self.root / "state/kendex/jarvis" / key / "jarvis-session.json"
         self.label = "jarvis-" + key[:32]
+        self.fleet = self.root / "orch-state/workflow-state-oversee.json"
+        self.fleet.parent.mkdir(parents=True)
+        self.terminal = self.open_controller()
+        self.record_path.parent.mkdir(parents=True)
+        self.task_file = self.home / "task brief.md"
+        self.task_file.write_text("Inspect the selected site. Write the Output section.\n")
+
+    def open_controller(self):
+        """The running controller the home's fleet record names, and its
+        terminal: a pane of the home's private tmux server."""
         # The controller's window carries the name Start gives it. Rows
         # plant their tmux answers on PATH, so the server runs a program
         # agent-runtime reaches through PATH.
@@ -131,7 +142,7 @@ class TaskContract(unittest.TestCase):
                                   self.env["JARVIS_TEST_BASH"], "--noprofile", "--norc"],
                                  env=self.env, capture_output=True, text=True, timeout=10, check=True)
         socket, server, started, window, pane = created.stdout.strip().split("\t")
-        self.terminal = dict(server=socket, session="jarvis", window=window, pane=pane)
+        terminal = dict(server=socket, session="jarvis", window=window, pane=pane)
         # A task pane is wide and tall enough to hold each harness's screen whole.
         self.tmux("set-option", "-t", "jarvis", "default-size", "240x60")
         # The running controller the home's fleet record names: this pane's
@@ -140,15 +151,15 @@ class TaskContract(unittest.TestCase):
         # The start in the form every host's reader compares; no /proc on macOS.
         holder_start = subprocess.run(["ps", "-o", "lstart=", "-p", holder], check=True, text=True, capture_output=True,
                                       env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
-        fleet = self.root / "orch-state/workflow-state-oversee.json"
-        fleet.parent.mkdir(parents=True)
-        fleet.write_text(json.dumps({"controller": {
+        self.fleet.write_text(json.dumps({"controller": {
             "runtime": "tmux", "generation": 1, "server": server, "server_start": int(started), "server_socket": socket,
             "pane": pane, "harness": "claude", "account": str(self.root / "controller-account"), "harness_pid": holder,
             "harness_start": "lstart:" + holder_start, "cwd": str(self.home), "seat": "jarvis"}}))
-        self.record_path.parent.mkdir(parents=True)
-        self.task_file = self.home / "task brief.md"
-        self.task_file.write_text("Inspect the selected site. Write the Output section.\n")
+        return terminal
+
+    def task_windows(self):
+        """The windows standing beside the controller's on its host."""
+        return self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines()
 
     def tearDown(self):
         try:
@@ -690,8 +701,7 @@ sys.exit(answer.returncode)
             self.assertTrue(Path(record["result_path"]).is_file())
             self.assertEqual(json.loads(path.read_text()), cleaned)
             self.assertEqual(self.call("cleanup", "--id", record["id"]), cleaned)
-        windows = self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines()
-        self.assertEqual(windows, [self.terminal["window"]])
+        self.assertEqual(self.task_windows(), [self.terminal["window"]])
 
     def screen_launch(self, harness, name):
         # The startup bound ends at the first reading agent-runtime takes once
@@ -1635,6 +1645,45 @@ sys.exit(task.main())
         self.assertTrue(Path(record["scratch"]).is_dir())
         self.assertEqual(self.call("cleanup", "--id", record["id"])["cleanup"]["state"], "done")
         self.assertFalse(Path(record["scratch"]).exists())
+
+
+@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+class HerdrTaskContract(TaskContract):
+    """A task beside a controller adopted in a terminal of a private Herdr
+    core: the task opens on that core."""
+
+    def open_controller(self):
+        self.core = PrivateHerdr(self.env)
+        self.addCleanup(self.core.stop)
+        self.env = self.core.env
+        # A process the kernel names claude, at rest on its terminal.
+        stub = self.root / "controller/claude"
+        stub.parent.mkdir()
+        stub.write_text("#!/bin/sh\nread -r _\n")
+        stub.chmod(0o755)
+        address = self.core.engine("run", "--json", "--bg", "--keep", "--cwd", str(self.home), "--", str(stub))["address"]
+        pid = self.core.detail(address)["pid"]
+        deadline = time.monotonic() + 10
+        while Path("/proc/%d/comm" % pid).read_text().strip() != "claude":
+            self.assertLess(time.monotonic(), deadline, "the controller stub never ran")
+            time.sleep(0.02)
+        self.fleet.write_text('{"intents":[]}')
+        adopted = subprocess.run([str(self.skills / "agent-runtime/scripts/agent-runtime"), "controller", "adopt",
+                                  "--record", str(self.fleet), "--terminal", address, "--harness", "claude"],
+                                 env=self.env, cwd=self.home, capture_output=True, text=True, timeout=120)
+        self.assertEqual(adopted.returncode, 0, adopted.stdout + adopted.stderr)
+        return dict(server=self.core.id, session=address, window=address, pane=address)
+
+    def task_windows(self):
+        return self.core.live()
+
+
+# The launch contract holds a task's launch, completion and cleanup on
+# Herdr. Every other row judges accounts, setup screens or workers, which no
+# host changes: its tmux run is the proof.
+for _name in [name for name in vars(TaskContract) if name.startswith("test_") and name != "test_launch_contract"]:
+    setattr(HerdrTaskContract, _name, unittest.skip("tmux-run: test_launch_contract holds the Herdr launch")(
+        getattr(TaskContract, _name)))
 
 
 if __name__ == "__main__":

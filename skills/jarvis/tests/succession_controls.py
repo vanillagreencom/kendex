@@ -26,6 +26,11 @@ DEFECTS = (
     # Without the wait on the job, a failed attempt reads as a hand-over.
     ("outcome", SESSION, 'code = self.settled_transfer(recorded.get("generation"))', "code = 0",
      "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over"),
+    # Without the reconcile, a transfer whose job ended unconfirmed stays open.
+    ("settle reconcile", SESSION,
+     '            status = self.status()\n            if not any(intent["op"] == "request-transfer"',
+     '            status = self.status(reconcile=False)\n            if not any(intent["op"] == "request-transfer"',
+     "HandOverBound.test_an_unconfirmed_transfer_is_settled_by_the_reconcile"),
     # A walled account is kept as a context mark keeps it.
     ("walled", SESSION, '"headroom" if account_walled else "context"', '"context"',
      "test_with_no_account_left_the_answer_names_each_unproved_account_and_jarvis_keeps_running"),

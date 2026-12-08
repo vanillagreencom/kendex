@@ -996,6 +996,11 @@ class SessionContract(unittest.TestCase):
         """The terminal a recorded controller runs in on its host."""
         return controller.get("pane")
 
+    @staticmethod
+    def watch_key(controller):
+        """How `succeed --usage-wall` and `--provider-stop` name a recorded controller's terminal."""
+        return f'{controller["server"]} {controller["pane"]}'
+
     # The Start flag that names the terminal a person started a session in.
     ADOPT_FLAG = "--adopt-pane"
 
@@ -1025,9 +1030,10 @@ class SessionContract(unittest.TestCase):
         subprocess.run(["tmux", "-L", self.label, "kill-server"], capture_output=True, env=self.env)
 
     def home_terminal(self):
-        """Where the home's controller runs: the private server and its session."""
+        """Where the home's controller runs: the private server and its session.
+        With no private server running, the server reads empty and matches no terminal."""
         return (subprocess.run(["tmux", "-L", self.label, "display-message", "-p", "#{socket_path}"], env=self.env,
-                               capture_output=True, text=True, check=True).stdout.strip(), "jarvis")
+                               capture_output=True, text=True).stdout.strip(), "jarvis")
 
     def test_terminal_reads_the_pane_under_the_c_locale(self):
         name = "café controller"
@@ -2017,6 +2023,11 @@ class HerdrWorld:
     @staticmethod
     def seat_of(controller):
         return (controller.get("herdr") or {}).get("terminal", {}).get("address")
+
+    @staticmethod
+    def watch_key(controller):
+        terminal = controller["herdr"]["terminal"]
+        return terminal["core"]["id"] + "/" + terminal["address"]
 
 
 @unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")

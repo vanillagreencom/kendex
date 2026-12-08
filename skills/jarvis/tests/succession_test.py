@@ -36,14 +36,14 @@ class SuccessionContract(SessionContract):
             argv.append("--exited")
         before = kwargs.get("usage_wall")
         if before:
-            argv += ["--usage-wall", before["session_id"], f'{before["server"]} {before["pane"]}']
+            argv += ["--usage-wall", before["session_id"], self.watch_key(before)]
             if kwargs.get("reset_passed"):
                 argv.append("--reset-passed")
             if "resume_cursor" in kwargs:
                 argv += ["--resume-cursor", str(kwargs["resume_cursor"])]
         stopped = kwargs.get("provider_stop")
         if stopped:
-            argv += ["--provider-stop", stopped["session_id"], f'{stopped["server"]} {stopped["pane"]}']
+            argv += ["--provider-stop", stopped["session_id"], self.watch_key(stopped)]
             if kwargs.get("episode"):
                 argv += ["--since", str(kwargs["episode"]["since"]), "--last", str(kwargs["episode"]["last"])]
         result = subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=300)
@@ -467,7 +467,7 @@ class SuccessionContract(SessionContract):
                 try:
                     hand, adopted = self.hand_started_harness("owner-" + permission, "adopted-" + permission)
                     answer, _ = self.adopt(hand, adopted["pid"])
-                    self.assertEqual(answer["state"], "running", self.stderr)
+                    self.assertEqual(answer["state"], "running", self.stderr + json.dumps(answer) + self.diagnostics())
                     deadline = time.monotonic() + 120
                     while time.monotonic() < deadline:
                         status = self.call("status")[0]
@@ -513,7 +513,7 @@ class SuccessionContract(SessionContract):
                                  ("blocked", "name-conflict" if case == "occupied" else "selection-conflict", 1),
                                  self.stderr)
                 if case != "occupied":
-                    cause = {"finished": "terminal-finished", "not-pid": "pid-not-in-terminal"}[case]
+                    cause = {"finished": "terminal-finished", "not-pid": "pid-not-harness"}[case]
                     self.assertIn("jarvis-session: adopt=refused cause=" + cause + " ", self.stderr)
                 self.assertEqual([path.read_text() if path.exists() else None for path in (self.fleet, self.record)],
                                  records)
@@ -585,18 +585,84 @@ class HandOverBound(unittest.TestCase):
     def test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over(self):
         self.assert_failed_hand_over(self.FINISHED_FAILURE, pin_unfinished=True)
 
-    def assert_failed_hand_over(self, transfer_reply, *, pin_unfinished):
+    def test_an_unconfirmed_transfer_is_settled_by_the_reconcile(self):
+        # The failure it stops: a transfer that answers its outcome
+        # unconfirmed, as one that reads a Herdr predecessor's kept terminal
+        # while its guard recovers it does, or that ends past the call's
+        # deadline, answered as handing-over or read with no reconcile: the
+        # intent stays open and the hand-over never answers its outcome.
+        module = self.session_module()
+        test, seen = self, {"transferred": False, "settled": False, "unreconciled": 0}
+
+        class World(module.Session):
+            def __init__(self, home):
+                self.home, self.path = str(home), home / "jarvis-session.json"
+                self.deadline = time.monotonic() + 60
+
+            def fleet(self):
+                return self.path.with_name("fleet.json")
+
+            def reach(self, socket):
+                return []
+
+            def ready_successor(self, *args, recorded=None):
+                return {"successor": {"harness": "claude", "account": "/accounts/.bclaude"}, "expected": {}}, 0, None, ""
+
+            def status(self, reconcile=True):
+                # A read past the call's deadline is unread, as Session.status answers one.
+                if time.monotonic() >= self.deadline:
+                    raise module.Refusal("record-unreadable")
+                # agent-runtime leaves the unconfirmed intent open until a reconcile settles it.
+                if seen["transferred"] and reconcile:
+                    seen["settled"] = True
+                if seen["transferred"] and not seen["settled"]:
+                    seen["unreconciled"] += 1
+                    if seen["unreconciled"] > 3:
+                        test.fail("the open transfer was read again with no reconcile")
+                    return {"recorded": {"pane": "%1", "account": "/accounts/.aclaude", "generation": 1},
+                            "open_intents": [{"op": "request-transfer"}], "live": True}
+                return {"recorded": {"pane": "%1", "account": "/accounts/.bclaude",
+                                     "generation": 2 if seen["settled"] else 1}, "open_intents": [], "live": True}
+
+            def terminal(self, status):
+                return {"server": "/server", "session": "jarvis", "window": "@1", "pane": "%1"}
+
+            def runtime(self, *args, timeout=None):
+                if args[:2] == ("controller", "transfer"):
+                    seen["transferred"] = True
+                    # The transfer ran past the call's deadline and left its
+                    # outcome unconfirmed, the intent's reconcile its owner.
+                    self.deadline = time.monotonic()
+                    return {"settled": {"outcome": "unconfirmed"}}, 75, None, ""
+                return None, 0, None, ""
+
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "state").mkdir()
+            (home / "state/handoff.md").write_text("handoff\n")
+            try:
+                answer, code = World(home)._hand_over({}, "context", "socket")
+            except module.Refusal as refused:
+                self.fail("the hand-over refused " + refused.reason)
+        self.assertEqual((answer["state"], code, seen["settled"]), ("running", 0, True))
+
+    @staticmethod
+    def session_module():
         path = session_test.SKILLS / "jarvis/scripts/lib/session.py"
         spec = importlib.util.spec_from_file_location("jarvis_session_bound", path)
         module = importlib.util.module_from_spec(spec)
         with patch.dict(os.environ, {"JARVIS_BASH": os.environ.get("JARVIS_TEST_BASH", "bash")}):
             spec.loader.exec_module(module)
+        return module
+
+    def assert_failed_hand_over(self, transfer_reply, *, pin_unfinished):
+        module = self.session_module()
         test, account = self, "/accounts/.bclaude"
 
         class World(module.Session):
             def __init__(self, home):
                 self.home, self.path, self.transfers = str(home), home / "jarvis-session.json", 0
-                self.unproved = []
+                self.unproved, self.deadline = [], time.monotonic() + 60
 
             def fleet(self):
                 return self.path.with_name("fleet.json")
@@ -700,6 +766,8 @@ class ProviderStopDecision(unittest.TestCase):
                 class World(module.Session):
                     def __init__(self, home):
                         self.home, self.path = str(home), home / "jarvis-session.json"
+                        # The home's successors open on tmux.
+                        self.host = ""
 
                     def fleet(self):
                         return self.path.with_name("fleet.json")
@@ -719,7 +787,7 @@ class ProviderStopDecision(unittest.TestCase):
                         return {"action": {"action": action}, "episode": decided, "successor": successors[asked],
                                 "expected": {"generation": 1}, **adds[asked]}, 0, None, ""
 
-                    def reply(self, *args, timeout=None, track_launch=False):
+                    def reply(self, *args, timeout=None, track_launch=False, host=None):
                         if args[:2] == ("deliver", "--no-paste"):
                             return pane
                         if args[:2] == ("deliver", "--line"):
@@ -762,7 +830,7 @@ class SuiteStop(unittest.TestCase):
     overdue suite: its tmux server and fake harness must not outlive it,
     since a lane's park reads a live fake harness as a live session."""
 
-    ROW = "SuccessionContract.test_a_context_succession_keeps_the_account_and_retires_the_predecessor_after_its_proof"
+    ROW = "test_a_context_succession_keeps_the_account_and_retires_the_predecessor_after_its_proof"
 
     @staticmethod
     def launches(run):
@@ -771,6 +839,20 @@ class SuiteStop(unittest.TestCase):
         return [row for row in rows if "pid" in row]
 
     def test_a_suite_stopped_by_term_leaves_no_process_of_its_run(self):
+        self.stop_suite("SuccessionContract." + self.ROW)
+
+    @unittest.skipUnless(herdr_available() and Path("/proc/self/environ").is_file(),
+                         "hc-missing: Herdr's hc is not installed here, or no /proc reads a process's environment")
+    def test_a_herdr_suite_stopped_by_term_leaves_no_core_or_harness(self):
+        # The private core's server names no folder of the run in its
+        # command line; it, its holder and every program in its terminals
+        # hold the run's folder in their environment.
+        self.stop_suite("HerdrSuccessionContract." + self.ROW, environ=True)
+
+    def stop_suite(self, row, *, environ=False):
+        """ROW run as its own suite and stopped by TERM once its fake harness
+        runs: no process of the run is left, by its command line, or with
+        ENVIRON by its environment too."""
         scope = Path(os.environ[SCOPE])
         env = {key: value for key, value in os.environ.items() if key not in (SCOPE, "TMUX_TMPDIR", "TMUX", "TMUX_PANE")}
         env["PATH"] = os.pathsep.join(entry for entry in env["PATH"].split(os.pathsep) if Path(entry).parent != scope)
@@ -778,7 +860,7 @@ class SuiteStop(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             run = Path(scratch).resolve()
             env |= {"TMPDIR": str(run), "JARVIS_TEST_NATIVE": str(session_test.HARNESS)}
-            suite = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), self.ROW], env=env,
+            suite = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), row], env=env,
                                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             # The child's session is outside this suite's group: a TERM that
             # ends this suite stops the child first, then takes its own route.
@@ -808,6 +890,8 @@ class SuiteStop(unittest.TestCase):
                     table = subprocess.run(["ps", "-A", "-ww", "-o", "pid=,args="], capture_output=True, text=True,
                                            check=True).stdout
                     left = [line for line in table.splitlines() if any(mark in line for mark in marks)]
+                    if environ:
+                        left += ["%d (environment) %s" % (pid, args) for pid, args in self.holding(run)]
                     if not left:
                         break
                     self.assertLess(time.monotonic(), deadline, "left running:\n" + "\n".join(left))
@@ -827,6 +911,22 @@ class SuiteStop(unittest.TestCase):
     def label(row):
         return "jarvis-" + hashlib.sha256(os.fsencode(row["cwd"])).hexdigest()[:32]
 
+    @staticmethod
+    def holding(run):
+        """This user's processes whose environment names RUN, with their command lines."""
+        mark, found = os.fsencode(str(run)), []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdecimal() or int(entry.name) == os.getpid():
+                continue
+            try:
+                if mark in (entry / "environ").read_bytes():
+                    found.append((int(entry.name), (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode(
+                        errors="replace")))
+            except OSError:
+                # Another user's process, or one that ended during the walk.
+                continue
+        return found
+
 if __name__ == "__main__":
     with native_launcher() as native:
         session_test.HARNESS = native
@@ -836,4 +936,6 @@ if __name__ == "__main__":
                       + ["ProviderStopDecision." + name for name in vars(ProviderStopDecision) if name.startswith("test_")]
                       + ["HandOverBound.test_an_account_already_tried_in_the_call_ends_it",
                          "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over",
-                         "SuiteStop.test_a_suite_stopped_by_term_leaves_no_process_of_its_run"])
+                         "HandOverBound.test_an_unconfirmed_transfer_is_settled_by_the_reconcile",
+                         "SuiteStop.test_a_suite_stopped_by_term_leaves_no_process_of_its_run",
+                         "SuiteStop.test_a_herdr_suite_stopped_by_term_leaves_no_core_or_harness"])

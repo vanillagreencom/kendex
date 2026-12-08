@@ -2862,14 +2862,39 @@ pub fn adopt_controller(
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
-    let host = match &r.terminal {
+    adopt_on(
+        path,
+        r,
+        adopt_target(r)?,
+        Unnamed::Launched,
+        None,
+        settings,
+        locking,
+    )
+}
+
+/// The harness identity [`adopt_controller`] would bind for `r`, through
+/// its reads and refusals, with no label and no record written. Jarvis
+/// Start reads it to refuse an adoption whose named process is not that
+/// harness before it changes either session.
+pub fn check_adoption(
+    path: &Path,
+    r: &AdoptController,
+    settings: &EngineSettings,
+) -> Result<Identity> {
+    let plan = adoption_plan(path, r, adopt_target(r)?, Unnamed::Launched, None, settings)?;
+    Ok(plan.read.identity)
+}
+
+/// The pane or the Herdr terminal on the selected core a request names.
+fn adopt_target(r: &AdoptController) -> Result<AdoptHost> {
+    Ok(match &r.terminal {
         Some(address) if r.pane.is_empty() && r.socket.is_none() => {
             AdoptHost::Herdr(host::HerdrTerminal::local(address.clone())?)
         }
         Some(_) => return Err(Error::refused("adoption-target-ambiguous", &[])),
         None => AdoptHost::Tmux(None),
-    };
-    adopt_on(path, r, host, Unnamed::Launched, None, settings, locking)
+    })
 }
 
 /// The posture an adoption records where its request names neither the
@@ -2898,6 +2923,47 @@ fn adopt_on(
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
+    let plan = adoption_plan(path, r, host, unnamed, registered, settings)?;
+    if let AdoptionHostRead::Herdr(binding) = &plan.read.host {
+        binding.label_for_adoption()?;
+    }
+    let read = Recorded { value: plan.read };
+    let mut adopted = super::adoption::apply_adoption(
+        path,
+        &plan.request,
+        &read,
+        plan.overseer.as_ref(),
+        &settings.account_state,
+        locking,
+    )?;
+    if let Some(cause) = plan.home_unread {
+        adopted
+            .notices
+            .push(format!("home-unread pane={} cause={cause}", plan.pane));
+    }
+    Ok(adopted)
+}
+
+/// What an adoption read and judged, before its label and its one write.
+struct AdoptionPlan {
+    /// The request the record takes, its read cwd and posture filled in.
+    request: AdoptController,
+    read: AdoptionRead,
+    /// The controller the record held when it was read.
+    overseer: Option<Overseer>,
+    home_unread: Option<&'static str>,
+    pane: String,
+}
+
+/// Every read and refusal of an adoption, writing nothing.
+fn adoption_plan(
+    path: &Path,
+    r: &AdoptController,
+    host: AdoptHost,
+    unnamed: Unnamed,
+    registered: Option<Kept>,
+    settings: &EngineSettings,
+) -> Result<AdoptionPlan> {
     crate::journal::journal_kind(path, "adopt-controller")?;
     let fleet = fleet_view(path)?;
     let overseer = fleet.overseer;
@@ -3023,32 +3089,21 @@ fn adopt_on(
         ),
         Harness::Codex | Harness::Copilot | Harness::Pi => (None, None),
     };
-    if let AdoptionHostRead::Herdr(binding) = &host {
+    if let AdoptionHostRead::Herdr(_) = &host {
         super::adoption::refuse_open(&fleet.intents)?;
-        binding.label_for_adoption()?;
     }
-    let read = Recorded {
-        value: AdoptionRead {
+    Ok(AdoptionPlan {
+        request: r.clone(),
+        read: AdoptionRead {
             identity,
             home,
             host,
             same,
         },
-    };
-    let mut adopted = super::adoption::apply_adoption(
-        path,
-        r,
-        &read,
-        overseer.as_ref(),
-        &settings.account_state,
-        locking,
-    )?;
-    if let Some(cause) = home_unread {
-        adopted
-            .notices
-            .push(format!("home-unread pane={pane} cause={cause}"));
-    }
-    Ok(adopted)
+        overseer,
+        home_unread,
+        pane,
+    })
 }
 
 fn herdr_adoption(

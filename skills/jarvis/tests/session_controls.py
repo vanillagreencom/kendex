@@ -17,11 +17,12 @@ CONTROLS = (
     ("setup readiness", SESSION, "    if not ready:\n", "    if False:\n",
      "test_start_leaves_first_run_setup_to_the_account_owner"),
     # Without the home's own server named, a start opens nothing anywhere.
-    ("private server", SESSION, '"--mail-root", self.home, "--socket", socket]', '"--mail-root", self.home]',
+    ("private server", SESSION, '"--mail-root", self.home, *(["--socket", socket] if socket else [])]',
+     '"--mail-root", self.home]',
      "test_start_status_stop_and_resume_on_the_controller_record"),
     # A record that still names a pane is no live controller once its harness died.
-    ("running is live", SESSION, 'if not (status or {}).get("live") or not socket or not pane:',
-     "if not socket or not pane:", "test_start_status_stop_and_resume_on_the_controller_record"),
+    ("running is live", SESSION, 'if not (status or {}).get("live") or not seat:',
+     "if not seat:", "test_start_status_stop_and_resume_on_the_controller_record"),
     # Without the seat on its start, the turn end hands Jarvis orch's succession.
     ("seat", SESSION, "self.detach(dict(pending, window=SESSION_NAME, seat=SEAT), socket, start_brief(private), resume_only)",
      "self.detach(dict(pending, window=SESSION_NAME), socket, start_brief(private), resume_only)",

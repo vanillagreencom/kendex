@@ -136,12 +136,14 @@ The record also keeps the private brief that the [session command](session-comma
 
 A tmux picker such as sesh lists only your default server, so it does not show the managed session. Your route to it is `jarvis-session attach --home HOME`, from the Jarvis package installed in HOME.
 
-- Outside tmux, the command attaches your terminal to the recorded socket and session.
-- Inside tmux, it opens the attach in a new window of your terminal and leaves your tmux client where it is.
-  - It opens that window through `xdg-terminal-exec`, which picks your terminal from your terminal list and the terminals' desktop entries; `$TERMINAL` is not read.
-  - The command succeeds once the new window's client is on the managed session.
-  - With no `xdg-terminal-exec` on PATH, it refuses inside tmux.
-- The [session command](session-command.md#session-command) explains `terminal-unresolved`; the refusal line names every other cause.
+- For a seat in tmux:
+  - Outside tmux, the command attaches your terminal to the recorded socket and session.
+  - Inside tmux, it opens the attach in a new window of your terminal and leaves your tmux client where it is.
+    - It opens that window through `xdg-terminal-exec`, which picks your terminal from your terminal list and the terminals' desktop entries; `$TERMINAL` is not read.
+    - The command succeeds once the new window's client is on the managed session.
+    - With no `xdg-terminal-exec` on PATH, it refuses inside tmux.
+- For a seat on Herdr, the command reads the recorded core id and terminal address, then runs stock `hc attach ADDRESS` in your terminal, once the core your `hc` selects is the recorded one.
+- The [session command](session-command.md#session-command) explains `terminal-unresolved` and the Herdr refusals; the refusal line names every other cause.
 
 kendex does not write your picker's configuration. One sesh session entry serves both sesh and television's sesh channel, which lists sesh's configured sessions and connects through `sesh connect`. To reach Jarvis from a picker:
 
