@@ -282,59 +282,6 @@ if rows=$(
     for (i = 1; i <= n; i++) emit("manifest", paths[i])
     return 1
   }
-  # The integration fixtures pass the root to local helpers rather than
-  # joining paths at the call. Only consume the recognized argument lists
-  # and binding uses; another use must keep the unresolved root.
-  function integration_checkout(file, before, after,   names, pathspec, args, prefix, binding, tail, code, copy, lit, paths, n, i) {
-    if (file == "crates/cli/tests/bundles_cli.rs") {
-      if (before ~ /let catalog = test_util::$/ &&
-          after ~ /^;\n[ \t]*assert_jarvis_install\(&catalog, &home\);\n[ \t]*assert_jarvis_hook_group_control\(&catalog, &home\);\n[ \t]*\}/) {
-        emit("catalog", "kendex.toml")
-        return 1
-      }
-      if (before !~ /crate::install_ux::guarding::copy_tracked\([ \t\n]*&test_util::$/) return 0
-      prefix = "."
-      pathspec = "\"[[:alnum:]_.-]+(/[[:alnum:]_.-]+)*\""
-      if (!match(after, "^,[ \t\n]*&catalog,[ \t\n]*&\\[" pathspec "(, " pathspec ")*\\],[ \t\n]*\\);")) return 0
-      args = substr(after, 1, RLENGTH)
-    } else if (file == "crates/cli/tests/install_ux/guarding.rs") {
-      if (before !~ /copy_tracked\([ \t\n]*&crate::test_util::$/ ||
-          after !~ /^,[ \t\n]*&world\.catalog,[ \t\n]*&\[&format!\("skills\/\{skill\}"\)\],[ \t\n]*\);/) return 0
-      emit("manifest", "skills")
-      return 1
-    } else if (file == "crates/core/tests/quality/corpus.rs") {
-      prefix = "skills"
-      names = "\"[[:alnum:]_-]+\""
-      if (before ~ /(^|[^[:alnum:]_])shipped\(&$/ && match(after, "^, " names "\\)")) {
-        args = substr(after, 1, RLENGTH)
-      } else {
-        if (!match(after, /\n\}/)) return 0
-        tail = substr(after, 1, RSTART)
-        copy = "^;[ \t\n]*let tracked = \"[[:alnum:]_./-]+\";[ \t\n]*" \
-               "fs::create_dir_all\\(checkout\\.join\\(tracked\\)\\.parent\\(\\)\\.unwrap\\(\\)\\)\\.unwrap\\(\\);[ \t\n]*" \
-               "for file in \\[\"\\.gitignore\", tracked\\] \\{[ \t\n]*" \
-               "fs::copy\\(source\\.join\\(file\\), checkout\\.join\\(file\\)\\)\\.unwrap\\(\\);[ \t\n]*\\}"
-        if (before ~ /let checkout = $/ &&
-            match(tail, "^;[ \t\n]*for name in \\[" names "(, " names ")*\\] \\{[ \t\n]*let result = shipped\\(&checkout, name\\);")) {
-          binding = "checkout"
-        } else if (before ~ /let source = $/ && match(tail, copy)) {
-          binding = "source"
-          prefix = "."
-        } else return 0
-        args = substr(tail, 1, RLENGTH)
-        code = structure(substr(tail, RLENGTH + 1))
-        if (code == "" || code ~ ("(^|[^[:alnum:]_])" binding "([^[:alnum:]_]|$)")) return 0
-      }
-    } else return 0
-    while (match(args, /"[^"]+"/)) {
-      lit = unquote(substr(args, RSTART, RLENGTH))
-      args = substr(args, RSTART + RLENGTH)
-      if (resolve(".", lit) != lit || lit == ".") return 0
-      paths[++n] = resolve(prefix, lit)
-    }
-    for (i = 1; i <= n; i++) emit("manifest", paths[i])
-    return n > 0
-  }
   function scan(file, text,   dir, rest, lit, chain, owner, path, catalog, before, concat, checkout_call) {
     dir = file
     sub(/\/[^\/]*$/, "", dir)
@@ -400,7 +347,7 @@ if rows=$(
       }
       path = resolve(target == "" ? owner : target_manifest, chain)
       if (target != "" && path == "." && !catalog &&
-          ((checkout_call && integration_checkout(file, before, rest)) || checkout_pathspecs(before, rest))) continue
+          checkout_pathspecs(before, rest)) continue
       if (catalog && path == ".") emit("catalog", "kendex.toml", owner)
       else if (owner != "" || path != ".") emit("manifest", path, owner)
       # An argument the chain could not read may lead anywhere from there.

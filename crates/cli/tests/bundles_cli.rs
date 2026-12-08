@@ -9,8 +9,10 @@ use crate::test_util;
 use test_util::rooted;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+
+use kendex_core::source_read::SealedSource;
 
 #[allow(clippy::expect_used)]
 fn kendex(home: &Path, cwd: &Path, args: &[&str]) -> Output {
@@ -162,12 +164,23 @@ fn the_jarvis_bundle_installs_the_carrier_beside_its_judge() {
     // The must-fail control re-enters with a disposable catalog without
     // the hook group; it must run the same install and carrier assertions.
     if let Some(path) = std::env::var_os("JARVIS_TEST_CATALOG") {
-        assert_jarvis_install(Path::new(&path), &home);
-    } else {
-        let catalog = test_util::checkout_root();
+        let catalog = SealedSource::open(Path::new(&path)).unwrap();
         assert_jarvis_install(&catalog, &home);
-        assert_jarvis_hook_group_control(&catalog, &home);
+    } else {
+        let catalog = SealedSource::open(&test_util::checkout_root()).unwrap();
+        assert_jarvis_install(&catalog, &home);
+        let [manifest, trees @ ..] = jarvis_checkout_inputs();
+        assert_jarvis_hook_group_control(&manifest, &trees, &home);
     }
+}
+
+fn jarvis_checkout_inputs() -> [PathBuf; 4] {
+    [
+        test_util::checkout_root().join("kendex.toml"),
+        test_util::checkout_root().join("skills"),
+        test_util::checkout_root().join("agents"),
+        test_util::checkout_root().join("hooks"),
+    ]
 }
 
 #[test]
@@ -176,10 +189,16 @@ fn the_jarvis_bundle_is_unchanged_by_ignored_orch_build_output() {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
     let catalog = home.join("source-catalog");
+    let [manifest, skills, agents, hooks] = jarvis_checkout_inputs();
     crate::install_ux::guarding::copy_tracked(
-        &test_util::checkout_root(),
         &catalog,
-        &[".gitignore", "kendex.toml", "skills", "agents", "hooks"],
+        &[
+            test_util::checkout_root().join(".gitignore"),
+            manifest,
+            skills,
+            agents,
+            hooks,
+        ],
     );
     test_util::git(&catalog, &["init", "--quiet"]);
     test_util::git(&catalog, &["add", "--", "."]);
@@ -203,15 +222,22 @@ fn the_jarvis_bundle_is_unchanged_by_ignored_orch_build_output() {
         ],
     );
 
-    assert_jarvis_install(&catalog, &home);
-    assert_jarvis_hook_group_control(&catalog, &home);
+    assert_jarvis_install(&SealedSource::open(&catalog).unwrap(), &home);
+    assert_jarvis_hook_group_control(
+        &catalog.join("kendex.toml"),
+        &[
+            catalog.join("skills"),
+            catalog.join("agents"),
+            catalog.join("hooks"),
+        ],
+        &home,
+    );
 }
 
 #[allow(clippy::unwrap_used)]
-fn assert_jarvis_install(catalog: &Path, home: &Path) {
+fn assert_jarvis_install(catalog: &SealedSource, home: &Path) {
     let project = home.join("dev/jarvis");
     fs::create_dir_all(&project).unwrap();
-    let catalog = kendex_core::source_read::SealedSource::open(catalog).unwrap();
     let output = kendex(
         home,
         &project,
@@ -262,13 +288,10 @@ fn assert_jarvis_install(catalog: &Path, home: &Path) {
 
 /// The control removes the bundle hooks and reruns the actual install row.
 #[allow(clippy::unwrap_used)]
-fn assert_jarvis_hook_group_control(catalog: &Path, home: &Path) {
+fn assert_jarvis_hook_group_control(manifest: &Path, trees: &[PathBuf], home: &Path) {
     let mutant = home.join("mutant-catalog");
-    crate::install_ux::guarding::copy_tracked(catalog, &mutant, &["skills", "agents", "hooks"]);
-    let mut document: toml::Table = fs::read_to_string(catalog.join("kendex.toml"))
-        .unwrap()
-        .parse()
-        .unwrap();
+    crate::install_ux::guarding::copy_tracked(&mutant, trees);
+    let mut document: toml::Table = fs::read_to_string(manifest).unwrap().parse().unwrap();
     let hooks = document["bundles"]["jarvis"]["hooks"]
         .as_array_mut()
         .unwrap();

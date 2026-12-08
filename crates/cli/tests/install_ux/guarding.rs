@@ -8,7 +8,7 @@
 //! with no kendex on PATH at all.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{World, git, read, said};
 
@@ -17,18 +17,22 @@ use super::{World, git, read, said};
 #[allow(clippy::unwrap_used)]
 pub fn offer(world: &World, skill: &str) {
     copy_tracked(
-        &crate::test_util::checkout_root(),
-        &world.catalog,
-        &[&format!("skills/{skill}")],
+        &world.catalog.join("skills"),
+        &[crate::test_util::checkout_root().join("skills").join(skill)],
     );
 }
 
 #[allow(clippy::unwrap_used)]
-pub(crate) fn copy_tracked(from: &Path, to: &Path, pathspecs: &[&str]) {
+pub(crate) fn copy_tracked(to: &Path, inputs: &[PathBuf]) {
+    let from = inputs[0].parent().unwrap();
     let mut args = vec!["ls-files", "-z", "--"];
-    args.extend_from_slice(pathspecs);
+    args.extend(
+        inputs
+            .iter()
+            .map(|path| path.strip_prefix(from).unwrap().to_str().unwrap()),
+    );
     let listing = crate::test_util::git(from, &args);
-    assert!(!listing.is_empty(), "no tracked files for {pathspecs:?}");
+    assert!(!listing.is_empty(), "no tracked files for {inputs:?}");
     for path in listing.split_terminator('\0') {
         let source = from.join(path);
         let target = to.join(path);

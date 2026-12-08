@@ -23,16 +23,22 @@ use crate::test_util::{checkout_root, git, rooted};
 
 // The corpus intentionally includes shipped test sources as well as the
 // files an install renders. Read their current bytes, not their index blobs.
-fn shipped(checkout: &Path, name: &str) -> AuditResult {
+#[allow(clippy::expect_used)]
+fn shipped(skill: &Path) -> AuditResult {
+    let name = skill
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("skill directory name");
     let location = format!("skills/{name}");
-    let listing = git(checkout, &["ls-files", "-z", "--", &location]);
+    let skills = skill.parent().expect("skills directory");
+    let listing = git(skills, &["ls-files", "-z", "--", name]);
     let files: Vec<_> = listing
         .split_terminator('\0')
         .map(|entry| {
             let relative = Path::new(entry)
-                .strip_prefix(&location)
+                .strip_prefix(name)
                 .unwrap_or_else(|why| panic!("{entry} is not under {location}: {why}"));
-            let path = checkout.join(entry);
+            let path = skill.join(relative);
             let bytes = fs::read(&path).unwrap_or_else(|why| panic!("{}: {why}", path.display()));
             (relative.to_path_buf(), bytes)
         })
@@ -76,7 +82,7 @@ fn found_in(findings: &[kendex_core::quality::Finding]) -> Vec<(&str, Severity, 
 /// a verbose reading shows.
 #[test]
 fn commit_guards_scans_clean_and_names_the_switch_only_where_it_names_it() {
-    let result = shipped(&checkout_root(), "commit-guards");
+    let result = shipped(&checkout_root().join("skills/commit-guards"));
     assert_eq!(found(&result), vec![], "{:#?}", result.findings);
     assert_eq!(result.safety.score, 100);
     let helper = "skills/commit-guards/scripts/lib/helper-body.sh";
@@ -139,7 +145,7 @@ fn the_guard_hooks_scan_clean() {
 /// that fails.
 #[test]
 fn orch_reads_its_fixtures_as_mentions() {
-    let result = shipped(&checkout_root(), "orch");
+    let result = shipped(&checkout_root().join("skills/orch"));
     let fixtures = [
         "skills/orch/tests/rust/fixtures/stub-bypass-gated/claude",
         "skills/orch/tests/rust/accounts.rs",
@@ -182,15 +188,21 @@ fn orch_reads_its_fixtures_as_mentions() {
 fn ignored_orch_build_output_does_not_change_the_audit() {
     let tmp = tempfile::tempdir().unwrap();
     let checkout = rooted(&tmp);
-    let source = checkout_root();
-    let tracked = "skills/orch/tests/rust/fixtures/stub-bypass-gated/claude";
-    fs::create_dir_all(checkout.join(tracked).parent().unwrap()).unwrap();
-    for file in [".gitignore", tracked] {
-        fs::copy(source.join(file), checkout.join(file)).unwrap();
-    }
+    let source = checkout_root().join("skills/orch");
+    let orch = checkout.join("skills/orch");
+    let fixture = "tests/rust/fixtures/stub-bypass-gated/claude";
+    let tracked = format!("skills/orch/{fixture}");
+    let target = orch.join(fixture);
+    fs::create_dir_all(target.parent().unwrap()).unwrap();
+    fs::copy(
+        checkout_root().join(".gitignore"),
+        checkout.join(".gitignore"),
+    )
+    .unwrap();
+    fs::copy(source.join(fixture), target).unwrap();
     git(&checkout, &["init", "--quiet"]);
-    git(&checkout, &["add", "--", ".gitignore", tracked]);
-    let clean = shipped(&checkout, "orch");
+    git(&checkout, &["add", "--", ".gitignore", &tracked]);
+    let clean = shipped(&orch);
     assert!(
         clean
             .mentions
@@ -204,7 +216,7 @@ fn ignored_orch_build_output_does_not_change_the_audit() {
     // Cargo test scratch can hold links whose destinations have been reaped.
     std::os::unix::fs::symlink("missing", &link).unwrap();
     git(&checkout, &["check-ignore", "--quiet", "--", ignored]);
-    assert_eq!(shipped(&checkout, "orch"), clean);
+    assert_eq!(shipped(&orch), clean);
 }
 
 /// The iced-rs keyboard reference spells a Cyrillic letter inside the code
@@ -215,10 +227,19 @@ fn ignored_orch_build_output_does_not_change_the_audit() {
 /// running anything, so none is a finding.
 #[test]
 fn a_quoted_letter_a_corpus_and_a_function_named_for_eval_are_not_findings() {
-    let checkout = checkout_root();
-    for name in ["iced-rs", "review-gate", "harness-ci"] {
-        let result = shipped(&checkout, name);
-        assert_eq!(found(&result), vec![], "{name}: {:#?}", result.findings);
-        assert_eq!(result.safety.score, 100, "{name}");
+    for skill in [
+        checkout_root().join("skills/iced-rs"),
+        checkout_root().join("skills/review-gate"),
+        checkout_root().join("skills/harness-ci"),
+    ] {
+        let result = shipped(&skill);
+        assert_eq!(
+            found(&result),
+            vec![],
+            "{}: {:#?}",
+            skill.display(),
+            result.findings
+        );
+        assert_eq!(result.safety.score, 100, "{}", skill.display());
     }
 }

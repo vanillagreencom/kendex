@@ -287,6 +287,7 @@ grep -qxF 'package-include:docs/authoring/README.md:kendex-app' <<<"$target_rows
 integration_reads="$(grep -E '^target:.*:kendex-(cli|core):test:integration$' <<<"$target_rows")" || exit 1
 if grep -qxF 'target:skills/orch:kendex-core:test:integration' <<<"$integration_reads" &&
    grep -qxF 'target:.gitignore:kendex-cli:test:integration' <<<"$integration_reads" &&
+   grep -qxF 'target:.gitignore:kendex-core:test:integration' <<<"$integration_reads" &&
    ! grep -Eq '^target:\.:' <<<"$integration_reads"; then
   ok "tracked skill readers keep their scoped inputs without reading the whole checkout"
 else
