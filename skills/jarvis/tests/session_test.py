@@ -95,9 +95,14 @@ def validate(output, code, verb, duplicate_boot=False, adopt=False):
 
 
 def herdr_available():
-    """Whether Herdr's `hc` runs here: the Herdr rows skip by name where it does not."""
     hc = shutil.which("hc")
     return bool(hc) and subprocess.run([hc, "--version"], capture_output=True, timeout=30).returncode == 0
+
+
+def herdr_row_class(cls):
+    if sys.platform == "darwin":
+        return unittest.skip("macOS: Herdr fixture provisioning awaits KEN-6399")(cls)
+    return unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")(cls)
 
 
 # Every private core this run started and has not stopped. The suite's exit
@@ -2035,7 +2040,7 @@ class HerdrWorld:
         return terminal["core"]["id"] + "/" + terminal["address"]
 
 
-@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+@herdr_row_class
 class HerdrSessionContract(HerdrWorld, SessionContract):
     def test_attach_runs_hc_attach_on_the_recorded_terminal(self):
         # The failure it stops: an attach that reaches for a tmux server a

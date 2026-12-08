@@ -17,7 +17,7 @@ import unittest
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
 from fixtures.tmux_scope import isolate, reached_through_path
 isolate()
-from session_test import PrivateHerdr, herdr_available
+from session_test import PrivateHerdr, herdr_row_class
 
 ROOT = Path(__file__).resolve().parents[3]
 SKILLS = Path(os.environ.get("JARVIS_TEST_SKILLS", ROOT / "skills"))
@@ -1647,7 +1647,7 @@ sys.exit(task.main())
         self.assertFalse(Path(record["scratch"]).exists())
 
 
-@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+@herdr_row_class
 class HerdrTaskContract(TaskContract):
     """A task beside a controller adopted in a terminal of a private Herdr
     core: the task opens on that core."""

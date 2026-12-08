@@ -16,7 +16,7 @@ import time
 import unittest
 from unittest.mock import patch
 import session_test
-from session_test import START_BRIEF, HerdrWorld, SessionContract, herdr_available
+from session_test import START_BRIEF, HerdrWorld, SessionContract, herdr_available, herdr_row_class
 from fixtures.harness import native_launcher, USAGE_WALL
 from fixtures.tmux_scope import SCOPE, reached_through_path
 
@@ -528,7 +528,7 @@ class SuccessionContract(SessionContract):
                 self.call("stop")
                 self.settled()
 
-@unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")
+@herdr_row_class
 class HerdrSuccessionContract(HerdrWorld, SuccessionContract):
     def on_host(self, settings):
         self.HOST_SETTINGS = settings
