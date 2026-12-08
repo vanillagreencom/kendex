@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import type { TestContext } from "node:test";
+import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import { registerOpenAICodexCustomProvider } from "../../src/provider-shim.js";
 import { environment, noProxyEnvironment, world } from "./world.js";
 
@@ -181,9 +182,16 @@ export async function stalledHttpServer(t: Pick<TestContext, "after">, transport
 	});
 	server.listen(0, "127.0.0.1");
 	await once(server, "listening");
+	// NODE_USE_ENV_PROXY makes fetch and WebSocket share a startup EnvHttpProxyAgent. It
+	// rereads NO_PROXY per request, which providerWorld clears, so loopback would be proxied.
+	const proxied = getGlobalDispatcher();
+	const direct = new Agent();
+	setGlobalDispatcher(direct);
 	t.after(async () => {
 		for (const socket of sockets) socket.destroy();
 		await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+		setGlobalDispatcher(proxied);
+		await direct.destroy();
 	});
 	const address = server.address();
 	assert.ok(address && typeof address !== "string");
