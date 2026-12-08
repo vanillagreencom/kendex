@@ -645,13 +645,27 @@ mod tests {
             )
             .unwrap();
         };
-        let lock_time = || step.now + 10;
-        plant("fixture-due", (lock_time() + 600) * 1000);
+        let locked_at = step.now + 10;
+        let lock_time = || {
+            let mut probe = record::lock(&root.join(".lanes-refresh")).unwrap();
+            let deadline = record::Wait {
+                limit: Duration::ZERO,
+                ..record::Wait::DEFAULT
+            }
+            .start();
+            assert_eq!(
+                probe.with_wait(&deadline, || Ok(())).unwrap_err().key(),
+                "lock-timeout"
+            );
+            locked_at
+        };
+        plant("fixture-due", (locked_at + 600) * 1000);
         assert_eq!(renew_here(&step, true, lock_time).unwrap(), "fixture-due");
         let refused = renew_here(&step, false, lock_time).unwrap_err();
+        assert_eq!((refused.status.as_str(), refused.code), ("error", None));
         assert!(refused.cause.contains("AGENT_RUNTIME_CLAUDE_CLIENT_ID"));
 
-        plant("fixture-peer", (lock_time() + 600) * 1000 + 1);
+        plant("fixture-peer", (locked_at + 600) * 1000 + 1);
         assert_eq!(renew_here(&step, false, lock_time).unwrap(), "fixture-peer");
         plant("fixture-no-expiry", 0);
         assert_eq!(

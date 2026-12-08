@@ -763,7 +763,7 @@ fn measure_login(
                             }
                         }
                         Err(reading)
-                            if early && !usage::expired(expires_ms, ctx.usage_now(harness)) =>
+                            if early && !usage::expired(expires_ms, ctx.renewal_now(harness)) =>
                         {
                             ctx.notes.push(format!(
                                 "account-renewal-deferred account={alias} refusal={} cause={}",
@@ -2296,12 +2296,15 @@ mod tests {
         let set_wall = |offset| *timer.1.lock().unwrap() = now + offset;
         let refuse = |_: &AccountSettings, harness, _: &str, requested_at| {
             assert_eq!(harness, Harness::Claude);
-            assert_eq!(requested_at, now + 20);
-            set_wall(40);
+            match requested_at - now {
+                20 => set_wall(40),
+                590 => set_wall(610),
+                offset => panic!("unexpected renewal at +{offset}s"),
+            }
             Err(renewal::Refused {
                 status: "expired".to_owned(),
                 code: Some(400),
-                retry_after: Some("600".to_owned()),
+                retry_after: Some("550".to_owned()),
                 cause: "synthetic token refusal".to_owned(),
             })
         };
@@ -2370,15 +2373,20 @@ mod tests {
                 .any(|n| n.contains("synthetic token refusal"))
         );
 
-        cache::write_figure_as(&path, key, figure, now + 60, None);
-        ctx.now = now + 60;
-        set_wall(60);
+        ctx.now = now + 580;
+        cache::write_figure_as(&path, key, figure, ctx.now, None);
+        set_wall(589);
         ctx.renew = &|_, _, _, _| panic!("token backoff ended before the reply's window elapsed");
         assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
-        set_wall(630);
+
+        set_wall(590);
+        ctx.renew = &refuse;
         let expired = measure(&mut ctx, &account, None);
+        assert_eq!(ctx.renewal_now(Harness::Claude), now + 610);
+        assert_eq!(ctx.usage_now(Harness::Claude), now + 580);
         assert_eq!(expired["status"], "expired");
         assert_eq!(expired["refused_endpoint"], "token");
+        assert!(expired["weekly_pct"].is_null());
     }
 
     #[test]
