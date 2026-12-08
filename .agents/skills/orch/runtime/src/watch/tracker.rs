@@ -650,6 +650,7 @@ struct BulkNodes {
 #[derive(Debug, Deserialize)]
 pub(super) struct BulkNode {
     pub(super) identifier: String,
+    id: Option<String>,
     #[serde(default)]
     pub(super) description: Nullable<String>,
     state: StateType,
@@ -683,28 +684,37 @@ impl BulkNode {
     fn approval(
         &self,
         decisions: &Value,
+        recorded_item: &str,
     ) -> std::result::Result<Option<boxes::ApprovedChecklist>, String> {
         let synced = self.github_synced().ok_or("github-sync-metadata-unread")?;
-        boxes::terminal_checklist(decisions, &self.identifier, synced)
+        boxes::terminal_checklist(
+            decisions,
+            recorded_item,
+            &self.identifier,
+            self.id.as_deref(),
+            synced,
+        )
     }
 
     fn assess(
         &self,
         settings: &Settings,
         decisions: &Value,
-    ) -> std::result::Result<TerminalAssessment, String> {
+        recorded_item: &str,
+    ) -> std::result::Result<TerminalAssessment, boxes::TerminalProofUnread> {
         if dropped(&self.state.kind) {
             return Ok(TerminalAssessment::Dropped);
         }
-        let Some(approval) = self.approval(decisions)? else {
+        let Some(approval) = self
+            .approval(decisions, recorded_item)
+            .map_err(boxes::TerminalProofUnread::Other)?
+        else {
             return Ok(TerminalAssessment::Ordinary);
         };
-        let verdict = if self.state.kind == "completed" {
-            match approval.require_complete(settings, &self.identifier) {
-                Ok(()) => TerminalState::Completed,
-                Err(cause) if cause == boxes::CHECKLIST_OPEN => TerminalState::Open,
-                Err(cause) => return Err(cause),
-            }
+        let verdict = if self.state.kind == "completed"
+            && approval.terminal_proof(settings, &self.identifier)?
+        {
+            TerminalState::Completed
         } else {
             TerminalState::Open
         };
@@ -872,7 +882,11 @@ enum TerminalAssessment {
     Approved(TerminalState),
 }
 
-fn authority_unread(item: &str, cause: &str) -> Error {
+fn authority_unread(item: &str, unread: &boxes::TerminalProofUnread) -> Error {
+    let cause = match unread {
+        boxes::TerminalProofUnread::Quota(_) => "quota",
+        boxes::TerminalProofUnread::Other(cause) => cause,
+    };
     refused(
         "terminal-authority-unread",
         &[("item", item), ("cause", cause)],
@@ -889,8 +903,10 @@ pub(crate) struct CloseRead<'a> {
     item: &'a str,
     settlement: Vec<&'a str>,
     precheck_primary: bool,
+    recover_primary: bool,
     reply: OnceCell<Result<BulkReply>>,
-    primary_assessment: OnceCell<std::result::Result<TerminalAssessment, String>>,
+    primary_assessment:
+        OnceCell<std::result::Result<TerminalAssessment, boxes::TerminalProofUnread>>,
 }
 
 impl<'a> CloseRead<'a> {
@@ -900,6 +916,7 @@ impl<'a> CloseRead<'a> {
         primary: bool,
         mode: &CloseMode,
         decisions: &'a Value,
+        recover_primary: bool,
     ) -> Self {
         let settlement = if matches!(mode, CloseMode::Close | CloseMode::IfTerminal) {
             primary
@@ -919,6 +936,7 @@ impl<'a> CloseRead<'a> {
             item: &lane.item,
             settlement,
             precheck_primary: primary && *mode == CloseMode::IfTerminal,
+            recover_primary,
             reply: OnceCell::new(),
             primary_assessment: OnceCell::new(),
         }
@@ -968,57 +986,15 @@ impl<'a> CloseRead<'a> {
 
     fn assess_primary(&self, node: &BulkNode) -> Result<TerminalAssessment> {
         self.primary_assessment
-            .get_or_init(|| node.assess(self.settings, self.decisions))
+            .get_or_init(|| node.assess(self.settings, self.decisions, self.item))
             .as_ref()
             .copied()
-            .map_err(|cause| authority_unread(&node.identifier, cause))
-    }
-
-    pub(crate) fn primary_approved(&self, direct: bool) -> Result<bool> {
-        let node = self.primary_node()?;
-        let TerminalAssessment::Approved(verdict) = self.assess_primary(node)? else {
-            return Ok(false);
-        };
-        if verdict == TerminalState::Open && node.state.kind == "completed" {
-            return Err(refused("item-open", &[("item", &node.identifier)]));
-        }
-        if direct
-            && verdict != TerminalState::Completed
-            && let Some(scope) = node
-                .approval(self.decisions)
-                .map_err(|cause| authority_unread(&node.identifier, &cause))?
-        {
-            scope
-                .require_complete(self.settings, &node.identifier)
-                .map_err(|cause| {
-                    refused(
-                        "boxes-unsettled",
-                        &[("item", &node.identifier), ("cause", &cause)],
-                    )
-                })?;
-        }
-        Ok(true)
-    }
-
-    pub(crate) fn approved_primary_completed(&self) -> Result<bool> {
-        Ok(matches!(
-            self.assess_primary(self.primary_node()?)?,
-            TerminalAssessment::Approved(TerminalState::Completed)
-        ))
-    }
-
-    // Legacy trackerless cleanup has no Linear CLI. An indicated approval or
-    // an unresolved UUID in a fleet with approvals still needs a live read.
-    pub(crate) fn needs_approval_read(&self) -> bool {
-        self.settlement.iter().any(|item| {
-            self.decisions.get(item.to_ascii_uppercase()).is_some()
-                || (linear_uuid(item) && !self.decisions.is_null())
-        })
+            .map_err(|cause| authority_unread(self.item, cause))
     }
 
     /// Box repair is the only step here that can change the primary item's
     /// state. Re-read that state by the key resolved before repair.
-    pub(crate) fn settle(&self, refresh_primary: bool) -> Result<()> {
+    pub(crate) fn settle(&self, refresh_primary: bool, replay: bool, named: bool) -> Result<()> {
         if self.settlement.is_empty() {
             return Ok(());
         }
@@ -1056,11 +1032,18 @@ impl<'a> CloseRead<'a> {
             if node.state.kind.is_empty() {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
-            let assessment = if *item == self.item && !refresh_primary {
-                self.assess_primary(node)?
+            let assessment = if dropped(&node.state.kind) {
+                TerminalAssessment::Dropped
+            } else if *item != self.item {
+                node.assess(self.settings, self.decisions, item)
+                    .map_err(|cause| authority_unread(item, &cause))?
+            } else if !self.recover_primary || named {
+                TerminalAssessment::Ordinary
+            } else if refresh_primary {
+                node.assess(self.settings, self.decisions, item)
+                    .map_err(|cause| authority_unread(item, &cause))?
             } else {
-                node.assess(self.settings, self.decisions)
-                    .map_err(|cause| authority_unread(key, &cause))?
+                self.assess_primary(node)?
             };
             if matches!(
                 assessment,
@@ -1069,7 +1052,8 @@ impl<'a> CloseRead<'a> {
             {
                 return Err(refused("item-open", &[("item", key)]));
             }
-            if matches!(assessment, TerminalAssessment::Ordinary)
+            if replay
+                && matches!(assessment, TerminalAssessment::Ordinary)
                 && node.may_owe_supersession()
                 && let Nullable::Present(description) = &node.description
             {
@@ -1113,32 +1097,11 @@ pub(crate) fn lane_verdict(
     let gh = github::handle(Path::new("gh"));
     let mut boxes = false;
     if waits {
-        let record = lane
-            .extra
-            .get("parked")
-            .filter(|v| !v.is_null())
-            .or_else(|| lane.extra.get("pending_pr").filter(|v| !v.is_null()));
-        if record.is_none() && lane.status == LaneStatus::Parked {
-            return Err(VerdictUnread::Cause("parked-record-invalid"));
+        if pull_wait_open(&gh, lane).map_err(VerdictUnread::Cause)? {
+            return Ok(TerminalState::Open);
         }
-        if let Some(record) = record {
-            boxes = true;
-            for (wait_repo, number) in pull_waits(record).map_err(VerdictUnread::Cause)? {
-                let pull = gh
-                    .object::<crate::verify::wire::Pull>(
-                        "terminal",
-                        &format!("repos/{wait_repo}/pulls/{number}"),
-                    )
-                    .map_err(|_| VerdictUnread::Cause("pr-read-failed"))?
-                    .ok_or(VerdictUnread::Cause("pr-read-failed"))?;
-                match pull.state.as_str() {
-                    "open" => return Ok(TerminalState::Open),
-                    "closed" => {}
-                    _ => return Err(VerdictUnread::Cause("pr-state-invalid")),
-                }
-            }
-        }
-        boxes |= matches!(lane.status, LaneStatus::Parked | LaneStatus::Stopped);
+        boxes = retained_wait(lane).is_some()
+            || matches!(lane.status, LaneStatus::Parked | LaneStatus::Stopped);
     }
     match tracker {
         "linear" => {
@@ -1146,10 +1109,14 @@ pub(crate) fn lane_verdict(
             if node.state.kind.is_empty() {
                 return Err(VerdictUnread::Cause("no-state-type"));
             }
-            match read.assess_primary(node).map_err(VerdictUnread::Linear)? {
-                TerminalAssessment::Dropped => return Ok(TerminalState::Canceled),
-                TerminalAssessment::Approved(verdict) => return Ok(verdict),
-                TerminalAssessment::Ordinary => {}
+            if dropped(&node.state.kind) {
+                return Ok(TerminalState::Canceled);
+            }
+            if (waits || read.recover_primary)
+                && let TerminalAssessment::Approved(verdict) =
+                    read.assess_primary(node).map_err(VerdictUnread::Linear)?
+            {
+                return Ok(verdict);
             }
             match node.state.kind.as_str() {
                 "completed" if boxes => {
@@ -1184,6 +1151,41 @@ pub(crate) fn lane_verdict(
         "" if is_reading_lane(&lane.item) => Ok(TerminalState::Open),
         _ => Err(VerdictUnread::Cause("tracker-unknown")),
     }
+}
+
+fn retained_wait(lane: &Lane) -> Option<&Value> {
+    lane.extra
+        .get("parked")
+        .filter(|v| !v.is_null())
+        .or_else(|| lane.extra.get("pending_pr").filter(|v| !v.is_null()))
+}
+
+fn pull_wait_open(
+    gh: &crate::verify::Gh<'_>,
+    lane: &Lane,
+) -> std::result::Result<bool, &'static str> {
+    let Some(record) = retained_wait(lane) else {
+        return if lane.status == LaneStatus::Parked {
+            Err("parked-record-invalid")
+        } else {
+            Ok(false)
+        };
+    };
+    for (repo, number) in pull_waits(record)? {
+        let pull = gh
+            .object::<crate::verify::wire::Pull>(
+                "terminal",
+                &format!("repos/{repo}/pulls/{number}"),
+            )
+            .map_err(|_| "pr-read-failed")?
+            .ok_or("pr-read-failed")?;
+        match pull.state.as_str() {
+            "open" => return Ok(true),
+            "closed" => {}
+            _ => return Err("pr-state-invalid"),
+        }
+    }
+    Ok(false)
 }
 
 /// The pull requests a retained wait names, `(repo, number)` each once: the
@@ -1353,6 +1355,8 @@ struct TrackerRead {
     supersessions: BTreeMap<String, ReplayEligibility>,
     /// A failed authority or key read leaves the item without a verdict.
     unread: BTreeMap<String, String>,
+    approved_ended: BTreeSet<String>,
+    quota: Option<Quota>,
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
@@ -1386,7 +1390,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     let mut tracker = None;
     let mut owner = OwnerPass::default();
     if held.is_none() {
-        match read_tracker_if_needed(
+        let new_quota = match read_tracker_if_needed(
             &linear,
             &fleet_read,
             &fleet_inputs,
@@ -1395,20 +1399,11 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
             &mut owner,
             &github_terminal,
         ) {
-            Ok(Answered::Value(read)) => tracker = read,
-            Ok(Answered::Quota(quota)) => {
-                // The one limit event: printed when the receipt is taken,
-                // held as the row until its reset.
-                produced.events.push(Event::TrackerQuota {
-                    line: quota.line(tick.wall),
-                });
-                produced.changes.push(Change::Set {
-                    kind: QUOTA_ROW.to_owned(),
-                    identity: FLEET.to_owned(),
-                    value: quota.row_value(),
-                });
-                held = Some(quota);
+            Ok(Answered::Value(read)) => {
+                tracker = read;
+                tracker.as_mut().and_then(|read| read.quota.take())
             }
+            Ok(Answered::Quota(quota)) => Some(quota),
             Err(cause) if owner.changes.is_empty() && owner.events.is_empty() => {
                 return Err(cause);
             }
@@ -1420,6 +1415,17 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
                 produced.failed = Some(owner.failed.join("\n"));
                 return Ok(produced);
             }
+        };
+        if let Some(quota) = new_quota {
+            produced.events.push(Event::TrackerQuota {
+                line: quota.line(tick.wall),
+            });
+            produced.changes.push(Change::Set {
+                kind: QUOTA_ROW.to_owned(),
+                identity: FLEET.to_owned(),
+                value: quota.row_value(),
+            });
+            held = Some(quota);
         }
     }
     produced.events.append(&mut owner.events);
@@ -1469,10 +1475,19 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     }
     // The closes, last: every parked or stopped lane whose item the tracker
     // shows ended, with no refused close recorded under the same key.
-    let supersessions = tracker.as_ref().map(|read| &read.supersessions);
-    let closes = close_terminal_lanes(ctx, tick, fleet, &terminal, supersessions)?;
+    let closes = close_terminal_lanes(
+        ctx,
+        tick,
+        fleet,
+        &terminal,
+        tracker.as_ref(),
+        held.is_some(),
+    )?;
     produced.events.extend(closes.events);
     produced.changes.extend(closes.changes);
+    if let Some(cause) = closes.failed {
+        failed.push(cause.trim_end().to_owned());
+    }
     // A refused terminal read, due-ask close or owner-ask mailbox read is
     // the pass's partial failure, counted and said by the runner under its
     // one rule, as the mail duty's refused turn is; the pass's own lines
@@ -1665,6 +1680,8 @@ fn read_tracker(
         .collect();
     let mut terminal = BTreeMap::new();
     let mut supersessions = BTreeMap::new();
+    let mut approved_ended = BTreeSet::new();
+    let mut quota = None;
     if !lane_items.is_empty() {
         let mut args = vec!["issues", "bulk-get"];
         args.extend(lane_items.iter().copied());
@@ -1677,13 +1694,24 @@ fn read_tracker(
             if node.state.kind.is_empty() {
                 return Err(invalid("terminal", "state_type", item));
             }
-            let state = match node.assess(&ctx.settings, &fleet_read.decisions) {
-                Err(cause) => {
-                    unread.insert(node.identifier.clone(), cause);
+            let state = match node.assess(&ctx.settings, &fleet_read.decisions, item) {
+                Err(boxes::TerminalProofUnread::Quota(held)) => {
+                    unread.insert((*item).to_owned(), "quota".to_owned());
+                    // Keep the already-proved rows without issuing more Linear calls.
+                    quota = Some(held);
+                    break;
+                }
+                Err(boxes::TerminalProofUnread::Other(cause)) => {
+                    unread.insert((*item).to_owned(), cause);
                     continue;
                 }
                 Ok(TerminalAssessment::Dropped) => TerminalState::Canceled,
-                Ok(TerminalAssessment::Approved(state)) => state,
+                Ok(TerminalAssessment::Approved(state)) => {
+                    if state == TerminalState::Completed {
+                        approved_ended.insert((*item).to_owned());
+                    }
+                    state
+                }
                 Ok(TerminalAssessment::Ordinary) if node.state.kind == "completed" => {
                     let supersession = node.may_owe_supersession();
                     // Done at merge before the lane's close-out ticked its
@@ -1709,12 +1737,21 @@ fn read_tracker(
             terminal.insert((*item).to_owned(), state);
         }
     }
-    quota!(reconcile_owner_tracker(ctx, tick, owner));
+    if quota.is_none()
+        && let Answered::Quota(held) = reconcile_owner_tracker(ctx, tick, owner)
+    {
+        if open.is_none() {
+            return Ok(Answered::Quota(held));
+        }
+        quota = Some(held);
+    }
     Ok(Answered::Value(open.map(|open| TrackerRead {
         open,
         terminal,
         supersessions,
         unread,
+        approved_ended,
+        quota,
     })))
 }
 
@@ -2152,7 +2189,8 @@ fn close_terminal_lanes(
     tick: &Tick,
     fleet: &FleetState,
     terminal: &BTreeMap<String, TerminalState>,
-    supersessions: Option<&BTreeMap<String, ReplayEligibility>>,
+    tracker: Option<&TrackerRead>,
+    quota_held: bool,
 ) -> Result<Produced> {
     let mut produced = Produced::default();
     let mut carried: BTreeSet<String> = BTreeSet::new();
@@ -2165,10 +2203,13 @@ fn close_terminal_lanes(
         .enumerate()
     {
         carried.insert(lane.item.clone());
-        if let Err(cause) = settle_supersessions(
-            &ctx.settings,
-            terminal_items(lane).filter_map(|item| Some((item, *supersessions?.get(item)?))),
-        ) {
+        let mut supersessions = terminal_items(lane)
+            .filter_map(|item| Some((item, *tracker?.supersessions.get(item)?)))
+            .peekable();
+        if quota_held && supersessions.peek().is_some() {
+            continue;
+        }
+        if let Err(cause) = settle_supersessions(&ctx.settings, supersessions) {
             let value = format!("{SUPERSESSION_CLOSE_KEY}|{cause}");
             if tick.baseline.get(TERMINAL_CLOSE_ROW, &lane.item) != Some(value.as_str()) {
                 let _ = writeln!(
@@ -2189,10 +2230,7 @@ fn close_terminal_lanes(
         };
         // A GitHub verdict alone cannot retry a mixed close or clear its
         // refusal. A new terminal verdict triggers a live Linear read.
-        if supersessions.is_none()
-            && state.verdict().is_some()
-            && terminal_items(lane).next().is_some()
-        {
+        if tracker.is_none() && state.verdict().is_some() && terminal_items(lane).next().is_some() {
             continue;
         }
         // A lane delivers every item joined to it: it ends with the last of
@@ -2230,6 +2268,27 @@ fn close_terminal_lanes(
             .filter(|members| {
                 state::CloseKind::of(members.close.as_ref()) == state::CloseKind::Full
             });
+        if quota_held && held.is_some() && terminal_items(lane).next().is_some() {
+            continue;
+        }
+        if tracker
+            .is_some_and(|read| terminal_items(lane).any(|item| read.approved_ended.contains(item)))
+        {
+            match pull_wait_open(&github::handle(&ctx.gh), lane) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(cause) => {
+                    produced
+                        .failed
+                        .get_or_insert_with(String::new)
+                        .push_str(&format!(
+                            "lane-close-failed item={} cause={cause}\n",
+                            lane.item
+                        ));
+                    continue;
+                }
+            }
+        }
         let previous = tick.baseline.get(TERMINAL_CLOSE_ROW, &lane.item);
         if held.is_none()
             && previous

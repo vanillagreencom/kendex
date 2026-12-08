@@ -4615,13 +4615,14 @@ exec "$root/linear.sh" "$@"
     fleet.plant_tracker("KEN-1", "completed");
     let linear = fleet.state_dir().join("linear.json");
     let mut replies: Value = serde_json::from_slice(&std::fs::read(&linear).unwrap()).unwrap();
-    replies["issues bulk-get"]["body"]["issues"]["nodes"]
+    let nodes = replies["issues bulk-get"]["body"]["issues"]["nodes"]
         .as_array_mut()
-        .unwrap()
-        .push(json!({
-            "identifier": "KEN-2", "syncedWith": [], "state": {"type": "completed"}, "description": "",
-            "children": {"nodes": []}
-        }));
+        .unwrap();
+    nodes[0]["id"] = json!("triage-issue");
+    nodes.push(json!({
+        "identifier": "KEN-2", "syncedWith": [], "state": {"type": "completed"}, "description": "",
+        "children": {"nodes": []}
+    }));
     std::fs::write(linear, replies.to_string()).unwrap();
     let mut stored = fleet.fleet();
     stored["triage_decisions"] = json!({"KEN-1": {
@@ -6029,7 +6030,7 @@ fn terminal_reads(fleet: &Fleet, nodes: &[Value], proof: Value) {
 }
 
 fn terminal_row(item: &str, state: &str, sync: Value) -> Value {
-    json!({"identifier": item, "state": {"type": state}, "syncedWith": sync,
+    json!({"id": "uuid-mirror", "identifier": item, "state": {"type": state}, "syncedWith": sync,
     "description": if sync == json!([]) { "" } else {
         "## Done when\n- [ ] Synced text\n\n**Supersedes**:\n- KEN-9 (at-completion): outside text"
     }})
@@ -6037,6 +6038,8 @@ fn terminal_row(item: &str, state: &str, sync: Value) -> Value {
 
 #[test]
 fn terminal_close_uses_the_canonical_mirrors_attributed_proof() {
+    let mut mismatched = terminal_approval();
+    mismatched["uuid"] = json!("another-issue");
     for (sync, decisions, proof, state, refusal, proof_read) in [
         (
             terminal_sync(),
@@ -6072,6 +6075,14 @@ fn terminal_close_uses_the_canonical_mirrors_attributed_proof() {
         ),
         (
             terminal_sync(),
+            json!({"KEN-1": mismatched}),
+            Value::Null,
+            "",
+            Some("terminal-authority-unread"),
+            false,
+        ),
+        (
+            terminal_sync(),
             json!("unread-map"),
             Value::Null,
             "",
@@ -6083,7 +6094,7 @@ fn terminal_close_uses_the_canonical_mirrors_attributed_proof() {
             json!("unread-map"),
             Value::Null,
             "completed",
-            None,
+            Some("boxes-unsettled"),
             false,
         ),
         (
@@ -6104,7 +6115,13 @@ fn terminal_close_uses_the_canonical_mirrors_attributed_proof() {
 
         let verdict =
             fleet.close(json!({"op": "close-lane", "item": "KEN-1", "mode": "terminal-state"}));
-        if !state.is_empty() {
+        if state.is_empty() {
+            assert_eq!(
+                verdict["refusal"]["key"], "terminal-authority-unread",
+                "{verdict}"
+            );
+            assert_eq!(refusal_fields(&verdict)["item"], "KEN-1", "{verdict}");
+        } else {
             assert_eq!(verdict["result"]["state"], state, "{verdict}");
         }
         let close = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
@@ -6224,14 +6241,77 @@ fn full_close_holds_for_a_carried_mirrors_live_state_and_proof_even_when_held() 
     }
 }
 
+fn terminal_watch(
+    fleet: &Fleet,
+    gh: PathBuf,
+    extra: &[(&str, &str)],
+) -> (
+    orch_runtime::watch::Body<'static>,
+    orch_runtime::watch::tracker::Shared,
+) {
+    use agent_runtime::{record::Locking, settings::Roots};
+    use orch_runtime::{
+        settings::{self, Flags},
+        watch::tracker,
+    };
+    let mut env = vec![
+        ("LINEAR_TEAM".into(), "KEN".into()),
+        (
+            "OVERSEE_WATCH_TRACKER".into(),
+            fleet.state_dir().join("linear.sh").into_os_string(),
+        ),
+    ];
+    env.extend(
+        extra
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into())),
+    );
+    let settings = settings::load(
+        &Roots {
+            project: fleet.state_dir().to_path_buf(),
+            common: fleet.state_dir().to_path_buf(),
+        },
+        &env,
+        &Flags {
+            state_dir: Some(fleet.state_dir().to_path_buf()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let shared = tracker::Shared::default();
+    let duty = tracker::body(tracker::Context {
+        fleet: fleet.fleet_path(),
+        settings,
+        since: None,
+        gh,
+        repos: vec![],
+        locking: Locking::FLOCK,
+        nonce: 0,
+        owner: Some(agent_runtime::intent::Owner {
+            pid: u64::from(std::process::id()),
+            start: start_of(std::process::id()),
+        }),
+        shared: shared.clone(),
+    });
+    (duty, shared)
+}
+
+fn terminal_tick(
+    baseline: &orch_runtime::watch::Baseline,
+    wall: u64,
+) -> orch_runtime::watch::Tick<'_> {
+    orch_runtime::watch::Tick {
+        duty: orch_runtime::schedule::Duty::Tracker,
+        now: Instant::now(),
+        wall,
+        baseline,
+        clock: &agent_runtime::clock::SystemClock,
+    }
+}
+
 #[test]
 fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane() {
-    use agent_runtime::{clock::SystemClock, record::Locking, settings::Roots};
-    use orch_runtime::{
-        schedule::Duty,
-        settings::{self, Flags},
-        watch::{Baseline, Event, Tick, tracker},
-    };
+    use orch_runtime::watch::{Baseline, Event};
 
     if !isolated_row("tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane")
     {
@@ -6249,39 +6329,7 @@ fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane()
     let mut state = fleet.fleet();
     state["triage_decisions"] = json!({"KEN-2": terminal_approval()});
     std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
-    let settings = settings::load(
-        &Roots {
-            project: fleet.state_dir().to_path_buf(),
-            common: fleet.state_dir().to_path_buf(),
-        },
-        &[
-            ("LINEAR_TEAM".into(), "KEN".into()),
-            (
-                "OVERSEE_WATCH_TRACKER".into(),
-                fleet.state_dir().join("linear.sh").into_os_string(),
-            ),
-        ],
-        &Flags {
-            state_dir: Some(fleet.state_dir().to_path_buf()),
-            private_env: false,
-        },
-    )
-    .unwrap();
-    let shared = tracker::Shared::default();
-    let mut duty = tracker::body(tracker::Context {
-        fleet: fleet.fleet_path(),
-        settings,
-        since: None,
-        gh: fleet.state_dir().join("no-gh"),
-        repos: vec![],
-        locking: Locking::FLOCK,
-        nonce: 0,
-        owner: Some(agent_runtime::intent::Owner {
-            pid: u64::from(std::process::id()),
-            start: start_of(std::process::id()),
-        }),
-        shared: shared.clone(),
-    });
+    let (mut duty, shared) = terminal_watch(&fleet, fleet.state_dir().join("no-gh"), &[]);
     let replies = |proof: Value| {
         std::fs::write(
             fleet.state_dir().join("linear.json"),
@@ -6289,25 +6337,18 @@ fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane()
                 "statuses list": {"body": [{"name": "Done", "type": "completed"}]},
                 "issues bulk-get": {"body": {"issues": {"nodes": [
                     terminal_row("KEN-1", "completed", json!([])),
-                    terminal_row("KEN-2", "completed", terminal_sync()),
+                    terminal_row("NEW-2", "completed", terminal_sync()),
                     terminal_row("KEN-3", "completed", json!([])),
-                ]}}},
+                ]}, "refs": {"KEN-1": "KEN-1", "KEN-2": "NEW-2", "KEN-3": "KEN-3"}}},
                 "issues get": proof,
             })
             .to_string(),
         )
         .unwrap();
     };
-    let pass = |baseline, wall| Tick {
-        duty: Duty::Tracker,
-        now: Instant::now(),
-        wall,
-        baseline,
-        clock: &SystemClock,
-    };
     let baseline = Baseline::default();
     replies(json!({"exit": 1, "stderr": "comments-unread"}));
-    let first = duty(&pass(&baseline, 1769704800)).unwrap();
+    let first = duty(&terminal_tick(&baseline, 1769704800)).unwrap();
     assert_eq!(
         first.failed.as_deref(),
         Some("lane-close-failed item=KEN-2 cause=comments-unread")
@@ -6327,7 +6368,7 @@ fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane()
     }
 
     replies(json!({"body": {"completion_state": "Done"}}));
-    let second = duty(&pass(&after_first, 1769704801)).unwrap();
+    let second = duty(&terminal_tick(&after_first, 1769704801)).unwrap();
     assert_eq!(second.failed, None);
     assert_eq!(
         second.events,
@@ -6340,7 +6381,7 @@ fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane()
     assert_eq!(
         calls
             .iter()
-            .filter(|call| call.starts_with("issues get KEN-2 --approved-triage-file"))
+            .filter(|call| call.starts_with("issues get NEW-2 --approved-triage-file"))
             .count(),
         2,
         "{calls:?}"
@@ -6355,6 +6396,134 @@ fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane()
 
 /// The lane's one open ask, as the mailbox's `pending` lists it.
 const ASK_A1: &str = r#"{"kind":"ask","id":"a1"}"#;
+
+#[test]
+fn tracker_terminal_recovery_honors_a_parked_pull_wait() {
+    use orch_runtime::watch::Baseline;
+    if !isolated_row("tracker_terminal_recovery_honors_a_parked_pull_wait") {
+        return;
+    }
+    let fleet = Fleet::hosted(4);
+    let root = fleet.state_dir();
+    let gh = root.join("gh");
+    std::os::unix::fs::symlink(fixtures().join("gh/gh"), &gh).unwrap();
+    let mut lane = terminal_lane();
+    lane["status"] = json!("parked");
+    lane["parked"] = json!({"repo": "o/r", "until_pr": 8});
+    fleet.write_lanes(vec![lane]);
+    let mut state = fleet.fleet();
+    state["triage_decisions"] = json!({"KEN-1": terminal_approval()});
+    std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
+    std::fs::write(root.join("linear.json"), json!({
+        "statuses list": {"body": [{"name": "Done", "type": "completed"}]},
+        "issues bulk-get": {"body": {"issues": {"nodes": [terminal_row("KEN-1", "completed", terminal_sync())]}}},
+        "issues get": {"body": {"completion_state": "Done"}},
+    }).to_string()).unwrap();
+    let (mut duty, _) = terminal_watch(&fleet, gh, &[]);
+    let mut open_pull = recovered_pull(8, "ken-1", "o");
+    open_pull["body"]["state"] = json!("open");
+    open_pull["body"]["merged_at"] = Value::Null;
+    open_pull["body"]["merge_commit_sha"] = Value::Null;
+    for (reply, failed) in [
+        (open_pull, None),
+        (
+            json!({"exit": 1}),
+            Some("lane-close-failed item=KEN-1 cause=pr-read-failed"),
+        ),
+    ] {
+        std::fs::write(
+            root.join("gh.json"),
+            json!({"repos/o/r/pulls/8": reply}).to_string(),
+        )
+        .unwrap();
+        let pass = duty(&terminal_tick(&Baseline::default(), 1769704800)).unwrap();
+        assert_eq!(pass.failed.as_deref(), failed);
+        assert!(pass.events.is_empty(), "{:?}", pass.events);
+        assert_eq!(fleet.lane("KEN-1")["status"], "parked");
+    }
+    assert_eq!(
+        fleet
+            .lines("gh.log")
+            .iter()
+            .filter(|line| line.starts_with("api repos/o/r/pulls/8"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn tracker_terminal_quota_preserves_proved_closes_and_holds_further_linear_work() {
+    use orch_runtime::watch::{Baseline, Event};
+    if !isolated_row("tracker_terminal_quota_preserves_proved_closes_and_holds_further_linear_work")
+    {
+        return;
+    }
+    let now = 1769704800;
+    let quota = json!({"code": "RATELIMITED", "quota": {
+        "limit": "requests", "status": "future",
+        "reset": clock::iso_utc(now + 60), "reset_epoch": now + 60,
+    }});
+    for from_proof in [true, false] {
+        let fleet = Fleet::hosted(4);
+        let root = fleet.state_dir();
+        let stopped = |item: &str| {
+            json!({"item": item, "tracker": "linear", "harness": "claude",
+            "mail_root": root, "status": "stopped"})
+        };
+        fleet.write_lanes(vec![stopped("KEN-1"), stopped("KEN-2")]);
+        let mut state = fleet.fleet();
+        state["triage_decisions"] = json!({"KEN-2": terminal_approval()});
+        std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
+        let proof = if from_proof {
+            json!({"exit": 1, "stderr": quota.to_string()})
+        } else {
+            json!({"body": {"completion_state": null}})
+        };
+        std::fs::write(root.join("linear.json"), json!({
+            "statuses list": {"body": [{"name": "Done", "type": "completed"}]},
+            "issues bulk-get": {"body": {"issues": {"nodes": [
+                terminal_row("KEN-1", "completed", json!([])), terminal_row("KEN-2", "completed", terminal_sync()),
+            ]}}},
+            "issues get": proof,
+        }).to_string()).unwrap();
+        let mailbox = root.join("fixture-mail");
+        std::fs::write(root.join("quota"), format!("{quota}\n")).unwrap();
+        std::fs::write(&mailbox, "#!/bin/bash\nif [ \"$1\" = owner-answers ]; then\n  root=${0%/*}\n  printf '%s\\n' owner-answers >> \"$root/owner.calls\"\n  printf '%s\\n' 'owner-answers: read=unread'\n  cat \"$root/quota\" >&2\nfi\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mailbox, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (mut duty, _) = terminal_watch(
+            &fleet,
+            root.join("no-gh"),
+            &[
+                ("LANE_MAIL_CLI", mailbox.to_str().unwrap()),
+                ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
+                ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
+                ("ORCH_OWNER_EMAIL", "owner@example.com"),
+            ],
+        );
+        let mut baseline = Baseline::default();
+        let pass = duty(&terminal_tick(&baseline, now)).unwrap();
+        assert_eq!(
+            pass.failed.as_deref(),
+            from_proof.then_some("lane-close-failed item=KEN-2 cause=quota")
+        );
+        assert!(
+            matches!(pass.events.as_slice(), [Event::TrackerQuota { .. }, Event::LaneClosed { item }] if item == "KEN-1"),
+            "{:?}",
+            pass.events
+        );
+        assert_eq!(fleet.lane("KEN-1")["status"], "done");
+        assert_eq!(fleet.lane("KEN-2")["status"], "stopped");
+        assert_eq!(root.join("owner.calls").exists(), !from_proof);
+        let calls = fleet.lines("linear.log");
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        for change in pass.changes {
+            baseline.apply(change);
+        }
+        let held = duty(&terminal_tick(&baseline, now + 1)).unwrap();
+        assert!(held.events.is_empty(), "{:?}", held.events);
+        assert_eq!(fleet.lines("linear.log"), calls);
+    }
+}
 
 /// The pull request a park of KEN-1 reads on `o/r` (number 7, or a
 /// dependency's), open, armed and clean on the lane's head and branch.
@@ -10557,63 +10726,6 @@ fn a_landing_the_close_cannot_record_holds_the_lane_until_a_disposal_gives_it_up
 }
 
 // --- a merged lane whose work left its host -------------------------------------
-
-#[test]
-fn close_refuses_committed_proof_even_when_box_gaps_are_disposed() {
-    let approval = terminal_approval();
-    let launch = &approval["launch"];
-    let binding = json!({"uuid": approval["uuid"], "ask": launch["ask"],
-        "answer": launch["answer"], "digest": launch["verification"]["digest"]});
-    let body =
-        format!("Approved Triage checklist: {binding}\n\n## Done-when evidence\n1: observed\n");
-    let description = launch["body"].as_str().unwrap();
-    let mut fleet = Fleet::boxes_world("Verifying", description, &body);
-    let tracker = fleet.state_dir().join("linear.sh");
-    fleet.env.push((
-        "OVERSEE_WATCH_TRACKER".to_owned(),
-        tracker.display().to_string(),
-    ));
-    let mut stored = fleet.fleet();
-    stored["triage_decisions"] = json!({"KEN-1": approval});
-    std::fs::write(fleet.fleet_path(), stored.to_string()).unwrap();
-    let receipt = json!({"error": "approved-triage-proof-committed", "issue": "KEN-1",
-        "comment_id": "proof-2", "cause": "readback-unread"});
-    std::fs::write(
-        fleet.state_dir().join("linear.json"),
-        json!({
-            "issues bulk-get": {"body": {"issues": {"nodes": [terminal_row("KEN-1", "started", terminal_sync())]}}},
-            "graphql BoxItem": {"body": {"issue": {"description": "", "state": {"name": "Verifying", "type": "started"}}}},
-            "issues get": {"body": {"description": description}},
-            "issues complete": {"exit": 1, "stderr": format!("{{\"code\":\"RATELIMITED\",\"quota\":{{\"reset\":\"2026-01-29T18:00:00Z\"}}}}\n{receipt}\n")},
-        }).to_string(),
-    ).unwrap();
-    let answer = fleet.close(json!({
-        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}},
-        "landing": {"disposed": {"by": "overseer", "id": "d-boxes", "reason": "dispose other box gaps", "of": "boxes"}},
-    }));
-    assert_eq!(answer["refusal"]["key"], receipt["error"], "{answer}");
-    assert_eq!(
-        serde_json::to_value(refusal_fields(&answer)).unwrap(),
-        json!({"issue": "KEN-1", "comment_id": "proof-2", "cause": "readback-unread"})
-    );
-    assert_eq!(fleet.lane("KEN-1")["status"], "running");
-    let calls = fleet.lines("linear.log");
-    let writes: Vec<_> = calls
-        .iter()
-        .filter(|call| call.starts_with("issues complete"))
-        .collect();
-    assert_eq!(writes.len(), 1, "{calls:?}");
-    assert!(
-        writes[0].starts_with("issues complete KEN-1 --approved-triage-file "),
-        "{calls:?}"
-    );
-    assert!(
-        calls
-            .iter()
-            .all(|call| !call.starts_with("comments create")),
-        "{calls:?}"
-    );
-}
 
 /// A merged close needs the Linear identity before it can repair boxes.
 #[test]

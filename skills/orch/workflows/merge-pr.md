@@ -490,8 +490,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    For an approved mirror, add `--approved-triage-file [APPROVAL_FILE]`, including when the evidence flags are omitted. Verify the returned proof and state through that command.
 
-   - Check for `approved-triage-proof-committed` before quota or supersession handling. Keep the issue, comment ID and cause. Follow the reconciliation check in the linear skill's `patterns/workflow-actions.md` § Quota Holds. Do not resubmit the proof. Apply this to each item and child using this step, including micro deliveries.
-   - Hold other rate-limited completions under that same section. Never record a quota hold as a failed step.
+   - Hold a rate-limited completion under the linear skill's `patterns/workflow-actions.md` § Quota Holds. Never record it as a failed step.
    - A required supersession that fails stays a tracker-completion failure after Done.
      - Keep the transition and its structured `supersession-incomplete` diagnostic.
      - Then retry through the same owner and completion command, with the action and options the diagnostic gives and without summary flags. A static SSH lane uses the existing ask and the recorded partial receipt.

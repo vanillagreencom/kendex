@@ -1580,7 +1580,6 @@ esac
             },
             Cause::SandboxGone,
             false,
-            item == "KEN-2",
         )
     };
     let writes = root.join("writes");
@@ -1774,7 +1773,6 @@ esac
             &merged,
             Cause::SandboxGone,
             done,
-            true,
         )
     };
     set_state("In Progress", "started");

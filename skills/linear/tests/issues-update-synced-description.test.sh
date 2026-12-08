@@ -71,6 +71,10 @@ case "$query" in
         if .id != "proof-2" then .
         elif $mode == "wrong-actor" then .botActor.id = "other-app"
         elif $mode == "different-id" then .id = "other-id"
+        elif $mode == "different-evidence" then .body |= (split("\n")
+          | map(if startswith("Proof: ") then "Proof: " + (ltrimstr("Proof: ") | fromjson
+            | .boxes["2"].evidence = "different deployment observation" | tojson) else . end)
+          | join("\n"))
         else . end]}}}') ;;
   *'query IssueRefs('*)
     if [[ "$query" != *'syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }'* ]]; then
@@ -247,7 +251,7 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
     [.[] | select(.query | contains("issueUpdate")) | .variables.input]
     | length == 3 and .[0] == {stateId:"state-verifying"} and .[-1] == {stateId:"state-done"}' "$log"
 
-  for readback_mode in failed-page wrong-actor different-id; do
+  for readback_mode in failed-page wrong-actor different-id different-evidence; do
     cp -- "$TMP_ROOT/branch-comments" "$comments"
     : >"$log"
     cause=readback-unmatched

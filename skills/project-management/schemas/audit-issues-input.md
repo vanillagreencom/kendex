@@ -136,7 +136,7 @@ The filing renders only confirmed `when: at-completion` entries into the replace
 - PROJ-240 (at-completion): Replacement covers the old scope
 ```
 
-`issues complete` reads this block from its existing description read.
+`issues complete` uses this block from the replacement description only if the replacement is not synced with GitHub.
 
 - An exact entry names an issue identifier and a nonblank one-line reason.
 - On Done, it reads each open named item's pending children before commenting and cancelling it.
