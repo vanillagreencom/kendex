@@ -20,7 +20,7 @@ export function probes(systemd: boolean, commands = ["nice", "ionice", "systemd-
 
 export function spawnInput(overrides: Partial<ResourceControlSpawnInput> = {}): ResourceControlSpawnInput {
 	return {
-		command, cwd: "/tmp/work tree", shell: "/bin/bash", shellArgs: ["-lc"],
+		cwd: "/tmp/work tree", shell: "/bin/bash", shellArgs: ["-lc", command],
 		taskId: "bg-7", now: 123456, ...overrides,
 	};
 }

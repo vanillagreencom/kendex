@@ -1148,7 +1148,8 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 }
 
 function requestBodyWithoutInput(body: ResponsesBody): ResponsesBody {
-	const { input: _input, previous_response_id: _previousResponseId, ...rest } = body;
+	// Codex accepts a new output limit on a continuation; the limit isn't part of its cached input.
+	const { input: _input, previous_response_id: _previousResponseId, max_output_tokens: _maxOutputTokens, ...rest } = body;
 	return rest as ResponsesBody;
 }
 
