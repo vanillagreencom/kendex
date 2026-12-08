@@ -119,11 +119,11 @@ Without this setup, Start waits at that dialog until its launch bound ends and r
 
 ## Session record
 
-The [session command](session-command.md#session-command) keeps one tmux controller per canonical home.
+The [session command](session-command.md#session-command) keeps one controller per canonical home: in a pane of the home's own tmux socket by default, or in a terminal on a Herdr core where `AGENT_RUNTIME_HOST` reads `hc`.
 
 - Its record stays across logins and restarts.
-- Each home uses a separate tmux socket. The sessions Start and succession open live on that socket, so a restart of your own tmux server does not end Jarvis.
-- Status names that socket and the owned session, window and pane.
+- On tmux, each home uses a separate tmux socket. The sessions Start and succession open live on that socket, so a restart of your own tmux server does not end Jarvis.
+- Status names that socket and the owned session, window and pane. On Herdr, status's terminal names the core id as its server and the terminal address as its session, window and pane.
 
 The record also keeps the private brief that the [session command](session-command.md#session-command) describes. The stored brief is continuing instruction: put a one-time fact, such as a session number, in the handoff.
 
@@ -136,12 +136,14 @@ The record also keeps the private brief that the [session command](session-comma
 
 A tmux picker such as sesh lists only your default server, so it does not show the managed session. Your route to it is `jarvis-session attach --home HOME`, from the Jarvis package installed in HOME.
 
-- Outside tmux, the command attaches your terminal to the recorded socket and session.
-- Inside tmux, it opens the attach in a new window of your terminal and leaves your tmux client where it is.
-  - It opens that window through `xdg-terminal-exec`, which picks your terminal from your terminal list and the terminals' desktop entries; `$TERMINAL` is not read.
-  - The command succeeds once the new window's client is on the managed session.
-  - With no `xdg-terminal-exec` on PATH, it refuses inside tmux.
-- The [session command](session-command.md#session-command) explains `terminal-unresolved`; the refusal line names every other cause.
+- For a seat in tmux:
+  - Outside tmux, the command attaches your terminal to the recorded socket and session.
+  - Inside tmux, it opens the attach in a new window of your terminal and leaves your tmux client where it is.
+    - It opens that window through `xdg-terminal-exec`, which picks your terminal from your terminal list and the terminals' desktop entries; `$TERMINAL` is not read.
+    - The command succeeds once the new window's client is on the managed session.
+    - With no `xdg-terminal-exec` on PATH, it refuses inside tmux.
+- For a seat on Herdr, the command reads the recorded core id and terminal address, then runs stock `hc attach ADDRESS` in your terminal. It first checks that the core `hc` reads is the recorded one: the core at the recorded socket where the record names one, else the core your `hc` selects.
+- The [session command](session-command.md#session-command) explains `terminal-unresolved` and the Herdr refusals; the refusal line names every other cause.
 
 kendex does not write your picker's configuration. One sesh session entry serves both sesh and television's sesh channel, which lists sesh's configured sessions and connects through `sesh connect`. To reach Jarvis from a picker:
 
@@ -156,4 +158,4 @@ kendex does not write your picker's configuration. One sesh session entry serves
 
 2. For television, bind its sesh channel to a key such as Ctrl+Shift+S.
 
-The picker creates a session on your server and runs the command in it. The `&& exit` closes that session once the window opens. tmux's `detach-on-destroy` option then decides where your client goes. A refusal leaves its line on screen.
+The picker creates a session on your server and runs the command in it. For a seat in tmux, the `&& exit` closes that session once the window opens. For a seat on Herdr, `hc attach` runs in that session itself, and the `&& exit` closes it once you detach from the controller. tmux's `detach-on-destroy` option then decides where your client goes. A refusal leaves its line on screen.

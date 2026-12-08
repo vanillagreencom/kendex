@@ -14,7 +14,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - `JARVIS_UNATTENDED_HARNESSES`, in the home's `kendex.settings.toml` `[env]`, lists comma-separated the start harnesses whose managed session runs with nobody at its pane.
   - The setting is read only when `jarvis-session start` builds a fresh launch or hands an adopted session over. That launch gives each named harness the full-bypass permission words orch writes for overseers: `--dangerously-skip-permissions` on Claude Code, `--dangerously-bypass-approvals-and-sandbox` on Codex and `--allow-all` on Copilot CLI. Every other start keeps the recorded posture.
   - Pi has no such word.
-  - An adopted start, one with `--adopt-pane`, records the posture the adopted session was started under, read from its own launch words. Where those cannot be read, as on a host with no `/proc`, it keeps the posture already recorded for that same pane and process where that record names one, and records the harness's native defaults otherwise.
+  - An adopted start, one with `--adopt-pane` or `--adopt-terminal`, records the posture the adopted session was started under, read from its own launch words. Where those cannot be read, as on a host with no `/proc`, it keeps the posture already recorded for that same pane and process where that record names one, and records the harness's native defaults otherwise.
   - An adopted start that hands over to the same harness keeps the adopted posture. When `JARVIS_UNATTENDED_HARNESSES` names the adopted harness, the immediate handover requests full bypass.
   - A `succeed` successor on the same harness keeps the predecessor's recorded posture and native permission words.
   - For a successor on another harness, the walk over `AGENT_RUNTIME_CONTROLLER_PREFERENCE` requires the target's bypass word. When `AGENT_RUNTIME_LAUNCH_PERMISSION` is set, its `bypass` value authorizes the move. When the setting is unset, the predecessor needs a transferable full-bypass posture.
@@ -25,6 +25,10 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - Supply the account directory for the selected app.
   - Start refuses `account-walled` when the accounts judge reads a spent account where Start would open: the recorded account a resume keeps, or the account `--account` names. A spent account has used 100 percent of its monthly, weekly or model window, or its plan has ended. The detail names that account.
   - Start makes that refusal before it records the start, so Start records no failure. Where no controller runs, status keeps its reading.
+- Start and `succeed` open the controller on the host agent-runtime's `AGENT_RUNTIME_HOST` names: a pane of the home's private tmux server by default, or a terminal on the selected Herdr core where it reads `hc`.
+  - The Jarvis tests cover Herdr on Linux only until KEN-6399 restores macOS coverage.
+  - The caller's environment outranks the home's `kendex.settings.toml` `[env]` for that name.
+  - To move a running seat to the other host, change the setting and run `succeed`. agent-runtime's mixed-host hand-over opens the successor there and then retires the predecessor.
 - Append `--model MODEL --effort LEVEL`, both or neither, to launch a stated model.
   - `MODEL` accepts the model class or native model spelling the task command takes.
   - The session records the pair as its choice.
@@ -37,21 +41,25 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - The session record keeps them, so every successor, a `succeed` retry included, receives them with its Start brief.
   - The consumer can remove the file once Start answers.
   - A session started without `--brief-file` or `--keep-brief` gives its successors the Start brief alone.
-  - `--keep-brief` keeps the instructions the record already holds. It refuses beside `--brief-file` or `--adopt-pane`.
+  - `--keep-brief` keeps the instructions the record already holds. It refuses beside `--brief-file`, `--adopt-pane` or `--adopt-terminal`.
   - This route starts no repository overseer workflow.
-- To move a Jarvis session that runs outside this package onto it, run Start from inside that session with `--mode new --origin manual --adopt-pane PANE --adopt-pid PID`. PANE is its tmux pane, and PID is that pane's process.
-  - Start refuses, before saving or stopping anything, when the home's record names a running or starting controller, or when PANE is missing or dead, its process is not PID, or PID runs no supported harness or two at the same nearest depth.
+- To move a Jarvis session that runs outside this package onto it, run Start from inside that session with `--mode new --origin manual --adopt-pid PID` and one of `--adopt-pane PANE` or `--adopt-terminal ADDRESS`.
+  - PANE is the session's tmux pane id, such as `%3`, on the server the caller's `$TMUX` names.
+  - ADDRESS is the session's Herdr terminal by its local id, such as `t7`, as `hc ls` lists it on the core the caller's `hc` selects.
+  - PID is the harness process the person runs there, or a process that runs inside it.
+  - Start refuses, before saving or stopping anything, when the home's record names a running or starting controller, when the pane or terminal is missing or finished, when agent-runtime reads no supported harness in it or two at the same nearest depth, or when PID is neither that harness nor runs inside it.
   - Start's own arguments select the successor's app, account, model and brief.
-  - The command then follows [Succession](../workflows/session.md#succession). It updates `state/handoff.md` for Start and ends that process by its process identity. It closes only that pane and opens the home's `jarvis` session for the successor.
-  - Start answers `handing-over`, and status reads as it does for succession.
+  - The command then follows [Succession](../workflows/session.md#succession). It updates `state/handoff.md` for Start and ends that process by its process identity. The successor opens where a fresh Start opens one, and the caller's other panes and terminals stay as they are.
+  - Start answers once the hand-over settles, as `succeed` does, and status reads as it does for succession.
   - A retry is `succeed`, which selects the successor through orch's walk, not Start's arguments.
 - Read `.agents/skills/jarvis/scripts/jarvis-session status --home HOME` for the recorded session.
   - A `starting` answer means a fact Start waits for, such as the native identity or the session's taking of the Start brief, is still unconfirmed.
   - While a controller is live, status also prints the attach command on stderr.
-  - `--mark-unread` adds the boolean `unread` and the recorded controller's identity, `controller`, to the answer. `unread` is true only where status could not make its read, such as a runtime refusal or an unreadable record: the state and reason then name that failure, not the controller. A recorded Start failure reads false. `controller` holds the recorded `session_id`, `pane` and `server_start`, and is null where the read is unread or records no controller. Without the flag the answer keeps its key set.
+  - `--mark-unread` adds the boolean `unread` and the recorded controller's identity, `controller`, to the answer. `unread` is true only where status could not make its read, such as a runtime refusal or an unreadable record: the state and reason then name that failure, not the controller. A recorded Start failure reads false. `controller` holds the recorded `session_id`, `pane` and `server_start`, and is null where the read is unread or records no controller. For a controller on Herdr, `pane` holds its terminal's address and `server_start` is null. Without the flag the answer keeps its key set.
   - Status starts and stops nothing.
-- `.agents/skills/jarvis/scripts/jarvis-session attach --home HOME` puts the caller's terminal on the live controller's session, under [Attach](home-layout.md#attach).
-  - A refusal exits 1, and its line names the cause; `terminal-unresolved` means `xdg-terminal-exec` is not on PATH.
+- `.agents/skills/jarvis/scripts/jarvis-session attach --home HOME` puts the caller's terminal on the live controller, in tmux or on Herdr, under [Attach](home-layout.md#attach).
+  - The Herdr attach is local: it takes no account check or lifecycle lock.
+  - A refusal exits 1, and its line names the cause; `terminal-unresolved` means `xdg-terminal-exec` is not on PATH. On Herdr, `hc-missing` means `hc` is not on PATH, `core-unread` that the core could not be read, its line naming why: hc's exit and first error line, an hc call that did not run or end, an answer that is not JSON, or an answer with no core id, and `core-mismatch` that the core `hc` reads, at the recorded socket or else the one the caller's `hc` selects, is not the recorded one.
   - With no live controller, it starts nothing.
 - `.agents/skills/jarvis/scripts/jarvis-session report-due --home HOME` reads orch's derived schedule under [Control-host events: Delivery](control-host-events.md#delivery).
   - Succession retains the controller's original session start.
@@ -122,7 +130,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A Pi model naming a provider no reader measures, such as an `openai/` model paid by its API key, takes `--account` naming the Pi root that holds the key.
     - The key counts only where the root holds it: a key exported in the caller's environment never reaches the task window.
     - The launch starts where `pi auth check` reads the key ready, and the task record's `reading` is `unmeasured`; on a measured account it is `measured`.
-    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check.
+    - Launch from the managed Jarvis session when a Pi `!command` key depends on a variable that `environment()` keeps and the task window inherits from tmux, such as `SSH_AUTH_SOCK`. From elsewhere, that inherited value can differ from the caller's value used for the check. A task terminal on Herdr inherits the Herdr core's environment instead, so a `!command` key that needs such a variable takes it from the core.
     - Without the key it refuses `account-unmeasured`, and the printed record's `refusal` carries `cause` `provider-key` with Pi's `status` and `reason`.
 - Add `--short` for a task of a few minutes when every account of the harness is past the launch limit.
   - The selector then accepts an account with room left up to its wall (`agent-runtime accounts pick --max-pct 100`).
@@ -158,6 +166,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - `task cleanup --home HOME --expired` removes failed desktop task scratch once it has proof of terminal closure and the task has reached its 72-hour limit. It keeps result files and reports the cleaned ids in `cleaned`.
   - The limit starts at the recorded failure for a task completed normally. For `controller-ended`, it starts at the first confirmed disappearance of the terminal.
   - `kept` lists tasks whose closure is unproved, including older failed tasks with no launch record. Read their status and use `task cleanup --home HOME --id ID` for explicit cleanup of failed tasks. An unread terminal is also reported as a refusal.
+  - A Herdr task whose harness is lost proves no closure until agent-runtime's stop reads its terminal gone. A terminal still standing under another program is reported as a `hc-program-mismatch` refusal that names it, and the task keeps its record and gets no closure stamp.
 - A desktop launch records a running task only once the harness can take its brief.
   - When the account's harness cannot take it yet, the launch refuses `harness-setup-pending` or `harness-not-ready` and prints a `fix=` line naming the account and the steps to finish its setup.
 - A desktop launch refused after task allocation prints its task id and keeps the failure cause.
@@ -166,7 +175,9 @@ Read by section, only for the step that needs it: [Session command](#session-com
     1. Read its `reason`. Reason `browser-running` names a browser on the task's profile that could not be stopped.
     2. Close task-owned browser work.
     3. Retry `task cleanup`.
-- Desktop task windows open in the Jarvis session, so Stop ends them with it.
+- A desktop task opens beside the controller, on its host: a window of the Jarvis tmux session, or a terminal on the controller's Herdr core. `task complete` and `task cleanup` close it when its harness ended.
+  - On Herdr, a kept terminal whose harness is lost can still stand under another program. `task complete` and `task cleanup` then refuse with `hc-program-mismatch`, keep the task's record and name the terminal's address and core id for the owner to close.
+- Desktop task windows in tmux open in the Jarvis session, so Stop ends them with it.
   - Once the controller has ended, Stop or Start ends a session that holds only task windows.
   - A session of that name that holds any other window stays, and Start then answers `name-conflict`.
   - An unfinished task whose window is gone reads `failed` with reason `controller-ended` and follows the same scratch retention.

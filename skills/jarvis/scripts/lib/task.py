@@ -113,23 +113,33 @@ class Task(Session):
             raise Refusal("terminal-unread", pane.get("cause", ""))
         return False
 
+    @staticmethod
+    def closure_proved(seen):
+        """Whether SEEN proves the task's terminal closed: ended, and not a
+        Herdr harness read lost. Inspect reads a kept terminal standing
+        under another program as it reads a gone one; agent-runtime's stop
+        tells them apart, so a lost reading proves nothing until it ran."""
+        return Task.ended(seen) and (seen.get("herdr_program") or {}).get("program") != "lost"
+
     def read(self, *, inspect_worker=False, require_terminal=False):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
         with self.path.open() as stream:
             record = json.load(stream)
         if record["home"] != self.home or record["id"] != self.path.stem:
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", cause="task-record-names-another-task")
         if record["v"] == 2:
             self.worker_binding(record)
             if inspect_worker and record["completion"] is None:
                 self.observe_worker(record)
             return record
         if record["v"] != 1 or "worker" in record:
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", cause="task-record-version-unknown")
         if record["completion"] is None and record["terminal"]:
+            seen = None
             try:
-                ended = self.ended(self.inspected(), require_read=require_terminal)
+                seen = self.inspected()
+                ended = self.ended(seen, require_read=require_terminal)
             except Refusal as unread:
                 if require_terminal:
                     raise
@@ -141,8 +151,9 @@ class Task(Session):
                 # ended, so nothing remains to complete it.
                 closed_at = time.time()
                 record.update(state="failed", completion={"at": closed_at, "outcome": "failed"},
-                              terminal_closed_at=closed_at,
                               failure={"reason": "controller-ended", "detail": ""})
+                if self.closure_proved(seen):
+                    record["terminal_closed_at"] = closed_at
                 self.write(record)
         return record
 
@@ -321,15 +332,21 @@ class Task(Session):
                     intent_file = scratch / "intent.json"
                     intent_file.write_text(json.dumps(intent))
                     self.launched.parent.mkdir(mode=0o700, exist_ok=True)
-                    opened, code, _, errors = self.runtime(
-                        "launch", "--intent", intent_file, "--record", self.launched, "--socket", terminal["server"],
-                        "--session", SESSION_NAME, "--window-name", args.name)
+                    # A task opens beside the controller, on its host.
+                    where, host = controller["seat"].task_place(terminal)
+                    opened, code, refusal, errors = self.runtime(
+                        "launch", "--intent", intent_file, "--record", self.launched, *where,
+                        "--window-name", args.name, host=host)
+                    if refusal == "hc-program-exited":
+                        # A Herdr launch reads the harness that ended before
+                        # it drew as its own refusal; a tmux one reads it below.
+                        raise Refusal("native-exited", errors.strip())
                     if code:
                         raise Refusal("launch-refused", errors.strip())
-                    pane = opened["pane"]
-                    record["terminal"] = {"server": terminal["server"], "session": pane["session"],
-                                          "window": pane["window"], "pane": pane["id"]}
+                    record["terminal"] = controller["seat"].task_terminal(terminal, opened["pane"])
                     self.write(record)
+                    if record["terminal"]["server"] != terminal["server"]:
+                        raise Refusal("launch-refused", "server-mismatch server=" + record["terminal"]["server"])
                     # A started harness can still stop on a first-run, trust
                     # or selection dialog, or a sign-in or usage wall, or end
                     # before it draws. A reading that failed decides nothing
@@ -444,7 +461,8 @@ class Task(Session):
         # other the owner chose stays. Focus is presentation, so an unread
         # answer moves nothing.
         terminal = record["terminal"]
-        if not terminal:
+        # A Herdr terminal is attached on its own, never chosen by a session.
+        if not terminal or terminal.get("host") == "herdr":
             return False
         shown = self.tmux("display-message", "-p", "-t", terminal["pane"], "#{window_active}",
                           socket=terminal["server"], check=False)
@@ -452,11 +470,18 @@ class Task(Session):
 
     def close_window(self, record):
         """The task's harness ended and its window closed by agent-runtime's
-        stop, where its window still stands on its server."""
-        if self.ended(self.inspected()):
+        stop, where its window still stands on its server, or where a
+        reading does not prove it closed."""
+        if self.closure_proved(self.inspected()):
             return
         front = self.in_front(record)
         stopped, code, _, errors = self.runtime("stop", "--record", self.launched)
+        if not code and stopped["window"].get("cause") == "hc-program-mismatch":
+            # The terminal stands under another program: nothing here may
+            # close it, so the record keeps naming it for the owner.
+            terminal = record["terminal"]
+            raise Refusal("hc-program-mismatch", "fix=close Herdr terminal " + terminal["pane"] + " on core "
+                          + terminal["server"] + "; its task harness is lost")
         if code or stopped["window"]["close"] == "unreadable":
             raise Refusal("terminal-unread", errors.strip() or json.dumps(stopped["window"]))
         # A closed current window leaves tmux to pick the next one, which can
@@ -608,8 +633,16 @@ class Task(Session):
                 if automatic:
                     closed_at = record.get("terminal_closed_at")
                     if closed_at is None:
-                        if not has_launch or not self.ended(self.inspected(), require_read=True):
+                        if not has_launch:
                             return record
+                        seen = self.inspected()
+                        if not self.ended(seen, require_read=True):
+                            return record
+                        if not self.closure_proved(seen):
+                            # The stop proves the closure (already gone) or
+                            # refuses a terminal still standing, by name and
+                            # with no stamp.
+                            self.close_window(record)
                         closed_at = time.time()
                         record["terminal_closed_at"] = closed_at
                         self.write(record)

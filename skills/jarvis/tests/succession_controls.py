@@ -24,8 +24,14 @@ DEFECTS = (
     ("tried bound", SESSION, ' or choice["successor"].get("account") in tried:', ":",
      "HandOverBound.test_an_account_already_tried_in_the_call_ends_it"),
     # Without the wait on the job, a failed attempt reads as a hand-over.
-    ("outcome", SESSION, 'code = self.settled_transfer(recorded.get("generation"))', "code = 0",
+    ("outcome", SESSION, 'code, settled = self.settled_transfer(recorded.get("generation"))',
+     "code, settled = 0, self.status()",
      "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over"),
+    # Without the reconcile, a transfer whose job ended unconfirmed stays open.
+    ("settle reconcile", SESSION,
+     "            try:\n                status = self.status()\n",
+     "            try:\n                status = self.status(reconcile=False)\n",
+     "HandOverBound.test_an_unconfirmed_transfer_is_settled_by_the_reconcile"),
     # A walled account is kept as a context mark keeps it.
     ("walled", SESSION, '"headroom" if account_walled else "context"', '"context"',
      "test_with_no_account_left_the_answer_names_each_unproved_account_and_jarvis_keeps_running"),
@@ -41,8 +47,8 @@ DEFECTS = (
      "successor = dict(choice[\"successor\"], window=SESSION_NAME, **(posture or {}))",
      "test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server"),
     # The adopted session's successor opens on the person's own server.
-    ("adopted server", SESSION, 'return self._hand_over(record, "context", self.server(args.harness), posture)',
-     'return self._hand_over(record, "context", caller_socket, posture)',
+    ("adopted server", SESSION, '        destination = self.destination(args.harness)\n',
+     '        destination = os.environ["TMUX"].split(",")[0]\n',
      "test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server"),
 )
 

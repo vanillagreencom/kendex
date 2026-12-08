@@ -21,7 +21,7 @@ Jarvis turns your coding assistant into a personal assistant that carries out th
 
 ## Prerequisites
 
-You need kendex, Git, Python 3.8 or newer, Bash, jq, tmux, a Linear workspace and a signed-in coding assistant. The continuing session keeps its open work in Linear.
+You need kendex, Git, Python 3.8 or newer, Bash, jq, tmux or Herdr's `hc`, a Linear workspace and a signed-in coding assistant. The continuing session keeps its open work in Linear.
 
 Read [Initialize](references/home-layout.md#initialize) to choose a folder outside any existing project and answer the `kendex add` prompts. For Copilot CLI, complete [Copilot folder trust](references/home-layout.md#copilot-folder-trust) between installation and the first start.
 

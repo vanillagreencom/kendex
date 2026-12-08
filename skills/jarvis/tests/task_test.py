@@ -1,4 +1,4 @@
-"""Real tmux and agent-runtime's launch and account judge; native CLIs are fixtures."""
+"""Real tmux, or a private Herdr core, and agent-runtime's launch and account judge; native CLIs are fixtures."""
 import hashlib
 import json
 import os
@@ -17,6 +17,7 @@ import unittest
 from fixtures.runtime_cache import AGENT_RUNTIME_CACHE
 from fixtures.tmux_scope import isolate, reached_through_path
 isolate()
+from session_test import PrivateHerdr, herdr_row_class
 
 ROOT = Path(__file__).resolve().parents[3]
 SKILLS = Path(os.environ.get("JARVIS_TEST_SKILLS", ROOT / "skills"))
@@ -122,6 +123,16 @@ class TaskContract(unittest.TestCase):
         key = hashlib.sha256(os.fsencode(str(self.home))).hexdigest()
         self.record_path = self.root / "state/kendex/jarvis" / key / "jarvis-session.json"
         self.label = "jarvis-" + key[:32]
+        self.fleet = self.root / "orch-state/workflow-state-oversee.json"
+        self.fleet.parent.mkdir(parents=True)
+        self.terminal = self.open_controller()
+        self.record_path.parent.mkdir(parents=True)
+        self.task_file = self.home / "task brief.md"
+        self.task_file.write_text("Inspect the selected site. Write the Output section.\n")
+
+    def open_controller(self):
+        """The running controller the home's fleet record names, and its
+        terminal: a pane of the home's private tmux server."""
         # The controller's window carries the name Start gives it. Rows
         # plant their tmux answers on PATH, so the server runs a program
         # agent-runtime reaches through PATH.
@@ -131,7 +142,7 @@ class TaskContract(unittest.TestCase):
                                   self.env["JARVIS_TEST_BASH"], "--noprofile", "--norc"],
                                  env=self.env, capture_output=True, text=True, timeout=10, check=True)
         socket, server, started, window, pane = created.stdout.strip().split("\t")
-        self.terminal = dict(server=socket, session="jarvis", window=window, pane=pane)
+        terminal = dict(server=socket, session="jarvis", window=window, pane=pane)
         # A task pane is wide and tall enough to hold each harness's screen whole.
         self.tmux("set-option", "-t", "jarvis", "default-size", "240x60")
         # The running controller the home's fleet record names: this pane's
@@ -140,15 +151,15 @@ class TaskContract(unittest.TestCase):
         # The start in the form every host's reader compares; no /proc on macOS.
         holder_start = subprocess.run(["ps", "-o", "lstart=", "-p", holder], check=True, text=True, capture_output=True,
                                       env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout.strip()
-        fleet = self.root / "orch-state/workflow-state-oversee.json"
-        fleet.parent.mkdir(parents=True)
-        fleet.write_text(json.dumps({"controller": {
+        self.fleet.write_text(json.dumps({"controller": {
             "runtime": "tmux", "generation": 1, "server": server, "server_start": int(started), "server_socket": socket,
             "pane": pane, "harness": "claude", "account": str(self.root / "controller-account"), "harness_pid": holder,
             "harness_start": "lstart:" + holder_start, "cwd": str(self.home), "seat": "jarvis"}}))
-        self.record_path.parent.mkdir(parents=True)
-        self.task_file = self.home / "task brief.md"
-        self.task_file.write_text("Inspect the selected site. Write the Output section.\n")
+        return terminal
+
+    def task_windows(self):
+        """The windows standing beside the controller's on its host."""
+        return self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines()
 
     def tearDown(self):
         try:
@@ -690,8 +701,7 @@ sys.exit(answer.returncode)
             self.assertTrue(Path(record["result_path"]).is_file())
             self.assertEqual(json.loads(path.read_text()), cleaned)
             self.assertEqual(self.call("cleanup", "--id", record["id"]), cleaned)
-        windows = self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines()
-        self.assertEqual(windows, [self.terminal["window"]])
+        self.assertEqual(self.task_windows(), [self.terminal["window"]])
 
     def screen_launch(self, harness, name):
         # The startup bound ends at the first reading agent-runtime takes once
@@ -1635,6 +1645,98 @@ sys.exit(task.main())
         self.assertTrue(Path(record["scratch"]).is_dir())
         self.assertEqual(self.call("cleanup", "--id", record["id"])["cleanup"]["state"], "done")
         self.assertFalse(Path(record["scratch"]).exists())
+
+
+@herdr_row_class
+class HerdrTaskContract(TaskContract):
+    """A task beside a controller adopted in a terminal of a private Herdr
+    core: the task opens on that core."""
+
+    def open_controller(self):
+        self.core = PrivateHerdr(self.env)
+        self.addCleanup(self.core.stop)
+        self.env = self.core.env
+        # A process the kernel names claude, at rest on its terminal.
+        stub = self.root / "controller/claude"
+        stub.parent.mkdir()
+        stub.write_text("#!/bin/sh\nread -r _\n")
+        stub.chmod(0o755)
+        address = self.core.engine("run", "--json", "--bg", "--keep", "--cwd", str(self.home), "--", str(stub))["address"]
+        pid = self.core.detail(address)["pid"]
+        deadline = time.monotonic() + 10
+        while Path("/proc/%d/comm" % pid).read_text().strip() != "claude":
+            self.assertLess(time.monotonic(), deadline, "the controller stub never ran")
+            time.sleep(0.02)
+        self.fleet.write_text('{"intents":[]}')
+        adopted = subprocess.run([str(self.skills / "agent-runtime/scripts/agent-runtime"), "controller", "adopt",
+                                  "--record", str(self.fleet), "--terminal", address, "--harness", "claude"],
+                                 env=self.env, cwd=self.home, capture_output=True, text=True, timeout=120)
+        self.assertEqual(adopted.returncode, 0, adopted.stdout + adopted.stderr)
+        return dict(server=self.core.id, session=address, window=address, pane=address)
+
+    def task_windows(self):
+        return self.core.live()
+
+    def tmux(self, *args):
+        """A row's read of the windows beside the controller, answered on the
+        core: each live terminal stands for a window, its address for the
+        window id. Any other tmux command has no Herdr counterpart."""
+        if args[0] != "list-windows":
+            raise AssertionError("tmux-only: " + " ".join(args))
+        assert args[args.index("-F") + 1] == "#{window_id}", args
+        return SimpleNamespace(stdout="".join(address + "\n" for address in self.core.live()))
+
+    def test_a_task_whose_harness_is_lost_keeps_its_terminal_named(self):
+        # The failure it stops: a kept Herdr terminal that recovered another
+        # program after its task's harness was lost, read as closed, so
+        # complete drops the launch record and the live terminal is left
+        # with nothing that names it.
+        record = self.launch("codex")
+        self.acknowledgement(record)
+        address = record["terminal"]["pane"]
+        harness = self.core.detail(address)["pid"]
+        os.kill(harness, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while self.core.detail(address)["pid"] in (None, harness):
+            self.assertLess(time.monotonic(), deadline, "the kept terminal never recovered a program")
+            time.sleep(0.05)
+        task_path = self.record_path.parent / "tasks" / (record["id"] + ".json")
+        launch = task_path.parent / "launches" / task_path.name
+        # Status settles the lost harness as an ended one.
+        status = self.call("status", "--id", record["id"])
+        self.assertEqual((status["state"], (status.get("failure") or {}).get("reason")), ("failed", "controller-ended"))
+        # The expiry sweep inside retention, and then complete, each refuse
+        # by name: neither stamps the terminal closed nor drops its record.
+        for verb in (("cleanup", "--expired"), ("complete", "--id", record["id"], "--outcome", "failed")):
+            refused = self.call(*verb, success=False)
+            self.assertIn("refused=hc-program-mismatch id=" + record["id"], refused.stderr)
+            self.assertIn(address, refused.stderr)
+            self.assertIsNone(json.loads(task_path.read_text()).get("terminal_closed_at"))
+            self.assertIsNone(self.call("status", "--id", record["id"])["cleanup"])
+            self.assertTrue(launch.is_file())
+            self.assertIn(address, self.core.live())
+
+
+# Rows whose surface is tmux's alone: their tmux run is the proof.
+HERDR_TASK_SKIPS = {
+    "test_cleanup_front_window": "tmux-only: a session's front window; a Herdr terminal is attached on its own",
+    "test_no_task_window_takes_the_live_window_name": "tmux-only: tmux window names and their format strings",
+    "test_a_task_whose_server_ended_reads_controller_ended":
+        "tmux-only: a tmux server that ended or whose socket another server took",
+    "test_expiry_preserves_a_live_task_after_a_terminal_timeout":
+        "tmux-only fault: a stopped tmux server that cannot answer the identity probe",
+    "test_expired_failed_task_scratch_is_removed_and_results_are_kept":
+        "tmux-only: a person closing a task's window; a guarded Herdr terminal recovers its program",
+    "test_an_unconfirmed_close_keeps_the_cleanup_pending": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_expired_launch_retains_rollback_ownership": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_regression_controls": "host-neutral, runs on tmux",
+    "test_launch_directory_control": "host-neutral, runs on tmux",
+    "test_browser_profile_control": "host-neutral, runs on tmux",
+    "test_a_short_task_is_judged_up_to_the_wall_and_on_its_projected_wall":
+        "host-neutral: the account judge's seat read; the row seats the tmux record's harness identity",
+}
+for _name, _reason in HERDR_TASK_SKIPS.items():
+    setattr(HerdrTaskContract, _name, unittest.skip(_reason)(getattr(TaskContract, _name)))
 
 
 if __name__ == "__main__":

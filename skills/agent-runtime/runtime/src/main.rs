@@ -490,6 +490,11 @@ enum ControllerOp {
         /// The canonical local id of a terminal on the selected Herdr core.
         #[arg(long, requires = "harness")]
         terminal: Option<String>,
+        /// Answer the harness identity the adoption would bind, through
+        /// its reads and refusals, writing no record and no label. Jarvis
+        /// Start reads it before it changes either session.
+        #[arg(long, requires = "adopt_target")]
+        check: bool,
         #[command(flatten)]
         named: AdoptArgs,
     },
@@ -4100,6 +4105,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             request,
             pane,
             terminal,
+            check,
             named,
         } => {
             let r: controller::AdoptController = match (request, pane, terminal) {
@@ -4121,6 +4127,10 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                     .0);
                 }
             };
+            if check {
+                let identity = agent_runtime::effects::check_adoption(&record, &r, &loaded.engine)?;
+                return Ok(serde_json::json!({ "identity": identity }));
+            }
             let adopted = agent_runtime::effects::adopt_controller(
                 &record,
                 &r,
