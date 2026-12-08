@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import tracemalloc
 from pathlib import Path
 
 if sys.argv[1] != "--child":
@@ -23,7 +22,7 @@ from store import format_at
 
 root = Path(sys.argv[2])
 mode = sys.argv[3] if len(sys.argv) > 3 else "idle"
-assert mode in ("idle", "reconnect", "eyes", "projection", "projection-native")
+assert mode in ("idle", "reconnect", "eyes", "projection")
 settings = load()
 start = time.time()
 now = start
@@ -48,54 +47,61 @@ def mailbox_rows(path, count, size, kind, sender, first, at):
             stream.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
 
 
-def projection_probe(trace):
-    """Run queue-mode polls against the actual mailbox sizes of the outage."""
-    global now
+def number_compacted_rows(path, count, first):
+    with path.with_suffix(".jsonl.numbering").open("w", encoding="utf-8") as index:
+        index.write(f'{{"first":{json.dumps(first)},"lines":[')
+        for number in range(2, count * 2 + 1, 2):
+            index.write(("," if number > 2 else "") + str(number))
+        index.write(f'],"dropped":{count}}}\n')
+
+
+def projection_probe(scale):
+    """Poll compacted outage-sized history, then append to both boxes."""
     settings.inbound = "queue"
     box = root / "tmp" / "lane-mail" / "overseer"
     box.mkdir(parents=True, exist_ok=True)
     over, lane = box / "to-overseer.jsonl", box / "to-lane.jsonl"
-    mailbox_rows(over, 4874, 5213460, "notice", "fixture-lane", 0, format_at(now))
-    mailbox_rows(lane, 3589, 11334808, "directive", "owner", 0, format_at(now))
-    assert (over.stat().st_size, lane.stat().st_size) == (5213460, 11334808)
+    over_size, lane_size = 5213460 * scale, 11334808 * scale
+    over_count, lane_count = 4874 * scale, 3589 * scale
+    mailbox_rows(over, over_count, over_size, "notice", "fixture-lane", 0, format_at(now))
+    mailbox_rows(lane, lane_count, lane_size, "directive", "owner", 0, format_at(now))
+    number_compacted_rows(over, over_count, "original-overseer")
+    number_compacted_rows(lane, lane_count, "original-lane")
+    assert (over.stat().st_size, lane.stat().st_size) == (over_size, lane_size)
     relay = Relay([root], settings, Slack(settings.token, settings.api_url), lambda: now)
     bound = relay.roots[0]
     try:
-        if trace:
-            tracemalloc.start()
-        for poll in range(32):
-            if poll % 8 == 7:
-                mailbox_rows(over, 1, 1070, "notice", "fixture-lane", 4874 + poll, format_at(now))
-                mailbox_rows(lane, 1, 3158, "directive", "owner", 3589 + poll, format_at(now))
-            assert relay.poll_queue() and relay.poll_once(), relay.root_errors
-            now += settings.poll_seconds
-        peak = None
-        if trace:
-            _, peak = tracemalloc.get_traced_memory()
-            tracemalloc.stop()
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if sys.platform != "darwin":
-            rss *= 1024
+        assert relay.poll_queue() and relay.poll_once(), relay.root_errors
+        mailbox_rows(over, 1, 1070, "notice", "fixture-lane", over_count, format_at(now))
+        mailbox_rows(lane, 1, 3158, "directive", "owner", lane_count, format_at(now))
+        assert relay.poll_queue() and relay.poll_once(), relay.root_errors
+        assert f"fixture-lane-{over_count}" in bound.skipped and f"owner-{lane_count}" in bound.skipped
+        unit = 1 if sys.platform == "darwin" else 1024
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * unit
+        child_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * unit
 
-        rows, _ = bound.mail._read_events()
-        assert len(rows) == 8463 + 8, "the reader must retain every appended row"
+        # Parity is checked after sampling: the standalone CLI isn't the relay.
+        rows, _ = bound.mail._read_events(stream=True)
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as expected:
             subprocess.run([str(bound.mail.script), "events", "--item", "overseer"], cwd=root, stdout=expected,
                            stderr=subprocess.PIPE, check=True, timeout=30)
             expected.seek(0)
+            count = 0
             for row in rows:
                 assert expected.readline() == json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
-            assert expected.read(1) == ""
-        measured_peak = peak if trace else rss
-        print(json.dumps({"polls": 32, "traced_peak_bytes": peak, "rss_peak_bytes": rss,
-                          "under_limit": measured_peak < 128 * 1024 * 1024}))
+                count += 1
+            assert count == over_count + lane_count + 2 and expected.read(1) == ""
+        # The independent peaks can overestimate the concurrent peak, but
+        # cannot hide jq growth behind a flat relay process.
+        print(json.dumps({"history_bytes": over_size + lane_size, "rss_peak_bytes": rss,
+                          "child_peak_bytes": child_rss, "sum_peak_bytes": rss + child_rss}))
     finally:
         bound.lock.release()
         bound.hold_lock.release()
 
 
-if mode in ("projection", "projection-native"):
-    projection_probe(mode == "projection")
+if mode == "projection":
+    projection_probe(int(sys.argv[4]))
     sys.exit(0)
 
 

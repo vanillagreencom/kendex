@@ -73,7 +73,7 @@ assert_has "$(cat "$SK_TMP/page-control.log")" "AssertionError: ('page-count', '
 
 sk_bin_reset
 
-sk_mutant unread-reference relay.py '\[\*self.mail.events\(\), \*references\]' 'self.mail.events()'
+sk_mutant unread-reference relay.py 'chain\(retained, references\)' 'retained'
 ROOT="$(sk_new_root page-reference-control)"
 sk_bind "$ROOT"
 PAGE_RC=0
