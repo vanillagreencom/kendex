@@ -1,4 +1,4 @@
-//! The renewal of an expired access token, under the credentials lock every
+//! Access-token renewal under the credentials lock every
 //! renewer of the account takes: a Claude token by a refresh-token grant at
 //! the token endpoint and the credentials file rewritten whole beside
 //! itself, a Codex token by the CLI's own `codex app-server` run and its
@@ -12,15 +12,15 @@
 //! takes the lock, renews and writes the file, while the listing reads its
 //! answer. A caller's ceiling signals the listing's group and ends the
 //! listing, never a step the endpoint may already have answered. Inside
-//! the lock the file is read again and a live token a peer wrote meanwhile
-//! is taken as it stands. The refresh token travels on stdin, never on an
+//! the lock the file is read again and a token a peer wrote that is no
+//! longer due for renewal is taken as it stands. The refresh token travels on stdin, never on an
 //! argument vector, which is world-readable on Linux.
 
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::harness::Harness;
 use crate::host::{self, Hold, Place};
@@ -84,9 +84,8 @@ impl Refused {
     }
 }
 
-/// What the step is asked: the account, the listing's instant, and the
-/// Claude grant's endpoint and client id as the listing's settings read
-/// them.
+/// The listing's snapshot serves Codex; Claude checks its deadline on
+/// the child's clock after taking the credentials lock.
 #[derive(Debug, Serialize, Deserialize)]
 struct Step {
     harness: Harness,
@@ -96,8 +95,8 @@ struct Step {
     token_url: String,
 }
 
-/// The live access token of the `harness` account at `dir`, whose stored
-/// token has expired: the one a peer wrote under the lock, else the one
+/// The live access token of the `harness` account at `dir` due for
+/// renewal: the one a peer wrote under the lock, else the one
 /// the step's renewal brought back. A held lock leaves the login untested.
 #[allow(
     clippy::disallowed_methods,
@@ -165,7 +164,12 @@ pub fn step(first: Option<&OsStr>) -> bool {
         .map_err(|e| e.to_string())
         .and_then(|_| serde_json::from_str::<Step>(&request).map_err(|e| e.to_string()))
     {
-        Ok(step) => renew_here(&step),
+        Ok(step) => renew_here(&step, crate::confine::confined(), || {
+            crate::clock::Clock::wall(&crate::clock::SystemClock)
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        }),
         Err(cause) => Err(Refused::own(
             "error",
             format!("the renewal step's request could not be read: {cause}"),
@@ -189,7 +193,11 @@ pub fn step(first: Option<&OsStr>) -> bool {
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
 )]
-fn renew_here(step: &Step) -> Result<String, Refused> {
+fn renew_here(
+    step: &Step,
+    confined: bool,
+    wall_now: impl FnOnce() -> u64,
+) -> Result<String, Refused> {
     let lock = Path::new(&step.dir).join(".lanes-refresh");
     let lock_file = record::lock_path(&lock);
     let mut guard = record::lock(&lock).map_err(|_| {
@@ -211,15 +219,21 @@ fn renew_here(step: &Step) -> Result<String, Refused> {
         } else {
             None
         };
-        Ok(match usage::credential(step.harness, &step.dir) {
+        let credential = usage::credential(step.harness, &step.dir);
+        let now = if step.harness == Harness::Claude {
+            wall_now()
+        } else {
+            step.now
+        };
+        Ok(match credential {
             Credential::Token {
                 token, expires_ms, ..
-            } if !usage::expired(expires_ms, step.now) => Ok(token),
+            } if !usage::access_renewal_due(step.harness, expires_ms, now, confined) => Ok(token),
             Credential::Token { .. }
             | Credential::Missing(_)
             | Credential::Invalid(_)
             | Credential::NoToken { .. } => match step.harness {
-                Harness::Claude => claude(step),
+                Harness::Claude => claude(step, now),
                 Harness::Codex | Harness::Copilot | Harness::Pi => codex(&step.dir, step.now),
             },
         })
@@ -256,8 +270,8 @@ fn renew_here(step: &Step) -> Result<String, Refused> {
     clippy::disallowed_methods,
     reason = "the one refresh-token grant at the Claude token endpoint, `curl` as PATH finds it, through the one runner under its tag, the refresh token on its stdin"
 )]
-fn claude(step: &Step) -> Result<String, Refused> {
-    let (dir, now) = (step.dir.as_str(), step.now);
+fn claude(step: &Step, now: u64) -> Result<String, Refused> {
+    let dir = step.dir.as_str();
     let client_id = step
         .client_id
         .as_deref()
@@ -602,4 +616,61 @@ fn on_path(program: &str) -> bool {
                 .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locked_claude_read_renews_only_when_the_current_access_token_is_due() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let step = Step {
+            harness: Harness::Claude,
+            dir: root.to_str().unwrap().to_owned(),
+            now: 1_800_000_000,
+            // Refuse before curl if the locked read tries to renew.
+            client_id: None,
+            token_url: String::new(),
+        };
+        let path = usage::credential_path(step.harness, &step.dir);
+        let plant = |token: &str, expiry| {
+            std::fs::write(
+                &path,
+                json!({"claudeAiOauth": {
+                    "accessToken": token, "refreshToken": "fixture-refresh", "expiresAt": expiry,
+                }})
+                .to_string(),
+            )
+            .unwrap();
+        };
+        let locked_at = step.now + 10;
+        let lock_time = || {
+            let mut probe = record::lock(&root.join(".lanes-refresh")).unwrap();
+            let deadline = record::Wait {
+                limit: Duration::ZERO,
+                ..record::Wait::DEFAULT
+            }
+            .start();
+            assert_eq!(
+                probe.with_wait(&deadline, || Ok(())).unwrap_err().key(),
+                "lock-timeout"
+            );
+            locked_at
+        };
+        plant("fixture-due", (locked_at + 600) * 1000);
+        assert_eq!(renew_here(&step, true, lock_time).unwrap(), "fixture-due");
+        let refused = renew_here(&step, false, lock_time).unwrap_err();
+        assert_eq!((refused.status.as_str(), refused.code), ("error", None));
+        assert!(refused.cause.contains("AGENT_RUNTIME_CLAUDE_CLIENT_ID"));
+
+        plant("fixture-peer", (locked_at + 600) * 1000 + 1);
+        assert_eq!(renew_here(&step, false, lock_time).unwrap(), "fixture-peer");
+        plant("fixture-no-expiry", 0);
+        assert_eq!(
+            renew_here(&step, false, lock_time).unwrap(),
+            "fixture-no-expiry"
+        );
+    }
 }

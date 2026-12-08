@@ -657,7 +657,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         snapshot: tick.wall,
         clock: tick.clock,
     };
-    let roster = accounts::roster(&ctx.settings, None, time);
+    let roster = accounts::roster_in_fleet(&ctx.settings, None, time, &ctx.path);
     let (mut events, mut changes, mut failed) = match &roster {
         Ok(listing) => {
             let (events, changes) = check_accounts(listing, tick);

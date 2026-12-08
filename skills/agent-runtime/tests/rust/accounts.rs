@@ -5940,6 +5940,7 @@ fn a_private_file_setting_reaches_the_account_readers_as_it_reached_the_released
     );
 
     let mut world = expired_claude_world();
+    write_claude_login(&world, (now() + 480) * 1000, Some("refresh-aclaude"), None);
     world
         .env
         .retain(|(key, _)| key != "AGENT_RUNTIME_CLAUDE_CLIENT_ID");

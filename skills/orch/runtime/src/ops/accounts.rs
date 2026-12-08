@@ -12,11 +12,11 @@
 //! provider's entries over.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_runtime::accounts::listing::{Ctx, Provider};
+use agent_runtime::accounts::listing::{Ctx, Provider, alias};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
     self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, Naming, PickAnswer, PickRequest,
@@ -26,6 +26,9 @@ use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
+use agent_runtime::intent::EffectOp;
+use agent_runtime::protocol::Outcome;
+use agent_runtime::record;
 use agent_runtime::settings::{AccountSettings, Judged};
 use serde_json::{Value, json};
 
@@ -61,6 +64,20 @@ pub fn roster<'a>(
     host: Option<&str>,
     time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
+    roster_in_fleet(
+        settings,
+        host,
+        time,
+        &record::fleet_path(&settings.state_dir),
+    )
+}
+
+pub(crate) fn roster_in_fleet<'a>(
+    settings: &Settings,
+    host: Option<&str>,
+    time: impl Into<ReadTime<'a>>,
+    path: &Path,
+) -> std::result::Result<Roster, String> {
     let restated = settings.accounts_now().map_err(|e| e.to_string())?;
     let accounts = Judged {
         read: Ok(restated.accounts),
@@ -76,7 +93,113 @@ pub fn roster<'a>(
         &mut Reads::default(),
     )?;
     roster.notes.extend(restated.skipped);
+    if let Err(cause) = claude_seat_notes(
+        path,
+        &accounts.get().map_err(|e| e.to_string())?,
+        settings.home.as_deref(),
+        &mut roster.notes,
+    ) {
+        roster
+            .notes
+            .push(format!("claude-seat-audit-unread cause={cause}"));
+    }
     Ok(roster)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the host roster inspects one local fleet snapshot for its confirmed seat views"
+)]
+fn claude_seat_notes(
+    path: &Path,
+    accounts: &AccountSettings,
+    home: Option<&str>,
+    notes: &mut Vec<String>,
+) -> crate::error::Result<()> {
+    let Some(snapshot) = crate::state::load(path)? else {
+        return Ok(());
+    };
+    let fleet = FleetState::view(path, &snapshot.doc)?;
+    let configured =
+        agent_runtime::accounts::listing::configured(&accounts.account_dirs, home, &mut Vec::new())
+            .map_err(|cause| {
+                agent_runtime::Error::refused("grant-seats-unread", &[("cause", &cause)])
+            })?;
+    let claude_seats = configured
+        .iter()
+        .filter_map(|(harness, dir)| (*harness == Harness::Claude).then_some(dir.as_str()));
+    for lane in &fleet.lanes {
+        if lane.status != LaneStatus::Running
+            || lane.mail_host().is_some()
+            || lane.session_channel()
+            || lane.viewer()
+            || lane.launch.is_none()
+            || lane.session_since.is_none()
+        {
+            continue;
+        }
+        // The lane and intent agree on the launch that owns this view. In
+        // particular, no path from a provider's roster enters the probe.
+        let Some(launch) = fleet
+            .intents
+            .iter()
+            .rev()
+            .find(|intent| intent.op == EffectOp::LaunchSession && intent.target == lane.item)
+        else {
+            continue;
+        };
+        let Some(view) = launch.seat_view.as_deref().filter(|_| {
+            launch.outcome == Outcome::Confirmed
+                && launch.reconciled.is_none()
+                && lane
+                    .launch_attempt()
+                    .is_none_or(|attempt| attempt == launch.id)
+        }) else {
+            continue;
+        };
+        if LaneMembers::of(path, launch)?.lane_since != lane.session_since {
+            continue;
+        }
+        let primary = lane
+            .home
+            .as_deref()
+            .or(lane.account.as_deref())
+            .filter(|_| lane.harness.as_deref() == Some(Harness::Claude.name()));
+        // The launch gives only its configured review seats a backing;
+        // the credential marker identifies which of these were granted.
+        let candidates = primary
+            .into_iter()
+            .map(|dir| (dir, lane.account.as_deref().unwrap_or(dir)))
+            .chain(
+                claude_seats
+                    .clone()
+                    .filter(|dir| Some(*dir) != primary)
+                    .map(|dir| (dir, dir)),
+            );
+        let mut checked = BTreeSet::new();
+        let worker = &lane.item;
+        for (dir, name) in candidates {
+            let account = alias(accounts, name);
+            let forked = std::fs::canonicalize(dir)
+                .map_err(|e| agent_runtime::Error::io("resolve Claude seat home", dir, e))
+                .and_then(|seat| {
+                    if !checked.insert(seat.clone()) {
+                        return Ok(false);
+                    }
+                    crate::effects::claude_credential_forked(view, &seat)
+                });
+            match forked {
+                Ok(true) => notes.push(format!(
+                    "claude-seat-credential-fork worker={worker} account={account}"
+                )),
+                Ok(false) => (),
+                Err(cause) => notes.push(format!(
+                    "claude-seat-audit-unread worker={worker} account={account} cause={cause}"
+                )),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Each provider's capability line and `accounts` answer for one reading,

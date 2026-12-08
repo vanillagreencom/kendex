@@ -325,6 +325,36 @@ struct ClaudeProject<'a> {
     key: &'a str,
 }
 
+fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
+    let mut key = DefaultHasher::new();
+    seat.hash(&mut key);
+    view_root.join(format!("{:016x}", key.finish()))
+}
+
+/// The `account` directory is reserved only when the launch gives this
+/// view a credential link. Do not follow the link or read either file.
+pub(crate) fn claude_credential_forked(
+    view_root: &Path,
+    seat: &Path,
+) -> agent_runtime::Result<bool> {
+    let backing = seat_backing(view_root, seat);
+    let kind = |operation, path: PathBuf| match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(agent_runtime::Error::io(operation, path, e)),
+    };
+    if !kind("read Claude seat marker metadata", backing.join("account"))?
+        .is_some_and(|kind| kind.is_dir())
+    {
+        return Ok(false);
+    }
+    Ok(kind(
+        "read Claude seat credential metadata",
+        backing.join("home").join(CLAUDE_CREDENTIALS_FILE),
+    )?
+    .is_some_and(|kind| kind.is_file()))
+}
+
 impl SeatViews {
     fn bind(&mut self, source: PathBuf, destination: PathBuf, writable: bool) {
         self.mounts.push(SeatMount {
@@ -332,6 +362,18 @@ impl SeatViews {
             destination,
             writable,
         });
+    }
+
+    fn bind_claude_credentials(&mut self, backing: &Path, home: &Path, seat: &Path) {
+        // Host renewal renames a new file over the credential. A directory
+        // bind keeps the replacement visible without giving the lane a write.
+        let account = backing.join("account");
+        self.directories.push(account.clone());
+        self.bind(seat.to_path_buf(), account.clone(), false);
+        self.links.push((
+            home.join(CLAUDE_CREDENTIALS_FILE),
+            account.join(CLAUDE_CREDENTIALS_FILE),
+        ));
     }
 
     fn add(
@@ -343,9 +385,7 @@ impl SeatViews {
         project: &ClaudeProject,
         implicit_state: Option<&Path>,
     ) -> Result<()> {
-        let mut key = DefaultHasher::new();
-        seat.hash(&mut key);
-        let backing = view_root.join(format!("{:016x}", key.finish()));
+        let backing = seat_backing(view_root, seat);
         let home = backing.join("home");
         self.directories.extend([backing.clone(), home.clone()]);
         self.bind(home.clone(), seat.to_path_buf(), true);
@@ -364,16 +404,7 @@ impl SeatViews {
                     .map_err(|e| seat_read_failed(&path, e))?
                     .is_file()
             {
-                // Host renewal renames a new file over the credential. A
-                // directory bind keeps that replacement visible without
-                // granting the lane a write to the account.
-                let account = backing.join("account");
-                self.directories.push(account.clone());
-                self.bind(seat.to_path_buf(), account.clone(), false);
-                self.links.push((
-                    home.join(CLAUDE_CREDENTIALS_FILE),
-                    account.join(CLAUDE_CREDENTIALS_FILE),
-                ));
+                self.bind_claude_credentials(&backing, &home, seat);
                 continue;
             }
             if name.is_some_and(|name| local.contains(&name)) {
@@ -1469,6 +1500,110 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant a synthetic seat view and its fleet record under the fixture root"
+    )]
+    fn host_roster_names_a_fork_in_a_confined_claude_seat() {
+        use crate::ops::accounts::{roster, roster_in_fleet};
+        use crate::settings::{Flags, load};
+        use agent_runtime::{record, settings::Roots};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let worker = "KEN-6387";
+        let seat = root.join("10claude");
+        let view = folder(&root, worker).join(SEAT_VIEWS);
+        std::fs::create_dir(&seat).unwrap();
+        let backing = seat_backing(&view, &seat);
+        let home = backing.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut views = SeatViews::default();
+        views.bind_claude_credentials(&backing, &home, &seat);
+        let [mount] = views.mounts.as_slice() else {
+            panic!("expected one credential bind");
+        };
+        assert_eq!(mount.source, seat);
+        assert!(!mount.writable);
+        std::fs::create_dir(&mount.destination).unwrap();
+        let (link, target) = &views.links[0];
+
+        let since = "2026-12-08T00:00:00Z";
+        let lane = json!({
+            "item": worker, "status": "running", "harness": "claude",
+            "account": seat, "home": seat, "session_since": since, "launch": {"pane": "%1"},
+        });
+        let launch = json!({
+            "id": "launch-session:KEN-6387:fixture", "op": "launch-session", "target": worker,
+            "created_at": since, "lane_since": since, "outcome": "confirmed", "seat_view": view,
+        });
+        let fleet = record::fleet_path(&root);
+        let selected_fleet = root.join("selected-fleet.json");
+        let plant_fleet = |path: &Path, lane: &Value| {
+            std::fs::write(
+                path,
+                json!({"lanes": [lane], "intents": [launch]}).to_string(),
+            )
+            .unwrap();
+        };
+        plant_fleet(&fleet, &lane);
+        let settings = load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[
+                ("HOME".into(), root.as_os_str().to_owned()),
+                ("AGENT_RUNTIME_ACCOUNT_DIRS".into(), "10claude".into()),
+            ],
+            &Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let notes = || roster(&settings, None, 1_800_000_000u64).unwrap().notes;
+        let finding = "claude-seat-credential-fork worker=KEN-6387 account=10claude".to_owned();
+        assert!(!notes().contains(&finding), "absent is not forked");
+        std::os::unix::fs::symlink(target, link).unwrap();
+        assert!(!notes().contains(&finding), "a link is not forked");
+        std::fs::remove_file(link).unwrap();
+        std::fs::write(link, b"synthetic credential").unwrap();
+        assert!(notes().contains(&finding));
+
+        let mut reviewer = lane;
+        reviewer["harness"] = json!("codex");
+        reviewer["account"] = json!(root.join("acodex"));
+        reviewer["home"] = reviewer["account"].clone();
+        plant_fleet(&selected_fleet, &reviewer);
+        let mut remote = reviewer;
+        remote["host"] = json!("/remote/provider");
+        plant_fleet(&fleet, &remote);
+        assert!(
+            !notes().contains(&finding),
+            "a remote lane's path is not a local view"
+        );
+        let selected_notes = || {
+            roster_in_fleet(&settings, None, 1_800_000_000u64, &selected_fleet)
+                .unwrap()
+                .notes
+        };
+        assert!(
+            selected_notes().contains(&finding),
+            "the local Codex lane's Claude review seat was granted"
+        );
+
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::write(&home, b"not a directory").unwrap();
+        assert!(selected_notes().iter().any(|note| {
+            note.starts_with("claude-seat-audit-unread worker=KEN-6387 account=10claude cause=")
+                && note.contains("read Claude seat credential metadata")
+                && note.contains(link.to_str().unwrap())
+        }));
+    }
 
     #[test]
     fn the_review_names_the_roster_s_other_harnesses() {
