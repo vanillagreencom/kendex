@@ -395,14 +395,23 @@ fn controller_reach(
 /// A watch with explicit reach can run away from the fleet. Its lane
 /// duties still check each target's exact recorded server.
 pub fn watch_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::effects::Reach> {
+    watch_route(path, settings).map(|(reach, _)| reach)
+}
+
+/// [`watch_reach`] with the host it resolved, read from the one record, so
+/// the watch's readiness judges the controller its delivery reaches.
+pub fn watch_route(
+    path: &Path,
+    settings: &Settings,
+) -> Result<(agent_runtime::effects::Reach, LaunchHost)> {
     let recorded = recorded_controller_reach(path)?;
     let host = reached_host(&recorded, settings)?;
-    watch_controller_reach(settings, &recorded, host)
+    Ok((watch_controller_reach(settings, &recorded, host)?, host))
 }
 
 /// The host the watch over the fleet record at `path` reaches its
 /// controller on, as [`watch_reach`] resolves it.
-pub(crate) fn watch_host(path: &Path, settings: &Settings) -> Result<LaunchHost> {
+pub fn watch_host(path: &Path, settings: &Settings) -> Result<LaunchHost> {
     reached_host(&recorded_controller_reach(path)?, settings)
 }
 

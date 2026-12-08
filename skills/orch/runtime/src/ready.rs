@@ -241,15 +241,16 @@ impl Unready {
 }
 
 /// The table: what `duty` needs, as `settings` name each program. A watch
-/// whose fleet's controller it reaches on the engine reads that engine
-/// terminal and its turn ends' keys; lanes still open on tmux, so a launch
-/// needs no engine.
-fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
+/// whose controller is on the engine, `watch_host` as its caller resolved
+/// it from the fleet record the watch runs over, reads that engine terminal
+/// and its turn ends' keys; lanes still open on tmux, so a launch needs no
+/// engine.
+fn needs(duty: Duty, settings: &Settings, watch_host: Option<LaunchHost>) -> Vec<Need> {
     let mail = settings.reach.as_ref().map_or_else(
         || settings.lane_mail_cli.clone(),
         |r| r.mail_program.clone(),
     );
-    Ok(match duty {
+    match duty {
         Duty::Watch => {
             let mut needs = vec![
                 Need::Built {
@@ -263,8 +264,9 @@ fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
                 Need::OnPath("tmux"),
                 Need::OnPath("git"),
             ];
-            let fleet = agent_runtime::record::fleet_path(&settings.state_dir);
-            if crate::effects::watch_host(&fleet, settings)? == LaunchHost::Herdr {
+            let host =
+                watch_host.expect("a watch's readiness is judged with its controller's host");
+            if host == LaunchHost::Herdr {
                 needs.push(Need::Engine);
             }
             needs
@@ -287,18 +289,29 @@ fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
             Need::OnPath("git"),
         ],
         Duty::Overseer => vec![Need::OwnerAsks],
-    })
+    }
 }
 
 /// What `duty` lacks on this computer, every program it needs judged.
-pub fn judge(duty: Duty, settings: &Settings) -> Result<Vec<Unready>> {
-    judge_needs(duty, settings, true)
+/// A watch's (`Duty::Watch`) is judged with `watch_host`, the host its
+/// controller is on.
+pub fn judge(
+    duty: Duty,
+    settings: &Settings,
+    watch_host: Option<LaunchHost>,
+) -> Result<Vec<Unready>> {
+    judge_needs(duty, settings, true, watch_host)
 }
 
-fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Unready>> {
+fn judge_needs(
+    duty: Duty,
+    settings: &Settings,
+    confined: bool,
+    watch_host: Option<LaunchHost>,
+) -> Result<Vec<Unready>> {
     let setup = settings.roots.project.join(ORCH_SETUP);
     let mut lacking = Vec::new();
-    for need in needs(duty, settings)? {
+    for need in needs(duty, settings, watch_host) {
         let program = |name: &str| Lack::Program(name.to_owned());
         let mut build = None;
         let found: Vec<(Lack, &'static str, String)> = match &need {
@@ -349,7 +362,16 @@ fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Un
 /// The duty's admission: `Ok` where everything it needs is ready, else the
 /// refusal naming the first program it lacks.
 pub fn admit(duty: Duty, settings: &Settings) -> Result<()> {
-    match judge(duty, settings)?.first() {
+    match judge(duty, settings, None)?.first() {
+        Some(unready) => Err(unready.refusal()),
+        None => Ok(()),
+    }
+}
+
+/// The watch's admission, its controller on `controller_host` as the
+/// watch's own reach resolved it.
+pub fn admit_watch(settings: &Settings, controller_host: LaunchHost) -> Result<()> {
+    match judge(Duty::Watch, settings, Some(controller_host))?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
@@ -357,19 +379,24 @@ pub fn admit(duty: Duty, settings: &Settings) -> Result<()> {
 
 pub(crate) fn admit_launch(request: &crate::ops::LaunchLane, settings: &Settings) -> Result<()> {
     let confined = request.unconfined_cause()?.is_none();
-    match judge_needs(Duty::Launch, settings, confined)?.first() {
+    match judge_needs(Duty::Launch, settings, confined, None)?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
 }
 
 /// Every line `orch-runtime ready` prints for `duties`: `ready duty=D`, or
-/// one `unready` line per program or setting a duty lacks.
-pub fn report(duties: &[Duty], settings: &Settings) -> Result<(Vec<String>, bool)> {
+/// one `unready` line per program or setting a duty lacks; `watch_host` as
+/// [`judge`] takes it.
+pub fn report(
+    duties: &[Duty],
+    settings: &Settings,
+    watch_host: Option<LaunchHost>,
+) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
     let mut ready = true;
     for &duty in duties {
-        let lacking = judge(duty, settings)?;
+        let lacking = judge(duty, settings, watch_host)?;
         if lacking.is_empty() {
             lines.push(format!("ready duty={}", duty.name()));
         }
