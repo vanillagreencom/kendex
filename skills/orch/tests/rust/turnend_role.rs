@@ -729,3 +729,131 @@ fn a_live_session_started_by_hand_whose_rows_file_left_writes_it_at_its_next_tur
     .unwrap();
     assert_eq!(row["event"], "Stop", "{row}");
 }
+
+/// A managed engine overseer that registers by hand, as
+/// `overseer-session-events.md` routes `home-unnamed` and `home-mismatch`,
+/// is recorded with the rows file its own turn ends write: the one its
+/// launch key `AGENT_RUNTIME_TERMINAL` names, on a terminal of a real core.
+/// Its start row read from there, its Stop row lands there. Defect: the
+/// record names the file a session started by hand would write, which no
+/// turn end of this session writes, so the watch reads no Stop and the
+/// retention ages the written file out.
+#[test]
+fn a_managed_engine_overseer_registers_the_rows_file_its_turn_ends_write() {
+    if !std::process::Command::new("hc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return;
+    }
+    let world = TurnWorld::new();
+    let core_dir = tempfile::tempdir().unwrap();
+    let core = OwnCore {
+        root: core_dir.path().to_path_buf(),
+    };
+    // Adoption reads the core's guarded shell entry, as provisioning
+    // installs it.
+    let guard = core.root.join(".local/bin/agent-terminal-shell");
+    let config = core.root.join("config/herdr-core");
+    fs::create_dir_all(guard.parent().unwrap()).unwrap();
+    fs::create_dir_all(&config).unwrap();
+    fs::write(&guard, "#!/bin/sh\nexec sleep 30\n").unwrap();
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        format!("shell = {}\n", json!([guard])),
+    )
+    .unwrap();
+    let started = core.hc(&["server", "start"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let status: Value =
+        serde_json::from_slice(&core.hc(&["server", "status", "--json"]).stdout).unwrap();
+    let core_id = status["core"]["id"].as_str().unwrap().to_owned();
+    let mut init = isolated();
+    let init = init
+        .args(["state", "init", "--fleet"])
+        .current_dir(&world.checkout)
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let overseer = world.checkout.join("tmp/lane-mail/overseer");
+    fs::create_dir_all(&overseer).unwrap();
+    let harness = world.root.join("claude");
+    let payload = world.root.join("turn.json");
+    fs::write(
+        &payload,
+        json!({ "session_id": SESSION, "cwd": world.checkout }).to_string(),
+    )
+    .unwrap();
+    let registration = world.root.join("registration.json");
+    let ended = world.root.join("turn-ended");
+    let quoted =
+        |path: &std::path::Path| agent_runtime::launch::shell_quote(&path.display().to_string());
+    let script = format!(
+        "#!/bin/bash\nexport HC_SOCKET=\"$HC_TERMINAL_SOCKET\" AGENT_RUNTIME_HOST=hc\nexport {var}={core_id}/\"$HC_TERMINAL_ID\"\nexport CLAUDE_CONFIG_DIR={home} CLAUDE_PROJECT_DIR={checkout} ORCH_STATE_DIR={state}\nexport AGENT_RUNTIME_HARNESS_BINARIES=claude={harness}\nexport LANE_MAIL_CLI={mail}\n{orch} --no-private-env turn-end --hook-dir {hooks} row SessionStart <{payload}\n{orch} --no-private-env register --fleet >{registration} 2>&1\n{orch} --no-private-env turn-end --hook-dir {hooks} <{payload} 2>{ended}.err\n: >{ended}\nexec sleep 30\n",
+        var = agent_runtime::host::HERDR_TERMINAL_VAR,
+        home = quoted(&world.root.join("accounts/claude-1")),
+        checkout = quoted(&world.checkout),
+        state = quoted(&world.checkout.join("tmp")),
+        harness = quoted(&harness),
+        mail = quoted(lane_mail()),
+        orch = quoted(&binary()),
+        hooks = quoted(&world.hooks("claude")),
+        payload = quoted(&payload),
+        registration = quoted(&registration),
+        ended = quoted(&ended),
+    );
+    fs::write(&harness, script).unwrap();
+    fs::set_permissions(&harness, fs::Permissions::from_mode(0o755)).unwrap();
+    let run = core.hc(&[
+        "run",
+        "--json",
+        "--bg",
+        "--cwd",
+        world.checkout.to_str().unwrap(),
+        "--",
+        harness.to_str().unwrap(),
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let terminal: Value = serde_json::from_slice(&run.stdout).unwrap();
+    let address = terminal["address"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !ended.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never ended: {}",
+            String::from_utf8_lossy(&core.hc(&["read", &address]).stdout)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let registered = fs::read_to_string(&registration).unwrap();
+    let rows =
+        agent_runtime::rows::managed_herdr_session_file(&overseer, &format!("{core_id}/{address}"))
+            .unwrap();
+    assert_eq!(
+        world.fleet()["controller"]["session_rows"],
+        rows.display().to_string(),
+        "{registered}"
+    );
+    let last: Value =
+        serde_json::from_str(fs::read_to_string(&rows).unwrap().lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last["event"],
+        "Stop",
+        "{last}: {}",
+        fs::read_to_string(world.root.join("turn-ended.err")).unwrap_or_default()
+    );
+}
