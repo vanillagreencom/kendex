@@ -211,3 +211,73 @@ fn a_candidate_without_a_command_line_holds_retention_only_while_it_stays_live()
         assert_eq!(waited, case.waits, "{name}");
     }
 }
+
+/// A listed watch whose mailbox folder no longer reads holds retention only
+/// while its process still stands: an exited watch is passed over.
+#[test]
+fn a_watch_whose_mailbox_is_gone_holds_retention_only_while_it_stays_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let removed = root.join("removed");
+    let watch = std::process::id() + 1;
+    let missing = io::Error::from_raw_os_error(2);
+    let cause = format!("watch-mailbox-unreadable cause={missing}");
+    let rows: [(&str, Reading<Identity>, Value); 3] = [
+        ("exited", Reading::Gone, json!([])),
+        (
+            "live",
+            Reading::Live(Identity {
+                pid: watch,
+                start: "ticks:47381".into(),
+            }),
+            json!([format!("{cause} pid={watch}")]),
+        ),
+        (
+            "unreadable identity",
+            Reading::Unreadable {
+                cause: "stat-unreadable",
+            },
+            json!([format!("{cause} pid={watch}")]),
+        ),
+    ];
+    for (name, identity, causes) in rows {
+        let proof = read_with(
+            &root,
+            |_| {
+                Some(super::Launch {
+                    mail_root: Some(removed.clone()),
+                    ..super::Launch::default()
+                })
+            },
+            || {
+                Ok(vec![Row {
+                    pid: watch,
+                    ppid: 1,
+                    pgrp: watch,
+                    name: "orch-runtime".into(),
+                }])
+            },
+            || {
+                Ok(vec![(
+                    watch,
+                    CommandLine::Arguments(words(&["orch-runtime", "watch", "run"])),
+                )])
+            },
+            |pid| {
+                assert_eq!(pid, watch, "{name}");
+                identity.clone()
+            },
+            &SystemClock,
+        );
+        let reply = serde_json::to_value(proof).unwrap();
+        let held = !causes.as_array().unwrap().is_empty();
+        assert_eq!(reply["causes"], causes, "{name}: {reply}");
+        assert_eq!(
+            reply["watches"].as_array().unwrap().len(),
+            usize::from(held),
+            "{name}: {reply}"
+        );
+        let inventory = if held { "incomplete" } else { "complete" };
+        assert_eq!(reply["inventory"], inventory, "{name}: {reply}");
+    }
+}
