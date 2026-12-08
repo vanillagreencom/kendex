@@ -105,9 +105,13 @@ class Task(Session):
     @staticmethod
     def ended(seen, *, require_read=False):
         """Whether the task's window is gone: its harness ended and the
-        window closed with it, or its server ended."""
+        window closed with it, or its server ended. A Herdr harness read
+        lost is not: its kept terminal can still stand under another
+        program, which inspect does not tell from a terminal that is gone,
+        so agent-runtime's stop judges it in close_window."""
         pane = seen["pane"]
-        if pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED:
+        lost = (seen.get("herdr_program") or {}).get("program") == "lost"
+        if (pane["reading"] == "gone" and not lost) or pane.get("cause") in SERVER_ENDED:
             return True
         if require_read and pane["reading"] != "live":
             raise Refusal("terminal-unread", pane.get("cause", ""))
@@ -464,6 +468,12 @@ class Task(Session):
             return
         front = self.in_front(record)
         stopped, code, _, errors = self.runtime("stop", "--record", self.launched)
+        if not code and stopped["window"].get("cause") == "hc-program-mismatch":
+            # The terminal stands under another program: nothing here may
+            # close it, so the record keeps naming it for the owner.
+            terminal = record["terminal"]
+            raise Refusal("hc-program-mismatch", "fix=close Herdr terminal " + terminal["pane"] + " on core "
+                          + terminal["server"] + "; its task harness is lost")
         if code or stopped["window"]["close"] == "unreadable":
             raise Refusal("terminal-unread", errors.strip() or json.dumps(stopped["window"]))
         # A closed current window leaves tmux to pick the next one, which can

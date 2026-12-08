@@ -1686,6 +1686,28 @@ class HerdrTaskContract(TaskContract):
         assert args[args.index("-F") + 1] == "#{window_id}", args
         return SimpleNamespace(stdout="".join(address + "\n" for address in self.core.live()))
 
+    def test_a_task_whose_harness_is_lost_keeps_its_terminal_named(self):
+        # The failure it stops: a kept Herdr terminal that recovered another
+        # program after its task's harness was lost, read as closed, so
+        # complete drops the launch record and the live terminal is left
+        # with nothing that names it.
+        record = self.launch("codex")
+        self.acknowledgement(record)
+        address = record["terminal"]["pane"]
+        harness = self.core.detail(address)["pid"]
+        os.kill(harness, signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while self.core.detail(address)["pid"] in (None, harness):
+            self.assertLess(time.monotonic(), deadline, "the kept terminal never recovered a program")
+            time.sleep(0.05)
+        launch = self.record_path.parent / "tasks/launches" / (record["id"] + ".json")
+        refused = self.call("complete", "--id", record["id"], "--outcome", "failed", success=False)
+        self.assertIn("refused=hc-program-mismatch id=" + record["id"], refused.stderr)
+        self.assertIn(address, refused.stderr)
+        self.assertIsNone(self.call("status", "--id", record["id"])["cleanup"])
+        self.assertTrue(launch.is_file())
+        self.assertIn(address, self.core.live())
+
 
 # Rows whose surface is tmux's alone: their tmux run is the proof.
 HERDR_TASK_SKIPS = {

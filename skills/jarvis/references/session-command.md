@@ -173,7 +173,8 @@ Read by section, only for the step that needs it: [Session command](#session-com
     1. Read its `reason`. Reason `browser-running` names a browser on the task's profile that could not be stopped.
     2. Close task-owned browser work.
     3. Retry `task cleanup`.
-- A desktop task opens beside the controller, on its host: a window of the Jarvis tmux session, or a terminal on the controller's Herdr core. `task complete` and `task cleanup` close it.
+- A desktop task opens beside the controller, on its host: a window of the Jarvis tmux session, or a terminal on the controller's Herdr core. `task complete` and `task cleanup` close it when its harness ended.
+  - On Herdr, a kept terminal whose harness is lost can still stand under another program. `task complete` and `task cleanup` then refuse with `hc-program-mismatch`, keep the task's record and name the terminal's address and core id for the owner to close.
 - Desktop task windows in tmux open in the Jarvis session, so Stop ends them with it.
   - Once the controller has ended, Stop or Start ends a session that holds only task windows.
   - A session of that name that holds any other window stays, and Start then answers `name-conflict`.
