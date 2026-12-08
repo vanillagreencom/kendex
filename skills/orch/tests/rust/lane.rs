@@ -4635,15 +4635,8 @@ exec "$root/linear.sh" "$@"
 
     let request = json!({"op": "close-lane", "item": "KEN-1"});
     let refused = fleet.close(request.clone());
-    assert_eq!(refused["refusal"]["key"], "boxes-unsettled", "{refused}");
-    assert_eq!(
-        refused["refusal"]["fields"],
-        json!([
-            ["item", "KEN-1"],
-            ["cause", "approved-triage-checklist-open"]
-        ]),
-        "{refused}"
-    );
+    assert_eq!(refused["refusal"]["key"], "item-open", "{refused}");
+    assert_eq!(refusal_fields(&refused)["item"], "KEN-1", "{refused}");
     assert_eq!(fleet.fleet(), stored);
     assert!(
         !fleet
@@ -6062,6 +6055,14 @@ fn terminal_close_uses_the_canonical_mirrors_attributed_proof() {
             true,
         ),
         (
+            terminal_sync(),
+            json!({"KEN-1": terminal_approval()}),
+            json!({"body": {}}),
+            "",
+            Some("terminal-authority-unread"),
+            true,
+        ),
+        (
             json!([]),
             json!({"KEN-1": terminal_approval()}),
             json!({"exit": 1, "stderr": "binding-mismatch"}),
@@ -6221,6 +6222,135 @@ fn full_close_holds_for_a_carried_mirrors_live_state_and_proof_even_when_held() 
             "{calls:?}"
         );
     }
+}
+
+#[test]
+fn tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane() {
+    use agent_runtime::{clock::SystemClock, record::Locking, settings::Roots};
+    use orch_runtime::{
+        schedule::Duty,
+        settings::{self, Flags},
+        watch::{Baseline, Event, Tick, tracker},
+    };
+
+    if !isolated_row("tracker_pass_holds_an_unread_mirrors_carrier_and_closes_an_independent_lane")
+    {
+        return;
+    }
+    let fleet = Fleet::hosted(4);
+    let stopped = |item: &str| {
+        json!({"item": item, "tracker": "linear", "harness": "claude",
+            "mail_root": fleet.state_dir(), "status": "stopped"})
+    };
+    let mut carrier = stopped("KEN-1");
+    carrier["carried"] =
+        json!([{"item": "KEN-2", "tracker": "linear", "at": "2026-01-29T16:00:00Z"}]);
+    fleet.write_lanes(vec![carrier, stopped("KEN-3")]);
+    let mut state = fleet.fleet();
+    state["triage_decisions"] = json!({"KEN-2": terminal_approval()});
+    std::fs::write(fleet.fleet_path(), state.to_string()).unwrap();
+    let settings = settings::load(
+        &Roots {
+            project: fleet.state_dir().to_path_buf(),
+            common: fleet.state_dir().to_path_buf(),
+        },
+        &[
+            ("LINEAR_TEAM".into(), "KEN".into()),
+            (
+                "OVERSEE_WATCH_TRACKER".into(),
+                fleet.state_dir().join("linear.sh").into_os_string(),
+            ),
+        ],
+        &Flags {
+            state_dir: Some(fleet.state_dir().to_path_buf()),
+            private_env: false,
+        },
+    )
+    .unwrap();
+    let shared = tracker::Shared::default();
+    let mut duty = tracker::body(tracker::Context {
+        fleet: fleet.fleet_path(),
+        settings,
+        since: None,
+        gh: fleet.state_dir().join("no-gh"),
+        repos: vec![],
+        locking: Locking::FLOCK,
+        nonce: 0,
+        owner: Some(agent_runtime::intent::Owner {
+            pid: u64::from(std::process::id()),
+            start: start_of(std::process::id()),
+        }),
+        shared: shared.clone(),
+    });
+    let replies = |proof: Value| {
+        std::fs::write(
+            fleet.state_dir().join("linear.json"),
+            json!({
+                "statuses list": {"body": [{"name": "Done", "type": "completed"}]},
+                "issues bulk-get": {"body": {"issues": {"nodes": [
+                    terminal_row("KEN-1", "completed", json!([])),
+                    terminal_row("KEN-2", "completed", terminal_sync()),
+                    terminal_row("KEN-3", "completed", json!([])),
+                ]}}},
+                "issues get": proof,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let pass = |baseline, wall| Tick {
+        duty: Duty::Tracker,
+        now: Instant::now(),
+        wall,
+        baseline,
+        clock: &SystemClock,
+    };
+    let baseline = Baseline::default();
+    replies(json!({"exit": 1, "stderr": "comments-unread"}));
+    let first = duty(&pass(&baseline, 1769704800)).unwrap();
+    assert_eq!(
+        first.failed.as_deref(),
+        Some("lane-close-failed item=KEN-2 cause=comments-unread")
+    );
+    assert!(!shared.lock().unwrap().terminal.contains_key("KEN-2"));
+    assert_eq!(
+        first.events,
+        [Event::LaneClosed {
+            item: "KEN-3".into()
+        }]
+    );
+    assert_eq!(fleet.lane("KEN-1")["status"], "stopped");
+    assert_eq!(fleet.lane("KEN-3")["status"], "done");
+    let mut after_first = baseline.clone();
+    for change in first.changes {
+        after_first.apply(change);
+    }
+
+    replies(json!({"body": {"completion_state": "Done"}}));
+    let second = duty(&pass(&after_first, 1769704801)).unwrap();
+    assert_eq!(second.failed, None);
+    assert_eq!(
+        second.events,
+        [Event::LaneClosed {
+            item: "KEN-1".into()
+        }]
+    );
+    assert_eq!(fleet.lane("KEN-1")["status"], "done");
+    let calls = fleet.lines("linear.log");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("issues get KEN-2 --approved-triage-file"))
+            .count(),
+        2,
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.starts_with("issues complete")),
+        "{calls:?}"
+    );
 }
 
 /// The lane's one open ask, as the mailbox's `pending` lists it.
@@ -10427,6 +10557,63 @@ fn a_landing_the_close_cannot_record_holds_the_lane_until_a_disposal_gives_it_up
 }
 
 // --- a merged lane whose work left its host -------------------------------------
+
+#[test]
+fn close_refuses_committed_proof_even_when_box_gaps_are_disposed() {
+    let approval = terminal_approval();
+    let launch = &approval["launch"];
+    let binding = json!({"uuid": approval["uuid"], "ask": launch["ask"],
+        "answer": launch["answer"], "digest": launch["verification"]["digest"]});
+    let body =
+        format!("Approved Triage checklist: {binding}\n\n## Done-when evidence\n1: observed\n");
+    let description = launch["body"].as_str().unwrap();
+    let mut fleet = Fleet::boxes_world("Verifying", description, &body);
+    let tracker = fleet.state_dir().join("linear.sh");
+    fleet.env.push((
+        "OVERSEE_WATCH_TRACKER".to_owned(),
+        tracker.display().to_string(),
+    ));
+    let mut stored = fleet.fleet();
+    stored["triage_decisions"] = json!({"KEN-1": approval});
+    std::fs::write(fleet.fleet_path(), stored.to_string()).unwrap();
+    let receipt = json!({"error": "approved-triage-proof-committed", "issue": "KEN-1",
+        "comment_id": "proof-2", "cause": "readback-unread"});
+    std::fs::write(
+        fleet.state_dir().join("linear.json"),
+        json!({
+            "issues bulk-get": {"body": {"issues": {"nodes": [terminal_row("KEN-1", "started", terminal_sync())]}}},
+            "graphql BoxItem": {"body": {"issue": {"description": "", "state": {"name": "Verifying", "type": "started"}}}},
+            "issues get": {"body": {"description": description}},
+            "issues complete": {"exit": 1, "stderr": format!("{{\"code\":\"RATELIMITED\",\"quota\":{{\"reset\":\"2026-01-29T18:00:00Z\"}}}}\n{receipt}\n")},
+        }).to_string(),
+    ).unwrap();
+    let answer = fleet.close(json!({
+        "op": "close-lane", "item": "KEN-1", "delivery": {"pr": {"pr": 7}},
+        "landing": {"disposed": {"by": "overseer", "id": "d-boxes", "reason": "dispose other box gaps", "of": "boxes"}},
+    }));
+    assert_eq!(answer["refusal"]["key"], receipt["error"], "{answer}");
+    assert_eq!(
+        serde_json::to_value(refusal_fields(&answer)).unwrap(),
+        json!({"issue": "KEN-1", "comment_id": "proof-2", "cause": "readback-unread"})
+    );
+    assert_eq!(fleet.lane("KEN-1")["status"], "running");
+    let calls = fleet.lines("linear.log");
+    let writes: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("issues complete"))
+        .collect();
+    assert_eq!(writes.len(), 1, "{calls:?}");
+    assert!(
+        writes[0].starts_with("issues complete KEN-1 --approved-triage-file "),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.starts_with("comments create")),
+        "{calls:?}"
+    );
+}
 
 /// A merged close needs the Linear identity before it can repair boxes.
 #[test]

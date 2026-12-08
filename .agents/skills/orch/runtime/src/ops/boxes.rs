@@ -267,6 +267,12 @@ fn sole_delivery_item(
     }))
 }
 
+enum ApprovedCompletion {
+    Done,
+    Open,
+    Unread,
+}
+
 impl ApprovedChecklist {
     fn evidence_bound(&self, body: &str) -> bool {
         let expected = serde_json::json!({
@@ -317,17 +323,27 @@ impl ApprovedChecklist {
             .ok_or_else(|| "approved-triage-checklist-unread".to_owned())
     }
 
+    fn completion_state(
+        &self,
+        settings: &Settings,
+        item: &str,
+    ) -> std::result::Result<ApprovedCompletion, String> {
+        Ok(match self.read(settings, item)?.get("completion_state") {
+            Some(value) if value == "Done" => ApprovedCompletion::Done,
+            Some(value) if value.is_null() || value == "Verifying" => ApprovedCompletion::Open,
+            _ => ApprovedCompletion::Unread,
+        })
+    }
+
     pub(crate) fn require_complete(
         &self,
         settings: &Settings,
         item: &str,
     ) -> std::result::Result<(), String> {
-        match self.read(settings, item)?.get("completion_state") {
-            Some(value) if value == "Done" => Ok(()),
-            Some(value) if value.is_null() || value == "Verifying" => {
-                Err(CHECKLIST_OPEN.to_owned())
-            }
-            _ => Err("approved-triage-checklist-unread".to_owned()),
+        match self.completion_state(settings, item)? {
+            ApprovedCompletion::Done => Ok(()),
+            ApprovedCompletion::Open => Err(CHECKLIST_OPEN.to_owned()),
+            ApprovedCompletion::Unread => Err("approved-triage-checklist-unread".to_owned()),
         }
     }
 }
@@ -806,13 +822,14 @@ fn settle(
             if cause == SHARED_MIRROR {
                 let manual = approved_checklist(settings, item).and_then(|scope| {
                     scope
-                        .map(|scope| scope.require_complete(settings, item))
+                        .map(|scope| scope.completion_state(settings, item))
                         .transpose()
                 });
+                // Only confirmed manual completion lifts the shared-delivery hold.
                 match manual {
-                    Ok(Some(())) => return None,
+                    Ok(Some(ApprovedCompletion::Done)) => return None,
                     Err(read) if read != CHECKLIST_OPEN => cause = read,
-                    Ok(None) | Err(_) => {}
+                    Ok(_) | Err(_) => {}
                 }
             }
             return unsettled(&format!("boxes-unticked cause={cause}"));
@@ -1252,6 +1269,94 @@ impl Drop for RunDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_proof_notes_preserve_the_acknowledged_identity_before_quota() {
+        let quota = r#"{"code":"RATELIMITED","quota":{"reset":"2026-01-29T18:00:00Z"}}"#;
+        for cause in ["readback-unread", "readback-unmatched"] {
+            let receipt = serde_json::json!({"error": PROOF_COMMITTED, "issue": "KEN-1",
+                "comment_id": "proof-2", "cause": cause});
+            let stderr = format!("{WRITE_UNCONFIRMED}\n{quota}\n{receipt}\n");
+            assert_eq!(
+                completion_note(&stderr, Some(1)),
+                format!(
+                    "approved-triage-proof-committed issue=KEN-1 comment_id=proof-2 cause={cause}"
+                )
+            );
+            for (field, invalid) in [("comment_id", " "), ("issue", ""), ("cause", "unknown")] {
+                let mut malformed = receipt.clone();
+                malformed[field] = invalid.into();
+                let stderr = format!("{WRITE_UNCONFIRMED}\n{quota}\n{malformed}\n");
+                assert_eq!(
+                    completion_note(&stderr, Some(1)),
+                    "boxes-unknown cause=unconfirmed"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "isolated tracker replies and the call log are local test fixtures"
+    )]
+    fn a_recorded_reading_with_unmatched_readback_stays_pending() {
+        use crate::settings::{self, Flags};
+        use agent_runtime::settings::Roots;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let cli = path.join("linear.sh");
+        std::os::unix::fs::symlink(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../tests/rust/fixtures/linear-fixture/linear.sh"),
+            &cli,
+        )
+        .unwrap();
+        let settings = settings::load(
+            &Roots {
+                project: path.to_path_buf(),
+                common: path.to_path_buf(),
+            },
+            &[(settings::TRACKER_CLI_KEY.into(), cli.into_os_string())],
+            &Flags {
+                state_dir: Some(path.to_path_buf()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let approval = serde_json::from_value(serde_json::json!({
+            "uuid": "uuid-mirror", "ask": "ask-1", "answer": "answer-1",
+            "body": "## Done when\n- [ ] Production check", "repo": "o/r", "number": 8,
+            "verification": {"kind": "bot", "actor": "bot-id", "digest": "a".repeat(64)}
+        }))
+        .unwrap();
+        let receipt = serde_json::json!({"error": PROOF_COMMITTED, "issue": "KEN-1",
+            "comment_id": "proof-3", "cause": "readback-unmatched"});
+        std::fs::write(
+            path.join("linear.json"),
+            serde_json::json!({"issues complete": {"exit": 1, "stderr": format!("{receipt}\n")}})
+                .to_string(),
+        )
+        .unwrap();
+        let ReadingCompletion::Pending(note) =
+            complete_reading(&settings, "KEN-1", None, 1, "observed", Some(&approval))
+        else {
+            panic!("a committed write with unread confirmation must remain pending");
+        };
+        assert_eq!(
+            note,
+            "approved-triage-proof-committed issue=KEN-1 comment_id=proof-3 cause=readback-unmatched"
+        );
+        let log = std::fs::read_to_string(path.join("linear.log")).unwrap();
+        let calls: Vec<_> = log.lines().collect();
+        assert_eq!(calls.len(), 1, "{log}");
+        assert!(
+            calls[0].starts_with("issues complete KEN-1 --approved-triage-file "),
+            "{log}"
+        );
+    }
 
     #[test]
     fn numbered_pr_evidence_requires_the_exact_approved_checklist() {
