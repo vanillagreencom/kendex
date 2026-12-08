@@ -3310,6 +3310,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         const FIXTURE: &str = "KENDEX_TEST_TIMED_BUILD";
+        // The hang backstop on the wrapper's way to Cargo, which took up to
+        // 2.6 s in a 25% CPU scope running the whole lib suite beside it.
+        const CARGO_START_BOUND: Duration = Duration::from_secs(60);
         if let Some(root) = std::env::var_os(FIXTURE) {
             let root = Path::new(&root);
             let search =
@@ -3328,6 +3331,28 @@ mod tests {
                     ("AGENT_RUNTIME_CACHE", cache.as_os_str()),
                 ],
             };
+            // The caller's bound must end after setup has started Cargo,
+            // however long the wrapper takes to get there. `spawn` counts
+            // the start in `STARTS` before it waits on the child, so holding
+            // that lock keeps this caller from acting on its bound until
+            // Cargo reports its start, and a zero bound has passed by then.
+            // This process runs this test alone, so the lock holds back no
+            // other start.
+            let reported = root.join("started");
+            let (held, holding) = std::sync::mpsc::channel();
+            let hold = std::thread::spawn(move || {
+                let _counts = STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+                held.send(()).unwrap();
+                let deadline = std::time::Instant::now() + CARGO_START_BOUND;
+                while !reported.is_file() {
+                    if std::time::Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                true
+            });
+            holding.recv().unwrap();
             let failed = start(
                 caller,
                 wrapper.as_os_str(),
@@ -3335,22 +3360,25 @@ mod tests {
                 place,
                 None,
                 false,
-                Duration::from_secs(2),
+                Duration::ZERO,
             )
             .unwrap_err();
             assert!(
-                matches!(&failed, Failed::Answer(cause) if cause.starts_with("no answer within 2s")),
-                "{failed:?}"
+                hold.join().unwrap(),
+                "Cargo never reached the build within {CARGO_START_BOUND:?}: {failed:?}"
             );
             assert!(
-                root.join("started").is_file(),
-                "Cargo never reached the build"
+                matches!(&failed, Failed::Answer(cause) if cause.starts_with(DEADLINE_PREFIX)),
+                "{failed:?}"
             );
             return;
         }
 
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
+        // The published build of these sources would be placed before Cargo
+        // runs; a `gh` that answers nothing keeps the fetch off the network.
+        stub(&root, "gh", "exit 1\n");
         stub(
             &root,
             "cargo",
@@ -3382,6 +3410,7 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
             "{}",
             String::from_utf8_lossy(&caller.stdout)
         );
+        std::fs::write(root.join("release"), b"").unwrap();
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR"));
         let key = Command::new("bash")
             .args(["-euc", r#". "$1"; agent_runtime_key "$2""#, "--"])
@@ -3398,7 +3427,6 @@ printf '#!/bin/sh\nexit 0\n' > "$CARGO_TARGET_DIR/release/agent-runtime"
         let binary = root
             .join("cache/bin")
             .join(format!("agent-runtime-{}", key.trim()));
-        std::fs::write(root.join("release"), b"").unwrap();
         let deadline = std::time::Instant::now() + BOUND;
         while !binary.is_file() {
             assert!(
