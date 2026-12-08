@@ -58,7 +58,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - Status starts and stops nothing.
 - `.agents/skills/jarvis/scripts/jarvis-session attach --home HOME` puts the caller's terminal on the live controller, in tmux or on Herdr, under [Attach](home-layout.md#attach).
   - The Herdr attach is local: it takes no account check or lifecycle lock.
-  - A refusal exits 1, and its line names the cause; `terminal-unresolved` means `xdg-terminal-exec` is not on PATH. On Herdr, `hc-missing` means `hc` is not on PATH, `core-unread` that the core could not be read, its line naming hc's exit and first error line, and `core-mismatch` that the core `hc` reads, at the recorded socket or else the one the caller's `hc` selects, is not the recorded one.
+  - A refusal exits 1, and its line names the cause; `terminal-unresolved` means `xdg-terminal-exec` is not on PATH. On Herdr, `hc-missing` means `hc` is not on PATH, `core-unread` that the core could not be read, its line naming why: hc's exit and first error line, an hc call that did not run or end, an answer that is not JSON, or an answer with no core id, and `core-mismatch` that the core `hc` reads, at the recorded socket or else the one the caller's `hc` selects, is not the recorded one.
   - With no live controller, it starts nothing.
 - `.agents/skills/jarvis/scripts/jarvis-session report-due --home HOME` reads orch's derived schedule under [Control-host events: Delivery](control-host-events.md#delivery).
   - Succession retains the controller's original session start.

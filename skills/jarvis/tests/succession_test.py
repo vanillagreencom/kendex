@@ -618,7 +618,7 @@ class HandOverBound(unittest.TestCase):
             def status(self, reconcile=True):
                 # A read past the call's deadline is unread, as Session.status answers one.
                 if time.monotonic() >= self.deadline:
-                    raise module.Refusal("record-unreadable")
+                    raise module.Refusal("record-unreadable", "agent-runtime controller status: past the call's deadline")
                 # The first read after the transfer is unread, as a refused
                 # agent-runtime status read is.
                 if seen["transferred"] and not seen["unread"]:
@@ -661,6 +661,51 @@ class HandOverBound(unittest.TestCase):
             except module.Refusal as refused:
                 self.fail("the hand-over refused " + refused.reason)
         self.assertEqual((answer["state"], code, seen["settled"]), ("running", 0, True))
+
+    def test_a_failed_transfer_answers_from_its_settled_read(self):
+        # The failure it stops: a failed attempt that marks no account, read
+        # again after its settle, so one unread read replaces handover-failed
+        # and its note with record-unreadable.
+        module = self.session_module()
+        seen = {"transferred": False, "settled": False}
+
+        class World(module.Session):
+            def __init__(self, home):
+                self.home, self.path = str(home), home / "jarvis-session.json"
+                self.deadline = time.monotonic() + 60
+
+            def fleet(self):
+                return self.path.with_name("fleet.json")
+
+            def reach(self, socket):
+                return []
+
+            def ready_successor(self, *args, recorded=None):
+                return {"successor": {"harness": "claude", "account": "/accounts/.bclaude"}, "expected": {}}, 0, None, ""
+
+            def status(self, reconcile=True):
+                # Any read after the one that showed the settled transfer is unread.
+                if seen["settled"]:
+                    raise module.Refusal("record-unreadable", "agent-runtime controller status: unread after the settle")
+                seen["settled"] = seen["transferred"]
+                return {"recorded": {"pane": "%1", "account": "/accounts/.aclaude", "generation": 1, "unproved": []},
+                        "open_intents": [], "live": True}
+
+            def runtime(self, *args, timeout=None):
+                if args[:2] == ("controller", "transfer"):
+                    seen["transferred"] = True
+                    # The attempt failed and stamped no unproved mark.
+                    return {"settled": {"outcome": "failed", "observation": {"note": "successor-asking"}}}, 3, None, ""
+                return None, 0, None, ""
+
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home)
+            (home / "state").mkdir()
+            (home / "state/handoff.md").write_text("handoff\n")
+            with self.assertRaises(module.Refusal) as refused:
+                World(home)._hand_over({}, "context", "socket")
+        self.assertEqual((refused.exception.reason, seen["settled"]), ("handover-failed", True))
+        self.assertIn("successor-asking", refused.exception.detail)
 
     @staticmethod
     def session_module():
@@ -956,5 +1001,6 @@ if __name__ == "__main__":
                       + ["HandOverBound.test_an_account_already_tried_in_the_call_ends_it",
                          "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over",
                          "HandOverBound.test_an_unconfirmed_transfer_is_settled_by_the_reconcile",
+                         "HandOverBound.test_a_failed_transfer_answers_from_its_settled_read",
                          "SuiteStop.test_a_suite_stopped_by_term_leaves_no_process_of_its_run",
                          "SuiteStop.test_a_herdr_suite_stopped_by_term_leaves_no_core_or_harness"])

@@ -103,8 +103,6 @@ class TmuxSeat(NamedTuple):
     socket: object
     start: object
 
-    host = "tmux"
-
     @property
     def name(self):
         return self.pane
@@ -193,7 +191,6 @@ class HerdrSeat(NamedTuple):
     socket: object
     address: str
 
-    host = "herdr"
     # A Herdr core has no server process a task could outlive.
     server_pid = None
     server_started_at = None
