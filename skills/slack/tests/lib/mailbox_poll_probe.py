@@ -35,12 +35,14 @@ connections = 0
 original_popen = subprocess.Popen
 
 
-def mailbox_rows(path, count, size, kind, sender, first, at):
+def mailbox_rows(path, count, size, kind, sender, first, at, *, delivery_id=None):
     row_bytes, remainder = divmod(size, count)
     with path.open("ab") as stream:
         for index in range(count):
             row = {"id": f"{sender}-{first + index}", "kind": kind, "at": at,
                    "text": "", "from": sender, "to": "overseer"}
+            if delivery_id is not None:
+                row["delivery_id"] = delivery_id
             empty = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
             # A non-BMP character widens CPython's decoded string. Every
             # mailbox row has one while the fixture's UTF-8 size stays exact.
@@ -106,7 +108,10 @@ def snapshot_probe():
     box = root / "tmp" / "lane-mail" / "overseer"
     box.mkdir(parents=True, exist_ok=True)
     lane = box / "to-lane.jsonl"
-    mailbox_rows(lane, 2, 1000, "directive", "owner", 0, format_at(now))
+    # RootRelay.on_message keys ordinary Slack directives by channel:timestamp.
+    delivery_id = "C001:1700000000.000001"
+    mailbox_rows(lane, 1, 500, "directive", "owner", 0, format_at(now), delivery_id=delivery_id)
+    mailbox_rows(lane, 1, 500, "directive", "owner", 1, format_at(now))
     number_compacted_rows(lane, 2, "original-lane")
     relay = Relay([root], settings, Slack(settings.token, settings.api_url), lambda: now)
     bound = relay.roots[0]
@@ -149,13 +154,15 @@ def snapshot_probe():
     bound.post_pending()
     assert "owner-2" in bound.skipped
     rows = bound.mail.snapshots["rows"]
+    assert any(header.get("delivery_id") == delivery_id for header in rows.headers("delivered"))
     sql = []
     rows.db.set_trace_callback(sql.append)
     try:
         bound.post_pending()
     finally:
         rows.db.set_trace_callback(None)
-    assert bound.mail.snapshots["rows"] is rows and sql
+    assert bound.mail.snapshots["rows"] is rows
+    assert any("AND delivered" in statement for statement in sql), sql
     assert not any("bodies" in statement for statement in sql), sql
     print(json.dumps({"numbering_refusal": True, "retired_connection_closed": True, "unchanged_body_reads": 0}))
 
