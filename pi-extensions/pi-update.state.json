@@ -1,9 +1,9 @@
 {
-  "lastVersion": "1.7.0",
-  "lastDate": "2026-11-27",
-  "lastTarget": "1.7.0",
-  "lastRun": "2026-11-30T06:18:24Z",
-  "lastRunHead": "80b01ea5f203d7f8b328987654350870007697a4",
+  "lastVersion": "1.8.0",
+  "lastDate": "2026-12-03",
+  "lastTarget": "1.8.0",
+  "lastRun": "2026-12-08T08:44:03Z",
+  "lastRunHead": "9d09f5a6d923643481ae3f9b3e99c197268f5d57",
   "sourcesCovered": [
     "agent",
     "ai",
