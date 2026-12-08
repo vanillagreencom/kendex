@@ -2336,34 +2336,31 @@ const STUB_RELEASE_BOUND: Duration = Duration::from_secs(60);
 #[track_caller]
 pub fn release_stub(server: &Server, pane: &str, checkout: &Path) {
     std::fs::write(checkout.join(".stub-composer"), "").expect("the stub's release");
-    let bound = Instant::now() + STUB_RELEASE_BOUND;
-    loop {
-        let cap = tmux(&server.socket, &["capture-pane", "-p", "-t", pane]);
-        let drawn = String::from_utf8_lossy(&cap.stdout);
-        if drawn.contains("? for shortcuts") {
-            return;
-        }
-        assert!(
-            Instant::now() < bound,
-            "the stub in {pane} drew no composer within {STUB_RELEASE_BOUND:?}:\n{drawn}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    await_drawn_within(server, pane, "? for shortcuts", STUB_RELEASE_BOUND);
 }
 
 /// Wait until the pane draws `needle`, bounded.
+#[track_caller]
 pub fn await_drawn(server: &Server, pane: &str, needle: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    await_drawn_within(server, pane, needle, Duration::from_secs(5));
+}
+
+/// Wait until the pane draws `needle`; a pane still short of it at `bound`
+/// fails the row with its last capture.
+#[track_caller]
+fn await_drawn_within(server: &Server, pane: &str, needle: &str, bound: Duration) {
+    let deadline = Instant::now() + bound;
     loop {
         let cap = tmux(&server.socket, &["capture-pane", "-p", "-t", pane]);
-        if String::from_utf8_lossy(&cap.stdout).contains(needle) {
+        let drawn = String::from_utf8_lossy(&cap.stdout);
+        if drawn.contains(needle) {
             return;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "{needle:?} was never drawn"
+            Instant::now() < deadline,
+            "{needle:?} was never drawn in {pane} within {bound:?}:\n{drawn}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
