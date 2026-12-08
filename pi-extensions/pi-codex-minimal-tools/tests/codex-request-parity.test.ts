@@ -16,7 +16,7 @@ import { hostPinsInitialEffort, withoutEffort } from "./helpers/responses.js";
  * held to the expected values alone. */
 
 const MODEL_ID = "gpt-6.2-sol";
-type Transport = "sse" | "websocket";
+type Transport = "sse" | "websocket" | "websocket-cached";
 
 /** The headers of each HTTP request or WebSocket handshake, and each request body or sent frame. */
 interface CapturedSession {
@@ -24,12 +24,12 @@ interface CapturedSession {
 	bodies: Array<Record<string, unknown>>;
 }
 
-function codexJwt(): string {
+function authorizeCodex(fixture: ReturnType<typeof providerWorld>): void {
 	const payload = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_test" } })).toString("base64");
-	return `header.${payload}.signature`;
+	writeFileSync(join(fixture.agent, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: `header.${payload}.signature`, refresh: "refresh", expires: Date.now() + 3_600_000, accountId: "acct_test" } }));
 }
 
-async function sessionRequests(t: TestContext, fixture: ReturnType<typeof providerWorld>, through: "shim" | "pi", transport: Transport): Promise<CapturedSession> {
+async function sessionRequests(t: TestContext, fixture: ReturnType<typeof providerWorld>, through: "shim" | "pi", transport: Transport, shrinkOutputLimit = false): Promise<CapturedSession> {
 	const http: CapturedSession = { headers: [], bodies: [] };
 	globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
 		const raw = init?.body instanceof Uint8Array ? zstdDecompressSync(init.body).toString("utf8") : String(init?.body);
@@ -80,7 +80,13 @@ async function sessionRequests(t: TestContext, fixture: ReturnType<typeof provid
 	await session.setModel(codex);
 	session.setThinkingLevel("low");
 	await session.prompt("hello");
-	session.setThinkingLevel("high");
+	if (shrinkOutputLimit) {
+		// Set the cap explicitly so this check isolates continuation from Pi's cap estimator.
+		await session.setModel({ ...codex, maxTokens: 1024 });
+		session.setThinkingLevel("low");
+	} else {
+		session.setThinkingLevel("high");
+	}
 	await session.prompt("again");
 
 	assert.equal(shimCalls, through === "shim" ? 2 : 0, "the shim served exactly the shim's session");
@@ -111,7 +117,7 @@ for (const transport of ["sse", "websocket"] as const) {
 		// Over WebSocket the shim keeps the session socket for five minutes after a turn; a mocked clock
 		// drops that expiry timer with the case.
 		t.mock.timers.enable({ apis: ["setTimeout"] });
-		writeFileSync(join(fixture.agent, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: codexJwt(), refresh: "refresh", expires: Date.now() + 3_600_000, accountId: "acct_test" } }));
+		authorizeCodex(fixture);
 		const pi = await sessionRequests(t, fixture, "pi", transport);
 		const shim = await sessionRequests(t, fixture, "shim", transport);
 
@@ -140,3 +146,15 @@ for (const transport of ["sse", "websocket"] as const) {
 		assert.deepEqual(comparable(shim), comparable(pi));
 	});
 }
+
+test("a lower output cap does not replay Codex history on WebSocket", async (t) => {
+	const fixture = providerWorld(t);
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	authorizeCodex(fixture);
+	const { bodies: [first, second] } = await sessionRequests(t, fixture, "shim", "websocket-cached", true);
+	const before = first?.max_output_tokens;
+	const after = second?.max_output_tokens;
+	assert.ok(typeof before === "number" && typeof after === "number" && after < before, `the second request lowers the output cap (${before} → ${after})`);
+	assert.equal(second?.previous_response_id, "resp_1");
+	assert.deepEqual((second?.input as InputItem[]).map((item) => item.role), ["user"]);
+});

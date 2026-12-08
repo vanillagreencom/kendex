@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 2.2.1
+
+- Cached Codex WebSocket requests send only new input when the output token limit changes, instead of replaying the whole conversation.
+
 ### 2.2.0
 
 - Codex model turns and `/image-gen` accept an opaque bearer token when `models.json` supplies `providers.openai-codex.headers["chatgpt-account-id"]`. Without that header, both use the account ID from the JWT as before.
