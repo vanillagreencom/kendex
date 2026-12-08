@@ -4043,15 +4043,7 @@ mod tests {
             let pane = pane.to_owned();
             // The server that survives is reaped when the row ends.
             let _standing = if server_ends {
-                // `kill-server` returns before the server's teardown ends, and
-                // a server still running reads `server-unreachable`.
-                let server = private.0.pid;
                 drop(private);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while !matches!(process::identity(server), Reading::Gone) {
-                    assert!(std::time::Instant::now() < deadline, "the server ended");
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
                 None
             } else {
                 private.ask(&["kill-pane", "-t", &pane]);

@@ -193,7 +193,8 @@ class Session:
         self.emitted = False
         self.fleet_path = None
 
-    def run(self, argv, *, input=None, check=True, env=None, timeout=None, encoding=None, track_launch=False, cwd=None):
+    def run(self, argv, *, input=None, check=True, env=None, timeout=None, encoding=None, track_launch=False, cwd=None,
+            timeout_answers=False):
         remaining = self.deadline - time.monotonic() if timeout is None else timeout
         if remaining <= 0:
             if track_launch:
@@ -217,7 +218,10 @@ class Session:
         except subprocess.TimeoutExpired as error:
             # A call past its deadline keeps the stderr it held, such as a
             # runtime wrapper's setup-building line for the build it waited
-            # on; the caller's answer stands.
+            # on; the caller's answer stands. A caller that takes the
+            # timeout as its answer failed nothing, so nothing is noted.
+            if timeout_answers:
+                raise
             held = error.stderr or b""
             print("jarvis-session: operation=" + " ".join(map(str, argv[:3])) + " timeout=" + str(error.timeout),
                   file=sys.stderr)
@@ -246,7 +250,7 @@ class Session:
         result, code, refusal, diagnostic = self.reply(*args, timeout=timeout, track_launch=track_launch)
         return result, code, refusal.get("key"), diagnostic
 
-    def reply(self, *args, timeout=None, track_launch=False):
+    def reply(self, *args, timeout=None, track_launch=False, timeout_answers=False):
         """agent-runtime's reply to ARGS: (result, status, refusal, diagnostic),
         the refusal whole, its key, its fields as pairs and its text, or empty.
 
@@ -259,7 +263,7 @@ class Session:
         reading_status = args[:2] == ("controller", "status")
         try:
             result = self.run([str(AGENT_RUNTIME), *map(str, args)], check=False, env=env, timeout=timeout,
-                              track_launch=track_launch)
+                              track_launch=track_launch, timeout_answers=timeout_answers)
         except (OSError, subprocess.TimeoutExpired) as failure:
             if reading_status:
                 raise failed_read(operation, getattr(failure, "stderr", None), str(failure)) from failure

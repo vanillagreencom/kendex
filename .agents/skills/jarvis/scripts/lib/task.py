@@ -29,6 +29,11 @@ WORKER_PROCESS_STATES = {"starting", "running", "stopped", "failed"}
 WORKER_LAUNCH_STATES = WORKER_PROCESS_STATES | {"preparing", "prepared"}
 WORKER_CANCEL_STATES = WORKER_LAUNCH_STATES | {"stopping", "closing", "absent"}
 FAILED_SCRATCH_SECS = 72 * 60 * 60
+# The rollback's hang backstop: its window close ends on agent-runtime's own
+# reply that the task stopped. One record write under disk load measured up
+# to 1.4 s, and the rollback's inspect and stop each write the record, so a
+# rollback still running at about ten times both is hung, never slow.
+ROLLBACK_SECONDS = 30
 TASK_ERRORS = (Refusal, OSError, ValueError, KeyError, subprocess.TimeoutExpired)
 
 
@@ -365,7 +370,7 @@ class Task(Session):
                               cleanup={"state": "pending"})
                 # Rollback owns a separate cleanup budget. Unknown ownership
                 # keeps scratch.
-                self.deadline = time.monotonic() + 3
+                self.deadline = time.monotonic() + ROLLBACK_SECONDS
                 try:
                     if recorded:
                         self.write(record)
@@ -392,8 +397,9 @@ class Task(Session):
         session file its launch bound: agent-runtime's read, which types
         nothing. An unread answer is no turn, so the launch reads again."""
         try:
-            read, code, _, _ = self.runtime("deliver", "--record", self.launched, "--file", brief_file,
-                                            "--no-paste", "--turns-before", "0", "--bound-secs", "0")
+            read, code, _, _ = self.reply("deliver", "--record", self.launched, "--file", brief_file,
+                                          "--no-paste", "--turns-before", "0", "--bound-secs", "0",
+                                          timeout_answers=True)
         except (Refusal, subprocess.TimeoutExpired):
             return False
         return code == 0 and read["delivery"] == "confirmed"

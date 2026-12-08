@@ -1609,11 +1609,42 @@ pub fn start_private_server(socket: &Path, session: &str, cwd: &Path) -> Result<
     server(Path::new(&socket))
 }
 
-/// End a private server started by `start_private_server`.
+/// The hang backstop on [`kill_server`]'s wait for the server's end: a
+/// server still running this long after it took `kill-server` is hung,
+/// never slow.
+const SERVER_END_BOUND: Duration = Duration::from_secs(30);
+
+/// End a private server started by `start_private_server`, returning once
+/// its process reads gone. The `kill-server` client exits before the
+/// server's teardown ends, and a reader in that gap finds a live pid with no
+/// answering socket. The identity is read before the kill, so a pid reused
+/// after the end never reads as the server.
 pub fn kill_server(server: &Server) -> Result<()> {
     let client = confirm(server)?;
+    let process = crate::process::identity(server.pid);
     tmux(&client, &server.socket, "kill-server", &["kill-server"])?;
-    Ok(())
+    let process = match process {
+        Reading::Live(process) => process,
+        Reading::Gone => return Ok(()),
+        Reading::Unreadable { cause } => return Err(Error::refused(cause, &[])),
+    };
+    let deadline = std::time::Instant::now() + SERVER_END_BOUND;
+    loop {
+        match crate::process::still_runs(&process) {
+            Reading::Gone => return Ok(()),
+            Reading::Unreadable { cause } => return Err(Error::refused(cause, &[])),
+            Reading::Live(_) if std::time::Instant::now() >= deadline => {
+                return Err(Error::refused(
+                    "tmux-server-still-running",
+                    &[
+                        ("server", &format!("{}:{}", process.pid, process.start)),
+                        ("bound", &format!("{SERVER_END_BOUND:?}")),
+                    ],
+                ));
+            }
+            Reading::Live(_) => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 /// A private server on a socket under `dir`, ended on drop whatever the
@@ -2133,18 +2164,6 @@ esac
             Reading::Unreadable { cause: PANE_DEAD }
         );
         kill_server(&server).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let reading = super::server(&server.socket);
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the tmux server never exited: {reading:?}"
-            );
-            if reading.is_err_and(|error| server_absent(&error)) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
         assert_eq!(
             pane_fields(&server, "%0"),
             Reading::Unreadable {

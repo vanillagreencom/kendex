@@ -2322,19 +2322,45 @@ pub fn await_named(server: &Server, pane: &str, name: &str) -> Identity {
     }
 }
 
+/// The hang backstop on [`release_stub`]: a released `stub-late` harness
+/// polls for its release every 0.1 s and draws at once, so one still short
+/// of its composer this long is hung, never slow. It stays at half the
+/// stub's own 120 s unreleased wait, so a draw inside it is the release's.
+const STUB_RELEASE_BOUND: Duration = Duration::from_secs(60);
+
+/// Release the `stub-late` harness in `pane`, run in `checkout`: write its
+/// `.stub-composer` and return once the pane draws the composer's
+/// `? for shortcuts` line, the stub's own report that it stands at its
+/// composer. A pane still short of the line at [`STUB_RELEASE_BOUND`] fails
+/// the row with its last capture. A failure names the caller's line.
+#[track_caller]
+pub fn release_stub(server: &Server, pane: &str, checkout: &Path) {
+    std::fs::write(checkout.join(".stub-composer"), "").expect("the stub's release");
+    await_drawn_within(server, pane, "? for shortcuts", STUB_RELEASE_BOUND);
+}
+
 /// Wait until the pane draws `needle`, bounded.
+#[track_caller]
 pub fn await_drawn(server: &Server, pane: &str, needle: &str) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    await_drawn_within(server, pane, needle, Duration::from_secs(5));
+}
+
+/// Wait until the pane draws `needle`; a pane still short of it at `bound`
+/// fails the row with its last capture.
+#[track_caller]
+fn await_drawn_within(server: &Server, pane: &str, needle: &str, bound: Duration) {
+    let deadline = Instant::now() + bound;
     loop {
         let cap = tmux(&server.socket, &["capture-pane", "-p", "-t", pane]);
-        if String::from_utf8_lossy(&cap.stdout).contains(needle) {
+        let drawn = String::from_utf8_lossy(&cap.stdout);
+        if drawn.contains(needle) {
             return;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "{needle:?} was never drawn"
+            Instant::now() < deadline,
+            "{needle:?} was never drawn in {pane} within {bound:?}:\n{drawn}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

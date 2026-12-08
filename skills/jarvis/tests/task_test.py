@@ -697,8 +697,8 @@ sys.exit(answer.returncode)
         # The startup bound ends at the first reading agent-runtime takes once
         # the screen native has drawn its fixture, so a pane that never draws
         # a ready prompt answers then rather than at CALL_SECONDS. The bound
-        # cuts once, so rollback's close keeps its own 3-second budget, and
-        # a stop held past 0.5 s still closes the window inside it.
+        # cuts once, so rollback's close keeps its own budget, and a stop
+        # held past 0.5 s still closes the window inside it.
         code = """
 import sys,time
 from pathlib import Path
@@ -1433,8 +1433,8 @@ sys.exit(task.main())
                  'if False and not shutil.which(chosen["harness"], path=self.env["PATH"]):'),
                 ('if self.ended(seen) or (state == "exited" and seen.get("harness_process")):', 'if False:')),
              "test_native_start_failure_is_recoverable"),
-            ("rollback", "task.py", (("self.deadline = time.monotonic() + 3",
-                "self.deadline = time.monotonic() + 3 if False else self.deadline"),),
+            ("rollback", "task.py", (("self.deadline = time.monotonic() + ROLLBACK_SECONDS",
+                "self.deadline = time.monotonic() + ROLLBACK_SECONDS if False else self.deadline"),),
              "test_expired_launch_retains_rollback_ownership"),
             ("ready-wait", "task.py", (('if state in ("idle", "working") or (state == "unjudged" and self.briefed(brief_file)):',
                 "if True:"),), "test_setup_screen_refuses"),

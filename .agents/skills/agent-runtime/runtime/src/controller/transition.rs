@@ -1795,14 +1795,6 @@ mod tests {
         let departed = crate::host::Private::start(dir.path());
         let gone = TmuxEndpoint::from(&departed.0);
         drop(departed);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !matches!(
-            crate::process::identity(u32::try_from(gone.pid).unwrap()),
-            crate::reading::Reading::Gone
-        ) {
-            assert!(std::time::Instant::now() < deadline, "the server ended");
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
         let replacement = crate::host::Private::start(dir.path());
         assert_eq!(replacement.0.socket, gone.socket);
         let herdr = json!({
