@@ -2719,16 +2719,19 @@ exec sleep 60
         second.display()
     );
     standalone_wait(
-        "the same kept terminal uses the new entry without first-start",
+        "the same kept terminal reports a new pid and uses the new entry without first-start",
         || {
+            let recovered = detail();
+            recovered["pid"].as_u64()?;
+            if recovered["pid"] == original["original"]["pid"]
+                || recovered["argv"] != json!([second])
+            {
+                return None;
+            }
             (std::fs::read_to_string(other_home.join("guard-calls")).ok()? == expected)
-                .then_some(())
+                .then_some(recovered)
         },
     );
-    let recovered = detail();
-    assert_eq!(recovered["argv"], json!([second]));
-    assert!(recovered["pid"].is_number());
-    assert_ne!(recovered["pid"], original["original"]["pid"]);
     assert_eq!(
         std::fs::read_to_string(root.join("guard-calls")).unwrap(),
         format!("{}|1|--first-start\n", first.display()),
