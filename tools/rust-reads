@@ -30,9 +30,9 @@
 #            walk follows out-of-line modules and literal path attributes.
 #            Literal reads in shared files use the compiling target's
 #            package. A shared root constructor alone is not a file read.
-#            It resolves checkout_root(), literal path joins and a
-#            literal ls-files pathspec on a checkout binding. An
-#            unresolved checkout root emits "." for its executable.
+#            It resolves checkout_root(), literal path joins and known
+#            scoped file-list and catalog readers. An unresolved checkout
+#            root emits "." for its executable.
 #   target-catalog  the manifest of a checkout used as a catalog source by
 #                   a test target. The selector derives its layout inputs.
 #   target-root    the metadata roster, in target row format, for job setup.
@@ -282,7 +282,7 @@ if rows=$(
     for (i = 1; i <= n; i++) emit("manifest", paths[i])
     return 1
   }
-  function scan(file, text,   dir, rest, lit, chain, owner, path, catalog, before, concat) {
+  function scan(file, text,   dir, rest, lit, chain, owner, path, catalog, before, concat, checkout_call) {
     dir = file
     sub(/\/[^\/]*$/, "", dir)
     owner = manifest_dir(file)
@@ -318,9 +318,10 @@ if rows=$(
         text ~ /test_util::source_path\(&catalog\)/)
       lit = substr(rest, RSTART, RLENGTH)
       rest = substr(rest, RSTART + RLENGTH)
-      chain = lit == "checkout_root()" ? "../.." : ""
-      if (chain != "" && target == "") continue
-      concat = lit != "checkout_root()" && before ~ /(^|[^[:alnum:]_])concat![ \t\n]*[([{][ \t\n]*$/
+      checkout_call = lit == "checkout_root()"
+      chain = checkout_call ? "../.." : ""
+      if (checkout_call && target == "") continue
+      concat = !checkout_call && before ~ /(^|[^[:alnum:]_])concat![ \t\n]*[([{][ \t\n]*$/
       if (concat) {
         while (match(rest, /^[ \t\n]*,[ \t\n]*"[^"]*"/)) {
           chain = chain unquote(substr(rest, RSTART, RLENGTH))
@@ -345,7 +346,8 @@ if rows=$(
         rest = substr(rest, RLENGTH + 1)
       }
       path = resolve(target == "" ? owner : target_manifest, chain)
-      if (target != "" && path == "." && !catalog && checkout_pathspecs(before, rest)) continue
+      if (target != "" && path == "." && !catalog &&
+          checkout_pathspecs(before, rest)) continue
       if (catalog && path == ".") emit("catalog", "kendex.toml", owner)
       else if (owner != "" || path != ".") emit("manifest", path, owner)
       # An argument the chain could not read may lead anywhere from there.

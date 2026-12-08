@@ -284,6 +284,17 @@ target_rows="$("$READS" --cli-smoke --ci-targets "$ROOT" | tr '\t' ':')" || exit
 grep -qxF 'package-include:docs/authoring/README.md:kendex-app' <<<"$target_rows" &&
   ok "the embedded guide names its owning app package" || bad "the embedded guide names its owning app package"
 
+integration_reads="$(grep -E '^target:.*:kendex-(cli|core):test:integration$' <<<"$target_rows")" || exit 1
+if grep -qxF 'target:skills/orch:kendex-core:test:integration' <<<"$integration_reads" &&
+   grep -qxF 'target:.gitignore:kendex-cli:test:integration' <<<"$integration_reads" &&
+   grep -qxF 'target:.gitignore:kendex-core:test:integration' <<<"$integration_reads" &&
+   ! grep -Eq '^target:\.:' <<<"$integration_reads"; then
+  ok "tracked skill readers keep their scoped inputs without reading the whole checkout"
+else
+  bad "tracked skill readers keep their scoped inputs without reading the whole checkout" \
+    "$(grep -E '^target:(\.|\.gitignore|skills/orch):' <<<"$integration_reads")"
+fi
+
 # Cargo can enumerate an explicitly declared target after its source goes
 # away. The reader must refuse with the missing source and its target.
 seed_world crates/demo/src/lib.rs 'fn sample() {}'
