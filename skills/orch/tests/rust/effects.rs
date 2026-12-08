@@ -11569,13 +11569,28 @@ fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
     assert!(world.calls().is_empty());
 }
 
+/// A hosted launch on a provider whose harness runs in a window here
+/// (`pane=local`) runs the provider's verbs, opens and records that window
+/// on the fleet's tmux server, and confirms the harness the line started,
+/// under either launch host. Defect: under `hc` the window's fleet server
+/// left unresolved, so the launch panics before its create.
 #[test]
 fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
+    for launch_host in ["tmux", "hc"] {
+        hosted_launch_over_ssh(launch_host);
+    }
+}
+
+fn hosted_launch_over_ssh(launch_host: &str) {
     use agent_runtime::effects::{JobHandle, SidecarRead, job};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let world = HostedLaunch::ssh(&server, dir.path());
+    let mut world = HostedLaunch::ssh(&server, dir.path());
+    world
+        .runner
+        .env
+        .push(("AGENT_RUNTIME_HOST".to_owned(), launch_host.to_owned()));
     let clone = world.clone().display().to_string();
     let panes_before = server.panes().len();
     let (child, fifo, provider_pid) = world.hold_create();
@@ -11611,15 +11626,23 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
     let out = child.wait_with_output().unwrap();
     assert!(
         confined,
-        "the provider did not run in its recorded job: {handle:?}"
+        "{launch_host}: the provider did not run in its recorded job: {handle:?}"
     );
     assert_eq!(fleet["intents"][0]["handed_from"]["pid"], caller_pid);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{launch_host}: {}",
+        stderr(&out)
+    );
     assert_eq!(reply(&out)["result"]["settled"]["outcome"], "confirmed");
     let report = effect_report(&out);
-    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["outcome"], "confirmed",
+        "{launch_host}: {report}"
+    );
     let lane = &report["lane"];
-    assert_eq!(lane["status"], "running", "{lane}");
+    assert_eq!(lane["status"], "running", "{launch_host}: {lane}");
     assert_eq!(lane["host"], world.provider());
     assert_eq!(lane["kind"], "ssh");
     assert_eq!(
@@ -11632,11 +11655,16 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
         world.runner.state_dir().display().to_string(),
         "the checkout the launch ran from stays beside the host's root"
     );
-    assert_eq!(lane["window"], "fleet:KEN-2134");
+    assert_eq!(lane["window"], "fleet:KEN-2134", "{launch_host}");
+    assert!(lane["launch"]["pane"].is_string(), "{launch_host}: {lane}");
     assert_eq!(lane["session_id"], Value::Null);
     assert_eq!(lane["session_rows_at_launch"], 0);
     assert_eq!(report["intent"]["observation"]["note"], "session-hosted");
-    assert_eq!(server.panes().len(), panes_before + 1, "one window opened");
+    assert_eq!(
+        server.panes().len(),
+        panes_before + 1,
+        "{launch_host}: one window opened"
+    );
     let account = world.runner.state_dir().display().to_string();
     let host = world.host();
     assert_eq!(
@@ -12623,17 +12651,37 @@ fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyp
     );
 }
 
-/// The fleet's merge consent reaches a lane through its launch on either
-/// host, never through a terminal session's environment: under the `hc`
-/// launch host, an overseer whose settings file sets `ORCH_MERGE_AUTONOMY`
-/// to `ask` launches a lane whose harness runs with `ask`; one whose
-/// settings set none launches a lane whose harness carries no value, so
-/// the lane's own settings read stands.
+/// The fleet's merge consent: under the `hc` launch host a lane's harness
+/// runs with the stricter of the overseer's setting and its tmux session's
+/// value, an `ask` from either winning. An overseer whose settings file
+/// sets `ask` launches a lane that runs with `ask`; one that sets none
+/// carries no value, so the lane's own settings read stands; and one that
+/// sets `auto` never writes it over the `ask` the fleet session holds.
+/// Defect: the overseer's `auto` written over the session's `ask`, which
+/// lets the lane merge without the authorization the session asked for.
 #[test]
 fn a_lane_launched_under_hc_carries_the_overseers_merge_consent() {
-    for consent in [Some("ask"), None] {
+    let cases: [(Option<&str>, Option<&str>, &[&str]); 3] = [
+        (Some("ask"), None, &["ask"]),
+        (None, None, &[]),
+        (Some("auto"), Some("ask"), &["ask"]),
+    ];
+    for (consent, session, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
+        if let Some(value) = session {
+            let out = tmux(
+                &server.socket,
+                &[
+                    "set-environment",
+                    "-t",
+                    "fleet",
+                    "ORCH_MERGE_AUTONOMY",
+                    value,
+                ],
+            );
+            assert!(out.status.success(), "{out:?}");
+        }
         let runner = Runner::new(&server, "stub-confirm");
         runner.init_fleet();
         if let Some(consent) = consent {
@@ -12661,7 +12709,7 @@ fn a_lane_launched_under_hc_carries_the_overseers_merge_consent() {
         let report = effect_report(&out);
         assert_eq!(
             report["intent"]["outcome"], "confirmed",
-            "{consent:?}: {report}"
+            "{consent:?} {session:?}: {report}"
         );
         let pid = report["lane"]["launch"]["pid"].as_u64().unwrap();
         let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
@@ -12670,11 +12718,7 @@ fn a_lane_launched_under_hc_carries_the_overseers_merge_consent() {
             .filter_map(|entry| entry.strip_prefix(b"ORCH_MERGE_AUTONOMY="))
             .map(|value| String::from_utf8_lossy(value).into_owned())
             .collect();
-        assert_eq!(
-            carried,
-            consent.map(str::to_owned).into_iter().collect::<Vec<_>>(),
-            "{consent:?}"
-        );
+        assert_eq!(carried, expected, "{consent:?} {session:?}");
     }
 }
 

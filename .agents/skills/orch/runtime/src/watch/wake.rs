@@ -108,7 +108,8 @@ use crate::error::{Error, Result, WatchError};
 use crate::mailbox::{DATA_RULE, Mailbox};
 pub use crate::ops::wake::OVERSEER_TARGET;
 use crate::ops::wake::{
-    HerdrWake, OUTCOME_LOST, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord, WakeTarget,
+    HerdrWake, OUTCOME_LOST, ProviderWake, ROWS_CURSOR_UNREAD, WakeMark, WakeOutcome, WakeRecord,
+    WakeTarget,
 };
 use crate::schedule::Duty;
 use crate::settings::Settings;
@@ -435,7 +436,9 @@ impl Target {
     fn stands_for(&self, mark: &WakeMark, unread: &str) -> bool {
         match &self.key {
             WakeTarget::Tmux { pane, server, .. } => mark.stands_for(unread, pane, *server),
-            WakeTarget::Herdr { .. } => mark.unread == unread && self.key == mark.target,
+            WakeTarget::Herdr { .. } | WakeTarget::Provider { .. } => {
+                mark.unread == unread && self.key == mark.target
+            }
         }
     }
 
@@ -453,6 +456,7 @@ impl Target {
         match &self.key {
             WakeTarget::Tmux { pane, .. } => ("pane", pane),
             WakeTarget::Herdr { herdr } => ("terminal", herdr.binding.terminal.address.as_str()),
+            WakeTarget::Provider { provider } => ("lane", provider.item.as_str()),
         }
     }
 
@@ -488,9 +492,9 @@ enum Route {
     /// `host` (`deliver --transport`).
     Transport { host: String, lane: Box<Lane> },
     /// Sent through `host`'s own `send`, the provider holding the harness's
-    /// session; the pane here is a viewer's window, the mark's key alone,
-    /// and nothing is typed into it. `lane` is the record the watch's judge
-    /// reads the harness by.
+    /// session, keyed by the lane's host, item and launch attempt: a pane
+    /// here, where one stands, is a viewer's window, and nothing is typed
+    /// into it. `lane` is the record the watch's judge reads the harness by.
     Send { host: String, lane: Box<Lane> },
 }
 
@@ -523,33 +527,55 @@ fn lane_target(lane: &Lane, socket: &LaneReach) -> Option<Target> {
 /// A hosted lane as a target: a running lane whose host's line reads
 /// `launch=ssh`, and either `pane=local` with `status=verb`, its window here
 /// holding the ssh client its harness runs under on the host, or
-/// `pane=verb`, the provider holding the harness's session and its window
-/// here a viewer's. It names no identity, home or session: the pane's
+/// `pane=verb`, the provider holding the harness's session, which needs no
+/// window here. It names no identity, home or session: the pane's
 /// foreground is the client or a viewer, and the session's file is on the
 /// host.
 fn hosted_target(lane: &Lane, caps: Capabilities, socket: &LaneReach) -> Option<Target> {
+    if caps.launch != Some(Launch::Ssh) {
+        return None;
+    }
     let host = hosted::host_of(lane).to_owned();
-    let route = match caps.pane {
-        PaneKind::Local if caps.status == Status::Verb => Route::Transport {
-            host,
-            lane: Box::new(lane.clone()),
+    let target = match caps.pane {
+        PaneKind::Local if caps.status == Status::Verb => Target {
+            route: Route::Transport {
+                host,
+                lane: Box::new(lane.clone()),
+            },
+            ..window_target(lane, socket)?
         },
         PaneKind::Local => return None,
-        PaneKind::Verb => Route::Send {
-            host,
-            lane: Box::new(lane.clone()),
+        PaneKind::Verb => Target {
+            route: Route::Send {
+                host,
+                lane: Box::new(lane.clone()),
+            },
+            ..running_target(
+                lane,
+                WakeTarget::Provider {
+                    provider: provider_wake(lane),
+                },
+                socket,
+            )?
         },
     };
-    let target = window_target(lane, socket).filter(|_| caps.launch == Some(Launch::Ssh))?;
     Some(Target {
         identity: None,
         home: None,
         session_id: None,
-        route,
         prompt_rows: (caps.files == Files::Verb && target.harness != Harness::Pi)
             .then_some(Ok(caps)),
         ..target
     })
+}
+
+/// A provider-held lane's key as its record stands.
+fn provider_wake(lane: &Lane) -> ProviderWake {
+    ProviderWake {
+        host: hosted::host_of(lane).to_owned(),
+        item: lane.item.clone(),
+        attempt: lane.launch_attempt().map(str::to_owned),
+    }
 }
 
 /// A lane as the wake's target: its window here, else a hosted lane's under
@@ -625,16 +651,26 @@ fn host_line(
         .copied()
 }
 
-/// Whether `lane`'s standing mark is the one for `unread` on its recorded
-/// window.
+/// Whether `lane`'s standing mark is the one for `unread` on the key its
+/// record names: a provider-held lane's host, item and attempt, else its
+/// recorded window.
 fn marked(record: &WakeRecord, lane: &Lane, unread: &str) -> bool {
-    let Some(launch) = lane.launch.as_ref() else {
+    let Some(mark) = record.get(&lane.item) else {
         return false;
     };
-    matches!(
-        (record.get(&lane.item), launch.pane.as_deref(), launch.server),
-        (Some(mark), Some(pane), Some(server)) if mark.stands_for(unread, pane, server)
-    )
+    match &mark.target {
+        WakeTarget::Provider { provider } => {
+            mark.unread == unread && *provider == provider_wake(lane)
+        }
+        WakeTarget::Tmux { .. } | WakeTarget::Herdr { .. } => {
+            lane.launch.as_ref().is_some_and(|launch| {
+                matches!(
+                    (launch.pane.as_deref(), launch.server),
+                    (Some(pane), Some(server)) if mark.stands_for(unread, pane, server)
+                )
+            })
+        }
+    }
 }
 
 fn hosted_open(mark: &WakeMark) -> bool {
@@ -734,15 +770,34 @@ fn hosted_rows_refused(cause: &str) -> bool {
 /// on the server `socket` names; a launch with no recorded server start
 /// takes the start the socket was resolved with.
 fn window_target(lane: &Lane, socket: &LaneReach) -> Option<Target> {
-    if lane.status != LaneStatus::Running {
-        return None;
-    }
-    let harness = Harness::parse(lane.harness.as_deref()?)?;
     let launch = lane.launch.as_ref()?;
     let identity = match (launch.pid, &launch.start) {
         (Some(pid), Some(start)) => Some((pid, start.clone())),
         (None, _) | (Some(_), None) => None,
     };
+    let key = WakeTarget::Tmux {
+        pane: launch.pane.clone()?,
+        server: launch.server?,
+        server_start: launch
+            .server_start
+            .or(socket.as_ref().ok().and_then(|socket| socket.start)),
+    };
+    Some(Target {
+        identity,
+        ..running_target(lane, key, socket)?
+    })
+}
+
+/// A running lane as a target under `key`, with its recorded harness, its
+/// session under the account home, else the harness's default home (as
+/// `effects::launch` reads them), and its directory; Pi uses its recorded
+/// launch home because its account can be a provider seat. A lane that is
+/// not running, or names no harness or directory, is no target.
+fn running_target(lane: &Lane, key: WakeTarget, socket: &LaneReach) -> Option<Target> {
+    if lane.status != LaneStatus::Running {
+        return None;
+    }
+    let harness = Harness::parse(lane.harness.as_deref()?)?;
     let home = match harness {
         Harness::Pi => lane.home.as_deref().map(PathBuf::from),
         Harness::Claude | Harness::Codex | Harness::Copilot => {
@@ -752,20 +807,14 @@ fn window_target(lane: &Lane, socket: &LaneReach) -> Option<Target> {
     Some(Target {
         name: lane.item.clone(),
         harness,
-        key: WakeTarget::Tmux {
-            pane: launch.pane.clone()?,
-            server: launch.server?,
-            server_start: launch
-                .server_start
-                .or(socket.as_ref().ok().and_then(|socket| socket.start)),
-        },
+        key,
         socket: Some(
             socket
                 .as_ref()
                 .map(|socket| socket.path.clone())
                 .map_err(|cause| *cause),
         ),
-        identity,
+        identity: None,
         home,
         cwd: PathBuf::from(lane.mail_root.as_deref()?),
         session_id: lane.session_id.clone(),
@@ -1214,15 +1263,21 @@ impl Wake {
                 continue;
             };
             let socket = lane_socket(lane);
-            if !lane.launch.as_ref().is_some_and(|launch| {
-                mark.target.tmux(
-                    launch.pane.as_deref(),
-                    launch.server,
-                    launch
-                        .server_start
-                        .or(socket.as_ref().ok().and_then(|socket| socket.start)),
-                )
-            }) {
+            let names_lane = match &mark.target {
+                WakeTarget::Provider { provider } => *provider == provider_wake(lane),
+                WakeTarget::Tmux { .. } | WakeTarget::Herdr { .. } => {
+                    lane.launch.as_ref().is_some_and(|launch| {
+                        mark.target.tmux(
+                            launch.pane.as_deref(),
+                            launch.server,
+                            launch
+                                .server_start
+                                .or(socket.as_ref().ok().and_then(|socket| socket.start)),
+                        )
+                    })
+                }
+            };
+            if !names_lane {
                 if RetiredReceipt::from_key(&key).is_some() {
                     self.write(&mut record, &key, None)?;
                 }
@@ -2514,6 +2569,15 @@ impl Wake {
                 server,
                 server_start,
             } => (pane, server, server_start),
+            // Its line goes through the provider's `send` ([`Wake::paste`]),
+            // and its receipt through the provider's rows.
+            WakeTarget::Provider { .. } => {
+                return Err(agent_runtime::Error::refused(
+                    "wake-provider-deliver",
+                    &[("item", &target.name)],
+                )
+                .into());
+            }
         };
         let mut args = vec![
             "deliver".to_owned(),

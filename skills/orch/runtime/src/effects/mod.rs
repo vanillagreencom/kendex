@@ -396,11 +396,26 @@ fn controller_reach(
 /// duties still check each target's exact recorded server.
 pub fn watch_reach(path: &Path, settings: &Settings) -> Result<agent_runtime::effects::Reach> {
     let recorded = recorded_controller_reach(path)?;
-    let host = match recorded.current_host() {
-        Some(host) => host,
-        None => settings.engine.launch_host.get()?,
-    };
+    let host = reached_host(&recorded, settings)?;
     watch_controller_reach(settings, &recorded, host)
+}
+
+/// The host the watch over the fleet record at `path` reaches its
+/// controller on, as [`watch_reach`] resolves it.
+pub(crate) fn watch_host(path: &Path, settings: &Settings) -> Result<LaunchHost> {
+    reached_host(&recorded_controller_reach(path)?, settings)
+}
+
+/// The recorded controller's host, else the launch preference where the
+/// record names none.
+fn reached_host(
+    recorded: &agent_runtime::effects::ControllerReach,
+    settings: &Settings,
+) -> Result<LaunchHost> {
+    match recorded.current_host() {
+        Some(host) => Ok(host),
+        None => Ok(settings.engine.launch_host.get()?),
+    }
 }
 
 fn watch_controller_reach(

@@ -234,7 +234,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - It asks `capabilities`; on a relaunch, `start` for a parked lane, and for any other one on a `park=verb` host `list`, then `start` where the list names the item's sandbox; then `create`, and `wait` after an accepted create.
   - An `admission=verb` host must admit the proof from that launch's create or wait before the window types the launch line or the detached launch runs the prefix. A refused or unread admission starts no harness.
   - It asks `cat` and `put` for the host files of § Launch on a provider and § Launch record.
-  - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`.
+  - On a `pane=verb` host it asks `status`, `capture`, `viewer-prefix` and, after a failure, `stop`. Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) it asks no `viewer-prefix`.
 - The watch observes lanes in flight. Reconciliation of a held Done close also reads `list` to check provider presence.
   - Each pass reads each host's `capabilities` once and makes one `read-many` per host for the hosted lanes' mailbox files under `<lane root>/tmp/lane-mail/<item>/`.
   - Its lane duty asks `cat`, `touch`, `status` on a `status=verb` host and `capture` on a `pane=verb` host.
@@ -324,6 +324,8 @@ Where the command runs:
   1. The launch then confirms the harness through `status` and `capture`.
   2. It asks `viewer-prefix`.
   3. It opens the lane's window with its option `@lane-viewer-command` set to the viewer line.
+
+  Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) the launch stops after step 1: it asks no `viewer-prefix`, opens no window, and records the lane as a viewer (`viewer: true`) with no window or pane.
 
   Any failure from the exec onward asks `stop`.
 

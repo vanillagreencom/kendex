@@ -217,13 +217,14 @@ Before the first launch, set the fleet's merge autonomy.
 
 `ORCH_MERGE_AUTONOMY=ask` ([settings.md § Talking to you](../references/settings.md#talking-to-you)) makes each merge need the user's authorization. It authorizes merges, not validation.
 
-- Set it where the overseer's settings read it ([settings.md § Where a setting is set](../references/settings.md#where-a-setting-is-set)): the private env file for a choice on this machine alone, or the overseer's launch environment.
-- The runtime carries the overseer's value into every lane's launch, on either launch host. A tmux session's environment reaches no lane under the `hc` launch host.
+- Set it where the overseer's settings read it ([settings.md § Where a setting is set](../references/settings.md#where-a-setting-is-set)): the private env file for a choice on this machine alone, or the overseer's launch environment. The private env file is `.env.local`, unless `KENDEX_ENV_FILE` names another file.
+- The runtime carries an `ask` from the overseer's settings into every lane's launch, on either launch host. It never carries `auto`, so an `ask` a lane reads elsewhere stands.
+- A lane whose provider owns its session runs in no tmux session, so no tmux session's environment reaches it.
 - On surface 2, pass it in the launcher's environment.
 - The lane's merge question then reaches the overseer as `lane-question` ([oversee-events.md § Held merges](../references/oversee-events.md#held-merges)).
 
 ```bash
-printf 'ORCH_MERGE_AUTONOMY=ask\n' >> .env.local
+printf 'ORCH_MERGE_AUTONOMY=ask\n' >> "${KENDEX_ENV_FILE:-.env.local}"
 ```
 
 Launch each item through [lane-launch.md](../references/lane-launch.md), in this order:

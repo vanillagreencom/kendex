@@ -474,20 +474,66 @@ pub const OVERSEER_DIR: &str = "tmp/lane-mail/overseer";
 /// the name holds no character a shell or a glob reads.
 pub fn session_file(dir: &Path, server: u32, pane: &str) -> PathBuf {
     let pane = pane.strip_prefix('%').unwrap_or(pane);
-    dir.join(format!("session-{server}-{pane}.jsonl"))
+    dir.join(format!("{SESSION_PREFIX}{server}-{pane}{SESSION_SUFFIX}"))
+}
+
+const SESSION_PREFIX: &str = "session-";
+const SESSION_SUFFIX: &str = ".jsonl";
+const HERDR_PREFIX: &str = "hc-";
+const MANAGED_HERDR_PREFIX: &str = "hc-managed-";
+
+/// Which writer named a session rows file, read back from its file name by
+/// the same parts the writers above build it from, so a reader that acts
+/// on a name cannot fall behind a change to them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionFileName {
+    /// [`session_file`]'s: the tmux server's pid and the pane id without
+    /// its `%`.
+    Tmux { server: u32, pane: String },
+    /// [`herdr_session_file`]'s or [`managed_herdr_session_file`]'s: a
+    /// digest no read inverts to its terminal.
+    Engine,
+}
+
+/// The writer that names `name` a session rows file, or none for any
+/// other file name.
+pub fn session_file_name(name: &str) -> Option<SessionFileName> {
+    let stem = name
+        .strip_prefix(SESSION_PREFIX)?
+        .strip_suffix(SESSION_SUFFIX)?;
+    if let Some(digest) = stem.strip_prefix(HERDR_PREFIX) {
+        let digest = stem.strip_prefix(MANAGED_HERDR_PREFIX).unwrap_or(digest);
+        let hex = digest.len() == 2 * <Sha256 as Digest>::output_size()
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        return hex.then_some(SessionFileName::Engine);
+    }
+    let (server, pane) = stem.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(server) || !digits(pane) {
+        return None;
+    }
+    Some(SessionFileName::Tmux {
+        server: server.parse().ok()?,
+        pane: pane.to_owned(),
+    })
 }
 
 /// A retained Herdr address can acquire a replacement program. The exact
 /// terminal and both process identities key a start row to its writer.
 pub fn herdr_session_file(dir: &Path, binding: &crate::host::HerdrController) -> PathBuf {
-    dir.join(format!("session-{}.jsonl", herdr_controller_key(binding)))
+    dir.join(format!(
+        "{SESSION_PREFIX}{}{SESSION_SUFFIX}",
+        herdr_controller_key(binding)
+    ))
 }
 
 /// Keys controller hook readings to the same proven identity as its session rows.
 pub fn herdr_controller_key(binding: &crate::host::HerdrController) -> String {
     let bytes =
         serde_json::to_vec(binding).expect("the terminal identity contains only strings and pids");
-    herdr_key("hc-", &bytes)
+    herdr_key(HERDR_PREFIX, &bytes)
 }
 
 /// A managed harness can write rows without reaching the core. Its
@@ -499,8 +545,8 @@ pub fn managed_herdr_session_file(dir: &Path, address: &str) -> crate::Result<Pa
         .filter(|(core, _)| !core.is_empty())
         .ok_or_else(|| crate::Error::refused("hc-address-invalid", &[]))?;
     crate::host::HerdrAddress::try_from(local.to_owned())?;
-    let key = herdr_key("hc-managed-", address.as_bytes());
-    Ok(dir.join(format!("session-{key}.jsonl")))
+    let key = herdr_key(MANAGED_HERDR_PREFIX, address.as_bytes());
+    Ok(dir.join(format!("{SESSION_PREFIX}{key}{SESSION_SUFFIX}")))
 }
 
 fn herdr_key(prefix: &str, bytes: &[u8]) -> String {
@@ -1440,6 +1486,54 @@ mod tests {
             .lines()
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Each writer's file name reads back as that writer's, a tmux one with
+    /// its server and pane; a name no writer builds reads as none, so a
+    /// reader that removes by name never takes another file. Defect: an
+    /// engine name read as nothing, which leaves it forever, or a mailbox
+    /// file, a short or upper-case digest, or a pane with its `%` read as
+    /// a session's.
+    #[test]
+    fn a_session_file_name_reads_back_as_the_writer_that_built_it() {
+        let dir = Path::new("/overseer");
+        let binding: crate::host::HerdrController = serde_json::from_value(serde_json::json!({
+            "terminal": {"core": {"id": "fixture-core"}, "address": "t1"},
+            "original": {"pid": 302, "start": "ticks:4"},
+            "foreground": {"pid": 303, "start": "ticks:5"},
+        }))
+        .unwrap();
+        let name = |path: PathBuf| path.file_name().unwrap().to_str().unwrap().to_owned();
+        let digest = "0123456789abcdef".repeat(4);
+        let cases = [
+            (
+                name(session_file(dir, 4242, "%7")),
+                Some(SessionFileName::Tmux {
+                    server: 4242,
+                    pane: "7".to_owned(),
+                }),
+            ),
+            (
+                name(herdr_session_file(dir, &binding)),
+                Some(SessionFileName::Engine),
+            ),
+            (
+                name(managed_herdr_session_file(dir, "fixture-core/t1").unwrap()),
+                Some(SessionFileName::Engine),
+            ),
+            ("to-overseer.jsonl".to_owned(), None),
+            ("session-4242-%7.jsonl".to_owned(), None),
+            ("session-4242-7.jsonl.tmp".to_owned(), None),
+            ("session-4242.jsonl".to_owned(), None),
+            (format!("session-hc-{}.jsonl", &digest[1..]), None),
+            (format!("session-hc-{}.jsonl", digest.to_uppercase()), None),
+            (format!("session-hc-other-{digest}.jsonl"), None),
+            ("session-.jsonl".to_owned(), None),
+            (String::new(), None),
+        ];
+        for (file, expected) in cases {
+            assert_eq!(session_file_name(&file), expected, "{file}");
+        }
     }
 
     /// The start row a session's rows file names is the last `SessionStart`

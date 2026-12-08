@@ -3,7 +3,7 @@
 //! with unread mail, confirms by a new user turn in that session's own
 //! bound file or a hosted lane's prompt row, else reports the harness's
 //! capability limit. Before it
-//! types, it records one mark, pane key and unread state, in the watch's own
+//! types, it records one mark, target key and unread state, in the watch's own
 //! record, and reads that record at the start of each pass, so a crash
 //! between the mark and the paste never repeats a nudge for the same unread
 //! state; a later unread state is a new wake. A mark such a crash left with
@@ -73,8 +73,8 @@ pub enum WakeOutcome {
     Limit { harness: String, cause: String },
 }
 
-/// The mark a wake writes before it types: the pane it types into by its
-/// exact key on its server, the unread state the wake is for
+/// The mark a wake writes before it types: the target it types into or
+/// sends to by its exact key ([`WakeTarget`]), the unread state the wake is for
 /// (the mail duty's row value), the bound file's cursor and the normalized
 /// sent text's digest, the epoch second of the mark, the
 /// outcome once known (none only between the mark's write and the send's
@@ -104,12 +104,18 @@ pub struct WakeMark {
 }
 
 /// The receipt owns one terminal, with the original tmux fields kept
-/// flat for historical marks.
+/// flat for historical marks. Each variant's own member (`herdr`,
+/// `provider`, or `pane` with `server`) tells the forms apart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum WakeTarget {
     Herdr {
         herdr: HerdrWake,
+    },
+    /// A lane whose provider holds its harness's session and takes its
+    /// line through its own `send`: no pane here need exist for it.
+    Provider {
+        provider: ProviderWake,
     },
     Tmux {
         pane: String,
@@ -117,6 +123,18 @@ pub enum WakeTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server_start: Option<u64>,
     },
+}
+
+/// A provider-held lane as its record names it: the provider's host, the
+/// item, and the launch attempt the record holds (`launch_attempt`), so a
+/// mark for an earlier launch stands for no relaunch. A record written
+/// before launch attempts names none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderWake {
+    pub host: String,
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +217,56 @@ mod tests {
             outcome,
             owner: None,
             resume: None,
+        }
+    }
+
+    /// A mark as each earlier form wrote it reads back as the terminal it
+    /// named, and a provider-held lane's mark round-trips as its host, item
+    /// and attempt, none where the record named none. Defect: a historical
+    /// pane mark read as a provider's, or a provider's as a pane's, which
+    /// leaves the repeat typing the same unread state again.
+    #[test]
+    fn each_mark_form_reads_back_as_the_target_it_named() {
+        let provider = |attempt: Option<&str>| WakeTarget::Provider {
+            provider: ProviderWake {
+                host: "box".into(),
+                item: "KEN-1".into(),
+                attempt: attempt.map(str::to_owned),
+            },
+        };
+        let cases = [
+            (
+                r#"{"pane":"%3","server":42,"unread":"m-2","turns_before":2,"line_digest":0,"at":1769700000}"#,
+                WakeTarget::Tmux {
+                    pane: "%3".into(),
+                    server: 42,
+                    server_start: None,
+                },
+            ),
+            (
+                r#"{"pane":"%3","server":42,"server_start":7,"unread":"m-2","turns_before":2,"line_digest":0,"at":1769700000,"outcome":{"wake":"delivered","turns_after":3}}"#,
+                WakeTarget::Tmux {
+                    pane: "%3".into(),
+                    server: 42,
+                    server_start: Some(7),
+                },
+            ),
+            (
+                r#"{"provider":{"host":"box","item":"KEN-1","attempt":"launch-lane:KEN-1:a1"},"unread":"m-2","turns_before":2,"line_digest":0,"at":1769700000}"#,
+                provider(Some("launch-lane:KEN-1:a1")),
+            ),
+            (
+                r#"{"provider":{"host":"box","item":"KEN-1"},"unread":"m-2","turns_before":2,"line_digest":0,"at":1769700000}"#,
+                provider(None),
+            ),
+        ];
+        for (text, target) in cases {
+            let read: WakeMark =
+                serde_json::from_str(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(read.target, target, "{text}");
+            let again: WakeMark =
+                serde_json::from_slice(&serde_json::to_vec(&read).unwrap()).unwrap();
+            assert_eq!(again, read, "{text}");
         }
     }
 

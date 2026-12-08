@@ -266,9 +266,10 @@ pub const REVIEW_TARGETS_KEY: &str = "SECOND_OPINION_MODELS";
 /// A repository's own tool folders a confined lane writes, `:`-separated
 /// absolute or `~/` paths, read from the overseer's settings alone.
 pub const LANE_WRITABLE_KEY: &str = "ORCH_LANE_WRITABLE";
-/// The fleet's merge consent, `ask` or `auto`, which every lane's launch
-/// carries from the overseer's settings: no terminal session environment
-/// reaches a lane on every launch host.
+/// The fleet's merge consent, `ask` or `auto`. Every lane's launch carries
+/// an `ask` from the overseer's settings, the one route that reaches a lane
+/// on either launch host: a lane whose provider owns its session runs in no
+/// tmux session, and neither does the overseer under the `hc` launch host.
 pub const MERGE_AUTONOMY_KEY: &str = "ORCH_MERGE_AUTONOMY";
 /// Seconds the provider's `accounts` verb may take; 0 asks for no bound.
 pub const HOST_ACCOUNTS_TIMEOUT_KEY: &str = "ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S";

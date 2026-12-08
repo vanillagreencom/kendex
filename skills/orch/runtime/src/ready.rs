@@ -95,8 +95,8 @@ pub fn unbuilt(duty: Duty, program: &str, settings: &Settings, build: Option<Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Duty {
     /// `watch run`: the fleet's scheduler, which wakes the overseer through
-    /// agent-runtime and reads its mailbox and its panes, and under the
-    /// `hc` launch host its engine terminals.
+    /// agent-runtime and reads its mailbox and its panes, and the engine
+    /// terminal of a controller it reaches on the engine.
     Watch,
     /// A lane's launch: a window on the fleet's server, a worktree's git,
     /// and the detached jobs its waiters run as.
@@ -240,10 +240,10 @@ impl Unready {
     }
 }
 
-/// The table: what `duty` needs, as `settings` name each program. Under
-/// the `hc` launch host the watch reads the controller's engine terminal
-/// and its turn ends' keys; lanes still open on tmux, so a launch needs no
-/// engine.
+/// The table: what `duty` needs, as `settings` name each program. A watch
+/// whose fleet's controller it reaches on the engine reads that engine
+/// terminal and its turn ends' keys; lanes still open on tmux, so a launch
+/// needs no engine.
 fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
     let mail = settings.reach.as_ref().map_or_else(
         || settings.lane_mail_cli.clone(),
@@ -263,7 +263,8 @@ fn needs(duty: Duty, settings: &Settings) -> Result<Vec<Need>> {
                 Need::OnPath("tmux"),
                 Need::OnPath("git"),
             ];
-            if settings.engine.launch_host.get()? == LaunchHost::Herdr {
+            let fleet = agent_runtime::record::fleet_path(&settings.state_dir);
+            if crate::effects::watch_host(&fleet, settings)? == LaunchHost::Herdr {
                 needs.push(Need::Engine);
             }
             needs

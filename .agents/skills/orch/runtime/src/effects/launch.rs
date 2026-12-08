@@ -818,14 +818,16 @@ fn lane_compaction(harness: Harness) -> Compaction {
 
 /// The lane's origin and launch identity travel in its launch context.
 /// Clear the owner's email so the worker writes under its own identity.
-/// The overseer's merge consent travels too, where its settings set one:
-/// a lane's own settings read may not see the overseer's environment or
-/// private env file.
+/// The overseer's merge consent travels too where its settings make a
+/// lane ask, any value but `auto` as `orch-env` reads it: a lane's own
+/// settings read may not see the overseer's environment or private env
+/// file. An `auto` travels never, so it cannot replace an `ask` the lane
+/// inherits from its tmux session or reads from its own settings.
 fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str, merge_autonomy: Option<&str>) {
     intent
         .env
         .insert(state::LANE_ATTEMPT_ENV.to_owned(), attempt.to_owned());
-    if let Some(consent) = merge_autonomy {
+    if let Some(consent) = merge_autonomy.filter(|consent| *consent != "auto") {
         intent.env.insert(
             crate::settings::MERGE_AUTONOMY_KEY.to_owned(),
             consent.to_owned(),

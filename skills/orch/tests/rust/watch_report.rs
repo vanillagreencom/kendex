@@ -3740,23 +3740,34 @@ fn retention_keeps_an_engine_rows_file_the_fleet_names_and_ages_out_another_core
     assert!(!other.exists(), "the aged file stands");
 }
 
-/// Under the `hc` launch host the watch reads the controller's engine
-/// terminal, so its readiness asks the core `hc` reaches: a core below
-/// agent-runtime's version floor leaves the watch unready by that
-/// refusal's key, one at the floor passes it. Under tmux the watch asks
-/// the engine nothing, whatever `hc` is on the path.
+/// The watch reads the engine terminal of a controller it reaches on the
+/// engine, so its readiness asks the core `hc` reaches exactly where the
+/// fleet record's controller is on the engine, else, with no controller
+/// recorded, where the launch host is `hc`: a core below agent-runtime's
+/// version floor leaves the watch unready by that refusal's key, one at
+/// the floor passes it. A watch over a tmux controller asks the engine
+/// nothing, whatever the launch host or `hc` on the path. Defect: the
+/// launch preference judged in place of the recorded controller, which
+/// refuses a watch over a tmux controller under `hc` and passes one over
+/// an engine controller under tmux unasked.
 #[test]
 fn the_watch_needs_a_core_at_the_engine_version_floor_under_hc_alone() {
+    let unready = vec!["unready duty=watch program=hc cause=hc-version-unsupported fix=update-hc"];
+    let tmux = json!({"pane": "%0", "server": 101});
+    let herdr = json!({"herdr": {
+        "terminal": {"core": {"id": "c1"}, "address": "t1"},
+        "original": {"pid": 302, "start": "ticks:4"},
+        "foreground": {"pid": 303, "start": "ticks:5"},
+    }});
     let cases = [
-        (
-            Some("hc"),
-            "0.1.20",
-            vec!["unready duty=watch program=hc cause=hc-version-unsupported fix=update-hc"],
-        ),
-        (Some("hc"), "0.1.21", vec![]),
-        (None, "0.1.20", vec![]),
+        (Some("hc"), None, "0.1.20", true, unready.clone()),
+        (Some("hc"), None, "0.1.21", true, vec![]),
+        (None, None, "0.1.20", false, vec![]),
+        (Some("hc"), Some(&tmux), "0.1.20", false, vec![]),
+        (None, Some(&herdr), "0.1.20", true, unready.clone()),
+        (Some("tmux"), Some(&herdr), "0.1.21", true, vec![]),
     ];
-    for (host, version, expected) in cases {
+    for (host, controller, version, asks, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -3771,8 +3782,19 @@ fn the_watch_needs_a_core_at_the_engine_version_floor_under_hc_alone() {
         )
         .unwrap();
         std::fs::set_permissions(&hc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        if let Some(controller) = controller {
+            std::fs::write(
+                agent_runtime::record::fleet_path(dir.path()),
+                json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
+                    "controller": controller})
+                .to_string(),
+            )
+            .unwrap();
+        }
         let mut command = isolated();
         command
+            .arg("--state-dir")
+            .arg(dir.path())
             .args(["ready", "--duty", "watch"])
             .current_dir(dir.path())
             .env("PATH", tool_path(&[&bin]));
@@ -3785,14 +3807,15 @@ fn the_watch_needs_a_core_at_the_engine_version_floor_under_hc_alone() {
             .lines()
             .filter(|line| line.contains(" program=hc "))
             .collect();
+        let row = format!("{host:?} {controller:?} {version}");
         assert_eq!(
             engine,
             expected,
-            "{host:?} {version}: {stdout}{}",
+            "{row}: {stdout}{}",
             String::from_utf8_lossy(&out.stderr)
         );
         let asked = std::fs::read_to_string(&calls).unwrap_or_default();
-        assert_eq!(asked.is_empty(), host.is_none(), "{host:?}: {asked}");
+        assert_eq!(!asked.is_empty(), asks, "{row}: {asked}");
     }
 }
 
