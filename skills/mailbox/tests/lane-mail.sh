@@ -1547,16 +1547,20 @@ assert_eq "$RC=$ERR" "2=lane-mail: host-unreachable=KEN-2 state=unknown" \
 # A call the runtime refused at its per-home bound ran no provider, so it is
 # neither an empty mailbox nor a host out of reach: the read refuses
 # `host-busy`, exit 69. This suite's own shell holds the one slot of a cap of
-# 1, under the start the runtime reads for it.
+# 1, under the start the runtime reads for it. The new HOME moves the slots
+# alone: the runtime's binary cache stays this suite's, since a cache under it
+# is empty and the wrapper's build lines would lead the refused read's stderr.
 BUSY_HOME="$TMP_ROOT/busy-home"
+RUNTIME_CACHE="$(. "$REPO_ROOT/skills/agent-runtime/scripts/lib/key.sh" && agent_runtime_cache)"
 mkdir -p "$BUSY_HOME/.cache/orch/host-slots/short"
 printf 'lstart:%s' "$(LC_ALL=C TZ=UTC ps -o lstart= -p $$)" > "$BUSY_HOME/.cache/orch/host-slots/short/slot.$$.held"
-HOST_ENV=(HOME="$BUSY_HOME" ORCH_LANE_HOST_SHORT_MAX_CALLS=1 ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS=0)
+HOST_ENV=(HOME="$BUSY_HOME" AGENT_RUNTIME_CACHE="$RUNTIME_CACHE"
+  ORCH_LANE_HOST_SHORT_MAX_CALLS=1 ORCH_LANE_HOST_SHORT_BUSY_WAIT_SECS=0)
 host_lm drain --item KEN-1 --root "$REMOTE_ROOT" --host --after 0
 rm -f -- "$BUSY_HOME/.cache/orch/host-slots/short/slot.$$.held"
 assert_eq "$RC=$ERR=$(grep -c '^orch-runtime: host-busy count=1 cap=1 verb=cat item=KEN-1$' "$TMP_ROOT/err")" \
   "69=lane-mail: host-busy=KEN-1=1" \
-  "a hosted read the runtime refused at its bound exits 69, naming the runtime's line"
+  "a hosted read the runtime refused at its bound exits 69, naming the runtime's line" "$TMP_ROOT/err"
 
 
 # A hosted mailbox directory that is a symlink is refused by the provider behind
