@@ -32,8 +32,8 @@ When the delegation carries a `Validation admission:` line, run that exact comma
 
 Start `.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] [--run-id [RUN_ID]]` against the round's final worktree contents as [dev SKILL.md § Long-Running Validation](../SKILL.md#long-running-validation) sets out. Include `--run-id` exactly when the admission step ran.
 
-- The agent never chooses a class or a narrower command. In a queue-only repository (the classifier reads no `HARNESS_CI_PER_PUSH_REASON` on the base), an admitted dev round that required merge-group CI takes previews the declared selection without executing it. The record is unscoped with required CI pending.
-- In a per-push repository, the entry still runs the declared selector on the publication tree, or reuses a pass on the same tree and inputs. Intermediate review checkpoints only preview. The docs-only and conflict-restack routes are unchanged.
+- The agent never chooses a class or a narrower command. The entry checks required CI coverage on the open pull request's target branch, or the resolved base branch before one opens. When the orchestrator admits the round (`--run-id`), required merge-group CI covers it, and the classifier confirms no per-push opt-in (`HARNESS_CI_PER_PUSH_REASON`) on that same target, the entry previews a declared selector without running it. The record is unscoped with required CI pending.
+- With a usable preview and required CI coverage, a standalone publication start or one with per-push or unreadable target policy runs the selector, or reuses a pass on the same tree and inputs. Intermediate review checkpoints only preview. The docs-only and restack routes are unchanged.
 - If required CI does not take the change or the preview cannot establish a selection, the entry keeps its local validation route. An unreadable merge-group context fails validation. A run that needs `DEV_VALIDATE_CMD` refuses an empty declaration before starting: a validation failure, never a fallback. Run nothing in its place.
 
 ## Verification scope

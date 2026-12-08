@@ -269,8 +269,6 @@ struct Classified {
     /// it printed none or another word. Only `false` proves pull-request CI
     /// covers the work.
     queue_only: Option<bool>,
-    /// The classifier read no per-push opt-in from the base's settings.
-    queue_only_repo: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -583,7 +581,7 @@ fn classify(
     };
     out.tree = tree;
     // The classifier: one `change_class=<word>` line on stdout; its stderr
-    // carries `class: class=X measured=Y`, queue-only and per-push records.
+    // carries `class: class=X measured=Y` and the change's queue-only record.
     let (program, extra) = classifier(settings);
     let mut args: Vec<&str> = extra;
     args.extend([
@@ -701,8 +699,6 @@ fn classify(
             Some("false") => Some(false),
             _ => None,
         });
-    out.queue_only_repo =
-        class_log.lines().rfind(|l| l.starts_with("per-push:")) == Some("per-push: state=unset");
     Ok(out)
 }
 
@@ -1091,6 +1087,7 @@ enum CiAdmission {
     /// The base requires the context: the event CI proves the head on.
     Admitted {
         event: String,
+        preview_only: bool,
     },
     Fallback(CiFallback),
 }
@@ -1381,6 +1378,60 @@ fn class_covered(class: &Classified, queue: bool) -> bool {
     }
 }
 
+// The harness-ci change-class wrapper emits per-push state from its base
+// endpoint's settings even on an empty diff. Pin both ends to the target so
+// the policy read neither classifies the worker's diff nor runs a queue selector.
+fn target_queue_only(
+    settings: &Settings,
+    worktree: &Path,
+    target: &str,
+    log: &mut String,
+) -> Result<bool> {
+    let Some(sha) = git(
+        worktree,
+        "rev-parse-ci-target",
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("refs/remotes/origin/{target}^{{commit}}"),
+        ],
+        log,
+    )?
+    else {
+        log.push_str(&format!("queue-policy-unread: target=origin/{target}\n"));
+        return Ok(false);
+    };
+    let sha = sha.trim();
+    let (program, mut args) = classifier(settings);
+    let wt = worktree.display().to_string();
+    args.extend([
+        "--event",
+        "pull_request",
+        "--base",
+        sha,
+        "--head",
+        sha,
+        "--repo",
+        &wt,
+    ]);
+    let log_start = log.len();
+    let verdict = run_in(
+        "change-scope",
+        &program,
+        "ci-target-policy",
+        &args,
+        at(worktree, &[]),
+        READ_TIMEOUT,
+        log,
+    )?;
+    Ok(verdict.is_some()
+        && log[log_start..]
+            .lines()
+            .rfind(|line| line.starts_with("per-push:"))
+            == Some("per-push: state=unset"))
+}
+
 /// Whether required CI validates the change (`ci_runs_validation`): the
 /// context is declared, delivery is not direct, an open pull request names
 /// the base (or the resolved base branch before one exists), and that base
@@ -1391,6 +1442,7 @@ fn ci_admission(
     settings: &Settings,
     worktree: &Path,
     branch_class: &Classified,
+    may_defer_selector: bool,
     log: &mut String,
 ) -> Result<CiAdmission> {
     if settings.validate.delivery()? == crate::settings::Delivery::PushBase {
@@ -1435,13 +1487,23 @@ fn ci_admission(
     if !class_covered(branch_class, queue) {
         return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
     }
+    let merge_group = branch_class.queue_only != Some(false);
+    // Missing target policy cannot stand down worker checks, but it does
+    // not undo the CI coverage already established above.
+    let preview_only = merge_group
+        && may_defer_selector
+        && target_queue_only(settings, worktree, &base, log).unwrap_or_else(|error| {
+            log.push_str(&format!("{error}\n"));
+            false
+        });
     Ok(CiAdmission::Admitted {
-        event: if branch_class.queue_only != Some(false) {
+        event: if merge_group {
             "merge_group"
         } else {
             "pull_request"
         }
         .to_owned(),
+        preview_only,
     })
 }
 
@@ -1631,19 +1693,20 @@ fn settle(
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
-        match ci_admission(settings, worktree, &branch, &mut log)? {
+        let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
+            && !req.restack
+            && settings.validate.selection_cmd.is_some();
+        match ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)? {
             CiAdmission::Admitted { .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
             }
-            CiAdmission::Admitted { event } => {
-                // Per-path queue coverage in a per-push repository does not
-                // stand down its worker checks. Only the repository-wide
-                // declaration moves the admitted round's suites to CI.
-                preview_only |= branch.queue_only_repo
-                    && event == "merge_group"
-                    && matches!(source, RunSource::Admitted { .. });
+            CiAdmission::Admitted {
+                event,
+                preview_only: defer_selector,
+            } => {
+                preview_only |= defer_selector;
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
                     mode = ValidateMode::Ci;

@@ -39,7 +39,7 @@ Set `DEV_VALIDATE_RANGE_CMD` to a command that validates only the changes since 
 
 `DEV_VALIDATE_SELECTION_CMD`, optional, owns changed-file selection: a docs-only tree runs its scoped text suites. With no selector, `DEV_VALIDATE_TEXT_CMD`, optional, supplies the text checks. With neither, the runtime records the range or full command it runs.
 
-Set `DEV_VALIDATE_CI_CONTEXT` to the required status check whose run covers the full command: the merge-group run for a queue-only change, the pull request run otherwise. Before a pull request opens, the resolved base branch's rules decide coverage. Covered rounds run the declared selector on the publication tree and leave required CI pending. Intermediate review checkpoints preview the selection. The merge-group run proves a queue-only change's head before merge, and a red one returns the change to its lane. Uncovered work keeps local validation. Orch's `references/artifact-checks.md` § Validation entry answers lists the `ci-fallback=` causes for a CI request that runs locally.
+Set `DEV_VALIDATE_CI_CONTEXT` to the required status check whose run covers the full command. See [Validation entry](references/validation.md#validation-entry) for when the worker runs the selector and when required CI holds the proof.
 
 A local run has no time limit: the executor ends it as stalled only after the start's `quiet-secs`, 660 seconds, with no output, no new process and no CPU work, and the wait then prints `validate=FAILING cause=stalled`. The agent's wait ends when the run does.
 

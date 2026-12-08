@@ -4346,8 +4346,11 @@ fn ci_world(w: &World, case: &str) -> (String, String, String) {
     }
     // A stacked pull request's own base requires nothing; the default
     // branch still requires the context.
+    let base = if case == "release" { "release" } else { "main" };
     if case == "stacked" {
         view["baseRefName"] = json!("feature/parent");
+    } else if case == "release" {
+        view["baseRefName"] = json!("release");
     }
     // The rules as GitHub pages them at the size the reader asks for; a
     // base with more rules than one page holds requires the context on
@@ -4359,9 +4362,10 @@ fn ci_world(w: &World, case: &str) -> (String, String, String) {
     let rules_page =
         |base: &str, n: usize| format!("repos/o/r/rules/branches/{base}?per_page=100&page={n}");
     // The worktree's repository as gh names it there.
-    let mut replies = json!({"repo view":{"text":"o/r\n"},"pr view --json":{"body":view},"repos/o/r/branches/main":{"body":protection}});
+    let mut replies = json!({"repo view":{"text":"o/r\n"},"pr view --json":{"body":view}});
+    replies[format!("repos/o/r/branches/{base}")] = json!({"body":protection});
     for (n, page) in pages.into_iter().enumerate() {
-        replies[rules_page("main", n + 1)] = json!({ "body": page });
+        replies[rules_page(base, n + 1)] = json!({ "body": page });
     }
     if case == "rules-unread" {
         replies[rules_page("main", 1)]["exit"] = json!(1);
@@ -4369,6 +4373,7 @@ fn ci_world(w: &World, case: &str) -> (String, String, String) {
     if case == "pr-unread" {
         replies["pr view --json"] = json!({"exit":1,"stderr":"HTTP 502: Bad Gateway"});
     }
+
     if case == "stacked" {
         replies[rules_page("feature%2Fparent", 1)] = json!({"body":[]});
         replies["repos/o/r/branches/feature%2Fparent"] = json!({"body":{"commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":null}},"protected":false,"protection":{"required_status_checks":{"contexts":[],"checks":[]}}}});
@@ -4391,6 +4396,23 @@ fn ci_world(w: &World, case: &str) -> (String, String, String) {
 /// The render inventory a base holds: with it the classifier measures a
 /// size; without it every change is `standard`.
 const INVENTORY: &str = ".kendex-generated.json";
+const QUEUE_ONLY_SETTINGS: &str = "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\n";
+const PER_PUSH_SETTINGS: &str =
+    "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n";
+
+fn change_scope_only(w: &World) -> String {
+    let alone = w.root.join("alone/change-scope");
+    fs::create_dir_all(alone.parent().unwrap()).unwrap();
+    let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../change-scope");
+    let out = program("cp")
+        .arg("-R")
+        .arg(package)
+        .arg(&alone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "cp: {}", stderr(&out));
+    alone.join("scripts/harness-only").display().to_string()
+}
 
 impl World {
     /// The base the real classifier reads a round against: `files`
@@ -4469,20 +4491,9 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
         });
         // change-scope installed with no harness-ci beside it: the runtime
         // runs change-scope itself, which prints no queue-only record.
-        let alone = w.root.join("alone/change-scope");
-        if case.starts_with("queue-absent") {
-            fs::create_dir_all(&alone).unwrap();
-            let package = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../change-scope");
-            let out = program("cp")
-                .arg("-R")
-                .arg(package.join("scripts"))
-                .arg(package.join("references"))
-                .arg(&alone)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "cp: {}", stderr(&out));
-        }
-        let alone = alone.join("scripts/harness-only").display().to_string();
+        let alone = case
+            .starts_with("queue-absent")
+            .then(|| change_scope_only(&w));
         let mut extra = vec![
             ("PATH", path.as_str()),
             ("GH_FAKE_REPLIES", replies.as_str()),
@@ -4502,7 +4513,7 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
             ),
             ("DEV_VALIDATE_RANGE_CMD", "echo local-range"),
         ];
-        if case.starts_with("queue-absent") {
+        if let Some(alone) = &alone {
             extra.push(("CHANGE_SCOPE_PATHS_CLI", alone.as_str()));
         }
         let out = w.local(&["--validate-mode", "ci", "--base", &base], &extra);
@@ -4693,9 +4704,45 @@ fn an_implement_round_ci_admits_runs_no_command_under_every_publication_order() 
 
 #[test]
 fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories() {
-    for (per_push, change, rules, preview, event, runner, fallback) in [
+    for (policy, change, rules, preview, event, runner, fallback) in [
         (
-            false,
+            "target-per-push",
+            "source.rs",
+            "release",
+            "subset",
+            "merge_group",
+            "attached",
+            "",
+        ),
+        (
+            "target-queue-only",
+            "queue.rs",
+            "release",
+            "subset",
+            "merge_group",
+            "none",
+            "",
+        ),
+        (
+            "target-unread",
+            "source.rs",
+            "release",
+            "subset",
+            "merge_group",
+            "attached",
+            "",
+        ),
+        (
+            "classifier-no-policy",
+            "source.rs",
+            "queue-absent-merge-queue",
+            "subset",
+            "merge_group",
+            "attached",
+            "",
+        ),
+        (
+            "queue-only",
             "source.rs",
             "no-pr",
             "subset",
@@ -4704,7 +4751,7 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "",
         ),
         (
-            true,
+            "per-push",
             "source.rs",
             "no-pr",
             "subset",
@@ -4714,7 +4761,7 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
         ),
         // A queue-only change does not make a per-push repository queue-only.
         (
-            true,
+            "per-push",
             "queue.rs",
             "no-pr",
             "subset",
@@ -4723,7 +4770,7 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "",
         ),
         (
-            false,
+            "queue-only",
             "source.rs",
             "no-pr-no-queue",
             "subset",
@@ -4732,7 +4779,7 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "class-uncovered",
         ),
         (
-            false,
+            "queue-only",
             "source.rs",
             "no-pr",
             "unreadable",
@@ -4741,14 +4788,25 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "selection-unread",
         ),
     ] {
-        let case = format!("per-push={per_push} {change} {rules} preview={preview}");
+        let case = format!("{policy} {change} {rules} preview={preview}");
         let w = World::new();
-        if !per_push {
-            w.base_with(&[(
-                "kendex.settings.toml",
-                "[env]\nHARNESS_CI_QUEUE_PATHS = \"queue.rs\"\n",
-            )]);
+        if !matches!(policy, "per-push" | "target-queue-only") {
+            w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
         }
+        if let Some(settings) = match policy {
+            "target-per-push" => Some(PER_PUSH_SETTINGS),
+            "target-queue-only" => Some(QUEUE_ONLY_SETTINGS),
+            _ => None,
+        } {
+            let fork = w.head();
+            let target = w.commit_files(&[("kendex.settings.toml", settings)]);
+            git(
+                &w.worktree,
+                &["update-ref", "refs/remotes/origin/release", &target],
+            );
+            git(&w.worktree, &["reset", "--hard", &fork]);
+        }
+        let alone = (policy == "classifier-no-policy").then(|| change_scope_only(&w));
         let (path, replies, log) = ci_world(&w, rules);
         w.commit(change);
         let admission = ok(&w.op(
@@ -4756,20 +4814,18 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             &[],
         ));
         let id = admission["report"]["run_id"].as_str().unwrap();
-        let out = w.local(
-            &["--run-id", id],
-            &[
-                ("PATH", &path),
-                ("GH_FAKE_REPLIES", &replies),
-                ("GH_FAKE_LOG", &log),
-                ("GH_REPO", "o/r"),
-                ("ORCH_DELIVERY", "pr"),
-                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                ("DEV_VALIDATE_CMD", "touch tmp/full"),
-                ("FIXTURE_PREVIEW", preview),
-                (
-                    "DEV_VALIDATE_SELECTION_CMD",
-                    r#"
+        let mut extra = vec![
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "touch tmp/full"),
+            ("FIXTURE_PREVIEW", preview),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                r#"
                     if [ "$DEV_VALIDATE_SCOPED" = true ]; then
                         touch tmp/scoped
                         echo 'validate: lanes=fixture selection=subset'
@@ -4778,9 +4834,12 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
                         echo "selection=$FIXTURE_PREVIEW"
                     fi
                 "#,
-                ),
-            ],
-        );
+            ),
+        ];
+        if let Some(alone) = &alone {
+            extra.push(("CHANGE_SCOPE_PATHS_CLI", alone));
+        }
+        let out = w.local(&["--run-id", id], &extra);
         assert!(
             out.status.success(),
             "{case}: {} {}",
@@ -4819,14 +4878,19 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
 
 #[test]
 fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints() {
-    for (managed, checkpoint, world, mode, verdict) in [
-        (false, false, "required", "ci", "pending"),
-        (true, false, "required", "ci", "pending"),
-        (true, true, "required", "ci", "pending"),
-        (true, false, "context-unrequired", "range", "pass"),
-        (false, false, "context-unrequired", "range", "pass"),
+    for (managed, checkpoint, queue_only, world, mode, verdict) in [
+        (false, false, true, "required", "ci", "pending"),
+        (true, false, true, "required", "ci", "pending"),
+        (false, false, false, "required", "ci", "pending"),
+        (true, false, false, "required", "ci", "pending"),
+        (true, true, false, "required", "ci", "pending"),
+        (true, false, false, "context-unrequired", "range", "pass"),
+        (false, false, false, "context-unrequired", "range", "pass"),
     ] {
         let w = World::new();
+        if queue_only {
+            w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
+        }
         let base = w.base_with(&[(INVENTORY, "[]\n")]);
         let wt = w.worktree.to_str().unwrap();
         let identity = ["--worktree", wt, "--issue", ITEM_ID, "--round-id", ROUND];
@@ -4880,9 +4944,13 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
             text(&out),
             stderr(&out)
         );
-        let scoped = mode == "ci" && !checkpoint;
+        let scoped = mode == "ci" && !(checkpoint || managed && queue_only);
         let invocation = w.worktree.join("tmp/selector-ran");
-        assert_eq!(invocation.exists(), scoped, "{world}");
+        assert_eq!(
+            invocation.exists(),
+            scoped,
+            "{world} managed={managed} queue_only={queue_only}"
+        );
         assert_eq!(
             w.worktree.join("tmp/range-ran").exists(),
             mode == "range",
@@ -4893,6 +4961,10 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
         assert_eq!(field(&record, "validate-mode"), mode, "{world}: {record}");
         assert_eq!(field(&record, "verdict"), verdict, "{world}: {record}");
         assert_eq!(field(&record, "scoped"), if scoped { "true" } else { "" });
+        if queue_only {
+            assert_eq!(field(&run_file(&dir, "start"), "ci-event"), "merge_group");
+            assert_eq!(field(&record, "selection"), "subset");
+        }
 
         let mut write = vec!["dev-return", "write"];
         write.extend(identity);
