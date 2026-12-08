@@ -53,7 +53,7 @@ case "$query" in
     printf '%s' '{"data":{"teams":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"id":"team","key":"CC","name":"Test"}]}}}' ;;
   *'issueUpdate(id:'*)
     id=$(jq -r '.variables.id' <<<"$payload")
-    if [[ ( "$SCENARIO" = retry || "$SCENARIO" = cancel-fail || "$SCENARIO" = synced ) && "$id" = CC-720 ]]; then touch "$TRACKER_STATE.done"; fi
+    if [[ ( "$SCENARIO" = retry || "$SCENARIO" = cancel-fail ) && "$id" = CC-720 ]]; then touch "$TRACKER_STATE.done"; fi
     if [[ ( "$SCENARIO" = *cancel-fail && "$id" = CC-721 ) || "$SCENARIO" = complete-fail ]]; then
       printf '%s' '{"data":{"issueUpdate":{"success":false}}}'
     else
@@ -99,11 +99,7 @@ case "$query" in
             (if $query | contains("GetChildrenRecursive") then 3 else 1 end) as $depth
             | .[0] | trim($depth) | .children.nodes end')
     fi
-    jq -cn --arg id "$id" --arg type "$type" --argjson children "$children" --rawfile description "$DESCRIPTION_FILE" '{data:{issue:{id:$id,identifier:$id,title:"work",description:$description,state:{name:"In Review",type:$type},team:{id:"team",key:"CC",name:"Test"},children:{pageInfo:{hasNextPage:false,endCursor:null},nodes:$children},relations:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"fixture-relation",type:"related",relatedIssue:{id:"CC-721",identifier:"CC-721",title:"old",state:{name:"Todo",type:"unstarted"}}},{id:"ordinary",type:"related",relatedIssue:{id:"CC-999",identifier:"CC-999",state:{name:"Todo",type:"unstarted"}}}]},inverseRelations:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[]},syncedWith:[]}}}
-      | if env.SCENARIO == "synced" and $id == "CC-720" then
-          .data.issue.syncedWith = [{metadata:{owner:"reporter",repo:"project",number:42}}] |
-          .data.issue.state.name = (if $type == "completed" then "Done" else "In Review" end)
-        else . end' ;;
+    jq -cn --arg id "$id" --arg type "$type" --argjson children "$children" --rawfile description "$DESCRIPTION_FILE" '{data:{issue:{id:$id,identifier:$id,title:"work",description:$description,state:{name:"In Review",type:$type},team:{id:"team",key:"CC",name:"Test"},children:{pageInfo:{hasNextPage:false,endCursor:null},nodes:$children},relations:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[{id:"fixture-relation",type:"related",relatedIssue:{id:"CC-721",identifier:"CC-721",title:"old",state:{name:"Todo",type:"unstarted"}}},{id:"ordinary",type:"related",relatedIssue:{id:"CC-999",identifier:"CC-999",state:{name:"Todo",type:"unstarted"}}}]},inverseRelations:{pageInfo:{hasNextPage:false,endCursor:null},nodes:[]}}}}' ;;
   *) printf '%s' '{"errors":[{"message":"unexpected fixture query"}]}' ;;
 esac
 printf '___HTTP_CODE___200'
@@ -198,51 +194,6 @@ for scenario in done closed-children deep-closed-children related-only malformed
     assert 'replaying cancellation uses the single disposition comment' jq -se \
       '[.[] | select(.query | contains("commentCreate"))] | length == 1 and (.[0].variables.input.id | type == "string")' "$log"
   fi
-done
-
-# A synced replacement uses the same live target and valid block as the
-# unsynced `done` control. Even consent to write the checklist cannot cancel it.
-for consent in no yes; do
-  description="$TMP_ROOT/description"
-  printf '%s\n' '**Supersedes**:' '' '- CC-721 (at-completion): Replaced scope' >"$description"
-  tracker="$TMP_ROOT/synced-$consent"
-  log="$tracker.jsonl"
-  synced_complete() (
-    cd "$TMP_ROOT"
-    env -i HOME="$TMP_ROOT" XDG_CONFIG_HOME="$TMP_ROOT/config" XDG_DATA_HOME="$TMP_ROOT/data" \
-      XDG_STATE_HOME="$TMP_ROOT/state" XDG_CACHE_HOME="$TMP_ROOT/cache" PATH="$TMP_ROOT/bin:$PATH" \
-      LINEAR_API_KEY_OVERRIDE=test-token LINEAR_TEAM=CC PAYLOAD_LOG="$log" DESCRIPTION_FILE="$description" \
-      SCENARIO=synced TRACKER_STATE="$tracker" "$BASH" .agents/skills/linear/scripts/linear.sh issues complete CC-720 "$@"
-  )
-  rc=0
-  synced_complete --retry-supersession >"$TMP_ROOT/out" 2>"$TMP_ROOT/err" || rc=$?
-  assert_eq "synced $consent replay before Done refuses" "$rc" 1
-  assert "synced $consent replay preserves the state guard" jq -se \
-    'any(.[]; .error == "supersession-retry-not-done" and .issue == "CC-720")' "$TMP_ROOT/err"
-  assert "synced $consent replay before Done performs no mutation" jq -se \
-    'all(.[]; .query | test("^\\s*mutation") | not)' "$log"
-
-  args=()
-  if [[ "$consent" == yes ]]; then
-    printf '\n## Done when\n- [ ] A delivery\n' >>"$description"
-    printf '1: fixture proof\n' >"$TMP_ROOT/synced-evidence"
-    args=(--synced-description --done-when-met 1 --evidence-file "$TMP_ROOT/synced-evidence")
-  fi
-  synced_complete "${args[@]}" >"$TMP_ROOT/out"
-  assert "synced $consent completion writes only its own issue" jq -se --arg consent "$consent" '
-    [.[] | select(.query | test("^\\s*mutation")) | .variables] as $writes
-    | ($writes | length) == 1 and $writes[0].id == "CC-720" and $writes[0].input.stateId == "Done"
-      and ($writes[0].input | if $consent == "yes" then .description | contains("Evidence: fixture proof")
-        else has("description") | not end)' "$log"
-
-  # The mirror was edited after completion. Replay still exits before treating
-  # the unchecked checklist or the live supersession target as authority.
-  if [[ "$consent" == no ]]; then printf '\n## Done when\n- [ ] An outside edit\n' >>"$description"; fi
-  : >"$log"
-  replay=$(synced_complete --retry-supersession)
-  assert_jq "synced $consent replay is a successful no-op" "$replay" '. == {success:true,identifier:"CC-720",state:"Done"}'
-  assert "synced $consent replay never reads or mutates the target" jq -se '
-    all(.[]; (.query | test("^\\s*mutation") | not) and .variables.id != "CC-721")' "$log"
 done
 
 # A retry starts with the stable disposition comment lookup on an already-Done item.

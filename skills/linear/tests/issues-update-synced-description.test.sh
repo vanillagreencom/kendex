@@ -77,9 +77,6 @@ case "$query" in
           | join("\n"))
         else . end]}}}') ;;
   *'query IssueRefs('*)
-    if [[ "$query" != *'syncedWith { metadata { ... on ExternalEntityInfoGithubMetadata { owner repo number } } }'* ]]; then
-      issue=$(jq -c 'del(.syncedWith)' <<<"$issue")
-    fi
     result=$(jq -cn --argjson issue "$issue" '{issues:{nodes:[$issue], pageInfo:{hasNextPage:false}}}') ;;
   *'workflowStates(filter:'*)
     result='{"workflowStates":{"nodes":[{"id":"state-done","type":"completed"}],"pageInfo":{"hasNextPage":false}}}'
@@ -217,11 +214,6 @@ if [[ -z "${SYNC_DESCRIPTION_CASE:-}" || "$SYNC_DESCRIPTION_CASE" == approved ]]
       CASE_FORM=approved APPROVED_UUID="$uuid" APPROVED_COMMENTS="$comments" CURL_PAYLOAD_LOG="$log" \
       PROOF_READBACK="${readback_mode:-readable}" "$BASH" "$LINEAR" issues "$@"
   )
-  raw=$(approved_linear bulk-get PROJ-1 --format=raw)
-  assert_jq "raw bulk issue carries GitHub sync identity" "$raw" '
-    .issues.nodes[0].syncedWith == [{metadata:{owner:"Reporter",repo:"Project",number:42}}]'
-  safe=$(approved_linear bulk-get PROJ-1 --format=safe)
-  assert_jq "safe bulk issue does not expose sync metadata" "$safe" 'length == 1 and (.[0] | has("syncedWith") or has("github_sync") | not)'
   readback=$(approved_linear get PROJ-1 --approved-triage-file "$approval")
   assert_jq "approved read excludes the edited body and same-user forgery" "$readback" \
     '(.description | contains("- [ ] Prove the approved branch")) and (.description | contains("Outside replacement") or contains("outsider") | not)'

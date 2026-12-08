@@ -105,48 +105,6 @@ fn checklist(
     let Some(row) = decisions.get(item).filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let Some(approved) = checklist_row(row)? else {
-        return Ok(None);
-    };
-    if let ChecklistCompletion::Automatic(delivery) = completion {
-        let delivery = delivery.ok_or(SHARED_MIRROR)?;
-        let fleet = snapshot
-            .into_fleet(&path)
-            .map_err(|error| error.to_string())?;
-        if !sole_delivery_item(&path, &fleet, delivery, item)? {
-            return Err(SHARED_MIRROR.to_owned());
-        }
-    }
-    Ok(Some(approved))
-}
-
-pub(crate) fn terminal_checklist(
-    decisions: &Value,
-    recorded_item: &str,
-    live_item: &str,
-    live_id: Option<&str>,
-    github_synced: bool,
-) -> Result<Option<ApprovedChecklist>, String> {
-    let row = decisions
-        .get(recorded_item.to_ascii_uppercase())
-        .or_else(|| decisions.get(live_item));
-    let Some(row) = row else {
-        return if github_synced {
-            Err("approved-triage-decision-unread".to_owned())
-        } else {
-            Ok(None)
-        };
-    };
-    let approved = checklist_row(row)?;
-    if let Some(scope) = &approved
-        && Some(scope.uuid.as_str()) != live_id
-    {
-        return Err("approved-triage-identity-unread".to_owned());
-    }
-    Ok(approved)
-}
-
-fn checklist_row(row: &Value) -> Result<Option<ApprovedChecklist>, String> {
     if row["phase"] != "verified" {
         return Err("triage-decision-pending".to_owned());
     }
@@ -179,6 +137,15 @@ fn checklist_row(row: &Value) -> Result<Option<ApprovedChecklist>, String> {
             .all(|byte| byte.is_ascii_hexdigit())
     {
         return Err("approved-triage-checklist-unverified".to_owned());
+    }
+    if let ChecklistCompletion::Automatic(delivery) = completion {
+        let delivery = delivery.ok_or(SHARED_MIRROR)?;
+        let fleet = snapshot
+            .into_fleet(&path)
+            .map_err(|error| error.to_string())?;
+        if !sole_delivery_item(&path, &fleet, delivery, item)? {
+            return Err(SHARED_MIRROR.to_owned());
+        }
     }
     Ok(Some(approved))
 }
@@ -299,49 +266,19 @@ impl ApprovedChecklist {
         Ok(file.display().to_string())
     }
 
-    fn read_output(&self, settings: &Settings, item: &str) -> Result<std::process::Output, String> {
+    fn read(&self, settings: &Settings, item: &str) -> std::result::Result<Value, String> {
         let run = RunDir::create(&settings.state_dir).map_err(|error| error.to_string())?;
         let file = self.write(&run)?;
-        run_linear(
+        let out = run_linear(
             settings,
             "approved-checklist",
             &["issues", "get", item, "--approved-triage-file", &file],
         )
-        .map_err(|error| error.to_string())
-    }
-
-    fn read(&self, settings: &Settings, item: &str) -> std::result::Result<Value, String> {
-        let out = self.read_output(settings, item)?;
+        .map_err(|error| error.to_string())?;
         if !out.status.success() {
             return Err(host::stderr_text(&out));
         }
         serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())
-    }
-
-    pub(crate) fn terminal_proof(
-        &self,
-        settings: &Settings,
-        item: &str,
-    ) -> Result<bool, TerminalProofUnread> {
-        let out = self
-            .read_output(settings, item)
-            .map_err(TerminalProofUnread::Other)?;
-        if !out.status.success() {
-            let cause = host::stderr_text(&out);
-            return Err(match Quota::of_stderr(&cause) {
-                Some(quota) => TerminalProofUnread::Quota(quota),
-                None => TerminalProofUnread::Other(cause),
-            });
-        }
-        let reply: Value = serde_json::from_slice(&out.stdout)
-            .map_err(|error| TerminalProofUnread::Other(error.to_string()))?;
-        match reply.get("completion_state") {
-            Some(Value::String(state)) if state == "Done" => Ok(true),
-            Some(Value::Null | Value::String(_)) => Ok(false),
-            _ => Err(TerminalProofUnread::Other(
-                "approved-completion-state-unread".to_owned(),
-            )),
-        }
     }
 
     pub(crate) fn description(
@@ -365,11 +302,6 @@ impl ApprovedChecklist {
         }
         Ok(())
     }
-}
-
-pub(crate) enum TerminalProofUnread {
-    Quota(Quota),
-    Other(String),
 }
 
 /// Why the close completes the boxes rather than the lane.

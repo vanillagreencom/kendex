@@ -251,9 +251,6 @@ fn verdict(
     tracker::lane_verdict(read, lane, &who.tracker, who.repo.as_deref(), waits).map_err(|error| {
         let (cause, detail) = match error {
             VerdictUnread::Cause(cause) => (cause, None),
-            VerdictUnread::Linear(error) if error.key() == "terminal-authority-unread" => {
-                return error;
-            }
             VerdictUnread::Linear(error) => {
                 // Keep the quota cause callers defer on, with the read's own refusal.
                 let cause = if error.key() == "supersession-unsettled" {
@@ -290,7 +287,6 @@ struct LaneSnapshot {
     intents: Vec<Intent>,
     valid_mail_root: bool,
     phase: Option<ops::cycle::PhaseWindow>,
-    decisions: Value,
 }
 
 /// The item's one lane record, with the tmux socket the controller record
@@ -355,11 +351,6 @@ fn read_lane(path: &Path, item: &str, watch: Option<PathBuf>) -> Result<LaneSnap
                 intents: fleet.intents,
                 valid_mail_root,
                 phase: ops::cycle::phase_window(lane, &fleet.fleet_log),
-                decisions: snapshot
-                    .doc
-                    .get("triage_decisions")
-                    .cloned()
-                    .unwrap_or_default(),
             })
         }
         many => Err(refused(
@@ -385,7 +376,6 @@ pub fn close_lane(
         intents,
         valid_mail_root,
         phase,
-        decisions,
     } = read_lane(path, &r.item, super::fleet_reach(settings)?.socket)?;
     let who = Identity::of(&lane, &r.identity)?;
     if (r.require_merge || r.recover_close_out) && r.mode != CloseMode::Close {
@@ -424,8 +414,6 @@ pub fn close_lane(
         &lane,
         who.may_have_linear_primary(&r.item),
         &r.mode,
-        &decisions,
-        r.mode == CloseMode::IfTerminal || (r.mode == CloseMode::Close && r.delivery.is_none()),
     );
     let asked = match &r.mode {
         CloseMode::TerminalState => {
@@ -660,7 +648,6 @@ pub fn close_lane(
                 Some(&members),
             )?
         } else {
-            close.settle(&ground, false, false)?;
             Landing::default()
         };
         let mut closed = close.persist_with_retry(ground, landing, Some(intent.id.clone()))?;
@@ -1498,7 +1485,15 @@ impl Close<'_> {
                 landing.box_check_delivery = delivery;
             }
         }
-        self.settle(ground, refresh_primary, true)?;
+        if !matches!(
+            ground,
+            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
+        ) && !linear_cli_absent(&self.settings.reads.tracker_cli)
+        {
+            // Close ground can keep the item files after an unread tracker
+            // verdict. A full close still removes the lane's retry route.
+            self.read.settle(self.settings, refresh_primary)?;
+        }
         landing.disposed = disposal
             .filter(|_| record || open)
             .map(|d| state::LandingDisposal {
@@ -1510,19 +1505,6 @@ impl Close<'_> {
                 ..d.clone()
             });
         Ok(landing)
-    }
-
-    // A full close removes the lane's recovery route even when it keeps the item files.
-    fn settle(&self, ground: &Ground, refresh_primary: bool, replay: bool) -> Result<()> {
-        if !matches!(
-            ground,
-            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
-        ) && !linear_cli_absent(&self.settings.reads.tracker_cli)
-        {
-            self.read
-                .settle(refresh_primary, replay, self.named_delivery() == Some(true))?;
-        }
-        Ok(())
     }
 
     /// A merged item's branch-provable boxes completed from its merged pull
