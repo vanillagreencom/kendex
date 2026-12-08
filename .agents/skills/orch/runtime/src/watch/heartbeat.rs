@@ -348,7 +348,7 @@ fn wall_verdict(
     // The item's host as recorded, `local` included: the judge reads a
     // local item on this machine's listing whatever provider is set.
     let listing = listings.entry(owed.host.clone()).or_insert_with(|| {
-        accounts::roster_in_fleet(&ctx.settings, Some(&owed.host), time, &ctx.path)
+        accounts::roster(&ctx.settings, Some(&owed.host), time)
             .map_err(|cause| note("accounts", &cause))
             .ok()
     });
