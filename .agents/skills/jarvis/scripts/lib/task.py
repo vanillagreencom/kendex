@@ -325,9 +325,13 @@ class Task(Session):
                     # A task opens beside the controller: a window of its tmux
                     # session, or a terminal on its Herdr core.
                     where = [] if seat else ["--socket", terminal["server"], "--session", SESSION_NAME]
-                    opened, code, _, errors = self.runtime(
+                    opened, code, refusal, errors = self.runtime(
                         "launch", "--intent", intent_file, "--record", self.launched, *where,
                         "--window-name", args.name, host=seat)
+                    if refusal == "hc-program-exited":
+                        # A Herdr launch reads the harness that ended before
+                        # it drew as its own refusal; a tmux one reads it below.
+                        raise Refusal("native-exited", errors.strip())
                     if code:
                         raise Refusal("launch-refused", errors.strip())
                     pane = opened["pane"]

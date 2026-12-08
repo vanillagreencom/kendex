@@ -28,6 +28,10 @@ LANE_MAIL = SKILLS / "mailbox/scripts/lane-mail"
 BASH = os.environ["JARVIS_BASH"]
 # VGS bounds each call at 60 seconds. Leave time to print its answer.
 CALL_SECONDS = 55
+# The bound on a hand-over's wait for its transfer's own report, past the
+# call's deadline: a Herdr successor that never takes its brief settles
+# failed only after about 90 seconds.
+SETTLE_SECONDS = 600
 # A resume step's own launch bounds its wait; this ends only a call that
 # never answers, as the detached start's bound does.
 RESUME_SECONDS = 3600
@@ -441,7 +445,7 @@ class Session:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= min(self.deadline, time.monotonic() + 12):
-                        raise Refusal("record-unreadable")
+                        raise Refusal("record-unreadable", "session-lock-held")
                     time.sleep(0.05)
             try:
                 yield
@@ -1073,8 +1077,10 @@ class Session:
                 provider_stop=None, episode=None, *, auth_wall=None):
         with self.locked():
             record = self.read()
-            if not record or record.get("app_off"):
-                raise Refusal("app-off" if record and record.get("app_off") else "record-unreadable")
+            if record and record.get("app_off"):
+                raise Refusal("app-off")
+            if not record:
+                raise Refusal("record-unreadable", "no-session-record")
             status = self.status() if auth_wall is None else self.auth_recovery_status(auth_wall)
             answer = self.answer(record, status)
             if (auth_wall is not None and status["live"]
@@ -1092,25 +1098,26 @@ class Session:
                 # its own transition.
                 if (not status or status.get("live") or status.get("open_intents") or record.get("intent") == "stop"
                         or not (status.get("recorded") or {}).get("harness")):
-                    raise Refusal("record-unreadable")
+                    raise Refusal("record-unreadable", "controller-not-exited")
                 recorded = status["recorded"]
                 self.env = environment(recorded.get("harness"), policy=True)
                 record.update(intent="succeed", failure=None, reason="new-requested")
                 self.write(record)
                 return self._hand_over(record, "headroom", self.destination(recorded["harness"]), cause="dead")
             if answer["state"] != "running":
-                raise Refusal("record-unreadable")
+                raise Refusal("record-unreadable", "controller-not-running state=" + answer["state"]
+                              + " reason=" + answer["reason"])
             recorded = status["recorded"]
             seat = predecessor(recorded)
             self.env = environment(recorded.get("harness"), policy=True)
             if provider_stop:
                 if not seat or provider_stop != [recorded.get("session_id"), seat.key]:
-                    raise Refusal("record-unreadable")
+                    raise Refusal("record-unreadable", "provider-stop-names-another-controller")
                 return self.provider_stop(record, status, episode)
             choice = None
             if usage_wall:
                 if not seat or usage_wall != [recorded.get("session_id"), seat.key]:
-                    raise Refusal("record-unreadable")
+                    raise Refusal("record-unreadable", "usage-wall-names-another-controller")
                 recovery = None
                 if resume_cursor is not None:
                     try:
@@ -1290,7 +1297,7 @@ class Session:
         handoff = Path(self.home) / "state/handoff.md"
         contents = handoff.read_bytes()
         if not contents.strip():
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", "handoff-empty")
         # The header an earlier attempt put on the handoff is agent-runtime's
         # to write again: the body it takes holds none.
         body = self.path.parent / ("succeed-body-" + uuid.uuid4().hex + ".md")
@@ -1303,7 +1310,7 @@ class Session:
             body.unlink(missing_ok=True)
         if code:
             sys.stderr.write(errors)
-            raise Refusal("record-unreadable")
+            raise Refusal("record-unreadable", "handoff-refused")
         brief = self.path.parent / ("succeed-brief-" + uuid.uuid4().hex + ".txt")
         brief.write_text(start_brief(record.get("private_brief")))
         request = self.path.parent / ("succeed-request-" + uuid.uuid4().hex + ".json")
@@ -1339,6 +1346,10 @@ class Session:
                 result, code, refusal, errors = self.runtime("controller", "transfer", *self.reach(socket),
                                                              "--request", request, "--effect-exit", timeout=3600)
                 print(errors, end="", file=sys.stderr)
+                # From here the transfer's own report decides: every read
+                # runs under the settle's bound, the call's deadline its
+                # backstop.
+                self.deadline = max(self.deadline, time.monotonic() + SETTLE_SECONDS)
                 if code in (0, 75):
                     # The runner stands at its composer: the job proves it,
                     # then retires the predecessor, this call's own pane as
@@ -1372,16 +1383,25 @@ class Session:
         its outcome unconfirmed, as a Herdr predecessor's terminal read
         while its guard recovers it ends, leaves the intent to a reconcile,
         and a reconcile leaves an intent whose job still runs as it stands.
-        The wait runs to its own bound, past the call's deadline: a Herdr
-        successor that never takes its brief settles failed only after
-        about 90 seconds."""
-        deadline = time.monotonic() + 600
-        self.deadline = max(self.deadline, deadline)
-        while time.monotonic() < deadline:
-            status = self.status()
-            if not any(intent["op"] == "request-transfer" for intent in status.get("open_intents", [])):
-                return 0 if (status.get("recorded") or {}).get("generation") != generation else 3
+        The wait runs to the deadline the hand-over set from the settle's
+        bound. A read that is unread decides nothing: the wait goes on to
+        the transfer's own report, and a bound reached on an unread read
+        refuses with its cause."""
+        unread = None
+        while time.monotonic() < self.deadline:
+            try:
+                status = self.status()
+            except Refusal as failure:
+                if failure.reason != "record-unreadable":
+                    raise
+                unread = failure
+            else:
+                unread = None
+                if not any(intent["op"] == "request-transfer" for intent in status.get("open_intents", [])):
+                    return 0 if (status.get("recorded") or {}).get("generation") != generation else 3
             time.sleep(0.5)
+        if unread:
+            raise unread
         return 75
 
     def stop(self, origin):
@@ -1574,6 +1594,21 @@ def runs_under(pid, root):
         return pid == root
     except (op_fifo.Refusal, OSError, ValueError, IndexError, subprocess.SubprocessError):
         return False
+
+
+def refused(verb, reason, cause):
+    """The one stderr line a refused verb names its cause in. Status keeps
+    stderr silent: its answer is the read."""
+    if verb != "status":
+        print("jarvis-session: " + verb + "=refused reason=" + reason + " cause=" + cause, file=sys.stderr)
+
+
+def raised_in(failure):
+    """The function a refusal with no detail was raised in."""
+    trace = failure.__traceback__
+    while trace and trace.tb_next:
+        trace = trace.tb_next
+    return trace.tb_frame.f_code.co_name if trace else "unknown"
 
 
 def walk_unjudged(decision):
@@ -1941,6 +1976,7 @@ def main():
                 print("jarvis-session: attach=" + shlex.quote(str(ENTRY)) + " attach --home " + shlex.quote(session.home),
                       file=sys.stderr)
     except Refusal as failure:
+        refused(args.verb, failure.reason, failure.detail or "at=" + raised_in(failure))
         try:
             record = session.read()
         except Refusal:
@@ -1948,8 +1984,10 @@ def main():
         answer = session.answer(record, state=failure.state, reason=failure.reason, detail=failure.detail)
         code = 0 if args.verb == "status" else 1
         unread = True
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        answer = session.answer(state="blocked", reason="record-unreadable")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as failure:
+        cause = short(type(failure).__name__ + ": " + str(failure))
+        refused(args.verb, "record-unreadable", cause)
+        answer = session.answer(state="blocked", reason="record-unreadable", detail=cause)
         code = 0 if args.verb == "status" else 1
         unread = True
     if args.verb == "status" and args.mark_unread:

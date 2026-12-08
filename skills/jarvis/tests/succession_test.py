@@ -315,12 +315,16 @@ class SuccessionContract(SessionContract):
         before = self.controller()
         launched = len(self.started())
         answer, code = self.succeed(exited=True)
-        self.assertEqual((answer["reason"], code), ("record-unreadable", 1), self.stderr)
+        # A refusal names its cause in the answer's detail.
+        self.assertEqual((answer["reason"], answer["detail"], code), ("record-unreadable", "controller-not-exited", 1),
+                         self.stderr)
         self.assertEqual(len(self.started()), launched)
         self.sign_out(self.account)
         os.kill(self.started()[-1]["pid"], signal.SIGKILL)
         self.wait("stopped", "ended", seconds=30)
-        self.assertEqual(self.succeed()[0]["reason"], "record-unreadable")
+        answer = self.succeed()[0]
+        self.assertEqual((answer["reason"], answer["detail"]),
+                         ("record-unreadable", "controller-not-running state=stopped reason=ended"))
         self.call("start", keep_brief=True)
         self.wait("blocked", "sign-in-required")
         answer, code = self.succeed(exited=True)
@@ -589,10 +593,11 @@ class HandOverBound(unittest.TestCase):
         # The failure it stops: a transfer that answers its outcome
         # unconfirmed, as one that reads a Herdr predecessor's kept terminal
         # while its guard recovers it does, or that ends past the call's
-        # deadline, answered as handing-over or read with no reconcile: the
-        # intent stays open and the hand-over never answers its outcome.
+        # deadline, answered as handing-over, read with no reconcile, or
+        # ended by one unread status read: the intent stays open and the
+        # hand-over never answers its outcome.
         module = self.session_module()
-        test, seen = self, {"transferred": False, "settled": False, "unreconciled": 0}
+        test, seen = self, {"transferred": False, "settled": False, "unreconciled": 0, "unread": 0}
 
         class World(module.Session):
             def __init__(self, home):
@@ -612,6 +617,11 @@ class HandOverBound(unittest.TestCase):
                 # A read past the call's deadline is unread, as Session.status answers one.
                 if time.monotonic() >= self.deadline:
                     raise module.Refusal("record-unreadable")
+                # The first read after the transfer is unread, as a refused
+                # agent-runtime status read is.
+                if seen["transferred"] and not seen["unread"]:
+                    seen["unread"] += 1
+                    raise module.Refusal("record-unreadable", "agent-runtime controller status: unread")
                 # agent-runtime leaves the unconfirmed intent open until a reconcile settles it.
                 if seen["transferred"] and reconcile:
                     seen["settled"] = True
@@ -767,7 +777,7 @@ class ProviderStopDecision(unittest.TestCase):
                     def __init__(self, home):
                         self.home, self.path = str(home), home / "jarvis-session.json"
                         # The home's successors open on tmux.
-                        self.host = ""
+                        self.host, self.deadline = "", time.monotonic() + 60
 
                     def fleet(self):
                         return self.path.with_name("fleet.json")

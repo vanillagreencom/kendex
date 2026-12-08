@@ -1677,13 +1677,33 @@ class HerdrTaskContract(TaskContract):
     def task_windows(self):
         return self.core.live()
 
+    def tmux(self, *args):
+        """A row's read of the windows beside the controller, answered on the
+        core: each live terminal stands for a window, its address for the
+        window id. Any other tmux command has no Herdr counterpart."""
+        if args[0] != "list-windows":
+            raise AssertionError("tmux-only: " + " ".join(args))
+        assert args[args.index("-F") + 1] == "#{window_id}", args
+        return SimpleNamespace(stdout="".join(address + "\n" for address in self.core.live()))
 
-# The launch contract holds a task's launch, completion and cleanup on
-# Herdr. Every other row judges accounts, setup screens or workers, which no
-# host changes: its tmux run is the proof.
-for _name in [name for name in vars(TaskContract) if name.startswith("test_") and name != "test_launch_contract"]:
-    setattr(HerdrTaskContract, _name, unittest.skip("tmux-run: test_launch_contract holds the Herdr launch")(
-        getattr(TaskContract, _name)))
+
+# Rows whose surface is tmux's alone: their tmux run is the proof.
+HERDR_TASK_SKIPS = {
+    "test_cleanup_front_window": "tmux-only: a session's front window; a Herdr terminal is attached on its own",
+    "test_no_task_window_takes_the_live_window_name": "tmux-only: tmux window names and their format strings",
+    "test_a_task_whose_server_ended_reads_controller_ended":
+        "tmux-only: a tmux server that ended or whose socket another server took",
+    "test_expiry_preserves_a_live_task_after_a_terminal_timeout":
+        "tmux-only fault: a stopped tmux server that cannot answer the identity probe",
+    "test_expired_failed_task_scratch_is_removed_and_results_are_kept":
+        "tmux-only: a person closing a task's window; a guarded Herdr terminal recovers its program",
+    "test_an_unconfirmed_close_keeps_the_cleanup_pending": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_expired_launch_retains_rollback_ownership": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_a_short_task_is_judged_up_to_the_wall_and_on_its_projected_wall":
+        "host-neutral: the account judge's seat read; the row seats the tmux record's harness identity",
+}
+for _name, _reason in HERDR_TASK_SKIPS.items():
+    setattr(HerdrTaskContract, _name, unittest.skip(_reason)(getattr(TaskContract, _name)))
 
 
 if __name__ == "__main__":

@@ -139,6 +139,8 @@ class PrivateHerdr:
         self.sockets = Path(tempfile.mkdtemp(prefix="jarvis-hc-", dir=base))
         self.sockets.chmod(0o700)
         self.env = dict(env, HC_SOCKET=str(self.sockets / "hc.sock"), XDG_RUNTIME_DIR=str(self.sockets))
+        # Named whole: a row that narrows the world's PATH still reaches its core.
+        self.hc = shutil.which("hc")
         guard = login / ".local/bin/agent-terminal-shell"
         guard.parent.mkdir(parents=True, exist_ok=True)
         # A first start runs its launch words with the managed mark cleared.
@@ -155,7 +157,7 @@ class PrivateHerdr:
         self.id = self.engine("server", "status", "--json")["core"]["id"]
 
     def engine(self, *words, check=True):
-        result = subprocess.run(["hc", *words], env=self.env, capture_output=True, text=True, timeout=30)
+        result = subprocess.run([self.hc, *words], env=self.env, capture_output=True, text=True, timeout=30)
         if check and result.returncode:
             raise AssertionError("hc " + " ".join(words) + " exit=" + str(result.returncode) + "\n" + result.stderr)
         try:
@@ -172,7 +174,7 @@ class PrivateHerdr:
 
     def stop(self):
         LIVE_CORES.pop(id(self), None)
-        subprocess.run(["hc", "server", "stop"], env=self.env, capture_output=True, timeout=30)
+        subprocess.run([self.hc, "server", "stop"], env=self.env, capture_output=True, timeout=30)
         shutil.rmtree(self.sockets, ignore_errors=True)
 
 

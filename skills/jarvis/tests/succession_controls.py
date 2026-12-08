@@ -28,8 +28,8 @@ DEFECTS = (
      "HandOverBound.test_an_unfinished_transfer_that_fails_does_not_count_as_a_hand_over"),
     # Without the reconcile, a transfer whose job ended unconfirmed stays open.
     ("settle reconcile", SESSION,
-     '            status = self.status()\n            if not any(intent["op"] == "request-transfer"',
-     '            status = self.status(reconcile=False)\n            if not any(intent["op"] == "request-transfer"',
+     "            try:\n                status = self.status()\n",
+     "            try:\n                status = self.status(reconcile=False)\n",
      "HandOverBound.test_an_unconfirmed_transfer_is_settled_by_the_reconcile"),
     # A walled account is kept as a context mark keeps it.
     ("walled", SESSION, '"headroom" if account_walled else "context"', '"context"',
