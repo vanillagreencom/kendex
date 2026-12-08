@@ -1469,9 +1469,25 @@ fn launch_cap(path: &Path, host: &Host, cloud: bool) -> Result<(u32, &'static st
 
 pub(crate) struct QueuedLaunchCandidate<'a> {
     pub(crate) item: &'a str,
-    pub(crate) tracker: Option<&'a str>,
-    pub(crate) repo: Option<&'a str>,
-    record: Option<&'a Lane>,
+    tracker: Option<&'a str>,
+    repo: Option<&'a str>,
+    pub(crate) record: Option<&'a Lane>,
+}
+
+impl<'a> QueuedLaunchCandidate<'a> {
+    pub(crate) fn new(item: &'a str, record: Option<&'a Lane>, repo: Option<&'a str>) -> Self {
+        let (tracker, repo) = match record.filter(|lane| lane.status != LaneStatus::Done) {
+            Some(lane) => (lane.tracker.as_deref(), lane.repo.as_deref()),
+            None if super::accept::issue_number(item).is_some() => (Some("github"), repo),
+            None => (Some("linear"), repo),
+        };
+        Self {
+            item,
+            tracker,
+            repo,
+            record,
+        }
+    }
 }
 
 pub(crate) fn queued_launch_candidates<'a>(
@@ -1487,66 +1503,57 @@ pub(crate) fn queued_launch_candidates<'a>(
             return None;
         }
         let record = fleet.lanes.iter().rfind(|lane| lane.item == *item);
-        let (tracker, repo) = match record.filter(|lane| lane.status == LaneStatus::Stopped) {
-            Some(lane) => (lane.tracker.as_deref(), lane.repo.as_deref()),
-            None if super::accept::issue_number(item).is_some() => (Some("github"), repo),
-            None => (Some("linear"), repo),
-        };
-        Some(QueuedLaunchCandidate {
-            item,
-            tracker,
-            repo,
-            record,
-        })
+        Some(QueuedLaunchCandidate::new(item, record, repo))
     })
 }
 
-pub(crate) enum QueuedLaunchChecks<'a> {
-    AtCapacity,
-    Judged(Vec<(&'a str, Result<()>)>),
+pub(crate) enum LaunchPlace {
+    Worker,
+    Join,
 }
 
-/// The overseer's heartbeat rechecks the queue in order against the
-/// current holders when the ordinary cap has room. Each row uses the
-/// admission inputs known before a complete launch request is prepared.
-pub(crate) fn queued_launch_checks<'a>(
+/// A snapshot of ordinary worker charges for the heartbeat, not an admission.
+pub(crate) fn ordinary_occupancy(
     path: &Path,
-    fleet: &'a FleetState,
+    fleet: &FleetState,
     env: &Env,
-    repo: Option<&'a str>,
     host: &Host,
-    reads: &admission::HeartbeatReads,
-) -> Result<QueuedLaunchChecks<'a>> {
-    let mut candidates = queued_launch_candidates(fleet, repo).peekable();
-    if candidates.peek().is_none() {
-        return Ok(QueuedLaunchChecks::Judged(Vec::new()));
-    }
+) -> Result<Occupancy> {
     let (cap, _) = launch_cap(path, host, false)?;
-    let occupied =
-        occupancy::occupancy(&fleet.lanes, &fleet.intents, None, env.now_secs, host, cap);
-    if occupied.occupancy >= cap {
-        return Ok(QueuedLaunchChecks::AtCapacity);
-    }
-    Ok(QueuedLaunchChecks::Judged(
-        candidates
-            .map(|candidate| {
-                (
-                    candidate.item,
-                    queued_launch_check(path, fleet, candidate, env, host, reads),
-                )
-            })
-            .collect(),
+    Ok(occupancy::occupancy(
+        &fleet.lanes,
+        &fleet.intents,
+        None,
+        env.now_secs,
+        host,
+        cap,
+        occupancy::SandboxPower::Advisory,
     ))
 }
 
-fn queued_launch_check(
+/// A wall handoff needs its exact replacement request before the locked
+/// launch can credit it.
+pub(crate) fn replaces_ordinary_charge(
+    occupied: &Occupancy,
+    record: Option<&Lane>,
+    host: &Host,
+) -> bool {
+    record.is_some_and(|lane| {
+        matches!(lane.status, LaneStatus::Stopped | LaneStatus::Parked)
+            && !lane.extra.contains_key(WALL_TRANSFER)
+            && occupancy::replaces_ordinary_charge(occupied, lane, host)
+    })
+}
+
+/// Read-only admission using the inputs known before preparing a launch request.
+pub(crate) fn queued_launch_check(
     path: &Path,
     fleet: &FleetState,
     candidate: QueuedLaunchCandidate<'_>,
     env: &Env,
     host: &Host,
     reads: &admission::HeartbeatReads,
-) -> Result<()> {
+) -> Result<LaunchPlace> {
     let project = host
         .accounts
         .expect("the heartbeat supplies fleet settings")
@@ -1559,7 +1566,8 @@ fn queued_launch_check(
         repo,
         record,
     } = candidate;
-    let relaunch = record.filter(|lane| lane.status == LaneStatus::Stopped);
+    let relaunch =
+        record.filter(|lane| matches!(lane.status, LaneStatus::Stopped | LaneStatus::Parked));
     let (checkout, read_only) = match relaunch {
         Some(lane) => (
             lane.extra
@@ -1609,7 +1617,12 @@ fn queued_launch_check(
         env,
         host,
     )
-    .map(drop)
+    .map(|judged| match judged {
+        admission::LaunchJudgement::Join(_) => LaunchPlace::Join,
+        admission::LaunchJudgement::First(_) | admission::LaunchJudgement::Relaunch { .. } => {
+            LaunchPlace::Worker
+        }
+    })
 }
 
 fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
@@ -1716,7 +1729,15 @@ pub(super) fn launch_lane(
         if cloud {
             occupancy::cloud_occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
         } else {
-            occupancy::occupancy(&lanes, &intents, replacing, env.now_secs, host, cap)
+            occupancy::occupancy(
+                &lanes,
+                &intents,
+                replacing,
+                env.now_secs,
+                host,
+                cap,
+                occupancy::SandboxPower::Locked,
+            )
         }
     };
     if let Some(intent) = journal::open_intent(&intents, EffectOp::LaunchSession, &r.item)? {
@@ -5047,7 +5068,16 @@ mod tests {
             let fleet = fleet(&path);
             assert_eq!(fleet.lanes[0].reservation.as_ref(), Some(&reservation));
             let charges_at = |secs| {
-                occupancy::occupancy(&fleet.lanes, &fleet.intents, None, secs, &host, 1).occupancy
+                occupancy::occupancy(
+                    &fleet.lanes,
+                    &fleet.intents,
+                    None,
+                    secs,
+                    &host,
+                    1,
+                    occupancy::SandboxPower::Locked,
+                )
+                .occupancy
             };
             let handoff_end = after_expiry + WALL_RESERVATION_SECS;
             assert_eq!(charges_at(handoff_end - 1), 1);

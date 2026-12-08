@@ -2106,8 +2106,23 @@ fn judge_relaunch_holds(
             // A tracker issue may have become an owner ask since admission.
             refuse_owner_ask(&record.item, &observed.item)?;
             queued_eligibility(&record.item, &observed, reads, heartbeat)?;
+            let mut ancestors = Vec::new();
+            // Select Work ranks resumes only after the live ancestor gate.
+            if tracker == "linear" && heartbeat.is_some() {
+                launch_blockers(&record.item, &observed.item, |parent| {
+                    let read = item_observation(reads, heartbeat, tracker, parent, repo)?;
+                    ancestors.push((parent.to_owned(), read.item.uuid.clone()));
+                    Ok(read)
+                })?;
+            }
             if tracker == "linear" && !record.read_only {
-                owner_ask_blockers(host.accounts, &record.item, &observed.item, &[], heartbeat)?;
+                owner_ask_blockers(
+                    host.accounts,
+                    &record.item,
+                    &observed.item,
+                    &ancestors,
+                    heartbeat,
+                )?;
             }
             Some(observed)
         }

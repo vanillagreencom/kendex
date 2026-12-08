@@ -348,6 +348,19 @@ fn retained_charge(lane: &Lane, ids: &Identities) -> Option<Charge> {
     execution_charge(lane, ids.wake.as_ref(), ChargeReason::Wake)
 }
 
+/// Credit only a known replaceable charge. Unread occupancy is not room,
+/// and a detached wake that still owns execution keeps its place.
+pub(super) fn replaces_ordinary_charge(occupied: &Occupancy, lane: &Lane, host: &Host) -> bool {
+    occupied.charges.iter().any(|charge| {
+        let ChargeSource::Lane { item } = &charge.source;
+        item == &lane.item
+            && matches!(
+                charge.reason,
+                ChargeReason::Reservation | ChargeReason::Sandbox
+            )
+    }) && retained_charge(lane, &read_identities(lane, host)).is_none()
+}
+
 /// The fleet's one spelling, which its launch lock is named by: the state
 /// file's directory resolved physically, else its own spelling with
 /// trailing slashes off, then the file name.
@@ -435,6 +448,7 @@ pub(super) fn occupancy(
     now_secs: u64,
     host: &Host,
     cap: u32,
+    power: SandboxPower,
 ) -> Occupancy {
     let listing = |provider: &str| {
         let reads = host
@@ -450,7 +464,7 @@ pub(super) fn occupancy(
         now_secs,
         host,
         cap,
-        Count::LaneCap(&listing),
+        Count::LaneCap(&listing, power),
     )
 }
 
@@ -488,18 +502,27 @@ pub(super) fn cloud_occupancy(
 
 type SandboxListing<'a> = dyn Fn(&str) -> Result<String, String> + 'a;
 
+#[derive(Clone, Copy)]
+pub(super) enum SandboxPower {
+    Locked,
+    Advisory,
+}
+
 enum Count<'a> {
-    LaneCap(&'a SandboxListing<'a>),
+    LaneCap(&'a SandboxListing<'a>, SandboxPower),
     CloudCap,
     Accounts,
 }
 
-fn listed_stopped(lane: &Lane, listing: &str) -> Result<bool, String> {
+fn listed_stopped(lane: &Lane, listing: &str, power: SandboxPower) -> Result<bool, String> {
     let sandbox =
         hosted::lane_sandbox(listing, lane)?.ok_or_else(|| "sandbox-state-unlisted".to_owned())?;
     match sandbox.state.as_str() {
         "stopped" => Ok(true),
         "started" => Ok(false),
+        // The SSH list uses its ownership marker, not a power state. Ranking
+        // may credit this kept clone without changing locked occupancy.
+        "hosted" if matches!(power, SandboxPower::Advisory) => Ok(false),
         _ => Err("sandbox-state-unrecognized".to_owned()),
     }
 }
@@ -529,7 +552,7 @@ fn counted(
             (None, true) => cloud_charge(lane, open, now_secs),
             (None, false) => {
                 lane_charge_with_sandbox(lane, open, now_secs, &read_identities(lane, host), || {
-                    let Count::LaneCap(read) = count else {
+                    let Count::LaneCap(read, power) = count else {
                         return Ok(false);
                     };
                     let provider = hosted::host_of(lane);
@@ -538,7 +561,7 @@ fn counted(
                         .or_insert_with(|| read(provider))
                         .as_deref()
                         .map_err(Clone::clone)?;
-                    listed_stopped(lane, listing)
+                    listed_stopped(lane, listing, power)
                 })
             }
         };
@@ -776,6 +799,27 @@ mod tests {
             Some(ChargeReason::Wake),
             "a live wake is owned execution the relaunch does not replace"
         );
+        for wake in [
+            json!({"pid": 300, "start": "ticks:3"}),
+            json!({"pid": 400, "start": "ticks:4"}),
+        ] {
+            wake_only.extra.insert("wake".into(), wake);
+            wake_only.reservation = Some(Reservation {
+                reason: "resume".into(),
+                until: "2099-01-01T00:00:00Z".into(),
+            });
+            let occupied = occupancy(
+                std::slice::from_ref(&wake_only),
+                &[],
+                None,
+                0,
+                &host,
+                1,
+                SandboxPower::Advisory,
+            );
+            assert_eq!(occupied.occupancy, 1);
+            assert!(!replaces_ordinary_charge(&occupied, &wake_only, &host));
+        }
     }
 
     /// A deliberate reservation holds its slot to its term and no longer:
@@ -855,7 +899,7 @@ mod tests {
             cloud("S", LaneStatus::Stopped),
             cloud("P", LaneStatus::Preparing),
         ];
-        let local = occupancy(&lanes, &[], None, 0, &host, 1);
+        let local = occupancy(&lanes, &[], None, 0, &host, 1, SandboxPower::Locked);
         assert_eq!((local.cap, local.occupancy), (1, 1));
         assert_eq!(local.charges[0].source, lane_source(&lanes[0]));
         let cloud_count = cloud_occupancy(&lanes, &[], None, 0, &host, 1);
@@ -871,6 +915,8 @@ mod tests {
 
     #[test]
     fn stopped_kept_sandboxes_charge_by_provider_power_read_once_per_host() {
+        use SandboxPower::{Advisory, Locked};
+
         let host = super::super::testing::host();
         let kept = |item: &str| {
             serde_json::from_value::<Lane>(json!({
@@ -883,11 +929,18 @@ mod tests {
             .unwrap()
         };
         let lanes = [kept("KEN-A"), kept("KEN-B")];
-        // The provider's list reports its power in the second TSV field.
-        for (power, expected) in [
-            (Ok("stopped"), None),
-            (Ok("started"), Some((ChargeReason::Sandbox, None))),
+        // The provider's list reports its state in the second TSV field.
+        for (mode, power, expected) in [
+            (Advisory, Ok("stopped"), None),
+            (Advisory, Ok("started"), Some((ChargeReason::Sandbox, None))),
+            (Advisory, Ok("hosted"), Some((ChargeReason::Sandbox, None))),
             (
+                Locked,
+                Ok("hosted"),
+                Some((ChargeReason::Unknown, Some("sandbox-state-unrecognized"))),
+            ),
+            (
+                Advisory,
                 Err("host-busy step=list"),
                 Some((ChargeReason::Unknown, Some("host-busy step=list"))),
             ),
@@ -904,8 +957,16 @@ mod tests {
                     })
                     .map_err(str::to_owned)
             };
-            let count = counted(&lanes, &[], None, 0, &host, 2, Count::LaneCap(&listing));
-            let expected: Vec<_> = lanes
+            let count = counted(
+                &lanes,
+                &[],
+                None,
+                0,
+                &host,
+                2,
+                Count::LaneCap(&listing, mode),
+            );
+            let expected_charges: Vec<_> = lanes
                 .iter()
                 .filter_map(|lane| {
                     expected.map(|(reason, cause)| Charge {
@@ -915,9 +976,18 @@ mod tests {
                     })
                 })
                 .collect();
-            assert_eq!(count.charges, expected, "{power:?}");
-            assert_eq!(count.occupancy as usize, expected.len(), "{power:?}");
+            assert_eq!(count.charges, expected_charges, "{power:?}");
+            assert_eq!(
+                count.occupancy as usize,
+                expected_charges.len(),
+                "{power:?}"
+            );
             assert_eq!(calls.get(), 1, "{power:?}");
+            assert_eq!(
+                replaces_ordinary_charge(&count, &lanes[0], &host),
+                expected.is_some_and(|(reason, _)| reason == ChargeReason::Sandbox),
+                "{power:?}"
+            );
         }
     }
 

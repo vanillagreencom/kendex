@@ -892,7 +892,16 @@ fn idle_tracker_pass_probes_and_refreshes_for_changes() {
             let latest = shared.lock().unwrap();
             let inventory = latest.tracker.as_ref().unwrap();
             assert_eq!(inventory.read_at, first);
-            assert!(inventory.owed.is_empty());
+            if trigger == "parked-stops" {
+                let owed: Vec<_> = inventory
+                    .owed
+                    .iter()
+                    .map(|item| (item.id.as_str(), item.lane.as_str()))
+                    .collect();
+                assert_eq!(owed, [("KEN-1", "parked")]);
+            } else {
+                assert!(inventory.owed.is_empty(), "{trigger}");
+            }
         }
         let initial_calls = world.linear_calls().len();
         let changed = matches!(trigger, "owed" | "triage");
@@ -1148,9 +1157,8 @@ fn a_stopped_mixed_lane_checks_its_linear_items_on_a_new_github_close() {
 }
 
 /// The recorded watch's answer on the owed world (`recorded/owed.lines`:
-/// nine lines with their state, priority and lane). The owed rows match the
-/// recorded lines field for field, in the recorded order; the wall verdict
-/// is the heartbeat's.
+/// nine lines with their state, priority and lane). The watch preserves
+/// each line's fields, adds the parked lane and uses tracker priority order.
 #[test]
 fn the_owed_inventory_matches_the_released_recorded_lines() {
     let mut world = World::new();
@@ -1236,10 +1244,21 @@ fn the_owed_inventory_matches_the_released_recorded_lines() {
             )
         })
         .collect();
-    let expected: Vec<String> = recorded
+    let mut recorded_by_id: BTreeMap<_, _> = recorded
         .iter()
-        .map(|l| l.split(" verdict=").next().unwrap().to_owned())
+        .map(|l| {
+            (
+                l.split_whitespace().nth(1).unwrap(),
+                l.split(" verdict=").next().unwrap(),
+            )
+        })
         .collect();
+    recorded_by_id.insert("KEN-4", "owed KEN-4 state=in-review priority=2 lane=parked");
+    let expected = [
+        "KEN-11", "KEN-3", "KEN-10", "KEN-12", "KEN-13", "KEN-2", "KEN-4", "KEN-5", "KEN-6",
+        "KEN-9",
+    ]
+    .map(|id| recorded_by_id[id]);
     assert_eq!(got, expected);
     let deliveries: Vec<(String, Option<String>)> = inventory
         .owed
@@ -1271,7 +1290,7 @@ fn the_owed_inventory_matches_the_released_recorded_lines() {
             .iter()
             .filter(|o| o.state == OwedState::InReview)
             .count(),
-        3
+        4
     );
 }
 
@@ -4359,7 +4378,7 @@ fn the_heartbeat_applies_selection_holds_and_reports_the_stopped_blocker() {
             "started",
             json!(2),
             json!({"labels": ["blocked"], "blocked_by_open": ["KEN-1"], "blocked_by": ["KEN-1"], "blocked_by_launch": ["KEN-1"]}),
-            None,
+            Some("state=in-progress priority=2"),
             false,
         ),
         (
@@ -4464,14 +4483,21 @@ fn the_heartbeat_applies_selection_holds_and_reports_the_stopped_blocker() {
         .map(String::as_str)
         .filter(|l| l.starts_with("owed "))
         .collect();
-    let mut expected: Vec<(&str, String)> = rows
+    let mut expected: Vec<_> = rows
         .iter()
-        .filter_map(|(id, _, _, _, _, line, _)| {
-            line.map(|line| (*id, format!("owed {id} {line} lane=none verdict=queue")))
+        .filter_map(|(id, _, _, priority, _, line, _)| {
+            line.map(|line| {
+                let lane = if *id == "KEN-24" { "parked" } else { "none" };
+                (
+                    priority.as_u64().unwrap_or(u64::MAX),
+                    *id,
+                    format!("owed {id} {line} lane={lane} verdict=queue"),
+                )
+            })
         })
         .collect();
     expected.sort();
-    let expected: Vec<&str> = expected.iter().map(|(_, line)| line.as_str()).collect();
+    let expected: Vec<&str> = expected.iter().map(|(_, _, line)| line.as_str()).collect();
     assert_eq!(owed, expected, "{lines:?}");
     let mut unblocked: Vec<&str> = rows.iter().filter(|row| row.6).map(|row| row.0).collect();
     unblocked.sort();
@@ -4575,6 +4601,647 @@ fn queue_context(world: &World, extra: &[(&str, &str)]) -> heartbeat::Context {
         nonce: 7,
         owner: None,
     }
+}
+
+#[test]
+fn priority_orders_the_owed_inventory() {
+    if !isolated_row("priority_orders_the_owed_inventory") {
+        return;
+    }
+    let mut world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "lanes": [
+        queue_lane(&world, "KEN-2", "stopped", None, &["src/b.sh"])
+    ]}));
+    let items = [
+        item("KEN-1", SINCE, "Todo", "unstarted", json!(3), &[]),
+        item("KEN-2", SINCE, "In Progress", "started", json!(2), &[]),
+        item("KEN-3", SINCE, "Backlog", "backlog", json!(1), &[]),
+        item("KEN-4", SINCE, "Todo", "unstarted", json!(2), &[]),
+        item("KEN-0", SINCE, "Todo", "unstarted", json!(0), &[]),
+    ];
+    priority_tracker(&mut world, &items);
+    let ctx = world.context(world.settings(&[]), None);
+    let shared = ctx.shared.clone();
+    pass(
+        &mut tracker::body(ctx),
+        &mut Baseline::default(),
+        &FakeClock::new(),
+        SINCE_EPOCH + 1000,
+    )
+    .unwrap();
+    let latest = shared.lock().unwrap();
+    let inventory = latest.tracker.as_ref().unwrap();
+    let items: Vec<_> = inventory
+        .owed
+        .iter()
+        .map(|item| (item.id.as_str(), item.lane.as_str()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("KEN-3", "none"),
+            ("KEN-2", "stopped"),
+            ("KEN-4", "none"),
+            ("KEN-1", "none"),
+            ("KEN-0", "none")
+        ]
+    );
+}
+
+fn priority_tracker(world: &mut World, items: &[Value]) {
+    world.linear("statuses list", statuses());
+    world.linear("issues list", json!({"body": items}));
+    let nodes: Vec<_> = items.iter().map(|i| json!({"identifier": i["id"], "state": {"type": i["state_type"]}, "children": {"nodes": []}})).collect();
+    world.linear(
+        "issues bulk-get",
+        json!({"body": {"issues": {"nodes": nodes}}}),
+    );
+}
+
+#[test]
+fn priority_queue_outranks_lower_parked_resume() {
+    if !isolated_row("priority_queue_outranks_lower_parked_resume") {
+        return;
+    }
+    for (queued, parked_priority, cap, due, parent_held, expected) in [
+        (1, 2, "1", true, false, "verdict=outranked by=KEN-Q"),
+        (2, 2, "1", true, false, "verdict=queue"),
+        (2, 3, "1", true, false, "verdict=outranked by=KEN-Q"),
+        (2, 3, "2", true, false, "verdict=queue"),
+        (1, 2, "1", false, false, "verdict=queue"),
+        (3, 1, "1", false, false, "verdict=queue"),
+        (3, 1, "1", true, false, "verdict=queue"),
+        (
+            3,
+            1,
+            "1",
+            true,
+            true,
+            "verdict=launch-blocked blockers=KEN-B",
+        ),
+    ] {
+        let mut world = parked_merge_world();
+        world.linear("teams get", json!({"body": {"key": "KEN"}}));
+        let mut parked = queue_lane(&world, "KEN-8", "parked", None, &["src/b.sh"]);
+        parked["parked"] = json!({"until_pr": 8, "until_repo": "owner/repo", "at": SINCE});
+        if !due {
+            let mut waiting = merged_pull(8, "dependency");
+            waiting["state"] = json!("open");
+            waiting["merged_at"] = Value::Null;
+            world.gh("repos/owner/repo/pulls/8", json!({"body": waiting}));
+        }
+        parked["checkout"] = json!(world.dir.path());
+        world.write_fleet(
+            &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [parked]}),
+        );
+        let mut items = vec![
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
+            item(
+                "KEN-8",
+                SINCE,
+                "In Progress",
+                "started",
+                json!(parked_priority),
+                &[],
+            ),
+        ];
+        if parent_held {
+            items[1]["parent_id"] = json!("KEN-P");
+            items.push(item(
+                "KEN-P",
+                SINCE,
+                "Todo",
+                "unstarted",
+                Value::Null,
+                &["KEN-B"],
+            ));
+        }
+        let lines = priority_heartbeat(&mut world, &items, cap, false);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| *line == "EVENT parked-merged KEN-8 pr=8 repo=owner/repo")
+                .count(),
+            usize::from(due),
+            "{lines:?}"
+        );
+        let queue_verdict = if due && !parent_held && parked_priority < queued {
+            "outranked by=KEN-8"
+        } else {
+            "ready"
+        };
+        let ranked: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("owed ") || line.starts_with("launch-queue "))
+            .collect();
+        assert_eq!(ranked.len(), 2, "{lines:?}");
+        assert!(
+            ranked[usize::from(parked_priority <= queued)]
+                .contains(&format!("launch-queue KEN-Q verdict={queue_verdict}")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.contains(&format!(
+                "owed KEN-8 state=in-progress priority={parked_priority} lane=parked {expected}"
+            )),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
+    if !isolated_row("priority_owed_candidate_outranks_only_ready_work_it_can_displace") {
+        return;
+    }
+    for (case, priority, queued, cap, expected) in [
+        ("first", Some(1), Some(3), "1", "outranked by=KEN-9"),
+        ("first", Some(2), Some(3), "1", "outranked by=KEN-9"),
+        ("equal", Some(2), Some(2), "1", "ready"),
+        ("unset queue", Some(4), None, "1", "outranked by=KEN-9"),
+        ("unset owed", None, Some(4), "1", "ready"),
+        ("two places", Some(2), Some(3), "2", "ready"),
+        ("blocked label", Some(2), Some(3), "1", "ready"),
+        ("owner ask", Some(2), Some(3), "1", "ready"),
+        ("blocker", Some(2), Some(3), "1", "ready"),
+        ("stopped", Some(2), Some(3), "1", "outranked by=KEN-9"),
+        ("reserved", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox owed", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox queued", Some(2), Some(3), "1", "no room"),
+        ("standing sandbox SSH", Some(2), Some(3), "2", "ready"),
+        ("standing sandbox started", Some(2), Some(3), "2", "ready"),
+        ("stopped with own hold", Some(2), Some(3), "1", "ready"),
+        ("stopped with held parent", Some(2), Some(3), "1", "ready"),
+        ("queued with held parent", Some(2), Some(3), "1", "ready"),
+        ("stopped with unread parent", Some(2), Some(3), "1", "ready"),
+        ("parent owner binding", Some(2), Some(3), "1", "ready"),
+        (
+            "unrelated owner binding",
+            Some(2),
+            Some(3),
+            "1",
+            "outranked by=KEN-9",
+        ),
+        ("walled", Some(2), Some(3), "1", "ready"),
+        ("running", Some(2), Some(3), "2", "ready"),
+    ] {
+        let mut world = queued_world();
+        let running = (case == "running").then(Owned::sleep);
+        let queued_resume = matches!(
+            case,
+            "queued with held parent"
+                | "standing sandbox queued"
+                | "standing sandbox SSH"
+                | "standing sandbox started"
+        );
+        let launch_queue = if queued_resume {
+            json!(["KEN-Q", "KEN-9"])
+        } else {
+            json!(["KEN-Q"])
+        };
+        let lanes = match case {
+            "walled"
+            | "stopped"
+            | "reserved"
+            | "standing sandbox owed"
+            | "standing sandbox queued"
+            | "standing sandbox SSH"
+            | "standing sandbox started"
+            | "parent owner binding"
+            | "unrelated owner binding"
+            | "stopped with own hold"
+            | "stopped with held parent"
+            | "queued with held parent"
+            | "stopped with unread parent" => {
+                let mut stopped = queue_lane(&world, "KEN-9", "stopped", None, &["src/b.sh"]);
+                stopped["checkout"] = json!(world.dir.path());
+                if case == "walled" {
+                    stopped["account"] = json!(world.dir.path().join("home/.claude"));
+                    stopped["model"] = json!("claude-fable-5-1");
+                    stopped["effort"] = json!("high");
+                }
+                if case == "reserved" {
+                    stopped["reservation"] =
+                        json!({"reason": "resume", "until": "2099-01-01T00:00:00Z"});
+                }
+                if case.starts_with("standing sandbox") {
+                    let provider = world.dir.path().join("sandbox-provider");
+                    let state = if case == "standing sandbox SSH" {
+                        "hosted"
+                    } else {
+                        "started"
+                    };
+                    std::fs::write(
+                        &provider,
+                        format!(r#"#!/bin/sh
+case "$1" in
+  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=local\n';;
+  list) printf 'owner/repo/KEN-9\t{state}\t1h\tlane-9\n';;
+  accounts) exit 2;;
+  *) exit 1;;
+esac
+"#),
+                    )
+                    .unwrap();
+                    std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                    stopped["kind"] = json!("ssh");
+                    stopped["host"] = json!(provider);
+                    stopped["sandbox"] = json!("standing");
+                }
+                vec![stopped]
+            }
+            "running" => vec![queue_lane(
+                &world,
+                "KEN-9",
+                "running",
+                running.as_ref(),
+                &["src/b.sh"],
+            )],
+            _ => Vec::new(),
+        };
+        world.write_fleet(
+            &json!({"issue_id": "oversee", "launch_queue": launch_queue, "lanes": lanes}),
+        );
+        let blockers: &[&str] = if matches!(case, "blocker" | "stopped with own hold") {
+            &["KEN-B"]
+        } else {
+            &[]
+        };
+        let mut owed = item(
+            "KEN-9",
+            SINCE,
+            "In Progress",
+            "started",
+            json!(priority),
+            blockers,
+        );
+        if case == "blocked label" {
+            owed["labels"] = json!(["blocked"]);
+        }
+        owed["owner_ask"] = json!(case == "owner ask");
+        let mut items = vec![
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(queued), &[]),
+            owed,
+        ];
+        if case.ends_with("held parent") || case.ends_with("unread parent") {
+            items[1]["parent_id"] = json!("KEN-P");
+        }
+        if case.ends_with("held parent") {
+            items.push(item(
+                "KEN-P",
+                SINCE,
+                "Todo",
+                "unstarted",
+                Value::Null,
+                &["KEN-B"],
+            ));
+        }
+        let owner_settings: &[(&str, &str)] = if case.ends_with("owner binding") {
+            items[1]["parent_id"] = json!("KEN-P");
+            // The completed projection no longer appears in blocked_by_launch.
+            items.push(item("KEN-P", SINCE, "Todo", "unstarted", Value::Null, &[]));
+            let owner_box = world.dir.path().join("tmp/lane-mail/overseer");
+            std::fs::create_dir_all(&owner_box).unwrap();
+            let uuid = if case == "parent owner binding" {
+                "uuid-KEN-P"
+            } else {
+                "uuid-KEN-other"
+            };
+            let ask = json!({"id":"ask-1","kind":"ask","to":"owner","issue":"old-spelling","text":"May we proceed?"});
+            let binding = json!({
+                "kind":"owner-projection","re":"ask-1",
+                "projection":{
+                    "key":"ask-uuid",
+                    "binding":{
+                        "issue_id":"ask-uuid",
+                        "identifier":"OWNER-1",
+                        "url":"https://linear.app/test/issue/OWNER-1",
+                        "relations":[{"id":"relation-uuid","issue_id":uuid}]
+                    }
+                }
+            });
+            std::fs::write(
+                owner_box.join("to-overseer.jsonl"),
+                format!("{ask}\n{binding}\n"),
+            )
+            .unwrap();
+            &[
+                ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
+                ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
+            ]
+        } else {
+            &[]
+        };
+        let (ctx, tracker) =
+            priority_contexts(&mut world, &items, cap, case == "walled", owner_settings);
+        let lines = run_priority_heartbeat(&world, ctx, tracker);
+        if expected == "no room" {
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.starts_with("launch-queue KEN-Q ")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
+                "{lines:?}"
+            );
+        } else {
+            assert!(
+                lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
+                "{case}: {lines:?}"
+            );
+        }
+        if case == "standing sandbox owed" {
+            assert!(
+                lines.contains(
+                    &"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=queue"
+                        .to_owned()
+                ),
+                "{lines:?}"
+            );
+        }
+        if matches!(case, "standing sandbox SSH" | "standing sandbox started") {
+            assert!(
+                lines.contains(&"launch-queue KEN-9 verdict=ready".to_owned()),
+                "{case}: {lines:?}"
+            );
+        }
+        if case == "parent owner binding" {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=launch-blocked blockers=OWNER-1".to_owned()), "{lines:?}");
+        }
+        if case == "queued with held parent" {
+            assert!(
+                lines.contains(
+                    &"launch-queue KEN-9 verdict=launch-blocked blockers=KEN-B".to_owned()
+                ),
+                "{lines:?}"
+            );
+        }
+        if matches!(case, "stopped with own hold" | "stopped with held parent") {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=launch-blocked blockers=KEN-B".to_owned()), "{lines:?}");
+        }
+        if case == "stopped with unread parent" {
+            assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude".to_owned()), "{lines:?}");
+        }
+        if case == "walled" {
+            assert!(lines.iter().any(|line| line.starts_with("owed KEN-9 state=in-progress priority=2 lane=stopped verdict=dated harness=claude")), "{lines:?}");
+        }
+        if case == "running" {
+            assert!(
+                !lines.iter().any(|line| line.starts_with("owed KEN-9 ")),
+                "{lines:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn priority_only_strictly_higher_candidates_count_against_free_places() {
+    if !isolated_row("priority_only_strictly_higher_candidates_count_against_free_places") {
+        return;
+    }
+    let mut world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []}));
+    let lines = priority_heartbeat(
+        &mut world,
+        &[
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
+            item("KEN-A", SINCE, "Todo", "unstarted", json!(2), &[]),
+            item("KEN-Z", SINCE, "Todo", "unstarted", json!(1), &[]),
+        ],
+        "2",
+        false,
+    );
+    assert!(
+        lines.contains(&"launch-queue KEN-Q verdict=outranked by=KEN-Z".to_owned()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"owed KEN-A state=todo priority=2 lane=none verdict=queue".to_owned()),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn priority_queue_reconsiders_after_the_first_worker_takes_a_shared_file() {
+    if !isolated_row("priority_queue_reconsiders_after_the_first_worker_takes_a_shared_file") {
+        return;
+    }
+    let mut world = queued_world();
+    let queued = |id, priority| item(id, SINCE, "Todo", "unstarted", json!(priority), &[]);
+    let mut second = queued("KEN-A", 2);
+    second["description"] = json!("**Location**: `src/b.sh`\n");
+    let items = [queued("KEN-Z", 1), second, queued("KEN-Q", 3)];
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "launch_queue": ["KEN-Z", "KEN-A", "KEN-Q"], "lanes": []}),
+    );
+    let before = priority_heartbeat(&mut world, &items, "2", false);
+    assert!(
+        before.contains(&"launch-queue KEN-Z verdict=ready".to_owned()),
+        "{before:?}"
+    );
+    assert!(
+        before.contains(&"launch-queue KEN-A verdict=ready".to_owned()),
+        "{before:?}"
+    );
+    assert!(
+        before.contains(&"launch-queue KEN-Q verdict=outranked by=KEN-Z".to_owned()),
+        "{before:?}"
+    );
+
+    let running = Owned::sleep();
+    let started = queue_lane(&world, "KEN-Z", "running", Some(&running), &["src/b.sh"]);
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "launch_queue": ["KEN-A", "KEN-Q"], "lanes": [started]}),
+    );
+    let after = priority_heartbeat(&mut world, &items, "2", false);
+    assert!(
+        after.iter().any(
+            |line| line.starts_with("launch-queue KEN-A verdict=launch-overlap ")
+                && line.contains("holder=KEN-Z")
+        ),
+        "{after:?}"
+    );
+    assert!(
+        after.contains(&"launch-queue KEN-Q verdict=ready".to_owned()),
+        "{after:?}"
+    );
+}
+
+#[test]
+fn priority_keeps_ready_work_visible_when_ranking_evidence_is_unread() {
+    if !isolated_row("priority_keeps_ready_work_visible_when_ranking_evidence_is_unread") {
+        return;
+    }
+    let mut world = queued_world();
+    world.write_fleet(&json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []}));
+    let items = [
+        item("KEN-U", SINCE, "Todo", "unstarted", json!(1), &[]),
+        item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
+    ];
+    let (ctx, tracker) = priority_contexts(&mut world, &items, "1", false, &[]);
+    let mut tracker = tracker::body(tracker);
+    let mut heartbeat = heartbeat::body(ctx);
+    let mut baseline = Baseline::default();
+    let clock = FakeClock::new();
+    let wall = SINCE_EPOCH + 1000;
+    pass(&mut tracker, &mut baseline, &clock, wall).unwrap();
+    let observe = |heartbeat: &mut watch::Body<'_>, baseline: &mut Baseline, wall| {
+        pass_as(Duty::Heartbeat, heartbeat, baseline, &clock, wall).unwrap()
+    };
+    let good = rendered(&observe(&mut heartbeat, &mut baseline, wall));
+    assert!(good.contains(&"launch-queue KEN-Q verdict=outranked by=KEN-U".to_owned()));
+    assert!(
+        !good
+            .iter()
+            .any(|line| line.starts_with("launch-order advisory "))
+    );
+
+    let detail = world.dir.path().join("priority-items.json");
+    let bytes = std::fs::read(&detail).unwrap();
+    let mut rows: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+    rows.retain(|row| row["id"] != "KEN-U");
+    std::fs::write(&detail, serde_json::to_vec(&rows).unwrap()).unwrap();
+    let unread = observe(&mut heartbeat, &mut baseline, wall);
+    assert!(rendered(&unread).contains(&"launch-queue KEN-Q verdict=ready".to_owned()));
+    let cause = unread.failed.unwrap();
+    assert!(
+        cause.contains("owed-launch-unread item=KEN-U key="),
+        "{cause}"
+    );
+
+    std::fs::write(&detail, bytes).unwrap();
+    world.linear("issues list", json!({"body": "unread"}));
+    assert!(pass(&mut tracker, &mut baseline, &clock, wall + 240).is_err());
+    let stale = rendered(&observe(&mut heartbeat, &mut baseline, wall + 240));
+    let advisory = stale
+        .iter()
+        .position(|line| line == "launch-order advisory cause=ranking-evidence-not-current");
+    let ready = stale
+        .iter()
+        .position(|line| line == "launch-queue KEN-Q verdict=ready");
+    let retained = stale
+        .iter()
+        .position(|line| line.starts_with("owed KEN-U state=todo priority=1 "));
+    assert!(
+        matches!((advisory, retained, ready), (Some(a), Some(u), Some(q)) if a < u && u < q),
+        "{stale:?}"
+    );
+}
+
+fn priority_contexts(
+    world: &mut World,
+    items: &[Value],
+    cap: &str,
+    walled: bool,
+    heartbeat_env: &[(&str, &str)],
+) -> (heartbeat::Context, tracker::Context) {
+    let wall = SINCE_EPOCH + 1000;
+    let mut items = items.to_vec();
+    for row in &mut items {
+        let path = match row["id"].as_str().unwrap() {
+            "KEN-Q" => "src/a.sh",
+            "KEN-A" => "src/c.sh",
+            _ => "src/b.sh",
+        };
+        row["uuid"] = json!(format!("uuid-{}", row["id"].as_str().unwrap()));
+        if row["description"] == "" {
+            row["description"] = json!(format!("**Location**: `{path}`\n"));
+        }
+        row["children"] = json!([]);
+        row["launch_policy"] = json!({"blocked_label": "blocked", "verifying": false});
+    }
+    priority_tracker(world, &items);
+    let root = world.dir.path();
+    std::fs::write(
+        root.join("priority-items.json"),
+        serde_json::to_vec(&items).unwrap(),
+    )
+    .unwrap();
+    let tracker = root.join("priority-linear");
+    std::fs::write(
+        &tracker,
+        r#"#!/usr/bin/env bash
+here="$(dirname "$0")"
+if [ "$1 $2" = 'issues get' ]; then
+  exec jq -ce --arg id "$3" '.[] | select(.id == $id)' "$here/priority-items.json"
+fi
+exec "$here/linear" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&tracker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (verdict, headroom) = if walled { ("walled", 0) } else { ("room", 60) };
+    let accounts = plant_accounts(
+        root,
+        root,
+        None,
+        &[
+            json!({"alias": "claude", "harness": "claude", "config_dir": "/home/u/.claude",
+            "measured_through": "local", "status": "ok", "verdict": verdict, "headroom_pct": headroom,
+            "binding_bucket": "weekly", "binding_resets_at": "2099-01-01T00:00:00Z"}),
+            json!({"alias": "other", "harness": "claude", "config_dir": "/home/u/.claude.other",
+            "measured_through": "local", "status": "ok", "verdict": "room", "headroom_pct": 60}),
+        ],
+        wall,
+    );
+    let mut extra = vec![
+        ("ORCH_OVERSEER_LANES", cap),
+        ("OVERSEE_WATCH_TRACKER", tracker.to_str().unwrap()),
+    ];
+    extra.extend(
+        accounts
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str())),
+    );
+    let tracker = world.context(world.settings(&extra), None);
+    extra.extend_from_slice(heartbeat_env);
+    let mut ctx = queue_context(world, &extra);
+    ctx.shared = tracker.shared.clone();
+    (ctx, tracker)
+}
+
+fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: bool) -> Vec<String> {
+    let (ctx, tracker) = priority_contexts(world, items, cap, walled, &[]);
+    run_priority_heartbeat(world, ctx, tracker)
+}
+
+fn run_priority_heartbeat(
+    world: &World,
+    ctx: heartbeat::Context,
+    tracker: tracker::Context,
+) -> Vec<String> {
+    let wall = SINCE_EPOCH + 1000;
+    let mut baseline = Baseline::default();
+    let clock = FakeClock::new();
+    pass(&mut tracker::body(tracker), &mut baseline, &clock, wall).unwrap();
+    let github = world.github_context(
+        ctx.settings.clone(),
+        None,
+        &["owner/repo"],
+        ctx.shared.clone(),
+    );
+    let release = pass_as(
+        Duty::GitHub,
+        &mut github::body(github),
+        &mut baseline,
+        &clock,
+        wall,
+    )
+    .unwrap();
+    let result = queue_pass(
+        world,
+        &mut heartbeat::body(ctx),
+        &mut baseline,
+        &clock,
+        wall,
+    );
+    rendered(&release)
+        .into_iter()
+        .chain(rendered(&result))
+        .collect()
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the
@@ -8478,6 +9145,7 @@ fn a_failed_verification_read_neither_repeats_nor_forgets_a_told_box() {
     let shared = Shared::default();
     shared.lock().unwrap().tracker = Some(tracker::TrackerInventory {
         read_at: deadline - 60,
+        priorities: Default::default(),
         owed: Vec::new(),
         verifying: vec![tracker::VerifyingItem {
             id: "KEN-1".to_owned(),

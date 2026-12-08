@@ -273,6 +273,8 @@ Every lane window opens in one session on the fleet's tmux server. The launch us
 
 ## Recovery relaunch
 
+When a due resume and new work compete for a worker place, use [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work) before composing the relaunch. The heartbeat checks the resume's launch blockers, including its ancestors. Its priority verdict is provisional: it does not release a hold, close a session or change the locked launch checks.
+
 For a local lane whose session has ended, run the relaunch from the checkout with the item alone:
 
 ```bash

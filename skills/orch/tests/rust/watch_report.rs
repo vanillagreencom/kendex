@@ -314,8 +314,7 @@ fn shared_with(items: Vec<VerifyingItem>) -> Shared {
         read_at: 0,
         owed: Vec::new(),
         verifying: items,
-        open_unblocked: Vec::new(),
-        open: Default::default(),
+        ..TrackerInventory::default()
     });
     shared
 }
@@ -965,7 +964,7 @@ fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
             ],
             verifying: Vec::new(),
             open_unblocked: vec!["KEN-6".to_owned(), "KEN-8".to_owned()],
-            open: Default::default(),
+            ..TrackerInventory::default()
         });
         latest.quota = Some(Quota {
             limit: QuotaLimit::Requests,
@@ -1057,6 +1056,14 @@ fn the_heartbeat_body_carries_the_capacity_line_and_moves_no_due_time() {
                     line.replace("config_dir=/home/u/", &format!("config_dir={home}"))
                 }
             }),
+    );
+    let first_owed = want
+        .iter()
+        .position(|line| line.starts_with("owed "))
+        .unwrap();
+    want.insert(
+        first_owed,
+        "launch-order advisory cause=ranking-evidence-not-current".to_owned(),
     );
     want.extend([
         "tracker-quota status=future reset=2026-10-01T00:10:00Z limit=requests".to_owned(),
@@ -2414,8 +2421,7 @@ fn an_owed_local_item_under_a_fleet_provider_is_judged_on_the_local_listing() {
             None,
         ))],
         verifying: Vec::new(),
-        open_unblocked: Vec::new(),
-        open: Default::default(),
+        ..TrackerInventory::default()
     });
     let mut body = heartbeat::body(heartbeat::Context {
         settings: world.settings_with(&planted),
@@ -2480,8 +2486,7 @@ fn an_owed_local_item_is_judged_on_the_local_listing_while_the_fleet_provider_ca
             None,
         ))],
         verifying: Vec::new(),
-        open_unblocked: Vec::new(),
-        open: Default::default(),
+        ..TrackerInventory::default()
     });
     let mut body = heartbeat::body(heartbeat::Context {
         settings: world.settings_with(&planted),
@@ -2554,8 +2559,7 @@ fn an_owed_hosted_item_under_a_failed_accounts_read_is_unjudged() {
                 None,
             ))],
             verifying: Vec::new(),
-            open_unblocked: Vec::new(),
-            open: Default::default(),
+            ..TrackerInventory::default()
         });
         let mut body = heartbeat::body(heartbeat::Context {
             settings: world.settings_with(&planted),
@@ -2586,6 +2590,7 @@ fn an_owed_hosted_item_under_a_failed_accounts_read_is_unjudged() {
             "accounts-unconfigured key=AGENT_RUNTIME_ACCOUNT_DIRS".to_owned()
         });
         expected.extend([
+            "launch-order advisory cause=ranking-evidence-not-current".to_owned(),
             "owed KEN-1 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude"
                 .to_owned(),
             "open-unblocked count=0 items=-".to_owned(),

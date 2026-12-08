@@ -100,8 +100,10 @@ const FLEET: &str = "fleet";
 pub struct TrackerInventory {
     /// The epoch second of the pass that read it.
     pub read_at: u64,
-    /// The work the fleet owes, one row per item, sorted by id.
+    /// The work the fleet owes, one row per item, sorted by priority then ID.
     pub owed: Vec<OwedItem>,
+    /// Positive tracker priorities, including items already in the launch queue.
+    pub priorities: BTreeMap<String, u64>,
     /// The Verifying items and the containers whose children all ended.
     pub verifying: Vec<VerifyingItem>,
     /// The team's unblocked open items that no lane holds and the launch
@@ -126,6 +128,7 @@ pub enum OpenHold {
 #[derive(Debug, Default)]
 pub struct Latest {
     pub tracker: Option<TrackerInventory>,
+    pub ranking_current: bool,
     /// Triage IDs from the same read as `tracker`, before local holds.
     pub triage: Vec<String>,
     pub fleet_inputs: FleetInventoryInputs,
@@ -1203,6 +1206,11 @@ struct TrackerRead {
 }
 
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
+    // Keep the last good inventory for display, not for deferring a launch.
+    ctx.shared
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .ranking_current = false;
     let fleet = load_fleet(&ctx.fleet)?;
     let fleet_inputs = FleetInventoryInputs::of(&fleet);
     let github_terminal = OnceCell::new();
@@ -1327,6 +1335,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     produced.failed = (!failed.is_empty()).then(|| failed.join("\n"));
     {
         let mut latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
+        latest.ranking_current = held.is_none() && ctx.settings.linear_team.is_some();
         if let Some(read) = tracker {
             latest.tracker = Some(read.open.inventory);
             latest.triage = read.open.triage;
@@ -1691,11 +1700,15 @@ fn completion_checklist(linear: &Linear, description: &str) -> Result<DoneWhen> 
     }
 }
 
-fn priority_word(priority: &Nullable<u64>) -> String {
+fn priority_of(priority: &Nullable<u64>) -> Option<u64> {
     match priority {
-        Nullable::Present(n) if *n > 0 => n.to_string(),
-        Nullable::Present(_) | Nullable::Absent | Nullable::Null => "-".to_owned(),
+        Nullable::Present(n) if *n > 0 => Some(*n),
+        Nullable::Present(_) | Nullable::Absent | Nullable::Null => None,
     }
+}
+
+pub(super) fn priority_rank(priority: Option<u64>) -> (bool, u64) {
+    priority.map_or((true, 0), |n| (false, n))
 }
 
 /// The inventory the heartbeat and verification read, from the open items
@@ -1716,7 +1729,12 @@ fn inventory_of(
     let mut owed = Vec::new();
     let mut verifying = Vec::new();
     let mut open = BTreeMap::new();
+    let mut priorities = BTreeMap::new();
     for item in items.iter().filter(|item| !item.owner_ask) {
+        let priority = priority_of(&item.priority);
+        if let Some(n) = priority {
+            priorities.insert(item.id.clone(), n);
+        }
         let hold = item.hold(&roles.labels.blocked);
         open.insert(item.id.clone(), hold);
         let container = containers.contains(&item.id);
@@ -1726,7 +1744,7 @@ fn inventory_of(
             OwedState::of_item(&item.state, &item.state_type, &roles.states)
         };
         let Some(state) = state else { continue };
-        let priority = priority_word(&item.priority);
+        let priority = priority.map_or_else(|| "-".to_owned(), |n| n.to_string());
         if state == OwedState::Verifying {
             verifying.push(VerifyingItem {
                 id: item.id.clone(),
@@ -1741,16 +1759,15 @@ fn inventory_of(
             });
             continue;
         }
-        if fleet.launch_queue.contains(&item.id) || hold == OpenHold::Label {
-            continue;
-        }
-        if state.unstarted() && !startable(item, &by_id, parents) {
-            continue;
-        }
         let record = latest
             .get(item.id.as_str())
             .map(|&index| &fleet.lanes[index]);
-        if record.is_some_and(|lane| lane.status.holds_queued_launch()) {
+        let parked = record.is_some_and(|lane| lane.status == LaneStatus::Parked);
+        if hold == OpenHold::Label
+            || record.is_some_and(|lane| lane.status.in_flight())
+            || (!parked && fleet.launch_queue.contains(&item.id))
+            || (state.unstarted() && !startable(item, &by_id, parents))
+        {
             continue;
         }
         let text = |value: Option<&str>, none: &str| {
@@ -1767,8 +1784,10 @@ fn inventory_of(
             delivery: record.and_then(|lane| lane_delivery(lane, &fleet.fleet_log)),
         });
     }
-    // The rows sorted by id.
-    owed.sort_by(|a, b| a.id.cmp(&b.id));
+    owed.sort_by(|a, b| {
+        let rank = |id: &str| priority_rank(priorities.get(id).copied());
+        rank(&a.id).cmp(&rank(&b.id)).then_with(|| a.id.cmp(&b.id))
+    });
     let held: BTreeSet<&str> = fleet
         .lanes
         .iter()
@@ -1784,6 +1803,7 @@ fn inventory_of(
     TrackerInventory {
         read_at,
         owed,
+        priorities,
         verifying,
         open_unblocked,
         open,

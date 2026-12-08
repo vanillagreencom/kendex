@@ -261,9 +261,10 @@ What stays out of the handoff, and where it goes:
 - Drop each closed tracker id from State. Its completion evidence stays on the item.
 - Keep a line only when the successor would act wrongly or redo work without it. Remove a workaround when its end event occurs or the item that removes it lands. An unresolved checkout condition stays in State until its cause clears.
 - Account, process and lane facts stay in their own records.
+- Keep launch and resume order out of the snapshot. Choose under [oversee.md § 2 Select Work](../workflows/oversee.md#2-select-work) from the live tracker. The [heartbeat's interleaved `owed` and `launch-queue` rows](oversee-events.md#heartbeat) can retain an advisory order when tracker evidence is unread.
 - A standing instruction is a row of the oversee record's `standing[]` ([§ Recording](#recording)), never a handoff line.
 - Standing procedures and traps go to the orch skill through a lane. Rulings and filing history go to the fleet log under [§ Recording](#recording).
-- Verifying checks and readings stay on their tracker items, where the watch reads them. Owed items and acceptance lines stay in the tracker, with dispatch order in `launch_queue`. Item context, measured facts and failed approaches stay on the item they serve. Open exchanges stay in their mailboxes, read live.
+- Verifying checks and readings stay on their tracker items, where the watch reads them. Owed items and acceptance lines stay in the tracker. `launch_queue` records queue order only, not the order of launches and resumes together. Item context, measured facts and failed approaches stay on the item they serve. Open exchanges stay in their mailboxes, read live.
 - A hosted idle wake follows [oversee-lanes.md § Talking to a lane](oversee-lanes.md#talking-to-a-lane).
 
 This file's stance is not copied into a handoff.
