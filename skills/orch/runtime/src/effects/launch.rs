@@ -24,6 +24,7 @@ use agent_runtime::launch::{
 use agent_runtime::reading::Reading;
 use agent_runtime::rows;
 use agent_runtime::session::{self, CLAUDE_PROJECT_NAME_VAR, ResumeFile, same_directory};
+use agent_runtime::settings::LaunchHost;
 use agent_runtime::trust;
 use serde_json::{Value, json};
 
@@ -717,7 +718,12 @@ fn prepare_launch(
             claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
         },
     )?;
-    lane_words(&mut intent, &cwd, operation.intent_id());
+    lane_words(
+        &mut intent,
+        &cwd,
+        operation.intent_id(),
+        settings.merge_autonomy.as_deref(),
+    );
     if homes.cleared {
         intent.env_remove.push(harness.home_var().to_owned());
     }
@@ -812,10 +818,21 @@ fn lane_compaction(harness: Harness) -> Compaction {
 
 /// The lane's origin and launch identity travel in its launch context.
 /// Clear the owner's email so the worker writes under its own identity.
-fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str) {
+/// The overseer's merge consent travels too where its settings make a
+/// lane ask, any value but `auto` as `orch-env` reads it: a lane's own
+/// settings read may not see the overseer's environment or private env
+/// file. An `auto` travels never, so it cannot replace an `ask` the lane
+/// inherits from its tmux session or reads from its own settings.
+fn lane_words(intent: &mut LaunchIntent, cwd: &Path, attempt: &str, merge_autonomy: Option<&str>) {
     intent
         .env
         .insert(state::LANE_ATTEMPT_ENV.to_owned(), attempt.to_owned());
+    if let Some(consent) = merge_autonomy.filter(|consent| *consent != "auto") {
+        intent.env.insert(
+            crate::settings::MERGE_AUTONOMY_KEY.to_owned(),
+            consent.to_owned(),
+        );
+    }
     intent
         .env
         .insert("KENDEX_USER_EMAIL".to_owned(), String::new());
@@ -1442,10 +1459,22 @@ fn hosted_launch(
     let (Some(account), Some(repo)) = (r.account.as_deref(), r.repo.as_deref()) else {
         return failed(operation, "host-request-incomplete");
     };
-    let doc_session = fleet_tmux_session(run.engine.path)?;
-    let (server, session) = match operation.fleet_server(None, doc_session.as_deref()) {
-        Ok(found) => found,
+    let launch_host = match run.settings.engine.launch_host.get() {
+        Ok(host) => host,
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
+    };
+    // A lane whose provider owns the harness's session opens a window here
+    // only for a person to watch it, and that viewer is a tmux window.
+    let fleet = if caps.pane == PaneKind::Local || launch_host == LaunchHost::Tmux {
+        let doc_session = fleet_tmux_session(run.engine.path)?;
+        match operation.fleet_server(None, doc_session.as_deref()) {
+            Ok(found) => Some(found),
+            Err(e) => {
+                return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e))));
+            }
+        }
+    } else {
+        None
     };
     let cwd = PathBuf::from(&r.mail_root);
     if let Err(e) = check_directory("cwd-missing", &cwd) {
@@ -1662,14 +1691,14 @@ fn hosted_launch(
     // every hosted launch starts the harness fresh and the context
     // continues through the handoff record.
     sandbox.harness_asked = true;
-    let mut outcome = match client {
-        Client::Window => {
+    let mut outcome = match (client, &fleet) {
+        (Client::Window, Some((server, session))) => {
             let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
             open_and_confirm(
                 operation,
                 r,
-                &server,
-                &session,
+                server,
+                session,
                 &SessionFloor::Baseline(Vec::new()),
                 &command,
                 harness,
@@ -1691,15 +1720,19 @@ fn hosted_launch(
                 },
             )?
         }
-        Client::Detached => detached_launch(
+        (Client::Window, None) => {
+            unreachable!("a local pane resolves the fleet server before the create")
+        }
+        (Client::Detached, fleet) => detached_launch(
             run,
             operation,
             &scripts,
             provider,
             &r.item,
             harness,
-            &server,
-            &session,
+            fleet
+                .as_ref()
+                .map(|(server, session)| (server, session.as_str())),
             &created,
             &command,
             session_rows_at_launch,
@@ -1890,7 +1923,12 @@ fn hosted_intent(
         },
     )?;
     intent.program = None;
-    lane_words(&mut intent, &remote_cwd, operation.intent_id());
+    lane_words(
+        &mut intent,
+        &remote_cwd,
+        operation.intent_id(),
+        settings.merge_autonomy.as_deref(),
+    );
     if let (Harness::Copilot, Some(model)) = (harness, r.model.as_deref())
         && !model.is_empty()
     {
@@ -2004,14 +2042,15 @@ const VIEWER_OPTION: &str = "@lane-viewer-command";
 /// prefix run here, detached, its `host-exec` phase recorded first, so a
 /// launch cut after it is held by the reconcile, its slot kept, until a
 /// close supersedes it; then the harness confirmed through the provider.
-/// Only then the lane's window on the fleet server, for a person to watch:
-/// the provider's `viewer-prefix` asked, the window opened unselected with
-/// nothing typed in the lane's checkout, its viewer option set from that
-/// line, and the window's pane published alone. That pane runs no harness
-/// (the record's `viewer`): the watch, the close and the park reach the
-/// lane by its host and item, and the close ends the window. A failure
-/// from the exec on closes a window it opened, then asks the provider's
-/// stop.
+/// Only then, where `fleet` names the tmux fleet server and session, the
+/// lane's window there for a person to watch: the provider's
+/// `viewer-prefix` asked, the window opened unselected with nothing typed
+/// in the lane's checkout, its viewer option set from that line, and the
+/// window's pane published alone. With no `fleet` the launch opens nothing
+/// here. Either way no local process runs the harness (the record's
+/// `viewer`): the watch, the close and the park reach the lane by its host
+/// and item, and the close ends a window it finds. A failure from the exec
+/// on closes a window it opened, then asks the provider's stop.
 #[allow(clippy::too_many_arguments)]
 fn detached_launch(
     run: &Run,
@@ -2020,8 +2059,7 @@ fn detached_launch(
     provider: &str,
     item: &str,
     harness: Harness,
-    server: &Server,
-    session: &str,
+    fleet: Option<(&Server, &str)>,
     created: &hosted::Created,
     command: &LaunchCommand,
     session_rows_at_launch: Option<usize>,
@@ -2048,6 +2086,24 @@ fn detached_launch(
     if let Err(cause) = confirmed {
         return Ok(failed(operation, &cause));
     }
+    let members = |tmux_session: Option<&str>| {
+        crate::ops::LaneOutcome {
+            tmux_session: tmux_session.map(str::to_owned),
+            mail_root: Some(created.path.clone()),
+            home_implicit: false,
+            viewer: true,
+            session_rows_at_launch,
+        }
+        .members()
+    };
+    let Some((server, session)) = fleet else {
+        return Ok(operation
+            .settle(Word::Confirmed, json!({"note": "session-hosted"}))
+            .with_wire(Wire {
+                members: members(None),
+                ..Wire::default()
+            }));
+    };
     let viewer = match hosted::viewer_prefix(scripts, provider, item) {
         Ok(viewer) => viewer,
         Err(cause) => return Ok(failed(operation, &cause)),
@@ -2091,14 +2147,7 @@ fn detached_launch(
                     start: None,
                 }),
                 window: Some(format!("{session}:{item}")),
-                members: crate::ops::LaneOutcome {
-                    tmux_session: Some(session.to_owned()),
-                    mail_root: Some(created.path.clone()),
-                    home_implicit: false,
-                    viewer: true,
-                    session_rows_at_launch,
-                }
-                .members(),
+                members: members(Some(session)),
                 ..Wire::default()
             }),
             // A handle still standing holds the launch with the window.
@@ -3751,7 +3800,7 @@ mod tests {
                 context_tier: Default::default(),
             };
             let cwd = intent.cwd.clone();
-            lane_words(&mut intent, &cwd, "launch-session:KEN-1:probe");
+            lane_words(&mut intent, &cwd, "launch-session:KEN-1:probe", None);
             let command = agent_runtime::launch::build(&intent).unwrap();
             match harness.compaction_off_words() {
                 Some(words) => assert!(

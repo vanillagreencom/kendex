@@ -3428,9 +3428,9 @@ pub struct LaneOutcome {
     /// The launch named no home, written as the lane's `home_implicit`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub home_implicit: bool,
-    /// The pane the launch publishes runs no harness, only a window a
-    /// person watches the hosted harness through, written as the lane's
-    /// `viewer`.
+    /// The lane's harness runs under its provider and no process here:
+    /// a pane the launch publishes, a tmux one alone, is only a window a
+    /// person watches it through. Written as the lane's `viewer`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewer: bool,
     /// The local Claude lane's row boundary recorded before the window opened.

@@ -26,7 +26,9 @@ use std::path::{Path, PathBuf};
 use agent_runtime::confine::{Answer, Host, WRAPPER, answer};
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
+use agent_runtime::reading::Reading;
 
+use crate::effects::WatchController;
 use crate::error::{Error, Result};
 use crate::settings::{ORCH_SETUP, Settings};
 
@@ -94,7 +96,8 @@ pub fn unbuilt(duty: Duty, program: &str, settings: &Settings, build: Option<Str
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Duty {
     /// `watch run`: the fleet's scheduler, which wakes the overseer through
-    /// agent-runtime and reads its mailbox and its panes.
+    /// agent-runtime and reads its mailbox and its panes, and the engine
+    /// terminal of a controller it reaches on the engine.
     Watch,
     /// A lane's launch: a window on the fleet's server, a worktree's git,
     /// and the detached jobs its waiters run as.
@@ -173,6 +176,11 @@ enum Need {
     Confined,
     /// The missing keys for an opted-in owner-ask projection.
     OwnerAsks,
+    /// The Herdr core the watch's controller is on, at a version
+    /// agent-runtime speaks to: the core of the terminal the fleet record
+    /// binds, else, where it binds none, the one this computer's `hc`
+    /// reaches.
+    Engine(Option<host::HerdrTerminal>),
 }
 
 /// What a duty lacks: a program, or a key its settings leave unset.
@@ -235,25 +243,36 @@ impl Unready {
     }
 }
 
-/// The table: what `duty` needs, as `settings` name each program.
-fn needs(duty: Duty, settings: &Settings) -> Vec<Need> {
+/// The table: what `duty` needs, as `settings` name each program. A watch
+/// whose controller is on the engine, `watch` as its caller resolved it
+/// from the fleet record the watch runs over, reads that engine terminal
+/// and its turn ends' keys; lanes still open on tmux, so a launch needs no
+/// engine.
+fn needs(duty: Duty, settings: &Settings, watch: Option<&WatchController>) -> Vec<Need> {
     let mail = settings.reach.as_ref().map_or_else(
         || settings.lane_mail_cli.clone(),
         |r| r.mail_program.clone(),
     );
     match duty {
-        Duty::Watch => vec![
-            Need::Built {
-                name: "agent-runtime",
-                wrapper: settings.agent_runtime.clone(),
-            },
-            Need::Entry {
-                name: "lane-mail",
-                path: mail,
-            },
-            Need::OnPath("tmux"),
-            Need::OnPath("git"),
-        ],
+        Duty::Watch => {
+            let mut needs = vec![
+                Need::Built {
+                    name: "agent-runtime",
+                    wrapper: settings.agent_runtime.clone(),
+                },
+                Need::Entry {
+                    name: "lane-mail",
+                    path: mail,
+                },
+                Need::OnPath("tmux"),
+                Need::OnPath("git"),
+            ];
+            match watch.expect("a watch's readiness is judged with its controller") {
+                WatchController::Tmux => {}
+                WatchController::Engine(bound) => needs.push(Need::Engine(bound.clone())),
+            }
+            needs
+        }
         Duty::Launch => vec![
             Need::OnPath("tmux"),
             Need::OnPath("git"),
@@ -276,14 +295,25 @@ fn needs(duty: Duty, settings: &Settings) -> Vec<Need> {
 }
 
 /// What `duty` lacks on this computer, every program it needs judged.
-pub fn judge(duty: Duty, settings: &Settings) -> Result<Vec<Unready>> {
-    judge_needs(duty, settings, true)
+/// A watch's (`Duty::Watch`) is judged with `watch`, the controller it
+/// reaches.
+pub fn judge(
+    duty: Duty,
+    settings: &Settings,
+    watch: Option<&WatchController>,
+) -> Result<Vec<Unready>> {
+    judge_needs(duty, settings, true, watch)
 }
 
-fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Unready>> {
+fn judge_needs(
+    duty: Duty,
+    settings: &Settings,
+    confined: bool,
+    watch: Option<&WatchController>,
+) -> Result<Vec<Unready>> {
     let setup = settings.roots.project.join(ORCH_SETUP);
     let mut lacking = Vec::new();
-    for need in needs(duty, settings) {
+    for need in needs(duty, settings, watch) {
         let program = |name: &str| Lack::Program(name.to_owned());
         let mut build = None;
         let found: Vec<(Lack, &'static str, String)> = match &need {
@@ -315,6 +345,10 @@ fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Un
                 .missing()
                 .map(|key| (Lack::Setting(key), "unset", format!("set-{key}")))
                 .collect(),
+            Need::Engine(bound) => engine_lacking(bound.as_ref())
+                .map(|(cause, fix)| (program(HC), cause, fix.to_owned()))
+                .into_iter()
+                .collect(),
         };
         lacking.extend(found.into_iter().map(|(lacks, cause, fix)| Unready {
             duty,
@@ -330,7 +364,16 @@ fn judge_needs(duty: Duty, settings: &Settings, confined: bool) -> Result<Vec<Un
 /// The duty's admission: `Ok` where everything it needs is ready, else the
 /// refusal naming the first program it lacks.
 pub fn admit(duty: Duty, settings: &Settings) -> Result<()> {
-    match judge(duty, settings)?.first() {
+    match judge(duty, settings, None)?.first() {
+        Some(unready) => Err(unready.refusal()),
+        None => Ok(()),
+    }
+}
+
+/// The watch's admission, its controller as the watch's own reach
+/// resolved it.
+pub fn admit_watch(settings: &Settings, controller: &WatchController) -> Result<()> {
+    match judge(Duty::Watch, settings, Some(controller))?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
@@ -338,19 +381,24 @@ pub fn admit(duty: Duty, settings: &Settings) -> Result<()> {
 
 pub(crate) fn admit_launch(request: &crate::ops::LaunchLane, settings: &Settings) -> Result<()> {
     let confined = request.unconfined_cause()?.is_none();
-    match judge_needs(Duty::Launch, settings, confined)?.first() {
+    match judge_needs(Duty::Launch, settings, confined, None)?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
     }
 }
 
 /// Every line `orch-runtime ready` prints for `duties`: `ready duty=D`, or
-/// one `unready` line per program or setting a duty lacks.
-pub fn report(duties: &[Duty], settings: &Settings) -> Result<(Vec<String>, bool)> {
+/// one `unready` line per program or setting a duty lacks; `watch` as
+/// [`judge`] takes it.
+pub fn report(
+    duties: &[Duty],
+    settings: &Settings,
+    watch: Option<&WatchController>,
+) -> Result<(Vec<String>, bool)> {
     let mut lines = Vec::new();
     let mut ready = true;
     for &duty in duties {
-        let lacking = judge(duty, settings)?;
+        let lacking = judge(duty, settings, watch)?;
         if lacking.is_empty() {
             lines.push(format!("ready duty={}", duty.name()));
         }
@@ -366,6 +414,39 @@ pub fn report(duties: &[Duty], settings: &Settings) -> Result<(Vec<String>, bool
         }
     }
     Ok((lines, ready))
+}
+
+/// The engine's command line.
+const HC: &str = "hc";
+
+/// What the engine lacks on this computer: `hc` absent from `PATH`, or the
+/// core refused, by agent-runtime's own version floor
+/// (`hc-version-unsupported`) or any other cause, named by its key. The
+/// core is the one the bound terminal records, read on its recorded
+/// endpoint through agent-runtime's terminal read, whose connection checks
+/// that core's `hello`, id and floor (no narrower public check of a
+/// recorded core exists); a terminal that core no longer holds leaves the
+/// core ready. With none bound it is the core `hc connect` discovers,
+/// which starts the core where none runs, as every engine call does.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "readiness reads the core's `hello` alone through agent-runtime's own discovery and version floor, before any duty claims"
+)]
+fn engine_lacking(bound: Option<&host::HerdrTerminal>) -> Option<(&'static str, &'static str)> {
+    if on_path(HC).is_none() {
+        return Some(("absent", "install-hc"));
+    }
+    let key = match bound {
+        Some(terminal) => match terminal.detail() {
+            Reading::Live(_) | Reading::Gone => return None,
+            Reading::Unreadable { cause } => cause,
+        },
+        None => host::HerdrCore::local().err()?.key(),
+    };
+    Some(match key {
+        key @ "hc-version-unsupported" => (key, "update-hc"),
+        key => (key, "hc-server-status"),
+    })
 }
 
 /// What the confinement lacks on this computer, by agent-runtime's probe

@@ -3339,53 +3339,90 @@ fn a_failed_hosted_rows_read_after_sending_is_retried_without_resending() {
     }
 }
 
-/// An idle `pane=verb` lane with unread mail: the watch's judge reads the
+/// An idle `pane=verb` lane with unread mail, with a viewer window here or,
+/// as the `hc` launch host records it, none: the watch's judge reads the
 /// provider's capture at the composer, and the one inbox line goes through
-/// the provider's `send --file`, the file holding exactly that line; the
-/// viewer window here is typed nothing. The hosted prompt row confirms
-/// the line, and the pass marks the state delivered; the next pass on the
-/// same state asks the provider nothing and says nothing.
+/// the provider's `send --file`, the file holding exactly that line; no
+/// window here is typed anything. The hosted prompt row confirms the line,
+/// and the pass marks the state delivered; the next pass on the same state
+/// asks the provider nothing and says nothing. A relaunch, a new launch
+/// attempt, is sent the same state once more. Defect: a lane with no
+/// window here never woken, its unread mail waiting on an idle harness.
 #[test]
 fn an_idle_pane_verb_lane_with_unread_mail_is_sent_one_line_through_its_provider() {
-    let fleet = Fleet::new();
-    let (lane, log) = viewed_lane(
-        &fleet,
-        json!({
-            "capabilities": {"stdout": VERB_LINE},
-            "status --item KEN-1 --harness claude": {"stdout": "running\n"},
-            "capture --item KEN-1": {"stdout": AT_COMPOSER},
-            "send --item KEN-1 --file": {},
-            hosted_rows_key(&fleet): {"stdout": "{\"event\":\"Stop\"}\n"},
-            format!("{}#2", hosted_rows_key(&fleet)): {"stdout": format!("{{\"event\":\"Stop\"}}\n{}not-json\n", prompt_row(inbox_line()))},
-        }),
-    );
-    fleet.set_lanes(vec![lane]);
-    let clock = FakeClock::new();
-    let mut body = fleet.body();
-    let baseline = unread(&[("KEN-1", "m-1")]);
-    let produced = run_once(&mut body, &baseline, &clock).unwrap();
-    assert_eq!(
-        rendered(&produced),
-        vec!["EVENT idle-unread KEN-1", "EVENT wake-delivered KEN-1"]
-    );
-    assert_eq!(
-        sent(&fleet),
-        vec!["Run .agents/skills/mailbox/scripts/lane-mail inbox --item KEN-1 and act on every envelope it prints, answers and directives alike, as its text directs.".to_owned()]
-    );
-    assert_eq!(
-        fleet.mark("KEN-1").and_then(|m| m.outcome),
-        Some(WakeOutcome::Delivered { turns_after: 2 })
-    );
-    assert_eq!(fleet.mark("KEN-1").unwrap().turns_before, 1);
-    let asked = calls(&log);
-    let again = run_once(&mut body, &baseline, &clock).unwrap();
-    assert_eq!(rendered(&again), Vec::<String>::new(), "the same state");
-    assert_eq!(calls(&log), asked, "no provider verb for a final mark");
-    assert_eq!(
-        fleet.turns("lead-1"),
-        Vec::<String>::new(),
-        "the viewer window is typed nothing"
-    );
+    for windowed in [true, false] {
+        let fleet = Fleet::new();
+        let rows = hosted_rows_key(&fleet);
+        let confirmed = format!(
+            "{{\"event\":\"Stop\"}}\n{}not-json\n",
+            prompt_row(inbox_line())
+        );
+        let (mut lane, log) = viewed_lane(
+            &fleet,
+            json!({
+                "capabilities": {"stdout": VERB_LINE},
+                "status --item KEN-1 --harness claude": {"stdout": "running\n"},
+                "capture --item KEN-1": {"stdout": AT_COMPOSER},
+                "send --item KEN-1 --file": {},
+                rows.clone(): {"stdout": "{\"event\":\"Stop\"}\n"},
+                format!("{rows}#2"): {"stdout": confirmed},
+                format!("{rows}#4"): {"stdout": confirmed},
+            }),
+        );
+        lane["launch_attempt"] = json!("launch-lane:KEN-1:a1");
+        if !windowed {
+            let record = lane.as_object_mut().unwrap();
+            record.remove("launch");
+            record.remove("window");
+        }
+        fleet.set_lanes(vec![lane.clone()]);
+        let clock = FakeClock::new();
+        let mut body = fleet.body();
+        let baseline = unread(&[("KEN-1", "m-1")]);
+        let produced = run_once(&mut body, &baseline, &clock).unwrap();
+        assert_eq!(
+            rendered(&produced),
+            vec!["EVENT idle-unread KEN-1", "EVENT wake-delivered KEN-1"],
+            "windowed={windowed}"
+        );
+        assert_eq!(
+            sent(&fleet),
+            vec![inbox_line().to_owned()],
+            "windowed={windowed}"
+        );
+        assert_eq!(
+            fleet.mark("KEN-1").and_then(|m| m.outcome),
+            Some(WakeOutcome::Delivered { turns_after: 2 }),
+            "windowed={windowed}"
+        );
+        assert_eq!(fleet.mark("KEN-1").unwrap().turns_before, 1);
+        let asked = calls(&log);
+        let again = run_once(&mut body, &baseline, &clock).unwrap();
+        assert_eq!(
+            rendered(&again),
+            Vec::<String>::new(),
+            "windowed={windowed}: the same state"
+        );
+        assert_eq!(
+            calls(&log),
+            asked,
+            "windowed={windowed}: no provider verb for a final mark"
+        );
+        lane["launch_attempt"] = json!("launch-lane:KEN-1:a2");
+        fleet.set_lanes(vec![lane]);
+        let relaunched = run_once(&mut body, &baseline, &clock).unwrap();
+        assert_eq!(
+            rendered(&relaunched),
+            vec!["EVENT idle-unread KEN-1", "EVENT wake-delivered KEN-1"],
+            "windowed={windowed}: a relaunch"
+        );
+        assert_eq!(sent(&fleet).len(), 2, "windowed={windowed}");
+        assert_eq!(
+            fleet.turns("lead-1"),
+            Vec::<String>::new(),
+            "windowed={windowed}: the window is typed nothing"
+        );
+    }
 }
 
 /// A `pane=verb` lane the watch's judge does not read idle is sent nothing,

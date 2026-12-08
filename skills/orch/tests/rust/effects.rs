@@ -11569,13 +11569,28 @@ fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
     assert!(world.calls().is_empty());
 }
 
+/// A hosted launch on a provider whose harness runs in a window here
+/// (`pane=local`) runs the provider's verbs, opens and records that window
+/// on the fleet's tmux server, and confirms the harness the line started,
+/// under either launch host. Defect: under `hc` the window's fleet server
+/// left unresolved, so the launch panics before its create.
 #[test]
 fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
+    for launch_host in ["tmux", "hc"] {
+        hosted_launch_over_ssh(launch_host);
+    }
+}
+
+fn hosted_launch_over_ssh(launch_host: &str) {
     use agent_runtime::effects::{JobHandle, SidecarRead, job};
 
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    let world = HostedLaunch::ssh(&server, dir.path());
+    let mut world = HostedLaunch::ssh(&server, dir.path());
+    world
+        .runner
+        .env
+        .push(("AGENT_RUNTIME_HOST".to_owned(), launch_host.to_owned()));
     let clone = world.clone().display().to_string();
     let panes_before = server.panes().len();
     let (child, fifo, provider_pid) = world.hold_create();
@@ -11611,15 +11626,23 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
     let out = child.wait_with_output().unwrap();
     assert!(
         confined,
-        "the provider did not run in its recorded job: {handle:?}"
+        "{launch_host}: the provider did not run in its recorded job: {handle:?}"
     );
     assert_eq!(fleet["intents"][0]["handed_from"]["pid"], caller_pid);
-    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{launch_host}: {}",
+        stderr(&out)
+    );
     assert_eq!(reply(&out)["result"]["settled"]["outcome"], "confirmed");
     let report = effect_report(&out);
-    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["outcome"], "confirmed",
+        "{launch_host}: {report}"
+    );
     let lane = &report["lane"];
-    assert_eq!(lane["status"], "running", "{lane}");
+    assert_eq!(lane["status"], "running", "{launch_host}: {lane}");
     assert_eq!(lane["host"], world.provider());
     assert_eq!(lane["kind"], "ssh");
     assert_eq!(
@@ -11632,11 +11655,16 @@ fn a_hosted_launch_runs_the_providers_verbs_and_opens_its_window_over_ssh() {
         world.runner.state_dir().display().to_string(),
         "the checkout the launch ran from stays beside the host's root"
     );
-    assert_eq!(lane["window"], "fleet:KEN-2134");
+    assert_eq!(lane["window"], "fleet:KEN-2134", "{launch_host}");
+    assert!(lane["launch"]["pane"].is_string(), "{launch_host}: {lane}");
     assert_eq!(lane["session_id"], Value::Null);
     assert_eq!(lane["session_rows_at_launch"], 0);
     assert_eq!(report["intent"]["observation"]["note"], "session-hosted");
-    assert_eq!(server.panes().len(), panes_before + 1, "one window opened");
+    assert_eq!(
+        server.panes().len(),
+        panes_before + 1,
+        "{launch_host}: one window opened"
+    );
     let account = world.runner.state_dir().display().to_string();
     let host = world.host();
     assert_eq!(
@@ -12620,6 +12648,183 @@ fn a_pane_verb_launch_runs_the_prefix_detached_and_opens_its_viewer_window_untyp
             agent_runtime::launch::shell_quote(&host)
         )),
         "the harness line enters the worktree the host named: {ssh}"
+    );
+}
+
+/// The fleet's merge consent: under the `hc` launch host a lane's harness
+/// runs with the stricter of the overseer's setting and its tmux session's
+/// value, an `ask` from either winning. An overseer whose settings file
+/// sets `ask` launches a lane that runs with `ask`; one that sets none
+/// carries no value, so the lane's own settings read stands; and one that
+/// sets `auto` never writes it over the `ask` the fleet session holds.
+/// Defect: the overseer's `auto` written over the session's `ask`, which
+/// lets the lane merge without the authorization the session asked for.
+#[test]
+fn a_lane_launched_under_hc_carries_the_overseers_merge_consent() {
+    let cases: [(Option<&str>, Option<&str>, &[&str]); 3] = [
+        (Some("ask"), None, &["ask"]),
+        (None, None, &[]),
+        (Some("auto"), Some("ask"), &["ask"]),
+    ];
+    for (consent, session, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        if let Some(value) = session {
+            let out = tmux(
+                &server.socket,
+                &[
+                    "set-environment",
+                    "-t",
+                    "fleet",
+                    "ORCH_MERGE_AUTONOMY",
+                    value,
+                ],
+            );
+            assert!(out.status.success(), "{out:?}");
+        }
+        let runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        if let Some(consent) = consent {
+            std::fs::write(
+                runner.state_dir().join("kendex.settings.toml"),
+                format!("[env]\nORCH_MERGE_AUTONOMY = \"{consent}\"\n"),
+            )
+            .unwrap();
+        }
+        // The runner's own runs read no settings file past the state
+        // directory (`--no-private-env`); an overseer reads them all.
+        let request = runner.state_dir().join("request.json");
+        std::fs::write(
+            &request,
+            launch_request("KEN-5879", runner.state_dir()).to_string(),
+        )
+        .unwrap();
+        let mut command = program(binary());
+        command
+            .args(["--state-dir", runner.state_dir().to_str().unwrap()])
+            .args(["op", "--fleet", "--request", request.to_str().unwrap()])
+            .current_dir(runner.state_dir());
+        runner.apply_env(&mut command);
+        let out = command.env("AGENT_RUNTIME_HOST", "hc").output().unwrap();
+        let report = effect_report(&out);
+        assert_eq!(
+            report["intent"]["outcome"], "confirmed",
+            "{consent:?} {session:?}: {report}"
+        );
+        let pid = report["lane"]["launch"]["pid"].as_u64().unwrap();
+        let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
+        let carried: Vec<String> = environ
+            .split(|b| *b == 0)
+            .filter_map(|entry| entry.strip_prefix(b"ORCH_MERGE_AUTONOMY="))
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+            .collect();
+        assert_eq!(carried, expected, "{consent:?} {session:?}");
+    }
+}
+
+/// Under the `hc` launch host a provider that owns the harness's session
+/// needs no viewer window: the launch confirms the harness through the
+/// provider and records no pane, no tmux session and no window, asks no
+/// `viewer-prefix`, and calls tmux nothing, no viewer option written. The
+/// lane's direct close then stops the harness through its provider.
+#[test]
+fn a_pane_verb_launch_under_hc_opens_no_viewer_window_and_its_close_stops_the_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
+    let mut world = HostedLaunch::new(&server, dir.path(), record);
+    let tmux_log = dir.path().join("tmux.log");
+    std::fs::write(
+        world.tools.join("tmux"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\nexit 1\n",
+            tmux_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        world.tools.join("tmux"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    world.runner.env.extend([
+        ("AGENT_RUNTIME_HOST".to_owned(), "hc".to_owned()),
+        ("ORCH_LANE_CLOSE_SECS".to_owned(), "1".to_owned()),
+    ]);
+    let mut answers = json!({});
+    for file in [
+        "to-lane.jsonl",
+        "to-overseer.jsonl",
+        "to-lane.cursor",
+        "to-lane.cursor.lock",
+    ] {
+        answers[format!(
+            "cat --item KEN-2134 {}/tmp/lane-mail/KEN-2134/{file}",
+            world.host()
+        )] = json!({"exit": 2});
+    }
+    world.plant_detached("exec true", answers.clone());
+    let panes_before = server.panes();
+    let report = effect_report(&world.runner.op_fleet(&world.request()));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(report["intent"]["observation"]["note"], "session-hosted");
+    let lane = &report["lane"];
+    assert_eq!(lane["status"], "running", "{lane}");
+    assert_eq!(lane["viewer"], true, "{lane}");
+    assert_eq!(lane["mail_root"], world.host(), "{lane}");
+    assert!(lane["launch"]["pane"].is_null(), "{lane}");
+    assert!(lane["window"].is_null(), "{lane}");
+    assert!(
+        world.runner.fleet()["tmux"]["session"].is_null(),
+        "{}",
+        world.runner.fleet()
+    );
+    assert_eq!(server.panes(), panes_before, "no window opened");
+    let verbs = world.verbs();
+    assert!(
+        !verbs.iter().any(|v| v.starts_with("viewer-prefix ")),
+        "{verbs:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&tmux_log).unwrap_or_default(),
+        "",
+        "tmux was called"
+    );
+
+    let status = "status --item KEN-2134 --harness claude";
+    let from = verbs.len();
+    let read = verbs.iter().filter(|v| *v == status).count();
+    answers[format!("{status}#{}", read + 1)] = json!({"stdout": "running\n"});
+    for nth in read + 2..read + 12 {
+        answers[format!("{status}#{nth}")] = json!({"stdout": "exited\n"});
+    }
+    answers["capture --item KEN-2134"] =
+        json!({"stdout": "❯ do the thing\n✻ Working… (esc to interrupt)\n"});
+    world.plant_detached("exec true", answers);
+    let closed = effect_report(&world.runner.op_fleet(&json!({
+        "op": "close-owned-resources", "item": "KEN-2134",
+        "no_landing": {"reason": "model-switch", "source": "overseer", "interrupt": true},
+    })));
+    let verbs = world.verbs()[from..].to_vec();
+    assert_eq!(
+        closed["intent"]["outcome"], "confirmed",
+        "{closed}\n{verbs:?}"
+    );
+    assert_eq!(
+        closed["intent"]["observation"]["host_stop"], "stopped processes=1",
+        "{closed}"
+    );
+    assert!(
+        verbs
+            .iter()
+            .any(|v| v == "stop --item KEN-2134 --harness claude"),
+        "{verbs:?}"
+    );
+    assert_eq!(closed["lane"]["status"], "stopped", "{closed}");
+    assert_eq!(
+        std::fs::read_to_string(&tmux_log).unwrap_or_default(),
+        "",
+        "tmux was called by the close"
     );
 }
 

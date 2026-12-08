@@ -1251,8 +1251,9 @@ pub struct Lane {
     /// The local Claude launch's last pre-existing session row position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_rows_at_launch: Option<usize>,
-    /// The pane `launch` names runs no harness: a window on this machine a
-    /// person watches a hosted harness through. Read through
+    /// The lane's harness runs under its provider and no process here; a
+    /// pane `launch` names is only a window a person watches it through.
+    /// Read through
     /// [`Lane::viewer`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewer: bool,
@@ -1614,9 +1615,11 @@ impl Lane {
             .filter(|h| *h != "local" && !self.session_channel())
     }
 
-    /// Whether the pane the record names is a viewer's window, no harness:
-    /// nothing read in it, its foreground or its screen, is the lane's,
-    /// since a tmux hook respawns it while a person watches.
+    /// Whether the lane's harness runs under its provider and no process
+    /// here. A pane the record names is then only a tmux window a person
+    /// watches it through: nothing read in it, its foreground or its
+    /// screen, is the lane's, since a tmux hook respawns it while a person
+    /// watches.
     pub fn viewer(&self) -> bool {
         self.viewer
     }

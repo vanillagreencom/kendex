@@ -472,7 +472,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | Leaves with the lane's worktree. |
 | Lane mailbox, `tmp/lane-mail/[ISSUE_ID]/` | The lane and the overseer, through `lane-mail`, whose `--help` defines the envelope. | No retention removes it. |
 | Overseer mailbox, `tmp/lane-mail/overseer/` | The overseer, the owner relay and peers, through `lane-mail`. | Each retention pass runs `lane-mail compact --item overseer` before its prune. |
-| Overseer session rows, `session-[SERVER_PID]-[PANE].jsonl` in the overseer mailbox | The watch, registration and succession. | [§ Prune](#prune). |
+| Overseer session rows in the overseer mailbox: `session-[SERVER_PID]-[PANE].jsonl` for a tmux pane, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl` for an engine terminal | The watch, registration and succession. | [§ Prune](#prune). |
 | Context reading, `context.json` in a lane's mailbox and in the overseer mailbox | `orch-runtime turn-end`, which writes it, the watch, and the overseer. | Follows its mailbox. |
 | Lane session rows, `session-rows.jsonl` in a lane's mailbox | The watch and `orch-runtime lane status`. | Follows its mailbox. |
 | Lane report state, `sent-count` in a lane's mailbox | `orch-runtime turn-end`'s idle judge, its one writer and reader. | Follows its mailbox. |
@@ -530,7 +530,9 @@ The duty removes only these:
 - The removed intent's `intents/[ID].pane`, `intents/[ID].request` and `intents/[ID].job`. The row and all three paths stay while any of those files is within the retention or the job cannot be confirmed gone. A `.notice` belongs to the notice sender.
 - An owner progress report last written past the retention and sent. `report write` keeps its delivery attempt, `MM-DD-HH-MM.notice.json`, beside the report until the owner's notice is sent or none is owed; a report with its attempt standing stays.
 - At the watch's duty only, a scratch entry nothing uses, as [§ Scratch](#scratch) states.
-- A session rows file whose pane is gone: the tmux server answering at the ambient socket is that pid and holds no such pane. A file that `controller.session_rows`, `controller.pending.session_rows` or `pending.session_rows` names stays, as do a link and a file whose server does not answer.
+- A tmux session rows file whose pane is gone: the tmux server answering at the ambient socket is that pid and holds no such pane. A file whose server does not answer stays.
+- An engine session rows file, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl`, last written past the retention. A live session whose file left writes a new one at its next row.
+- Neither kind of session rows file leaves while `controller.session_rows`, `controller.pending.session_rows` or `pending.session_rows` names it, or while it is a link.
 - Lane records and fleet-log rows past the retention.
 
 If a fleet record appears before the file-only pass reads the state, that pass leaves its rows in place. The older sidecar rule still applies to files of a closed intent. The file's last write and any readable completion time must be past the retention. A launch job record stays while its caller-bound job cannot be confirmed gone.

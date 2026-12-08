@@ -70,7 +70,13 @@ impl TmuxKey {
 #[derive(Debug, Clone, Default)]
 pub(super) struct Role {
     pub identity: Option<Identity>,
-    pub managed_herdr: Option<String>,
+    /// The managed launch's terminal as `AGENT_RUNTIME_TERMINAL` names it,
+    /// its core id with its local address: two cores can hand out the same
+    /// address, so its rows and its binding are matched by both.
+    pub managed_herdr: Option<host::HerdrTerminal>,
+    /// The caller's local address where its terminal's own socket is
+    /// reachable for a live proof. A session started by hand has no other
+    /// key: its core is the one that socket's `hello` names.
     pub(super) herdr_address: Option<host::HerdrAddress>,
     /// The managed launch's marker reached this hook, whichever selector
     /// keys its rows: a live terminal selector beside it keeps the
@@ -170,19 +176,17 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
             row_address,
             terminal,
         })) => {
-            let role = match terminal {
-                Some(address) if !matches!(turn.arm, Some(Arm::Row { .. })) => Role {
-                    herdr_address: Some(address),
-                    managed_launch: true,
-                    ..Role::default()
-                },
-                _ => Role {
-                    managed_herdr: Some(row_address),
-                    managed_launch: true,
-                    ..Role::default()
-                },
+            let (managed_herdr, unkeyed) = match host::HerdrTerminal::named(&row_address) {
+                Ok(key) => (Some(key), None),
+                Err(error) => (None, Some(error.key().to_owned())),
             };
-            turn.role = Rc::new(role);
+            turn.role = Rc::new(Role {
+                managed_herdr,
+                herdr_address: terminal.filter(|_| !matches!(turn.arm, Some(Arm::Row { .. }))),
+                managed_launch: true,
+                unkeyed,
+                ..Role::default()
+            });
             return Ok(());
         }
         Ok(Some(CallerHost::Herdr {
@@ -254,8 +258,10 @@ pub(super) fn session_pane(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &
     if let Some((address, tmux_unreadable)) = herdr_address {
         role.unkeyed = tmux_unreadable.map(|error| error.to_string());
         if matches!(turn.arm, Some(Arm::Row { .. })) {
-            let answer = marks::marks_settings(turn, &lane.root, vars.private_env)
-                .and_then(|settings| prove_herdr(turn, &settings, address, None));
+            let answer =
+                marks::marks_settings(turn, &lane.root, vars.private_env).and_then(|settings| {
+                    prove_herdr(turn, &settings, address, None).map_err(|error| error.to_string())
+                });
             match answer {
                 Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
                 Err(cause) => {
@@ -545,16 +551,14 @@ fn prove_herdr(
     settings: &Settings,
     address: host::HerdrAddress,
     expected: Option<&host::HerdrController>,
-) -> Result<host::HerdrController, String> {
+) -> agent_runtime::Result<host::HerdrController> {
     let harness = agent_runtime::Harness::parse(marks::harness_word(turn.harness));
     let read = if turn.arm == Some(Arm::Deliver) {
         effects::herdr_tool_caller
     } else {
         effects::herdr_caller
     };
-    read(&settings.engine, harness, address, expected)
-        .map(|(_, binding)| binding)
-        .map_err(|error| error.to_string())
+    read(&settings.engine, harness, address, expected).map(|(_, binding)| binding)
 }
 
 fn read_herdr(
@@ -572,35 +576,37 @@ fn read_herdr(
     let harness = marks::harness_word(turn.harness);
     let home = caller_home(turn.harness, vars);
     let address = role.herdr_address.clone();
+    let managed = role
+        .managed_herdr
+        .as_ref()
+        .map(host::HerdrTerminal::local_name);
     let bound = recorded.filter(|(member, binding)| {
-        let candidate = match &address {
-            Some(address) => binding.terminal.address == *address,
-            None => role
-                .managed_herdr
-                .as_deref()
-                .and_then(|word| word.split_once('/'))
-                .is_some_and(|(core, local)| {
-                    binding.terminal.core.id() == core && binding.terminal.address.as_str() == local
-                }),
+        let candidate = match (&managed, &address) {
+            (Some(key), _) => binding.terminal.local_name() == *key,
+            (None, Some(address)) => binding.terminal.address == *address,
+            (None, None) => false,
         };
         candidate && heal::native_match(member, harness, &home, &payload.session)
     });
     let Some((mut member, expected)) = bound else {
-        if let Some(address) = address
-            && matches!(turn.arm, Some(Arm::Stop))
-        {
-            match prove_herdr(turn, &settings, address, None) {
-                Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
-                Err(cause) => role.unkeyed = Some(cause),
-            }
-        }
+        unbound_stop(turn, &settings, address, role);
         return Ok(());
     };
     let needs_heal = member["session_id"].as_str().is_none_or(str::is_empty)
         || member["home"].as_str().is_none_or(str::is_empty) && !home.is_empty();
-    let binding = if let Some(address) = address {
-        prove_herdr(turn, &settings, address, Some(&expected))
-            .map_err(|cause| unreadable("herdr", cause))?
+    let binding = if let Some(live) = &address {
+        match prove_herdr(turn, &settings, live.clone(), Some(&expected)) {
+            Ok(binding) => binding,
+            // A session started by hand names its address alone, and the
+            // `hello` on its own socket answered another core than the
+            // record's: the record binds another core's terminal that
+            // holds the same address.
+            Err(error) if managed.is_none() && error.key() == "hc-core-mismatch" => {
+                unbound_stop(turn, &settings, address, role);
+                return Ok(());
+            }
+            Err(error) => return Err(unreadable("herdr", error.to_string())),
+        }
     } else {
         // The guarded launch carries its binding into confined hooks whose
         // process ancestry is readable even when the core socket is outside the sandbox.
@@ -617,7 +623,7 @@ fn read_herdr(
         }
         expected
     };
-    if needs_heal && role.managed_herdr.is_none() && turn.arm != Some(Arm::Halt) {
+    if needs_heal && address.is_some() && turn.arm != Some(Arm::Halt) {
         let write = Write::HealHerdr(HerdrHeal {
             terminal: binding.clone(),
             harness: harness.to_owned(),
@@ -640,6 +646,25 @@ fn read_herdr(
     });
     role.identity = Some(Identity::Herdr(binding));
     Ok(())
+}
+
+/// A turn end the record binds no controller to: a caller whose terminal
+/// socket is reachable is proven on it, so its rows are keyed by that
+/// proof.
+fn unbound_stop(
+    turn: &Turn,
+    settings: &Settings,
+    address: Option<host::HerdrAddress>,
+    role: &mut Role,
+) {
+    if let Some(address) = address
+        && matches!(turn.arm, Some(Arm::Stop))
+    {
+        match prove_herdr(turn, settings, address, None) {
+            Ok(binding) => role.identity = Some(Identity::Herdr(binding)),
+            Err(cause) => role.unkeyed = Some(cause.to_string()),
+        }
+    }
 }
 
 /// Whether the bound controller is the Jarvis seat, read at a turn end or a

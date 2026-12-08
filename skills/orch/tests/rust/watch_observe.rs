@@ -2424,6 +2424,156 @@ fn a_window_nothing_records_is_a_stray_reported_once_and_never_closed() {
     assert!(server.panes().contains(&viewer));
 }
 
+/// A Herdr core stand-in at `socket` whose `hello` names the core `id` and
+/// whose terminal list holds a connected machine's terminal: every request
+/// line it reads is appended to `log`.
+fn listing_core(socket: &Path, id: &'static str, log: PathBuf) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { return };
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let Ok(mut writer) = stream.try_clone() else {
+                    return;
+                };
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { return };
+                    let mut file = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&log)
+                        .unwrap();
+                    writeln!(file, "{line}").unwrap();
+                    let Ok(request) = serde_json::from_str::<Value>(&line) else {
+                        return;
+                    };
+                    let result = if request["method"] == "hello" {
+                        json!({"core": {"id": id}, "version": "0.1.23", "generation": 1, "framed": false})
+                    } else {
+                        json!({"terminals": [{"address": "machine/t1", "state": "live"}]})
+                    };
+                    let reply = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                    if writeln!(writer, "{reply}").is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// Under the `hc` launch host, with the fleet's controller a Herdr
+/// terminal on core `c1`, the core the caller's selector reaches answering
+/// as another account's core `c2` and listing a connected machine's
+/// terminal, and an `hc` on the path: the stray sweep reports nothing,
+/// closes nothing and asks the engine nothing, so no call names `machine/`
+/// or reaches `c2`.
+#[test]
+fn under_hc_the_stray_sweep_reports_and_closes_no_engine_terminal() {
+    const ROW: &str = "under_hc_the_stray_sweep_reports_and_closes_no_engine_terminal";
+    if std::env::var_os("HC_STRAY_CHILD").is_none() {
+        // The engine's selectors are the process's own environment: the row
+        // runs again as a child whose `HC_SOCKET` and `PATH` reach only
+        // this row's stand-ins. The child builds nothing.
+        agent_runtime();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let calls = dir.path().join("hc-calls");
+        std::fs::write(
+            bin.join("hc"),
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{}'\nexit 1\n",
+                calls.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            bin.join("hc"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let out = program(std::env::current_exe().unwrap())
+            .args(["--exact", ROW, "--nocapture"])
+            .env("HC_STRAY_CHILD", dir.path())
+            // `support::isolated_row`'s mark: the child takes the parent's
+            // agent-runtime build.
+            .env("ORCH_TEST_ISOLATED_ROW", ROW)
+            .env("HC_SOCKET", dir.path().join("c2.sock"))
+            .env("PATH", tool_path(&[&bin]))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).contains("test result: ok. 1 passed;"),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&calls).unwrap_or_default(),
+            "",
+            "hc was run"
+        );
+        return;
+    }
+    let root = PathBuf::from(std::env::var_os("HC_STRAY_CHILD").unwrap());
+    let core_log = root.join("c2-requests");
+    listing_core(
+        Path::new(&std::env::var_os("HC_SOCKET").unwrap()),
+        "c2",
+        core_log.clone(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let process = json!({"pid": std::process::id(), "start": "ticks:1"});
+    fleet.set_overseer(json!({
+        "runtime": "herdr",
+        "generation": 1,
+        "harness": "claude",
+        "home": "/home/me/.eclaude",
+        "cwd": dir.path().display().to_string(),
+        "session_id": "native-1",
+        "herdr": {
+            "terminal": {"core": {"id": "c1"}, "address": "t1"},
+            "original": process,
+            "foreground": process,
+        },
+    }));
+    let state = fleet.read();
+    let panes = server.panes();
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("AGENT_RUNTIME_HOST", "hc")]
+    );
+    let produced = driver.pass(&state);
+    assert!(
+        !event_lines(&produced)
+            .iter()
+            .any(|line| line.starts_with("EVENT stray-window")),
+        "{:?}",
+        lines(&produced)
+    );
+    assert!(
+        !produced
+            .failed
+            .as_deref()
+            .is_some_and(|cause| cause.contains("stray-sweep")),
+        "{:?}",
+        produced.failed
+    );
+    assert_eq!(server.panes(), panes, "a window closed or opened");
+    let asked = std::fs::read_to_string(&core_log).unwrap_or_default();
+    assert!(!asked.contains("machine/"), "{asked}");
+    assert_eq!(asked, "", "the sweep asked the engine");
+}
+
 /// A window opened after the pass's snapshot, named `name`, and what its
 /// opener recorded: its pane.
 type OpensAfterSnapshot = fn(&Server, &Fleet, &Path, &str) -> String;

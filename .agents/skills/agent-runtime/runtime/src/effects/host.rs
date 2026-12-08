@@ -3736,7 +3736,12 @@ pub fn register_controller(
     root: &Path,
     locking: Locking,
 ) -> Result<(Value, Harness)> {
-    let (pane, tmux, resolved) = match caller_host()? {
+    let caller = caller_host()?;
+    // A managed launch's turn ends write the rows file its launch key names,
+    // as its controller start records it; a session started by hand writes
+    // the one its proven binding names.
+    let managed = matches!(caller, Some(CallerHost::ManagedHerdr { .. }));
+    let (pane, tmux, resolved) = match caller {
         Some(
             CallerHost::Herdr { address, .. }
             | CallerHost::ManagedHerdr {
@@ -3763,6 +3768,9 @@ pub fn register_controller(
     let dir = root.join(crate::rows::OVERSEER_DIR);
     let rows = match (&tmux, &resolved) {
         (Some((server, _)), _) => crate::rows::session_file(&dir, server.pid, &pane),
+        (_, Some((_, binding))) if managed => {
+            crate::rows::managed_herdr_session_file(&dir, &binding.terminal.local_name())?
+        }
         (_, Some((_, binding))) => crate::rows::herdr_session_file(&dir, binding),
         (None, None) => unreachable!("registration reads one terminal host"),
     };

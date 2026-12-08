@@ -1714,7 +1714,13 @@ fn ready_verb(duties: &[String], flags: &Flags) -> Result<serde_json::Value> {
             .map(|name| ready::Duty::from_word(name))
             .collect::<Result<Vec<_>>>()?
     };
-    let (lines, all_ready) = ready::report(&asked, &settings)?;
+    // A watch's controller is the default fleet's, as `watch run --fleet`
+    // reads it.
+    let watch_host = asked
+        .contains(&ready::Duty::Watch)
+        .then(|| effects::watch_controller(&record::fleet_path(&settings.state_dir), &settings))
+        .transpose()?;
+    let (lines, all_ready) = ready::report(&asked, &settings, watch_host.as_ref())?;
     let mut out = std::io::stdout().lock();
     for line in lines {
         let _ = writeln!(out, "{line}");
@@ -2772,13 +2778,14 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             reach: _,
         } => {
             let path = target_path(&target, &settings);
-            settings.reach = Some(effects::watch_reach(&path, &settings)?);
+            let (reach, controller) = effects::watch_route(&path, &settings)?;
+            settings.reach = Some(reach);
             let origin = repos
                 .is_empty()
                 .then(|| watch_origin(&settings))
                 .transpose()?;
             if !credential_selected {
-                ready::admit(ready::Duty::Watch, &settings)?;
+                ready::admit_watch(&settings, &controller)?;
             }
             let paths = watch::Paths::of(&path)?;
             // Expose the resolved state to readers on another checkout. A

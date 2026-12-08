@@ -3705,6 +3705,292 @@ fn retention_keeps_a_session_rows_file_the_fleet_names() {
     }
 }
 
+/// Two cores can hand out the same local address, and an engine rows file
+/// is named by a hash of the core and the address, so no read finds its
+/// terminal. The fleet names `c1/t1`'s file, which stays past the
+/// retention; `c2/t1`'s file stays while its last write is within the
+/// retention and leaves once that write is past it.
+#[test]
+fn retention_keeps_an_engine_rows_file_the_fleet_names_and_ages_out_another_cores() {
+    let world = World::new();
+    let wall = FakeClock::new().wall_secs();
+    let day = 86_400;
+    let overseer = world.path().join("tmp/lane-mail/overseer");
+    std::fs::create_dir_all(&overseer).unwrap();
+    let rows = |key: &str| {
+        let file = agent_runtime::rows::managed_herdr_session_file(&overseer, key).unwrap();
+        std::fs::write(&file, "{}\n").unwrap();
+        file
+    };
+    let named = rows("c1/t1");
+    let other = rows("c2/t1");
+    set_modified(&named, wall - 10 * day);
+    set_modified(&other, wall - day);
+    world.write_fleet(&json!({
+        "issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
+        "controller": {"session_rows": named.display().to_string()},
+    }));
+    let pruned = world.pass(wall).unwrap();
+    assert!(pruned.paths.is_empty(), "{:?}", pruned.paths);
+    assert!(named.exists() && other.exists());
+    set_modified(&other, wall - 10 * day);
+    let pruned = world.pass(wall).unwrap();
+    assert_eq!(pruned.paths, vec![other.clone()]);
+    assert!(named.exists(), "the named file left");
+    assert!(!other.exists(), "the aged file stands");
+}
+
+/// A Herdr core's `hello` answer for `core` at `version`.
+fn hello_reply(core: &str, version: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": 1, "result": {
+        "core": {"id": core}, "version": version, "generation": 1, "framed": false,
+    }})
+    .to_string()
+}
+
+/// A Herdr core's answer to the read of a terminal it does not hold, as
+/// the core's `not_found` kind.
+const TERMINAL_NOT_FOUND: &str = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no such terminal","data":{"kind":"not_found"}}}"#;
+
+/// An `hc` under `dir/bin` whose `connect` reaches a core `c1` answering
+/// `hello` at `version` and holding no terminal, each call logged to the
+/// returned file: the bin directory and that log.
+fn hc_stub(dir: &Path, version: &str) -> (PathBuf, PathBuf) {
+    hc_stub_on(dir, "c1", version)
+}
+
+/// [`hc_stub`] on the core `core`.
+fn hc_stub_on(dir: &Path, core: &str, version: &str) -> (PathBuf, PathBuf) {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let calls = dir.join("hc-calls");
+    let hc = bin.join("hc");
+    std::fs::write(
+        &hc,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>'{calls}'\n[ \"$1\" = connect ] || exit 1\nread -r line\nprintf '%s\\n' '{hello}'\nread -r line || exit 0\nprintf '%s\\n' '{TERMINAL_NOT_FOUND}'\ncat >/dev/null\n",
+            calls = calls.display(),
+            hello = hello_reply(core, version),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    (bin, calls)
+}
+
+/// A stand-in Herdr core `core` at `version` listening at `socket`, which
+/// holds no terminal: each connection is answered `hello` then a read's
+/// `not_found`, and counted in the returned counter.
+fn stand_in_core(
+    socket: &Path,
+    core: &str,
+    version: &str,
+) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, hello) = (served.clone(), hello_reply(core, version));
+    std::thread::spawn(move || {
+        for caller in listener.incoming() {
+            let Ok(caller) = caller else { return };
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut writer = caller.try_clone().unwrap();
+            let mut lines = BufReader::new(caller).lines();
+            for reply in [hello.as_str(), TERMINAL_NOT_FOUND] {
+                if !matches!(lines.next(), Some(Ok(_))) {
+                    break;
+                }
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+    });
+    served
+}
+
+/// A fleet record at `path` whose controller is `controller`.
+fn write_controller(path: &Path, controller: &Value) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        json!({"issue_id": "oversee", "launch_queue": [], "lanes": [], "fleet_log": [],
+            "controller": controller})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+/// A Herdr-bound controller as the fleet record holds it.
+fn herdr_controller() -> Value {
+    json!({"herdr": {
+        "terminal": {"core": {"id": "c1"}, "address": "t1"},
+        "original": {"pid": 302, "start": "ticks:4"},
+        "foreground": {"pid": 303, "start": "ticks:5"},
+    }})
+}
+
+/// A watch's readiness reads the core its controller's terminal is
+/// recorded on, at that core's recorded endpoint: a controller bound on a
+/// stand-in core `c1` at a supported version leaves the watch ready while
+/// the core this computer's `hc` reaches, `c2`, is below agent-runtime's
+/// floor, and that `hc` is asked nothing. Defect: the ambient core judged
+/// in place of the recorded one, which refuses a healthy watch.
+#[test]
+fn the_watch_reads_its_controllers_recorded_core_not_the_ambient_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, calls) = hc_stub_on(dir.path(), "c2", "0.1.20");
+    let socket = dir.path().join("c1.sock");
+    let served = stand_in_core(&socket, "c1", "0.1.21");
+    let mut controller = herdr_controller();
+    controller["herdr"]["terminal"]["core"]["socket"] = json!(socket);
+    write_controller(&agent_runtime::record::fleet_path(dir.path()), &controller);
+    let out = isolated()
+        .arg("--state-dir")
+        .arg(dir.path())
+        .args(["ready", "--duty", "watch"])
+        .current_dir(dir.path())
+        .env("PATH", tool_path(&[&bin]))
+        .env_remove("AGENT_RUNTIME_HOST")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let engine: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains(" program=hc "))
+        .collect();
+    assert_eq!(
+        engine,
+        Vec::<&str>::new(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        served.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "the recorded core was asked nothing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap_or_default(),
+        "",
+        "the ambient hc was asked"
+    );
+}
+
+/// `watch run --file` admits its watch on the controller that file's
+/// record names, not the state directory's default fleet: a file whose
+/// controller is on the engine, with no default fleet and the tmux launch
+/// preference, refuses the watch on a core below agent-runtime's floor.
+/// Defect: readiness read from the absent default fleet, so the launch
+/// preference admits a watch over an engine controller its core cannot
+/// serve.
+#[test]
+fn watch_run_on_a_file_naming_an_engine_controller_needs_its_core() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bin, calls) = hc_stub(dir.path(), "0.1.20");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = dir.path().join("other").join(FLEET_FILE_NAME);
+    write_controller(&file, &herdr_controller());
+    let mut child = isolated()
+        .arg("--state-dir")
+        .arg(&state)
+        .args(["watch", "run", "--file"])
+        .arg(&file)
+        .args(["--repo", "owner/watch-fixture", "--mail-program"])
+        .arg(lane_mail())
+        .arg("--mail-root")
+        .arg(dir.path())
+        .current_dir(dir.path())
+        .env("PATH", tool_path(&[&bin]))
+        .env("ORCH_AGENT_RUNTIME", agent_runtime())
+        .env("LANE_MAIL_CLI", lane_mail())
+        .env_remove("AGENT_RUNTIME_HOST")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "the watch was admitted: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("unready duty=watch program=hc cause=hc-version-unsupported fix=update-hc"),
+        "{stderr}"
+    );
+    assert!(
+        !std::fs::read_to_string(&calls)
+            .unwrap_or_default()
+            .is_empty(),
+        "the core was asked nothing"
+    );
+}
+
+/// The watch reads the engine terminal of a controller it reaches on the
+/// engine, so its readiness asks the core `hc` reaches exactly where the
+/// fleet record's controller is on the engine, else, with no controller
+/// recorded, where the launch host is `hc`: a core below agent-runtime's
+/// version floor leaves the watch unready by that refusal's key, one at
+/// the floor passes it. A watch over a tmux controller asks the engine
+/// nothing, whatever the launch host or `hc` on the path. Defect: the
+/// launch preference judged in place of the recorded controller, which
+/// refuses a watch over a tmux controller under `hc` and passes one over
+/// an engine controller under tmux unasked.
+#[test]
+fn the_watch_needs_a_core_at_the_engine_version_floor_under_hc_alone() {
+    let unready = vec!["unready duty=watch program=hc cause=hc-version-unsupported fix=update-hc"];
+    let tmux = json!({"pane": "%0", "server": 101});
+    let herdr = herdr_controller();
+    let cases = [
+        (Some("hc"), None, "0.1.20", true, unready.clone()),
+        (Some("hc"), None, "0.1.21", true, vec![]),
+        (None, None, "0.1.20", false, vec![]),
+        (Some("hc"), Some(&tmux), "0.1.20", false, vec![]),
+        (None, Some(&herdr), "0.1.20", true, unready.clone()),
+        (Some("tmux"), Some(&herdr), "0.1.21", true, vec![]),
+    ];
+    for (host, controller, version, asks, expected) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, calls) = hc_stub(dir.path(), version);
+        if let Some(controller) = controller {
+            write_controller(&agent_runtime::record::fleet_path(dir.path()), controller);
+        }
+        let mut command = isolated();
+        command
+            .arg("--state-dir")
+            .arg(dir.path())
+            .args(["ready", "--duty", "watch"])
+            .current_dir(dir.path())
+            .env("PATH", tool_path(&[&bin]));
+        if let Some(host) = host {
+            command.env("AGENT_RUNTIME_HOST", host);
+        }
+        let out = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let engine: Vec<&str> = stdout
+            .lines()
+            .filter(|line| line.contains(" program=hc "))
+            .collect();
+        let row = format!("{host:?} {controller:?} {version}");
+        assert_eq!(
+            engine,
+            expected,
+            "{row}: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert_eq!(!asked.is_empty(), asks, "{row}: {asked}");
+    }
+}
+
 /// An ended lane's row leaves once its item's files are gone, though no
 /// file names the item any more. An ended lane whose item `state remove`
 /// closed out: two duty passes, and the row has left.
