@@ -1705,22 +1705,16 @@ class HerdrTaskContract(TaskContract):
         # Status settles the lost harness as an ended one.
         status = self.call("status", "--id", record["id"])
         self.assertEqual((status["state"], (status.get("failure") or {}).get("reason")), ("failed", "controller-ended"))
-        refused = self.call("complete", "--id", record["id"], "--outcome", "failed", success=False)
-        self.assertIn("refused=hc-program-mismatch id=" + record["id"], refused.stderr)
-        self.assertIn(address, refused.stderr)
-        self.assertIsNone(self.call("status", "--id", record["id"])["cleanup"])
-        self.assertTrue(launch.is_file())
-        self.assertIn(address, self.core.live())
-        # The expiry sweep, past the task's limit, refuses by the same name.
-        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
-        expired = json.loads(task_path.read_text())
-        expired["terminal_closed_at"] -= 73 * 3600
-        task_path.write_text(json.dumps(expired))
-        swept = self.call("cleanup", "--expired", success=False)
-        self.assertIn("refused=hc-program-mismatch id=" + record["id"], swept.stderr)
-        self.assertIn(address, swept.stderr)
-        self.assertTrue(launch.is_file())
-        self.assertIn(address, self.core.live())
+        # The expiry sweep inside retention, and then complete, each refuse
+        # by name: neither stamps the terminal closed nor drops its record.
+        for verb in (("cleanup", "--expired"), ("complete", "--id", record["id"], "--outcome", "failed")):
+            refused = self.call(*verb, success=False)
+            self.assertIn("refused=hc-program-mismatch id=" + record["id"], refused.stderr)
+            self.assertIn(address, refused.stderr)
+            self.assertIsNone(json.loads(task_path.read_text()).get("terminal_closed_at"))
+            self.assertIsNone(self.call("status", "--id", record["id"])["cleanup"])
+            self.assertTrue(launch.is_file())
+            self.assertIn(address, self.core.live())
 
 
 # Rows whose surface is tmux's alone: their tmux run is the proof.

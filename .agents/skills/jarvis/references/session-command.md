@@ -165,6 +165,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
 - `task cleanup --home HOME --expired` removes failed desktop task scratch once it has proof of terminal closure and the task has reached its 72-hour limit. It keeps result files and reports the cleaned ids in `cleaned`.
   - The limit starts at the recorded failure for a task completed normally. For `controller-ended`, it starts at the first confirmed disappearance of the terminal.
   - `kept` lists tasks whose closure is unproved, including older failed tasks with no launch record. Read their status and use `task cleanup --home HOME --id ID` for explicit cleanup of failed tasks. An unread terminal is also reported as a refusal.
+  - A Herdr task whose harness is lost proves no closure until agent-runtime's stop reads its terminal gone. A terminal still standing under another program is reported as a `hc-program-mismatch` refusal that names it, and the task keeps its record and gets no closure stamp.
 - A desktop launch records a running task only once the harness can take its brief.
   - When the account's harness cannot take it yet, the launch refuses `harness-setup-pending` or `harness-not-ready` and prints a `fix=` line naming the account and the steps to finish its setup.
 - A desktop launch refused after task allocation prints its task id and keeps the failure cause.

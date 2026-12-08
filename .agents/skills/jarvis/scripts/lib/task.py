@@ -113,6 +113,14 @@ class Task(Session):
             raise Refusal("terminal-unread", pane.get("cause", ""))
         return False
 
+    @staticmethod
+    def closure_proved(seen):
+        """Whether SEEN proves the task's terminal closed: ended, and not a
+        Herdr harness read lost. Inspect reads a kept terminal standing
+        under another program as it reads a gone one; agent-runtime's stop
+        tells them apart, so a lost reading proves nothing until it ran."""
+        return Task.ended(seen) and (seen.get("herdr_program") or {}).get("program") != "lost"
+
     def read(self, *, inspect_worker=False, require_terminal=False):
         # Callers hold this task's lock: an ended controller is recorded here,
         # so status, completion and cleanup read one verdict.
@@ -128,10 +136,9 @@ class Task(Session):
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable", cause="task-record-version-unknown")
         if record["completion"] is None and record["terminal"]:
-            lost = False
+            seen = None
             try:
                 seen = self.inspected()
-                lost = (seen.get("herdr_program") or {}).get("program") == "lost"
                 ended = self.ended(seen, require_read=require_terminal)
             except Refusal as unread:
                 if require_terminal:
@@ -141,13 +148,11 @@ class Task(Session):
                 ended = False
             if ended:
                 # The task ran in that window. Its harness or its server has
-                # ended, so nothing remains to complete it. A Herdr harness
-                # read lost leaves its terminal's closure to the stop, which
-                # can find it still standing under another program.
+                # ended, so nothing remains to complete it.
                 closed_at = time.time()
                 record.update(state="failed", completion={"at": closed_at, "outcome": "failed"},
                               failure={"reason": "controller-ended", "detail": ""})
-                if not lost:
+                if self.closure_proved(seen):
                     record["terminal_closed_at"] = closed_at
                 self.write(record)
         return record
@@ -465,12 +470,9 @@ class Task(Session):
 
     def close_window(self, record):
         """The task's harness ended and its window closed by agent-runtime's
-        stop, where its window still stands on its server. A Herdr harness
-        read lost goes to the stop too: its kept terminal can still stand
-        under another program, which inspect does not tell from a terminal
-        that is gone, and the stop does."""
-        seen = self.inspected()
-        if self.ended(seen) and (seen.get("herdr_program") or {}).get("program") != "lost":
+        stop, where its window still stands on its server, or where a
+        reading does not prove it closed."""
+        if self.closure_proved(self.inspected()):
             return
         front = self.in_front(record)
         stopped, code, _, errors = self.runtime("stop", "--record", self.launched)
@@ -631,8 +633,16 @@ class Task(Session):
                 if automatic:
                     closed_at = record.get("terminal_closed_at")
                     if closed_at is None:
-                        if not has_launch or not self.ended(self.inspected(), require_read=True):
+                        if not has_launch:
                             return record
+                        seen = self.inspected()
+                        if not self.ended(seen, require_read=True):
+                            return record
+                        if not self.closure_proved(seen):
+                            # The stop proves the closure (already gone) or
+                            # refuses a terminal still standing, by name and
+                            # with no stamp.
+                            self.close_window(record)
                         closed_at = time.time()
                         record["terminal_closed_at"] = closed_at
                         self.write(record)
@@ -649,13 +659,6 @@ class Task(Session):
                 if contains_result:
                     raise Refusal("result-in-scratch", str(result))
                 if has_launch and not automatic:
-                    self.close_window(record)
-                elif has_launch and record["terminal"].get("host") == "herdr" and (
-                        self.inspected().get("herdr_program") or {}).get("program") == "lost":
-                    # Expiry closes nothing else, but a Herdr harness read lost
-                    # can leave its kept terminal standing under another
-                    # program: the stop refuses it by name, and the launch
-                    # record stays to name the terminal.
                     self.close_window(record)
                 self.stop_browser(record)
                 if scratch.exists():
