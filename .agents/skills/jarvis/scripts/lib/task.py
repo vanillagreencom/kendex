@@ -105,13 +105,9 @@ class Task(Session):
     @staticmethod
     def ended(seen, *, require_read=False):
         """Whether the task's window is gone: its harness ended and the
-        window closed with it, or its server ended. A Herdr harness read
-        lost is not: its kept terminal can still stand under another
-        program, which inspect does not tell from a terminal that is gone,
-        so agent-runtime's stop judges it in close_window."""
+        window closed with it, or its server ended."""
         pane = seen["pane"]
-        lost = (seen.get("herdr_program") or {}).get("program") == "lost"
-        if (pane["reading"] == "gone" and not lost) or pane.get("cause") in SERVER_ENDED:
+        if pane["reading"] == "gone" or pane.get("cause") in SERVER_ENDED:
             return True
         if require_read and pane["reading"] != "live":
             raise Refusal("terminal-unread", pane.get("cause", ""))
@@ -132,8 +128,11 @@ class Task(Session):
         if record["v"] != 1 or "worker" in record:
             raise Refusal("record-unreadable", cause="task-record-version-unknown")
         if record["completion"] is None and record["terminal"]:
+            lost = False
             try:
-                ended = self.ended(self.inspected(), require_read=require_terminal)
+                seen = self.inspected()
+                lost = (seen.get("herdr_program") or {}).get("program") == "lost"
+                ended = self.ended(seen, require_read=require_terminal)
             except Refusal as unread:
                 if require_terminal:
                     raise
@@ -142,11 +141,14 @@ class Task(Session):
                 ended = False
             if ended:
                 # The task ran in that window. Its harness or its server has
-                # ended, so nothing remains to complete it.
+                # ended, so nothing remains to complete it. A Herdr harness
+                # read lost leaves its terminal's closure to the stop, which
+                # can find it still standing under another program.
                 closed_at = time.time()
                 record.update(state="failed", completion={"at": closed_at, "outcome": "failed"},
-                              terminal_closed_at=closed_at,
                               failure={"reason": "controller-ended", "detail": ""})
+                if not lost:
+                    record["terminal_closed_at"] = closed_at
                 self.write(record)
         return record
 
@@ -463,8 +465,12 @@ class Task(Session):
 
     def close_window(self, record):
         """The task's harness ended and its window closed by agent-runtime's
-        stop, where its window still stands on its server."""
-        if self.ended(self.inspected()):
+        stop, where its window still stands on its server. A Herdr harness
+        read lost goes to the stop too: its kept terminal can still stand
+        under another program, which inspect does not tell from a terminal
+        that is gone, and the stop does."""
+        seen = self.inspected()
+        if self.ended(seen) and (seen.get("herdr_program") or {}).get("program") != "lost":
             return
         front = self.in_front(record)
         stopped, code, _, errors = self.runtime("stop", "--record", self.launched)
@@ -643,6 +649,13 @@ class Task(Session):
                 if contains_result:
                     raise Refusal("result-in-scratch", str(result))
                 if has_launch and not automatic:
+                    self.close_window(record)
+                elif has_launch and record["terminal"].get("host") == "herdr" and (
+                        self.inspected().get("herdr_program") or {}).get("program") == "lost":
+                    # Expiry closes nothing else, but a Herdr harness read lost
+                    # can leave its kept terminal standing under another
+                    # program: the stop refuses it by name, and the launch
+                    # record stays to name the terminal.
                     self.close_window(record)
                 self.stop_browser(record)
                 if scratch.exists():

@@ -1700,11 +1700,25 @@ class HerdrTaskContract(TaskContract):
         while self.core.detail(address)["pid"] in (None, harness):
             self.assertLess(time.monotonic(), deadline, "the kept terminal never recovered a program")
             time.sleep(0.05)
-        launch = self.record_path.parent / "tasks/launches" / (record["id"] + ".json")
+        task_path = self.record_path.parent / "tasks" / (record["id"] + ".json")
+        launch = task_path.parent / "launches" / task_path.name
+        # Status settles the lost harness as an ended one.
+        status = self.call("status", "--id", record["id"])
+        self.assertEqual((status["state"], (status.get("failure") or {}).get("reason")), ("failed", "controller-ended"))
         refused = self.call("complete", "--id", record["id"], "--outcome", "failed", success=False)
         self.assertIn("refused=hc-program-mismatch id=" + record["id"], refused.stderr)
         self.assertIn(address, refused.stderr)
         self.assertIsNone(self.call("status", "--id", record["id"])["cleanup"])
+        self.assertTrue(launch.is_file())
+        self.assertIn(address, self.core.live())
+        # The expiry sweep, past the task's limit, refuses by the same name.
+        self.assertEqual(self.call("cleanup", "--expired"), {"cleaned": [], "kept": []})
+        expired = json.loads(task_path.read_text())
+        expired["terminal_closed_at"] -= 73 * 3600
+        task_path.write_text(json.dumps(expired))
+        swept = self.call("cleanup", "--expired", success=False)
+        self.assertIn("refused=hc-program-mismatch id=" + record["id"], swept.stderr)
+        self.assertIn(address, swept.stderr)
         self.assertTrue(launch.is_file())
         self.assertIn(address, self.core.live())
 
