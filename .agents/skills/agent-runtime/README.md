@@ -66,6 +66,8 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 
 `agent-runtime accounts roster` returns each account's usage data in `result.rows[].record`.
 
+Machines running confined Claude workers must read accounts at least once every four minutes. The host tries to renew Claude access tokens with ten minutes left so it can update the shared sign-in before a worker tries to refresh it. Claude CLI 2.1.339 attempted refresh with 298 seconds left and did not at 302 seconds, in two isolated probes at each time.
+
 - For Codex, `plan` is the plan name reported by Codex and `available_full_resets` is the number of saved resets for its usage limits. Each field is `null` when the usage data omits it.
 - For Claude, `extra_usage` reports the monthly spending allowance separately from cloud `credits`. It is `null` when the usage data omits it. The object carries `is_enabled`, `monthly_limit`, `used_credits`, `utilization` as a percentage, `currency` and `decimal_places`. The amounts use the currency scale reported by Claude. Missing members are `null`.
 - For Copilot, `credits_used` reports the response's raw monthly consumption and `credits.granted` reports the monthly entitlement. `credits.token_based_billing` gives the reported billing flag. `credits.unit` is `AIC` for token-based billing, `requests` for request-based billing, or `null` when the response gives no readable billing flag. Readable counts remain available when the response omits `remaining`. For unlimited quota, `credits.unlimited` is `true`.

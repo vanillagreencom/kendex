@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agent_runtime::accounts::listing::{Ctx, Provider};
+use agent_runtime::accounts::listing::{Ctx, Provider, alias};
 use agent_runtime::accounts::walk::{self, Ground, Hosted, Scope, WalkRequest, Walked};
 use agent_runtime::accounts::{
     self, AccountRow, Env, FleetFacts, LOCAL, LocalUsage, Naming, PickAnswer, PickRequest,
@@ -26,6 +26,9 @@ use agent_runtime::accounts::{batch, cache};
 use agent_runtime::clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
+use agent_runtime::intent::EffectOp;
+use agent_runtime::protocol::Outcome;
+use agent_runtime::record;
 use agent_runtime::settings::{AccountSettings, Judged};
 use serde_json::{Value, json};
 
@@ -76,7 +79,83 @@ pub fn roster<'a>(
         &mut Reads::default(),
     )?;
     roster.notes.extend(restated.skipped);
+    let path = record::fleet_path(&settings.state_dir);
+    if let Err(cause) = claude_seat_notes(
+        &path,
+        &accounts.get().map_err(|e| e.to_string())?,
+        &mut roster.notes,
+    ) {
+        roster
+            .notes
+            .push(format!("claude-seat-audit-unread cause={cause}"));
+    }
     Ok(roster)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the host roster inspects one local fleet snapshot for its confirmed seat views"
+)]
+fn claude_seat_notes(
+    path: &Path,
+    accounts: &AccountSettings,
+    notes: &mut Vec<String>,
+) -> crate::error::Result<()> {
+    let Some(snapshot) = crate::state::load(path)? else {
+        return Ok(());
+    };
+    let fleet = FleetState::view(path, &snapshot.doc)?;
+    for lane in &fleet.lanes {
+        if lane.status != LaneStatus::Running
+            || lane.harness.as_deref() != Some(Harness::Claude.name())
+            || lane.mail_host().is_some()
+            || lane.session_channel()
+            || lane.viewer()
+            || lane.launch.is_none()
+            || lane.session_since.is_none()
+        {
+            continue;
+        }
+        // The lane and intent agree on the launch that owns this view. In
+        // particular, no path from a provider's roster enters the probe.
+        let Some(launch) = fleet
+            .intents
+            .iter()
+            .rev()
+            .find(|intent| intent.op == EffectOp::LaunchSession && intent.target == lane.item)
+        else {
+            continue;
+        };
+        let Some(view) = launch.seat_view.as_deref().filter(|_| {
+            launch.outcome == Outcome::Confirmed
+                && launch.reconciled.is_none()
+                && lane
+                    .launch_attempt()
+                    .is_none_or(|attempt| attempt == launch.id)
+        }) else {
+            continue;
+        };
+        if LaneMembers::of(path, launch)?.lane_since != lane.session_since {
+            continue;
+        }
+        let Some(home) = lane.home.as_deref().or(lane.account.as_deref()) else {
+            continue;
+        };
+        let account = alias(accounts, lane.account.as_deref().unwrap_or(home));
+        let worker = &lane.item;
+        match std::fs::canonicalize(home)
+            .and_then(|seat| crate::effects::claude_credential_forked(view, &seat))
+        {
+            Ok(true) => notes.push(format!(
+                "claude-seat-credential-fork worker={worker} account={account}"
+            )),
+            Ok(false) => (),
+            Err(cause) => notes.push(format!(
+                "claude-seat-audit-unread worker={worker} account={account} cause={cause}"
+            )),
+        }
+    }
+    Ok(())
 }
 
 /// Each provider's capability line and `accounts` answer for one reading,

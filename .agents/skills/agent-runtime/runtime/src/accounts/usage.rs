@@ -689,6 +689,22 @@ pub fn expired(expires_ms: u64, now: u64) -> bool {
     expires_ms > 0 && expires_ms <= now * 1000
 }
 
+pub(super) fn access_renewal_due(
+    harness: Harness,
+    expires_ms: u64,
+    now: u64,
+    confined: bool,
+) -> bool {
+    // Claude Code can refresh with roughly five minutes left. Give the host
+    // a full account-read interval to renew first (see Account roster in README).
+    let lead = if harness == Harness::Claude && !confined {
+        600
+    } else {
+        0
+    };
+    expired(expires_ms, now + lead)
+}
+
 /// The stored login of a home on this machine ([`stored_login`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoredLogin {

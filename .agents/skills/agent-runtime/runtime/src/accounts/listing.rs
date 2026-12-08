@@ -85,7 +85,13 @@ pub struct Ctx<'a> {
     pub notes: Vec<String>,
     retry_spent: bool,
     view: View,
+    confined: bool,
+    #[cfg(test)]
+    renew: TestRenewal,
 }
+
+#[cfg(test)]
+type TestRenewal = fn(&AccountSettings, Harness, &str, u64) -> Result<String, renewal::Refused>;
 
 impl<'a> Ctx<'a> {
     /// The state of one listing at `now`, or the cause the account records'
@@ -129,6 +135,9 @@ impl<'a> Ctx<'a> {
             notes: Vec::new(),
             retry_spent: false,
             view: View::Roster,
+            confined: crate::confine::confined(),
+            #[cfg(test)]
+            renew: renewal::renew,
         })
     }
 
@@ -714,9 +723,10 @@ fn measure_login(
                     reading.plan = plan;
                     return (row(ctx, reading), UsageRefusal::None);
                 }
-                if usage::expired(expires_ms, ctx.now) {
+                if usage::access_renewal_due(harness, expires_ms, ctx.now, ctx.confined) {
+                    let early = !usage::expired(expires_ms, ctx.now);
                     let key = usage_key(harness, dir, None, &token, codex_fingerprint);
-                    match renewed_token(ctx, harness, key) {
+                    match renewed_token(ctx, harness, key, early) {
                         Ok(token) => {
                             renewed = true;
                             if harness != Harness::Codex {
@@ -737,6 +747,15 @@ fn measure_login(
                                 );
                                 return (row(ctx, reading), UsageRefusal::None);
                             }
+                        }
+                        Err(reading)
+                            if early && !usage::expired(expires_ms, ctx.usage_now(harness)) =>
+                        {
+                            ctx.notes.push(format!(
+                                "account-renewal-deferred account={alias} refusal={} cause={}",
+                                reading.status, reading.detail
+                            ));
+                            (token, account_id, plan, codex_fingerprint)
                         }
                         Err(reading) => {
                             let mut reading = *reading;
@@ -935,8 +954,8 @@ impl LoginUnread {
     }
 }
 
-/// The live token of an account whose access token expired: the refusal
-/// its record holds for the token endpoint, else the renewal under the
+/// The live token of an account due for renewal: the refusal its record
+/// holds for the token endpoint, else the renewal under the
 /// credentials lock. A refusal the endpoint answered is recorded for its
 /// window, so no caller on the host posts the refused grant again; one
 /// this machine raised on its own posted nothing, and nothing stops the
@@ -945,26 +964,42 @@ fn renewed_token(
     ctx: &mut Ctx,
     harness: Harness,
     key: cache::Key<'_>,
+    early: bool,
 ) -> Result<String, Box<Reading>> {
     let dir = key.dir;
     let path = key.path(&ctx.usage_dir);
-    if (harness == Harness::Codex || !credential_newer(harness, dir, &path))
-        && let Some(record) = key.read(&path)
-        && let Some((refusal, age)) = cache::refusal(&record, "token", ctx.now)
-    {
+    // An early refusal can coexist with a fresh usage response. Keep its
+    // backoff separately so a usage write cannot erase it before expiry.
+    let early_path = key.path(&ctx.usage_dir.join("token"));
+    let refusal_at = |path: &Path| {
+        if harness != Harness::Codex && credential_newer(harness, dir, path) {
+            return None;
+        }
+        cache::refusal(&key.read(path)?, "token", ctx.now)
+    };
+    let early_refusal = (harness == Harness::Claude)
+        .then(|| refusal_at(&early_path))
+        .flatten();
+    if let Some((refusal, age)) = early_refusal.or_else(|| refusal_at(&path)) {
         let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
         reading.age = Some(age);
         reading.refused_endpoint = Some("token");
         return Err(Box::new(reading));
     }
-    let refused = match renewal::renew(ctx.accounts, harness, dir, ctx.now) {
+    #[cfg(not(test))]
+    let renew = renewal::renew;
+    #[cfg(test)]
+    let renew = ctx.renew;
+    let refused = match renew(ctx.accounts, harness, dir, ctx.now) {
         Ok(token) => return Ok(token),
         Err(refused) => refused,
     };
-    let detail = format!(
-        "access token expired and could not be renewed: {}",
-        refused.cause
-    );
+    let token = if early {
+        "access token"
+    } else {
+        "access token expired and"
+    };
+    let detail = format!("{token} could not be renewed: {}", refused.cause);
     let mut reading = Reading::refused(&refused.status, detail.clone());
     if let Some(code) = refused.code {
         reading.refused_endpoint = Some("token");
@@ -975,7 +1010,9 @@ fn renewed_token(
             detail,
             expires_at: ctx.now + refusal_window(refused.retry_after.as_deref()),
         };
-        if let Err(cause) = cache::write_refusal_keeping(&path, key, refusal, ctx.now, true, None) {
+        let path = if early { &early_path } else { &path };
+        if let Err(cause) = cache::write_refusal_keeping(path, key, refusal, ctx.now, !early, None)
+        {
             ctx.notes.push(format!(
                 "refusal-unrecorded dir={} cause={cause}",
                 ctx.usage_dir.display()
@@ -2220,6 +2257,83 @@ mod tests {
     use crate::accounts::{FleetFacts, Naming, PickAnswer, PickRequest, pick};
     use crate::controller::views::{Caller, Seat};
     use crate::settings::Judged;
+
+    #[test]
+    fn claude_renews_before_expiry_even_with_cached_usage_and_keeps_backoff() {
+        let now = 1_800_000_000;
+        let mut settings = super::super::tests::settings();
+        settings.usage_ttl = 300;
+        settings.claude_usage_url = "invalid://fixture".to_owned();
+        let accounts = Judged::of("accounts", Ok(settings));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = Judged::of("state", Ok(root.clone()));
+        let tokens = Judged::of("tokens", Ok(Vec::new()));
+        let env = Env {
+            accounts: &accounts,
+            account_state: &state,
+            home: None,
+            copilot_home: None,
+            controller_preference: "",
+            account_tokens: &tokens,
+        };
+        let settings = accounts.get().unwrap();
+        let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+        let account = Found {
+            harness: Harness::Claude,
+            dir: root.to_str().unwrap().to_owned(),
+            configured: true,
+        };
+        let dir = &account.dir;
+        std::fs::write(
+            usage::credential_path(Harness::Claude, dir),
+            json!({"claudeAiOauth": {
+                "accessToken": "fixture-access", "refreshToken": "fixture-refresh",
+                "expiresAt": (now + 480) * 1000,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let key = cache::Key::stored("claude", dir);
+        let path = key.path(&ctx.usage_dir);
+        std::fs::create_dir_all(&ctx.usage_dir).unwrap();
+        let figure = json!({"seven_day": {"utilization": 42}});
+        cache::write_figure_as(&path, key, figure.clone(), now, None);
+
+        ctx.confined = true;
+        ctx.renew = |_, _, _, _| panic!("confined tool tried an early renewal");
+        assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
+
+        ctx.confined = false;
+        ctx.renew = |_, harness, _, _| {
+            assert_eq!(harness, Harness::Claude);
+            Err(renewal::Refused {
+                status: "expired".to_owned(),
+                code: Some(400),
+                retry_after: Some("540".to_owned()),
+                cause: "synthetic token refusal".to_owned(),
+            })
+        };
+        let row = measure(&mut ctx, &account, None);
+        assert_eq!(
+            (row["status"].as_str(), &row["weekly_pct"]),
+            (Some("ok"), &json!(42))
+        );
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|n| n.contains("synthetic token refusal"))
+        );
+
+        cache::write_figure_as(&path, key, figure, now + 60, None);
+        ctx.now = now + 60;
+        ctx.renew = |_, _, _, _| panic!("usage write cleared the token endpoint backoff");
+        assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
+        ctx.now = now + 480;
+        let expired = measure(&mut ctx, &account, None);
+        assert_eq!(expired["status"], "expired");
+        assert_eq!(expired["refused_endpoint"], "token");
+    }
 
     #[test]
     fn codex_inventory_checks_cache_age_when_the_account_is_read() {
