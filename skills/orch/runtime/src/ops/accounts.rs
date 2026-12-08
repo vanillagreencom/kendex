@@ -12,7 +12,7 @@
 //! provider's entries over.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -64,6 +64,20 @@ pub fn roster<'a>(
     host: Option<&str>,
     time: impl Into<ReadTime<'a>>,
 ) -> std::result::Result<Roster, String> {
+    roster_in_fleet(
+        settings,
+        host,
+        time,
+        &record::fleet_path(&settings.state_dir),
+    )
+}
+
+pub(crate) fn roster_in_fleet<'a>(
+    settings: &Settings,
+    host: Option<&str>,
+    time: impl Into<ReadTime<'a>>,
+    path: &Path,
+) -> std::result::Result<Roster, String> {
     let restated = settings.accounts_now().map_err(|e| e.to_string())?;
     let accounts = Judged {
         read: Ok(restated.accounts),
@@ -79,10 +93,10 @@ pub fn roster<'a>(
         &mut Reads::default(),
     )?;
     roster.notes.extend(restated.skipped);
-    let path = record::fleet_path(&settings.state_dir);
     if let Err(cause) = claude_seat_notes(
-        &path,
+        path,
         &accounts.get().map_err(|e| e.to_string())?,
+        settings.home.as_deref(),
         &mut roster.notes,
     ) {
         roster
@@ -99,15 +113,23 @@ pub fn roster<'a>(
 fn claude_seat_notes(
     path: &Path,
     accounts: &AccountSettings,
+    home: Option<&str>,
     notes: &mut Vec<String>,
 ) -> crate::error::Result<()> {
     let Some(snapshot) = crate::state::load(path)? else {
         return Ok(());
     };
     let fleet = FleetState::view(path, &snapshot.doc)?;
+    let configured =
+        agent_runtime::accounts::listing::configured(&accounts.account_dirs, home, &mut Vec::new())
+            .map_err(|cause| {
+                agent_runtime::Error::refused("grant-seats-unread", &[("cause", &cause)])
+            })?;
+    let claude_seats = configured
+        .iter()
+        .filter_map(|(harness, dir)| (*harness == Harness::Claude).then_some(dir.as_str()));
     for lane in &fleet.lanes {
         if lane.status != LaneStatus::Running
-            || lane.harness.as_deref() != Some(Harness::Claude.name())
             || lane.mail_host().is_some()
             || lane.session_channel()
             || lane.viewer()
@@ -138,21 +160,43 @@ fn claude_seat_notes(
         if LaneMembers::of(path, launch)?.lane_since != lane.session_since {
             continue;
         }
-        let Some(home) = lane.home.as_deref().or(lane.account.as_deref()) else {
-            continue;
-        };
-        let account = alias(accounts, lane.account.as_deref().unwrap_or(home));
+        let primary = lane
+            .home
+            .as_deref()
+            .or(lane.account.as_deref())
+            .filter(|_| lane.harness.as_deref() == Some(Harness::Claude.name()));
+        // The launch gives only its configured review seats a backing;
+        // the credential marker identifies which of these were granted.
+        let candidates = primary
+            .into_iter()
+            .map(|dir| (dir, lane.account.as_deref().unwrap_or(dir)))
+            .chain(
+                claude_seats
+                    .clone()
+                    .filter(|dir| Some(*dir) != primary)
+                    .map(|dir| (dir, dir)),
+            );
+        let mut checked = BTreeSet::new();
         let worker = &lane.item;
-        match std::fs::canonicalize(home)
-            .and_then(|seat| crate::effects::claude_credential_forked(view, &seat))
-        {
-            Ok(true) => notes.push(format!(
-                "claude-seat-credential-fork worker={worker} account={account}"
-            )),
-            Ok(false) => (),
-            Err(cause) => notes.push(format!(
-                "claude-seat-audit-unread worker={worker} account={account} cause={cause}"
-            )),
+        for (dir, name) in candidates {
+            let account = alias(accounts, name);
+            let forked = std::fs::canonicalize(dir)
+                .map_err(|e| agent_runtime::Error::io("resolve Claude seat home", dir, e))
+                .and_then(|seat| {
+                    if !checked.insert(seat.clone()) {
+                        return Ok(false);
+                    }
+                    crate::effects::claude_credential_forked(view, &seat)
+                });
+            match forked {
+                Ok(true) => notes.push(format!(
+                    "claude-seat-credential-fork worker={worker} account={account}"
+                )),
+                Ok(false) => (),
+                Err(cause) => notes.push(format!(
+                    "claude-seat-audit-unread worker={worker} account={account} cause={cause}"
+                )),
+            }
         }
     }
     Ok(())

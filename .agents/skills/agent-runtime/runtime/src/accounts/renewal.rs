@@ -20,7 +20,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::harness::Harness;
 use crate::host::{self, Hold, Place};
@@ -84,9 +84,8 @@ impl Refused {
     }
 }
 
-/// What the step is asked: the account, the listing's instant, and the
-/// Claude grant's endpoint and client id as the listing's settings read
-/// them.
+/// The listing's snapshot serves Codex; Claude checks its deadline on
+/// the child's clock after taking the credentials lock.
 #[derive(Debug, Serialize, Deserialize)]
 struct Step {
     harness: Harness,
@@ -165,7 +164,12 @@ pub fn step(first: Option<&OsStr>) -> bool {
         .map_err(|e| e.to_string())
         .and_then(|_| serde_json::from_str::<Step>(&request).map_err(|e| e.to_string()))
     {
-        Ok(step) => renew_here(&step, crate::confine::confined()),
+        Ok(step) => renew_here(&step, crate::confine::confined(), || {
+            crate::clock::Clock::wall(&crate::clock::SystemClock)
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        }),
         Err(cause) => Err(Refused::own(
             "error",
             format!("the renewal step's request could not be read: {cause}"),
@@ -189,7 +193,11 @@ pub fn step(first: Option<&OsStr>) -> bool {
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
 )]
-fn renew_here(step: &Step, confined: bool) -> Result<String, Refused> {
+fn renew_here(
+    step: &Step,
+    confined: bool,
+    wall_now: impl FnOnce() -> u64,
+) -> Result<String, Refused> {
     let lock = Path::new(&step.dir).join(".lanes-refresh");
     let lock_file = record::lock_path(&lock);
     let mut guard = record::lock(&lock).map_err(|_| {
@@ -211,17 +219,21 @@ fn renew_here(step: &Step, confined: bool) -> Result<String, Refused> {
         } else {
             None
         };
-        Ok(match usage::credential(step.harness, &step.dir) {
+        let credential = usage::credential(step.harness, &step.dir);
+        let now = if step.harness == Harness::Claude {
+            wall_now()
+        } else {
+            step.now
+        };
+        Ok(match credential {
             Credential::Token {
                 token, expires_ms, ..
-            } if !usage::access_renewal_due(step.harness, expires_ms, step.now, confined) => {
-                Ok(token)
-            }
+            } if !usage::access_renewal_due(step.harness, expires_ms, now, confined) => Ok(token),
             Credential::Token { .. }
             | Credential::Missing(_)
             | Credential::Invalid(_)
             | Credential::NoToken { .. } => match step.harness {
-                Harness::Claude => claude(step),
+                Harness::Claude => claude(step, now),
                 Harness::Codex | Harness::Copilot | Harness::Pi => codex(&step.dir, step.now),
             },
         })
@@ -258,8 +270,8 @@ fn renew_here(step: &Step, confined: bool) -> Result<String, Refused> {
     clippy::disallowed_methods,
     reason = "the one refresh-token grant at the Claude token endpoint, `curl` as PATH finds it, through the one runner under its tag, the refresh token on its stdin"
 )]
-fn claude(step: &Step) -> Result<String, Refused> {
-    let (dir, now) = (step.dir.as_str(), step.now);
+fn claude(step: &Step, now: u64) -> Result<String, Refused> {
+    let dir = step.dir.as_str();
     let client_id = step
         .client_id
         .as_deref()
@@ -633,14 +645,18 @@ mod tests {
             )
             .unwrap();
         };
-        plant("fixture-due", (step.now + 600) * 1000);
-        assert_eq!(renew_here(&step, true).unwrap(), "fixture-due");
-        let refused = renew_here(&step, false).unwrap_err();
+        let lock_time = || step.now + 10;
+        plant("fixture-due", (lock_time() + 600) * 1000);
+        assert_eq!(renew_here(&step, true, lock_time).unwrap(), "fixture-due");
+        let refused = renew_here(&step, false, lock_time).unwrap_err();
         assert!(refused.cause.contains("AGENT_RUNTIME_CLAUDE_CLIENT_ID"));
 
-        plant("fixture-peer", (step.now + 600) * 1000 + 1);
-        assert_eq!(renew_here(&step, false).unwrap(), "fixture-peer");
+        plant("fixture-peer", (lock_time() + 600) * 1000 + 1);
+        assert_eq!(renew_here(&step, false, lock_time).unwrap(), "fixture-peer");
         plant("fixture-no-expiry", 0);
-        assert_eq!(renew_here(&step, false).unwrap(), "fixture-no-expiry");
+        assert_eq!(
+            renew_here(&step, false, lock_time).unwrap(),
+            "fixture-no-expiry"
+        );
     }
 }

@@ -87,11 +87,12 @@ pub struct Ctx<'a> {
     view: View,
     confined: bool,
     #[cfg(test)]
-    renew: TestRenewal,
+    renew: &'a TestRenewal<'a>,
 }
 
 #[cfg(test)]
-type TestRenewal = fn(&AccountSettings, Harness, &str, u64) -> Result<String, renewal::Refused>;
+type TestRenewal<'a> =
+    dyn Fn(&AccountSettings, Harness, &str, u64) -> Result<String, renewal::Refused> + 'a;
 
 impl<'a> Ctx<'a> {
     /// The state of one listing at `now`, or the cause the account records'
@@ -137,7 +138,7 @@ impl<'a> Ctx<'a> {
             view: View::Roster,
             confined: crate::confine::confined(),
             #[cfg(test)]
-            renew: renewal::renew,
+            renew: &renewal::renew,
         })
     }
 
@@ -147,6 +148,18 @@ impl<'a> Ctx<'a> {
             self.codex_started_at.saturating_add(elapsed).as_secs()
         } else {
             self.now.saturating_add(elapsed.as_secs())
+        }
+    }
+
+    fn renewal_now(&self, harness: Harness) -> u64 {
+        if harness == Harness::Claude {
+            self.clock
+                .wall()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        } else {
+            self.now
         }
     }
 
@@ -723,8 +736,9 @@ fn measure_login(
                     reading.plan = plan;
                     return (row(ctx, reading), UsageRefusal::None);
                 }
-                if usage::access_renewal_due(harness, expires_ms, ctx.now, ctx.confined) {
-                    let early = !usage::expired(expires_ms, ctx.now);
+                let renewal_now = ctx.renewal_now(harness);
+                if usage::access_renewal_due(harness, expires_ms, renewal_now, ctx.confined) {
+                    let early = !usage::expired(expires_ms, renewal_now);
                     let key = usage_key(harness, dir, None, &token, codex_fingerprint);
                     match renewed_token(ctx, harness, key, early) {
                         Ok(token) => {
@@ -971,11 +985,12 @@ fn renewed_token(
     // An early refusal can coexist with a fresh usage response. Keep its
     // backoff separately so a usage write cannot erase it before expiry.
     let early_path = key.path(&ctx.usage_dir.join("token"));
+    let now = ctx.renewal_now(harness);
     let refusal_at = |path: &Path| {
         if harness != Harness::Codex && credential_newer(harness, dir, path) {
             return None;
         }
-        cache::refusal(&key.read(path)?, "token", ctx.now)
+        cache::refusal(&key.read(path)?, "token", now)
     };
     let early_refusal = (harness == Harness::Claude)
         .then(|| refusal_at(&early_path))
@@ -990,7 +1005,7 @@ fn renewed_token(
     let renew = renewal::renew;
     #[cfg(test)]
     let renew = ctx.renew;
-    let refused = match renew(ctx.accounts, harness, dir, ctx.now) {
+    let refused = match renew(ctx.accounts, harness, dir, now) {
         Ok(token) => return Ok(token),
         Err(refused) => refused,
     };
@@ -1002,16 +1017,18 @@ fn renewed_token(
     let detail = format!("{token} could not be renewed: {}", refused.cause);
     let mut reading = Reading::refused(&refused.status, detail.clone());
     if let Some(code) = refused.code {
+        let answered_at = ctx.renewal_now(harness);
         reading.refused_endpoint = Some("token");
         let refusal = Refusal {
             endpoint: "token".to_owned(),
             status: refused.status.clone(),
             code: Some(code.to_string()),
             detail,
-            expires_at: ctx.now + refusal_window(refused.retry_after.as_deref()),
+            expires_at: answered_at.saturating_add(refusal_window(refused.retry_after.as_deref())),
         };
         let path = if early { &early_path } else { &path };
-        if let Err(cause) = cache::write_refusal_keeping(path, key, refusal, ctx.now, !early, None)
+        if let Err(cause) =
+            cache::write_refusal_keeping(path, key, refusal, answered_at, !early, None)
         {
             ctx.notes.push(format!(
                 "refusal-unrecorded dir={} cause={cause}",
@@ -2260,7 +2277,34 @@ mod tests {
 
     #[test]
     fn claude_renews_before_expiry_even_with_cached_usage_and_keeps_backoff() {
+        struct TestClock(Instant, std::sync::Mutex<u64>);
+        impl clock::Clock for TestClock {
+            fn now(&self) -> Instant {
+                self.0
+            }
+
+            fn wall(&self) -> std::time::SystemTime {
+                UNIX_EPOCH + Duration::from_secs(*self.1.lock().unwrap())
+            }
+
+            fn sleep(&self, _: Duration) {
+                panic!("fixture must not sleep")
+            }
+        }
         let now = 1_800_000_000;
+        let timer = TestClock(clock::Clock::now(&clock::SystemClock), now.into());
+        let set_wall = |offset| *timer.1.lock().unwrap() = now + offset;
+        let refuse = |_: &AccountSettings, harness, _: &str, requested_at| {
+            assert_eq!(harness, Harness::Claude);
+            assert_eq!(requested_at, now + 20);
+            set_wall(40);
+            Err(renewal::Refused {
+                status: "expired".to_owned(),
+                code: Some(400),
+                retry_after: Some("600".to_owned()),
+                cause: "synthetic token refusal".to_owned(),
+            })
+        };
         let mut settings = super::super::tests::settings();
         settings.usage_ttl = 300;
         settings.claude_usage_url = "invalid://fixture".to_owned();
@@ -2278,7 +2322,15 @@ mod tests {
             account_tokens: &tokens,
         };
         let settings = accounts.get().unwrap();
-        let mut ctx = Ctx::new(&env, &settings, now).unwrap();
+        let mut ctx = Ctx::with_time(
+            &env,
+            &settings,
+            ReadTime {
+                snapshot: now,
+                clock: &timer,
+            },
+        )
+        .unwrap();
         let account = Found {
             harness: Harness::Claude,
             dir: root.to_str().unwrap().to_owned(),
@@ -2289,7 +2341,7 @@ mod tests {
             usage::credential_path(Harness::Claude, dir),
             json!({"claudeAiOauth": {
                 "accessToken": "fixture-access", "refreshToken": "fixture-refresh",
-                "expiresAt": (now + 480) * 1000,
+                "expiresAt": (now + 610) * 1000,
             }})
             .to_string(),
         )
@@ -2300,20 +2352,13 @@ mod tests {
         let figure = json!({"seven_day": {"utilization": 42}});
         cache::write_figure_as(&path, key, figure.clone(), now, None);
 
+        set_wall(20);
         ctx.confined = true;
-        ctx.renew = |_, _, _, _| panic!("confined tool tried an early renewal");
+        ctx.renew = &|_, _, _, _| panic!("confined tool tried an early renewal");
         assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
 
         ctx.confined = false;
-        ctx.renew = |_, harness, _, _| {
-            assert_eq!(harness, Harness::Claude);
-            Err(renewal::Refused {
-                status: "expired".to_owned(),
-                code: Some(400),
-                retry_after: Some("540".to_owned()),
-                cause: "synthetic token refusal".to_owned(),
-            })
-        };
+        ctx.renew = &refuse;
         let row = measure(&mut ctx, &account, None);
         assert_eq!(
             (row["status"].as_str(), &row["weekly_pct"]),
@@ -2327,9 +2372,10 @@ mod tests {
 
         cache::write_figure_as(&path, key, figure, now + 60, None);
         ctx.now = now + 60;
-        ctx.renew = |_, _, _, _| panic!("usage write cleared the token endpoint backoff");
+        set_wall(60);
+        ctx.renew = &|_, _, _, _| panic!("token backoff ended before the reply's window elapsed");
         assert_eq!(measure(&mut ctx, &account, None)["status"], "ok");
-        ctx.now = now + 480;
+        set_wall(630);
         let expired = measure(&mut ctx, &account, None);
         assert_eq!(expired["status"], "expired");
         assert_eq!(expired["refused_endpoint"], "token");

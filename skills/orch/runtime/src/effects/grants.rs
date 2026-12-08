@@ -333,18 +333,26 @@ fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
 
 /// The `account` directory is reserved only when the launch gives this
 /// view a credential link. Do not follow the link or read either file.
-pub(crate) fn claude_credential_forked(view_root: &Path, seat: &Path) -> std::io::Result<bool> {
+pub(crate) fn claude_credential_forked(
+    view_root: &Path,
+    seat: &Path,
+) -> agent_runtime::Result<bool> {
     let backing = seat_backing(view_root, seat);
-    let kind = |path: &Path| match std::fs::symlink_metadata(path) {
+    let kind = |operation, path: PathBuf| match std::fs::symlink_metadata(&path) {
         Ok(metadata) => Ok(Some(metadata.file_type())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(agent_runtime::Error::io(operation, path, e)),
     };
-    if !kind(&backing.join("account"))?.is_some_and(|kind| kind.is_dir()) {
+    if !kind("read Claude seat marker metadata", backing.join("account"))?
+        .is_some_and(|kind| kind.is_dir())
+    {
         return Ok(false);
     }
-    Ok(kind(&backing.join("home").join(CLAUDE_CREDENTIALS_FILE))?
-        .is_some_and(|kind| kind.is_file()))
+    Ok(kind(
+        "read Claude seat credential metadata",
+        backing.join("home").join(CLAUDE_CREDENTIALS_FILE),
+    )?
+    .is_some_and(|kind| kind.is_file()))
 }
 
 impl SeatViews {
@@ -1499,7 +1507,7 @@ mod tests {
         reason = "plant a synthetic seat view and its fleet record under the fixture root"
     )]
     fn host_roster_names_a_fork_in_a_confined_claude_seat() {
-        use crate::ops::accounts::roster;
+        use crate::ops::accounts::{roster, roster_in_fleet};
         use crate::settings::{Flags, load};
         use agent_runtime::{record, settings::Roots};
 
@@ -1532,20 +1540,24 @@ mod tests {
             "created_at": since, "lane_since": since, "outcome": "confirmed", "seat_view": view,
         });
         let fleet = record::fleet_path(&root);
-        let plant_fleet = |lane: &Value| {
+        let selected_fleet = root.join("selected-fleet.json");
+        let plant_fleet = |path: &Path, lane: &Value| {
             std::fs::write(
-                &fleet,
+                path,
                 json!({"lanes": [lane], "intents": [launch]}).to_string(),
             )
             .unwrap();
         };
-        plant_fleet(&lane);
+        plant_fleet(&fleet, &lane);
         let settings = load(
             &Roots {
                 project: root.clone(),
                 common: root.clone(),
             },
-            &[("HOME".into(), root.as_os_str().to_owned())],
+            &[
+                ("HOME".into(), root.as_os_str().to_owned()),
+                ("AGENT_RUNTIME_ACCOUNT_DIRS".into(), "10claude".into()),
+            ],
             &Flags {
                 state_dir: Some(root.clone()),
                 private_env: false,
@@ -1561,13 +1573,36 @@ mod tests {
         std::fs::write(link, b"synthetic credential").unwrap();
         assert!(notes().contains(&finding));
 
-        let mut remote = lane;
+        let mut reviewer = lane;
+        reviewer["harness"] = json!("codex");
+        reviewer["account"] = json!(root.join("acodex"));
+        reviewer["home"] = reviewer["account"].clone();
+        plant_fleet(&selected_fleet, &reviewer);
+        let mut remote = reviewer;
         remote["host"] = json!("/remote/provider");
-        plant_fleet(&remote);
+        plant_fleet(&fleet, &remote);
         assert!(
             !notes().contains(&finding),
             "a remote lane's path is not a local view"
         );
+        let selected_notes = || {
+            roster_in_fleet(&settings, None, 1_800_000_000u64, &selected_fleet)
+                .unwrap()
+                .notes
+        };
+        assert!(
+            selected_notes().contains(&finding),
+            "the local Codex lane's Claude review seat was granted"
+        );
+
+        std::fs::remove_file(link).unwrap();
+        std::fs::remove_dir(&home).unwrap();
+        std::fs::write(&home, b"not a directory").unwrap();
+        assert!(selected_notes().iter().any(|note| {
+            note.starts_with("claude-seat-audit-unread worker=KEN-6387 account=10claude cause=")
+                && note.contains("read Claude seat credential metadata")
+                && note.contains(link.to_str().unwrap())
+        }));
     }
 
     #[test]
