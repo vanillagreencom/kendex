@@ -462,8 +462,9 @@ enum ControllerOp {
     /// `{"host": "tmux" | "hc"}`, read with nothing opened or written. An
     /// unfinished start's recorded host, else `AGENT_RUNTIME_HOST`; a named
     /// or recorded tmux server does not change it. Refuses as the start
-    /// would: `setting-invalid`, `tmux-server-unnamed`. For the move from
-    /// tmux to Herdr: removed with tmux support.
+    /// would: `setting-invalid`, `tmux-server-unnamed`. Read by Fleet's
+    /// host preparation (FLT-1891) before it runs a controller start. For
+    /// the move from tmux to Herdr: removed with tmux support.
     Host {
         #[arg(long)]
         record: PathBuf,
