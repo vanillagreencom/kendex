@@ -1439,30 +1439,46 @@ mod tests {
     /// A process the test started under a program named `name` (the
     /// command name the kernel records is the name it was run by, cut to
     /// 15 bytes), with `vars` its whole environment; killed and reaped on
-    /// drop.
+    /// drop. The program is the system shell, which runs whatever name it
+    /// is started by: a multi-call `sleep` such as uutils coreutils refuses
+    /// a name other than its own and exits at once.
     #[cfg(target_os = "linux")]
     struct Worker(std::process::Child);
 
     #[cfg(target_os = "linux")]
     impl Worker {
         fn start(dir: &Path, name: &str, vars: &[(&str, &str)]) -> Worker {
+            use std::io::BufRead;
             use std::os::unix::process::CommandExt;
-            let sleep = ["/usr/bin/sleep", "/bin/sleep"]
-                .into_iter()
-                .find(|path| Path::new(path).exists())
-                .expect("no sleep binary");
+            use std::process::Stdio;
             let program = dir.join(name);
-            if !program.exists() {
-                std::os::unix::fs::symlink(sleep, &program).unwrap();
+            if std::fs::symlink_metadata(&program).is_err() {
+                std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
             }
-            // A multi-call binary picks its program by argv[0].
-            let child = std::process::Command::new(&program)
-                .arg0("sleep")
-                .arg("60")
+            // The shell says it runs, then waits on its stdin, which the
+            // fixture holds open until it ends the worker.
+            let mut child = std::process::Command::new(&program)
+                .arg0("sh")
+                .args(["-c", "echo ready; read held"])
                 .env_clear()
                 .envs(vars.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
+            let mut said = String::new();
+            let read = std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut said);
+            if said.trim_end() != "ready" {
+                let ended = child.try_wait();
+                panic!("worker {name} exited before it ran: {read:?} {said:?} {ended:?}");
+            }
+            let comm = std::fs::read_to_string(format!("/proc/{}/comm", child.id())).unwrap();
+            let expected = &name[..name.len().min(15)];
+            assert_eq!(
+                comm.trim_end(),
+                expected,
+                "the kernel's name for worker {name}"
+            );
             Worker(child)
         }
 

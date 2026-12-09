@@ -4493,23 +4493,39 @@ mod tests {
             "the fixture's retirement statement reads as refused"
         );
 
-        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .find(|path| std::fs::metadata(path).is_ok())
-            .expect("no sleep binary");
+        // The system shell runs under whatever name it is started by, as a
+        // multi-call `sleep` such as uutils coreutils does not: that refuses
+        // a name other than its own and exits at once. The kernel names the
+        // process by the file it ran. The shell says it runs, then waits on
+        // its stdin, which the fixture holds open until it ends the worker.
         let program = root.join("claude");
-        std::os::unix::fs::symlink(sleep, &program).unwrap();
-        // A multi-call binary picks its program by argv[0]; the kernel
-        // names the process by the file it ran.
-        let _worker = Worker(
-            std::process::Command::new(&program)
-                .arg0("sleep")
-                .arg("60")
-                .env_clear()
-                .env("AGENT_RUNTIME_CONFINED", "1")
-                .env("CLAUDE_CONFIG_DIR", &home)
-                .spawn()
-                .unwrap(),
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        let mut child = std::process::Command::new(&program)
+            .arg0("sh")
+            .args(["-c", "echo ready; read held"])
+            .env_clear()
+            .env("AGENT_RUNTIME_CONFINED", "1")
+            .env("CLAUDE_CONFIG_DIR", &home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let read = std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut said,
+        );
+        let mut worker = Worker(child);
+        if said.trim_end() != "ready" {
+            let ended = worker.0.try_wait();
+            panic!("the worker exited before it ran: {read:?} {said:?} {ended:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(format!("/proc/{}/comm", worker.0.id()))
+                .unwrap()
+                .trim_end(),
+            "claude",
+            "the kernel's name for the worker"
         );
 
         let notes = renew_ahead(
