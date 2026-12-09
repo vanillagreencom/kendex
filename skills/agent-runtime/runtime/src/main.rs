@@ -153,6 +153,11 @@ enum Verb {
         /// The native transcript lookup captured with a wake receipt.
         #[arg(long, requires = "controller_binding")]
         controller_lookup: Option<String>,
+        /// The account whose reading with room the caller's resume row
+        /// binds: a usage banner is judged past, and the delivery refuses
+        /// once the record names another account.
+        #[arg(long, requires = "controller_record")]
+        controller_room_account: Option<String>,
         /// The text to type or match, from a file.
         #[arg(long, conflicts_with = "line")]
         file: Option<PathBuf>,
@@ -2324,6 +2329,7 @@ fn judge_herdr(
     terminal: &host::HerdrTerminal,
     original: &Identity,
     recorded: Option<&Identity>,
+    account_room: Option<bool>,
 ) -> Judged {
     use host::HerdrProgram as Program;
     let unavailable = |pane, program, cause: &str| Judged {
@@ -2383,7 +2389,7 @@ fn judge_herdr(
             command,
         }),
         herdr_program: Some(Program::Live),
-        state: observe::judge(&screen, harness, &reading, None),
+        state: observe::judge(&screen, harness, &reading, account_room),
         screen_tail: observe::screen_tail(&screen),
         reading: Some(reading),
     }
@@ -2405,6 +2411,7 @@ fn inspect(rec: &mut LaunchRecord) -> Result<Inspection> {
             terminal,
             original,
             rec.fields.harness_process.as_ref(),
+            None,
         ),
     };
     let fields = match judged.pane {
@@ -2488,6 +2495,7 @@ struct ControllerDelivery {
     generation: u64,
     binding: host::HerdrController,
     session_id: Option<String>,
+    room_account: Option<String>,
 }
 
 impl Session {
@@ -2510,6 +2518,7 @@ impl Session {
             {
                 return Err(Error::refused("hc-adoption-binding-moved", &[]));
             }
+            require_room_account(&current, controller.room_account.as_deref())?;
             started = true;
             send()
         });
@@ -2577,11 +2586,23 @@ fn delivery_controller(
     Ok((controller, binding))
 }
 
+/// A room reading is the account's that was read: a record naming another
+/// account since has no reading with room behind it.
+fn require_room_account(controller: &controller::Overseer, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected
+        && controller.extra.get("account").and_then(Value::as_str) != Some(expected)
+    {
+        return Err(Error::refused("hc-room-account-moved", &[]));
+    }
+    Ok(())
+}
+
 fn controller_session(
     path: &Path,
     generation: u64,
     expected: Option<(&host::HerdrController, &str)>,
     expected_lookup: Option<&controller::NativeLookup>,
+    room_account: Option<String>,
 ) -> Result<(Session, Judged)> {
     let (controller, binding) = delivery_controller(path, generation)?;
     if expected.is_some_and(|(wanted, id)| {
@@ -2593,6 +2614,7 @@ fn controller_session(
     if expected_lookup.is_some_and(|expected| Some(expected) != lookup.as_ref()) {
         return Err(Error::refused("hc-adoption-binding-moved", &[]));
     }
+    require_room_account(&controller, room_account.as_deref())?;
     if !binding.live()? {
         return Err(Error::refused("hc-program-mismatch", &[]));
     }
@@ -2605,6 +2627,7 @@ fn controller_session(
         &binding.terminal,
         &binding.original,
         Some(&binding.foreground),
+        room_account.as_ref().map(|_| true),
     );
     Ok((
         Session {
@@ -2621,6 +2644,7 @@ fn controller_session(
                 generation,
                 binding,
                 session_id: controller.session_id,
+                room_account,
             }),
         },
         judged,
@@ -3453,6 +3477,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             controller_generation,
             controller_binding,
             controller_lookup,
+            controller_room_account,
             file,
             line,
             line_digest,
@@ -3509,6 +3534,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     controller_generation.expect("clap requires a generation"),
                     expected.as_ref().zip(session_id.as_deref()),
                     lookup.as_ref(),
+                    controller_room_account,
                 )?
             } else {
                 match (record_path, harness) {
