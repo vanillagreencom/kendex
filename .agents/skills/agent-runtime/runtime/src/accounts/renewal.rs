@@ -16,11 +16,17 @@
 //! longer due for renewal is taken as it stands. The refresh token travels on stdin, never on an
 //! argument vector, which is world-readable on Linux.
 //!
-//! A confined worker leaves its Claude token to the host for the last ten
-//! minutes before expiry, so the host renews on a schedule of its own
-//! ([`renew_ahead`]), not only when something reads the accounts. Each
-//! attempt, scheduled or inside a read, is one line in `renewal.log` under
-//! the account records' root.
+//! A confined worker whose seat view binds its account's credentials
+//! read-only cannot refresh its own sign-in, so it leaves its Claude token
+//! to the host for the last ten minutes before expiry, and the host renews
+//! on a schedule of its own ([`renew_ahead`]), not only when something
+//! reads the accounts. A confined worker that refreshes a writable seat of
+//! its own, as a lane-host worker's `/run/kendex-seat`, names no configured
+//! account folder, so the schedule skips it as unconfigured. Each attempt,
+//! scheduled or inside a read, is one line in `renewal.log` under the
+//! account records' root, written by its caller once the step answers: an
+//! attempt whose caller ended at its ceiling writes none, and the next pass
+//! reads the token the step renewed as not due.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

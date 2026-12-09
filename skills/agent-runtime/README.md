@@ -69,9 +69,11 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 The host renews Claude access tokens with ten minutes left, so it updates the shared sign-in before a confined worker tries to refresh it. Claude CLI 2.1.339 attempted refresh with 298 seconds left and did not at 302 seconds, in two isolated probes at each time.
 
 - The orch fleet watch owns the renewal schedule. Each observation pass, every 240 seconds by default, renews the account of each confined Claude worker of the same user on the machine, whatever fleet started it.
+- The schedule serves workers whose seat view binds the account's credentials read-only, which cannot refresh their own sign-in. A confined worker that refreshes a writable seat of its own, such as a lane-host worker's `/run/kendex-seat`, names no configured account folder, and the schedule skips it as unconfigured.
 - A worker is found by the command name `claude` or that of the Claude binary `AGENT_RUNTIME_HARNESS_BINARIES` names. The schedule renews only a worker's Claude home that is one of the configured account folders.
 - A machine with no fleet watch has no schedule. There, something must read accounts at least once every four minutes, since an account read also renews a token inside the window.
 - Each renewal attempt writes one line to `renewal.log` under `AGENT_RUNTIME_ACCOUNT_STATE_DIR`. At 1 MiB the log moves to `renewal.log.1`.
+- An account read that ends at its caller's time limit before the renewal answers writes no line, though the renewal still completes. The schedule's next pass logs the renewed token as `not-due`; an account read logs nothing for a token that is not due.
 - A line holds the UTC time, `account-renewal`, `account=` (the alias, else the account folder), `by=schedule` or `by=listing`, and `outcome=renewed`, `not-due`, `refused` or `skipped`.
 - In `account=`, `%` and each whitespace character are written as `%XX` escapes of their UTF-8 bytes.
 - A `renewed` or `not-due` line adds `expires=`. A `refused` line adds `status=`, `code=` where the endpoint answered, and `cause=`, which runs to the end of the line.
