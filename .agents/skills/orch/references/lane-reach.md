@@ -164,7 +164,19 @@ The close reads those grounds this way:
 - If a retry uses `if-terminal`, it rereads the tracker and the dependency wait. A fresh Completed verdict supplies the completion disposition while the original provider obligations stand. An open item or an unread verdict holds the close.
 - A dependency-only park can deliver before wake. The terminal close checks the lane's own branch in its recorded repository, excludes the dependency PR, and accepts an advanced branch head. A known PR keeps its binding until GitHub confirms that it closed unmerged. Competing candidates require an explicitly named delivery with its own proof.
 
-Before it acts on a named pull request delivery, the merged ground, or an item its tracker completed, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes.
+Before it acts, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes wherever it holds proof of that merge: a named pull request delivery, this phase's own merge, or the delivery an earlier attempt of the same close checked. The ground the close ends the lane on does not change this. With all branch boxes proved, the completion sets the item Done, or Verifying where a post-merge box stays open.
+
+- This phase's own merge is the merge the lane record holds for the phase, the merge a direct request carries in its `cycle`, or the pull request the lane's park or `pending_pr` names once GitHub reads it merged in the phase.
+- A lane that waits on a dependency's pull request alone proves no merge of its own.
+- A keep and a `no_landing` stop read no evidence.
+- An item the tracker reads canceled or Duplicate gets no completion, whatever ground the close took.
+
+- A direct `close-owned-resources` request, and the watch's terminal close, read the evidence the same way before their own transition.
+- A direct request with no stated ground refuses `lane-live` or `harness-unreadable` first, before any tracker write, while the lane's harness runs or cannot be read.
+- A direct request reports the box notes in `result.notes`.
+- The watch refuses its terminal close with `lane-close-refused` and cause `boxes-unsettled` when a completed item's evidence is partial or unreadable. The overseer then closes the lane with `close-lane` and a boxes disposal.
+- A request the transition refuses after its landing reports no box notes. The Evidence lines on the item record what it ticked.
+- A direct request's `disposed` field gives up the boxes as `landing` does for `close-lane`, and it posts the gap comment at once.
 
 - A named pull request delivery uses numbered proof only when the complete Linear description history shows no edit at or after the PR opened and the description read for completion matches the verified snapshot. An edited or unread history, an unread opening time, or a mismatched snapshot leaves the published proof numbers for manual matching. A confirmed close names them in its result and gap report.
 - A held checklist retry keeps the admitted delivery and its proof mode. A conclusive recheck clears that delivery's resolved gap. An unread recheck keeps the held gap.

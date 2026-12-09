@@ -1949,6 +1949,12 @@ pub(super) fn persist_close(run: &Run, close: &ops::CloseOwnedResources) -> Resu
     )
 }
 
+/// The lane's recorded session read ended with the kernel's readers, as the
+/// close transition judges a close with no stated ground.
+pub(super) fn session_ended(lane: &Lane) -> Result<()> {
+    ops::lane::ended(lane, &ops::Host::kernel())
+}
+
 /// The close verb's transitions, its one close and its park record, applied
 /// as the command applies a request: with the kernel's readers.
 pub(super) fn apply_request(

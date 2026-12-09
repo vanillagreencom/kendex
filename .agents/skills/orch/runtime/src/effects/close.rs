@@ -536,6 +536,7 @@ pub fn close_lane(
         env,
         locking,
         clock,
+        gh: Path::new("gh"),
         scripts: &scripts,
         host: &host,
         caps,
@@ -553,8 +554,10 @@ pub fn close_lane(
         retry_close,
         phase,
         admitted_intent: RefCell::new(None),
+        carried_merge: None,
         delivery_proof: RefCell::new(None),
         legacy_recovery: RefCell::new(None),
+        admits: true,
     };
     if let Some((intent, members)) = open
         && (members.close_attempt.is_some()
@@ -641,12 +644,7 @@ pub fn close_lane(
             || r.landing.is_some()
             || cycle_owed && close.landing_delivery().is_some()
         {
-            close.landing(
-                &ground,
-                host_absent,
-                lane.status == LaneStatus::Running,
-                Some(&members),
-            )?
+            close.landing(&ground, host_absent, Some(&members))?
         } else {
             Landing::default()
         };
@@ -691,6 +689,178 @@ pub fn close_lane(
     }
 }
 
+/// A direct `close-owned-resources` request, the `op` command's or the
+/// watch's terminal close, takes the landing `close-lane` takes, before its
+/// own transition: the boxes this phase's merged pull request proves are
+/// completed, or the request refuses with no transition made. The answer is
+/// the landing's notes. A lane with no merge this phase can prove (the
+/// request's cycle or delivery proof, the record's current cycle, or the
+/// pull request its saved wait names) has no landing to take; a repeat that
+/// finds the close's intent open reconciles that close, whose first request
+/// took it.
+pub fn owned_landing(
+    path: &Path,
+    r: &CloseOwnedResources,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+    gh: &Path,
+) -> Result<Vec<String>> {
+    // A no-landing stop reads no evidence, and a request that states two
+    // grounds is the transition's to refuse.
+    if r.no_landing.is_some() || r.terminal.is_some() && r.ended.is_some() {
+        return Ok(Vec::new());
+    }
+    let LaneSnapshot {
+        lane,
+        socket,
+        intents,
+        phase,
+        ..
+    } = read_lane(path, &r.item, None)?;
+    if lane.status == LaneStatus::Done
+        || intents
+            .iter()
+            .any(|i| i.open() && i.op == agent_runtime::intent::EffectOp::CloseResources)
+    {
+        return Ok(Vec::new());
+    }
+    let asked = CloseLane {
+        item: r.item.clone(),
+        mode: CloseMode::Close,
+        identity: r.identity.clone().unwrap_or_default(),
+        delivery: None,
+        recover_close_out: false,
+        require_merge: false,
+        landing: r
+            .disposed
+            .clone()
+            .map(|disposed| ops::lane::Landing { disposed }),
+    };
+    let who = Identity::of(&lane, &asked.identity)?;
+    let carried = carried_merge(r, who.repo.as_deref(), phase)?;
+    if carried.is_none()
+        && ops::cycle::current_cycle(&lane, phase).is_none()
+        && own_wait(&lane, who.repo.as_deref()).is_none()
+    {
+        return Ok(Vec::new());
+    }
+    // With no stated ground the transition refuses a lane whose harness
+    // still runs: that refusal comes before any tracker write.
+    if r.terminal.is_none() && r.ended.is_none() {
+        lane_operation::session_ended(&lane)?;
+    }
+    let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+    let host = hosted::host_of(&lane).to_owned();
+    // The landing reads no capability: the transition's stop effect reads
+    // the host's own line and holds the close on its failure.
+    let caps = Capabilities::local();
+    let read = CloseRead::new(
+        settings,
+        &lane,
+        who.may_have_linear_primary(&r.item),
+        &asked.mode,
+    );
+    let close = Close {
+        path,
+        r: &asked,
+        settings,
+        env,
+        locking,
+        clock,
+        gh,
+        scripts: &scripts,
+        host: &host,
+        caps,
+        who,
+        prechecked: None,
+        read,
+        lane: &lane,
+        socket,
+        journal_root: None,
+        mail_guard: Cell::new(false),
+        close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
+        delivery_cycle: OnceCell::new(),
+        close_attempt: RefCell::new(None),
+        legacy_exit: false,
+        retry_close: None,
+        phase,
+        admitted_intent: RefCell::new(None),
+        carried_merge: carried.as_ref().map(|proof| proof.key.clone()),
+        delivery_proof: RefCell::new(carried),
+        legacy_recovery: RefCell::new(None),
+        admits: false,
+    };
+    // A stated `ended` ground ends the lane as an exited one does: the
+    // landing reads no source from it.
+    let ground = r.terminal.clone().map_or(Ground::Exited, Ground::Terminal);
+    let mut landing = close.landing(&ground, false, None)?;
+    // The request already names its boxes disposal, and no confirmation
+    // of this close returns here to post the comment it owes.
+    if let Some(comment) = landing.comment.take() {
+        landing.notes.push(post_gap(settings, &comment));
+    }
+    Ok(landing.notes)
+}
+
+/// The merge of this phase a direct request carries: the delivery proof the
+/// watch read beside its cycle, else the request's cycle where its merge
+/// falls in this phase. A proof whose cycle names another delivery refuses.
+fn carried_merge(
+    r: &CloseOwnedResources,
+    repo: Option<&str>,
+    phase: Option<ops::cycle::PhaseWindow>,
+) -> Result<Option<state::DeliveryProof>> {
+    let cycle = r.cycle.as_ref().and_then(|row| {
+        let key = state::DeliveryKey::cycle(&row.cycle, repo)?;
+        Some((key, ops::cycle::merged_stamp(&row.cycle)))
+    });
+    let proof = r
+        .identity
+        .as_ref()
+        .and_then(|identity| identity.delivery_proof.clone());
+    Ok(match (proof, cycle) {
+        (Some(proof), Some((key, _))) if proof.key != key => {
+            return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
+        }
+        (Some(proof), _) => Some(proof),
+        (None, Some((key, Some(at)))) => {
+            phase
+                .filter(|phase| phase.contains(at))
+                .map(|phase| state::DeliveryProof {
+                    key,
+                    phase,
+                    at: Some(at),
+                    named: Some(false),
+                })
+        }
+        (None, Some((_, None)) | None) => None,
+    })
+}
+
+/// The lane's own pull request its saved wait names: a park's, or the
+/// `pending_pr` a relaunch kept. A wait on a dependency alone names none.
+fn own_wait(lane: &Lane, repo: Option<&str>) -> Option<state::DeliveryKey> {
+    let wait = crate::watch::github::terminal_wait(lane)?;
+    let repo = wait["repo"].as_str().or(repo)?;
+    Some(state::DeliveryKey::pull(repo, wait["pr"].as_u64()?))
+}
+
+/// The lane's saved wait names a dependency's pull request and none of
+/// its own.
+fn dependency_wait_only(lane: &Lane) -> bool {
+    crate::watch::github::terminal_wait(lane)
+        .is_some_and(|wait| wait["until_pr"].is_u64() && !wait["pr"].is_u64())
+}
+
+/// Post the comment naming the boxes a close left open, answered by the
+/// note that reports it.
+fn post_gap(settings: &Settings, comment: &state::BoxGapComment) -> String {
+    let posted = boxes::post(settings, &comment.item, &comment.body);
+    format!("boxes-comment={posted}")
+}
+
 /// One close in progress.
 struct Close<'a> {
     path: &'a Path,
@@ -699,6 +869,9 @@ struct Close<'a> {
     env: &'a Env,
     locking: Locking,
     clock: &'a dyn Clock,
+    /// The `gh` every GitHub read of the close runs: the watch's own for
+    /// its terminal close.
+    gh: &'a Path,
     scripts: &'a Path,
     host: &'a str,
     /// The host kind's capability line, read before the close.
@@ -719,8 +892,16 @@ struct Close<'a> {
     retry_close: Option<&'a str>,
     phase: Option<ops::cycle::PhaseWindow>,
     admitted_intent: RefCell<Option<String>>,
+    /// The merge of this phase a direct `close-owned-resources` request
+    /// carries ([`carried_merge`]); `close-lane` carries none.
+    carried_merge: Option<state::DeliveryKey>,
     delivery_proof: RefCell<Option<state::DeliveryProof>>,
     legacy_recovery: RefCell<Option<state::CloseAttempt>>,
+    /// The close persists its intent before the checklist write and records
+    /// the cycle it reads; a direct `close-owned-resources` request makes
+    /// its own transition after its landing, with the cycle it carries
+    /// ([`owned_landing`]).
+    admits: bool,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -822,56 +1003,6 @@ struct BoxCompletion<'a> {
     item: Option<&'a str>,
     delivery: Option<state::BoxDelivery>,
     result: boxes::Completion,
-}
-
-/// The close repairs branch evidence for a completed item or a lane ended
-/// on its merge. A named PR also supplies the source for other ended lanes.
-/// Only the running route can fall back to a recorded cycle.
-/// Only an observed absent sandbox establishes the sandbox-gone cause.
-fn boxes_cause(
-    ground: &Ground,
-    named_pr: bool,
-    legacy_running: bool,
-    host_absent: bool,
-) -> Option<(boxes::Cause, bool)> {
-    if !(named_pr || legacy_running) {
-        return None;
-    }
-    let done = match ground {
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => true,
-        Ground::Held(state::CloseGround::Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => true,
-        Ground::Ended("merged" | "worktree-removed") => false,
-        Ground::Held(state::CloseGround::Ended { source })
-            if source == "merged" || source == "worktree-removed" =>
-        {
-            false
-        }
-        Ground::Exited
-        | Ground::Ended(_)
-        | Ground::Held(state::CloseGround::Exited | state::CloseGround::Ended { .. })
-            if named_pr =>
-        {
-            false
-        }
-        Ground::Terminal(_)
-        | Ground::Exited
-        | Ground::Ended(_)
-        | Ground::Keep(_)
-        | Ground::Held(_)
-        | Ground::DoneCleanup(..) => return None,
-    };
-    let cause = if host_absent {
-        boxes::Cause::SandboxGone
-    } else {
-        boxes::Cause::LaneEnded
-    };
-    Some((cause, done))
 }
 
 impl Close<'_> {
@@ -1216,7 +1347,7 @@ impl Close<'_> {
         } else {
             ground
         };
-        let landing = self.landing(&ground, host_absent, true, None)?;
+        let landing = self.landing(&ground, host_absent, None)?;
         let mut closed = self.persist(ground, landing)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
@@ -1224,16 +1355,16 @@ impl Close<'_> {
 
     /// The close on `ground` with the landing its delivery names recorded.
     fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
-        let landing = self.landing(&ground, host_absent, false, None)?;
+        let landing = self.landing(&ground, host_absent, None)?;
         self.persist(ground, landing)
     }
 
     /// The landing the close records, read before it acts: the merge cycle
-    /// the request's delivery names, and on a ground that completes a
-    /// merged item's boxes (`boxes`), their completion. Both are read here
-    /// because the close is the last reader of their inputs: the record's
-    /// confirm deletes the pull request it parked and the item's files leave
-    /// with it, and a done record answers a later close at once. So a cycle
+    /// the request's delivery names, and the completion of the boxes its
+    /// merged pull request proves. Both are read here because the close is
+    /// the last reader of their inputs: the record's confirm deletes the
+    /// pull request it parked and the item's files leave with it, and a done
+    /// record answers a later close at once. So a cycle
     /// the recorder refuses, or a completion that failed, holds the close
     /// unless the request's disposal gives that part up. Missing evidence
     /// from a named delivery is reported with the close.
@@ -1241,7 +1372,6 @@ impl Close<'_> {
         &self,
         ground: &Ground,
         host_absent: bool,
-        legacy_running: bool,
         held: Option<&state::LaneMembers>,
     ) -> Result<Landing> {
         let disposal = self
@@ -1292,11 +1422,24 @@ impl Close<'_> {
                     proof.key == state::DeliveryKey::pull(&checked.repo, checked.pr)
                 })
             });
+        // This phase's own merge: the one the record holds, the one a direct
+        // request carries, or the pull request the lane's saved wait names,
+        // which this close's own read proved merged in the phase. A wait on
+        // a dependency alone proves none of the lane's.
+        let dependency_only = dependency_wait_only(self.lane);
+        let own_for_boxes = !dependency_only
+            && self.delivery_proof.borrow().as_ref().is_some_and(|proof| {
+                standing_key.as_ref() == Some(&proof.key)
+                    || self.carried_merge.as_ref() == Some(&proof.key)
+                    || held.is_none()
+                        && own_wait(self.lane, self.who.repo.as_deref()).as_ref()
+                            == Some(&proof.key)
+            });
         let direct_or_no_pr = match &delivery {
             // An inferred PR supplies attribution. It cannot replace the
             // approval gate unless the close already has a checklist binding.
             Some(ops::Delivery::Pr { .. }) => {
-                completed && !named && !recorded_for_boxes && !held_for_boxes
+                completed && !named && !own_for_boxes && !held_for_boxes
             }
             Some(ops::Delivery::Commit { .. }) => !matches!(
                 ground,
@@ -1304,27 +1447,19 @@ impl Close<'_> {
             ),
             None => recorded_pr.is_none() && completed,
         };
-        let implicit_pr = mode == Some(false)
-            && (recorded_for_boxes
-                || held_for_boxes
-                || recorded_pr.is_some() && self.delivery_proof.borrow().is_none())
-            && (completed || matches!(ground, Ground::Ended("merged")));
-        let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
+        if self.who.tracker == "linear" && direct_or_no_pr {
             let item = self.item();
             let unread =
                 |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            let approval = boxes::approved_checklist(self.settings, item).map_err(unread)?;
-            if direct_or_no_pr && let Some(scope) = &approval {
+            if let Some(scope) = boxes::approved_checklist(self.settings, item).map_err(unread)? {
                 scope
                     .require_complete(self.settings, item)
                     .map_err(unread)?;
             }
-            approval.is_some()
-        } else {
-            false
-        };
+        }
         let (mut record, mut open) = (false, false);
-        if !(held.is_none() && !named && recorded_for_boxes)
+        if self.admits
+            && !(held.is_none() && !named && recorded_for_boxes)
             && held.is_none_or(|held| {
                 held.cycle.is_none()
                     && !held
@@ -1366,16 +1501,25 @@ impl Close<'_> {
             }
             proof.at = proof.at.or(stamp);
         }
-        let named_pr = named && matches!(delivery, Some(ops::Delivery::Pr { .. }));
-        let box_work = boxes_cause(
-            checklist_ground,
-            named_pr,
-            legacy_running || approved_close || held_for_boxes,
-            host_absent,
-        )
-        .filter(|_| {
-            named || recorded_for_boxes || held_for_boxes || self.delivery_proof.borrow().is_none()
-        });
+        // The boxes are owed on the merge's proof, never on the ground the
+        // close takes: a delivery named on the close, this phase's own merge,
+        // or the delivery an earlier attempt of this close checked. A kept
+        // sandbox ends no lane; a canceled item is judged by its tracker
+        // state where the boxes are read ([`Self::boxes`]).
+        let merge_proved = match &delivery {
+            Some(_) => named || own_for_boxes || held_for_boxes,
+            None => recorded_pr.is_some() && !dependency_only,
+        };
+        let ends_lane = !matches!(
+            ground,
+            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
+        );
+        let cause = if host_absent {
+            boxes::Cause::SandboxGone
+        } else {
+            boxes::Cause::LaneEnded
+        };
+        let box_work = (merge_proved && ends_lane).then_some((cause, completed));
         if self.who.tracker == "linear"
             && mode.is_none()
             && matches!(delivery, Some(ops::Delivery::Pr { .. }))
@@ -1387,7 +1531,7 @@ impl Close<'_> {
             ));
         }
         let box_work = box_work.filter(|_| mode.is_some());
-        if delivery.is_some() || box_work.is_some() && recorded_pr.is_some() {
+        if self.admits && (delivery.is_some() || box_work.is_some() && recorded_pr.is_some()) {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
         let mut refresh_primary = false;
@@ -1510,9 +1654,9 @@ impl Close<'_> {
     /// A merged item's branch-provable boxes completed from its merged pull
     /// request's evidence where the close ends a lane that did not complete
     /// them; `None` where the close completes none: an item no Linear
-    /// tracker holds (the completion is the linear package's), or a
-    /// delivery no pull request names. A direct delivery has no evidence
-    /// section to read, which its note says.
+    /// tracker holds (the completion is the linear package's), a canceled
+    /// or Duplicate item, or a delivery no pull request names. A direct
+    /// delivery has no evidence section to read, which its note says.
     fn boxes(
         &self,
         cause: boxes::Cause,
@@ -1538,17 +1682,6 @@ impl Close<'_> {
                 (pr, None)
             }
         };
-        let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
-            return Ok(Some(BoxCompletion {
-                item: None,
-                delivery: None,
-                result: boxes::Completion::Unsettled {
-                    note: "boxes-unticked cause=repo-missing".to_owned(),
-                    comment: None,
-                    may_have_written: false,
-                },
-            }));
-        };
         let item = match self.read.primary_key() {
             Ok(item) => item,
             Err(_) if !self.who.may_have_linear_primary(self.item()) => {
@@ -1567,12 +1700,29 @@ impl Close<'_> {
             }
             Err(error) => return Err(error),
         };
+        // A canceled or Duplicate item is owed no completion, whatever
+        // ground the close took: its tracker state, as read for this close,
+        // decides before any evidence is read.
+        if self.read.primary_dropped()? {
+            return Ok(None);
+        }
+        let Some(repo) = repo.or_else(|| self.who.repo.clone()) else {
+            return Ok(Some(BoxCompletion {
+                item: None,
+                delivery: None,
+                result: boxes::Completion::Unsettled {
+                    note: "boxes-unticked cause=repo-missing".to_owned(),
+                    comment: None,
+                    may_have_written: false,
+                },
+            }));
+        };
         let merged = boxes::Merged {
             repo: &repo,
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        let result = boxes::complete(self.settings, self.gh, item, &merged, cause, done);
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {
             item: Some(item),
@@ -1719,7 +1869,7 @@ impl Close<'_> {
             }
             crate::ops::cycle::recorded(
                 self.settings,
-                Path::new("gh"),
+                self.gh,
                 self.path,
                 self.lane,
                 delivery,
@@ -1794,17 +1944,11 @@ impl Close<'_> {
             return Ok(());
         }
         let delivery_wait = self.parked_delivery_wait();
+        let own_wait = own_wait(self.lane, self.who.repo.as_deref());
         if let Some(cycle) = ops::cycle::current_cycle(self.lane, self.phase)
             && let Some(key) = state::DeliveryKey::cycle(cycle, self.who.repo.as_deref())
             && let Some(at) = ops::cycle::merged_stamp(cycle)
-            && (!delivery_wait
-                || crate::watch::github::terminal_wait(self.lane)
-                    .and_then(|wait| {
-                        let repo = wait["repo"].as_str().or(self.who.repo.as_deref())?;
-                        Some(state::DeliveryKey::pull(repo, wait["pr"].as_u64()?))
-                    })
-                    .as_ref()
-                    == Some(&key))
+            && (!delivery_wait || own_wait.as_ref() == Some(&key))
         {
             self.delivery_proof.replace(Some(state::DeliveryProof {
                 key,
@@ -1815,6 +1959,21 @@ impl Close<'_> {
             return Ok(());
         }
         if !(delivery_wait || completed && !self.lane.carried.is_empty()) {
+            // A relaunch keeps the pull request its park waited on as
+            // `pending_pr`: that one counts once GitHub reads it merged in
+            // this phase.
+            if let Some(own) = own_wait
+                && let state::DeliveryIdentity::Pr { pr } = own.identity
+                && let Some(phase) = self.phase.filter(|phase| !phase.needs_attempt_proof())
+                && let Some(landing) = self.terminal_landing(phase, Some((&own.repo, pr)))?
+            {
+                self.delivery_proof.replace(Some(state::DeliveryProof {
+                    key: state::DeliveryKey::pull(&landing.repo, landing.pr),
+                    phase,
+                    at: Some(landing.at),
+                    named: Some(false),
+                }));
+            }
             return Ok(());
         }
         let Some(phase) = self.phase else {
@@ -1866,7 +2025,7 @@ impl Close<'_> {
         let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
         let mut repos = self.settings.reads.watched(primary.as_deref());
         repos.retain(|repo| repo.contains('/'));
-        let gh = crate::watch::github::handle(Path::new("gh"));
+        let gh = crate::watch::github::handle(self.gh);
         ops::cycle::terminal_landing(
             &gh,
             self.lane,
@@ -2570,8 +2729,7 @@ impl Close<'_> {
             closed.notes.push(format!("base-follow {refused}"));
         }
         if let Some(comment) = comment {
-            let posted = boxes::post(self.settings, &comment.item, &comment.body);
-            closed.notes.push(format!("boxes-comment={posted}"));
+            closed.notes.push(post_gap(self.settings, &comment));
         }
         closed.effect = effected;
         Ok(closed)
@@ -2640,7 +2798,7 @@ impl Close<'_> {
                 ));
             }
         }
-        let gh = crate::watch::github::handle(Path::new("gh"));
+        let gh = crate::watch::github::handle(self.gh);
         // A lane that parks is hosted, and a hosted launch records the
         // repository it names.
         let repo = crate::repo::of_lane(self.who.repo.as_deref(), &self.settings.roots.project)

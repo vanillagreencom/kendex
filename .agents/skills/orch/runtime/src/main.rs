@@ -2024,7 +2024,22 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     &path, r, &settings, &env, locking,
                 )?)?);
             }
-            let applied = applied_effect(
+            // A direct close takes the close's landing before its transition,
+            // its notes answered beside the effect.
+            let landing = if let Request::CloseOwnedResources(r) = &request {
+                effects::owned_landing(
+                    &path,
+                    r,
+                    &settings,
+                    &env,
+                    locking,
+                    &SystemClock,
+                    Path::new("gh"),
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut applied = applied_effect(
                 &path,
                 &request,
                 held_brief,
@@ -2033,6 +2048,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 locking,
                 effect_exit,
             )?;
+            if !landing.is_empty() {
+                applied.reply["notes"] = serde_json::to_value(landing)?;
+            }
             let status = applied
                 .settled
                 .as_ref()
