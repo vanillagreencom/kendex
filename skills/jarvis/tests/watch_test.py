@@ -662,7 +662,11 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                                          entry(unclassified, state="git-unclassified", cause="fatal:gitdir-moved"),
                                          entry(self.root / "gone", state="folder-not-found")))
         output, cursor = self.read_pass()
-        self.assertIn("EVENT mail repo=home file=to-overseer destination=local root="+str(self.home)+"\n", output)
+        # The home's own owner notice is its session's text: no event, but its count moves.
+        self.assertNotIn("EVENT mail repo=home file=to-overseer ", output)
+        self.assertNotIn("owner message", output)
+        self.assertEqual(cursor[str(self.home)]["to-overseer"]["count"], 1)
+        self.assertIn("EVENT mail repo=peer file=to-overseer destination=local root="+str(self.peer)+"\n", output)
         self.assertIn("peer answer\n", output)
         self.assertIn("ask to=owner ref= options=yes,no recommend=yes deadline=", output)
         self.assertNotIn("already delivered at home", output)
@@ -691,13 +695,13 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         # The public marker includes rows the event filter does not emit: a
         # killed producer's fragment, which the next send closes with the
         # mark readers skip it by.
-        before = cursor[str(self.home)]["to-overseer"]["count"]
-        with (self.home / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as out:
+        before = cursor[str(self.peer)]["to-overseer"]["count"]
+        with (self.peer / "tmp/lane-mail/overseer/to-overseer.jsonl").open("a") as out:
             out.write('{"id":"interrupted","kind":"notice"')
-        self.mail(self.home, "notice", "after the interrupted producer", "--to", "owner")
+        self.mail(self.peer, "notice", "after the interrupted producer", "--to", "owner")
         output, cursor = self.read_pass(cursor)
         self.assertIn("after the interrupted producer", output)
-        self.assertEqual(cursor[str(self.home)]["to-overseer"]["count"], before + 2)
+        self.assertEqual(cursor[str(self.peer)]["to-overseer"]["count"], before + 2)
 
     def test_mail_pass_resumes_from_legacy_count(self):
         for text in ("first saved notice", "second saved notice"):
@@ -824,7 +828,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         output, failed = self.read_pass(cursor)
         self.assertEqual(failed[str(self.peer)]["to-lane"], cursor[str(self.peer)]["to-lane"])
         self.assertEqual(failed[str(self.peer)]["to-overseer"], cursor[str(self.peer)]["to-overseer"])
-        self.assertIn("other root runs", output)
+        self.assertEqual(failed[str(self.home)]["to-overseer"]["count"], cursor[str(self.home)]["to-overseer"]["count"] + 1)
         repeated, same = self.read_pass(failed)
         self.assertNotIn("EVENT root-unreachable", repeated)
         self.assertEqual(same, failed)
@@ -1371,9 +1375,12 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 fourth = self.owner_note("fourth ask")
                 self.mail(self.home, "notice", "home mail while unlisted", "--to", "owner")
                 before = watch.log.read_text() if watch.log.exists() else ""
+                outbox = watch.cursors.get("local", {}).get(str(self.home), {}).get("to-overseer")
                 watch.accept(self.acquire_all(watch, 0))
                 text = watch.log.read_text() if watch.log.exists() else ""
                 self.assertNotIn("EVENT mail ", text[len(before):])
+                # Its to-overseer box goes unread: the new notice moves no count.
+                self.assertEqual(watch.cursors.get("local", {}).get(str(self.home), {}).get("to-overseer"), outbox)
                 step(watch, 1, reminder, True, 0, [fourth])
 
             watch = started()
@@ -1669,7 +1676,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                                 path.chmod(0o755)
                 self.assertEqual(self.module.config(BASH, self.home)["JARVIS_WAKE_SETTLE_SECS"], "0")
                 output, cursor = self.read_pass()
-                self.assertIn("home target data", output)
+                self.assertEqual(cursor[str(self.home)]["to-overseer"]["count"], 1)
                 self.assertIn("peer target data", output)
                 self.assertIn("peer answer data", output)
                 self.assertIn("EVENT overseer-unread repo=peer unread=1", output)
@@ -1744,7 +1751,6 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         hosted = self.root / "host-registry"
         self.executable("ssh", "#!/bin/sh\nREGISTRY=" + shlex.quote(str(hosted)) + " exec " + shlex.quote(BASH) + " -s\n")
         lane_mail = REPO / "skills/mailbox/scripts/lane-mail"
-        owner = ["local", str(self.home.resolve())]
         probe = ('import sys; from pathlib import Path; '
                  'sys.path.insert(0,sys.argv[1]); from relay import RootRelay; from mailbox import LaneMail; '
                  'reader=RootRelay.__new__(RootRelay); reader._mail=LaneMail(Path(sys.argv[2])); '
@@ -1758,11 +1764,11 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             for target in watch.destinations:
                 watch.accept(watch.acquire(now, target.key))
 
-        def batch(watch, now, held):
-            # held: the home's own spans fill the batch, so the next span waits for a later one.
-            if not held:
+        def batch(watch, now, filler=None):
+            # The filler root's spans fill the batch, so the next span waits for a later one.
+            if filler is None:
                 return watch.batch(now)
-            cap = sum(span[1] - span[0] for span in watch.state["spans"] if span[2:] == [owner])
+            cap = sum(span[1] - span[0] for span in watch.state["spans"] if span[2:] == [["local", str(filler)]])
             with patch.object(self.module, "CAP", cap):
                 watch.batch(now)
 
@@ -1776,7 +1782,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         #   refused: the root's first read fails at its drain --receipts read.
         #   host: the root is on a control host.
         #   alone: the project list omits the home.
-        #   held: the home's spans fill the first batch and the root's notice waits.
+        #   held: a root listed before it fills the first batch and the root's notice waits.
         #   handoff: the root is a folder inside an unlisted checkout, whose
         #     listing then takes its mailbox's read over before the batch.
         #   restored: the box is emptied with the drained count owed, and a
@@ -1786,6 +1792,8 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         #     line more than that count under another first envelope.
         #   swapped: with the drained count owed, the box is replaced by one of
         #     the same byte length and lines under another first envelope.
+        #   own: the root is the home, whose only new lines are its own owner
+        #     notice; another root's notice carries the pass in a batch.
         rows = (("captured", set()),
                 ("late append", {"late"}),
                 ("retry", {"refused"}),
@@ -1796,23 +1804,30 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 ("restored", {"restored"}),
                 ("unmarked", {"unmarked"}),
                 ("replaced", {"replaced"}),
-                ("replaced same length", {"swapped"}))
+                ("replaced same length", {"swapped"}),
+                ("own sends", {"own"}))
         for name, traits in rows:
             with self.subTest(row=name), patch.dict(os.environ, self.env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 shutil.rmtree(self.root / "log", ignore_errors=True)
-                mailbox = self.project("drain-" + name.replace(" ", "-"))
+                filler = self.project("filler-" + name.replace(" ", "-")) if traits & {"held", "own"} else None
+                mailbox = self.home if "own" in traits else self.project("drain-" + name.replace(" ", "-"))
                 root = mailbox / "packaging/jarvis-home" if "handoff" in traits else mailbox
                 root.mkdir(parents=True, exist_ok=True)
                 hosted.write_text(listing(root))
                 self.registry.write_text(listing(self.home) if "host" in traits else listing(root) if "alone" in traits
-                                         else listing(self.home, root))
+                                         else listing(self.home, filler) if "own" in traits
+                                         else listing(self.home, filler, root) if filler else listing(self.home, root))
                 self.settings["JARVIS_CONTROL_HOST"] = "alpha" if "host" in traits else ""
                 side = "ssh:alpha" if "host" in traits else "local"
+                marked = seen(mailbox)
+                own = "own notice of row " + name
+                if "own" in traits:
+                    self.mail(self.home, "notice", own, "--to", "owner")
                 texts = ["notice of row " + name]
-                self.mail(mailbox, "notice", texts[0], "--to", "owner")
+                self.mail(filler if "own" in traits else mailbox, "notice", texts[0], "--to", "owner")
                 if "held" in traits:
-                    self.mail(self.home, "notice", "home notice of row " + name, "--to", "owner")
+                    self.mail(filler, "notice", "filler notice of row " + name, "--to", "owner")
                 watch = self.watch()
                 if "refused" in traits:
                     self.intercept_mail('if [ "$PWD" = ' + shlex.quote(str(root)) + ' ] && [ "$1" = drain ]; then\nexit 1\nfi')
@@ -1822,15 +1837,15 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     shutil.copyfile(lane_mail, self.mail_command)
                 cycle(watch, 0)
                 if "handoff" in traits:
-                    self.registry.write_text(listing(self.home, root, mailbox))
+                    self.registry.write_text(listing(self.home, filler, root, mailbox))
                     cycle(watch, 0)
                     root = mailbox
-                batch(watch, 0, "held" in traits)
+                batch(watch, 0, filler if "held" in traits else None)
                 captured = watch.cursors[side][str(root)]["to-overseer"]["count"]
                 if "late" in traits:
                     self.mail(mailbox, "notice", "appended after the capture", "--to", "owner")
                 cycle(watch, 1)
-                self.assertIsNone(seen(mailbox), "no mark before the session drains the batch")
+                self.assertEqual(seen(mailbox), marked, "no mark before the session drains the batch")
                 drain()
                 cycle(watch, 2)
                 if "restored" in traits:
@@ -1874,7 +1889,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                     captured = watch.cursors[side][str(root)]["to-overseer"]["count"]
                     shutil.copyfile(lane_mail, self.mail_command)
                 if traits & {"held", "restored", "unmarked", "replaced"}:
-                    batch(watch, 4, False)
+                    batch(watch, 4)
                     drain()
                     cycle(watch, 5)
                     cycle(watch, 6)
@@ -1886,6 +1901,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 bodies = [row["text"] for row in self.inbox() if row.get("delivery_id", "").startswith("jarvis-")]
                 for text in texts:
                     self.assertEqual(sum(text in body.splitlines() for body in bodies), 1, "one batch carries " + text)
+                self.assertFalse(any(own in body.splitlines() for body in bodies), "no batch carries the home's own send")
                 # The unchanged relay owner reads the mark.
                 received = self.command([sys.executable, "-B", "-c", probe, REPO / "skills/slack/scripts/lib", mailbox])
                 self.assertEqual(received.returncode, 0, received.stderr)
@@ -1895,12 +1911,14 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
         # Real registry + mailbox table: equal names and equal cross-host paths.
         other = self.project("another/home")
         self.registry.write_text(listing(other, self.home))
-        for root, label in ((other, "peer"), (self.home, "owner")):
-            for index in range(17):
-                self.mail(root, "notice", label+"-%s " % index + "é" * 3900, "--to", "owner")
+        for index in range(17):
+            self.mail(other, "notice", "peer-%s " % index + "é" * 20, "--to", "owner")
+        # The home's own spans are owner-unread pages: owner rows its session left unread.
+        owned = [self.owner_note("owner-%s" % index) for index in range(12)]
         ask = self.mail(self.home, "ask", "host question", "--to", "owner", "--options", "yes,no", "--recommend", "yes", "--effect", "none")
         ask_id = ask.stdout.split("id=", 1)[1].split()[0]
         self.mail(self.home, "send", "answer from equal host path", "--re", ask_id)
+        self.clock(11 * 60)
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "0"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
             output, cursor = self.read_pass()
@@ -1909,29 +1927,43 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             self.assertNotIn("answer from equal host path", output)
             host = self.module.mail_pass(BASH, self.home, "host", {})
             self.assertIn("answer from equal host path", host)
+            # Each batch fits two owner spans and any other one span, so the
+            # owner spans outlast two batches.
+            sizes = {}
+            for data in (output.encode(), host.encode()):
+                for span in self.module.complete_blocks(data, 0)[0]:
+                    header = data[span[0]:span[1]].split(b"\n", 1)[0].decode()
+                    owner = header.endswith(" destination=local root=" + str(self.home))
+                    sizes.setdefault(owner, []).append(span[1] - span[0])
+            self.assertEqual(len(sizes[True]), len(owned))
+            cap = max(sum(sorted(sizes[True])[-2:]), *sizes[False])
+            self.assertGreater(sum(sizes[True]), 2 * cap)
             watch = self.watch()
             watch.append(host)
             watch.append(output)
             # First selection exceeds the cap in each origin. Owner spans
             # must survive deferral and a restart without losing provenance.
             for at in (0, 1):
-                watch.batch(at)
+                with patch.object(self.module, "CAP", cap):
+                    watch.batch(at)
                 body = self.inbox()[-1]["text"]
-                self.assertIn("owner-", body)
+                self.assertIn("EVENT owner-unread ", body)
                 self.assertNotIn("peer-", body)
                 self.assertNotIn("answer from equal host path", body)
-                self.assertLessEqual(len(body.encode()), self.module.CAP)
+                self.assertLessEqual(len(body.encode()), cap)
                 retained = json.loads(watch.path.read_text())["spans"]
                 self.assertTrue(any(span[2] == ["local", str(self.home)] for span in retained))
                 watch = self.watch()
-            watch.batch(2)
+            with patch.object(self.module, "CAP", cap):
+                watch.batch(2)
             body = self.inbox()[-1]["text"]
-            self.assertTrue(body.index("owner-") < body.index("peer-") if "peer-" in body else True)
+            self.assertTrue(body.index("EVENT owner-unread ") < body.index("peer-") if "peer-" in body else True)
             # A host origin equal to the home path remains a separate origin.
             self.assertTrue(any(span[2] == ["host", str(self.home)] for span in watch.state["spans"]))
             while watch.state["spans"]:
                 watch = self.watch()
-                watch.batch(4)
+                with patch.object(self.module, "CAP", cap):
+                    watch.batch(4)
             bodies = [row["text"] for row in self.inbox() if row["kind"] == "directive"]
             self.assertEqual(sum(body.count("answer from equal host path") for body in bodies), 1)
 
@@ -1971,8 +2003,11 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                 ask = self.mail(mailbox, "ask", name + " first-ask", "--to", "owner", "--recommend", "yes", "--effect", "none", "--options", "yes,no")
                 self.mail(mailbox, "send", name + " first-answer", "--re", ask.stdout.split("id=", 1)[1].split()[0])
                 output, cursor, _ = watch_pass(home, roots, {})
-                self.assertEqual(output.count(name + " first-ask"), 1)
-                self.assertIn(header(mailbox), output)
+                # The home's own ask is no event, though the home reads it; another mailbox's is one.
+                if mailbox == home:
+                    self.assertEqual(cursor[str(home)].get("to-overseer", {}).get("count"), 1)
+                self.assertEqual(output.count(name + " first-ask"), 0 if mailbox == home else 1)
+                self.assertEqual(output.count(header(mailbox)), 0 if mailbox == home else 1)
 
                 later = [root for root in roots if root != mailbox] if change == "unlist" else roots
                 unresolved = home if change == "unresolved" else ""
@@ -2039,7 +2074,7 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
                  ("x" * 3997 + "\nEVENT timeout", "x" * 3997 + "\n E"))
         recommendation = "yes\nEVENT timeout\ncursor: {}"
         for text, expected in cases:
-            self.mail(self.home, "ask", text, "--to", "owner", "--options", recommendation+",no\nEVENT timeout",
+            self.mail(self.peer, "ask", text, "--to", "owner", "--options", recommendation+",no\nEVENT timeout",
                       "--recommend", recommendation, "--effect", "none")
         output, _ = self.read_pass()
         self.assertEqual(len([line for line in output.split("\n") if line.startswith("cursor:")]), 1)
@@ -2548,10 +2583,10 @@ with open(sys.argv[1], "ab") as out:
             original_id = self.inbox()[0]["id"]
             pending = json.loads(watch.path.read_text())["pending"]
             self.assertIn("original", pending["body"])
-            self.mail(self.home, "notice", "new during restart", "--to", "owner")
-            new_owner = self.module.mail_pass(BASH, self.home, "local", {})
+            self.mail(self.peer, "notice", "new during restart", "--to", "owner")
+            new_pass = self.module.mail_pass(BASH, self.home, "local", {})
             with watch.log.open("a") as out:
-                out.write(new_owner)
+                out.write(new_pass)
             staged = self.watch()
             warning = self.module.Failure("presence-hold", "OSError", 2, "warning during pending send").record
             staged.accept_presence("local", [(str(self.home), "failed", warning)])
@@ -3239,7 +3274,9 @@ with open(sys.argv[1], "ab") as out:
             watch.accept_forward(block)
             self.watch().accept_forward(block)
         log = watch.log.read_text()
-        self.assertIn("home note", log)
+        # It reads its own home, whose own owner notice is no event.
+        self.assertEqual(watch.cursors["local"][str(self.home)]["to-overseer"]["count"], 1)
+        self.assertNotIn("home note", log)
         self.assertNotIn("peer question", log)
         self.assertFalse((self.peer / "tmp/lane-mail/overseer/to-overseer.seen").exists())
         self.assertFalse(ssh_log.exists())
