@@ -369,6 +369,7 @@ fn a_bypass_launch_spells_the_claude_bypass_flag_and_a_native_one_does_not() {
         model: Some("opus".into()),
         effort: None,
         agent: None,
+        repo: None,
         permission,
         question_tool: QuestionTool::Off,
         compaction: Compaction::Native,
@@ -2225,7 +2226,7 @@ done
             state["controller"].clone()
         };
         let original = open(
-            &json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff}),
+            &json!({"harness":"claude","account":home,"cwd":cwd,"permission":"bypass","handoff":handoff,"repo":"owner/repo"}),
             opening_line,
             1,
         );
@@ -2248,6 +2249,8 @@ done
         let attempt = argv.last().unwrap();
         assert!(attempt.as_str().is_some_and(|token| token.contains('-')));
         assert_eq!(opened["labels"]["kendex.attempt"], *attempt);
+        assert_eq!(opened["labels"]["kendex.launch"], "1", "{opened}");
+        assert_eq!(opened["labels"]["kendex.repo"], "owner/repo", "{opened}");
         let observed = std::fs::read_to_string(&start).unwrap();
         let expected = argv
             .iter()
@@ -2345,6 +2348,12 @@ done
         let next_address = next["herdr"]["terminal"]["address"].as_str().unwrap();
         let next_detail = core.engine(&["get", "--json", next_address]);
         assert_ne!(next_detail["labels"]["kendex.attempt"], *attempt);
+        // The resumed successor's request names no repository.
+        assert_eq!(next_detail["labels"]["kendex.launch"], "1", "{next_detail}");
+        assert!(
+            next_detail["labels"].get("kendex.repo").is_none(),
+            "{next_detail}"
+        );
         assert_eq!(next["session_id"], id);
         assert_eq!(
             std::fs::read_to_string(&guard_log).unwrap(),
@@ -2856,7 +2865,7 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
         &intent,
         serde_json::json!({
             "harness": "claude", "home": home, "cwd": root, "program": program,
-            "session_id": "herdr-standalone",
+            "session_id": "herdr-standalone", "repo": "owner/repo",
         })
         .to_string(),
     )
@@ -2921,6 +2930,11 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
     let pane = &opened["result"]["pane"];
     assert_eq!(pane["host"], "herdr");
     let address = pane["terminal"]["address"].as_str().unwrap();
+    let labels = &core.engine(&["get", "--json", address])["labels"];
+    assert_eq!(
+        labels,
+        &serde_json::json!({"kendex.launch": "1", "kendex.repo": "owner/repo"})
+    );
     let core_id = pane["terminal"]["core"]["id"].as_str().unwrap();
     let original = &pane["original"];
     let inspect = || core.cli(&["inspect"], &record);

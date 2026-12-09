@@ -108,6 +108,15 @@ For a confined first start, put the effective core socket in a dedicated directo
 - A managed launch sets `AGENT_RUNTIME_MANAGED`. Any set value identifies a managed terminal. The entry removes the mark before it runs the harness.
 - On first start the configured words are followed by `--first-start --` and the launch arguments. On recovery the core runs the configured words alone. The guard holds a recovered managed terminal without opening a shell.
 - The `kendex.launch` label also tells the guard to hold the terminal without opening a shell. It is the label reserved for controller adoption.
+- A launch or controller start whose request names `repo` (`OWNER/REPO`) labels its terminal `kendex.repo` with that value, beside `kendex.launch`. A controller's terminal also carries `kendex.attempt`.
+- A request that names no `repo` writes no `kendex.repo` label. The runtime derives none from the folder or its git remote.
+
+To learn which host the next `controller start` opens on, run `agent-runtime controller host --record FILE`. Add `--socket PATH` when the start takes one.
+
+- The reply's `result.host` is `tmux` or `hc`: an unfinished start's recorded host, else `AGENT_RUNTIME_HOST`.
+- A named or recorded tmux server does not change the answer.
+- The read opens and writes nothing. It refuses with the start's own key, such as `setting-invalid` or `tmux-server-unnamed`.
+- The read serves the move from tmux to Herdr. It is removed with tmux support.
 
 ## Licence
 
