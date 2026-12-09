@@ -100,6 +100,11 @@ pub struct LaunchIntent {
     /// The name the opener gives the session: a lane's item, `controller`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The repository the session works for, `OWNER/REPO` as the caller
+    /// names it: a Herdr terminal carries it as its `kendex.repo` label.
+    /// The runtime derives none from the directory or its remote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     #[serde(default)]
     pub permission: Permission,
     #[serde(default)]
@@ -952,6 +957,7 @@ mod tests {
             model: Some("opus".into()),
             effort: Some("high".into()),
             agent: None,
+            repo: None,
             permission: Permission::Bypass,
             question_tool: QuestionTool::Off,
             compaction: Compaction::Native,

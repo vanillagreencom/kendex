@@ -118,7 +118,17 @@ impl Pending {
             .and_then(Value::as_str)
             .unwrap_or("overseer")
     }
+
+    /// The repository the controller works for, the pending's `repo`
+    /// (`OWNER/REPO`) where its request names one: a Herdr terminal carries
+    /// it as its `kendex.repo` label, and a tmux window ignores it.
+    pub fn repo(&self) -> Option<&str> {
+        self.extra.get(REPO_KEY).and_then(Value::as_str)
+    }
 }
+
+/// The pending's key that names its repository ([`Pending::repo`]).
+pub const REPO_KEY: &str = "repo";
 
 /// The keys a confirmed succession writes from `pending` onto the overseer
 /// record, and nulls where the pending names none: the launch's identity.

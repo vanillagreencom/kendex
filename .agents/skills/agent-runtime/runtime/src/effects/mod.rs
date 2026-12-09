@@ -370,17 +370,21 @@ impl ControllerReach {
         !self.open.as_ref().is_some_and(|(open, _)| *open == op)
     }
 
+    /// The host a launch of `op` opens on: an unfinished one's recorded
+    /// host, else `preference`, the host setting. One that recorded none
+    /// opened nothing, so the next one opens where the setting says. A
+    /// named or recorded tmux server does not change the answer: a Herdr
+    /// launch keeps it as the fleet's socket.
     pub fn launch_host(
         &self,
         op: crate::intent::EffectOp,
         preference: &Judged<crate::settings::LaunchHost>,
     ) -> Result<crate::settings::LaunchHost> {
-        if self.needs_launch_host(op) {
-            preference.get()
-        } else {
-            Ok(self
-                .current_host()
-                .unwrap_or(crate::settings::LaunchHost::Tmux))
+        use crate::settings::LaunchHost;
+        match &self.open {
+            Some((open, Some(ControllerPhaseHost::Tmux(_)))) if *open == op => Ok(LaunchHost::Tmux),
+            Some((open, Some(ControllerPhaseHost::Herdr))) if *open == op => Ok(LaunchHost::Herdr),
+            Some(_) | None => preference.get(),
         }
     }
 }

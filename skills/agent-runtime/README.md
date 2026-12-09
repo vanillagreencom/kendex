@@ -82,7 +82,7 @@ Machines running confined Claude workers must read accounts at least once every 
 | Setting | What it changes |
 | --- | --- |
 | `AGENT_RUNTIME_ACCOUNT_DIRS` | The account folders a launch may pick from, separated by `:`. |
-| `AGENT_RUNTIME_HOST` | The standalone launch host. Use `tmux` (default) or `hc`. |
+| `AGENT_RUNTIME_HOST` | The host for standalone launches and controller starts. Use `tmux` (default) or `hc`. |
 | `AGENT_RUNTIME_LAUNCH_PERMISSION` | Whether a launch runs unattended or keeps the harness's own prompts. |
 | `AGENT_RUNTIME_HARNESS_BINARIES` | Where a harness is installed when it is not on `PATH`, as `harness=/absolute/path` pairs. |
 | `AGENT_RUNTIME_ACCOUNT_STATE_DIR` | Where account usage and limit records live: an absolute or `~/` path. |
@@ -99,7 +99,7 @@ Machines running confined Claude workers must read accounts at least once every 
 
 ### Herdr host setup
 
-Set `AGENT_RUNTIME_HOST=hc` for standalone launches and run Herdr 0.1.21 or later. Configure the core's `shell` list with the guarded entry installed by [Fleet provisioning](https://linear.app/vanillagreen/issue/FLT-1889) or [owner provisioning](https://linear.app/vanillagreen/issue/BRAD-362).
+Set `AGENT_RUNTIME_HOST=hc` for standalone launches and controller starts, and run Herdr 0.1.21 or later. Configure the core's `shell` list with the guarded entry installed by [Fleet provisioning](https://linear.app/vanillagreen/issue/FLT-1889) or [owner provisioning](https://linear.app/vanillagreen/issue/BRAD-362).
 
 Keep that entry in the core's configuration while its managed terminals may recover, including through Herdr updates and rollbacks.
 
@@ -108,6 +108,17 @@ For a confined first start, put the effective core socket in a dedicated directo
 - A managed launch sets `AGENT_RUNTIME_MANAGED`. Any set value identifies a managed terminal. The entry removes the mark before it runs the harness.
 - On first start the configured words are followed by `--first-start --` and the launch arguments. On recovery the core runs the configured words alone. The guard holds a recovered managed terminal without opening a shell.
 - The `kendex.launch` label also tells the guard to hold the terminal without opening a shell. It is the label reserved for controller adoption.
+- A launch, controller start or succession whose request names `repo` (`OWNER/REPO`) labels its terminal `kendex.repo` with that value, beside `kendex.launch`. A controller's terminal also carries `kendex.attempt`.
+- A request that names no `repo` writes no `kendex.repo` label. The runtime derives none from the folder or its git remote.
+- orch's `start-controller` and `request-transfer` fill the controller's `repo` where the request names none: from the start's watch `--repo`, else from the watch's flags record (`oversee-watch.flags` beside the fleet state, which stays after the watch stops).
+
+To learn which host the next `controller start` opens on, run `agent-runtime controller host --record FILE`. Add `--socket PATH` when the start takes one.
+
+- The reply's `result.host` is `tmux` or `hc`: an unfinished start's recorded host, else `AGENT_RUNTIME_HOST`.
+- A named or recorded tmux server does not change the answer.
+- The read opens and writes nothing. It refuses with the start's own key, such as `setting-invalid` or `tmux-server-unnamed`.
+- Fleet's host preparation ([FLT-1891](https://linear.app/vanillagreen/issue/FLT-1891)) runs the read before a controller start.
+- The read serves the move from tmux to Herdr. It is removed with tmux support.
 
 ## Licence
 

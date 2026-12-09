@@ -121,6 +121,7 @@ pub fn build_launch(
         model: spec.model.map(str::to_owned),
         effort: spec.effort.map(str::to_owned),
         agent: spec.agent.map(str::to_owned),
+        repo: None,
         permission,
         question_tool: spec.question_tool,
         compaction: spec.compaction,

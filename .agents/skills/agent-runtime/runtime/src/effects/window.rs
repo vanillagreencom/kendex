@@ -515,6 +515,7 @@ impl Operation<'_> {
         &mut self,
         opening: &Opening,
         command: &LaunchCommand,
+        repo: Option<&str>,
     ) -> Result<std::result::Result<OpenedPane, OpenRefusal>> {
         let TerminalHost::Herdr { herdr } = &opening.host else {
             return Ok(Err(OpenRefusal::Refused(crate::Error::refused(
@@ -554,7 +555,7 @@ impl Operation<'_> {
                 },
             })
         };
-        let result = core.run_controller_guarded(&command.cwd, &argv, &asked.token, || {
+        let result = core.run_controller_guarded(&command.cwd, &argv, &asked.token, repo, || {
             self.write()?;
             receipt.arm()?;
             let role = self.principal_role();

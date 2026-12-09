@@ -73,6 +73,9 @@ mod herdr {
     pub const TERMINAL_VAR: &str = "AGENT_RUNTIME_TERMINAL";
     const LAUNCH_LABEL: &str = "kendex.launch";
     const ATTEMPT_LABEL: &str = "kendex.attempt";
+    /// The launch's `OWNER/REPO`, as its request names it, so a tool finds
+    /// one repository's terminals by label alone.
+    const REPO_LABEL: &str = "kendex.repo";
     const ADOPTED_VALUE: &str = "1";
     pub(crate) const RECEIPT_ARG0: &str = "kendex-launch-receipt";
     pub(crate) const SOCKET_REFUSAL_EXIT: i32 = 125;
@@ -272,9 +275,10 @@ mod herdr {
             &self,
             cwd: &Path,
             argv: &[String],
+            repo: Option<&str>,
             reserve: impl FnOnce() -> Result<()>,
         ) -> Result<TerminalRef> {
-            self.run_guarded_on(cwd, argv, None, reserve)
+            self.run_guarded_on(cwd, argv, None, repo, reserve)
         }
 
         pub(crate) fn run_controller_guarded(
@@ -282,9 +286,10 @@ mod herdr {
             cwd: &Path,
             argv: &[String],
             attempt: &str,
+            repo: Option<&str>,
             reserve: impl FnOnce() -> Result<()>,
         ) -> Result<TerminalRef> {
-            self.run_guarded_on(cwd, argv, Some(attempt), reserve)
+            self.run_guarded_on(cwd, argv, Some(attempt), repo, reserve)
         }
 
         fn run_guarded_on(
@@ -292,6 +297,7 @@ mod herdr {
             cwd: &Path,
             argv: &[String],
             attempt: Option<&str>,
+            repo: Option<&str>,
             reserve: impl FnOnce() -> Result<()>,
         ) -> Result<TerminalRef> {
             with_connection(Some(self), |rpc, core| {
@@ -301,6 +307,9 @@ mod herdr {
                 let mut labels = BTreeMap::from([(LAUNCH_LABEL, ADOPTED_VALUE)]);
                 if let Some(attempt) = attempt {
                     labels.insert(ATTEMPT_LABEL, attempt);
+                }
+                if let Some(repo) = repo {
+                    labels.insert(REPO_LABEL, repo);
                 }
                 reserve()?;
                 let detail: Detail = rpc.call(

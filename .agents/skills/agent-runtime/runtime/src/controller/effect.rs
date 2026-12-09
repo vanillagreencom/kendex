@@ -1263,7 +1263,13 @@ fn succeed(
     let launch_host = match mode {
         Mode::Transfer if intent.transfer_core().is_some() => LaunchHost::Herdr,
         Mode::Transfer => LaunchHost::Tmux,
-        Mode::Start => match run.settings.engine.launch_host.get() {
+        // The start's own intent stands open with no host recorded, so the
+        // one answer `controller host` read is the setting's.
+        Mode::Start => match crate::effects::fleet_view(run.engine.path)
+            .and_then(|view| view.controller_reach())
+            .and_then(|reach| {
+                reach.launch_host(EffectOp::StartController, &run.settings.engine.launch_host)
+            }) {
             Ok(host) => host,
             Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
         },
@@ -1459,12 +1465,14 @@ fn succeed(
                     .opened(pane.id.clone());
                 (Runner::Tmux(pane), opening.opened(host, None))
             }),
-        None => operation.open_herdr(&opening, &command)?.map(|opened| {
-            let crate::intent::TerminalHost::Herdr { herdr } = &opened.host else {
-                unreachable!("the guarded opener returns a Herdr terminal");
-            };
-            (Runner::Herdr(herdr.clone()), opened)
-        }),
+        None => operation
+            .open_herdr(&opening, &command, pending.repo())?
+            .map(|opened| {
+                let crate::intent::TerminalHost::Herdr { herdr } = &opened.host else {
+                    unreachable!("the guarded opener returns a Herdr terminal");
+                };
+                (Runner::Herdr(herdr.clone()), opened)
+            }),
     };
     let (pane, mut opened) = match opened {
         Ok(opened) => opened,

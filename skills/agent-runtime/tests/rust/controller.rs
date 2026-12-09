@@ -2088,3 +2088,181 @@ fn a_stop_answers_the_one_action_jarvis_takes_with_its_successor_or_reset() {
     let (key, fields) = refusal(&world.controller(world.root(), &words, &[]));
     assert_eq!(key, "stop-kind-unjudged", "{fields}");
 }
+
+/// A start-controller intent left open at its opening on `phase`'s host.
+fn unfinished_start(phase: Value) -> String {
+    use agent_runtime::controller::transition::overseer_target;
+    use agent_runtime::intent::EffectOp;
+    let env = agent_runtime::journal::Env::system().unwrap();
+    let mut intent =
+        agent_runtime::journal::new_intent(EffectOp::StartController, &overseer_target(0), &env)
+            .unwrap();
+    intent.phase = Some(serde_json::from_value(phase).unwrap());
+    let mut intent = serde_json::to_value(intent).unwrap();
+    // This process under another start: an owner read gone, whose intent
+    // a reconcile takes.
+    intent["owner"]["start"] = json!("ticks:1");
+    json!({"controller": {}, "intents": [intent]}).to_string()
+}
+
+/// `controller host` answers the host `controller start` opens on, for the
+/// same record, server flag and host setting, and changes nothing. The
+/// world's stand-in tmux logs a call only where the start went to tmux, and
+/// a start that went to Herdr ends at the core, none standing in the world.
+/// An unfinished start's recorded host wins over the setting; a named or
+/// recorded tmux server does not change the answer; where the read refuses,
+/// the start refuses with the same key.
+#[test]
+fn the_host_read_names_the_host_controller_start_opens_on() {
+    let herdr_opening = |_: &World| {
+        unfinished_start(json!({
+            "phase": "herdr",
+            "state": {"phase": "opening", "since_ms": 3, "herdr": {"core": {"id": "saved-core"}}},
+        }))
+    };
+    let tmux_opening = |world: &World| {
+        unfinished_start(json!({
+            "phase": "opening", "since_ms": 3, "server": 1, "server_start": 2,
+            "socket": world.socket(),
+        }))
+    };
+    let empty = |_: &World| "{}".to_owned();
+    let recorded = |_: &World| FLEET.to_owned();
+    type Fleet = fn(&World) -> String;
+    // (row, record, AGENT_RUNTIME_HOST, --socket named, the read's answer or refusal)
+    type Row<'a> = (
+        &'a str,
+        Fleet,
+        Option<&'a str>,
+        bool,
+        Result<&'a str, &'a str>,
+    );
+    let rows: [Row; 10] = [
+        ("unset", empty, None, true, Ok("tmux")),
+        ("tmux", empty, Some("tmux"), true, Ok("tmux")),
+        ("hc", empty, Some("hc"), false, Ok("hc")),
+        ("hc-named-server", empty, Some("hc"), true, Ok("hc")),
+        ("hc-recorded-server", recorded, Some("hc"), false, Ok("hc")),
+        (
+            "unfinished-herdr",
+            herdr_opening,
+            Some("tmux"),
+            true,
+            Ok("hc"),
+        ),
+        (
+            "unfinished-tmux",
+            tmux_opening,
+            Some("hc"),
+            false,
+            Ok("tmux"),
+        ),
+        (
+            "invalid",
+            empty,
+            Some("bogus"),
+            true,
+            Err("setting-invalid"),
+        ),
+        (
+            "tmux-unnamed",
+            empty,
+            Some("tmux"),
+            false,
+            Err("tmux-server-unnamed"),
+        ),
+        (
+            "unset-unnamed",
+            empty,
+            None,
+            false,
+            Err("tmux-server-unnamed"),
+        ),
+    ];
+    for (row, fleet, host, named, expected) in rows {
+        let world = World::new();
+        let record = world.root().join("workflow-state-oversee.json");
+        let text = world.record(&record, &fleet(&world));
+        // A Herdr start meets no core: the selector names one the world
+        // never starts, so no row reaches a core on this machine.
+        let core = world.root().join("hc.sock").display().to_string();
+        let mut pairs = vec![("HC_SOCKET", core.as_str())];
+        pairs.extend(host.map(|h| ("AGENT_RUNTIME_HOST", h)));
+        let socket = world.socket().display().to_string();
+        let server: &[&str] = if named { &["--socket", &socket] } else { &[] };
+
+        let mut read = args(&["host"], &record, None);
+        read.extend(server.iter().map(|w| (*w).to_owned()));
+        let out = world.controller(world.root(), &read, &pairs);
+        let answer = match expected {
+            Ok(_) => {
+                assert_eq!(out.status.code(), Some(0), "{row}: {}", stderr(&out));
+                let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+                Ok(reply["result"]["host"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned())
+            }
+            Err(_) => Err(refusal(&out).0),
+        };
+        assert_eq!(answer.as_deref().map_err(String::as_str), expected, "{row}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), text, "{row}");
+        assert_eq!(world.log("tmux.log"), "", "{row}: the read asks no server");
+
+        std::fs::create_dir_all(world.root().join(".codex")).unwrap();
+        let brief = world.root().join("brief.md");
+        std::fs::write(&brief, "Start here\n").unwrap();
+        let request = write(
+            &world.root().join("request.json"),
+            &json!({
+                "controller": {"harness": "codex", "cwd": world.root(), "handoff": "tmp/handoffs/H.md"},
+                "brief_file": brief,
+                "session": "fleet",
+            }),
+        );
+        let mut start = args(&["start", "--effect-exit"], &record, Some(&request));
+        start.extend(
+            [
+                "--mail-program",
+                &world.mail_program().display().to_string(),
+                "--mail-root",
+                &world.root().join("mail-root").display().to_string(),
+            ]
+            .map(str::to_owned),
+        );
+        start.extend(server.iter().map(|w| (*w).to_owned()));
+        let out = world.controller(world.root(), &start, &pairs);
+        match expected {
+            Ok(host) => {
+                let reply: Value = serde_json::from_slice(&out.stdout)
+                    .unwrap_or_else(|e| panic!("{row}: {e}: {}", stderr(&out)));
+                assert_eq!(started_on(&world, &reply), Some(host), "{row}: {reply}");
+            }
+            Err(key) => {
+                assert_eq!(refusal(&out).0, key, "{row}");
+                assert_eq!(std::fs::read_to_string(&record).unwrap(), text, "{row}");
+            }
+        }
+    }
+}
+
+/// The host a `controller start` run went to, read from what it did, or
+/// `None` where nothing it did names one. tmux: the stand-in tmux was asked,
+/// or the reconcile of a recorded tmux opening read its server. Herdr: the
+/// opening asked for a core, or the reconcile settled a recorded Herdr
+/// opening that asked none.
+fn started_on(world: &World, reply: &Value) -> Option<&'static str> {
+    let settled = &reply["result"]["settled"];
+    let seen = &settled["observation"];
+    let reconciled = &reply["result"]["persisted"]["effect"]["intent"];
+    let herdr_phase = reconciled["phase"]["phase"] == "herdr";
+    if !world.log("tmux.log").is_empty() || seen["cause"] == "server-unreachable" {
+        Some("tmux")
+    } else if seen["fields"]["operation"] == "hc-connect"
+        || (herdr_phase && seen["note"] == "nothing-opened")
+    {
+        Some("hc")
+    } else {
+        None
+    }
+}

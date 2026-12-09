@@ -311,16 +311,23 @@ pub enum LaunchHost {
 }
 
 impl LaunchHost {
+    /// The setting's words, the first its default.
+    const WORDS: [(&'static str, Self); 2] = [("tmux", Self::Tmux), ("hc", Self::Herdr)];
+
     pub fn read(values: &Layered) -> Result<Self> {
         Self::judged(values).get()
     }
 
     fn judged(values: &Layered) -> Judged<Self> {
-        Judged::word(
-            LAUNCH_HOST_KEY,
-            values.get(LAUNCH_HOST_KEY),
-            &[("tmux", Self::Tmux), ("hc", Self::Herdr)],
-        )
+        Judged::word(LAUNCH_HOST_KEY, values.get(LAUNCH_HOST_KEY), &Self::WORDS)
+    }
+
+    /// The setting's word for this host.
+    pub fn word(self) -> &'static str {
+        Self::WORDS
+            .iter()
+            .find_map(|(word, host)| (*host == self).then_some(*word))
+            .expect("every host has its setting word")
     }
 }
 

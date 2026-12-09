@@ -458,6 +458,21 @@ enum ControllerOp {
         #[command(flatten)]
         reach: ReachArgs,
     },
+    /// The host `controller start` opens on for `--record` and `--socket`:
+    /// `{"host": "tmux" | "hc"}`, read with nothing opened or written. An
+    /// unfinished start's recorded host, else `AGENT_RUNTIME_HOST`; a named
+    /// or recorded tmux server does not change it. Refuses as the start
+    /// would: `setting-invalid`, `tmux-server-unnamed`. Read by Fleet's
+    /// host preparation (FLT-1891) before it runs a controller start. For
+    /// the move from tmux to Herdr: removed with tmux support.
+    Host {
+        #[arg(long)]
+        record: PathBuf,
+        /// The tmux server the start would be given; the record's where
+        /// left out.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Ask for a succession on the request file's `{expected, successor,
     /// brief_file, cause, ...}`, run by its detached job.
     Transfer {
@@ -702,8 +717,7 @@ struct ReachArgs {
 impl ReachArgs {
     /// The reach the caller named for the record at `path`, refused before
     /// any intent, job or server: `mailbox-unnamed` naming the missing flag,
-    /// `tmux-server-unnamed` where neither the call nor the record names a
-    /// server.
+    /// else as [`controller_server`] refuses.
     fn named(
         self,
         path: &Path,
@@ -712,36 +726,10 @@ impl ReachArgs {
             &agent_runtime::settings::Judged<agent_runtime::settings::LaunchHost>,
         )>,
     ) -> Result<agent_runtime::effects::Reach> {
-        use agent_runtime::effects::{ControllerReach, fleet_view};
-        use agent_runtime::settings::LaunchHost;
         let missing = |field: &str| Error::refused("mailbox-unnamed", &[("field", field)]);
         let mail_program = self.mail_program.ok_or_else(|| missing("mail_program"))?;
         let mail_root = self.mail_root.ok_or_else(|| missing("mail_root"))?;
-        let reach = match fleet_view(path) {
-            Ok(view) => view.controller_reach()?,
-            Err(Error::RecordMissing { .. }) => ControllerReach::default(),
-            Err(error) => return Err(error),
-        };
-        let socket = match reach
-            .transfer_socket()
-            .map(Path::to_path_buf)
-            .or(self.socket)
-        {
-            Some(socket) => Some(socket),
-            None => {
-                let (host, socket) = match opening {
-                    Some((op, preference)) => (
-                        Some(reach.launch_host(op, preference)?),
-                        reach.request_socket(op),
-                    ),
-                    None => (reach.current_host(), reach.current_socket()),
-                };
-                if socket.is_none() && host != Some(LaunchHost::Herdr) {
-                    return Err(Error::refused("tmux-server-unnamed", &[]));
-                }
-                socket.map(Path::to_path_buf)
-            }
-        };
+        let (socket, _) = controller_server(path, self.socket, opening)?;
         Ok(agent_runtime::effects::Reach {
             mail_program,
             mail_root,
@@ -749,6 +737,47 @@ impl ReachArgs {
             socket,
         })
     }
+}
+
+/// The tmux server a controller verb on the record at `path` reaches, and
+/// for an `opening` the host it opens on: `controller start` and
+/// `controller host` take both from here. The host is
+/// `ControllerReach::launch_host`'s, whatever server is named or recorded;
+/// an invalid host setting refuses with the setting's own key.
+/// `tmux-server-unnamed` where neither the call nor the record names a
+/// server and the verb does not reach Herdr.
+fn controller_server(
+    path: &Path,
+    socket: Option<PathBuf>,
+    opening: Option<(
+        agent_runtime::intent::EffectOp,
+        &agent_runtime::settings::Judged<agent_runtime::settings::LaunchHost>,
+    )>,
+) -> Result<(Option<PathBuf>, Option<agent_runtime::settings::LaunchHost>)> {
+    use agent_runtime::effects::{ControllerReach, fleet_view};
+    use agent_runtime::settings::LaunchHost;
+    let reach = match fleet_view(path) {
+        Ok(view) => view.controller_reach()?,
+        Err(Error::RecordMissing { .. }) => ControllerReach::default(),
+        Err(error) => return Err(error),
+    };
+    let opens = opening
+        .map(|(op, preference)| reach.launch_host(op, preference))
+        .transpose()?;
+    let socket = match reach.transfer_socket().map(Path::to_path_buf).or(socket) {
+        Some(socket) => Some(socket),
+        None => {
+            let (host, socket) = match opening {
+                Some((op, _)) => (opens, reach.request_socket(op)),
+                None => (reach.current_host(), reach.current_socket()),
+            };
+            if socket.is_none() && host != Some(LaunchHost::Herdr) {
+                return Err(Error::refused("tmux-server-unnamed", &[]));
+            }
+            socket.map(Path::to_path_buf)
+        }
+    };
+    Ok((socket, opens))
 }
 
 /// A stop's kind word as `stop::Kind` serializes it.
@@ -2020,7 +2049,8 @@ fn start_herdr(
         pane: PendingTarget::HerdrOpening(HerdrOpening { core: core.clone() }),
         fields,
     };
-    let run = core.run_guarded(&pending.fields.intent.cwd, &argv, || {
+    let intent = &pending.fields.intent;
+    let run = core.run_guarded(&intent.cwd, &argv, intent.repo.as_deref(), || {
         receipt.arm()?;
         revision = Some(record::write(
             path,
@@ -2992,6 +3022,7 @@ fn copilot_context_words(home: PathBuf, model: String) -> Result<Value> {
         model: Some(model),
         effort: None,
         agent: None,
+        repo: None,
         permission: launch::Permission::Native,
         question_tool: launch::QuestionTool::Off,
         compaction: launch::Compaction::Native,
@@ -4075,6 +4106,18 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             let env = Env::system()?;
             let run = hand_over_run(&record, reach, &loaded, &effect_settings, &env);
             hand_over(&run, &r, effect_exit)
+        }
+        ControllerOp::Host { record, socket } => {
+            let (_, host) = controller_server(
+                &record,
+                socket,
+                Some((
+                    agent_runtime::intent::EffectOp::StartController,
+                    &loaded.engine.launch_host,
+                )),
+            )?;
+            let host = host.expect("an opening names its host");
+            Ok(serde_json::json!({"host": host.word()}))
         }
         ControllerOp::Transfer {
             record,

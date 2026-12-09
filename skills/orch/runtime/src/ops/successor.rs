@@ -62,20 +62,36 @@ pub fn brief(harness: Harness, handoff: &str) -> String {
 /// request's intent stands, so a refusal writes nothing. The hand-over holds
 /// no default of its own and refuses `brief-missing`; these are the
 /// overseer's. A harness outside the four is refused by its name first,
-/// since no brief is spelled for it.
+/// since no brief is spelled for it. A pending that names no repository
+/// takes the item repository: a start's own watch words' first `--repo`
+/// ([`words_repo`]), else the watch's flags record ([`watch_repo`]):
+/// `oversee-watch.flags` beside the fleet state, which stays after the
+/// watch stops.
 pub fn overseer_defaults(
     request: &mut crate::ops::Request,
     path: &Path,
 ) -> Result<Option<HeldBrief>> {
-    let (pending, brief_file) = match request {
-        crate::ops::Request::RequestTransfer(r) => (&mut r.successor, &mut r.brief_file),
-        crate::ops::Request::StartController(r) => (&mut r.controller, &mut r.brief_file),
+    let (pending, brief_file, watch) = match request {
+        crate::ops::Request::RequestTransfer(r) => (&mut r.successor, &mut r.brief_file, None),
+        crate::ops::Request::StartController(r) => {
+            (&mut r.controller, &mut r.brief_file, r.watch.as_deref())
+        }
         _ => return Ok(None),
     };
     let handoff = pending
         .handoff
         .get_or_insert_with(|| HANDOFF.to_owned())
         .clone();
+    if pending.repo().is_none()
+        && let Some(repo) = match watch.and_then(words_repo) {
+            Some(repo) => Some(repo),
+            None => watch_repo(path)?,
+        }
+    {
+        pending
+            .extra
+            .insert(agent_runtime::controller::REPO_KEY.to_owned(), repo.into());
+    }
     if brief_file.is_some() {
         return Ok(None);
     }
@@ -93,6 +109,131 @@ pub fn overseer_defaults(
         ));
     *brief_file = Some(file.clone());
     Ok(Some(HeldBrief { file, text }))
+}
+
+/// The item repository a start's watch words name: the value after their
+/// first `--repo`, the pair oversee.md writes the item repository in. It
+/// wins over the record, which a fleet's first start has none of, or an
+/// earlier watch on another repository left.
+fn words_repo(words: &[String]) -> Option<String> {
+    let at = words.iter().position(|word| word == "--repo")?;
+    words.get(at + 1).cloned()
+}
+
+/// The item repository the fleet's watch was started for: the first of the
+/// repositories its flags record beside the fleet state names (oversee.md
+/// § 4). None before a watch recorded any. A record that cannot be read
+/// refuses, never reads as none.
+fn watch_repo(path: &Path) -> Result<Option<String>> {
+    use crate::watch::claim;
+    let flags = claim::read_flags(&claim::Paths::of(path)?)?;
+    Ok(flags.and_then(|flags| flags.repos.into_iter().next()))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the rows plant the watch's flags record the defaults read"
+)]
+mod defaults_tests {
+    use super::*;
+    use crate::watch::claim::{FLAGS_FILE, StartFlags};
+
+    #[test]
+    fn a_controller_takes_the_watchs_item_repository_unless_its_request_names_one() {
+        // (row, the recorded watch's repositories, the start's watch words'
+        // `--repo` values, the request's repo, the repo after)
+        type Row<'a> = (
+            &'a str,
+            Option<&'a [&'a str]>,
+            Option<&'a [&'a str]>,
+            Option<&'a str>,
+            Option<&'a str>,
+        );
+        let rows: [Row; 5] = [
+            (
+                "flags",
+                Some(&["owner/item", "owner/other"]),
+                None,
+                None,
+                Some("owner/item"),
+            ),
+            (
+                "named",
+                Some(&["owner/item"]),
+                Some(&["owner/words"]),
+                Some("owner/named"),
+                Some("owner/named"),
+            ),
+            ("no-flags", None, None, None, None),
+            (
+                "words-no-flags",
+                None,
+                Some(&["owner/item", "owner/other"]),
+                None,
+                Some("owner/item"),
+            ),
+            (
+                "words-over-stale-flags",
+                Some(&["owner/earlier"]),
+                Some(&["owner/item"]),
+                None,
+                Some("owner/item"),
+            ),
+        ];
+        for (row, repos, words, named, expected) in rows {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(agent_runtime::record::FLEET_FILE_NAME);
+            if let Some(repos) = repos {
+                let flags = StartFlags {
+                    interval: 60,
+                    max_loops: 0,
+                    since: None,
+                    repos: repos.iter().map(|repo| (*repo).to_owned()).collect(),
+                };
+                std::fs::write(
+                    dir.path().join(FLAGS_FILE),
+                    serde_json::to_vec(&flags).unwrap(),
+                )
+                .unwrap();
+            }
+            // The watch words that
+            // ../../../workflows/oversee.md § Controller start and adoption
+            // writes: the program, `watch run --file`, the cadence, `--since`
+            // and one `--repo` pair per repository.
+            let words = words.map(|repos| {
+                let mut words: Vec<String> = [
+                    "/abs/orch-runtime",
+                    "watch",
+                    "run",
+                    "--file",
+                    "/abs/state.json",
+                    "--interval",
+                    "240",
+                    "--since",
+                    "2026-01-01T00:00:00Z",
+                ]
+                .map(str::to_owned)
+                .to_vec();
+                for repo in repos {
+                    words.extend(["--repo".to_owned(), (*repo).to_owned()]);
+                }
+                words
+            });
+            let mut request = crate::ops::Request::StartController(Box::new(
+                serde_json::from_value(json!({
+                    "controller": {"harness": "claude", "repo": named},
+                    "watch": words,
+                }))
+                .unwrap(),
+            ));
+            overseer_defaults(&mut request, &path).unwrap();
+            let crate::ops::Request::StartController(start) = request else {
+                unreachable!("the defaults keep the request's operation");
+            };
+            assert_eq!(start.controller.repo(), expected, "{row}");
+        }
+    }
 }
 
 /// The takeover brief [`overseer_defaults`] named, to write once the
