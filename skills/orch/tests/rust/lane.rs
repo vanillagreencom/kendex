@@ -5969,6 +5969,7 @@ fn a_full_close_replays_supersession_on_the_moved_issue() {
                     "description": "**Supersedes**:\n- KEN-2 (at-completion): Replaced scope"
                 }]}
             }},
+            "graphql BoxItem": {"body": {"issue": {"description": "", "state": {"name": "Done", "type": "completed"}}}},
             "issues complete": {"body": {"success": true, "identifier": "KEN-4", "state": "Done"}}
         })
         .to_string(),
@@ -9529,10 +9530,11 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
     }
 }
 
-/// A merged item its lane left with branch-provable boxes open, its
-/// sandbox gone or its lane ended over a Done item, has the boxes the
-/// merged pull request's `## Done-when evidence` section proves ticked by
-/// the close, through the linear package's own `issues complete`, each
+/// A merged item its lane left with branch-provable boxes open, in
+/// Verifying or Done, its sandbox gone or its harness exited, has the boxes
+/// the merged pull request's `## Done-when evidence` section proves ticked
+/// by the close, `close-lane` or a direct `close-owned-resources`, through
+/// the linear package's own `issues complete`, each
 /// Evidence line citing the merge and the close's cause, and the state the
 /// command sets. Missing proof on the recorded cycle refuses the close
 /// before any tracker write. A retry keeps the admitted checklist mode.
@@ -9553,6 +9555,9 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         /// The mailbox read fails and the provider lists no sandbox for
         /// the item: the terminal close's `host-absent` ground.
         absent: bool,
+        /// The provider reads the lane's harness exited.
+        exited: bool,
+        op: &'static str,
     }
     let cases = [
         Case {
@@ -9564,6 +9569,8 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Done",
             comment: None,
             absent: false,
+            exited: false,
+            op: "close-lane",
         },
         Case {
             name: "Done, its sandbox gone from the provider",
@@ -9574,6 +9581,8 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Done",
             comment: None,
             absent: true,
+            exited: false,
+            op: "close-lane",
         },
         Case {
             name: "Done by the integration, the lane ended",
@@ -9584,6 +9593,8 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Done",
             comment: None,
             absent: false,
+            exited: false,
+            op: "close-lane",
         },
         Case {
             name: "one box without evidence",
@@ -9594,6 +9605,8 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Verifying",
             comment: Some(("with evidence: 1", "without evidence: 2")),
             absent: false,
+            exited: false,
+            op: "close-lane",
         },
         Case {
             name: "no evidence section",
@@ -9604,6 +9617,8 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Verifying",
             comment: Some(("with evidence: none", "without evidence: 1,2")),
             absent: false,
+            exited: false,
+            op: "close-lane",
         },
         Case {
             name: "the lane completed it",
@@ -9614,6 +9629,32 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             after: "Verifying",
             comment: None,
             absent: false,
+            exited: false,
+            op: "close-lane",
+        },
+        Case {
+            name: "Verifying, its harness exited, through close-lane",
+            state: "Verifying",
+            ticked: false,
+            body: proved,
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
+            after: "Done",
+            comment: None,
+            absent: false,
+            exited: true,
+            op: "close-lane",
+        },
+        Case {
+            name: "Verifying, its harness exited, through close-owned-resources",
+            state: "Verifying",
+            ticked: false,
+            body: proved,
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
+            after: "Done",
+            comment: None,
+            absent: false,
+            exited: true,
+            op: "close-owned-resources",
         },
     ];
     for case in cases {
@@ -9625,8 +9666,11 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             }
             fleet.answer("LIST", "lane.example:/srv/other/ken-9\tbusy");
         }
+        if case.exited {
+            fleet.answer("HARNESS_STATE", "exited");
+        }
         let before = fleet.issue()["description"].clone();
-        let mut request = json!({"op": "close-lane", "item": "KEN-1"});
+        let mut request = json!({"op": case.op, "item": "KEN-1"});
         let open = case.comment.is_some();
         if open {
             let answer = fleet.close(request.clone());
@@ -9665,7 +9709,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         }
         let answer = fleet.close(request);
         let result = &answer["result"];
-        assert_eq!(result["word"], "closed", "{name}: {answer}");
+        assert_eq!(answer["ok"], true, "{name}: {answer}");
         let notes: Vec<&str> = result["notes"]
             .as_array()
             .unwrap()

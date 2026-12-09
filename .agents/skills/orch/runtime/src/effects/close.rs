@@ -500,16 +500,7 @@ pub fn close_lane(
     crate::ops::lane::refuse_other_close(path, &intents, &r.item, asked)?;
     let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
     let host = hosted::host_of(&lane).to_owned();
-    let caps = if host == "local" {
-        Capabilities::local()
-    } else {
-        hosted::capabilities(&scripts, &host).map_err(|cause| {
-            refused(
-                "host-capabilities-unread",
-                &[("item", &r.item), ("host", &host), ("cause", &cause)],
-            )
-        })?
-    };
+    let caps = capabilities(&scripts, &host, &r.item)?;
     let open = intents
         .iter()
         .find(|i| i.open() && i.op == agent_runtime::intent::EffectOp::CloseResources)
@@ -555,6 +546,7 @@ pub fn close_lane(
         admitted_intent: RefCell::new(None),
         delivery_proof: RefCell::new(None),
         legacy_recovery: RefCell::new(None),
+        admits: true,
     };
     if let Some((intent, members)) = open
         && (members.close_attempt.is_some()
@@ -641,12 +633,7 @@ pub fn close_lane(
             || r.landing.is_some()
             || cycle_owed && close.landing_delivery().is_some()
         {
-            close.landing(
-                &ground,
-                host_absent,
-                lane.status == LaneStatus::Running,
-                Some(&members),
-            )?
+            close.landing(&ground, host_absent, Some(&members))?
         } else {
             Landing::default()
         };
@@ -691,6 +678,122 @@ pub fn close_lane(
     }
 }
 
+/// The host kind's capability line, read before a close.
+fn capabilities(scripts: &Path, host: &str, item: &str) -> Result<Capabilities> {
+    if host == "local" {
+        return Ok(Capabilities::local());
+    }
+    hosted::capabilities(scripts, host).map_err(|cause| {
+        refused(
+            "host-capabilities-unread",
+            &[("item", item), ("host", host), ("cause", &cause)],
+        )
+    })
+}
+
+/// A direct `close-owned-resources` request on a ground that ends the lane
+/// takes the landing `close-lane` takes, before its own transition: the
+/// boxes the lane's merged pull request proves are completed, or the
+/// request refuses with no transition made. The answer is the landing's
+/// notes. A direct request names no delivery, so a lane whose record holds
+/// no merge of this phase has no landing to take; a repeat that finds the
+/// close's intent open reconciles that close, whose first request took it.
+pub fn owned_landing(
+    path: &Path,
+    r: &CloseOwnedResources,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+) -> Result<Vec<String>> {
+    // Two stated grounds are the transition's to refuse.
+    if r.no_landing.is_some() || r.terminal.is_some() && r.ended.is_some() {
+        return Ok(Vec::new());
+    }
+    let LaneSnapshot {
+        lane,
+        socket,
+        intents,
+        phase,
+        ..
+    } = read_lane(path, &r.item, None)?;
+    if lane.status == LaneStatus::Done
+        || intents
+            .iter()
+            .any(|i| i.open() && i.op == agent_runtime::intent::EffectOp::CloseResources)
+        || ops::cycle::current_cycle(&lane, phase).is_none()
+    {
+        return Ok(Vec::new());
+    }
+    let asked = CloseLane {
+        item: r.item.clone(),
+        mode: CloseMode::Close,
+        identity: r.identity.clone().unwrap_or_default(),
+        delivery: None,
+        recover_close_out: false,
+        require_merge: false,
+        landing: r
+            .disposed
+            .clone()
+            .map(|disposed| ops::lane::Landing { disposed }),
+    };
+    let who = Identity::of(&lane, &asked.identity)?;
+    let scripts = crate::watch::overseer::scripts_dir(&settings.roots.project);
+    let host = hosted::host_of(&lane).to_owned();
+    let caps = capabilities(&scripts, &host, &r.item)?;
+    let read = CloseRead::new(
+        settings,
+        &lane,
+        who.may_have_linear_primary(&r.item),
+        &asked.mode,
+    );
+    let close = Close {
+        path,
+        r: &asked,
+        settings,
+        env,
+        locking,
+        clock,
+        scripts: &scripts,
+        host: &host,
+        caps,
+        who,
+        prechecked: None,
+        read,
+        lane: &lane,
+        socket,
+        journal_root: None,
+        mail_guard: Cell::new(false),
+        close_reads: RefCell::new(CloseReads::preflight(&lane, caps)),
+        delivery_cycle: OnceCell::new(),
+        close_attempt: RefCell::new(None),
+        legacy_exit: false,
+        retry_close: None,
+        phase,
+        admitted_intent: RefCell::new(None),
+        delivery_proof: RefCell::new(None),
+        legacy_recovery: RefCell::new(None),
+        admits: false,
+    };
+    // A stated `ended` ground ends the lane as an exited one does: the
+    // landing reads no source from it.
+    let ground = r.terminal.clone().map_or(Ground::Exited, Ground::Terminal);
+    let mut landing = close.landing(&ground, false, None)?;
+    // The request already names its boxes disposal, and no confirmation
+    // of this close returns here to post the comment it owes.
+    if let Some(comment) = landing.comment.take() {
+        landing.notes.push(post_gap(settings, &comment));
+    }
+    Ok(landing.notes)
+}
+
+/// Post the comment naming the boxes a close left open, answered by the
+/// note that reports it.
+fn post_gap(settings: &Settings, comment: &state::BoxGapComment) -> String {
+    let posted = boxes::post(settings, &comment.item, &comment.body);
+    format!("boxes-comment={posted}")
+}
+
 /// One close in progress.
 struct Close<'a> {
     path: &'a Path,
@@ -721,6 +824,10 @@ struct Close<'a> {
     admitted_intent: RefCell<Option<String>>,
     delivery_proof: RefCell<Option<state::DeliveryProof>>,
     legacy_recovery: RefCell<Option<state::CloseAttempt>>,
+    /// The close persists its intent before the checklist write; a direct
+    /// `close-owned-resources` request makes its own transition after its
+    /// landing ([`owned_landing`]).
+    admits: bool,
 }
 
 /// What the wall's account reading said: the `account=` word of a
@@ -822,56 +929,6 @@ struct BoxCompletion<'a> {
     item: Option<&'a str>,
     delivery: Option<state::BoxDelivery>,
     result: boxes::Completion,
-}
-
-/// The close repairs branch evidence for a completed item or a lane ended
-/// on its merge. A named PR also supplies the source for other ended lanes.
-/// Only the running route can fall back to a recorded cycle.
-/// Only an observed absent sandbox establishes the sandbox-gone cause.
-fn boxes_cause(
-    ground: &Ground,
-    named_pr: bool,
-    legacy_running: bool,
-    host_absent: bool,
-) -> Option<(boxes::Cause, bool)> {
-    if !(named_pr || legacy_running) {
-        return None;
-    }
-    let done = match ground {
-        Ground::Terminal(Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => true,
-        Ground::Held(state::CloseGround::Terminal {
-            verdict: state::TerminalVerdict::Completed,
-            ..
-        }) => true,
-        Ground::Ended("merged" | "worktree-removed") => false,
-        Ground::Held(state::CloseGround::Ended { source })
-            if source == "merged" || source == "worktree-removed" =>
-        {
-            false
-        }
-        Ground::Exited
-        | Ground::Ended(_)
-        | Ground::Held(state::CloseGround::Exited | state::CloseGround::Ended { .. })
-            if named_pr =>
-        {
-            false
-        }
-        Ground::Terminal(_)
-        | Ground::Exited
-        | Ground::Ended(_)
-        | Ground::Keep(_)
-        | Ground::Held(_)
-        | Ground::DoneCleanup(..) => return None,
-    };
-    let cause = if host_absent {
-        boxes::Cause::SandboxGone
-    } else {
-        boxes::Cause::LaneEnded
-    };
-    Some((cause, done))
 }
 
 impl Close<'_> {
@@ -1216,7 +1273,7 @@ impl Close<'_> {
         } else {
             ground
         };
-        let landing = self.landing(&ground, host_absent, true, None)?;
+        let landing = self.landing(&ground, host_absent, None)?;
         let mut closed = self.persist(ground, landing)?;
         closed.notes.splice(0..0, notes);
         Ok(closed)
@@ -1224,16 +1281,16 @@ impl Close<'_> {
 
     /// The close on `ground` with the landing its delivery names recorded.
     fn close_on(&self, ground: Ground, host_absent: bool) -> Result<Closed> {
-        let landing = self.landing(&ground, host_absent, false, None)?;
+        let landing = self.landing(&ground, host_absent, None)?;
         self.persist(ground, landing)
     }
 
     /// The landing the close records, read before it acts: the merge cycle
-    /// the request's delivery names, and on a ground that completes a
-    /// merged item's boxes (`boxes`), their completion. Both are read here
-    /// because the close is the last reader of their inputs: the record's
-    /// confirm deletes the pull request it parked and the item's files leave
-    /// with it, and a done record answers a later close at once. So a cycle
+    /// the request's delivery names, and the completion of the boxes its
+    /// merged pull request proves. Both are read here because the close is
+    /// the last reader of their inputs: the record's confirm deletes the
+    /// pull request it parked and the item's files leave with it, and a done
+    /// record answers a later close at once. So a cycle
     /// the recorder refuses, or a completion that failed, holds the close
     /// unless the request's disposal gives that part up. Missing evidence
     /// from a named delivery is reported with the close.
@@ -1241,7 +1298,6 @@ impl Close<'_> {
         &self,
         ground: &Ground,
         host_absent: bool,
-        legacy_running: bool,
         held: Option<&state::LaneMembers>,
     ) -> Result<Landing> {
         let disposal = self
@@ -1304,25 +1360,16 @@ impl Close<'_> {
             ),
             None => recorded_pr.is_none() && completed,
         };
-        let implicit_pr = mode == Some(false)
-            && (recorded_for_boxes
-                || held_for_boxes
-                || recorded_pr.is_some() && self.delivery_proof.borrow().is_none())
-            && (completed || matches!(ground, Ground::Ended("merged")));
-        let approved_close = if self.who.tracker == "linear" && (direct_or_no_pr || implicit_pr) {
+        if self.who.tracker == "linear" && direct_or_no_pr {
             let item = self.item();
             let unread =
                 |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            let approval = boxes::approved_checklist(self.settings, item).map_err(unread)?;
-            if direct_or_no_pr && let Some(scope) = &approval {
+            if let Some(scope) = boxes::approved_checklist(self.settings, item).map_err(unread)? {
                 scope
                     .require_complete(self.settings, item)
                     .map_err(unread)?;
             }
-            approval.is_some()
-        } else {
-            false
-        };
+        }
         let (mut record, mut open) = (false, false);
         if !(held.is_none() && !named && recorded_for_boxes)
             && held.is_none_or(|held| {
@@ -1366,16 +1413,35 @@ impl Close<'_> {
             }
             proof.at = proof.at.or(stamp);
         }
-        let named_pr = named && matches!(delivery, Some(ops::Delivery::Pr { .. }));
-        let box_work = boxes_cause(
+        // The boxes are owed on the merge's proof, never on the ground the
+        // close takes: a delivery named on the close, the merge this phase's
+        // record holds, or the delivery an earlier attempt of this close
+        // checked. A kept sandbox ends no lane, and a canceled item is owed
+        // no completion.
+        let merge_proved = match &delivery {
+            Some(_) => named || recorded_for_boxes || held_for_boxes,
+            None => recorded_pr.is_some(),
+        };
+        let canceled = matches!(
             checklist_ground,
-            named_pr,
-            legacy_running || approved_close || held_for_boxes,
-            host_absent,
-        )
-        .filter(|_| {
-            named || recorded_for_boxes || held_for_boxes || self.delivery_proof.borrow().is_none()
-        });
+            Ground::Terminal(Terminal {
+                verdict: state::TerminalVerdict::Canceled,
+                ..
+            }) | Ground::Held(state::CloseGround::Terminal {
+                verdict: state::TerminalVerdict::Canceled,
+                ..
+            })
+        );
+        let ends_lane = !matches!(
+            ground,
+            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
+        );
+        let cause = if host_absent {
+            boxes::Cause::SandboxGone
+        } else {
+            boxes::Cause::LaneEnded
+        };
+        let box_work = (merge_proved && ends_lane && !canceled).then_some((cause, completed));
         if self.who.tracker == "linear"
             && mode.is_none()
             && matches!(delivery, Some(ops::Delivery::Pr { .. }))
@@ -1387,7 +1453,7 @@ impl Close<'_> {
             ));
         }
         let box_work = box_work.filter(|_| mode.is_some());
-        if delivery.is_some() || box_work.is_some() && recorded_pr.is_some() {
+        if self.admits && (delivery.is_some() || box_work.is_some() && recorded_pr.is_some()) {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
         let mut refresh_primary = false;
@@ -2570,8 +2636,7 @@ impl Close<'_> {
             closed.notes.push(format!("base-follow {refused}"));
         }
         if let Some(comment) = comment {
-            let posted = boxes::post(self.settings, &comment.item, &comment.body);
-            closed.notes.push(format!("boxes-comment={posted}"));
+            closed.notes.push(post_gap(self.settings, &comment));
         }
         closed.effect = effected;
         Ok(closed)
