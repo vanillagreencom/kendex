@@ -1072,6 +1072,7 @@ class WorkerSeat:
     def __init__(self, args, provider):
         self.path = args.seat_dir
         self.harness = args.seat_harness
+        self.access_only = self.harness == "claude"
         self.uid = args.uid
         self.identity = None
         # The sign-in file's name and SHA-256 as the first launch copied it in.
@@ -1297,31 +1298,37 @@ class Assignment:
         os.fsync(self.root_fd)
 
     def copy_sign_in(self, source, target):
-        """agent-runtime owns each harness's sign-in file and copies it alone."""
+        """agent-runtime owns each harness's native sign-in file."""
         failure = "worker-seat-unconfirmed"
-        answer = run(self.runtime, ["process", "worker-seat", "--harness", self.seat.harness,
-                                    "--from", source, "--to", target], self.root, self.root_fd, failure)
+        argv = ["process", "worker-seat", "--harness", self.seat.harness, "--from", source, "--to", target]
+        if self.seat.access_only:
+            argv.append("--access-only")
+        answer = run(self.runtime, argv, self.root, self.root_fd, failure)
         reply = runtime_reply(answer.stdout)
+        if self.seat.access_only and answer.returncode == 2 and not reply:
+            raise Refusal(failure, "runtime-usage")
         if answer.returncode or reply.get("ok") is not True:
             raise runtime_refusal(reply, failure)
 
     def seat_mount(self):
-        """The assignment's config directory as a view mount. The first launch
-        stages it with the enrolled seat's sign-in file alone; later launches
-        reuse it, so native refresh carries between them."""
+        if self.seat.access_only and self.seat.sign_in is not None:
+            # Older assignments may already hold a full sign-in. Close must
+            # discard that view before another launch can use the seat.
+            raise Refusal("worker-seat-untrusted", "seat-view-legacy")
         if metadata(self.seat_view) is None:
             self.seat.check()
             stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
             try:
                 self.copy_sign_in(self.seat.path, stage)
-                staged = os.listdir(stage)
-                if len(staged) != 1:
-                    raise Refusal("worker-seat-unconfirmed")
-                # Close compares the enrolled file with this record, so the
-                # record lands before the directory any close would find.
-                self.seat.sign_in = {"name": staged[0],
-                                     "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
-                self.write_phase(self.current_phase)
+                if not self.seat.access_only:
+                    staged = os.listdir(stage)
+                    if len(staged) != 1:
+                        raise Refusal("worker-seat-unconfirmed")
+                    # Close compares the enrolled file with this record, so the
+                    # record lands before the directory any close would find.
+                    self.seat.sign_in = {"name": staged[0],
+                                         "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
+                    self.write_phase(self.current_phase)
                 os.rename(stage, self.seat_view)
                 os.fsync(self.root_fd)
             finally:
@@ -1330,13 +1337,15 @@ class Assignment:
         entry = metadata(self.seat_view)
         if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
             raise Refusal("worker-seat-untrusted", "seat-view")
-        return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino), writable=True)
+        return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino),
+                          writable=not self.seat.access_only)
 
     def return_seat(self):
-        """After confirmed stop, carry only the checked sign-in file back to
-        the enrolled seat, and answer close's `seat` reply field."""
         if self.seat is None or metadata(self.seat_view) is None:
             return None
+        if self.seat.access_only:
+            self.discard_tree(self.seat_view)
+            return {"returned": False, "cause": "write-back-disabled"}
         cause = None
         try:
             self.seat.check()

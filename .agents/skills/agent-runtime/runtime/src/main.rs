@@ -1432,9 +1432,8 @@ enum ProcessOp {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
-    /// Copy HARNESS's native sign-in file, and no other file, from the
-    /// config directory FROM into TO: lane-host-worker's enrolled seat into
-    /// an assignment's own directory at launch, and back at close. Refuses
+    /// Stage HARNESS's native sign-in file, and no other file, from the
+    /// config directory FROM into TO for lane-host-worker. Refuses
     /// `worker-seat-untrusted` with `seat-directory`, `sign-in-missing` or
     /// `sign-in-untrusted`.
     #[command(hide = true)]
@@ -1445,6 +1444,9 @@ enum ProcessOp {
         from: PathBuf,
         #[arg(long)]
         to: PathBuf,
+        /// Stage only Claude's access fields in a read-only file.
+        #[arg(long)]
+        access_only: bool,
     },
     /// The recorded group: `live` with the leader and its member count,
     /// `gone` (no record included) or `unreadable`; with `--member PID`,
@@ -1589,6 +1591,34 @@ fn lead_worker(
 /// The most a native sign-in file holds; a larger file is not one.
 const SIGN_IN_LIMIT: u64 = 1024 * 1024;
 
+fn claude_access_sign_in(data: &[u8]) -> Option<Vec<u8>> {
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SignIn {
+        claude_ai_oauth: Access,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Access {
+        access_token: String,
+        expires_at: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scopes: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        subscription_type: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rate_limit_tier: Option<String>,
+    }
+
+    let sign_in: SignIn = serde_json::from_slice(data).ok()?;
+    let access = &sign_in.claude_ai_oauth;
+    if access.access_token.is_empty() || access.expires_at == 0 {
+        return None;
+    }
+    serde_json::to_vec(&sign_in).ok()
+}
+
 /// The copy runs as the worker on its own seat and assignment
 /// directories. The assignment's workload can write FROM before a close,
 /// so the source is read only as one private regular file of the caller's,
@@ -1598,10 +1628,13 @@ const SIGN_IN_LIMIT: u64 = 1024 * 1024;
     unsafe_code,
     reason = "read the effective uid both seat directories and the sign-in file must belong to"
 )]
-fn worker_seat(harness: Harness, from: &Path, to: &Path) -> Result<Value> {
+fn worker_seat(harness: Harness, from: &Path, to: &Path, access_only: bool) -> Result<Value> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
+    if access_only && harness != Harness::Claude {
+        return Err(Error::refused("worker-seat-arguments", &[]));
+    }
     let untrusted = |cause| Error::refused("worker-seat-untrusted", &[("cause", cause)]);
     // SAFETY: geteuid takes no arguments, touches no caller memory and
     // cannot fail.
@@ -1641,11 +1674,14 @@ fn worker_seat(harness: Harness, from: &Path, to: &Path) -> Result<Value> {
     if data.len() as u64 > SIGN_IN_LIMIT {
         return Err(untrusted("sign-in-untrusted"));
     }
+    if access_only {
+        data = claude_access_sign_in(&data).ok_or_else(|| untrusted("sign-in-untrusted"))?;
+    }
     let temp = to.join(format!(".sign-in.{}.tmp", std::process::id()));
     let mut staged = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(if access_only { 0o400 } else { 0o600 })
         .custom_flags(libc::O_NOFOLLOW)
         .open(&temp)
         .map_err(|e| Error::io("create-temp", &temp, e))?;
@@ -3726,7 +3762,12 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 ))
             }
             ProcessOp::WorkerGate { gate, command } => Err(gate.exec(&command)),
-            ProcessOp::WorkerSeat { harness, from, to } => worker_seat(harness, &from, &to),
+            ProcessOp::WorkerSeat {
+                harness,
+                from,
+                to,
+                access_only,
+            } => worker_seat(harness, &from, &to, access_only),
             ProcessOp::Group { record, member } => {
                 agent_runtime::group::reading(&record.path()?, member)
             }
@@ -4393,6 +4434,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn claude_access_staging_refuses_missing_access_and_non_metadata_shapes() {
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("seat");
+        let to = dir.path().join("assignment");
+        for path in [&from, &to] {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let filename = accounts::usage::CLAUDE_CREDENTIALS_FILE;
+        for oauth in [
+            json!({"expiresAt": 2_000_000_000_000_u64}),
+            json!({"accessToken": "", "expiresAt": 2_000_000_000_000_u64}),
+            json!({"accessToken": "fixture", "expiresAt": 0}),
+            json!({"accessToken": "fixture", "expiresAt": 2_000_000_000_000_u64,
+                   "scopes": [{"unsupported": "not a scope"}]}),
+        ] {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut sign_in = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(from.join(filename))
+                .unwrap();
+            serde_json::to_writer(&mut sign_in, &json!({"claudeAiOauth": oauth})).unwrap();
+            assert!(matches!(
+                worker_seat(Harness::Claude, &from, &to, true),
+                Err(Error::Refused { key, fields })
+                    if key == "worker-seat-untrusted"
+                        && fields == [("cause".to_owned(), "sign-in-untrusted".to_owned())]
+            ));
+            assert!(!to.join(filename).exists());
+        }
+    }
+
+    #[test]
     fn a_saved_herdr_opening_keeps_its_reach_when_new_launches_switch_to_tmux() {
         use serde_json::json;
 
@@ -4541,7 +4620,7 @@ mod tests {
                 private(&path, 0o600);
             }
             plant(&from, &to);
-            let copied = worker_seat(Harness::Codex, &from, &to);
+            let copied = worker_seat(Harness::Codex, &from, &to, false);
             let target = to.join("auth.json");
             match (copied, refused) {
                 (Ok(_), None) => {
