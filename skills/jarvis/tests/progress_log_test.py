@@ -1076,6 +1076,7 @@ class ProgressLog(ProgressLogCommands):
             ("SESSION label", "- SESSION control session=control\n", None, None, "control"),
             ("standalone SESSION", "- SESSION control\n", None, None, "control"),
         )
+        written = "Checkpoint: checked %s; session %%s; log P-20261018T230501Z..P-20261018T230501Z" % STAMP
         for name, initial, key, action, identity in rows:
             for checkpoint in (identity, "different"):
                 with self.subTest(row=name, checkpoint=checkpoint):
@@ -1084,11 +1085,53 @@ class ProgressLog(ProgressLogCommands):
                     if key is not None:
                         result = self.log(dict(FIELDS, **{"--state-change": "set State " + key + " " + action}))
                         self.assertEqual(result.returncode, 0, result.stderr)
+                        lines = [line for line in self.handoff.read_text().splitlines() if line.startswith("Checkpoint:")]
+                        self.assertEqual(lines, [written % identity])
                     self.assertEqual(self.command(["git", "add", "state/handoff.md"], self.home).returncode, 0)
                     checked = self.command([sys.executable, "-B", self.scripts / "progress-log"], self.home)
-                    self.assertEqual(checked.returncode, 0 if checkpoint == identity else 1, checked.stderr)
+                    # A written entry moves the checkpoint to its session; a hand-written State keeps
+                    # the checkpoint it was given, and the check still refuses a mismatch.
+                    passes = key is not None or checkpoint == identity
+                    self.assertEqual(checked.returncode, 0 if passes else 1, checked.stderr)
                     rules = [line.split("rule=", 1)[1].split()[0] for line in checked.stderr.splitlines()]
-                    self.assertEqual(rules, [] if checkpoint == identity else ["session-checkpoint"])
+                    self.assertEqual(rules, [] if passes else ["session-checkpoint"])
+
+    def test_record_writes_keep_the_checkpoint(self):
+        # Both writers, the State change and the tracker next action, set the line under one write.
+        earlier = "P-20261018T220000Z"
+        record = "P-20261018T230501Z"
+        log = ("- Id and time: %s 2026-10-18T22:00:00Z\n  - Operation: earlier\n  - Observed result and source: seen\n"
+               "  - Decision: kept\n  - State change: none\n" % earlier)
+        held = "Checkpoint: checked 2000-01-01; session control; log P-20000101T000000Z..P-20000101T000001Z\n"
+        moved = "Checkpoint: checked %s; session control; log P-20000101T000000Z..%s\n" % (STAMP, record)
+        added = "Checkpoint: checked %s; log %s..%s\n" % (STAMP, earlier, record)
+        rows = (
+            ("record keeps first id", "- wake=mail: wait\n" + held, False, "- wake=mail: wait\n" + moved),
+            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + held, True,
+             "- wake=mail: wait\n" + moved),
+            ("record adds missing line", "- wake=mail: wait\n", False, "- wake=mail: wait\n" + added),
+            ("next action adds missing line", "- KEN-1: retry\n- wake=mail: wait\n", True, "- wake=mail: wait\n" + added),
+            ("record refuses two lines", held + "- wake=mail: wait\n" + held, False, "checkpoint-ambiguous=State"),
+            ("next action refuses two lines", held + "- KEN-1: retry\n" + held, True, "checkpoint-ambiguous=State"),
+        )
+        for name, state, tracked, expected in rows:
+            with self.subTest(row=name):
+                before = ("# Handoff\n\n## State\n\n" + state + "\n## Sub-agents\n\nnone\n\n"
+                          "## Instructions in force\n\nnone\n\n## Progress log\n\n" + log)
+                self.handoff.write_text(before)
+                self.action_world()
+                result = self.next_action() if tracked else self.log()
+                text = self.handoff.read_text()
+                if expected.startswith("checkpoint-"):
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stderr.split(" fix=", 1)[0], "progress-log: " + expected)
+                    self.assertEqual(text, before)
+                    # Refused before the tracker write it would otherwise leave unrecorded.
+                    self.assertEqual(self.action_calls(), [])
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(text.split("## State\n\n", 1)[1].split("\n## Sub-agents", 1)[0], expected)
+                self.assertEqual([row["id"] for row in records(text)], [earlier, record])
 
     def test_home_structure_control(self):
         mutations = (
@@ -1124,11 +1167,16 @@ class ProgressLog(ProgressLogCommands):
                   "  - Observed result and source: sent, receipt id=1\n  - Decision: answer now\n"
                   "  - State change: none\n")
         unterminated = HANDOFF.replace("\n\n## Notes\n\nlast\n", "")
+        # A State with no Checkpoint line gets one covering the log from its first record.
+        covered = "work: KEN-1\nCheckpoint: checked %s; log P-20261018T220000Z..P-20261018T230501Z\n" % STAMP
         rows = (
             ("appends", HANDOFF, FIELDS,
-             HANDOFF.replace("none\n\n## Notes", "none\n" + record + "\n## Notes")),
-            ("unterminated", unterminated, FIELDS, unterminated + "\n" + record),
-            ("empty section", "## Progress log", FIELDS, "## Progress log\n\n" + record),
+             HANDOFF.replace("none\n\n## Notes", "none\n" + record + "\n## Notes").replace("work: KEN-1\n", covered)),
+            ("unterminated", unterminated, FIELDS, unterminated.replace("work: KEN-1\n", covered) + "\n" + record),
+            ("empty section", "## State\n\n## Progress log", FIELDS,
+             "## State\n\nCheckpoint: checked %s; log P-20261018T230501Z..P-20261018T230501Z\n\n## Progress log\n\n%s"
+             % (STAMP, record)),
+            ("no State", "## Progress log", FIELDS, "section-missing=State"),
             ("empty operation", HANDOFF, dict(FIELDS, **{"--operation": " "}), "field-empty=operation"),
             ("empty decision", HANDOFF, dict(FIELDS, **{"--decision": ""}), "field-empty=decision"),
             ("typed time", HANDOFF, dict(FIELDS, **{"--result": "23:04Z sent"}), "time-typed=observed-result-and-source"),
@@ -1440,7 +1488,9 @@ class ProgressLog(ProgressLogCommands):
                     self.assertEqual(row["Decision"], FIELDS["--decision"])
                     self.assertEqual(row["State change"], FIELDS["--state-change"])
                 before, after = HANDOFF.split("## Progress log", 1)[0], "## Notes\n\nlast\n"
-                self.assertTrue(selected.read_text().startswith(before))
+                kept = "".join(line for line in selected.read_text().splitlines(keepends=True)
+                               if not line.startswith("Checkpoint: "))
+                self.assertTrue(kept.startswith(before))
                 self.assertTrue(selected.read_text().endswith(after))
                 self.assertEqual(self.handoff.read_text(), HANDOFF)
         for text, mode, category in (
