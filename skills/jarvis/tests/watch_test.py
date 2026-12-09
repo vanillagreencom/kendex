@@ -3409,6 +3409,92 @@ with open(sys.argv[1], "ab") as out:
         for offset in range(3):
             watch._poll(Inline(), Future(), now + offset)
 
+    def idle_controller(self, *, drop=False):
+        stub = REPO / "skills/orch/tests/rust/fixtures/stub-turns/copilot"
+        runtime = REPO / "skills/orch/scripts/orch-runtime"
+        socket = self.root / (self.home.name + ".sock")
+        account = self.root / (self.home.name + "-account")
+        session = str(uuid.uuid4())
+        tmux = ["tmux", "-S", socket]
+        self.env.update({f"XDG_{kind.upper()}_HOME": str(self.root / kind)
+                         for kind in ("config", "data", "state", "cache")})
+        self.env.update(ORCH_AGENT_RUNTIME=str(REPO / "skills/agent-runtime/scripts/agent-runtime"),
+                        AGENT_RUNTIME_HARNESS_BINARIES="copilot=" + str(stub),
+                        COPILOT_HOME=str(account), STUB_TURNS_DROP="1" if drop else "")
+        opened = self.command([*tmux, "-f", "/dev/null", "new-session", "-dP",
+                               "-F", "#{pid} #{start_time} #{pane_id} #{pane_pid}",
+                               "-c", self.home, "-x", "160", stub, "--session-id", session])
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.addCleanup(self.command, [*tmux, "kill-server"], self.home)
+        server, started, pane, pid = opened.stdout.split()
+        end = monotonic() + 5
+        while "────────────────────" not in self.command([*tmux, "capture-pane", "-p", "-t", pane]).stdout:
+            self.assertLess(monotonic(), end, "Copilot fixture did not draw its idle composer")
+            time.sleep(0.02)
+        controller = dict(runtime="tmux", generation=1, server=server, server_start=int(started),
+                          server_socket=str(socket), pane=pane, harness="copilot",
+                          home=str(account), account=str(account), cwd=str(self.home),
+                          session_id=session, **self.live_identity(int(pid)))
+        result = self.command([runtime, "state", "set", "--fleet", "/controller", json.dumps(controller)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = account / "session-state" / session / "events.jsonl"
+        return f"{server} {pane}", session, rows
+
+    @staticmethod
+    def user_turns(rows):
+        return [row["data"]["content"] for line in rows.read_text().splitlines()
+                if (row := json.loads(line))["type"] == "user.message"]
+
+    def old_owner_note(self):
+        self.clock(-900)
+        self.owner_note("Please check the waiting mail.")
+        self.bin.joinpath("date").unlink()
+
+    def test_standalone_idle_unread_wakes_once_and_skips_empty_mail(self):
+        pane, session, rows = self.idle_controller()
+        wake = [REPO / "skills/orch/scripts/orch-runtime", "watch", "wake",
+                "--controller-record", self.home / "tmp/workflow-state-oversee.json",
+                "--pane", pane, "--session-id", session, "--mail-program", self.mail_command,
+                "--mail-root", self.home]
+
+        def events():
+            result = self.command(wake)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["result"]["events"]
+
+        self.assertEqual(events(), [])
+        self.assertEqual(self.user_turns(rows), [])
+        self.old_owner_note()
+        self.assertEqual(events(), ["EVENT idle-unread overseer", "EVENT wake-delivered overseer"])
+        self.assertEqual(events(), [])
+        turn, = self.user_turns(rows)
+        self.assertIn("lane-mail inbox --item overseer", turn)
+        self.assertEqual(self.owner_notice_rows(), [])
+
+    def test_watcher_idle_unread_checks_cached_pane_and_reports_no_turn(self):
+        for drop in (False, True):
+            with self.subTest(turn_follows=not drop):
+                self.home = self.project(f"home-wake-{drop}")
+                self.settings["JARVIS_LOG_DIR"] = str(self.root / f"log-wake-{drop}")
+                _, _, rows = self.idle_controller(drop=drop)
+                watch = self.watch()
+                with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.wall_passes(watch, 0)
+                    self.old_owner_note()
+                    self.wall_passes(watch, 30)
+                    first = log.getvalue().splitlines()
+                    self.assertIn("watch-loop: EVENT idle-unread overseer", first)
+                    outcome = "wake-unconfirmed" if drop else "wake-delivered"
+                    self.assertTrue(any(line.startswith(f"watch-loop: EVENT {outcome} overseer") for line in first),
+                                    first)
+                    self.assertEqual(len(self.user_turns(rows)), int(not drop))
+                    self.assertEqual(self.owner_notice_rows(), [])
+                    self.wall_passes(watch, 60)
+                    self.wall_passes(watch, 90)
+                self.assertEqual(log.getvalue().count("EVENT idle-unread overseer"), 1)
+                self.assertEqual(len(self.user_turns(rows)), int(not drop))
+                self.assertEqual(len(self.owner_notice_rows()), int(drop))
+
     def test_first_turn_auth_wall_without_heartbeat(self):
         # Record a started controller and the StopFailure row the native hook
         # writes for authentication_failed (turnend/rows.rs::Written::session).

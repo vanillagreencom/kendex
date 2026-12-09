@@ -1120,6 +1120,68 @@ struct Wake {
     clock: Box<dyn agent_runtime::clock::Clock + Send>,
 }
 
+/// One pass for a tmux controller outside `watch run`. Jarvis consumes the
+/// same event lines a fleet watch writes to its log. `pane` and `session`
+/// bind the request to the controller the caller saw.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "concurrent standalone passes serialize the wake's mark and paste on its own record"
+)]
+pub fn controller_pass(
+    controller: &Path,
+    pane: &str,
+    session: &str,
+    settings: Settings,
+    locking: agent_runtime::record::Locking,
+) -> Result<Vec<Event>> {
+    let wake = Wake {
+        fleet: controller.to_path_buf(),
+        record: controller.with_extension("wake.json"),
+        settings,
+        clock: Box::new(agent_runtime::clock::SystemClock),
+    };
+    agent_runtime::record::locked(&wake.record, locking, || {
+        let mail = crate::effects::fleet_mailbox(&wake.settings);
+        let unread =
+            super::mail::read_controller_unread(&Mailbox::new(mail.mail_program), &mail.mail_root)
+                .map_err(|cause| Error::Artifact {
+                    key: "wake-mail-unreadable",
+                    cause,
+                })?;
+        let Some(unread) = unread else {
+            return Ok(Vec::new());
+        };
+        let Some(fleet) = load_fleet(controller)? else {
+            return Ok(Vec::new());
+        };
+        let Some(target) = wake.controller_target(&fleet)?.filter(|target| {
+            target.session_id.as_deref() == Some(session)
+                && matches!(&target.key, WakeTarget::Tmux { pane: id, server, .. }
+                    if pane == format!("{server} {id}"))
+        }) else {
+            return Ok(Vec::new());
+        };
+        let clock = wake.clock.as_ref();
+        let tick = Tick {
+            duty: Duty::Wake,
+            now: clock.now(),
+            wall: super::epoch(clock),
+            baseline: &super::Baseline::default(),
+            clock,
+        };
+        let mut record = load_record(&wake.record)?;
+        let mut produced = Produced::default();
+        wake.serve(&target, &unread, &tick, &mut record, &mut produced)?;
+        if let Some(cause) = produced.failed {
+            return Err(Error::Artifact {
+                key: "wake-pass-failed",
+                cause,
+            });
+        }
+        Ok(produced.events)
+    })
+}
+
 impl Wake {
     /// One pass: the unread and resume rows, then the overseer's follow. A
     /// follow arm that fails leaves the lines the rows earned standing, with

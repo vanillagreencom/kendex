@@ -1671,6 +1671,7 @@ class Watch:
                         and all(file_stamp(path) == sampled for path, sampled in evidence)
                         and (screen is None or self.pane_screen(bound) == screen)):
                     self.wall_reading = prior
+                    self.wake_unread(record, bound, reading[4])
                     return reading
             if fleet_is_unstarted(record):
                 return NO_CONTROLLER
@@ -1703,6 +1704,7 @@ class Watch:
                     raise Failure("controller-wall", "record", "unreadable", found["cause"])
                 if found["reading"] == "gone":
                     # No turn has been written: none failed.
+                    self.wake_unread(record, bound, found)
                     return bound["session"], bound["pane"], bound["account"], None, found
                 file, harness = found["file"], ["--harness", bound["harness"]]
             rows_path, screen = Path(file), None
@@ -1734,9 +1736,24 @@ class Watch:
             reading = bound["session"], bound["pane"], bound["account"], rows["kind"] if walled else None, rows
             if rows.get("verdict") == "wedged" or (rows.get("verdict") in (None, "live") and rows.get("stop") is None):
                 self.wall_reading = record, stamp, bound, evidence, screen, reading
+            self.wake_unread(record, bound, rows)
             return reading
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
             return failure("controller-wall", error)
+
+    def wake_unread(self, record, bound, rows):
+        # Mail can arrive without changing the pane or its rows. Ask even
+        # on cached readings; orch judges unread mail and confirms the wake.
+        if (rows.get("verdict") not in (None, "live", "unsupported") or rows.get("stop") is not None
+                or rows.get("pane") not in (None, "idle")):
+            return
+        result = checked([self.bash, orch_runtime(), "watch", "wake", "--controller-record", record,
+                          "--pane", bound["pane"], "--session-id", bound["session"],
+                          "--mail-program", lane_mail()],
+                         self.home, operation="controller-wake",
+                         env={**os.environ, "ORCH_AGENT_RUNTIME": str(agent_runtime())})
+        for line in json.loads(result)["result"]["events"]:
+            print("watch-loop: " + line, flush=True)
 
     def pane_screen(self, bound):
         if not bound.get("socket"):
