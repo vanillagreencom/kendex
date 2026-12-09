@@ -369,6 +369,29 @@ pub fn server_at(
     server_pid: u64,
     server_start: Option<u64>,
 ) -> Observed<Server> {
+    server_among(sockets, server_pid, server_start, None)
+}
+
+/// The exact server a recorded endpoint names, asked at its own socket. A
+/// socket no server answers is read through the endpoint's recorded process
+/// start where it carries one: a pid another process now holds is the
+/// server ended, and the same process still running is unobservable. No
+/// clock is read, so a clock step cannot make a live server read replaced.
+pub fn endpoint_server(endpoint: &TmuxEndpoint) -> Observed<Server> {
+    server_among(
+        std::slice::from_ref(&endpoint.socket),
+        endpoint.pid,
+        Some(endpoint.start),
+        endpoint.process_start.as_deref(),
+    )
+}
+
+fn server_among(
+    sockets: &[PathBuf],
+    server_pid: u64,
+    server_start: Option<u64>,
+    process_start: Option<&str>,
+) -> Observed<Server> {
     let mut refused = None;
     let answering =
         sockets
@@ -390,7 +413,7 @@ pub fn server_at(
         Some(_) => Observed::Gone {
             cause: "server-unmatched",
         },
-        None => match unanswering(server_pid, None, refused.as_ref()) {
+        None => match unanswering(server_pid, process_start, refused.as_ref()) {
             Observed::Gone { cause } => Observed::Gone { cause },
             Observed::Unobservable { cause } => Observed::Unobservable { cause },
             Observed::Present(_) => unreachable!("unanswering never returns a pane"),
@@ -530,9 +553,22 @@ pub(crate) fn dedicated_tmux_predecessor(
         .and_then(pid_value)
         .ok_or_else(|| refuse("server-start-unrecorded"))?;
     let socket = controller_socket(overseer, None)?;
-    let key = TmuxEndpoint { socket, pid, start };
+    let mut key = TmuxEndpoint {
+        socket,
+        pid,
+        start,
+        process_start: None,
+    };
     let worker = predecessor_identity(overseer).ok_or_else(|| refuse("predecessor-unrecorded"))?;
-    read_dedicated_tmux(&key, &pane, &worker).require(dead_recovery)?;
+    // Read before the server answers: a server that then answers under its
+    // recorded pid and start held that pid since before this read, so the
+    // start read here is its own.
+    let holder = u32::try_from(pid).ok().map(process::identity);
+    let server = endpoint_server(&key);
+    if let (Observed::Present(_), Some(Reading::Live(holder))) = (&server, holder) {
+        key.process_start = Some(holder.start);
+    }
+    read_dedicated_tmux(server, &pane, &worker).require(dead_recovery)?;
     Ok((key, pane, worker))
 }
 
@@ -592,14 +628,14 @@ impl TmuxRetirement {
     }
 }
 
-fn read_dedicated_tmux(key: &TmuxEndpoint, pane: &str, worker: &Identity) -> TmuxRetirement {
+fn read_dedicated_tmux(server: Observed<Server>, pane: &str, worker: &Identity) -> TmuxRetirement {
     let unproven = |cause| TmuxRetirement::Unproven { cause };
     let ended = |by| match process::still_runs(worker) {
         Reading::Gone => TmuxRetirement::Ended { by },
         Reading::Live(_) => unproven("predecessor-foreground-mismatch"),
         Reading::Unreadable { cause } => unproven(cause),
     };
-    let server = match server_at(std::slice::from_ref(&key.socket), key.pid, Some(key.start)) {
+    let server = match server {
         Observed::Present(server) => server,
         Observed::Gone { cause } => return ended(cause),
         Observed::Unobservable { cause } => return unproven(cause),
@@ -1439,6 +1475,7 @@ impl Operation<'_> {
                 socket: PathBuf::from(&tmux.socket),
                 pid: tmux.server,
                 start: tmux.server_start,
+                process_start: None,
             }),
             Some(
                 Phase::WindowOpened { opened }
@@ -1449,6 +1486,7 @@ impl Operation<'_> {
                 socket: PathBuf::from(&tmux.socket),
                 pid: tmux.server,
                 start: tmux.server_start,
+                process_start: None,
             }),
             Some(Phase::CloudCreate { .. } | Phase::Preparing { .. }) | None => None,
         }
@@ -2359,7 +2397,11 @@ impl Operation<'_> {
                 pane,
                 worker,
                 ..
-            } => Some(read_dedicated_tmux(predecessor, pane, worker)),
+            } => Some(read_dedicated_tmux(
+                endpoint_server(predecessor),
+                pane,
+                worker,
+            )),
             MixedReach::HerdrToTmux { .. } | MixedReach::HerdrToHerdr { .. } => None,
         }
     }
@@ -4074,12 +4116,17 @@ mod tests {
 
     /// A dead recovery from a tmux controller to Herdr retires a worker
     /// proved gone whatever became of its pane: removed from its server, or
-    /// gone with the exact server. A live transfer still refuses it.
+    /// gone with the exact server. A live transfer still refuses it. The
+    /// departing endpoint carries its server's process start where the
+    /// server answered, and none where it ended.
     #[test]
     fn dead_recovery_admits_a_tmux_predecessor_whose_pane_or_server_ended() {
         for (server_ends, by) in [(false, "pane-gone"), (true, "server-gone")] {
             let dir = tempfile::tempdir().unwrap();
             let private = host::Private::start(dir.path());
+            let Reading::Live(server_process) = process::identity(private.0.pid) else {
+                panic!("the server's process reads live");
+            };
             let opened = private.ask(&["new-window", "-d", "-P", "-F", "#{pane_id} #{pane_pid}"]);
             let (pane, pid) = opened.trim().split_once(' ').unwrap();
             let Reading::Live(worker) = process::identity(pid.parse().unwrap()) else {
@@ -4111,8 +4158,11 @@ mod tests {
             }
             let live = dedicated_tmux_predecessor(&overseer, false).unwrap_err();
             assert_eq!(live.key(), by, "{live}");
-            let (_, recorded, recovered) = dedicated_tmux_predecessor(&overseer, true).unwrap();
+            let (endpoint, recorded, recovered) =
+                dedicated_tmux_predecessor(&overseer, true).unwrap();
             assert_eq!((recorded, recovered), (pane, worker));
+            let expected = (!server_ends).then_some(server_process.start);
+            assert_eq!(endpoint.process_start, expected, "{by}");
         }
     }
 

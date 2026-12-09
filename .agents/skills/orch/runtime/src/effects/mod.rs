@@ -268,7 +268,7 @@ fn local_launch_endpoint(
     {
         return Ok(None);
     }
-    use agent_runtime::effects::{Observed, fleet_sockets, overseer_socket, server_at};
+    use agent_runtime::effects::{Observed, endpoint_server, fleet_sockets, overseer_socket};
     let socket = overseer.and_then(overseer_socket);
     let controller = overseer
         .map(agent_runtime::controller::Overseer::tmux_endpoint)
@@ -323,11 +323,7 @@ fn local_launch_endpoint(
                 // together; one that ended is passed over, and with none
                 // left the run's own reach serves.
                 for endpoint in departed {
-                    match server_at(
-                        std::slice::from_ref(&endpoint.socket),
-                        endpoint.pid,
-                        Some(endpoint.start),
-                    ) {
+                    match endpoint_server(endpoint) {
                         Observed::Present(server) => {
                             return Ok(Some(LaunchEndpoint::Exact {
                                 server,
