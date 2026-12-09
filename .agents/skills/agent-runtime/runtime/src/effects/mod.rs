@@ -82,6 +82,7 @@ pub use crate::reading::Reading;
 pub use host::Recorded;
 pub(crate) use host::Runner;
 pub use host::check_adoption;
+pub(crate) use host::claude_home_of;
 pub use host::{
     Binding, Delivery, Foreground, ProcessRead, Proof, SessionFloor, WindowClose, adopt_controller,
     default_home, fixed_file, fixed_id_file, heal_controller, owner,

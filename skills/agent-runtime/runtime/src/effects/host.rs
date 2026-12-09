@@ -3309,7 +3309,7 @@ fn claude_home(config_dir: Option<String>, home: Option<&Path>) -> Option<Kept> 
 /// its own environment ([`claude_home`]). `Err` names why it was not read,
 /// as on a host with no `/proc`. The identity is read live after, so a
 /// reused pid never answers for another process's environment.
-fn claude_home_of(identity: &Identity) -> std::result::Result<Kept, &'static str> {
+pub(crate) fn claude_home_of(identity: &Identity) -> std::result::Result<Kept, &'static str> {
     let kept = claude_home(
         process_var(identity.pid, Harness::Claude.home_var())?,
         process_var(identity.pid, "HOME")?.as_deref().map(Path::new),
