@@ -29,10 +29,40 @@ use crate::ops::store::handoff_standing;
 use crate::settings::{self, Flags, HANDOFF_AGENT_RESERVE_KEY, Settings};
 use crate::watch::context::ContextRecord;
 use crate::watch::mail::overseer_dir;
-use crate::watch::overseer::{lane_marks, scripts_dir};
+use crate::watch::overseer::{lane_marks, plain_window_mark, scripts_dir};
 
-/// The attached-launch reserve where the setting names none.
-const DEFAULT_RESERVE: u64 = 150_000;
+/// The most an unset attached-launch reserve keeps, and all it keeps on a
+/// reading with no window.
+const RESERVE_CEILING: u64 = 150_000;
+
+/// An unset reserve's share of the reading's plain window mark, as a
+/// divisor: a sixth gives a 1000000-token window's 900000 mark the
+/// ceiling, so a window that size or larger keeps the full reserve, and a
+/// smaller one, a Copilot capacity of 128000 among them, keeps room below
+/// its mark in proportion rather than a reserve past its whole window.
+const RESERVE_SHARE: u64 = 6;
+
+/// The attached-launch reserve as the setting names it.
+#[derive(Clone, Copy)]
+pub(super) enum Reserve {
+    /// The setting's whole number, applied as written.
+    Set(u64),
+    /// Unset: a share of the reading's plain window mark.
+    Scaled,
+}
+
+impl Reserve {
+    /// The tokens this reserve keeps on a reading of `window` under the
+    /// context share `pct`.
+    fn tokens(self, window: Option<u64>, pct: u32) -> u64 {
+        match self {
+            Self::Set(tokens) => tokens,
+            Self::Scaled => plain_window_mark(window, pct).map_or(RESERVE_CEILING, |mark| {
+                (mark / RESERVE_SHARE).min(RESERVE_CEILING)
+            }),
+        }
+    }
+}
 
 const AGENT_INSTRUCTION: &str = "Take no new work. Let each running command finish and return before succession. Wait for each attached subagent this session launched to return in this turn before normal succession. Use the harness wait or result tool; another Stop refusal alone is not a wait. If the session cannot wait, name each unfinished agent, its known output path, and any unknown state in the existing handoff. The successor reads available agent output before repeating its task.";
 
@@ -291,6 +321,7 @@ pub(super) fn attached_launch_check(
         _ => return Err(judge.refuse_input(turn, "context-unmeasured")),
     }
     let Roster { state, rows } = agents::roster(turn.harness, payload, &turn.deadline);
+    let reserve = &reserved["context_decision"]["reserve_tokens"];
     let value = format!("{tool} tokens={tokens} reserve={reserve}");
     let said = match state {
         State::None => return Ok(()),
@@ -728,18 +759,18 @@ impl<'a> Judge<'a> {
         Err(self.refuse(turn, said, ""))
     }
 
-    /// The attached-launch reserve: the setting's whole number, the
-    /// default where unset, refused on any other form. A figure past what
-    /// a count holds leaves no room below the mark, as any reserve at the
-    /// absolute mark does.
-    pub(super) fn agent_reserve(&self, turn: &mut Turn) -> Flow<u64> {
+    /// The attached-launch reserve: the setting's whole number, scaled to
+    /// the reading where unset, refused on any other form before any
+    /// reading is taken. A figure past what a count holds leaves no room
+    /// below the mark, as any reserve at the absolute mark does.
+    pub(super) fn agent_reserve(&self, turn: &mut Turn) -> Flow<Reserve> {
         let Some(text) = self.settings.marks.agent_reserve.as_deref() else {
-            return Ok(DEFAULT_RESERVE);
+            return Ok(Reserve::Scaled);
         };
         let whole =
             text.bytes().all(|b| b.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
         if !text.is_empty() && whole {
-            return Ok(text.parse().unwrap_or(u64::MAX));
+            return Ok(Reserve::Set(text.parse().unwrap_or(u64::MAX)));
         }
         let instruction = self.handoff_instruction(turn, Value::Null)?;
         let said = Said::SettingRange {
@@ -750,13 +781,14 @@ impl<'a> Judge<'a> {
     }
 
     /// The one judge's answer on a reading, the reserve's beside the plain
-    /// one where an attached launch names it.
+    /// one where an attached launch names it, its tokens taken on this
+    /// reading.
     pub(super) fn judged_marks(
         &self,
         turn: &mut Turn,
         tokens: u64,
         window: Option<u64>,
-        reserve: Option<u64>,
+        reserve: Option<Reserve>,
     ) -> Flow<Value> {
         let reading = format!(
             "{tokens}:{}",
@@ -765,7 +797,12 @@ impl<'a> Judge<'a> {
                 .map(|w| w.to_string())
                 .unwrap_or_default()
         );
-        match lane_marks(&self.settings, &reading, reserve) {
+        let pct = self.settings.marks.context_pct.get();
+        let judged = pct.map_err(crate::error::Error::from).and_then(|pct| {
+            let reserve = reserve.map(|reserve| reserve.tokens(window, pct));
+            lane_marks(&self.settings, &reading, reserve)
+        });
+        match judged {
             Ok(marks) => Ok(marks),
             Err(e) => {
                 let instruction = self.handoff_instruction(turn, Value::Null)?;
@@ -1383,4 +1420,20 @@ fn registry_window(model: &str, agent_dir: &Path, deadline: &Deadline) -> Option
     let bound = deadline.left()?;
     let path = std::env::var_os("PATH").unwrap_or_default();
     context::pi_registry_window(model, agent_dir, &path, bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reserve;
+
+    /// An unset reserve keeps a sixth of the plain window mark up to its
+    /// ceiling: a 128000 capacity's 115200 mark keeps 19200, a 1200000
+    /// window's 1080000 mark, whose sixth is 180000, keeps 150000, and a
+    /// reading with no window keeps the ceiling.
+    #[test]
+    fn an_unset_reserve_scales_with_the_window_up_to_its_ceiling() {
+        assert_eq!(Reserve::Scaled.tokens(Some(128_000), 90), 19_200);
+        assert_eq!(Reserve::Scaled.tokens(Some(1_200_000), 90), 150_000);
+        assert_eq!(Reserve::Scaled.tokens(None, 90), 150_000);
+    }
 }
