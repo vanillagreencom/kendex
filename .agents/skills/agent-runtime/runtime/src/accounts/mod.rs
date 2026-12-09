@@ -1720,8 +1720,9 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// lanes live now, so a lane launched or relaunched onto the account after
 /// the sample, which spent none of it, cannot dilute the per-lane burn the
 /// sample measured. The provider's lanes beyond the local count, the other
-/// repositories' lanes, carry no start and count as spenders at the sample,
-/// so every repository on the account divides its rate alike.
+/// repositories' lanes, carry no start and count as spenders at the sample.
+/// For one usage sample after another repository's burst of launches, the
+/// repositories that did not launch read more room than the account has.
 ///
 /// Each seated controller also shares the measured rate. A running
 /// session's mark still uses the account's current reading.
@@ -2476,9 +2477,9 @@ fn judge(
     // The lanes live at the reading's sample: the local charged lanes that
     // began spending on the account at or before it, plus the provider's
     // lanes beyond the local count. Those belong to other repositories and
-    // carry no start, so they count at the sample: every repository then
-    // divides the account's measured rate by the same spenders. A reading
-    // with no sample age uses one lane where any is charged.
+    // carry no start, so they count at the sample (`projection` states the
+    // limit this sets after another repository's burst). A reading with no
+    // sample age uses one lane where any is charged.
     let sampled = match row.usage_age_s {
         None => u32::from(claims > 0),
         Some(age) => {

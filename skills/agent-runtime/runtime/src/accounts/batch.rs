@@ -1131,9 +1131,10 @@ mod tests {
             );
         }
 
-        // Two repositories spend one account: 1 and 3 local lanes, all
-        // started before the sample, inside the provider's 4. Each divides
-        // the account's measured rate by the same 4 spenders.
+        // Repositories spending one account inside the provider's 4 lanes.
+        // Lanes started before the sample (NOW - 600) all count, so 1 and 3
+        // local lanes divide by the same 4 spenders. A local lane started
+        // after the sample stays out: 2 local + 1 provider extra = 3.
         let mut usage = local(dir, 70, json!([]), None).raw;
         usage["usage_age_s"] = json!(600);
         usage["usage_rate_state"] = json!("measured");
@@ -1154,26 +1155,28 @@ mod tests {
             projected: true,
             ..req
         };
-        for local_lanes in [1, 3] {
+        for (starts, burn, headroom) in [
+            (vec![NOW - 3600], json!(3.75), json!(11.25)),
+            (vec![NOW - 3600; 3], json!(3.75), json!(11.25)),
+            (vec![NOW - 3600, NOW - 3600, NOW - 60], json!(5), json!(5)),
+        ] {
             let facts = FleetFacts {
-                charges: [(wall::canon(dir), local_lanes)].into_iter().collect(),
-                started: [(wall::canon(dir), vec![NOW - 3600; local_lanes as usize])]
+                charges: [(wall::canon(dir), starts.len() as u32)]
                     .into_iter()
                     .collect(),
+                started: [(wall::canon(dir), starts.clone())].into_iter().collect(),
                 ..FleetFacts::default()
             };
             let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
             let record = &reply["record"];
-            assert_eq!(record["claims"], json!(4), "{local_lanes}: {reply}");
+            assert_eq!(record["claims"], json!(4), "{starts:?}: {reply}");
             assert_eq!(
-                record["burn_pct_per_lane_hour"],
-                json!(3.75),
-                "{local_lanes}: {reply}"
+                record["burn_pct_per_lane_hour"], burn,
+                "{starts:?}: {reply}"
             );
             assert_eq!(
-                record["projected_headroom_pct"],
-                json!(11.25),
-                "{local_lanes}: {reply}"
+                record["projected_headroom_pct"], headroom,
+                "{starts:?}: {reply}"
             );
         }
     }
