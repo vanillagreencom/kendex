@@ -100,7 +100,10 @@ objects(.lane) as $lane | numbered_objects(.over) as $over_rows
           + [$lane[] | .envelope as $e | select($e | mailbox_directive_receipt)
               | select(.line <= $seen or ($e | replied($replies) | not))
               | "\(.line) \($e.id) \(($e.at | at_epoch) // "")"]
-        elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive") | .envelope
+        # A peer's inbound ask stays listed, read or not, until a final
+        # `peer send --re` reply in the outbound box names it.
+        elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive"
+            or (.envelope.kind == "ask" and (.envelope | overseer_mail_class) == "peer")) | .envelope
           | select(replied($finished) | not) | tojson]
         else [] end)), cursor: null, lowered: null, clamped: null}
   end) end
