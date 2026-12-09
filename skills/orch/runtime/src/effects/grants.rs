@@ -88,10 +88,10 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
 
-/// The folder under the runtime folder holding each lane's stand-in for
-/// its overseer's private file. A confined lane not granted the display
-/// reads its own only through the bind over that private file; one granted
-/// it sees the runtime folder whole, this folder included.
+/// The folder under the runtime folder holding the stand-ins for overseers'
+/// private files. The runtime folder is hidden from every confined lane, a
+/// desktop grant binding back only the window's Wayland socket in it, so a
+/// lane reads its stand-in only through the bind over the private file.
 const LANE_SETTINGS: &str = "kendex-lane-settings";
 
 /// The read-and-comment Linear token Fleet publishes for workers in the
@@ -270,7 +270,7 @@ fn lane_mounts(
         (Answer::Confined, Some(dir)) => lane_settings(
             settings,
             dir,
-            (item, works_linear(tracker, item)),
+            works_linear(tracker, item),
             checkout,
             secret_reader,
         )?,
@@ -291,21 +291,28 @@ fn lane_mounts(
 /// the settings files', else `.env.local`), or under `--no-private-env` the
 /// one the settings files name. Each refusal names the file as `path`:
 ///
-/// - `None` where no such file stands, for an `item` that does no Linear
-///   work; for one that does (`linear`), `linear-worker-credential-missing`.
+/// - `None` where no such file stands, for a lane that does no Linear work;
+///   for one that does (`linear`), `linear-worker-credential-missing`.
 /// - `lane-settings-invalid` for a file that opens with a byte order mark
 ///   or holds a NUL byte, whose lines the removal could misread.
 /// - `lane-settings-unmasked` where the lane's `checkout` holds its own
 ///   file of that name that is not a link to this one: the bind covers only
 ///   the overseer's, and the lane would read its own whole.
+/// - `lane-settings-unlinked`, for a Linear lane, where the `checkout`
+///   holds no file of that name: the lane's Linear helper loads its own
+///   checkout's file alone, so it would read no token. A launch from that
+///   checkout, as the watch's relaunch runs, loads the same absent file as
+///   the overseer's and refuses the same way.
 /// - The worker token's refusals, [`worker_token`]'s.
 ///
-/// It lives in `runtime_dir`, one per private file and item, so lanes of
-/// one overseer that take different stand-ins never bind each other's.
+/// It lives in `runtime_dir`, one per private file and `linear`, the only
+/// inputs of its text: lanes that take the same text share it, and a later
+/// launch replaces it whole, which leaves a lane already bound on the one it
+/// read.
 fn lane_settings(
     settings: &Settings,
     runtime_dir: &Path,
-    (item, linear): (&str, bool),
+    linear: bool,
     checkout: &Path,
     secret_reader: Option<&Path>,
 ) -> Result<Option<LaneSettings>> {
@@ -339,9 +346,29 @@ fn lane_settings(
             ],
         )
     };
+    let relative = path
+        .strip_prefix(&settings.roots.project)
+        .expect("the private file is under the project");
+    let lane_file = checkout.join(relative);
+    let unlinked = || {
+        refused(
+            "lane-settings-unlinked",
+            &[
+                ("path", &lane_file.display().to_string()),
+                ("private", &shown),
+                (
+                    "fix",
+                    "link the lane's private file to the overseer's, which holds LINEAR_WORKER_APP_TOKEN: add it to WORKTREE_SYMLINKS",
+                ),
+            ],
+        )
+    };
     let private = match std::fs::canonicalize(&path) {
         Ok(private) => private,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && !linear => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && lane_file == path => {
+            return Err(unlinked());
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(worker_refusal(
                 &shown,
@@ -364,10 +391,6 @@ fn lane_settings(
             ],
         ));
     }
-    let relative = path
-        .strip_prefix(&settings.roots.project)
-        .expect("the private file is under the project");
-    let lane_file = checkout.join(relative);
     match std::fs::canonicalize(&lane_file) {
         Ok(target) if target == private => {}
         Ok(_) => {
@@ -383,6 +406,7 @@ fn lane_settings(
                 ],
             ));
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && linear => return Err(unlinked()),
         // No file the lane could read stands there.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(unread(&lane_file, e)),
@@ -396,7 +420,7 @@ fn lane_settings(
         text.extend_from_slice(format!("{APP_TOKEN_KEY}='{token}'\n").as_bytes());
     }
     let mut key = DefaultHasher::new();
-    (&private, item).hash(&mut key);
+    (&private, linear).hash(&mut key);
     Ok(Some(LaneSettings {
         stand_in: runtime_dir
             .join(LANE_SETTINGS)
@@ -1573,8 +1597,9 @@ fn lane_writable(
 /// origin: the record holds GitHub's name for it, which a clone's origin
 /// differs from after a rename or in a fork's clone. The line reads the
 /// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
-/// runtime folder is hidden whole from a lane not granted the display, so
-/// it holds that one token and reaches no other repository's file.
+/// runtime folder is hidden from every confined lane, a desktop grant
+/// binding back only the window's Wayland socket in it, so the lane holds
+/// that one token and reaches no other repository's file.
 /// Where none stands the launch refuses `lane-gh-token-missing` with its
 /// `cause`, and the lane is never handed the operator's own login in its
 /// place.
@@ -2017,7 +2042,9 @@ mod tests {
     /// it: the file's text with every Linear credential's line removed and,
     /// for an item that does Linear work, the workers' token, bound over the
     /// file its settings load names; or a refusal by cause where it cannot
-    /// hand that token or the lane would read a file of its own.
+    /// hand that token or the lane would read a file of its own, or none. A
+    /// launch from the lane's checkout, as the watch's relaunch runs, is
+    /// judged alike. Lanes whose stand-in text has the same inputs share one.
     #[test]
     #[cfg(unix)]
     #[allow(
@@ -2049,6 +2076,8 @@ mod tests {
             reader: bool,
             answer: Answer,
             runtime: bool,
+            /// The settings load the lane's checkout, as a relaunch runs.
+            relaunch: bool,
             outcome: Outcome,
         }
         const WORKER: &[u8] = b"LINEAR_WORKER_APP_TOKEN=worker\n";
@@ -2065,11 +2094,13 @@ mod tests {
             reader: true,
             answer: Answer::Confined,
             runtime: true,
+            relaunch: false,
             outcome,
         };
         let missing = "linear-worker-credential-missing";
         let unreadable = "linear-worker-credential-unreadable";
         let invalid = "linear-worker-credential-invalid";
+        let unlinked = "lane-settings-unlinked";
         let rows = [
             row(
                 "worker",
@@ -2197,6 +2228,53 @@ mod tests {
                     Outcome::Refused("lane-settings-unplaced", Some("no-runtime-dir")),
                 )
             },
+            Row {
+                lane: LaneFile::Absent,
+                ..row(
+                    "unlinked",
+                    "KEN-1",
+                    Some(WORKER),
+                    Outcome::Refused(unlinked, None),
+                )
+            },
+            Row {
+                lane: LaneFile::Absent,
+                ..row(
+                    "no Linear work, unlinked",
+                    "issue-7",
+                    Some(b"LINEAR_API_KEY=controller\nA=1\n"),
+                    Outcome::Mount(b"A=1\n"),
+                )
+            },
+            Row {
+                relaunch: true,
+                ..row(
+                    "relaunch",
+                    "KEN-1",
+                    Some(WORKER),
+                    Outcome::Mount(b"LINEAR_APP_TOKEN='worker'\n"),
+                )
+            },
+            Row {
+                relaunch: true,
+                lane: LaneFile::Absent,
+                ..row(
+                    "relaunch, unlinked",
+                    "KEN-1",
+                    Some(WORKER),
+                    Outcome::Refused(unlinked, None),
+                )
+            },
+            Row {
+                relaunch: true,
+                lane: LaneFile::Absent,
+                ..row(
+                    "relaunch, no Linear work, unlinked",
+                    "issue-7",
+                    Some(WORKER),
+                    Outcome::NoMount,
+                )
+            },
         ];
 
         let temp = tempfile::tempdir().unwrap();
@@ -2234,10 +2312,11 @@ mod tests {
                 row.named
                     .map(|file| ("KENDEX_ENV_FILE".into(), file.into())),
             );
+            let project = if row.relaunch { &lane } else { &overseer };
             let settings = load(
                 &Roots {
-                    project: overseer.clone(),
-                    common: overseer.clone(),
+                    project: project.clone(),
+                    common: project.clone(),
                 },
                 &environment,
                 &Flags {
@@ -2282,6 +2361,44 @@ mod tests {
                 (_, Err(error)) => panic!("{name}: an unexpected refusal {error}"),
             }
         }
+
+        // One overseer's lanes: one stand-in for its Linear items and one
+        // for the rest, whatever the item.
+        let [overseer, lane] = ["overseer", "lane"].map(|dir| root.join("shared").join(dir));
+        for dir in [&overseer, &lane] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(overseer.join(".env.local"), WORKER).unwrap();
+        std::os::unix::fs::symlink(overseer.join(".env.local"), lane.join(".env.local")).unwrap();
+        let settings = load(
+            &Roots {
+                project: overseer.clone(),
+                common: overseer.clone(),
+            },
+            &[("HOME".into(), root.join("home").into_os_string())],
+            &Flags {
+                state_dir: Some(root.join("state")),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let [linear, linear_too, other, other_too] = ["KEN-1", "KEN-2", "issue-7", "verify-gh-8"]
+            .map(|item| {
+                let (_, stand_in) = lane_mounts(
+                    Answer::Confined,
+                    Some(&runtime_dir),
+                    &settings,
+                    (item, None),
+                    &lane,
+                    None,
+                    Vec::new(),
+                )
+                .unwrap();
+                stand_in.expect("a stand-in").stand_in
+            });
+        assert_eq!(linear, linear_too);
+        assert_eq!(other, other_too);
+        assert_ne!(linear, other);
     }
 
     /// The scratch root a child of [`a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key`]
@@ -2402,7 +2519,7 @@ mod tests {
         let linear = package.join("scripts/linear.sh");
         let (ready, go) = (root.join("ready"), root.join("go"));
         // With `GO` set, the lane reads once, says so, and reads again once
-        // the host has acted.
+        // the host has acted, then names the token its file hands.
         let script = format!(
             r#"check() {{
   if grep -q controller-key-fixture .env.local; then echo controller=readable; else echo controller=hidden; fi
@@ -2414,6 +2531,7 @@ if [ -n "${{GO-}}" ]; then
   n=0
   until [ -e "$GO" ]; do n=$((n + 1)); [ "$n" -le 1200 ] || exit 3; sleep 0.05; done
   check
+  printf 'token=%s\n' "$(sed -n 's/^LINEAR_APP_TOKEN=//p' .env.local)"
   exit 0
 fi
 (. ./.env.local && printf 'state=%s\n' "${{ORCH_STATE_DIR-}}")
@@ -2463,12 +2581,16 @@ exec bash {} auth-check 2>&1
         enum Run {
             Wrapped { mounted: bool },
             Renamed,
+            Shared,
             Outside,
         }
         // (row, run, the lane's reads, credential, the sign-in Linear saw);
-        // a renamed row's reads are before and after the rename. The
-        // renamed row runs first, while the store stands empty: it caches
-        // the overseer's sign-in after the lane's window opened.
+        // a renamed or shared row's reads are before and after the host
+        // acts. The renamed row runs first, while the store stands empty: it
+        // caches the overseer's sign-in after the lane's window opened. In
+        // the shared row the overseer publishes a new worker token and
+        // another Linear item's launch replaces the stand-in the lane is
+        // bound to.
         let rows = [
             (
                 "renamed",
@@ -2478,6 +2600,20 @@ exec bash {} auth-check 2>&1
                     "store=hidden",
                     "controller=readable",
                     "store=hidden",
+                    "token=",
+                ][..],
+                None,
+                None,
+            ),
+            (
+                "shared",
+                Run::Shared,
+                &[
+                    "controller=hidden",
+                    "store=hidden",
+                    "controller=hidden",
+                    "store=hidden",
+                    "token='worker-token-fixture'",
                 ][..],
                 None,
                 None,
@@ -2512,38 +2648,44 @@ exec bash {} auth-check 2>&1
                 Some("controller-key-fixture"),
             ),
         ];
+        let settings = load(
+            &Roots {
+                project: overseer.clone(),
+                common: overseer.clone(),
+            },
+            &[("HOME".into(), home.as_os_str().to_owned())],
+            &Flags {
+                state_dir: Some(root.join("state")),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        // A confined launch of `item`, its stand-in written: the mounts and
+        // the stand-in's path.
+        let launch = |item: &str| {
+            let (mounts, stand_in) = lane_mounts(
+                Answer::Confined,
+                Some(&runtime_dir),
+                &settings,
+                (item, None),
+                &lane,
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let stand_in = stand_in.expect("the overseer's private file stands");
+            stand_in.write().unwrap();
+            (mounts, stand_in.stand_in)
+        };
         for (row, run, reads, credential, actor) in rows {
-            let renamed = matches!(run, Run::Renamed);
+            let waits = matches!(run, Run::Renamed | Run::Shared);
             std::fs::write(&private, &text).unwrap();
+            let (mut bound, mut replaced) = (None, None);
             let (program, mut args, mut env) = match run {
                 Run::Outside => ("/bin/sh", Vec::new(), base_env.clone()),
-                Run::Wrapped { .. } | Run::Renamed => {
-                    let settings = load(
-                        &Roots {
-                            project: overseer.clone(),
-                            common: overseer.clone(),
-                        },
-                        &[("HOME".into(), home.as_os_str().to_owned())],
-                        &Flags {
-                            state_dir: Some(root.join("state")),
-                            private_env: true,
-                        },
-                    )
-                    .unwrap();
-                    let (mounts, stand_in) = lane_mounts(
-                        Answer::Confined,
-                        Some(&runtime_dir),
-                        &settings,
-                        ("KEN-1", None),
-                        &lane,
-                        None,
-                        Vec::new(),
-                    )
-                    .unwrap();
-                    stand_in
-                        .expect("the overseer's private file stands")
-                        .write()
-                        .unwrap();
+                Run::Wrapped { .. } | Run::Renamed | Run::Shared => {
+                    let (mounts, stand_in) = launch("KEN-1");
+                    bound = Some(stand_in);
                     let grants = Grants {
                         writable: vec![root.clone()],
                         seats: Vec::new(),
@@ -2575,7 +2717,7 @@ exec bash {} auth-check 2>&1
                     ("bwrap", args, env)
                 }
             };
-            if renamed {
+            if waits {
                 env.extend([
                     ("READY".to_owned(), ready.display().to_string()),
                     ("GO".to_owned(), go.display().to_string()),
@@ -2592,7 +2734,7 @@ exec bash {} auth-check 2>&1
                 .stderr(Stdio::piped())
                 .spawn()
                 .unwrap();
-            if renamed {
+            if waits {
                 let deadline = Instant::now() + Duration::from_secs(60);
                 while !ready.exists() {
                     if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
@@ -2606,20 +2748,40 @@ exec bash {} auth-check 2>&1
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
-                // The overseer signs in with its client pair, and an editor
-                // saves the private file by renaming a new one over it.
-                std::fs::create_dir_all(&store).unwrap();
-                std::fs::write(
-                    store.join("fixture.json"),
-                    "{\"access_token\":\"cached-controller-token\"}\n",
-                )
-                .unwrap();
-                let next = overseer.join(".env.local.next");
-                std::fs::write(&next, &text).unwrap();
-                std::fs::rename(&next, &private).unwrap();
+                if matches!(run, Run::Shared) {
+                    std::fs::write(
+                        &private,
+                        format!(
+                            "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
+                        ),
+                    )
+                    .unwrap();
+                    replaced = Some(launch("KEN-2").1);
+                } else {
+                    // The overseer signs in with its client pair, and an
+                    // editor saves the private file by renaming a new one
+                    // over it.
+                    std::fs::create_dir_all(&store).unwrap();
+                    std::fs::write(
+                        store.join("fixture.json"),
+                        "{\"access_token\":\"cached-controller-token\"}\n",
+                    )
+                    .unwrap();
+                    let next = overseer.join(".env.local.next");
+                    std::fs::write(&next, &text).unwrap();
+                    std::fs::rename(&next, &private).unwrap();
+                }
                 std::fs::write(&go, "").unwrap();
             }
             let out = child.wait_with_output().unwrap();
+            if waits {
+                for file in [&ready, &go] {
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+            if replaced.is_some() {
+                assert_eq!(replaced, bound, "{row}: one stand-in");
+            }
             let stdout = String::from_utf8_lossy(&out.stdout);
             let shown = format!("{row}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
             let lines: Vec<&str> = stdout.lines().collect();
