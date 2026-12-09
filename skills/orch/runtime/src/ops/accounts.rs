@@ -41,8 +41,9 @@ use crate::watch::hosted::{self, Capabilities, HostStatus, Launch, Status};
 const REQUEST_BOUND: Duration = Duration::from_secs(15);
 
 /// The reading's view of the loaded settings, with `accounts` the account
-/// settings this reading judges by ([`Settings::accounts_now`]): no view
-/// reads the load's copy, which carries no retirement statement.
+/// settings this reading judges by ([`Settings::accounts_now`]). Only the
+/// watch's renewal schedule reads the load's copy, which carries no
+/// retirement statement: a renewal judges by none.
 pub fn env<'a>(settings: &'a Settings, accounts: &'a Judged<AccountSettings>) -> Env<'a> {
     Env {
         accounts,

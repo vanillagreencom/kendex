@@ -837,8 +837,9 @@ pub fn renew_ahead<'a>(
 }
 
 /// The schedule's pass over `homes`, each a confined worker's pid and the
-/// Claude home its environment names. A home is renewed only as the
-/// configured account it resolves to: the environment of a process this
+/// Claude home its environment names, under `env`'s account settings, read
+/// only once a home is found. A home is renewed only as the configured
+/// account folder it resolves to: the environment of a process this
 /// user can start is no authority over which folder the host writes
 /// credentials in, so an unmatched one is a note naming its pid alone.
 fn renew_homes<'a>(
@@ -858,18 +859,18 @@ fn renew_homes<'a>(
             return;
         }
     };
-    let configured = match listing::configured(&accounts.account_dirs, env.home, notes) {
-        Ok(configured) => configured,
-        Err(cause) => {
-            notes.push(format!("account-renewal-unread cause={cause}"));
-            return;
+    // Each entry is resolved alone and no folder is opened, so an entry
+    // that cannot be read keeps no other home from its renewal. A home
+    // whose folder holds no Claude credentials renews nothing.
+    let mut configured = BTreeMap::new();
+    for entry in &accounts.account_dirs {
+        match listing::entry_dir(entry, env.home) {
+            Ok(dir) => {
+                configured.entry(super::wall::canon(&dir)).or_insert(dir);
+            }
+            Err(note) => notes.push(note),
         }
-    };
-    let configured: BTreeMap<String, String> = configured
-        .into_iter()
-        .filter(|(harness, _)| *harness == Harness::Claude)
-        .map(|(_, dir)| (super::wall::canon(&dir), dir))
-        .collect();
+    }
     let mut dirs = BTreeSet::new();
     for (pid, home) in homes {
         match configured.get(&super::wall::canon(home)) {
@@ -1187,6 +1188,9 @@ mod tests {
             accounts_unread: bool,
             /// A file stands where the renewal log's folder goes.
             log_blocked: bool,
+            /// Another configured entry, ahead of the home, is a folder
+            /// nobody can read.
+            unreadable_entry: bool,
             /// Whether the pass is given the home, else an idle host's
             /// empty set.
             given: bool,
@@ -1205,6 +1209,7 @@ mod tests {
             alias: None,
             accounts_unread: false,
             log_blocked: false,
+            unreadable_entry: false,
             given: true,
             passes: 1,
             answers: &[],
@@ -1264,6 +1269,13 @@ mod tests {
                 ..base
             },
             Row {
+                name: "due, beside an unreadable configured entry",
+                unreadable_entry: true,
+                answers: &[renewed],
+                lines: &[&[("outcome", "renewed"), ("expires", "2027-01-15T16:00:00Z")]],
+                ..base
+            },
+            Row {
                 name: "a log line that cannot be written",
                 expires_in: 3600,
                 log_blocked: true,
@@ -1287,6 +1299,17 @@ mod tests {
             let mut host = Host::new(row.folder, row.expires_in, row.alias);
             if row.refresh_expired {
                 plant_credentials(&host.home, (NOW + row.expires_in) * 1000, (NOW - 1) * 1000);
+            }
+            let locked = host.temp.path().join("locked");
+            if row.unreadable_entry {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::create_dir(&locked).unwrap();
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let mut accounts = host.accounts.get().unwrap();
+                accounts
+                    .account_dirs
+                    .insert(0, locked.to_str().unwrap().to_owned());
+                host.accounts = crate::settings::Judged::of("accounts", Ok(accounts));
             }
             if row.log_blocked {
                 std::fs::write(host.state.get().unwrap(), "").unwrap();
@@ -1337,6 +1360,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(lines, want, "{}: {log}", row.name);
+            if row.unreadable_entry {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
         }
     }
 

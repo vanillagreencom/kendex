@@ -3868,6 +3868,18 @@ fn registered_watch_pane() -> Option<(agent_runtime::intent::TmuxEndpoint, Strin
     Some((agent_runtime::intent::TmuxEndpoint::from(&server), pane))
 }
 
+/// One pass of the host's account renewal schedule over the load's account
+/// settings: the renewal reads no retirement statement, so neither a
+/// statement refused since the load nor its read stops a due renewal, and
+/// an idle host reads no setting file.
+fn renew_ahead(settings: &Settings, time: ReadTime<'_>) -> Vec<String> {
+    agent_runtime::accounts::renewal::renew_ahead(
+        &accounts::env(settings, &settings.accounts),
+        &settings.engine.harness_binaries,
+        time,
+    )
+}
+
 /// The native observation duty's body: the controller's one verdict
 /// first, stored in the slot; then, where that verdict leaves the fleet
 /// watched (live, unwatched or unreadable), the lanes.
@@ -3883,20 +3895,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
             snapshot: tick.wall,
             clock: tick.clock,
         };
-        let renewal = match ctx.settings.accounts_now() {
-            Ok(restated) => {
-                let accounts = agent_runtime::settings::Judged {
-                    read: Ok(restated.accounts),
-                };
-                agent_runtime::accounts::renewal::renew_ahead(
-                    &accounts::env(&ctx.settings, &accounts),
-                    &ctx.settings.engine.harness_binaries,
-                    time,
-                )
-            }
-            Err(e) => vec![format!("account-renewal-unread cause={e}")],
-        };
-        for line in renewal {
+        for line in renew_ahead(&ctx.settings, time) {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
@@ -4411,5 +4410,122 @@ mod tests {
         assert_eq!(decision["cap_mark"], json!(600_000));
         assert_eq!(decision["window_mark"], json!(67_965));
         assert_eq!(decision["reserve_applied"], json!(true));
+    }
+
+    /// The schedule over the load's account settings: a retirement
+    /// statement refused since the load stops no scheduled renewal of a
+    /// confined worker's configured home. The pass reaches the home's
+    /// window judgement, which comes after every setting read, so a token
+    /// outside its window shows the same reach as a due one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the row writes its own account folder and starts, ends and reaps its own worker process, dated by the wall clock the token's expiry is judged on"
+    )]
+    fn a_refused_retirement_statement_stops_no_scheduled_renewal() {
+        use agent_runtime::settings::{
+            ACCOUNT_DIRS_KEY, ACCOUNT_RETIRE_KEY, ACCOUNT_STATE_DIR_KEY, Roots,
+        };
+        use std::ffi::OsString;
+        use std::os::unix::process::CommandExt;
+
+        struct Worker(std::process::Child);
+        impl Drop for Worker {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("lane-a");
+        std::fs::create_dir(&home).unwrap();
+        let now = agent_runtime::clock::Clock::wall(&agent_runtime::clock::SystemClock)
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            home.join(".credentials.json"),
+            json!({"claudeAiOauth": {
+                "accessToken": "fixture-access", "refreshToken": "fixture-refresh",
+                "expiresAt": (now + 3600) * 1000,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let state = root.join("account-state");
+        let text = |path: &Path| path.to_str().unwrap().to_owned();
+        let environment: Vec<(OsString, OsString)> = [
+            ("HOME".to_owned(), text(&root)),
+            ("XDG_CONFIG_HOME".to_owned(), text(&root.join(".config"))),
+            ("XDG_DATA_HOME".to_owned(), text(&root.join(".local/share"))),
+            (
+                "XDG_STATE_HOME".to_owned(),
+                text(&root.join(".local/state")),
+            ),
+            ("XDG_CACHE_HOME".to_owned(), text(&root.join(".cache"))),
+            (ACCOUNT_DIRS_KEY.to_owned(), text(&home)),
+            (ACCOUNT_STATE_DIR_KEY.to_owned(), text(&state)),
+            (
+                ACCOUNT_RETIRE_KEY.to_owned(),
+                "lane-a=2027-02-30".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let settings = crate::settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &environment,
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            settings.accounts_now().is_err(),
+            "the fixture's retirement statement reads as refused"
+        );
+
+        let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+            .into_iter()
+            .find(|path| std::fs::metadata(path).is_ok())
+            .expect("no sleep binary");
+        let program = root.join("claude");
+        std::os::unix::fs::symlink(sleep, &program).unwrap();
+        // A multi-call binary picks its program by argv[0]; the kernel
+        // names the process by the file it ran.
+        let _worker = Worker(
+            std::process::Command::new(&program)
+                .arg0("sleep")
+                .arg("60")
+                .env_clear()
+                .env("AGENT_RUNTIME_CONFINED", "1")
+                .env("CLAUDE_CONFIG_DIR", &home)
+                .spawn()
+                .unwrap(),
+        );
+
+        let notes = renew_ahead(
+            &settings,
+            ReadTime {
+                snapshot: now,
+                clock: &agent_runtime::clock::SystemClock,
+            },
+        );
+        let log = std::fs::read_to_string(state.join("renewal.log")).unwrap_or_default();
+        assert!(
+            log.lines().any(|line| line.contains(&format!(
+                " account={} by=schedule outcome=not-due ",
+                text(&home)
+            ))),
+            "{notes:?} {log}"
+        );
     }
 }

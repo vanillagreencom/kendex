@@ -408,14 +408,10 @@ pub fn configured(
 ) -> Result<Vec<(Harness, String)>, String> {
     let mut configured: Vec<(Harness, String)> = Vec::new();
     for entry in account_dirs {
-        let relative = entry.strip_prefix("~/").unwrap_or(entry);
-        let dir = match (entry.starts_with('/'), home) {
-            (true, _) => entry.clone(),
-            (false, Some(home)) => Path::new(home).join(relative).display().to_string(),
-            (false, None) => {
-                notes.push(format!(
-                    "account-dir-unresolved entry={entry} cause=home-unset"
-                ));
+        let dir = match entry_dir(entry, home) {
+            Ok(dir) => dir,
+            Err(note) => {
+                notes.push(note);
                 continue;
             }
         };
@@ -427,6 +423,20 @@ pub fn configured(
         configured.push((harness, dir));
     }
     Ok(configured)
+}
+
+/// The folder one `account_dirs` entry names: the entry where absolute,
+/// else the entry, `~/` off, under `home`; the note saying why where it
+/// is under no home.
+pub(super) fn entry_dir(entry: &str, home: Option<&str>) -> Result<String, String> {
+    let relative = entry.strip_prefix("~/").unwrap_or(entry);
+    match (entry.starts_with('/'), home) {
+        (true, _) => Ok(entry.to_owned()),
+        (false, Some(home)) => Ok(Path::new(home).join(relative).display().to_string()),
+        (false, None) => Err(format!(
+            "account-dir-unresolved entry={entry} cause=home-unset"
+        )),
+    }
 }
 
 /// The harness whose account a configured directory holds, by its files:
@@ -1027,9 +1037,11 @@ fn renew_login(
 }
 
 /// The schedule's renewal of the Claude account at `dir`
-/// ([`renewal::renew_ahead`]), one line in the renewal log whatever it
-/// came to: renewed or refused, not yet due, or skipped where nothing
-/// could be asked, so a worker the schedule saw is never silent there.
+/// ([`renewal::renew_ahead`]). A home holding a token gets one line in the
+/// renewal log whatever it came to: renewed or refused, not yet due, or
+/// skipped where nothing could be asked. A home with no stored token, as
+/// one signed in through a token file, writes none: it is left to the
+/// account read that reports it.
 pub(super) fn renew_scheduled(ctx: &mut Ctx, dir: &str) {
     let harness = Harness::Claude;
     let Credential::Token {
