@@ -25,7 +25,7 @@ The watch recovers a stopped overseer by the stop's kind, which agent-runtime na
 1. A usage limit, spent credit or an empty pool is the account's limit. The overseer moves to the first account with room in the walk. If no account has room, the walled case is pending (§ Pending walled case).
 2. An ended or refused sign-in moves the overseer to another account at once, never back to the same one. The owner gets one notice naming the account to sign in again. With no other account, the walled case is pending, and its own account's reset does not resume it.
 3. An overload, a server error, a broken stream, a network drop, a safety flag or Codex's capacity refusal is the provider not answering. The wake resumes the overseer on its own account once per pass. The first turn that returns ends the episode, and so does a failure read after 30 minutes with none read. After 30 minutes the overseer moves to the first entry with room on another provider, a move asked and retried as any recovery is. With no such entry, or a move refused or asked no more, it is resumed still.
-4. The owner is told once, with the cause, when a walled case becomes pending, when its own account stays unread 30 minutes past its reset, and when the watch asks a transfer no more.
+4. The owner is told once, with the cause, when a walled case becomes pending, when its own account stays unread 30 minutes past its reset, and when the watch asks a transfer no more. The wake tells the owner once when no turn confirms a resume at the reset, naming the terminal and the line to type there.
 5. The owner's notices go through the overseer mailbox's owner channel, each kind once per episode. A notice the channel did not take is sent again on each pass until it lands, whatever its episode has done since.
 
 A walk that is refused or leaves an entry unread decides no successor: the watch walks again on the next pass.
@@ -38,6 +38,14 @@ A walled case is pending when its walk chooses no successor, or leaves a provide
 
 - The watch walks again on each pass. Once the walk chooses an account with room, the watch requests the transfer.
 - When the account judgement reads the overseer's own account with room, whatever mark it answers, and the pane, read with that room, stands idle, the watch asks the wake to resume the overseer there, once for the wall. The wake types the resume past the usage banner, as it does for a lane at a passed wall.
+
+The resume ends the case on the pass that asks it. The wake confirms the resume from the overseer's own transcript before it reads the screen, whatever banner stays on screen. A later wall on the same account is a new episode.
+
+A Herdr controller is walked and resumed the same way:
+
+- Its resume is bound to the controller generation, the native session and the account that read room. A record that lacks any of them is walked and never resumed at its reset.
+- The wake types the resume only while the record still names all three. A delivery after the account changed refuses `hc-room-account-moved`, and the next pass clears the resume.
+- Until the next case, the overseer's mail is typed past the banner under that binding.
 
 A turn run on the overseer, as one the owner types, holds the case on every pass it runs without ending it: nothing announces the wall again, resumes the overseer or moves it, whatever the account or the session's last failure reads. Once the turn stops, the case is pending as before, and only the walk or the resume ends it. This holds for a wall that a session's own record holds too.
 

@@ -4768,3 +4768,663 @@ subprocess.run([{runtime:?}, "controller", "adopt", "--record", path,
     assert!(pass(&mut body, &clock).is_empty());
     assert_eq!(fleet.turns("lead-herdr").len(), 2);
 }
+
+/// How the overseer's own account reads on an observation pass.
+#[derive(Clone, Copy)]
+enum Account {
+    /// Headroom left: the banner reads past.
+    Room,
+    /// Headroom 0 with no room, its reset named.
+    Spent,
+}
+
+/// A Claude overseer in a private Herdr terminal at a usage banner, the
+/// controller duty's pass and the wake run on it. The fake harness prints
+/// the banner and its composer and appends each line typed to `input`;
+/// with `working` it prints a working line under the banner after each.
+/// Its transcript holds the session header, so only a turn a row appends
+/// confirms a resume. Every `deliver` the wake runs is logged to `calls`
+/// as its kind and the room account it carries.
+struct HerdrQuota {
+    core: WakeCore,
+    relay: WakeRelay,
+    fleet: Fleet,
+    address: String,
+    session: &'static str,
+    input: PathBuf,
+    calls: PathBuf,
+    /// The fixture accounts A and B, plain directories.
+    first: PathBuf,
+    second: PathBuf,
+    /// Re-adopts on A once `gate` stands and the relay answers a screen
+    /// read: a re-adoption between a delivery's read and its input.
+    change_account: PathBuf,
+    gate: PathBuf,
+    slot: orch_runtime::watch::overseer::Slot,
+    walks: std::cell::Cell<u32>,
+    alerts: std::cell::RefCell<Vec<String>>,
+}
+
+impl HerdrQuota {
+    /// The fixture for the row `name`, or `None` where this process does
+    /// not run it: no `hc` on the path, or the parent of its isolated run.
+    fn start(name: &str, working: bool) -> Option<HerdrQuota> {
+        use agent_runtime::launch::shell_quote;
+        if !Command::new("hc")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+            || !isolated_row(name)
+        {
+            return None;
+        }
+        let core = WakeCore::start();
+        let root = core.root.path().to_path_buf();
+        let runtime = agent_runtime();
+        let calls = root.join("deliver-calls");
+        let change_account = root.join("change-account");
+        let gate = root.join("change-account-on-read");
+        let relay = WakeRelay::start(&core, &change_account, &gate);
+        let wrapper = root.join("runtime");
+        write_executable(
+            &wrapper,
+            format!(
+                r#"#!/usr/bin/env python3
+import os,sys
+args = sys.argv[1:]
+if args[0] == "deliver":
+    kind = "digest" if "--line-digest" in args else "paste" if "--line" in args else "read"
+    room = args[args.index("--controller-room-account") + 1] if "--controller-room-account" in args else "none"
+    with open({calls:?}, "a") as log:
+        log.write(kind + " " + room + "\n")
+os.environ.update(HOME={root:?}, XDG_RUNTIME_DIR={root:?}, HC_SOCKET={socket:?},
+    XDG_CONFIG_HOME={config:?}, XDG_STATE_HOME={state:?})
+os.execv({runtime:?}, [{runtime:?}] + args)
+"#,
+                socket = root.join("hc.sock"),
+                config = root.join("config"),
+                state = root.join("state"),
+            ),
+        );
+        let mut fleet = Fleet::with_agent_runtime(&wrapper);
+        fleet.settings = settings_with(
+            &fleet.root,
+            &wrapper,
+            &[("AGENT_RUNTIME_TMUX_VERIFY_SECS", "1")],
+        );
+        let first = root.join("fixture-account-A");
+        let second = root.join("fixture-account-B");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let session = "lead-quota-reset";
+        let transcript = fleet.session_file(session);
+        let input = root.join("accepted-input");
+        let program = root.join("claude");
+        let quote = |path: &Path| shell_quote(path.to_str().unwrap());
+        let header = json!({"type":"permission-mode", "permissionMode":"bypassPermissions",
+            "sessionId":session, "cwd":fleet.cwd});
+        let after_input = if working {
+            "printf '%s\\n' '✻ Resuming… (esc to interrupt)'"
+        } else {
+            ":"
+        };
+        write_executable(
+            &program,
+            format!(
+                "#!/bin/bash\nmkdir -p {parent}\nprintf '%s\\n' {header} > {transcript}\nstty -echo\nprintf '%s\\n' \"You've hit your session limit · resets 6pm (UTC)\" '❯\u{a0}' '  ? for shortcuts'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> {input}; {after_input}; done\n",
+                parent = quote(transcript.parent().unwrap()),
+                header = shell_quote(&header.to_string()),
+                transcript = quote(&transcript),
+                input = quote(&input),
+            ),
+        );
+        let cwd = fleet.cwd.to_str().unwrap();
+        let terminal = core.json(&[
+            "run",
+            "--json",
+            "--bg",
+            "--keep",
+            "--cwd",
+            cwd,
+            "--",
+            program.to_str().unwrap(),
+        ]);
+        let address = terminal["address"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + secs(8);
+        while !transcript.is_file() {
+            assert!(Instant::now() < deadline, "the quota fixture did not start");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Some(HerdrQuota {
+            core,
+            relay,
+            fleet,
+            address,
+            session,
+            input,
+            calls,
+            first,
+            second,
+            change_account,
+            gate,
+            slot: orch_runtime::watch::overseer::Slot::new(),
+            walks: std::cell::Cell::new(0),
+            alerts: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    fn adopt_command(&self, account: &Path) -> Command {
+        let mut command = self.core.command(agent_runtime());
+        command
+            .env("HC_SOCKET", &self.relay.socket)
+            .args(["controller", "adopt", "--terminal", &self.address])
+            .args(["--harness", "claude", "--cwd"])
+            .arg(&self.fleet.cwd)
+            .arg("--home")
+            .arg(&self.fleet.home)
+            .args(["--session-id", self.session, "--account"])
+            .arg(account)
+            .arg("--record")
+            .arg(self.fleet.fleet_file());
+        command
+    }
+
+    /// Adopt the terminal's foreground as the controller on `account`.
+    fn adopt(&self, account: &Path) -> Value {
+        let out = self.adopt_command(account).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        self.fleet.read_fleet()["controller"].clone()
+    }
+
+    fn record(&self) -> agent_runtime::controller::views::Record {
+        let path = self.fleet.fleet_file();
+        let state = orch_runtime::state::load(&path)
+            .unwrap()
+            .unwrap()
+            .into_fleet(&path)
+            .unwrap();
+        agent_runtime::controller::views::Record::read(state.overseer.as_ref()).unwrap()
+    }
+
+    fn key(&self) -> String {
+        self.record().terminal_key()
+    }
+
+    /// A baseline whose walled case under the terminal is pending since
+    /// `walled_at`, its own account's reset at `reset`.
+    fn pending(&self, walled_at: u64, reset: u64) -> Baseline {
+        let mut baseline = Baseline::default();
+        for (kind, value) in [
+            ("overseer-walled", "pending".to_owned()),
+            ("overseer-wall-reset", reset.to_string()),
+            ("overseer-walled-at", walled_at.to_string()),
+        ] {
+            baseline.apply(Change::Set {
+                kind: kind.into(),
+                identity: self.key(),
+                value,
+            });
+        }
+        baseline
+    }
+
+    /// One controller duty pass at `now`, its changes applied.
+    fn pass(&self, baseline: &mut Baseline, account: Account, now: u64) -> Produced {
+        use agent_runtime::accounts::walk::{WalkAnswer, Walked};
+        use agent_runtime::controller::views::{AccountState, MarkKind, Seat};
+        use agent_runtime::settings::Succession;
+        use orch_runtime::watch::overseer as native;
+        let path = self.fleet.fleet_file();
+        let state = orch_runtime::state::load(&path)
+            .unwrap()
+            .unwrap()
+            .into_fleet(&path)
+            .unwrap();
+        let marks = |_: &agent_runtime::controller::views::Caller, _: Option<&str>| {
+            let (key, value, own) = match account {
+                Account::Room => (
+                    native::MarkKey::Below,
+                    String::new(),
+                    (AccountState::HasRoom, Seat::Room),
+                ),
+                Account::Spent => (
+                    native::MarkKey::Reached(MarkKind::Headroom),
+                    "0".to_owned(),
+                    (AccountState::AtTrigger, Seat::NoRoom),
+                ),
+            };
+            Ok(native::Marks {
+                key,
+                value,
+                mark: String::new(),
+                succession: Succession::On,
+                account: String::new(),
+                resets: "2026-01-29T18:00:00Z".to_owned(),
+                status: String::new(),
+                reserve_only: false,
+                reason: String::new(),
+                headroom: String::new(),
+                context: native::ContextRead::Unjudged,
+                decision: None,
+                own: Some(own),
+            })
+        };
+        let walk = |_: &agent_runtime::accounts::walk::WalkRequest| {
+            self.walks.set(self.walks.get() + 1);
+            Ok(Walked {
+                answer: WalkAnswer::None,
+                walk: String::new(),
+                entries: 1,
+                skipped: Vec::new(),
+                walled: 0,
+                unmeasured: 0,
+                unread: Vec::new(),
+                deprecated: Vec::new(),
+            })
+        };
+        let judges = native::Judges {
+            scripts: native::scripts_dir(&self.fleet.root),
+            marks: &marks,
+            walk: &walk,
+            relaunch: &|_| panic!("the overseer is not relaunched"),
+            memory: &|_| agent_runtime::reading::Reading::Gone,
+        };
+        let produced = native::observe(
+            &native::Pass {
+                fleet: &state,
+                baseline,
+                readers: &lanes::Readers::kernel(),
+                judges: &judges,
+                settings: &self.fleet.settings.watch.get().unwrap(),
+                succession: Succession::On,
+                preference: None,
+                now,
+                transfer: &|_| panic!("the walk answered none: nothing transfers"),
+                context_record: None,
+                alert: &|_, text| {
+                    self.alerts.borrow_mut().push(text.to_owned());
+                    Ok(())
+                },
+                server: None,
+            },
+            &self.slot,
+        );
+        assert!(produced.failed.is_none(), "{:?}", produced.failed);
+        for change in produced.changes.clone() {
+            baseline.apply(change);
+        }
+        produced
+    }
+
+    fn verdict(&self) -> orch_runtime::watch::overseer::Verdict {
+        self.slot.read().unwrap().verdict
+    }
+
+    /// Spent passes from `now` until the wall is announced, then the pass
+    /// that walks it to pending; answers the next free instant.
+    fn wall_to_pending(&self, baseline: &mut Baseline, mut now: u64) -> u64 {
+        let key = self.key();
+        while baseline.get("overseer-walled", &key) != Some("announced") {
+            assert!(now < 10_000, "the wall was never announced");
+            self.pass(baseline, Account::Spent, now);
+            now += 1;
+        }
+        self.pass(baseline, Account::Spent, now);
+        assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+        now + 1
+    }
+
+    fn resume_row(&self, baseline: &Baseline) -> Option<String> {
+        baseline
+            .get(wake::RESUME_KIND, OVERSEER_TARGET)
+            .map(str::to_owned)
+    }
+
+    /// The room the record binds now on `account`.
+    fn room(&self, account: &Path) -> wake::Room {
+        let record = self.record();
+        wake::Room {
+            generation: record.generation.unwrap(),
+            session: self.session.to_owned(),
+            account: account.to_str().unwrap().to_owned(),
+        }
+    }
+
+    fn inputs(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.input)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.calls)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn pastes(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.starts_with("paste "))
+            .collect()
+    }
+
+    /// Append a native user turn with `text` to the session's transcript.
+    fn add_turn(&self, text: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(self.fleet.session_file(self.session))
+            .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"user", "message":{"role":"user", "content":text},
+                "sessionId":self.session, "cwd":self.fleet.cwd})
+        )
+        .unwrap();
+    }
+
+    /// A direct controller delivery of `line` under the room account
+    /// `account`, as the wake's resume would run it.
+    fn deliver_under(&self, account: &Path, line: &str) -> Value {
+        let controller = self.fleet.read_fleet()["controller"].clone();
+        let lookup = serde_json::to_string(&agent_runtime::controller::NativeLookup {
+            harness: agent_runtime::Harness::Claude,
+            home: Some(self.fleet.home.clone()),
+            cwd: self.fleet.cwd.clone(),
+            session_id: self.session.to_owned(),
+        })
+        .unwrap();
+        let out = self
+            .core
+            .command(agent_runtime())
+            .env("HC_SOCKET", &self.relay.socket)
+            .args(["deliver", "--controller-generation"])
+            .arg(controller["generation"].to_string())
+            .args(["--controller-binding", &controller["herdr"].to_string()])
+            .args(["--controller-lookup", &lookup])
+            .args(["--session-id", self.session, "--controller-room-account"])
+            .arg(account)
+            .args(["--line", line, "--controller-record"])
+            .arg(self.fleet.fleet_file())
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+
+/// Box 4: a Herdr overseer at a confirmed usage wall reaches the walled
+/// case, is walked once, waits pending, and once its own account reads
+/// room its resume row binds that room and one wake types it.
+#[test]
+fn a_walled_herdr_overseer_is_walked_and_resumed_at_its_reset_by_the_wake() {
+    let Some(quota) = HerdrQuota::start(
+        "a_walled_herdr_overseer_is_walked_and_resumed_at_its_reset_by_the_wake",
+        false,
+    ) else {
+        return;
+    };
+    quota.adopt(&quota.first);
+    let key = quota.key();
+    let mut baseline = Baseline::default();
+    let now = quota.wall_to_pending(&mut baseline, 1_000);
+    assert_eq!(quota.walks.get(), 1);
+    let walled_at = baseline.get("overseer-walled-at", &key).unwrap().to_owned();
+    assert!(
+        quota
+            .alerts
+            .borrow()
+            .iter()
+            .any(|text| text.starts_with("overseer-walled-pending:") && text.contains(&key)),
+        "{:?}",
+        quota.alerts.borrow()
+    );
+    assert_eq!(quota.resume_row(&baseline), None);
+    quota.pass(&mut baseline, Account::Room, now);
+    let row = quota
+        .resume_row(&baseline)
+        .expect("the resume at the reset");
+    assert!(
+        row.starts_with(&format!("usage-limit|{key}|"))
+            && row.contains(&format!("|wall:{walled_at}|room:")),
+        "{row}"
+    );
+    assert_eq!(wake::wall_room(&row), Some(quota.room(&quota.first)));
+    assert_eq!(baseline.get("overseer-walled", &key), None);
+
+    let clock = FakeClock::new();
+    let mut body = quota.fleet.body();
+    let woken = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(woken.failed.is_none(), "{:?}", woken.failed);
+    let typed = quota.inputs();
+    assert_eq!(typed.len(), 1, "{typed:?}");
+    assert!(typed[0].contains("account's usage limit, which has since reset"));
+    assert_eq!(quota.pastes(), [format!("paste {}", quota.first.display())]);
+}
+
+/// Box 1: a resume typed behind a usage banner that stays on screen, with
+/// the resumed turn working under it, is confirmed on a later pass by the
+/// exact native turn alone, and typed once.
+#[test]
+fn herdr_reset_confirms_a_late_exact_native_turn_behind_a_retained_banner_once() {
+    let Some(quota) = HerdrQuota::start(
+        "herdr_reset_confirms_a_late_exact_native_turn_behind_a_retained_banner_once",
+        true,
+    ) else {
+        return;
+    };
+    quota.adopt(&quota.first);
+    let key = quota.key();
+    let mut baseline = quota.pending(1, 100);
+    quota.pass(&mut baseline, Account::Room, 100);
+    let row = quota
+        .resume_row(&baseline)
+        .expect("the resume at the reset");
+    let clock = FakeClock::new();
+    let mut body = quota.fleet.body();
+    let sent = run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(
+        rendered(&sent),
+        ["EVENT wake-unconfirmed overseer cause=turn-pending resume=usage-limit"]
+    );
+    let typed = quota.inputs();
+    assert_eq!(typed.len(), 1);
+
+    quota.add_turn("a different native turn");
+    let unmatched = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(
+        !rendered(&unmatched)
+            .iter()
+            .any(|line| line.starts_with("EVENT wake-delivered")),
+        "{unmatched:?}"
+    );
+    quota.add_turn(&typed[0]);
+    quota.pass(&mut baseline, Account::Room, 200);
+    assert_eq!(
+        quota.verdict(),
+        orch_runtime::watch::overseer::Verdict::Live
+    );
+    assert_eq!(baseline.get("overseer-walled", &key), None);
+    assert_eq!(quota.resume_row(&baseline), Some(row));
+    let screen = quota.core.json(&["get", "--json", &quota.address]);
+    let read = quota
+        .core
+        .command("hc")
+        .args(["read", &quota.address])
+        .output()
+        .unwrap();
+    let read = String::from_utf8_lossy(&read.stdout);
+    assert!(
+        read.contains("You've hit your session limit") && read.contains("esc to interrupt"),
+        "{screen}: {read}"
+    );
+    let confirmed = run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(
+        rendered(&confirmed),
+        ["EVENT wake-delivered overseer resume=usage-limit"]
+    );
+    assert!(
+        run_once(&mut body, &baseline, &clock)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert_eq!(quota.inputs(), typed);
+    assert_eq!(quota.pastes().len(), 1);
+}
+
+/// Box 2: a resume row asked on account A types nothing once the same
+/// foreground is re-adopted at the same generation on account B, a
+/// delivery under A refuses at admission, one under B refuses under the
+/// input lock when A returns between its read and its send, and the next
+/// controller pass clears the stale row.
+#[test]
+fn herdr_reset_refuses_an_earlier_accounts_room_after_readoption() {
+    let Some(quota) = HerdrQuota::start(
+        "herdr_reset_refuses_an_earlier_accounts_room_after_readoption",
+        false,
+    ) else {
+        return;
+    };
+    let original = quota.adopt(&quota.first);
+    let mut baseline = quota.pending(1, 100);
+    quota.pass(&mut baseline, Account::Room, 100);
+    let row = quota
+        .resume_row(&baseline)
+        .expect("the resume at the reset");
+    assert_eq!(wake::wall_room(&row), Some(quota.room(&quota.first)));
+
+    let changed = quota.adopt(&quota.second);
+    for field in ["generation", "herdr", "session_id"] {
+        assert_eq!(original[field], changed[field], "re-adoption moved {field}");
+    }
+    let clock = FakeClock::new();
+    let mut body = quota.fleet.body();
+    let stale = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(stale.failed.is_none(), "{:?}", stale.failed);
+    assert!(stale.events.is_empty(), "{stale:?}");
+    assert_eq!(quota.calls(), Vec::<String>::new());
+
+    let admitted = quota.deliver_under(&quota.first, "stale room types nothing");
+    assert_eq!(
+        admitted["refusal"]["key"], "hc-room-account-moved",
+        "{admitted}"
+    );
+
+    let change: Vec<String> = {
+        let command = quota.adopt_command(&quota.first);
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_str().unwrap().to_owned())
+            .collect()
+    };
+    write_executable(
+        &quota.change_account,
+        format!(
+            "#!/usr/bin/env python3\nimport os, subprocess\nos.environ['HC_SOCKET'] = {:?}\nsubprocess.run({}, check=True, stdout=subprocess.DEVNULL)\n",
+            quota.relay.socket,
+            json!(change)
+        ),
+    );
+    std::fs::write(&quota.gate, "").unwrap();
+    let locked = quota.deliver_under(&quota.second, "moved room types nothing");
+    assert_eq!(locked["refusal"]["key"], "paste-unsent", "{locked}");
+    assert_eq!(
+        locked["refusal"]["fields"],
+        json!([["cause", "hc-room-account-moved"]])
+    );
+    assert_eq!(
+        quota.fleet.read_fleet()["controller"]["account"],
+        json!(quota.first)
+    );
+    assert_eq!(quota.inputs(), Vec::<String>::new());
+
+    quota.adopt(&quota.second);
+    quota.pass(&mut baseline, Account::Room, 101);
+    assert_eq!(quota.resume_row(&baseline), None);
+}
+
+/// Box 3: a resume no native turn ever confirms ends nothing it holds: the
+/// case ended at the ask, the owner is told once on the next wake pass,
+/// later mail is typed past the banner under the row's room, and the next
+/// wall on the same account is walked and resumed by a new row.
+#[test]
+fn an_unconfirmed_herdr_reset_ends_its_episode_and_lets_mail_and_the_next_wall_through() {
+    let Some(quota) = HerdrQuota::start(
+        "an_unconfirmed_herdr_reset_ends_its_episode_and_lets_mail_and_the_next_wall_through",
+        false,
+    ) else {
+        return;
+    };
+    quota.adopt(&quota.first);
+    let key = quota.key();
+    let mut baseline = quota.pending(1, 100);
+    quota.pass(&mut baseline, Account::Room, 100);
+    let row = quota
+        .resume_row(&baseline)
+        .expect("the resume at the reset");
+    let clock = FakeClock::new();
+    let mut body = quota.fleet.body();
+    run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(quota.inputs().len(), 1);
+
+    let mut now = 100 + agent_runtime::stop::PROVIDER_PATIENCE.as_secs();
+    let mut notices = Vec::new();
+    for _ in 0..3 {
+        quota.pass(&mut baseline, Account::Room, now);
+        now += 1;
+        assert_eq!(baseline.get("overseer-walled", &key), None);
+        let woken = run_once(&mut body, &baseline, &clock).unwrap();
+        assert!(woken.failed.is_none(), "{:?}", woken.failed);
+        notices.push(quota.fleet.notices());
+    }
+    assert_eq!(quota.inputs().len(), 1, "the resume was typed again");
+    let told = &notices[0];
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains(&format!("terminal {}", quota.address))
+            && told[0].contains("lane-mail inbox --item overseer"),
+        "{told:?}"
+    );
+    assert_eq!(notices[1], *told);
+    assert_eq!(notices[2], *told);
+    assert_eq!(
+        quota.fleet.mark(OVERSEER_TARGET).unwrap().owner,
+        Some(orch_runtime::watch::owner_alert::Word::Alerted)
+    );
+
+    baseline.apply(Change::Set {
+        kind: UNREAD_KIND.into(),
+        identity: OVERSEER_TARGET.into(),
+        value: "quota-mail".into(),
+    });
+    let mailed = run_once(&mut body, &baseline, &clock).unwrap();
+    assert!(mailed.failed.is_none(), "{:?}", mailed.failed);
+    assert_eq!(quota.inputs().len(), 2);
+    let room = format!(" {}", quota.first.display());
+    assert!(
+        quota.calls().iter().all(|call| call.ends_with(&room)),
+        "{:?}",
+        quota.calls()
+    );
+
+    let walks = quota.walks.get();
+    now = quota.wall_to_pending(&mut baseline, now);
+    assert_eq!(quota.walks.get(), walks + 1);
+    assert_eq!(quota.resume_row(&baseline), None);
+    quota.pass(&mut baseline, Account::Room, now);
+    let next = quota.resume_row(&baseline).expect("the next wall's resume");
+    assert_ne!(next, row);
+    run_once(&mut body, &baseline, &clock).unwrap();
+    assert_eq!(quota.inputs().len(), 3);
+}
