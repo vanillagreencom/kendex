@@ -35,29 +35,37 @@ fn version_prints_the_protocol_reply() {
 }
 
 #[test]
-fn unattended_words_match_the_runtime_launch_for_each_overseer_harness() {
+fn unattended_words_match_the_runtime_launch_for_the_requested_role() {
     use agent_runtime::Harness;
-    use agent_runtime::launch::{self, LaunchIntent};
+    use agent_runtime::launch::{self, CONTROLLER_AGENT, LaunchIntent};
 
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().canonicalize().unwrap();
-    for harness in Harness::ALL {
+    let cases = Harness::ALL
+        .into_iter()
+        .map(|harness| (harness, false))
+        .chain([(Harness::Copilot, true)]);
+    for (harness, controller) in cases {
         // Leave out per-launch options so the builder spells just the two
         // groups of arguments the query must return, in launch order.
         let intent: LaunchIntent = serde_json::from_value(serde_json::json!({
             "harness": harness,
             "cwd": cwd,
             "question_tool": "off",
+            "agent": controller.then_some(CONTROLLER_AGENT),
         }))
         .unwrap();
         let launch = launch::build(&intent).unwrap();
-        let out = Command::new(binary())
-            .env_clear()
-            .env("PATH", &cwd)
-            .current_dir(&cwd)
-            .args(["unattended-words", "--harness", harness.name()])
-            .output()
-            .unwrap();
+        let mut query = Command::new(binary());
+        query.env_clear().env("PATH", &cwd).current_dir(&cwd).args([
+            "unattended-words",
+            "--harness",
+            harness.name(),
+        ]);
+        if controller {
+            query.arg("--controller");
+        }
+        let out = query.output().unwrap();
         assert!(
             out.status.success(),
             "{harness}: {}",
