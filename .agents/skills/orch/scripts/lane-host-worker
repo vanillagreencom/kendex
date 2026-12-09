@@ -1305,6 +1305,8 @@ class Assignment:
             argv.append("--access-only")
         answer = run(self.runtime, argv, self.root, self.root_fd, failure)
         reply = runtime_reply(answer.stdout)
+        if self.seat.access_only and answer.returncode == 2 and not reply:
+            raise Refusal(failure, "runtime-usage")
         if answer.returncode or reply.get("ok") is not True:
             raise runtime_refusal(reply, failure)
 

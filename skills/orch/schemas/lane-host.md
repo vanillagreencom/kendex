@@ -447,6 +447,8 @@ For other harnesses, the grant binds the directory writable so native refresh ca
 
 Seat refusals carry `worker-seat-untrusted` with a cause: `seat-parent-missing`, `seat-parent-not-canonical` or `seat-parent-writable` for the seat's parent path, `seat-directory`, `seat-replaced`, `seat-view`, `seat-view-legacy`, `sign-in-missing` for an enrolled seat without its native sign-in file, or `sign-in-untrusted`. Export refusals carry `worker-github-export` with `export-missing`, `export-not-canonical` or `export-writable` for the export path, `export-owner`, `export-replaced`, `token-missing` or `token-untrusted`.
 
+Claude sign-in staging refuses with `worker-seat-unconfirmed cause=runtime-usage` when the enrolled agent-runtime rejects `--access-only` with a usage exit and no protocol reply. Check that the enrolled executable supports `process worker-seat --access-only` and update it if needed. The provider does not retry without the flag.
+
 The in-view gate checks the exact mounts and variables the grant lists, including each mount's access mode and pinned identity. A replaced directory or any other mount or variable refuses release with `worker-network-unavailable` before the workload starts.
 
 #### Worker tasks

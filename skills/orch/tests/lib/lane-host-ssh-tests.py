@@ -280,6 +280,28 @@ class WorkerNetworkTests(unittest.TestCase):
                 launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
             self.assertEqual(error.exception.key, "checkout-missing")
 
+    def test_worker_seat_reports_runtime_usage_without_retrying(self):
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            root = Path(directory)
+            runtime = root / "agent-runtime"
+            runtime.write_text("""#!/bin/sh
+printf '%s\\n' "$9" >> calls
+printf '%s\\n' 'fixture-runtime-stderr' >&2
+exit 2
+""")
+            runtime.chmod(0o700)
+            assignment_type = self.entry["Assignment"]
+            assignment = assignment_type.__new__(assignment_type)
+            assignment.root, assignment.root_fd, assignment.runtime = root, None, runtime
+            assignment.seat = SimpleNamespace(harness="claude", access_only=True)
+            with self.assertRaises(self.entry["Refusal"]) as error:
+                assignment.copy_sign_in(root / "seat", root / "stage")
+            self.assertEqual(error.exception.reply(),
+                             {"key": "worker-seat-unconfirmed", "cause": "runtime-usage"})
+            self.assertEqual((root / "calls").read_text().splitlines(), ["--access-only"])
+
     def test_final_gate_frame_distinguishes_a_refusal_from_successful_exec_eof(self):
         for frame in (b"", b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"io-failed","cause":"errno-2"}}\n'):
             with self.subTest(frame=frame):
