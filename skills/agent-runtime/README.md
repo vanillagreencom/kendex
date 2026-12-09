@@ -110,7 +110,7 @@ For a confined first start, put the effective core socket in a dedicated directo
 - The `kendex.launch` label also tells the guard to hold the terminal without opening a shell. It is the label reserved for controller adoption.
 - A launch, controller start or succession whose request names `repo` (`OWNER/REPO`) labels its terminal `kendex.repo` with that value, beside `kendex.launch`. A controller's terminal also carries `kendex.attempt`.
 - A request that names no `repo` writes no `kendex.repo` label. The runtime derives none from the folder or its git remote.
-- orch's `start-controller` and `request-transfer` fill the controller's `repo` where the request names none: from the start's watch `--repo`, else from the running watch's record.
+- orch's `start-controller` and `request-transfer` fill the controller's `repo` where the request names none: from the start's watch `--repo`, else from the watch's flags record (`oversee-watch.flags` beside the fleet state, which stays after the watch stops).
 
 To learn which host the next `controller start` opens on, run `agent-runtime controller host --record FILE`. Add `--socket PATH` when the start takes one.
 

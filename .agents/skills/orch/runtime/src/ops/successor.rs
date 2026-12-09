@@ -64,7 +64,9 @@ pub fn brief(harness: Harness, handoff: &str) -> String {
 /// overseer's. A harness outside the four is refused by its name first,
 /// since no brief is spelled for it. A pending that names no repository
 /// takes the item repository: a start's own watch words' first `--repo`
-/// ([`words_repo`]), else the running watch's record ([`watch_repo`]).
+/// ([`words_repo`]), else the watch's flags record ([`watch_repo`]):
+/// `oversee-watch.flags` beside the fleet state, which stays after the
+/// watch stops.
 pub fn overseer_defaults(
     request: &mut crate::ops::Request,
     path: &Path,
@@ -195,8 +197,10 @@ mod defaults_tests {
                 )
                 .unwrap();
             }
-            // The words oversee.md's start writes: the program, `watch run
-            // --file`, the cadence and one `--repo` pair per repository.
+            // The watch words that
+            // ../../../workflows/oversee.md § Controller start and adoption
+            // writes: the program, `watch run --file`, the cadence, `--since`
+            // and one `--repo` pair per repository.
             let words = words.map(|repos| {
                 let mut words: Vec<String> = [
                     "/abs/orch-runtime",
@@ -206,6 +210,8 @@ mod defaults_tests {
                     "/abs/state.json",
                     "--interval",
                     "240",
+                    "--since",
+                    "2026-01-01T00:00:00Z",
                 ]
                 .map(str::to_owned)
                 .to_vec();
