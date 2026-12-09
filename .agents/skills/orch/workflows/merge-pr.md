@@ -280,14 +280,14 @@ Split the remaining `.children` rows by `state_type`:
 
 An active child pauses the merge. Ask the user, per child, whether this PR landed its work:
 
-- Yes closes the child Done. A static SSH lane requests the close through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with the child, its live state, the PR and the owner's disposition.
+- Yes closes the child Done. A static SSH or confined local lane requests the close through [Controller tracker writes](start-worktree.md#controller-tracker-writes) with the child, its live state, the PR and the owner's disposition.
 - No appends it to `[SAFE_IDS]`.
 - Abort stops § 4.1.
 
 With `[SAFE_IDS]` still empty, go to § 5. Otherwise detach each safe child, so the merge does not cascade it to Done.
 
 - A detached child keeps its project and takes no new parent. The project-management skill's references/filing.md groups related items by project or label, never by parent.
-- A static SSH lane requests each detach and related link through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes), with the child, parent, live state and PR. A local lane runs one detach pair per safe ID:
+- A static SSH or confined local lane requests each detach and related link through [Controller tracker writes](start-worktree.md#controller-tracker-writes), with the child, parent, live state and PR. An unconfined local lane runs one detach pair per safe ID:
 
 ```bash
 .agents/skills/linear/scripts/linear.sh issues update [SAFE_ID] --remove-parent && .agents/skills/linear/scripts/linear.sh issues add-relation [SAFE_ID] --related [ISSUE]
@@ -439,7 +439,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    **Linear only from here**, under [SKILL.md § Tracker Resolution](../SKILL.md#tracker-resolution): the rest of this step runs for a Linear item alone.
 
-   - A static SSH lane requests completion through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes). The controller owns the tracker write. A local lane owns its completion after the merge.
+   - A static SSH or confined local lane requests completion through [Controller tracker writes](start-worktree.md#controller-tracker-writes). The controller owns the tracker write. An unconfined local lane owns its completion after the merge.
    - The runtime's [Lane close](../references/lane-reach.md#lane-close) can recover the lane's recorded proofs from the merged pull request, including a delivery with partial evidence.
    - The overseer owns the remaining post-merge checks on the same item.
 
@@ -482,7 +482,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Where no box needs a tick or an Evidence line, omit both `--done-when-met` and `--evidence-file`.
    - A section of plain bullets with no checkbox takes `all`, which ticks nothing and sets Done.
 
-   For a static SSH request, include the live item state, the merged PR or direct delivery receipt, `[MERGED_AT]`, each selected box and its proof, and any approved Triage binding. The controller reads the merge or direct delivery, resolves the evidence and approval independently, runs the same completion command and returns its proof and state. A local lane runs:
+   For a request to the controller, include the live item state, the merged PR or direct delivery receipt, `[MERGED_AT]`, each selected box and its proof, and any approved Triage binding. The controller reads the merge or direct delivery, resolves the evidence and approval independently, runs the same completion command and returns its proof and state. An unconfined local lane runs:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/linear/scripts/linear.sh issues complete [ISSUE] --post-merge-at [MERGED_AT] --done-when-met [MET_BOXES] --evidence-file [EVIDENCE_FILE]
@@ -493,7 +493,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Hold a rate-limited completion under the linear skill's `patterns/workflow-actions.md` § Quota Holds. Never record it as a failed step.
    - A required supersession that fails stays a tracker-completion failure after Done.
      - Keep the transition and its structured `supersession-incomplete` diagnostic.
-     - Then retry through the same owner and completion command, with the action and options the diagnostic gives and without summary flags. A static SSH lane uses the existing ask and the recorded partial receipt.
+     - Then retry through the same owner and completion command, with the action and options the diagnostic gives and without summary flags. A static SSH or confined local lane uses the existing ask and the recorded partial receipt.
      - That retry succeeds only after an open child's disposition.
    - Done alone does not prove these effects completed.
    - A canceled or unreadable issue is a tracker failure, not a merge record. Carry the diagnostic into § 6, and claim no tracker completion.
@@ -512,7 +512,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Read `.parent_id` from the live issue. Empty: go to step 3.
    - Fetch the parent with its bundle. Children, or an `agent:multi` label, make the parent a container, unless its read reports `in_pr_bundle` true ([skill-rules.md § Coordination](../references/skill-rules.md#coordination)). Not a container: go to step 3.
    - An unreadable parent is a tracker failure.
-   - Close the container through the runtime's serialized close, which keeps it open while a child is open. A static SSH lane requests the operation through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with the observed parent, child outcome and delivery proof. The controller runs the command and returns its result. A local lane runs:
+   - Close the container through the runtime's serialized close, which keeps it open while a child is open. A static SSH or confined local lane requests the operation through [Controller tracker writes](start-worktree.md#controller-tracker-writes) with the observed parent, child outcome and delivery proof. The controller runs the command and returns its result. An unconfined local lane runs:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime container-close [MAIN_REPO_ROOT] [PARENT_ID]

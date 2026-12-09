@@ -52,6 +52,8 @@ WORKTREE_RELATIVE_SYMLINKS = "ui/.env=../.env.worktree"
 WORKTREE_MKDIRS = "tmp"
 ```
 
+A sandboxed orch lane that works a Linear item refuses `lane-settings-unlinked` unless its worktree links `.env.local`, which `fix-links` links into a worktree that already exists.
+
 For pnpm or Next.js, leave `node_modules` out of `WORKTREE_SYMLINKS` and set `WORKTREE_SETUP_CMD = "pnpm install --frozen-lockfile"`. Each worktree then receives its own dependencies. pnpm hard-links packages from its store.
 
 Hosted creates run this command on the lane host. The provider must deliver private files before the create that runs setup.

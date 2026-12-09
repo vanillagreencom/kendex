@@ -1571,6 +1571,12 @@ fn init_checkout(fleet: &Fleet, path: &Path) {
         assert!(out.status.success(), "{}", stderr(&out));
     }
     fleet_origin(fleet, path);
+    // The checkout's private file links to the overseer's, holding the
+    // workers' Linear token, as worktree setup links it: a relaunch runs
+    // from the lane's checkout and reads the token through that link.
+    let overseer = fleet.runner.state_dir();
+    plant_worker_token(overseer);
+    std::os::unix::fs::symlink(overseer.join(".env.local"), path.join(".env.local")).unwrap();
 }
 
 /// The fleet's origin on `checkout` and on the fleet's own checkout, under

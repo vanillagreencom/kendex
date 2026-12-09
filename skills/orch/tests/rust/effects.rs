@@ -5603,6 +5603,7 @@ fn add_fixture_worktree(repo: &Path, wt: &Path) {
             "lane",
         ],
     );
+    link_private_file(repo, wt);
 }
 
 /// A repository under `dir` with one linked worktree on branch `lane` as
@@ -7769,6 +7770,13 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
     );
     let path = tool_path(&[&bin]);
     let trees = root.join("trees").display().to_string();
+    // The overseer's private file names itself for the package to link
+    // into each worktree, as a fleet whose lanes take Linear items does.
+    std::fs::write(
+        repo.join(".env.local"),
+        "WORKTREE_SYMLINKS=\".env.local\"\n",
+    )
+    .unwrap();
     let created = program(worktree_cli())
         .args(["create", "KEN-2135", "--no-checkout"])
         .env("PATH", &path)
@@ -7891,6 +7899,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         } else {
             git(&repo, &["worktree", "add", "-q", &at, "-b", case]);
         }
+        link_private_file(&repo, &wt);
         let calls = root.join(format!("{case}.calls"));
         let cli = root.join(format!("{case}.worktree"));
         write_executable(
@@ -15769,6 +15778,56 @@ fn pi_root_ready(root: &Path) {
     .unwrap();
 }
 
+/// The suite's worker-token plant writes only under the temporary root: a
+/// temporary root inside a checkout whose private file links to the
+/// operator's leaves that file's bytes, mode and inode as they stood, and a
+/// working directory whose own private file links there is refused.
+#[test]
+fn the_worker_token_plant_leaves_a_private_file_above_the_temporary_root_as_it_stands() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let checkout = dir.path().canonicalize().unwrap();
+    let out = program("git")
+        .args(["-C", &checkout.display().to_string(), "init", "-q"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git init: {}", stderr(&out));
+    let operator = checkout.join("operator.env");
+    std::fs::write(&operator, "LINEAR_API_KEY=operator-key\n").unwrap();
+    std::fs::set_permissions(&operator, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&operator, checkout.join(".env.local")).unwrap();
+    let root = checkout.join("tmp");
+    let [cwd, linked] = ["isolated-cwd", "linked"].map(|name| root.join(name));
+    for dir in [&cwd, &linked] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&operator, linked.join(".env.local")).unwrap();
+    let stood = |path: &Path| {
+        let meta = std::fs::metadata(path).unwrap();
+        (
+            std::fs::read(path).unwrap(),
+            meta.mode() & 0o7777,
+            meta.ino(),
+        )
+    };
+    let before = stood(&operator);
+
+    plant_worker_token_within(&[&root], &cwd);
+    assert_eq!(stood(&operator), before);
+    let planted = stood(&cwd.join(".env.local"));
+    assert_eq!(
+        (planted.0.as_slice(), planted.1),
+        (
+            &b"LINEAR_WORKER_APP_TOKEN=worker-token-fixture\n"[..],
+            0o600
+        )
+    );
+
+    let refused = std::panic::catch_unwind(|| plant_worker_token_within(&[&root], &linked));
+    assert!(refused.is_err(), "a plant through a link out of the root");
+    assert_eq!(stood(&operator), before);
+}
+
 #[test]
 fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_run_on() {
     let dir = tempfile::tempdir().unwrap();
@@ -15801,6 +15860,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
         "export PI_CODING_AGENT_DIR=$HOME/relocated-pi\n",
     )
     .unwrap();
+    plant_worker_token(&work);
     // The real executable reading the project's private file.
     let launch = |item: &str| {
         let mut request = launch_request(item, &work);
@@ -17428,6 +17488,7 @@ impl Confined {
             ],
         );
         plant_credential(&wt);
+        link_private_file(state, &wt);
         wt
     }
 }
@@ -18502,6 +18563,10 @@ fn a_connected_lane_relaunches_with_fleet_state_outside_git() {
     fleet["lanes"] = json!([stopped]);
     runner.write_fleet(&fleet);
 
+    // The lane's private file links to the executor's, the overseer the
+    // relaunch runs under.
+    std::fs::remove_file(wt.join(".env.local")).unwrap();
+    std::os::unix::fs::symlink(executor.join(".env.local"), wt.join(".env.local")).unwrap();
     let mut request = launch_request("KEN-2196", &wt);
     request["repo"] = json!("o/connected");
     let report = effect_report(&runner.op_fleet_in(&executor, &request, &settings));
@@ -19443,7 +19508,7 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
         std::fs::write(
             root.join(".env.local"),
             format!(
-                "WORKTREE_BASE_DIR=\"{}\"\nWORKTREE_MKDIRS=\"{scratch}\"\nWORKTREE_RELATIVE_SYMLINKS=\"tmp={scratch}\"\n",
+                "WORKTREE_BASE_DIR=\"{}\"\nWORKTREE_MKDIRS=\"{scratch}\"\nWORKTREE_RELATIVE_SYMLINKS=\"tmp={scratch}\"\nWORKTREE_SYMLINKS=\".env.local\"\n",
                 alias.display()
             ),
         ).unwrap();

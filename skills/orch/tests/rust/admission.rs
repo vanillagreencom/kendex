@@ -98,6 +98,7 @@ impl Fleet {
             skills.join("github"),
         )
         .unwrap();
+        plant_worker_token(&fleet.state_dir());
         fleet
     }
 
@@ -158,6 +159,7 @@ impl Fleet {
         if let Some(url) = origin {
             git(&repo, &["remote", "add", "origin", url]);
         }
+        link_private_file(&self.state_dir(), &repo);
         repo
     }
 

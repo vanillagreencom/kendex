@@ -1302,7 +1302,9 @@ pub struct Grants {
     /// lists them because the lane still holds those accounts' credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<PathBuf>,
-    /// Seat views and their entry mounts, in parent-first order.
+    /// Mounts from a host path to another path inside, in parent-first
+    /// order after the writable and read-only binds: seat views and their
+    /// entries, and a file the lane reads in place of a host file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_mounts: Vec<SeatMount>,
     /// Paths inside a writable grant kept read-only, such as the settings
@@ -1335,7 +1337,7 @@ pub struct Grants {
     pub file: PathBuf,
 }
 
-/// A mount from a host path to a path in the lane's seat view.
+/// A mount from a host path to a path inside the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatMount {
     pub source: PathBuf,
@@ -1633,26 +1635,56 @@ fn linux_words_with_masks(
             pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
         }
     }
-    for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
+    for name in UNSET_VARS.iter().chain(&LINEAR_CREDENTIALS) {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
     words.push(plain("--"));
     words
 }
 
+/// The pane's variables the harness never inherits beside
+/// [`LINEAR_CREDENTIALS`]: tmux's, which reach the operator's server, and
+/// the SSH agent's socket.
+const UNSET_VARS: [&str; 3] = ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"];
+
+/// Each Linear credential the linear package reads (its `lib/common.sh`),
+/// and the workers' token Fleet publishes beside them. The wrapper unsets
+/// each, since one in the pane's environment outranks a checkout's private
+/// settings file or stands in for one that names none, so a lane signs in
+/// to Linear only with what the settings its launch grants hold; a launcher
+/// that projects a private file for a lane removes each one's lines. The
+/// static SSH provider keeps its own copy (lane-host-ssh
+/// `LINEAR_CREDENTIALS`).
+pub const LINEAR_CREDENTIALS: [&str; 7] = [
+    "LINEAR_API_KEY",
+    "LINEAR_API_KEY_OVERRIDE",
+    "LINEAR_APP_ASSIGNABLE_CLIENT_ID",
+    "LINEAR_APP_TOKEN",
+    "LINEAR_CLIENT_ID",
+    "LINEAR_CLIENT_SECRET",
+    "LINEAR_WORKER_APP_TOKEN",
+];
+
 struct CredentialMask {
     directory: PathBuf,
     preserve_harness: bool,
 }
 
+/// The masks a launch's wrapper takes. Each Linear token store is made
+/// where absent first: a mask needs its folder to stand, and one the
+/// operator's next Linear call made after the window opened would stand
+/// unmasked in it.
 fn checked_credential_masks() -> Result<Vec<CredentialMask>> {
+    for store in linear_token_stores() {
+        make_private_folder(&store)?;
+    }
     credential_masks()
         .filter_map(|(_, mask)| mask.transpose())
         .collect()
 }
 
 fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<CredentialMask>>)> {
-    std::env::home_dir()
+    let home = std::env::home_dir()
         .filter(|path| path.is_absolute())
         .into_iter()
         .flat_map(|home| {
@@ -1661,7 +1693,67 @@ fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<Credential
                 let mask = credential_mask(&path, relative == ".fleet");
                 (path, mask)
             })
-        })
+        });
+    home.chain(linear_token_stores().into_iter().map(|path| {
+        let mask = credential_mask(&path, false);
+        (path, mask)
+    }))
+}
+
+/// The folders the linear package keeps the operator's minted Linear
+/// sign-in in, as its `lib/auth.sh` `linear_private_paths` names them:
+/// `kendex/linear-oauth` under `XDG_CACHE_HOME`, else `~/.cache`, and
+/// `kendex-linear-oauth-<uid>` under `TMPDIR`, else `/tmp`. A token there
+/// signs in with the controller's full grant until it expires, so no lane
+/// reads it. Only absolute folders: a relative one names no folder this
+/// process and the operator's shell agree on.
+#[allow(
+    unsafe_code,
+    reason = "read the real user id the linear package names its temporary store by"
+)]
+fn linear_token_stores() -> Vec<PathBuf> {
+    let set = |name: &str| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let cache = match set("XDG_CACHE_HOME") {
+        Some(cache) => Some(cache),
+        None => std::env::home_dir()
+            .filter(|home| !home.as_os_str().is_empty())
+            .map(|home| home.join(".cache")),
+    };
+    let mut stores: Vec<PathBuf> = cache
+        .map(|cache| cache.join("kendex").join("linear-oauth"))
+        .into_iter()
+        .collect();
+    #[cfg(unix)]
+    {
+        // SAFETY: getuid takes no arguments and touches no caller memory.
+        let uid = unsafe { libc::getuid() };
+        let tmp = set("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp"));
+        stores.push(tmp.join(format!("kendex-linear-oauth-{uid}")));
+    }
+    stores.retain(|store| store.is_absolute());
+    stores
+}
+
+/// `path` and each absent folder above it made owner-only, as the linear
+/// package's own store under its `umask 077` makes them; one that stands
+/// is kept as it is.
+#[cfg(unix)]
+fn make_private_folder(path: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| Error::io("make confinement mask", path, error))
+}
+
+#[cfg(not(unix))]
+fn make_private_folder(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).map_err(|error| Error::io("make confinement mask", path, error))
 }
 
 fn credential_mask(path: &Path, is_fleet: bool) -> Result<Option<CredentialMask>> {

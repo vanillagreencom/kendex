@@ -359,6 +359,7 @@ pub fn isolated() -> Command {
     // directory that is the ceiling itself and would walk up from it.
     let cwd = std::env::temp_dir().join("isolated-cwd");
     std::fs::create_dir_all(&cwd).expect("the isolated working directory");
+    plant_worker_token(&cwd);
     let mut command = program(binary());
     command
         .arg("--no-private-env")
@@ -1242,6 +1243,7 @@ impl Runner {
     /// The binary run from `checkout`, whose settings roots it reads, with
     /// `extra` environment over the runner's own.
     pub fn run_in(&self, checkout: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        plant_worker_token(checkout);
         let mut command = isolated();
         command
             .args(["--state-dir", &self.state_dir().display().to_string()])
@@ -1317,6 +1319,7 @@ impl Runner {
             Some(tools) => tool_path(&[path_prefix, tools.as_path()]),
             None => tool_path(&[path_prefix]),
         };
+        plant_worker_token(checkout);
         let mut command = isolated();
         command
             .args(["--state-dir", &self.state_dir().display().to_string()])
@@ -1595,6 +1598,109 @@ pub fn plant_fixture_origin(dir: &Path) {
         let out = git(&["remote", "add", "origin", &origin]);
         assert!(out.status.success(), "the fixture origin: {}", stderr(&out));
     }
+}
+
+/// The lane checkout `lane`'s private file linked to the overseer
+/// checkout `overseer`'s and excluded in the common git directory, as the
+/// worktree package links and excludes a file `WORKTREE_SYMLINKS` names, so
+/// a confined Linear lane launched there reads the workers' token and its
+/// tree stays clean.
+pub fn link_private_file(overseer: &Path, lane: &Path) {
+    std::os::unix::fs::symlink(overseer.join(".env.local"), lane.join(".env.local"))
+        .expect("the lane's private file link");
+    let out = program("git")
+        .arg("-C")
+        .arg(lane)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "the common git directory: {}",
+        stderr(&out)
+    );
+    let info = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()).join("info");
+    std::fs::create_dir_all(&info).expect("git's info folder");
+    let exclude = info.join("exclude");
+    let held = std::fs::read_to_string(&exclude).unwrap_or_default();
+    if !held.lines().any(|line| line == "/.env.local") {
+        std::fs::write(&exclude, format!("{held}/.env.local\n")).expect("git's exclude");
+    }
+}
+
+/// The workers' Linear token in the private file the binary reads when run
+/// from `dir`, a checkout's top or the isolated working directory, under
+/// the ceiling that stops git at the temporary root: `dir`'s `.env.local`,
+/// or the file it links to. A file that names a token keeps it; one that
+/// names none gains the line, as Fleet publishes it, so a confined launch
+/// of a Linear item hands its lane a token rather than refusing
+/// `linear-worker-credential-missing`. Written whole by rename, owner-only,
+/// as rows share the isolated working directory. The file must lie under
+/// a scratch root rows make their worlds in: the temporary root, or
+/// cargo's for a confined row, whose wrapper replaces `/tmp`.
+pub fn plant_worker_token(dir: &Path) {
+    plant_worker_token_within(
+        &[
+            std::env::temp_dir().as_path(),
+            Path::new(env!("CARGO_TARGET_TMPDIR")),
+        ],
+        dir,
+    );
+}
+
+/// [`plant_worker_token`] held to `roots`: a file outside them, such as an
+/// operator's private file a checkout above the temporary root links to,
+/// is refused and left as it stands.
+pub fn plant_worker_token_within(roots: &[&Path], dir: &Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    const LINE: &str = "LINEAR_WORKER_APP_TOKEN=worker-token-fixture\n";
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| std::fs::canonicalize(root).expect("a scratch root"))
+        .collect();
+    let link = std::fs::canonicalize(dir)
+        .expect("the checkout")
+        .join(".env.local");
+    let file = match std::fs::canonicalize(&link) {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => link,
+        Err(e) => panic!("the private file {}: {e}", link.display()),
+    };
+    assert!(
+        roots.iter().any(|root| file.starts_with(root)),
+        "the private file {} is outside the scratch roots {roots:?}",
+        file.display(),
+    );
+    let held = match std::fs::read_to_string(&file) {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("the private file {}: {e}", file.display()),
+    };
+    if held
+        .lines()
+        .any(|line| line.starts_with("LINEAR_WORKER_APP_TOKEN="))
+    {
+        return;
+    }
+    let mut text = held;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(LINE);
+    let tmp = file.with_file_name(format!(
+        ".env.local.{}.{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut staged| staged.write_all(text.as_bytes()))
+        .expect("the private file's next text");
+    std::fs::rename(&tmp, &file).expect("the private file in place");
 }
 
 /// The class and reason a test's launch states.

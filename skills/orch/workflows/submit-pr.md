@@ -234,7 +234,7 @@ The local review is advisory. It never blocks submission, and none of those outc
 - Send blockers and fix-category suggestions to `⤵ workflows/dev-fix.md § 1-3 → § 1.2 tail`, with context `worktree`, `lifecycle: "managed"`, `issue_id`, `items` (the blockers and fix-category suggestions) and `source: local-review`.
 - File the `category: "issue"` suggestions, and the fix round's escalated items that clear the filing bar of [finding-disposition.md](../../reviewer/references/finding-disposition.md):
   1. Build an audit-input file at `tmp/audit-local-review-YYYYMMDD-HHMMSS.json` per `.agents/skills/project-management/schemas/audit-issues-input.md` with `source: "local-review"`.
-  2. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination), then `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9`.
+  2. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination). For Linear on a static SSH or confined local lane, use the controller handoff in [review-pr.md § 8](review-pr.md#8-summary-and-issue-audit). Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9`.
   3. Each escalated item takes the `origin` its `outcome` maps to in [review-pr.md](review-pr.md) § 8.
   4. List the created IDs in the PR body.
 
