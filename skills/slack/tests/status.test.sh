@@ -151,6 +151,51 @@ sk_run -- listen --status --root "$BETA"
 assert_eq "$READS=$(field "$OUT" state)=$(field "$OUT" cause)" "[true, false]=failing=app-not-in-channel" \
   "a running relay whose app leaves its channel reads failing at its next membership read, a minute on"
 
+# A 429 on the membership read ends it unretried, so no root's poll waits out
+# Retry-After, and the relay asks again only once Retry-After has passed. The
+# API's sleep and clock are injected: each row is [sleeps, membership reads,
+# app_in_channel, last_error] after the start poll, after a poll a minute on
+# inside a 120 s Retry-After, and after a poll at 120 s once the 429 is gone.
+GAMMA="$(sk_new_root gamma)"
+sk_bind "$GAMMA"
+sk_ctl /_test/calls-reset >/dev/null
+sk_ctl /_test/fault '{"method": "users.conversations", "status": 429, "retry_after": 120, "times": 9}' >/dev/null
+LIMITED="$(cd "$SK_TMP/home" && env -i PATH="$PATH" HOME="$SK_TMP/home" LANG=C PYTHONDONTWRITEBYTECODE=1 \
+  GIT_CEILING_DIRECTORIES="$GIT_CEILING_DIRECTORIES" AGENT_RUNTIME_CACHE="$AGENT_RUNTIME_CACHE" SLACK_ORCH_DIR="$SK_ROOT/skills/orch" \
+  SLACK_BOT_TOKEN="$SK_TOKEN" SLACK_OWNERS="$OWNERS" SLACK_API_URL="$SK_URL" KENDEX_USER_HANDLE="$HANDLE" SLACK_POLL_SECONDS=1 \
+  python3 - "${SK_BIN%/*}/lib" "$GAMMA" "$SK_URL" <<'PY' | sed -n '$p'
+import json, pathlib, sys, time, urllib.request
+sys.path.insert(0, sys.argv[1])
+from api import Slack
+from relay import Relay
+from settings import load
+
+status = pathlib.Path(sys.argv[2]) / "tmp/slack/status.json"
+now = time.time()
+sleeps = []
+settings = load()
+api = Slack(settings.token, settings.api_url, clock=lambda: now, sleep=sleeps.append)
+relay = Relay([pathlib.Path(sys.argv[2])], settings, api, lambda: now)
+def read():
+    calls = json.load(urllib.request.urlopen(sys.argv[3] + "/_test/state", timeout=10))["calls"]
+    record = json.loads(status.read_text())
+    return [list(sleeps), calls.count("users.conversations"), record["app_in_channel"], record["last_error"]]
+relay.run(True)
+reads = [read()]
+now += 60
+relay.poll_once()
+reads.append(read())
+urllib.request.urlopen(urllib.request.Request(sys.argv[3] + "/_test/faults-reset", b"{}"), timeout=10).close()
+now += 60
+relay.poll_once()
+reads.append(read())
+print(json.dumps(reads))
+PY
+)"
+LIMIT_ROW='[[], 1, null, "slack-rate-limited=users.conversations"]'
+assert_eq "$LIMITED" "[$LIMIT_ROW, $LIMIT_ROW, [[], 2, true, \"\"]]" \
+  "a rate-limited membership read waits no Retry-After, keeps its refusal through the wait and reads again after it"
+
 jq '.last_poll = (.last_poll - 30) | .connection = "connected"' "$STATUS" > "$SK_TMP/stale.json" && cp "$SK_TMP/stale.json" "$STATUS"
 STALE_SINCE="$(python3 -c 'import json, sys, time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(json.load(open(sys.argv[1]))["last_poll"])))' "$STATUS")"
 row

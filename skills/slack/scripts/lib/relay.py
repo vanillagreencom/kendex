@@ -2292,10 +2292,14 @@ class Relay:
         private channel to a member alone
         (https://docs.slack.dev/reference/methods/users.conversations), so
         a bound channel absent from it is one whose messages the app never
-        hears."""
+        hears. The read runs on the worker every root's poll waits on, so a
+        429 ends it unretried and the last answer or refusal stands until
+        Slack's Retry-After has passed."""
+        if not self.api.method_ready("users.conversations"):
+            return
         try:
             self.joined = {str(item["id"]) for item in self.api.paged(
-                "users.conversations", "channels", user=self.bot_user, types="private_channel")}
+                "users.conversations", "channels", retries=0, user=self.bot_user, types="private_channel")}
         except Refusal as err:
             self.joined = err
         self.joined_at = self.clock()
