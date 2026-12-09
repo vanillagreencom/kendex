@@ -1421,3 +1421,19 @@ fn registry_window(model: &str, agent_dir: &Path, deadline: &Deadline) -> Option
     let path = std::env::var_os("PATH").unwrap_or_default();
     context::pi_registry_window(model, agent_dir, &path, bound)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Reserve;
+
+    /// An unset reserve keeps a sixth of the plain window mark up to its
+    /// ceiling: a 128000 capacity's 115200 mark keeps 19200, a 1200000
+    /// window's 1080000 mark, whose sixth is 180000, keeps 150000, and a
+    /// reading with no window keeps the ceiling.
+    #[test]
+    fn an_unset_reserve_scales_with_the_window_up_to_its_ceiling() {
+        assert_eq!(Reserve::Scaled.tokens(Some(128_000), 90), 19_200);
+        assert_eq!(Reserve::Scaled.tokens(Some(1_200_000), 90), 150_000);
+        assert_eq!(Reserve::Scaled.tokens(None, 90), 150_000);
+    }
+}

@@ -3985,14 +3985,14 @@ done
     };
     assert_eq!(normal("start", json!({})).0, 0);
     let recorded = mailbox.join("context.json");
-    let out = usage(30_000);
+    let out = usage(130_000);
     assert_eq!(out.0, 0, "{}", out.2);
     let first = fs::read(&recorded).expect("Herdr usage must reach the overseer mailbox");
     let sample: Value = serde_json::from_slice(&first).unwrap();
     let key = sample["pane_key"].as_str().unwrap();
     assert!(key.starts_with("hc-"), "{sample}");
     assert_eq!(sample["session_id"], SESSION);
-    assert_eq!(sample["tokens"], 30_000);
+    assert_eq!(sample["tokens"], 130_000);
 
     let fleet_bytes = fs::read(&fleet).unwrap();
     let mut unstarted: Value = serde_json::from_slice(&fleet_bytes).unwrap();
@@ -4004,7 +4004,7 @@ done
     assert_eq!(out.0, 2, "{out:?}");
     assert!(
         out.2
-            .contains("lane-mail-check: agent-unobserved=task tokens=30000"),
+            .contains("lane-mail-check: agent-unobserved=task tokens=130000"),
         "{out:?}"
     );
     assert_eq!(
@@ -4165,7 +4165,7 @@ done
     assert!(stderr(&out).contains("hc-caller-unproved"), "{out:?}");
     assert_eq!(fs::read(&recorded).unwrap(), measured);
 
-    assert_eq!(usage(30_000).0, 0);
+    assert_eq!(usage(130_000).0, 0);
     let lead = core
         .root
         .join(".cache/lane-mail/copilot-leads")
@@ -4176,7 +4176,7 @@ done
     assert_eq!(out.0, 2, "{out:?}");
     assert!(
         out.2
-            .contains("lane-mail-check: agent-unobserved=task tokens=30000"),
+            .contains("lane-mail-check: agent-unobserved=task tokens=130000"),
         "{out:?}"
     );
     fs::write(&fleet, "unreadable fleet JSON").unwrap();
