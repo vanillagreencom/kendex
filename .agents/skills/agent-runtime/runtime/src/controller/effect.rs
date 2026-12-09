@@ -1740,16 +1740,14 @@ fn succeed(
     // It has only its reply left to make once the job holds the lease, so
     // the job lets it exit first, within the bound.
     operation.await_caller_gone()?;
-    // The successor's window comes to the front where the predecessor's
-    // stood there, before that window's close leaves tmux to pick the next
-    // one. Focus is presentation: an unread answer or a refused select
-    // changes nothing of the hand-over.
+    // Move viewers before the predecessor can exit and leave tmux to pick
+    // another window. Focus is best effort and does not decide retirement.
     if let (Some(pane), Some(previous)) = (
         pane.tmux(),
         overseer.extra.get("pane").and_then(Value::as_str),
-    ) && host::window_in_front(&pane.server, previous)
+    ) && names_pane_on(&overseer, &pane.server)
     {
-        let _ = host::select_window(pane);
+        host::follow_window(pane, previous);
     }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the

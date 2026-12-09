@@ -977,6 +977,202 @@ impl Drop for PrivatePane {
     }
 }
 
+#[test]
+fn succession_moves_only_sessions_viewing_the_predecessor() {
+    use serde_json::{Value, json};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct Attached(std::process::Child);
+    impl Drop for Attached {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mux = PrivatePane::start(&cwd);
+    let lane = mux.tmux(&["new-window", "-dPt", "probe:", "-F", "#{window_id}"]);
+    let lane = lane.trim();
+    for viewer in ["group viewer", "lane viewer"] {
+        mux.tmux(&["new-session", "-ds", viewer, "-t", "probe"]);
+    }
+    // Give both viewers a last window other than the successor. Otherwise
+    // tmux's fallback on close can land on the successor by chance.
+    for viewer in ["probe", "group viewer", "lane viewer"] {
+        mux.tmux(&["select-window", "-t", &format!("={viewer}:{lane}")]);
+        if viewer != "lane viewer" {
+            mux.tmux(&["select-window", "-t", &format!("={viewer}:{}", mux.window)]);
+        }
+    }
+    mux.tmux(&["new-session", "-ds", "independent"]);
+    mux.tmux(&["link-window", "-s", &mux.window, "-t", "=independent:"]);
+    let _viewer = Attached(
+        isolation::program("tmux")
+            .arg("-S")
+            .arg(&mux.socket)
+            .args(["-C", "attach-session", "-t", "=independent"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let attached = Instant::now() + Duration::from_secs(5);
+    while mux
+        .tmux(&[
+            "display-message",
+            "-pt",
+            "=independent:",
+            "#{session_attached}",
+        ])
+        .trim()
+        != "1"
+    {
+        assert!(
+            Instant::now() < attached,
+            "the independent client did not attach"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let current = |name| {
+        mux.tmux(&[
+            "display-message",
+            "-pt",
+            &format!("={name}:"),
+            "#{window_id}",
+        ])
+        .trim()
+        .to_owned()
+    };
+    let viewers = ["probe", "group viewer", "independent", "lane viewer"];
+    let previous = mux.window.as_str();
+    for (viewer, before) in viewers
+        .into_iter()
+        .zip([previous, previous, previous, lane])
+    {
+        assert_eq!(current(viewer), before, "{viewer} before succession");
+    }
+
+    let record = cwd.join("workflow-state-oversee.json");
+    let controller = json!({
+        "generation": 1, "runtime": "tmux", "harness": "claude", "cwd": cwd,
+        "server": mux.server_pid.to_string(), "server_start": mux.server_start,
+        "server_socket": mux.socket, "pane": mux.pane, "window": mux.window,
+    });
+    std::fs::write(&record, json!({"controller": controller}).to_string()).unwrap();
+    transfer_to_answering_claude(&mux, &cwd, &record, &controller);
+    // The initiating process must exit before the job can retire its pane.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let state = loop {
+        let state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        if state["intents"][0]["outcome"] != "not-started" {
+            assert_eq!(state["intents"][0]["outcome"], "confirmed", "{state}");
+            break state;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "transfer did not settle: {state}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(state["controller"]["generation"], 2, "{state}");
+    let successor_pane = state["controller"]["pane"].as_str().unwrap();
+    let successor = mux.tmux(&["display-message", "-pt", successor_pane, "#{window_id}"]);
+    let successor = successor.trim();
+    assert_ne!(successor, previous);
+    assert!(
+        !mux.tmux(&["list-windows", "-a", "-F", "#{window_id}"])
+            .lines()
+            .any(|id| id == previous)
+    );
+    for (viewer, after) in viewers
+        .into_iter()
+        .zip([successor, successor, successor, lane])
+    {
+        assert_eq!(current(viewer), after, "{viewer} after succession");
+    }
+}
+
+fn transfer_to_answering_claude(
+    mux: &PrivatePane,
+    cwd: &Path,
+    record: &Path,
+    expected: &serde_json::Value,
+) {
+    use agent_runtime::{launch::shell_quote, session::claude_slug};
+    use serde_json::json;
+
+    let home = cwd.join("account");
+    plant_login(&home);
+    let transcripts = home.join("projects").join(claude_slug(cwd));
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let program = cwd.join("claude");
+    write_executable(
+        &program,
+        format!(
+            r#"#!/bin/bash
+while [ "$#" -gt 0 ]; do
+    case "$1" in --session-id) id=$2; shift ;; esac
+    shift
+done
+[ -n "$id" ] || exit 1
+file={transcripts}/"$id.jsonl"
+printf '{{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":%s}}\n' "$id" {cwd_json} > "$file"
+stty -echo
+printf '❯ \n  ? for shortcuts\n'
+while IFS= read -r line; do
+    [ "$line" = 'take over' ] || continue
+    printf '%s\n' '{{"type":"user","message":{{"role":"user","content":"take over"}}}}' '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ready"}}]}}}}' >> "$file"
+    printf '❯ \n  ? for shortcuts\n'
+done
+"#,
+            transcripts = shell_quote(transcripts.to_str().unwrap()),
+            cwd_json = shell_quote(&json!(cwd).to_string()),
+        ),
+    );
+    let (request, brief, handoff, mail) = (
+        cwd.join("request.json"),
+        cwd.join("brief.md"),
+        cwd.join("handoff.md"),
+        cwd.join("mail"),
+    );
+    std::fs::write(&brief, "take over\n").unwrap();
+    std::fs::write(&handoff, "Start here: generation=1\n").unwrap();
+    write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
+    std::fs::write(&request, json!({
+        "expected": expected, "cause": "dead", "session": mux.session, "brief_file": brief,
+        "successor": {"harness": "claude", "account": home, "cwd": cwd, "permission": "bypass", "handoff": handoff},
+    }).to_string()).unwrap();
+    let output = isolation::program(binary())
+        .current_dir(cwd)
+        .env(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            format!("claude={}", program.display()),
+        )
+        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+        .args(["controller", "transfer", "--effect-exit", "--record"])
+        .arg(record)
+        .arg("--request")
+        .arg(&request)
+        .arg("--socket")
+        .arg(&mux.socket)
+        .arg("--mail-program")
+        .arg(&mail)
+        .arg("--mail-root")
+        .arg(cwd)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        isolation::stderr(&output)
+    );
+}
+
 /// `inspect` on a record written at `path`, the reply's result.
 fn inspect(path: &std::path::Path, record: &serde_json::Value) -> serde_json::Value {
     std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();
