@@ -300,10 +300,16 @@ fn lane_mounts(
 ///   the overseer's, and the lane would read its own whole.
 /// - `lane-settings-unlinked`, for a Linear lane, where the `checkout`
 ///   holds no file of that name: the lane's Linear helper loads its own
-///   checkout's file alone, so it would read no token. A launch from that
-///   checkout, as the watch's relaunch runs, loads the same absent file as
-///   the overseer's and refuses the same way.
+///   checkout's file alone, so it would read no token. A Linear lane's
+///   relaunch, which the watch runs from that checkout, finds no file there
+///   either and refuses the same way.
 /// - The worker token's refusals, [`worker_token`]'s.
+///
+/// Known limit: the watch's relaunch runs from the lane's checkout, so its
+/// settings look for the private file there. A relaunched lane with no
+/// linked file there that does no Linear work, or one with its own copy,
+/// can still read the main checkout's file. A first launch masks it.
+/// KEN-6408 closes the limit.
 ///
 /// It lives in `runtime_dir`, one per private file and `linear`, the only
 /// inputs of its text: lanes that take the same text share it, and a later
@@ -358,7 +364,7 @@ fn lane_settings(
                 ("private", &shown),
                 (
                     "fix",
-                    "link the lane's private file to the overseer's, which holds LINEAR_WORKER_APP_TOKEN: add it to WORKTREE_SYMLINKS",
+                    "link the lane's private file to the overseer's, which holds LINEAR_WORKER_APP_TOKEN: add it to WORKTREE_SYMLINKS, then run the worktree skill's fix-links for this checkout from the main checkout",
                 ),
             ],
         )
@@ -2043,8 +2049,10 @@ mod tests {
     /// for an item that does Linear work, the workers' token, bound over the
     /// file its settings load names; or a refusal by cause where it cannot
     /// hand that token or the lane would read a file of its own, or none. A
-    /// launch from the lane's checkout, as the watch's relaunch runs, is
-    /// judged alike. Lanes whose stand-in text has the same inputs share one.
+    /// launch from the lane's checkout, as the watch's relaunch runs, looks
+    /// for the private file there; the relaunch rows pin what it finds, its
+    /// known limit included. Lanes whose stand-in text has the same inputs
+    /// share one.
     #[test]
     #[cfg(unix)]
     #[allow(
@@ -2265,11 +2273,14 @@ mod tests {
                     Outcome::Refused(unlinked, None),
                 )
             },
+            // Known relaunch limit, not intended behavior: the relaunch
+            // finds no file in the lane's checkout, mounts nothing, and the
+            // main checkout's file stays readable. KEN-6408 closes it.
             Row {
                 relaunch: true,
                 lane: LaneFile::Absent,
                 ..row(
-                    "relaunch, no Linear work, unlinked",
+                    "known relaunch limit: no Linear work, unlinked, main file unmasked",
                     "issue-7",
                     Some(WORKER),
                     Outcome::NoMount,
