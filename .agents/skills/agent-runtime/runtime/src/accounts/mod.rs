@@ -1714,11 +1714,15 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// model window's rate is one lane's, since no lane on another model spends
 /// it). It is a lane's rate only where a lane was live at the sample; where
 /// none was, it is some other spender's, so a lane is charged no less than
-/// the setting. The sample's occupancy is the charged lanes whose current
-/// session on the account began at or before the sample (`session_since`,
-/// which every launch and relaunch rewrites), never the lanes live now, so a
-/// lane launched or relaunched onto the account after the sample, which
-/// spent none of it, cannot dilute the per-lane burn the sample measured.
+/// the setting. The sample's occupancy is this repository's charged lanes
+/// whose current session on the account began at or before the sample
+/// (`session_since`, which every launch and relaunch rewrites), never the
+/// lanes live now, so a lane launched or relaunched onto the account after
+/// the sample, which spent none of it, cannot dilute the per-lane burn the
+/// sample measured. The provider's lanes beyond the local count, the other
+/// repositories' lanes, carry no start and count as spenders at the sample.
+/// For one usage sample after another repository's burst of launches, the
+/// repositories that did not launch read more room than the account has.
 ///
 /// Each seated controller also shares the measured rate. A running
 /// session's mark still uses the account's current reading.
@@ -2402,8 +2406,8 @@ pub struct FleetFacts {
     pub replaced_provider_lane: Option<(Harness, String)>,
     /// The instant, as epoch seconds, each charged lane began spending on
     /// its account, per canonical config dir, where its record names one:
-    /// the lanes live at a usage sample are the charged lanes whose instant
-    /// is at or before it.
+    /// this repository's lanes live at a usage sample are the charged lanes
+    /// whose instant is at or before it.
     pub started: BTreeMap<String, Vec<u64>>,
     /// On a `cloud-session` host, the config dirs the caller's repository rule
     /// gives this checkout's repository; `None` for every other launch.
@@ -2470,17 +2474,20 @@ fn judge(
         .unwrap_or(0)
         .saturating_sub(u32::from(replaced));
     let claims = local_claims.max(provider_claims);
-    // The lanes live at the reading's sample: the charged lanes that began
-    // spending on the account at or before it. A reading with no sample
-    // age uses one local lane where present. The provider's extra lanes
-    // have no start time and are projected as arriving after the sample.
+    // The lanes live at the reading's sample: the local charged lanes that
+    // began spending on the account at or before it, plus the provider's
+    // lanes beyond the local count. Those belong to other repositories and
+    // carry no start, so they count at the sample (`projection` states the
+    // limit this sets after another repository's burst). A reading with no
+    // sample age uses one lane where any is charged.
     let sampled = match row.usage_age_s {
-        None => u32::from(local_claims > 0),
+        None => u32::from(claims > 0),
         Some(age) => {
             let sample_at = now as f64 - age;
-            facts.started.get(&row.canon).map_or(0, |starts| {
+            let local = facts.started.get(&row.canon).map_or(0, |starts| {
                 starts.iter().filter(|s| **s as f64 <= sample_at).count()
-            }) as u32
+            }) as u32;
+            local + provider_claims.saturating_sub(local_claims)
         }
     };
     let bind_session = own_question(req)

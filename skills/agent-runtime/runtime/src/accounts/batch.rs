@@ -1131,8 +1131,10 @@ mod tests {
             );
         }
 
-        // The provider knows which lanes are current, while only the
-        // fleet's recorded start can place a lane at the old usage sample.
+        // Repositories spending one account inside the provider's 4 lanes.
+        // Lanes started before the sample (NOW - 600) all count, so 1 and 3
+        // local lanes divide by the same 4 spenders. A local lane started
+        // after the sample stays out: 2 local + 1 provider extra = 3.
         let mut usage = local(dir, 70, json!([]), None).raw;
         usage["usage_age_s"] = json!(600);
         usage["usage_rate_state"] = json!("measured");
@@ -1148,29 +1150,35 @@ mod tests {
             AccountRow::parse(&usage, &settings).unwrap(),
             AccountRow::parse(&provider[0], &settings).unwrap(),
         ];
-        let facts = FleetFacts {
-            charges: [(wall::canon(dir), 1)].into_iter().collect(),
-            started: [(wall::canon(dir), vec![NOW - 3600])].into_iter().collect(),
-            ..FleetFacts::default()
-        };
         let req = PickRequest {
             lane: Some(dir.to_owned()),
             projected: true,
             ..req
         };
-        let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
-        assert_eq!(reply["answer"], json!("walled"), "{reply}");
-        assert_eq!(reply["record"]["claims"], json!(4), "{reply}");
-        assert_eq!(
-            reply["record"]["burn_pct_per_lane_hour"],
-            json!(15),
-            "{reply}"
-        );
-        assert_eq!(
-            reply["record"]["projected_headroom_pct"],
-            json!(-45),
-            "{reply}"
-        );
+        for (starts, burn, headroom) in [
+            (vec![NOW - 3600], json!(3.75), json!(11.25)),
+            (vec![NOW - 3600; 3], json!(3.75), json!(11.25)),
+            (vec![NOW - 3600, NOW - 3600, NOW - 60], json!(5), json!(5)),
+        ] {
+            let facts = FleetFacts {
+                charges: [(wall::canon(dir), starts.len() as u32)]
+                    .into_iter()
+                    .collect(),
+                started: [(wall::canon(dir), starts.clone())].into_iter().collect(),
+                ..FleetFacts::default()
+            };
+            let reply = pick(&rows, &req, Naming::Judge, &facts, &settings, &tokens, NOW).reply();
+            let record = &reply["record"];
+            assert_eq!(record["claims"], json!(4), "{starts:?}: {reply}");
+            assert_eq!(
+                record["burn_pct_per_lane_hour"], burn,
+                "{starts:?}: {reply}"
+            );
+            assert_eq!(
+                record["projected_headroom_pct"], headroom,
+                "{starts:?}: {reply}"
+            );
+        }
     }
 
     #[test]
