@@ -1759,7 +1759,7 @@ pub fn decode_directive_send(line: &str) -> Option<DirectiveSend> {
 }
 
 #[cfg(test)]
-#[path = "mailbox_tests/tests.rs"]
+#[path = "../../tests/rust/mailbox_repeat.rs"]
 mod repeat_tests;
 
 #[cfg(test)]
