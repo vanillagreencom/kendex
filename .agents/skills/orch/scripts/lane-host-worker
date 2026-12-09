@@ -1145,7 +1145,8 @@ class WorkerSeat:
 
         The registration names the assignment's group record for the
         renewal's stop check, and lands before the access token is staged.
-        A failed staging holds no token, so its registration goes.
+        A failed first staging holds no token, so its registration goes; a
+        relaunch's keeps the view an earlier launch staged, and its own.
         """
         fd = os.open(self.path / CREDENTIALS_LOCK,
                      os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -1158,6 +1159,7 @@ class WorkerSeat:
             with contextlib.suppress(FileExistsError):
                 registry.mkdir(mode=0o700)
             entry = registry / name
+            registered = metadata(entry) is not None
             with tempfile.NamedTemporaryFile(mode="w", dir=registry, prefix=".", delete=False) as stream:
                 staged = Path(stream.name)
                 try:
@@ -1175,13 +1177,14 @@ class WorkerSeat:
             try:
                 yield
             except BaseException:
-                entry.unlink(missing_ok=True)
+                if not registered:
+                    entry.unlink(missing_ok=True)
                 raise
         finally:
             os.close(fd)
 
     def release(self, name):
-        """Drop the registration once the assignment's staged token is discarded."""
+        """Drop the registration of an assignment that can never launch again."""
         (self.path / FENCED / name).unlink(missing_ok=True)
 
 
@@ -1370,13 +1373,18 @@ class Assignment:
             raise Refusal("worker-seat-untrusted", "seat-view-legacy")
         if self.seat.access_only or metadata(self.seat_view) is None:
             self.seat.check()
-        # Every Claude launch is an admission: one staged before the
-        # registration existed gets it here.
+        # Every Claude launch is an admission and stages the enrolled file's
+        # current token: a renewal may have rotated it after an earlier
+        # launch of this assignment ended.
         admitted = (self.seat.admission(self.registration, self.process) if self.seat.access_only
                     else contextlib.nullcontext())
         with admitted:
             if metadata(self.seat_view) is None:
                 self.stage_seat()
+            elif self.seat.access_only:
+                # agent-runtime replaces the file whole, so a group of an
+                # earlier launch still holding the view never reads it absent.
+                self.copy_sign_in(self.seat.path, self.seat_view)
         entry = metadata(self.seat_view)
         if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
             raise Refusal("worker-seat-untrusted", "seat-view")
@@ -1684,16 +1692,19 @@ class Assignment:
     def stop(self, phase):
         if phase is None:
             return "absent"
-        if phase in ("stopped", "closing"):
-            return "stopped"
-        if phase != "stopping":
-            self.write_phase("stopping")
-        result = self.process_result("stop")
-        stopped = result.get("stop")
-        if not isinstance(stopped, dict) or stopped.get("outcome") not in ("stopped", "already-gone"):
-            cause = stopped.get("cause") or stopped.get("outcome") if isinstance(stopped, dict) else None
-            raise Refusal("process-stop-unconfirmed", cause)
-        self.write_phase("stopped")
+        if phase not in ("stopped", "closing"):
+            if phase != "stopping":
+                self.write_phase("stopping")
+            result = self.process_result("stop")
+            stopped = result.get("stop")
+            if not isinstance(stopped, dict) or stopped.get("outcome") not in ("stopped", "already-gone"):
+                cause = stopped.get("cause") or stopped.get("outcome") if isinstance(stopped, dict) else None
+                raise Refusal("process-stop-unconfirmed", cause)
+            self.write_phase("stopped")
+        # A stopped assignment never launches again, so a renewal need not
+        # wait on the token its view still holds until close.
+        if self.seat is not None and self.seat.access_only:
+            self.seat.release(self.registration)
         return "stopped"
 
     def close(self, phase):
@@ -1707,10 +1718,6 @@ class Assignment:
             self.write_phase("closing")
         self.discard_checkout(stopped=True)
         seat = self.return_seat()
-        # The renewal reads a registration without its group record as an
-        # assignment not yet started, so the registration goes first.
-        if self.seat is not None and self.seat.access_only:
-            self.seat.release(self.registration)
         self.process.unlink(missing_ok=True)
         self.record.unlink()
         os.fsync(self.root_fd)

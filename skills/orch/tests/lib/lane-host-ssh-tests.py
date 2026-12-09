@@ -302,6 +302,65 @@ exit 2
                              {"key": "worker-seat-unconfirmed", "cause": "runtime-usage"})
             self.assertEqual((root / "calls").read_text().splitlines(), ["--access-only"])
 
+    def test_a_claude_registration_lasts_while_its_assignment_may_launch_on_the_staged_token(self):
+        class Staging(Exception):
+            pass
+
+        def failed_launch(assignment, _phase):
+            with assignment.seat.admission(assignment.registration, assignment.process):
+                raise Staging
+
+        def close(assignment, phase):
+            assignment.close(phase)
+
+        def stop(assignment, phase):
+            assignment.stop(phase)
+
+        # name, registered before, phase, operation, raised, registered after, process record after
+        rows = [
+            ("a first staging fails", False, "prepared", failed_launch, Staging, False, True),
+            ("a relaunch's staging fails", True, "prepared", failed_launch, Staging, True, True),
+            ("stop confirms the group gone", True, "prepared", stop, None, False, True),
+            ("stop resumed after it recorded stopped", True, "stopped", stop, None, False, True),
+            ("close", True, "prepared", close, None, False, False),
+        ]
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        for name, registered, phase, operation, raised, kept, process_kept in rows:
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=scratch) as directory:
+                base = Path(directory)
+                seat_dir, root = base / "provider/claude/seat", base / "root"
+                seat_dir.mkdir(parents=True)
+                root.mkdir()
+                args = SimpleNamespace(seat_dir=seat_dir, seat_harness="claude", uid=os.getuid(), root=root)
+                seat = self.entry["WorkerSeat"](args, "provider")
+                entry = seat_dir.stat()
+                seat.identity = (entry.st_dev, entry.st_ino)
+                assignment_type = self.entry["Assignment"]
+                assignment = assignment_type.__new__(assignment_type)
+                assignment.root, assignment.root_fd = root, os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, assignment.root_fd)
+                assignment.seat, assignment.fleet, assignment.uid = seat, None, os.getuid()
+                assignment.binding = {"item": "test-1"}
+                assignment.record = root / "test-1.json"
+                assignment.registration = "test-1.g1"
+                assignment.process = root / "test-1.g1.process"
+                assignment.checkout = root / "test-1.g1.checkout"
+                assignment.seat_view = root / "test-1.g1.seat"
+                assignment.process_result = mock.Mock(return_value={"stop": {"outcome": "already-gone"}})
+                assignment.write_phase(phase)
+                assignment.process.write_text("{}")
+                registration = seat_dir / ".fenced-assignments" / assignment.registration
+                if registered:
+                    with seat.admission(assignment.registration, assignment.process):
+                        pass
+                if raised is None:
+                    operation(assignment, phase)
+                else:
+                    with self.assertRaises(raised):
+                        operation(assignment, phase)
+                self.assertEqual((registration.exists(), assignment.process.exists()), (kept, process_kept))
+
     def test_final_gate_frame_distinguishes_a_refusal_from_successful_exec_eof(self):
         for frame in (b"", b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"io-failed","cause":"errno-2"}}\n'):
             with self.subTest(frame=frame):
@@ -5894,6 +5953,27 @@ readlink /proc/self/ns/pid
             ["worker-seat-untrusted", "cause=seat-view-legacy"]
         assert call("close", legacy, seat=seat)["seat"] == {"returned": False, "cause": "write-back-disabled"}
         assert enrolled.read_bytes() == original and not staged.exists()
+
+        # A renewal may rotate the enrolled token once a launch's group is
+        # gone; the read-only view cannot refresh, so a relaunch needs the new one.
+        relaunched = "claude-relaunched"
+        seat = enroll("claude", relaunched, {"claudeAiOauth": {
+            "accessToken": "fixture-first", "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}})
+        enrolled = seat[1] / filename
+        call("create", relaunched, seat=seat)
+        for token in ("fixture-first", "fixture-renewed"):
+            renewed = enrolled.with_name("renewed")
+            renewed.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": token, "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}}))
+            os.chown(renewed, 1, 1)
+            renewed.chmod(0o600)
+            renewed.replace(enrolled)
+            launched = invoke(route_words(relaunched, f"""
+sign_in=$(<"$CLAUDE_CONFIG_DIR/{filename}")
+case "$sign_in" in *'"{token}"'*) ;; *) exit 45 ;; esac
+""", seat=seat))
+            assert launched.returncode == 0, (token, launched)
+        assert call("close", relaunched, seat=seat)["state"] == "closed"
 
     # Each probe of the export path names its own cause.
     linked = fixture / "linked-export"

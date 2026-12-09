@@ -80,9 +80,10 @@ const LOG: &str = "renewal.log";
 const LOG_PREVIOUS: &str = "renewal.log.1";
 const LOG_CAP: u64 = 1024 * 1024;
 /// The folder in a Claude account's config directory where lane-host-worker
-/// registers each fenced assignment holding a staged copy of the account's
-/// access token: one file per assignment, `ITEM.GENERATION`, holding
-/// `{"process": PATH}`, the group record `process lead` writes for it.
+/// registers each fenced assignment that may launch on a staged copy of the
+/// account's access token, from its first launch to its stop: one file per
+/// assignment, `ITEM.GENERATION`, holding `{"process": PATH}`, the group
+/// record `process lead` writes for it.
 /// A name with a leading `.` is a write's temporary file.
 const FENCED: &str = ".fenced-assignments";
 /// What `codex app-server` reads on stdin for a renewal: the handshake,
@@ -237,8 +238,8 @@ pub fn step(first: Option<&OsStr>) -> bool {
 /// renewers take there instead, so either kind of renewer excludes the
 /// other. `grant` is the Claude renewal, [`claude`] outside a test, sent
 /// only once no fenced assignment on the account is left running.
-/// The lock is held through the grant and the file's write, so the next
-/// assignment admitted stages the renewed token.
+/// The lock is held through the grant and the file's write, so each fenced
+/// launch admitted after it stages the renewed token.
 #[allow(
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
@@ -362,7 +363,7 @@ fn fenced_unstopped(dir: &Path) -> Result<(), Refused> {
 }
 
 /// Why the fenced assignment registered at `registration` may still run,
-/// `None` once it is stopped or its close removed the registration.
+/// `None` once it is stopped or its stop removed the registration.
 ///
 /// Stopped is the recorded group gone, leader and members
 /// ([`crate::process::group_table`]). The assignment runs in the worker
