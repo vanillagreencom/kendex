@@ -17,7 +17,11 @@ from sections import headings, section
 DEFAULT_HANDOFF = Path("state/handoff.md")
 HEAD = "Id and time"
 FIELDS = ("Operation", "Observed result and source", "Decision", "State change")
-_HEAD = re.compile(r"^- " + HEAD + r": (P-\d{8}T\d{6}Z(?:-\d+)?) (\S+)$")
+# progress-log adds this line to Observed result once a next action reads back
+# on its item, and refuses it in caller text, so only its own write holds it.
+TRACKER_NEXT = "Tracker next action: "
+_RECORD_ID = r"P-\d{8}T\d{6}Z(?:-\d+)?"
+_HEAD = re.compile(r"^- " + HEAD + r": (" + _RECORD_ID + r") (\S+)$")
 _FIELD = re.compile(r"^  - (" + "|".join(map(re.escape, FIELDS)) + r"): ?(.*)$")
 _LEGACY = re.compile(r"^- (\d{2}:\d{2}Z) (.*)$")
 INDEX = "INDEX.md"
@@ -39,6 +43,11 @@ _MAILBOX_ID = r"\d{10,}-\d+-\d+"
 _TRACKER_ID = r"[A-Z][A-Z0-9]*-[1-9]\d*"
 _ID = re.compile(r"(?<![\w-])(?:(?P<mailbox>%s)|(?P<slack>%s)|(?P<tracker>%s))(?![\w-])"
                  % (_MAILBOX_ID, SLACK_KEY.pattern, _TRACKER_ID))
+# Checkpoint and predecessor pointers are session metadata
+# (long-session.md Handoff), not addressable State entries.
+_METADATA = r"^\s*(?:- )?(?:\*\*)?(?:%s)(?::\*\*|\*\*:|:)"
+_STATE_METADATA = re.compile(_METADATA % r"Checkpoint|Predecessor(?: archive)?", re.I)
+_CHECKPOINT = re.compile(_METADATA % "Checkpoint", re.I)
 # The Linear package's closed states: formatters.sh state_type_closed.
 CLOSED_TYPES = ("completed", "canceled", "duplicate")
 
@@ -214,10 +223,7 @@ def state_entries(lines):
     found, current = [], None
     for index in range(start + 1, end):
         line = lines[index]
-        # Agent-written checkpoint and predecessor pointers are session
-        # metadata (long-session.md Handoff), not addressable State entries.
-        metadata = re.match(r"^\s*(?:- )?(?:\*\*)?(?:Checkpoint|Predecessor(?: archive)?)(?::\*\*|\*\*:|:)", line, re.I)
-        if index in heads or metadata:
+        if index in heads or _STATE_METADATA.match(line):
             current = None
         elif not line.strip():
             continue
@@ -247,6 +253,93 @@ def named_entry(opening):
     named = re.match(r"^- (\S+):(?: |$)", opening)
     key = named and state_key(named[1])
     return (key, opening[named.end():]) if key else (None, opening)
+
+
+def session_identities(opening):
+    """The explicit session identities a State entry's opening line names, in order.
+
+    A `session=ID` token names one, and so does a `- SESSION ID` label.
+    """
+    named, rest = named_entry(opening)
+    label = re.match(r"^- SESSION (\S+)", opening)
+    # change_state writes the named key followed by a colon delimiter.
+    text = opening if named is None else named + " " + rest
+    found = re.findall(r"(?<![\w-])session=(\S+)", text) + ([label[1]] if label else [])
+    return list(dict.fromkeys(found))
+
+
+def checkpoint_session(line):
+    """The session a Checkpoint line names as `session ID`, or None."""
+    found = re.search(r"\bsession (\S+)", line)
+    return found[1].rstrip(",;") if found else None
+
+
+def tracker_readback(result):
+    """Whether an Observed result value holds the line of a next action read back on its item."""
+    return any(line.startswith(TRACKER_NEXT) for line in result.splitlines())
+
+
+def confirmed(record):
+    """Whether a record's own write confirmed its home, for the record being written and for logged ones.
+
+    A State change other than none was applied to State in that write; a next
+    action's tracker line was read back on its item. A none record's home,
+    such as a memory note or a mailbox, was not read in its write.
+    """
+    return (record.get("State change", "none") != "none"
+            or tracker_readback(record.get("Observed result and source", "")))
+
+
+def checkpoint_index(lines):
+    """The index of State's one Checkpoint line in keepends lines, or None when it has none.
+
+    More than one raises ValueError checkpoint-ambiguous, since the writer
+    cannot tell which line the successor reads.
+    """
+    start, end = section(lines, "State")
+    found = [index for index in range(start + 1, end) if _CHECKPOINT.match(lines[index])]
+    if len(found) > 1:
+        raise ValueError("checkpoint-ambiguous", "State")
+    return found[0] if found else None
+
+
+def set_checkpoint(lines, identity, stamp, logged, sessions=()):
+    """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
+
+    logged is the log's records before this one. The covered range keeps the
+    first record id the line names, or starts at the log's first record. It
+    ends at identity when every record after the line's last id is confirmed;
+    otherwise at the last confirmed record before the first unconfirmed one,
+    or none when no record is covered. The line keeps its session unless
+    sessions, the identities of the entry this record set, are given and it
+    names none of them. A missing line is added at the end of State.
+    """
+    index = checkpoint_index(lines)
+    held = lines[index] if index is not None else ""
+    named = re.findall(_RECORD_ID, held)
+    known = [record["id"] for record in logged]
+    after = logged[known.index(named[-1]) + 1:] if named and named[-1] in known else logged
+    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
+    if unconfirmed is None:
+        covered_to = identity
+    else:
+        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else (named[-1] if named else None)
+    first = named[0] if named else logged[0]["id"] if logged else identity
+    session = checkpoint_session(held)
+    if sessions and session not in sessions:
+        session = sessions[0]
+    line = "Checkpoint: checked %s; %slog %s\n" % (
+        stamp, "session %s; " % session if session else "", "%s..%s" % (first, covered_to) if covered_to else "none")
+    updated = list(lines)
+    if index is not None:
+        updated[index] = line
+        return updated
+    start, end = section(lines, "State")
+    last = next((at for at in range(end - 1, start, -1) if lines[at].strip()), start)
+    if not updated[last].endswith("\n"):
+        updated[last] += "\n"
+    updated[last + 1:last + 1] = ["\n" + line] if last == start else [line]
+    return updated
 
 
 def change_state(lines, change, identity, *, load_families=None):

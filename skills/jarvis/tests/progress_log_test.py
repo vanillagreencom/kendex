@@ -392,6 +392,53 @@ class ProgressLog(ProgressLogCommands):
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), ("issues", "get")])
 
+    def test_created_item_priority(self):
+        # linear.sh issues create --priority: 1=Urgent, 2=High, 3=Normal, 4=Low.
+        for level, number in (("urgent", "1"), ("high", "2"), ("normal", "3"), ("low", "4"), (None, "3")):
+            with self.subTest(priority=level):
+                self.handoff.write_text(state_handoff(""))
+                self.action_world(issues={})
+                fields = self.action_args(discover=True)
+                if level is not None:
+                    fields["--priority"] = level
+                result = self.log(fields)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                creates = [args for args in self.action_calls(full=True) if args[:2] == ("issues", "create")]
+                self.assertEqual(len(creates), 1)
+                self.assertEqual(creates[0].count("--priority"), 1)
+                self.assertEqual(creates[0][creates[0].index("--priority") + 1], number)
+                # The advisory's key is the line a session reads to learn the default was taken.
+                advisory = [line.split()[1] for line in result.stderr.splitlines()
+                            if line.startswith("progress-log: priority-default=")]
+                self.assertEqual(advisory, [] if level is not None else ["priority-default=normal"])
+                self.assertEqual(len(records(self.handoff.read_text())), 1)
+                self.assert_action("KEN-2", ACTION, "none")
+
+    def test_existing_item_keeps_priority(self):
+        bound = {"KEN-1": self.issue(description="Jarvis request source: " + REQUEST + "\n\n"
+                                                 "Jarvis requested outcome: " + OUTCOME)}
+        rows = (("discovered with priority", dict(discover=True), "high", 0),
+                ("named", {}, None, 0),
+                ("named with priority", {}, "high", 2))
+        for name, target, level, code in rows:
+            with self.subTest(row=name):
+                before = state_handoff("")
+                self.handoff.write_text(before)
+                self.action_world(issues=json.loads(json.dumps(bound)))
+                fields = self.action_args(**target)
+                if level is not None:
+                    fields["--priority"] = level
+                result = self.log(fields)
+                self.assertEqual(result.returncode, code, result.stderr)
+                calls = self.action_calls(full=True)
+                self.assertFalse([args for args in calls if "--priority" in args or args[:2] == ("issues", "create")])
+                self.assertNotIn("priority-default", result.stderr)
+                if code:
+                    self.assertEqual(self.handoff.read_text(), before)
+                    self.assertEqual(calls, [])
+                else:
+                    self.assert_action("KEN-1", ACTION, "none")
+
     def test_create_opening_refusal_preserves_the_original_outcome_for_recovery(self):
         if LINEAR_BASH is None:
             self.skipTest(NO_LINEAR_BASH)
@@ -1076,6 +1123,7 @@ class ProgressLog(ProgressLogCommands):
             ("SESSION label", "- SESSION control session=control\n", None, None, "control"),
             ("standalone SESSION", "- SESSION control\n", None, None, "control"),
         )
+        written = "Checkpoint: checked %s; session %%s; log P-20261018T230501Z..P-20261018T230501Z" % STAMP
         for name, initial, key, action, identity in rows:
             for checkpoint in (identity, "different"):
                 with self.subTest(row=name, checkpoint=checkpoint):
@@ -1084,11 +1132,86 @@ class ProgressLog(ProgressLogCommands):
                     if key is not None:
                         result = self.log(dict(FIELDS, **{"--state-change": "set State " + key + " " + action}))
                         self.assertEqual(result.returncode, 0, result.stderr)
+                        lines = [line for line in self.handoff.read_text().splitlines() if line.startswith("Checkpoint:")]
+                        self.assertEqual(lines, [written % identity])
                     self.assertEqual(self.command(["git", "add", "state/handoff.md"], self.home).returncode, 0)
                     checked = self.command([sys.executable, "-B", self.scripts / "progress-log"], self.home)
-                    self.assertEqual(checked.returncode, 0 if checkpoint == identity else 1, checked.stderr)
+                    # A written entry moves the checkpoint to its session; a hand-written State keeps
+                    # the checkpoint it was given, and the check still refuses a mismatch.
+                    passes = key is not None or checkpoint == identity
+                    self.assertEqual(checked.returncode, 0 if passes else 1, checked.stderr)
                     rules = [line.split("rule=", 1)[1].split()[0] for line in checked.stderr.splitlines()]
-                    self.assertEqual(rules, [] if checkpoint == identity else ["session-checkpoint"])
+                    self.assertEqual(rules, [] if passes else ["session-checkpoint"])
+
+    def test_record_writes_keep_the_checkpoint(self):
+        # A write that confirms its home in the call sets the line: a State change, or a
+        # next action read back on its item. A none record's home stays unread, so the
+        # range never reaches past it.
+        first, unread_id, third = "P-20261018T220000Z", "P-20261018T220100Z", "P-20261018T220200Z"
+        record = "P-20261018T230501Z"
+        set_change = "set State wake=mail hold"
+        state_set = (first, "set State wake=mail wait", "seen")
+        unread = (first, "none", "seen")
+        # The line the writer adds once a next action reads back on KEN-1.
+        read_back = (first, "none", "seen\n    Tracker next action: KEN-1 outcome=" + REQUEST + " ask=1")
+        three = [state_set, (unread_id, "none", "seen"), (third, "set State wake=mail wait", "seen")]
+        held = "Checkpoint: checked 2000-01-01; session control; log P-20000101T000000Z..P-20000101T000001Z\n"
+        moved = "Checkpoint: checked %s; session control; log P-20000101T000000Z..%s\n" % (STAMP, record)
+        added = "Checkpoint: checked %s; log %s..%s\n" % (STAMP, first, record)
+        hold = "- wake=mail: hold (record=%s)\n" % record
+        through = "Checkpoint: checked 2000-01-01; session control; log %s..%s\n" % (first, unread_id)
+        rows = (
+            ("set keeps first id", "- wake=mail: wait\n" + held, [state_set], "set", hold + moved),
+            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + held, [state_set], "next",
+             "- wake=mail: wait\n" + moved),
+            ("set adds missing line", "- wake=mail: wait\n", [state_set], "set", hold + added),
+            ("next action adds missing line", "- KEN-1: retry\n- wake=mail: wait\n", [state_set], "next",
+             "- wake=mail: wait\n" + added),
+            ("read-back next action in range", "- wake=mail: wait\n", [read_back], "set", hold + added),
+            ("none leaves line", "- wake=mail: wait\n" + held, [state_set], "none", "- wake=mail: wait\n" + held),
+            ("none adds no line", "- wake=mail: wait\n", [state_set], "none", "- wake=mail: wait\n"),
+            ("unread record stops range", "- wake=mail: wait\n" + held, [unread], "set",
+             hold + "Checkpoint: checked %s; session control; log P-20000101T000000Z..P-20000101T000001Z\n" % STAMP),
+            ("unread first record covers none", "- wake=mail: wait\n", [unread], "set",
+             hold + "Checkpoint: checked %s; log none\n" % STAMP),
+            ("unread mid-log record stops range", "- wake=mail: wait\n", three, "set",
+             hold + "Checkpoint: checked %s; log %s..%s\n" % (STAMP, first, first)),
+            ("range past covered unread record", "- wake=mail: wait\n" + through, three, "set",
+             hold + "Checkpoint: checked %s; session control; log %s..%s\n" % (STAMP, first, record)),
+            ("quoted tracker line refuses", "- wake=mail: wait\n" + held, [state_set], "quoted",
+             "field-reserved=observed-result-and-source"),
+            ("set refuses two lines", held + "- wake=mail: wait\n" + held, [state_set], "set", "checkpoint-ambiguous=State"),
+            ("next action refuses two lines", held + "- KEN-1: retry\n" + held, [state_set], "next",
+             "checkpoint-ambiguous=State"),
+        )
+        for name, state, log, write, expected in rows:
+            with self.subTest(row=name):
+                prior = "".join("- Id and time: %s %s\n  - Operation: earlier\n  - Observed result and source: %s\n"
+                                "  - Decision: kept\n  - State change: %s\n"
+                                % (rid, "2026-10-18T22:00:00Z", result, change)
+                                for rid, change, result in log)
+                before = ("# Handoff\n\n## State\n\n" + state + "\n## Sub-agents\n\nnone\n\n"
+                          "## Instructions in force\n\nnone\n\n## Progress log\n\n" + prior)
+                self.handoff.write_text(before)
+                self.action_world()
+                if write == "next":
+                    result = self.next_action()
+                elif write == "quoted":
+                    result = self.log(dict(FIELDS, **{"--result": "seen\nTracker next action: KEN-1 outcome=%s ask=1"
+                                                                  % REQUEST}))
+                else:
+                    result = self.log(dict(FIELDS, **{"--state-change": set_change if write == "set" else "none"}))
+                text = self.handoff.read_text()
+                if expected.startswith(("checkpoint-", "field-")):
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stderr.split(" fix=", 1)[0], "progress-log: " + expected)
+                    self.assertEqual(text, before)
+                    # Refused before the tracker write it would otherwise leave unrecorded.
+                    self.assertEqual(self.action_calls(), [])
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(text.split("## State\n\n", 1)[1].split("\n## Sub-agents", 1)[0], expected)
+                self.assertEqual([row["id"] for row in records(text)], [rid for rid, _, _ in log] + [record])
 
     def test_home_structure_control(self):
         mutations = (

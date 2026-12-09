@@ -4,7 +4,7 @@
 Usage: progress-log [--handoff PATH]  # check the candidate commit
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --state-change TEXT
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --next-action TEXT
-                    --source REF --ask N (--item ID | --task-project UUID --outcome TEXT)
+                    --source REF --ask N (--item ID | --task-project UUID --outcome TEXT [--priority LEVEL])
                     [--delivered REF] [--state-key KEY] [--retire-comment ID]
        progress-log [--handoff PATH] --archived FILE
        progress-log [--handoff PATH] --check-state
@@ -18,15 +18,28 @@ records. Its id and time come from `date -u` at this call. Run it anywhere in
 the Jarvis home; --handoff selects an absolute or home-relative path and
 defaults to state/handoff.md. A refusal prints
 `progress-log: KEY=VALUE fix=PATH#ANCHOR` on stderr, exits 2 and
-writes nothing. Keys: field-empty, time-typed, clock-unreadable,
+writes nothing. Keys: field-empty, time-typed, field-reserved, clock-unreadable,
 handoff-missing, handoff-unwritable, handoff-unreadable, section-missing,
-section-ambiguous, state-change-invalid, state-entry-ambiguous,
+section-ambiguous, checkpoint-ambiguous, state-change-invalid, state-entry-ambiguous,
 state-entry-missing, state-home-unreadable, state-settings-unreadable, state-key-family.
 --state-change takes `none`, `set State ID NEXT ACTION`, or `remove State ID`.
 ID, ID: and a backticked ID name the same entry.
 A set replaces the whole matching entry with ID, NEXT ACTION and this record id;
 a remove deletes it, and a remove that matches no entry refuses.
 Session entries use durable session, wake or ask ids.
+A write whose home it confirms in the same call, a State set or remove or a
+--next-action line read back on its item, also sets State's one Checkpoint
+line, adding it at the end of State when missing: the record's time, the
+covered log range with its first id kept, and `session ID` when the entry
+the record sets names a session the line does not. The range ends at the
+record id when every record after the line's last id confirmed its home in its
+own write; otherwise at the last such record before the first that did not.
+When that record directly follows the line's last id, the line keeps its
+range, or reads `log none` when it names no id.
+More than one Checkpoint line refuses checkpoint-ambiguous. A
+--state-change none record reads no State and leaves the line as it is.
+A --result line that opens with `Tracker next action: `, the line the
+--next-action write adds, refuses field-reserved.
 Success prints `progress-log: recorded id=ID at=TIME`.
 
 --next-action writes the line of one requested outcome, ask N of request REF,
@@ -48,7 +61,10 @@ Discovery matches the item that holds a line of request REF. Otherwise it
 matches an item bound to REF and the outcome. Lines of REF on two items, a
 line of REF on one item and that binding on another, or an uncertain or second
 binding, refuse tracker-item-ambiguous. Otherwise it
-creates the item in the named project with the configured Linear team.
+creates the item in the named project with the configured Linear team, at
+--priority urgent, high, normal or low. A create with no --priority uses
+normal and prints `progress-log: priority-default=normal` on stderr. An
+existing item keeps its priority.
 --retire-comment ID selects one older `Jarvis next action:` comment on the
 resolved item. A different kind of comment refuses before writing. An absent
 id needs no deletion, including on retry. Once the line reads back, the
@@ -97,9 +113,10 @@ from uuid import UUID
 
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "scripts/lib"))
-from progress import (DEFAULT_HANDOFF, FIELDS, INDEX, archive_dir, check_state, format_record,  # noqa: E402
-                      change_state, enrich_index, expired_succession_copy, handoff_path, ids, index_ends, index_line,
-                      named_entry, record_id, state_entries, state_ids, state_key)
+from progress import (DEFAULT_HANDOFF, FIELDS, INDEX, archive_dir, check_state, checkpoint_index,  # noqa: E402
+                      checkpoint_session, confirmed, format_record, change_state, enrich_index, expired_succession_copy,
+                      handoff_path, ids, index_ends, index_line, named_entry, record_id, records, session_identities,
+                      set_checkpoint, state_entries, state_ids, state_key, tracker_readback, TRACKER_NEXT)
 from sections import headings, section  # noqa: E402
 import watch  # noqa: E402
 
@@ -111,6 +128,8 @@ FIX_LINEAR = "fix=" + str(PACKAGE / "workflows/setup-linear.md") + "#steps"
 # The sibling package's own CLI, located as watch.lane_mail locates the mailbox.
 LINEAR = PACKAGE.parent / "linear/scripts/linear.sh"
 SETTINGS = PACKAGE.parent / "mailbox/scripts/lib/kendex-env.sh"
+# linear.sh issues create --priority takes Linear's number: 1=Urgent, 2=High, 3=Normal, 4=Low.
+PRIORITIES = {"urgent": "1", "high": "2", "normal": "3", "low": "4"}
 ACTION_PREFIX = "Jarvis next action: "
 SOURCE_PREFIX = "Jarvis request source: "
 OUTCOME_PREFIX = "Jarvis requested outcome: "
@@ -171,6 +190,17 @@ def edit_state(lines, change, identity, *, missing_ok=False, load_families=None)
         raise Refusal(*error.args) from error
 
 
+def in_state(operation, lines, *args):
+    """Run one of progress's State operations, its section and value errors as refusals."""
+    try:
+        return operation(lines, *args)
+    except LookupError as error:
+        raise Refusal("section-missing" if error.args[0] == "unknown-heading" else "section-ambiguous",
+                      "State") from error
+    except ValueError as error:
+        raise Refusal(*error.args) from error
+
+
 def state_families():
     """Read the State families through the home settings loader used by Jarvis."""
     try:
@@ -214,7 +244,8 @@ def append(handoff, values, *, home, action=None):
             lines, _ = edit_state(lines, values["State change"], identity, load_families=state_families)
         else:
             progress_section(lines, "Progress log")
-            progress_section(lines, "State")
+            # Refuse a checkpoint the write cannot set before any tracker write.
+            in_state(checkpoint_index, lines)
             if action.state_key is not None:
                 lines, values["State change"] = edit_state(lines, "remove State " + state_key(action.state_key),
                                                           identity, missing_ok=True)
@@ -227,10 +258,18 @@ def append(handoff, values, *, home, action=None):
                     raise Refusal("tracker-comment-not-next-action", action.retire_comment)
             key = (binding_source(action.source), action.ask)
             write_outcome(home, item, key, outcome_box(key, action.next_action, action.delivered))
-            values["Observed result and source"] += "\nTracker next action: %s outcome=%s ask=%s" % (item, *key)
+            values["Observed result and source"] += "\n%s%s outcome=%s ask=%s" % (TRACKER_NEXT, item, *key)
             if retiring is not None:
                 values["Observed result and source"] += "\nRetiring comment=%s %s" % (retiring["id"], retiring["body"].strip())
         start, end = progress_section(lines, "Progress log")
+        if confirmed(values):
+            # The entry this record set carries the record id; the checkpoint follows its session.
+            openings = [entry.splitlines()[0] for _, entry in in_state(state_entries, lines)]
+            sessions = [session for opening in openings if opening.endswith("(record=%s)" % identity)
+                        for session in session_identities(opening)]
+            logged = records("".join(lines[start:end]))
+            lines = in_state(set_checkpoint, lines, identity, stamp, logged, sessions)
+            start, end = progress_section(lines, "Progress log")
         last = next((index for index in range(end - 1, start, -1) if lines[index].strip()), start)
         prefix = "".join(lines[:last + 1])
         # An unterminated last line gets its newline before the record.
@@ -428,6 +467,11 @@ def resolve_item(home, action):
     if existing is not None:
         return existing
     linear_call(home, "auth-check", "--strict")
+    priority = action.priority
+    if priority is None:
+        priority = "normal"
+        print("progress-log: priority-default=normal pass --priority urgent|high|normal|low to place the new item",
+              file=sys.stderr)
     description = (
         "> **Story:** " + outcome + "\n\n"
         "> **Why this matters:** The work needs a tracker item so a later session can continue it.\n\n"
@@ -440,7 +484,8 @@ def resolve_item(home, action):
     )
     # issues create --format=ids emits the confirmed mutation's identifier alone.
     created = linear_call(home, "issues", "create", "--project", project, "--title", outcome, "--description",
-                          description, "--no-agent-label", "--format=ids").rstrip("\n")
+                          description, "--no-agent-label", "--priority", PRIORITIES[priority],
+                          "--format=ids").rstrip("\n")
     if state_ids(created)[0] != [created]:
         raise Refusal("tracker-item-unconfirmed", project)
     row = read_issue(home, created)
@@ -763,12 +808,13 @@ def home_check(home, handoff):
                 continue
             seen, sessions = set(), set()
             state_start, state_end = section(lines, "State")
-            checkpoints = re.findall(r"(?m)^Checkpoint:.*?\bsession (\S+)", "".join(lines[state_start:state_end]))
+            checkpoints = [session for session in (checkpoint_session(line) for line in lines[state_start:state_end]
+                                                   if line.startswith("Checkpoint:")) if session is not None]
             for number, entry in entries:
                 # The writer also accepts named session, wake and ask ids;
                 # legacy entries bind tracker/mailbox/Slack ids anywhere.
                 opening = entry.splitlines()[0]
-                named, rest = named_entry(opening)
+                named, _ = named_entry(opening)
                 session = re.search(r"(?<![\w-])(?:session|wake|ask)=\S+", opening)
                 label = re.match(r"^- SESSION (\S+)", opening)
                 if named is None and not session and not label and not any(state_ids(entry)):
@@ -779,15 +825,12 @@ def home_check(home, handoff):
                 if key is not None and key in seen:
                     failures.append((name, number, "state-entry-ambiguous", "references/long-session.md#progress-records"))
                 seen.add(key)
-                # change_state writes the named key followed by a colon delimiter.
-                session_text = opening if named is None else named + " " + rest
-                explicit = re.findall(r"(?<![\w-])session=(\S+)", session_text)
-                identities = set(explicit + ([label[1]] if label else []))
+                identities = set(session_identities(opening))
                 for identity in identities:
                     if identity in sessions:
                         failures.append((name, number, "session-ambiguous", "references/long-session.md#handoff"))
                     sessions.add(identity)
-                if identities and (len(checkpoints) != 1 or identities != {checkpoints[0].rstrip(",;")}):
+                if identities and (len(checkpoints) != 1 or identities != {checkpoints[0]}):
                     failures.append((name, number, "session-checkpoint", "references/long-session.md#handoff"))
         else:
             heads = headings(lines)
@@ -881,6 +924,7 @@ def main():
     parser.add_argument("--source", help="original request reference: the outcome line's request id")
     parser.add_argument("--ask", help="the outcome's place in that request, from 1")
     parser.add_argument("--outcome", help="requested outcome for discovery")
+    parser.add_argument("--priority", choices=PRIORITIES, help="priority of an item discovery creates")
     parser.add_argument("--delivered", help="the delivery to the user that closes the outcome line")
     parser.add_argument("--state-key", help="local entry key when it differs from the item id")
     parser.add_argument("--retire-comment", help="id of the old Jarvis next-action comment to retire")
@@ -889,13 +933,13 @@ def main():
     given = [option for option, value in zip(options, values.values()) if value is not None]
     action_fields = {field: getattr(args, field) for field in
                      ("next_action", "item", "task_project", "source", "ask", "outcome", "delivered", "state_key",
-                      "retire_comment")
+                      "retire_comment", "priority")
                      if getattr(args, field) is not None}
     if action_fields:
         if args.next_action is None or args.state_change is not None or args.check_state or args.archived is not None:
             parser.error("tracker options require --next-action and take no --state-change, --check-state or --archived")
-        if args.item is not None and args.outcome is not None:
-            parser.error("--item takes no --outcome")
+        if args.item is not None and (args.outcome is not None or args.priority is not None):
+            parser.error("--item takes no --outcome or --priority")
         if None in (args.source, args.ask) or (args.item is None and None in (args.task_project, args.outcome)):
             parser.error("--next-action requires --source, --ask, and --item or --task-project with --outcome")
         for field, value in action_fields.items():
@@ -954,6 +998,9 @@ def main():
         for field, value in values.items():
             if value is not None and TYPED_TIME.match(value):
                 raise Refusal("time-typed", field.lower().replace(" ", "-"))
+        # The tracker line marks a next action read back; caller text cannot claim it.
+        if tracker_readback(values["Observed result and source"]):
+            raise Refusal("field-reserved", "observed-result-and-source")
         identity, stamp = append(handoff_path(home, args.handoff), values, home=home,
                                  action=args if action_fields else None)
     except Refusal as refusal:
@@ -963,6 +1010,8 @@ def main():
             fix = FIX_LINEAR
         if key in ("state-key-family", "state-home-unreadable", "state-settings-unreadable"):
             fix = FIX_STATE
+        if key == "checkpoint-ambiguous":
+            fix = FIX_HANDOFF
         print("progress-log: %s=%s %s%s" % (key, detail, fix, "".join(" resume=" + line for line in resume)),
               file=sys.stderr)
         if key == "state-key-family":
