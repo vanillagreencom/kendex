@@ -6,9 +6,12 @@
 # refusals for a missing or failing systemctl, a unit that did not stay
 # active, an unbound root and no root, `setup` restarting the unit that
 # stands, and `setup` refused with no SLACK_APP_TOKEN while the unit stands.
-# Three controls, one per rule: a mutant whose ExecStart names no root, one
-# whose setup no longer restarts the unit, and one whose setup no longer
-# needs SLACK_APP_TOKEN before a restart.
+# The installer's AGENT_RUNTIME_CACHE and XDG_CACHE_HOME, each one set, ride
+# into the unit's [Service] section as Environment= lines, and a value the
+# unquoted line cannot hold is refused by name with no unit written.
+# Controls, one per rule: a mutant whose ExecStart names no root, one whose
+# unit drops the Environment= lines, one whose setup no longer restarts the
+# unit, and one whose setup no longer needs SLACK_APP_TOKEN before a restart.
 set -uo pipefail
 . "$(dirname "$0")/lib/harness.sh"
 
@@ -45,6 +48,43 @@ sk_assert_red "$(policy "$OUT")" "$POLICY" 'control: stopping survivors fails th
 sk_bin_reset
 assert_lacks "$OUT" "@" "every placeholder of the template is filled"
 assert_eq "$([ -e "$UNIT" ] && echo present || echo absent)" "absent" "--print writes no unit file"
+
+# --- the installer's runtime cache roots ride into the unit ------------------------------
+# service_env OUT — the unit's Environment= lines inside its [Service] section
+service_env() { printf '%s\n' "$1" | awk '/^\[/ {s = ($0 == "[Service]")} s && /^Environment=/ {print}'; }
+CACHE=/srv/fleet/cache/agent-runtime
+XDG=/srv/fleet/xdg-cache
+# An empty value is unset, as agent-runtime reads it; the harness exports its own AGENT_RUNTIME_CACHE.
+while IFS='|' read -r arc xdg want; do
+  sk_run XDG_CONFIG_HOME="$CFG" AGENT_RUNTIME_CACHE="$arc" XDG_CACHE_HOME="$xdg" -- install --root "$ROOT" --print
+  assert_eq "$RC|$(service_env "$OUT" | paste -sd' ' -)" "0|$want" "AGENT_RUNTIME_CACHE=${arc:-unset} XDG_CACHE_HOME=${xdg:-unset}: the unit's [Service] carries the set ones"
+  [ -n "$arc$xdg" ] || NEITHER="$OUT"
+  [ -z "$arc" ] || [ -z "$xdg" ] || BOTH="$OUT"
+done <<ROWS
+$CACHE|$XDG|Environment=AGENT_RUNTIME_CACHE=$CACHE Environment=XDG_CACHE_HOME=$XDG
+$CACHE||Environment=AGENT_RUNTIME_CACHE=$CACHE
+|$XDG|Environment=XDG_CACHE_HOME=$XDG
+||
+ROWS
+assert_eq "$NEITHER" "$(printf '%s\n' "$BOTH" | grep -v '^Environment=')" \
+  "with neither set, the unit is the one with both set less its Environment= lines"
+# A value systemd would not read back unchanged from an unquoted line is refused, naming its variable, with no unit written.
+while IFS='|' read -r name value; do
+  sk_run XDG_CONFIG_HOME="$SK_TMP/cfg-env" PATH="$BIN:$PATH" AGENT_RUNTIME_CACHE= "$name=$value" -- install --root "$ROOT"
+  assert_eq "$RC|${ERR1%%=*}|$(printf '%s' "$ERR1" | cut -d= -f2)|$([ -e "$SK_TMP/cfg-env/systemd/user/slack-listen.service" ] && echo written || echo none)" \
+    "2|slack: setting-invalid|$name|none" "$name=[$value] is refused by name and writes no unit"
+done <<'ROWS'
+AGENT_RUNTIME_CACHE|/srv/fleet/agent runtime
+AGENT_RUNTIME_CACHE|/srv/fleet/100%cache
+XDG_CACHE_HOME|/srv/fleet/"cache"
+XDG_CACHE_HOME|/srv/fleet/back\slash
+AGENT_RUNTIME_CACHE|srv/relative
+ROWS
+sk_mutant environment verbs.py '\.replace\("@ENVIRONMENT@\\n", environment\)' '.replace("@ENVIRONMENT@\\n", "")'
+sk_run XDG_CONFIG_HOME="$CFG" AGENT_RUNTIME_CACHE="$CACHE" XDG_CACHE_HOME="$XDG" -- install --root "$ROOT" --print
+sk_assert_red "$RC|$(service_env "$OUT" | paste -sd' ' -)" "0|Environment=AGENT_RUNTIME_CACHE=$CACHE Environment=XDG_CACHE_HOME=$XDG" \
+  "control: the Environment= lines dropped, the unit carries neither cache root"
+sk_bin_reset
 
 # --- install writes the unit, then reloads and enables it -----------------------------
 sk_run XDG_CONFIG_HOME="$CFG" PATH="$BIN:$PATH" -- install --root "$ROOT"

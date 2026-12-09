@@ -498,6 +498,19 @@ class Handler(BaseHTTPRequestHandler):
         channels = [dict(c, is_member=BOT in c["members"]) for c in self.ws.channels.values() if BOT in c["members"]]
         self.send_json({"ok": True, "channels": channels, "response_metadata": {"next_cursor": ""}})
 
+    def m_users_conversations(self, params):
+        """The conversations of `types` (Slack's default `public_channel`)
+        `user` is a member of, paged by the workspace's page size."""
+        types = (params.get("types") or "public_channel").split(",")
+        user = params.get("user") or BOT
+        channels = [c for c in self.ws.channels.values() if user in c["members"]
+                    and ("private_channel" if c.get("is_private") else "public_channel") in types]
+        start = int(params.get("cursor") or 0)
+        size = min(self.ws.page, int(params.get("limit") or self.ws.page))
+        more = start + size < len(channels)
+        self.send_json({"ok": True, "channels": channels[start : start + size],
+                        "response_metadata": {"next_cursor": str(start + size) if more else ""}})
+
     def m_conversations_create(self, params):
         name = params["name"]
         if self.ws.channel_by_name(name):

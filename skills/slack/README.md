@@ -35,6 +35,8 @@ Requires Python 3.8 or newer. Installation adds the required skills, including o
 2. Set `SLACK_OWNERS` to the owners' comma-separated email addresses, or use `KENDEX_USER_EMAIL` for one owner. Set `KENDEX_USER_HANDLE` for the person in the default channel name; otherwise setup uses that email's local part.
 3. Run `slack setup` for each checkout. Use `--name` to choose a name, or `--take` to adopt a private channel the app has joined.
 4. Serve the checkouts with one relay: `slack install --root CHECKOUT_A --root CHECKOUT_B`. It also restarts a running relay. On a host without systemd, run `slack listen` with the same roots.
+   - `install` records the runtime cache it ran with, `AGENT_RUNTIME_CACHE` and `XDG_CACHE_HOME` where set, in the unit, so the relay's `lane-mail` finds the same agent runtime.
+   - After a change to either, run `slack install` again: `slack setup` restarts the unit as it stands.
 
 - Settings go in the project's `kendex.settings.toml` under `[env]`.
 - Tokens go in its private env file or process environment.
@@ -65,7 +67,9 @@ For a hosted receiver, use one app per workspace.
 
 - Set `SLACK_INBOUND=queue` before setup and listen.
 - The receiver's worker calls `slack deliver --root ROOT` for each message.
-- Queue mode needs the bot token alone.
+- Queue mode needs the bot token alone. `SLACK_BOT_TOKEN` is the bot token of the one workspace app whose Event Subscriptions feed the receiver.
+  - Slack sends that app only the messages of channels it is in ([Events API](https://docs.slack.dev/apis/events-api/): events of conversations the app is party to).
+  - `setup` requires the token's app in the channel, and `slack listen --status` reads `state=failing cause=app-not-in-channel` once it leaves.
 - Disable Socket Mode on the hosted app.
 - Configure HTTP delivery; the manifest describes the Socket Mode app.
 - Each mode is explicit and never falls back to the other.

@@ -65,6 +65,38 @@ assert_has "$LINE" " connection_since=" "control: without the queue rule, a queu
 sk_bin_reset
 cp "$SK_TMP/once.json" "$STATUS"
 
+# The relay's own app in or out of its bound channel. Out, every poll
+# succeeds while no owner message there reaches the app, so the row fails and
+# names the cause; in, it reads as before. A refused membership read still
+# posts the poll's mail and fails the row with the refusal.
+# app_member IN — the relay's bot user put into (true) or taken out of (false) channel C001
+app_member() {
+  sk_ctl /_test/channel "$(sk_ctl /_test/state | jq -c --argjson in "$1" \
+    '.channels.C001 | .members = ([.members[] | select(. != "UBOT")] + (if $in then ["UBOT"] else [] end))')" >/dev/null
+}
+sk_ctl /_test/fault '{"method": "users.conversations", "error": "missing_scope"}' >/dev/null
+sk_lm "$ROOT" notice --item overseer --to owner --file "$(sk_text unread 'Posted past an unread membership.')" >/dev/null
+sk_poll "$ROOT"
+row
+assert_eq "$(field "$LINE" state)=${LINE#* fix=}=$(jq -c .app_in_channel "$STATUS")=$(asks C001 'Posted past an unread membership.')" \
+  "failing=slack-api-failed=users.conversations error=missing_scope=null=1" \
+  "a refused membership read posts the poll's mail and fails the row with the refusal as its fix"
+while read -r inbound member state cause; do
+  app_member "$member"
+  sk_poll "$ROOT" "SLACK_INBOUND=$inbound"
+  row
+  fixed=no
+  case "$LINE" in *" fix="*) fixed=yes ;; esac
+  assert_eq "$RC=$(field "$LINE" state)=$(field "$LINE" inbound)=$(field "$LINE" cause)=$fixed=$(jq -c .app_in_channel "$STATUS")" \
+    "0=$state=$inbound=$cause=$([ "$state" = ok ] && echo no || echo yes)=$member" \
+    "$inbound relay with its app in the channel=$member reads $state"
+done <<'ROWS'
+queue false failing app-not-in-channel
+queue true ok
+socket false failing app-not-in-channel
+socket true ok
+ROWS
+
 jq '.last_poll = (.last_poll - 30) | .connection = "connected"' "$STATUS" > "$SK_TMP/stale.json" && cp "$SK_TMP/stale.json" "$STATUS"
 STALE_SINCE="$(python3 -c 'import json, sys, time; print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(json.load(open(sys.argv[1]))["last_poll"])))' "$STATUS")"
 row
