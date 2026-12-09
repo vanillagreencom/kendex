@@ -86,6 +86,22 @@ const RUNTIME_CACHE_DEFAULT: &str = "agent-runtime";
 const OWN_RUNTIME_CACHE: &str = "runtime-cache";
 const SEAT_VIEWS: &str = "seat-views";
 
+/// The folder under the runtime folder holding each overseer private file's
+/// stand-in: hidden whole from every confined lane, which reads its own
+/// stand-in only through the bind over that private file.
+const LANE_SETTINGS: &str = "kendex-lane-settings";
+
+/// The read-and-comment Linear token Fleet publishes for workers in the
+/// overseer's private file, which a static SSH lane's clone also takes
+/// (lane-host-ssh `hosted_worker_token`).
+const WORKER_TOKEN_KEY: &str = "LINEAR_WORKER_APP_TOKEN";
+
+/// The variable the linear package selects a pre-minted application token
+/// from ahead of every other Linear credential: the stand-in hands the
+/// worker token under this name, as lane-host-ssh `project_hosted_settings`
+/// writes it into a hosted clone's private file.
+const APP_TOKEN_KEY: &str = "LINEAR_APP_TOKEN";
+
 /// The second-opinion roster where the setting names none: `DEFAULT_MODELS`
 /// in `skills/second-opinion/scripts/second-opinion`, copied because the
 /// runtime cannot read the script's shell variable. The
@@ -147,6 +163,139 @@ pub(super) struct Granted {
     /// The shared runtime cache whose binaries the own cache links.
     shared_cache: Option<PathBuf>,
     pi_bridge: Option<PathBuf>,
+    lane_settings: Option<LaneSettings>,
+}
+
+/// What a confined lane reads at the overseer's private settings file: a
+/// stand-in bound read-only over it, so the lane and everything it starts
+/// read the workers' Linear token alone, never the controller's sign-in or
+/// any other private setting. The bind exists only in the lane's mount
+/// namespace: the owner's shell and the overseer read the file itself.
+pub(super) struct LaneSettings {
+    /// The private file, resolved: a worktree's `.env.local` links to it.
+    private: PathBuf,
+    stand_in: PathBuf,
+    text: String,
+}
+
+impl LaneSettings {
+    fn mount(&self) -> SeatMount {
+        SeatMount {
+            source: self.stand_in.clone(),
+            destination: self.private.clone(),
+            writable: false,
+        }
+    }
+
+    /// Replace the stand-in whole, so a launch that reads it never sees a
+    /// part, and a lane already bound to the one it replaces keeps that.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the launch writes the stand-in its grant binds before the window opens"
+    )]
+    fn write(&self) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::DirBuilderExt as _;
+        let failed = |path: &Path, cause: &str| {
+            refused(
+                "grant-write-failed",
+                &[("path", &path.display().to_string()), ("cause", cause)],
+            )
+        };
+        let dir = self
+            .stand_in
+            .parent()
+            .expect("the stand-in is in its folder");
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(dir, &e.to_string())),
+        }
+        if !std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir()) {
+            return Err(failed(dir, "not-a-folder"));
+        }
+        let mut file = tempfile::Builder::new()
+            .prefix(".stand-in")
+            .tempfile_in(dir)
+            .map_err(|e| failed(dir, &e.to_string()))?;
+        file.write_all(self.text.as_bytes())
+            .map_err(|e| failed(file.path(), &e.to_string()))?;
+        file.persist(&self.stand_in)
+            .map_err(|e| failed(&self.stand_in, &e.error.to_string()))?;
+        Ok(())
+    }
+}
+
+/// The stand-in for the overseer's private settings file, read under the
+/// overseer's checkout as its settings load names it (`KENDEX_ENV_FILE`,
+/// else `.env.local`), whether or not that load read it: `None` where no
+/// such file stands. It holds `LINEAR_APP_TOKEN` set to the file's
+/// `LINEAR_WORKER_APP_TOKEN`, or nothing where the file names none, and
+/// lives in `runtime_dir`, which the wrapper hides. A token the lane's
+/// shell could not take whole in single quotes, or one only a shell reads,
+/// refuses `lane-linear-token-invalid`.
+fn lane_settings(settings: &Settings, runtime_dir: &Path) -> Result<Option<LaneSettings>> {
+    use agent_runtime::settings::{ENV_FILE_KEY, Keys, file_rung, read_text};
+    let keys = Keys {
+        read: &[&[WORKER_TOKEN_KEY]],
+        load: &[],
+    };
+    let named = std::env::var(ENV_FILE_KEY).ok();
+    let rung = file_rung(
+        &settings.roots.project,
+        &read_text,
+        Some((named.as_deref(), settings.home.as_deref())),
+        true,
+        &keys,
+    )?;
+    let Some((path, env)) = rung.private else {
+        return Ok(None);
+    };
+    let private = match std::fs::canonicalize(&path) {
+        Ok(private) => private,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(refused(
+                "lane-settings-unread",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("cause", &e.to_string()),
+                ],
+            ));
+        }
+    };
+    let invalid = |cause: &str| {
+        refused(
+            "lane-linear-token-invalid",
+            &[("path", &path.display().to_string()), ("cause", cause)],
+        )
+    };
+    if env.passed_over.iter().any(|key| key == WORKER_TOKEN_KEY) {
+        return Err(invalid("shell-form"));
+    }
+    let token = env
+        .values
+        .into_iter()
+        .rev()
+        .find(|(key, _)| key == WORKER_TOKEN_KEY)
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty());
+    let text = match token {
+        Some(token) if token.contains(['\'', '\r', '\n', '\0']) => {
+            return Err(invalid("unquotable"));
+        }
+        Some(token) => format!("{APP_TOKEN_KEY}='{token}'\n"),
+        None => String::new(),
+    };
+    let mut key = DefaultHasher::new();
+    private.hash(&mut key);
+    Ok(Some(LaneSettings {
+        stand_in: runtime_dir
+            .join(LANE_SETTINGS)
+            .join(format!("{:016x}.env", key.finish())),
+        private,
+        text,
+    }))
 }
 
 /// The settings file a seat of `harness` runs code from, and its empty
@@ -945,6 +1094,15 @@ pub(super) fn of(
         )?),
         Answer::Unconfined { .. } => None,
     };
+    // The runtime folder stands for a confined launch: the token lookup
+    // above refuses one with none.
+    let lane_settings = match (answer, runtime_dir.as_deref()) {
+        (Answer::Confined, Some(dir)) => lane_settings(settings, dir)?,
+        (Answer::Confined, None) | (Answer::Unconfined { .. }, _) => None,
+    };
+    // Last of the mounts, so no writable bind covers it.
+    let mut seat_mounts = views.mounts;
+    seat_mounts.extend(lane_settings.as_ref().map(LaneSettings::mount));
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -956,7 +1114,7 @@ pub(super) fn of(
     let grants = Grants {
         writable,
         seats: seat_paths,
-        seat_mounts: views.mounts,
+        seat_mounts,
         read_only,
         runtime_dir,
         sockets: Vec::new(),
@@ -981,6 +1139,7 @@ pub(super) fn of(
         own_caches,
         shared_cache,
         pi_bridge: (harness == Harness::Pi).then(|| private.join(PI_BRIDGE_FOLDER)),
+        lane_settings,
     })
 }
 
@@ -1310,7 +1469,8 @@ impl Granted {
     /// Write what the grants stand on before the window: the usage folder,
     /// the item's own folder, the read-only folders, each absent settings
     /// file, hook registration and per-worktree git configuration in its
-    /// empty form, and the lane's own runtime cache and tool caches.
+    /// empty form, the lane's own runtime cache and tool caches, and the
+    /// stand-in for the overseer's private settings file.
     #[allow(
         clippy::disallowed_methods,
         reason = "the launch writes the files its grants bind before the window opens"
@@ -1367,6 +1527,9 @@ impl Granted {
         }
         for (_, dir) in &self.own_caches {
             own_folder(dir)?;
+        }
+        if let Some(lane_settings) = &self.lane_settings {
+            lane_settings.write()?;
         }
         Ok(())
     }
@@ -1603,6 +1766,236 @@ mod tests {
                 && note.contains("read Claude seat credential metadata")
                 && note.contains(link.to_str().unwrap())
         }));
+    }
+
+    /// The linear package run inside the wrapper from a lane's checkout,
+    /// whose `.env.local` links to the overseer's as worktree setup links
+    /// it, signs in with the workers' token from the stand-in and reads no
+    /// controller line, whatever Linear sign-in the pane exports. With no
+    /// worker token it holds no sign-in at all. Without the stand-in's
+    /// mount, and outside the wrapper, the overseer's own key stands.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant two checkouts and a stub curl, and run linear.sh inside bwrap and outside it"
+    )]
+    fn a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key() {
+        use crate::settings::{Flags, load};
+        use agent_runtime::confine::{Confinement, Word, confinement};
+        use agent_runtime::settings::Roots;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        const CONTROLLER: &str = "LINEAR_API_KEY=controller-key-fixture\n";
+        const WORKER: &str = "LINEAR_WORKER_APP_TOKEN=worker-token-fixture\n";
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let runtime_dir = runtime.path().canonicalize().unwrap();
+        let [overseer, lane, home, bin] = ["overseer", "lane", "home", "bin"].map(|n| root.join(n));
+        for dir in [&overseer, &lane, &home, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&overseer, &lane] {
+            for args in [
+                &["init", "-q"][..],
+                &["config", "gc.auto", "0"],
+                &["config", "maintenance.auto", "false"],
+            ] {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(dir)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_COMMON_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+            }
+        }
+        let private = overseer.join(".env.local");
+        std::os::unix::fs::symlink(&private, lane.join(".env.local")).unwrap();
+        // Linear answers as whoever the request's sign-in names.
+        let curl = bin.join("curl");
+        std::fs::write(
+            &curl,
+            "#!/bin/sh\nauth=$(sed -n 's/^header = \"Authorization: \\(.*\\)\"$/\\1/p')\nprintf '{\"data\":{\"viewer\":{\"id\":\"%s\",\"name\":\"stub\"}}}___HTTP_CODE___200' \"$auth\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let package = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../linear")
+            .canonicalize()
+            .unwrap();
+        let linear = package.join("scripts/linear.sh");
+        let script = format!(
+            "if grep -q controller-key-fixture .env.local; then echo controller=readable; else echo controller=hidden; fi\nexec bash {} auth-check 2>&1\n",
+            agent_runtime::launch::shell_quote(&linear.display().to_string())
+        );
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let xdg = home.join("xdg");
+        let base_env: Vec<(String, String)> = [
+            ("PATH", path.as_str()),
+            ("HOME", home.to_str().unwrap()),
+            ("LINEAR_RETRY_BASE_DELAY", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .chain(
+            [
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "XDG_CACHE_HOME",
+            ]
+            .map(|k| (k.to_owned(), xdg.display().to_string())),
+        )
+        .collect();
+        // What an operator's pane can export: each would outrank the
+        // stand-in, or stand where it holds no token.
+        let inherited = [
+            ("LINEAR_APP_TOKEN", "inherited-app-token"),
+            ("LINEAR_API_KEY", "inherited-api-key"),
+            ("LINEAR_API_KEY_OVERRIDE", "inherited-override"),
+            ("LINEAR_CLIENT_ID", "inherited-client"),
+            ("LINEAR_CLIENT_SECRET", "inherited-secret"),
+        ];
+        let plain = |word: Word| match word {
+            Word::Plain(word) => word,
+            other @ (Word::Display(_) | Word::Text(_)) => {
+                panic!("a word with no plain form {other:?}")
+            }
+        };
+
+        // (row, private file, wrapped, stand-in mounted, controller line
+        // readable, credential, the sign-in Linear saw)
+        let rows = [
+            (
+                "worker",
+                format!("{CONTROLLER}{WORKER}"),
+                true,
+                true,
+                false,
+                "app-token",
+                Some("Bearer worker-token-fixture"),
+            ),
+            (
+                "no-worker-token",
+                CONTROLLER.to_owned(),
+                true,
+                true,
+                false,
+                "unset",
+                None,
+            ),
+            (
+                "unmounted",
+                format!("{CONTROLLER}{WORKER}"),
+                true,
+                false,
+                true,
+                "api-key",
+                Some("controller-key-fixture"),
+            ),
+            (
+                "outside",
+                format!("{CONTROLLER}{WORKER}"),
+                false,
+                false,
+                true,
+                "api-key",
+                Some("controller-key-fixture"),
+            ),
+        ];
+        for (row, text, wrapped, mounted, readable, credential, actor) in rows {
+            std::fs::write(&private, &text).unwrap();
+            let settings = load(
+                &Roots {
+                    project: overseer.clone(),
+                    common: overseer.clone(),
+                },
+                &[("HOME".into(), home.as_os_str().to_owned())],
+                &Flags {
+                    state_dir: Some(root.join("state")),
+                    private_env: true,
+                },
+            )
+            .unwrap();
+            let stand_in = lane_settings(&settings, &runtime_dir)
+                .unwrap()
+                .expect("the overseer's private file stands");
+            stand_in.write().unwrap();
+            let (program, mut args, mut env) = if wrapped {
+                let grants = Grants {
+                    writable: vec![root.clone()],
+                    seats: Vec::new(),
+                    seat_mounts: mounted.then(|| stand_in.mount()).into_iter().collect(),
+                    // The package can lie under `/tmp`, which the wrapper
+                    // replaces with its own.
+                    read_only: vec![package.clone()],
+                    runtime_dir: Some(runtime_dir.clone()),
+                    sockets: Vec::new(),
+                    desktop: false,
+                    gh_token: None,
+                    unconfined: None,
+                    file: root.join("grants.json"),
+                };
+                let Confinement::Confined { wrapper } =
+                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
+                else {
+                    panic!("expected Linux confinement");
+                };
+                let mut args: Vec<String> = wrapper.words.into_iter().map(plain).collect();
+                args.push("/bin/sh".to_owned());
+                let mut env = base_env.clone();
+                env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
+                env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
+                ("bwrap", args, env)
+            } else {
+                ("/bin/sh", Vec::new(), base_env.clone())
+            };
+            args.extend(["-c".to_owned(), script.clone()]);
+            env.sort();
+            let out = Command::new(program)
+                .args(&args)
+                .env_clear()
+                .envs(env)
+                .current_dir(&lane)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut lines = stdout.lines();
+            let file = lines.next().unwrap_or_default();
+            let answer: Value = lines
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .next_back()
+                .unwrap_or(Value::Null);
+            let seen = if let Some(kind) = answer["credential"].as_str() {
+                kind
+            } else if answer["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("credential=unset"))
+            {
+                "unset"
+            } else {
+                "unread"
+            };
+            let shown = format!("{row}: {stdout}{}", String::from_utf8_lossy(&out.stderr));
+            let expected_file = if readable {
+                "controller=readable"
+            } else {
+                "controller=hidden"
+            };
+            assert_eq!(file, expected_file, "{shown}");
+            assert_eq!(seen, credential, "{shown}");
+            assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
+        }
     }
 
     #[test]

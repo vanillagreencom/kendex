@@ -370,7 +370,7 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For an approved Triage item in a [static SSH lane](start-worktree.md#static-ssh-tracker-writes), report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
+  - For an approved Triage item in a [static SSH or confined local lane](start-worktree.md#controller-tracker-writes), report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
 - **`no-change`, fail.**
@@ -418,7 +418,7 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    - `summary_file` holds the receipt's `summary`, written to that path with the harness file tool.
    - `[SCREENSHOTS]` is the receipt's `screenshots` as the check echoed it, `[]` where it echoed none.
    - Omit `summary_file` and `attachments` for a bundled round. Its dev agent posts each sub-issue's summary under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), and the parent's under [§ 11](../../dev/workflows/dev-implement.md#11-return-bundled).
-   - A single Linear round in a static SSH lane omits both fields too. After the local round closes, request the summary through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes). Include the closed round's receipt, summary path, attached evidence URL and every screenshot path in the receipt. A no-change round passes its comparison with no evidence attachment.
+   - A single Linear round in a static SSH or confined local lane omits both fields too. After the local round closes, request the summary through [Controller tracker writes](start-worktree.md#controller-tracker-writes). Include the closed round's receipt, summary path, attached evidence URL and every screenshot path in the receipt. A no-change round passes its comparison with no evidence attachment.
    - **GitHub.** Omit both on every close but `no-change`.
      - A `no-change` close on an `issue-N` item names `summary_file`.
      - The runtime posts it on the issue, records it as `summary_comment`, closes the issue as completed, and reports the close as `issue`.
@@ -430,7 +430,7 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
      - `[ENVELOPE_ID]` is the id of the envelope in the lane's inbox that answers the lane's `lane-question` for this step, or of an owner's directive the overseer relayed to the lane. A launch ruling, a fleet-log row or a session id is never that id.
      - Only this workflow writes the field.
 
-   After the close, the runtime creates or updates the item's comment headed `## Completion Summary` through the tracker CLI where the request named the summary. For a single static SSH round, the controller reads existing summary comments and attachment receipts through Linear. It creates the summary when none exists. Before updating a comment, it verifies that its current Linear actor is the author. A different or unverified author holds the update. Return the existing comment and evidence links with the hold. On a retry the controller retains earlier links, attaches only screenshots still owed for this round, and returns the comment ID and attachment result. A posting failure leaves the local acceptance standing and the summary ask unresolved.
+   After the close, the runtime creates or updates the item's comment headed `## Completion Summary` through the tracker CLI where the request named the summary. For a single static SSH or confined local round, the controller reads existing summary comments and attachment receipts through Linear. It creates the summary when none exists. Before updating a comment, it verifies that its current Linear actor is the author. A different or unverified author holds the update. Return the existing comment and evidence links with the hold. On a retry the controller retains earlier links, attaches only screenshots still owed for this round, and returns the comment ID and attachment result. A posting failure leaves the local acceptance standing and the summary ask unresolved.
 
    - It uploads the round's screenshot paths on create or update and keeps earlier links when it replaces the body.
    - [Workflow state § Field Definitions](../schemas/workflow-state.md#field-definitions) describes recovery and how a repeat keeps existing links.

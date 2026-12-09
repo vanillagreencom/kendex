@@ -1302,7 +1302,9 @@ pub struct Grants {
     /// lists them because the lane still holds those accounts' credentials.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seats: Vec<PathBuf>,
-    /// Seat views and their entry mounts, in parent-first order.
+    /// Mounts from a host path to another path inside, in parent-first
+    /// order after the writable and read-only binds: seat views and their
+    /// entries, and a file the lane reads in place of a host file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_mounts: Vec<SeatMount>,
     /// Paths inside a writable grant kept read-only, such as the settings
@@ -1335,7 +1337,7 @@ pub struct Grants {
     pub file: PathBuf,
 }
 
-/// A mount from a host path to a path in the lane's seat view.
+/// A mount from a host path to a path inside the wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeatMount {
     pub source: PathBuf,
@@ -1633,12 +1635,30 @@ fn linux_words_with_masks(
             pair(&mut words, "--ro-bind", &mask.directory.join("harness"));
         }
     }
-    for name in ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"] {
+    for name in UNSET_VARS {
         words.extend([plain("--unsetenv"), plain(name)]);
     }
     words.push(plain("--"));
     words
 }
+
+/// The pane's variables the harness never inherits: tmux's, which reach the
+/// operator's server; the SSH agent's socket; and each Linear credential the
+/// linear package reads from the environment (its `lib/common.sh`), where it
+/// outranks a checkout's private settings file or stands in for one that
+/// names none, so a lane signs in to Linear only with what the settings its
+/// launch grants hold.
+const UNSET_VARS: [&str; 9] = [
+    "TMUX",
+    "TMUX_PANE",
+    "SSH_AUTH_SOCK",
+    "LINEAR_API_KEY",
+    "LINEAR_API_KEY_OVERRIDE",
+    "LINEAR_APP_ASSIGNABLE_CLIENT_ID",
+    "LINEAR_APP_TOKEN",
+    "LINEAR_CLIENT_ID",
+    "LINEAR_CLIENT_SECRET",
+];
 
 struct CredentialMask {
     directory: PathBuf,

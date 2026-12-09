@@ -769,7 +769,7 @@ Omit empty sections.
    - Each escalated item's `outcome` sets its `origin`: `"skipped"` gives `origin: "skipped"`; `"blocked"` or no `outcome` gives `origin: "escalated"`.
    - With `TRACKER=linear`, also set `in_pr_bundle: true`. Only this section marks `[ISSUE_ID]` an in-PR bundle root and works the children the audit files under it.
 5. Apply [skill-rules.md § Coordination](../references/skill-rules.md#coordination).
-   - For Linear on a static SSH lane, run `audit-issues --issues [FILE_PATH]` through §§ 1 and 4 of `project-management/workflows/audit-issues.md` using the original lane worktree and head. Send the validated issue-mode result and its input through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with that head.
+   - For Linear on a static SSH or confined local lane, run `audit-issues --issues [FILE_PATH]` through §§ 1 and 4 of `project-management/workflows/audit-issues.md` using the original lane worktree and head. Send the validated issue-mode result and its input through [Controller tracker writes](start-worktree.md#controller-tracker-writes) with that head.
    - The controller verifies both artifacts against the lane, head and filing inputs. Preserve both originals and save a local replay copy of the validated result. Set the copy's `parent_issue` from the verified input, using `null` when the input omits it. `audit-issues.md` § 1.1 reads this field from the replay file, and § 7.2 uses it for `make_child` rows with `hierarchy.parent: null`.
    - Run `audit-issues --analyzed [REPLAY_FILE]` from the controller checkout. Carry its created issue IDs and dispositions back to the caller.
    - Other routes run `⤵ .agents/skills/project-management/workflows/audit-issues.md --issues [FILE_PATH] § 1-9 → § 8 step 6`.
@@ -783,13 +783,13 @@ Omit empty sections.
 
 1. Record `[ISSUE_ID]` as their in-PR bundle root, the marker that dev-start's Ancestor gate and every container reader read ([skill-rules.md § Coordination](../references/skill-rules.md#coordination)).
    - Read its description with `issues get [ISSUE_ID]`, and add the line `**In-PR bundle**: yes` under its `## Filing record` heading.
-   - Write the full description to `[WORKTREE_PATH]/tmp/in-pr-bundle-[ISSUE_ID].md`. A static SSH lane requests the description update through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with the live description revision and new file. A local lane saves it with `issues update [ISSUE_ID] --description-file [WORKTREE_PATH]/tmp/in-pr-bundle-[ISSUE_ID].md`.
+   - Write the full description to `[WORKTREE_PATH]/tmp/in-pr-bundle-[ISSUE_ID].md`. A static SSH or confined local lane requests the description update through [Controller tracker writes](start-worktree.md#controller-tracker-writes) with the live description revision and new file. An unconfined local lane saves it with `issues update [ISSUE_ID] --description-file [WORKTREE_PATH]/tmp/in-pr-bundle-[ISSUE_ID].md`.
 2. Delegate them at once: `⤵ workflows/dev-start.md § 1-4` with context `worktree`, `lifecycle` inherited, and `issue_id`. The managed call must pass dev-start's § 2 live Ancestor gate first.
 3. A `no-change` return from dev-start ends that child's round with no commit. Merge-pr still owns the child's tracker end.
 4. After delegating the children, apply § Bounded Re-Review to their diff.
 5. When delegation does not happen, a gate refusal included:
    - First remove the bundle line the same way.
-   - Then detach from `[ISSUE_ID]` each `audit_issues_created` entry whose live `issues get [CHILD_ID]` reports `parent_id` `[ISSUE_ID]`. Otherwise `merge-pr.md` closes them as Done with the parent. A static SSH lane requests each detach and related link through [Static SSH tracker writes](start-worktree.md#static-ssh-tracker-writes) with the recorded parent and child. A local lane runs the pair below for each child.
+   - Then detach from `[ISSUE_ID]` each `audit_issues_created` entry whose live `issues get [CHILD_ID]` reports `parent_id` `[ISSUE_ID]`. Otherwise `merge-pr.md` closes them as Done with the parent. A static SSH or confined local lane requests each detach and related link through [Controller tracker writes](start-worktree.md#controller-tracker-writes) with the recorded parent and child. An unconfined local lane runs the pair below for each child.
 
    ```bash
    .agents/skills/linear/scripts/linear.sh issues update [CHILD_ID] --remove-parent && .agents/skills/linear/scripts/linear.sh issues add-relation [CHILD_ID] --related [ISSUE_ID]
