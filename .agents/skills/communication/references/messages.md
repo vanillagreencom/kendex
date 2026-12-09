@@ -147,6 +147,7 @@ Write times in the person's time zone with am or pm. Do not use a `Z` stamp.
     - `[REPO#N](https://github.com/OWNER/REPO/pull/N)`
     - `[SHORT_SHA](https://github.com/OWNER/REPO/commit/SHORT_SHA)`
     - `[KEY-N](TRACKER_ISSUE_URL)`
+- Link each earlier decision, rule, message or thread at the place you cite it, and say in a few plain words what it was. A bare decision, mailbox or record id never stands in for it, and a word that names a party says who that party is.
 - Never put a tracker id in a code span.
 - For standard Markdown, put blank lines between paragraphs, around lists and before labels.
 - Use numbered lists for steps or options and bullets for parallel facts.
