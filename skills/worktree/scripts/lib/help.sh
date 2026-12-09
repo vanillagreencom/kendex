@@ -89,8 +89,11 @@ personal overrides):
                               checkout into each worktree. Point entries at
                               untracked runtime paths (an entry that shadows
                               tracked files is linked per child instead — see
-                              fix-links --help). Include .env.local only if
-                              worktrees should share local secrets/overrides.
+                              fix-links --help). Include .env.local where
+                              worktrees share local settings. A sandboxed orch
+                              lane that works a Linear item needs it, else it
+                              refuses lane-settings-unlinked. fix-links links
+                              it into a worktree that already exists.
   WORKTREE_RELATIVE_SYMLINKS  Space-separated path=target symlinks created
                               inside each worktree; relative targets resolve
                               from the link location.

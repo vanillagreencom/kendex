@@ -289,6 +289,7 @@ The watch is the runtime's standing scheduler over the fleet state. [watch-deliv
 - Its parent container closes when the overseer handles the watch's container line ([oversee-events.md § Verification](../references/oversee-events.md#verification)).
 - Its `state remove` first stamps the item's record, and the overseer's close of the merged lane reads that stamp as the close-out's end ([lane-reach.md § How a running lane is judged](../references/lane-reach.md#how-a-running-lane-is-judged)).
 - Its worktree leaves at that close. Its item files leave at a close that finds the item ended.
+- A confined lane that works a Linear item holds only the workers' Linear token, which reads Linear and creates ordinary comments. It asks the overseer for every other Linear write, such as state, labels, estimates, relations, attachments, issue creation and the completion summary, through [start-worktree.md § Controller tracker writes](start-worktree.md#controller-tracker-writes).
 
 **Closing a lane.**
 
