@@ -77,6 +77,11 @@ one_job_consumer() { # ROOT STUB
     ln -s -- "$REPO_ROOT/skills/$skill" "$main/.agents/skills/$skill"
   done
   printf 'tmp/\n.agents/\n.env.local\n' > "$main/.gitignore"
+  # The overseer's private file. A local item's key reads as Linear, and a
+  # Linear lane's launch refuses without the workers' token there, linked
+  # into the lane's checkout through WORKTREE_SYMLINKS. A placeholder: the
+  # stub lane makes no Linear call.
+  printf 'LINEAR_WORKER_APP_TOKEN=fixture-worker-token\n' > "$main/.env.local"
   # The render inventory a kendex install writes. The classifier reads the
   # base's inventory before it measures a diff; a base holding none is
   # standard by rule, whatever the diff's size.
@@ -135,7 +140,7 @@ SH
 [env]
 WORKTREE_DEFAULT_BRANCH = "main"
 WORKTREE_BASE_DIR = "../trees"
-WORKTREE_SYMLINKS = ".agents"
+WORKTREE_SYMLINKS = ".agents .env.local"
 ORCH_DELIVERY = "push-base"
 ORCH_PR_ORDER = "review-first"
 DEV_VALIDATE_CMD = "bash tools/validate"
