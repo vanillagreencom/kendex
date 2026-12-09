@@ -243,18 +243,19 @@ Overseer side:
               overseer`, the asks this overseer SENT the owner or a peer that
               nobody has closed or, for a peer ask, answered. Then every to-lane.jsonl directive past
               to-lane.cursor: sent and not yet read, for the overseer one
-              with no final reply, as inbox reads it. A peer's inbound ask
-              lands in to-lane.jsonl and is read by `inbox`, so `pending`
-              never lists it. A cursor read `drain --receipts` would report
+              with no final reply, as inbox reads it. For `--item overseer`,
+              every to-lane.jsonl peer ask, read or not, joins the
+              directives in line order until this overseer's `peer send
+              --re` answers it. A cursor read `drain --receipts` would report
               `missed` is refused `mail-read-failed=<item> cursor=missed`
               and prints nothing. --to keeps the asks whose `to` field
-              names that audience and prints no directive, so the report's
-              "Waiting on you" and the owner relay read one field and
-              never infer the audience; --due keeps the asks whose deadline
+              names that audience and prints no directive or inbound ask,
+              so the report's "Waiting on you" and the owner relay read one
+              field and never infer the audience; --due keeps the asks whose deadline
               has passed by this clock and whose form lets the deadline
               close them, as the owner channel's ask below states.
               --unanswered omits asks that already have a reply. Either
-              reads no cursor, since no directive is printed, so a cursor
+              reads no cursor and prints no inbound ask, so a cursor
               read that missed refuses neither
   events --item ITEM [--box to-lane|to-overseer [--after N]] [--mark-read [--count N]]
               print public envelopes of both files, to-overseer.jsonl then

@@ -987,6 +987,40 @@ assert_eq "$RC=$ERR" "2=lane-mail: lane-foreign=$PEER_B" \
 assert_eq "$(jq -rs 'map(.text) | join(",")' < "$PEER_B/tmp/lane-mail/overseer/to-lane.jsonl")" \
   "Do you own KEN-9?" "the refused overseer send left the peer's mailbox holding only the peer ask"
 
+# An inbound peer ask stays on the receiver's plain pending read, read or not,
+# until its `peer send --re` answers it. --to and --due read only the asks this
+# overseer sent, so the owner report and relay never see it.
+new_lane peer_d
+PEER_D="$LANE"
+new_lane peer_c
+PEER_C="$LANE"
+lm peer ask --repo "$PEER_D" --file "$(text q 'Is KEN-7 yours?')"
+INBOUND_ASK="${OUT#id=}"
+LANE="$PEER_D"
+lm inbox --item overseer
+LANE="$PEER_C"
+lm peer send --repo "$PEER_D" --file "$(text d 'Peer note.')"
+LANE="$PEER_D"
+lm peer ask --repo "$PEER_C" --file "$(text q 'Own ask.')"
+lm pending --item overseer
+assert_eq "$RC=$(jq -r '.kind + " " + .text' <<<"$OUT" | tr '\n' '|')" \
+  "0=ask Own ask.|ask Is KEN-7 yours?|directive Peer note.|" \
+  "pending lists a read inbound peer ask beside the own ask and the unread peer directive"
+assert_eq "$(jq -r --arg id "$INBOUND_ASK" 'select(.id == $id) | .at | length > 0' <<<"$OUT")" true \
+  "the listed inbound ask carries its id and time"
+for row in "--to owner" "--to peer" "--due"; do
+  # shellcheck disable=SC2086
+  lm pending --item overseer $row
+  assert_eq "$RC=$(jq -r --arg id "$INBOUND_ASK" 'select(.id == $id) | .id' <<<"$OUT")" "0=" \
+    "pending $row lists no inbound ask"
+done
+lm peer send --repo "$PEER_C" --re "$INBOUND_ASK" --file "$(text a 'Yes.')"
+lm pending --item overseer
+assert_eq "$RC=$(jq -r '.kind + " " + .text' <<<"$OUT" | tr '\n' '|')" \
+  "0=ask Own ask.|directive Peer note.|" \
+  "the answered inbound ask leaves pending; the own ask and the peer directive stay"
+LANE="$PEER_A"
+
 # A peer root is its repository's main checkout. A directory that is no
 # checkout would open a mailbox no watch reads, and a path inside a peer would
 # open a second one beside it.
@@ -1952,7 +1986,7 @@ assert_eq "$UNWRITABLE_PEEK" "2===3=" \
   "control: a peek whose lowering refuses where it cannot land exits 2, and the hooks refuse every tool call"
 LANE_MAIL_BIN=""
 
-mutant_reader directives-alone 'elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive")' 'elif $in.directives then [$lane | map(select(.envelope.kind == "directive")) | to_entries[] | select(.key + 1 > $seen) | .value'
+mutant_reader directives-alone 'elif $in.directives then [$lane[] | select(.line > $seen and .envelope.kind == "directive"' 'elif $in.directives then [$lane | map(select(.envelope.kind == "directive")) | to_entries[] | select(.key + 1 > $seen) | .value | select(true'
 answered_lane control_pending_answer
 assert_eq "$PENDING_DIRECTIVE" "" "control: directive lines numbered alone drop an unread directive from pending"
 

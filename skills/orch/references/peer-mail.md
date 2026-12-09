@@ -53,6 +53,6 @@ The named session reads its mailbox as follows:
 
 ## Inbound asks
 
-`pending --item overseer` lists only this overseer's own asks and the directives past its cursor, never an inbound ask.
+`pending --item overseer` lists this overseer's own asks, the directives past its cursor and each inbound peer ask, read or not, until this overseer answers it with `peer send --re`. The envelope's `at` gives the ask's age.
 
-Once the watch reads a `peer-note`, nothing lists the inbound asks still owed an answer. Answer an inbound ask when its event arrives. After a restart mid-exchange, the overseer depends on the peer asking again, and the peer's `wait` runs to its `--timeout`.
+Answer an inbound ask when its event arrives. A successor finds an ask still owed in the plain pending read at takeover. `pending --to` and `pending --due` list no inbound ask.
