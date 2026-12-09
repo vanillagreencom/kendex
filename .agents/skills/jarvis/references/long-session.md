@@ -135,8 +135,7 @@ Write and rebuild State by these rules:
   - Put the account in the record, never append it to the old State text.
 - Update a State entry when its value changes, such as an unfinished operation's next step, a lane's run directory, report coverage or a hold.
   - Change only the affected lines.
-  - Append the state-change record in the same write; `progress-log` advances the checkpoint in that write.
-  - A `--state-change none` record leaves the checkpoint unchanged: its home, such as a memory note or a mailbox, is confirmed only by the succession reconcile.
+  - Append the state-change record in the same write; `progress-log` advances the checkpoint in that write under [Progress records](#progress-records).
 - At the scheduled report, refresh changed lines.
   - Commit changed state at each scheduled report unless the user's standing instructions set another commit trigger.
   - Never recompose the whole state for a report.
@@ -176,11 +175,13 @@ Write and replay records by these rules:
   - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added for later records in the same second.
   - The State checkpoint's log range uses these ids.
 - A write that confirms its home in the same call also sets the State checkpoint under the same file lock and write: a State `set` or `remove`, or a `--next-action` line read back on its item.
-  - It sets the record's time and keeps the first id the line names. A line that names none starts at the log's first record.
-  - It ends the covered range at the record id when every record after the line's last id was confirmed by its own write. Otherwise the range ends at the last such record before the first unconfirmed one, or reads `none`.
+  - It sets the record's time and keeps the first id the line names. A line that names no id starts at the log's first record.
+  - It ends the covered range at the record id when every record after the line's last id confirmed its home in its own write.
+  - Otherwise the range ends at the last such record before the first unconfirmed one. When the unconfirmed record directly follows the line's last id, the line keeps its range, or reads `log none` when it names no id.
   - It names `session ID` when the entry the record sets carries a session identity the line does not name. Otherwise it keeps the line's session.
   - A State with no `Checkpoint:` line gets one at its end.
-  - A `--state-change none` record reads no State and leaves the line as it is, so its record stays after the covered range until succession reconciles it.
+  - A `--state-change none` record reads no State and leaves the line as it is, since its write reads no home such as a memory note or a mailbox. Its record stays outside the covered range until the session confirms its home and advances the range.
+  - A `--result` line that opens with `Tracker next action: `, the line a `--next-action` write adds once its line reads back, refuses `field-reserved`.
 - The `--state-change` value selects the State write:
   - `--state-change 'set State wake=mail Wait for the registered wake'` sets or replaces that session entry as its id, one next action and the new progress record id.
   - `--state-change 'remove State wake=mail'` removes it.

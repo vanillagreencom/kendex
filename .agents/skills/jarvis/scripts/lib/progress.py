@@ -17,7 +17,8 @@ from sections import headings, section
 DEFAULT_HANDOFF = Path("state/handoff.md")
 HEAD = "Id and time"
 FIELDS = ("Operation", "Observed result and source", "Decision", "State change")
-# progress-log adds this line to Observed result once a next action reads back on its item.
+# progress-log adds this line to Observed result once a next action reads back
+# on its item, and refuses it in caller text, so only its own write holds it.
 TRACKER_NEXT = "Tracker next action: "
 _RECORD_ID = r"P-\d{8}T\d{6}Z(?:-\d+)?"
 _HEAD = re.compile(r"^- " + HEAD + r": (" + _RECORD_ID + r") (\S+)$")
@@ -273,10 +274,20 @@ def checkpoint_session(line):
     return found[1].rstrip(",;") if found else None
 
 
+def tracker_readback(result):
+    """Whether an Observed result value holds the line of a next action read back on its item."""
+    return any(line.startswith(TRACKER_NEXT) for line in result.splitlines())
+
+
 def confirmed(record):
-    """Whether a record's own write confirmed its home: a State change, or a next action read back on its item."""
-    result = record.get("Observed result and source", "").splitlines()
-    return record.get("State change", "none") != "none" or any(line.startswith(TRACKER_NEXT) for line in result)
+    """Whether a record's own write confirmed its home, for the record being written and for logged ones.
+
+    A State change other than none was applied to State in that write; a next
+    action's tracker line was read back on its item. A none record's home,
+    such as a memory note or a mailbox, was not read in its write.
+    """
+    return (record.get("State change", "none") != "none"
+            or tracker_readback(record.get("Observed result and source", "")))
 
 
 def checkpoint_index(lines):

@@ -18,7 +18,7 @@ records. Its id and time come from `date -u` at this call. Run it anywhere in
 the Jarvis home; --handoff selects an absolute or home-relative path and
 defaults to state/handoff.md. A refusal prints
 `progress-log: KEY=VALUE fix=PATH#ANCHOR` on stderr, exits 2 and
-writes nothing. Keys: field-empty, time-typed, clock-unreadable,
+writes nothing. Keys: field-empty, time-typed, field-reserved, clock-unreadable,
 handoff-missing, handoff-unwritable, handoff-unreadable, section-missing,
 section-ambiguous, checkpoint-ambiguous, state-change-invalid, state-entry-ambiguous,
 state-entry-missing, state-home-unreadable, state-settings-unreadable, state-key-family.
@@ -32,9 +32,14 @@ A write whose home it confirms in the same call, a State set or remove or a
 line, adding it at the end of State when missing: the record's time, the
 covered log range with its first id kept, and `session ID` when the entry
 the record sets names a session the line does not. The range ends at the
-record id, or before the first later record whose home its write left unread.
+record id when every record after the line's last id confirmed its home in its
+own write; otherwise at the last such record before the first that did not.
+When that record directly follows the line's last id, the line keeps its
+range, or reads `log none` when it names no id.
 More than one Checkpoint line refuses checkpoint-ambiguous. A
 --state-change none record reads no State and leaves the line as it is.
+A --result line that opens with `Tracker next action: `, the line the
+--next-action write adds, refuses field-reserved.
 Success prints `progress-log: recorded id=ID at=TIME`.
 
 --next-action writes the line of one requested outcome, ask N of request REF,
@@ -109,9 +114,9 @@ from uuid import UUID
 PACKAGE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PACKAGE / "scripts/lib"))
 from progress import (DEFAULT_HANDOFF, FIELDS, INDEX, archive_dir, check_state, checkpoint_index,  # noqa: E402
-                      checkpoint_session, format_record, change_state, enrich_index, expired_succession_copy,
+                      checkpoint_session, confirmed, format_record, change_state, enrich_index, expired_succession_copy,
                       handoff_path, ids, index_ends, index_line, named_entry, record_id, records, session_identities,
-                      set_checkpoint, state_entries, state_ids, state_key, TRACKER_NEXT)
+                      set_checkpoint, state_entries, state_ids, state_key, tracker_readback, TRACKER_NEXT)
 from sections import headings, section  # noqa: E402
 import watch  # noqa: E402
 
@@ -235,20 +240,12 @@ def append(handoff, values, *, home, action=None):
         lines = text.splitlines(keepends=True)
         identity = record_id(stamp, ids(text))
         retiring = None
-        # A none record's home, such as a memory note or a mailbox, is unread
-        # here, so it leaves the checkpoint for the succession reconcile.
-        covered = action is not None or values["State change"] != "none"
         if action is None:
             lines, _ = edit_state(lines, values["State change"], identity, load_families=state_families)
-            # The entry this record set carries the record id; the checkpoint follows its session.
-            openings = [entry.splitlines()[0] for _, entry in in_state(state_entries, lines)] if covered else []
-            sessions = [session for opening in openings if opening.endswith("(record=%s)" % identity)
-                        for session in session_identities(opening)]
         else:
             progress_section(lines, "Progress log")
             # Refuse a checkpoint the write cannot set before any tracker write.
             in_state(checkpoint_index, lines)
-            sessions = []
             if action.state_key is not None:
                 lines, values["State change"] = edit_state(lines, "remove State " + state_key(action.state_key),
                                                           identity, missing_ok=True)
@@ -265,7 +262,11 @@ def append(handoff, values, *, home, action=None):
             if retiring is not None:
                 values["Observed result and source"] += "\nRetiring comment=%s %s" % (retiring["id"], retiring["body"].strip())
         start, end = progress_section(lines, "Progress log")
-        if covered:
+        if confirmed(values):
+            # The entry this record set carries the record id; the checkpoint follows its session.
+            openings = [entry.splitlines()[0] for _, entry in in_state(state_entries, lines)]
+            sessions = [session for opening in openings if opening.endswith("(record=%s)" % identity)
+                        for session in session_identities(opening)]
             logged = records("".join(lines[start:end]))
             lines = in_state(set_checkpoint, lines, identity, stamp, logged, sessions)
             start, end = progress_section(lines, "Progress log")
@@ -997,6 +998,9 @@ def main():
         for field, value in values.items():
             if value is not None and TYPED_TIME.match(value):
                 raise Refusal("time-typed", field.lower().replace(" ", "-"))
+        # The tracker line marks a next action read back; caller text cannot claim it.
+        if tracker_readback(values["Observed result and source"]):
+            raise Refusal("field-reserved", "observed-result-and-source")
         identity, stamp = append(handoff_path(home, args.handoff), values, home=home,
                                  action=args if action_fields else None)
     except Refusal as refusal:
