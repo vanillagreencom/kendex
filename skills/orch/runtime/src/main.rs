@@ -2027,7 +2027,15 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             // A direct close takes the close's landing before its transition,
             // its notes answered beside the effect.
             let landing = if let Request::CloseOwnedResources(r) = &request {
-                effects::owned_landing(&path, r, &settings, &env, locking, &SystemClock)?
+                effects::owned_landing(
+                    &path,
+                    r,
+                    &settings,
+                    &env,
+                    locking,
+                    &SystemClock,
+                    Path::new("gh"),
+                )?
             } else {
                 Vec::new()
             };

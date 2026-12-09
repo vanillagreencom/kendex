@@ -8669,6 +8669,24 @@ impl HostedLaunch {
         }
     }
 
+    /// `gh` among the world's tools answering the pull request a relaunch
+    /// from its park keeps as `pending_pr`, o/r#7, still open, as the
+    /// close's merge read finds it.
+    fn pending_pull_open(&self) {
+        std::os::unix::fs::symlink(fixtures().join("gh/gh"), self.tools.join("gh")).unwrap();
+        let pull = json!({"number": 7, "state": "open", "title": "work", "body": "",
+            "created_at": "2026-12-01T10:00:00Z", "merged_at": null, "merge_commit_sha": null,
+            "author_association": "NONE", "user": null,
+            "base": {"ref": "main", "sha": "1111111111111111111111111111111111111111"},
+            "head": {"sha": "2222222222222222222222222222222222222222", "ref": "ken-2134",
+                "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}}});
+        std::fs::write(
+            self.tools.join("gh.json"),
+            json!({"repos/o/r/pulls/7": {"body": pull}}).to_string(),
+        )
+        .unwrap();
+    }
+
     /// The shipped provider's host; a world of another kind has none.
     fn ssh_host(&self) -> &SshHost {
         self.ssh
@@ -10944,6 +10962,7 @@ fn a_hosted_failed_launch_closes_only_with_provider_proof() {
                 dir.path(),
                 json!({"runtime": "/cache/bin/orch-runtime-k"}),
             );
+            world.pending_pull_open();
             failure.launch(&world, &server, true);
             assert!(!world.verbs().iter().any(|verb| verb.starts_with("admit ")));
             let path = world.scripts.join("lane-host.json");
@@ -11065,6 +11084,7 @@ fn a_parked_relaunch_cannot_use_the_old_mail_read_to_close_a_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        world.pending_pull_open();
         seed_parked_hosted_lane(&world);
         let path = world.scripts.join("lane-host.json");
         let mut answers: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -11188,6 +11208,7 @@ fn a_parked_detached_relaunch_keeps_ownership_evidence_after_dispatch() {
             dir.path(),
             json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"}),
         );
+        world.pending_pull_open();
         seed_parked_hosted_lane(&world);
         let mut fleet = world.runner.fleet();
         fleet["lanes"][0]["viewer"] = json!(true);
@@ -13616,6 +13637,7 @@ fn a_parked_hosted_relaunch_starts_its_sandbox_before_its_create() {
         let server = Server::start(dir.path(), "fleet");
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
+        world.pending_pull_open();
         let mut fleet = world.runner.fleet();
         let mut prior = lane("KEN-2134", "parked", &world.runner, Value::Null);
         prior["host"] = json!(world.provider());
@@ -13984,6 +14006,7 @@ fn a_part_way_hosted_relaunch_keeps_its_slot_until_a_close_confirms_its_sandbox_
         let server = Server::start(dir.path(), "fleet");
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
         let world = HostedLaunch::new(&server, dir.path(), record);
+        world.pending_pull_open();
         let mut fleet = world.runner.fleet();
         let mut prior = lane("KEN-2134", "parked", &world.runner, Value::Null);
         prior["host"] = json!(world.provider());

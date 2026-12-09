@@ -536,6 +536,7 @@ pub fn close_lane(
         env,
         locking,
         clock,
+        gh: Path::new("gh"),
         scripts: &scripts,
         host: &host,
         caps,
@@ -694,7 +695,7 @@ pub fn close_lane(
 /// completed, or the request refuses with no transition made. The answer is
 /// the landing's notes. A lane with no merge this phase can prove (the
 /// request's cycle or delivery proof, the record's current cycle, or the
-/// pull request its park waits on) has no landing to take; a repeat that
+/// pull request its saved wait names) has no landing to take; a repeat that
 /// finds the close's intent open reconciles that close, whose first request
 /// took it.
 pub fn owned_landing(
@@ -704,6 +705,7 @@ pub fn owned_landing(
     env: &Env,
     locking: Locking,
     clock: &dyn Clock,
+    gh: &Path,
 ) -> Result<Vec<String>> {
     // A no-landing stop reads no evidence, and a request that states two
     // grounds is the transition's to refuse.
@@ -740,7 +742,7 @@ pub fn owned_landing(
     let carried = carried_merge(r, who.repo.as_deref(), phase)?;
     if carried.is_none()
         && ops::cycle::current_cycle(&lane, phase).is_none()
-        && !(ops::cycle::parked_pull_wait(&lane) && own_wait(&lane, who.repo.as_deref()).is_some())
+        && own_wait(&lane, who.repo.as_deref()).is_none()
     {
         return Ok(Vec::new());
     }
@@ -767,6 +769,7 @@ pub fn owned_landing(
         env,
         locking,
         clock,
+        gh,
         scripts: &scripts,
         host: &host,
         caps,
@@ -866,6 +869,9 @@ struct Close<'a> {
     env: &'a Env,
     locking: Locking,
     clock: &'a dyn Clock,
+    /// The `gh` every GitHub read of the close runs: the watch's own for
+    /// its terminal close.
+    gh: &'a Path,
     scripts: &'a Path,
     host: &'a str,
     /// The host kind's capability line, read before the close.
@@ -1417,7 +1423,7 @@ impl Close<'_> {
                 })
             });
         // This phase's own merge: the one the record holds, the one a direct
-        // request carries, or the pull request the lane's park waits on,
+        // request carries, or the pull request the lane's saved wait names,
         // which this close's own read proved merged in the phase. A wait on
         // a dependency alone proves none of the lane's.
         let dependency_only = dependency_wait_only(self.lane);
@@ -1716,7 +1722,7 @@ impl Close<'_> {
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let result = boxes::complete(self.settings, Path::new("gh"), item, &merged, cause, done);
+        let result = boxes::complete(self.settings, self.gh, item, &merged, cause, done);
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {
             item: Some(item),
@@ -1863,7 +1869,7 @@ impl Close<'_> {
             }
             crate::ops::cycle::recorded(
                 self.settings,
-                Path::new("gh"),
+                self.gh,
                 self.path,
                 self.lane,
                 delivery,
@@ -1953,6 +1959,21 @@ impl Close<'_> {
             return Ok(());
         }
         if !(delivery_wait || completed && !self.lane.carried.is_empty()) {
+            // A relaunch keeps the pull request its park waited on as
+            // `pending_pr`: that one counts once GitHub reads it merged in
+            // this phase.
+            if let Some(own) = own_wait
+                && let state::DeliveryIdentity::Pr { pr } = own.identity
+                && let Some(phase) = self.phase.filter(|phase| !phase.needs_attempt_proof())
+                && let Some(landing) = self.terminal_landing(phase, Some((&own.repo, pr)))?
+            {
+                self.delivery_proof.replace(Some(state::DeliveryProof {
+                    key: state::DeliveryKey::pull(&landing.repo, landing.pr),
+                    phase,
+                    at: Some(landing.at),
+                    named: Some(false),
+                }));
+            }
             return Ok(());
         }
         let Some(phase) = self.phase else {
@@ -2004,7 +2025,7 @@ impl Close<'_> {
         let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
         let mut repos = self.settings.reads.watched(primary.as_deref());
         repos.retain(|repo| repo.contains('/'));
-        let gh = crate::watch::github::handle(Path::new("gh"));
+        let gh = crate::watch::github::handle(self.gh);
         ops::cycle::terminal_landing(
             &gh,
             self.lane,
@@ -2777,7 +2798,7 @@ impl Close<'_> {
                 ));
             }
         }
-        let gh = crate::watch::github::handle(Path::new("gh"));
+        let gh = crate::watch::github::handle(self.gh);
         // A lane that parks is hosted, and a hosted launch records the
         // repository it names.
         let repo = crate::repo::of_lane(self.who.repo.as_deref(), &self.settings.roots.project)

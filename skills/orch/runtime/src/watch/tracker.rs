@@ -2314,8 +2314,8 @@ enum Closed {
 type CloseAnswer = (Closed, Option<serde_json::Value>, Vec<String>);
 
 /// One close through the store and the effect module, as the `op` command
-/// runs it: the request persisted on the host's facts, then its effect run
-/// and recorded, read by the outcome it recorded.
+/// runs it: its landing taken, the request persisted on the host's facts,
+/// then its effect run and recorded, read by the outcome it recorded.
 #[allow(
     clippy::disallowed_methods,
     reason = "the terminal-lanes step's one store call per ended item: the close request the fleet record's own close effect runs on"
@@ -2355,14 +2355,7 @@ fn close_one(
             | crate::effects::CloseWord::Parked
             | crate::effects::CloseWord::State => Closed::Failed(format!("{:?}", close.word)),
         };
-        let notes = close
-            .notes
-            .into_iter()
-            .filter(|note| {
-                note.starts_with("boxes-unticked ") || note.starts_with("boxes-comment=")
-            })
-            .collect();
-        return Ok((ended, close.observation, notes));
+        return Ok((ended, close.observation, box_notes(close.notes)));
     }
     let (cycle, delivery_proof) =
         cycle.map_or((None, None), |cycle| (Some(cycle.row), Some(cycle.proof)));
@@ -2393,6 +2386,20 @@ fn close_one(
     // The close's bounds are judged before its intent persists, as the
     // command's admission judges them.
     ops::judge_effect_settings(&request, &ctx.settings)?;
+    let Request::CloseOwnedResources(owned) = &request else {
+        unreachable!("the terminal close is a close-owned-resources request")
+    };
+    // The close's landing, as the `op` command takes it: the boxes the
+    // carried merge proves, completed before the transition.
+    let landing = crate::effects::owned_landing(
+        &ctx.fleet,
+        owned,
+        &ctx.settings,
+        env,
+        ctx.locking,
+        tick.clock,
+        &ctx.gh,
+    )?;
     let host = ops::Host::kernel();
     let applied = ops::apply_on(&ctx.fleet, &request, env, ctx.locking, &host)?;
     let effected = crate::effects::run(
@@ -2416,7 +2423,7 @@ fn close_one(
         return Ok((Closed::Open, observation, Vec::new()));
     }
     if intent.outcome == agent_runtime::protocol::Outcome::Confirmed {
-        return Ok((Closed::Confirmed, observation, Vec::new()));
+        return Ok((Closed::Confirmed, observation, box_notes(landing)));
     }
     let note = intent
         .observation
@@ -2425,6 +2432,15 @@ fn close_one(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("failed");
     Ok((Closed::Failed(note.to_owned()), observation, Vec::new()))
+}
+
+/// The close's notes the owner is told of: what it left of a merged item's
+/// boxes.
+fn box_notes(notes: Vec<String>) -> Vec<String> {
+    notes
+        .into_iter()
+        .filter(|note| note.starts_with("boxes-unticked ") || note.starts_with("boxes-comment="))
+        .collect()
 }
 
 pub fn row_kinds() -> [&'static str; 3] {

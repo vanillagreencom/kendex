@@ -166,14 +166,14 @@ The close reads those grounds this way:
 
 Before it acts, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes wherever it holds proof of that merge: a named pull request delivery, this phase's own merge, or the delivery an earlier attempt of the same close checked. The ground the close ends the lane on does not change this. With all branch boxes proved, the completion sets the item Done, or Verifying where a post-merge box stays open.
 
-- This phase's own merge is the merge the lane record holds for the phase, the merge a direct request carries in its `cycle`, or the pull request the lane's park names once GitHub reads it merged in the phase.
+- This phase's own merge is the merge the lane record holds for the phase, the merge a direct request carries in its `cycle`, or the pull request the lane's park or `pending_pr` names once GitHub reads it merged in the phase.
 - A lane that waits on a dependency's pull request alone proves no merge of its own.
 - A keep and a `no_landing` stop read no evidence.
 - An item the tracker reads canceled or Duplicate gets no completion, whatever ground the close took.
 
-- A direct `close-owned-resources` request reads the evidence the same way before its own transition.
+- A direct `close-owned-resources` request, and the watch's terminal close, read the evidence the same way before their own transition.
 - A direct request with no stated ground refuses `lane-live` or `harness-unreadable` first, before any tracker write, while the lane's harness runs or cannot be read.
-- A direct request reports the box notes in `result.notes`.
+- A direct request reports the box notes in `result.notes`. The watch passes on the notes that leave boxes open.
 - A request the transition refuses after its landing reports no box notes. The Evidence lines on the item record what it ticked.
 - A direct request's `disposed` field gives up the boxes as `landing` does for `close-lane`, and it posts the gap comment at once.
 

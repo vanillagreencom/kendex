@@ -2962,6 +2962,9 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
         world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
             {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
         ]}}}));
+        world.linear("graphql BoxItem", json!({"body": {"issue": {
+            "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "state": {"name": "Done", "type": "completed"}
+        }}}));
         quiet_github(&mut world);
         // The merged index's reads of the item: its head branch's closed
         // pull requests, the case's merged ones, and its mentions, none.
@@ -3176,6 +3179,9 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
         {"identifier": "KEN-1", "state": {"type": "completed"}, "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "children": {"nodes": []}}
     ]}}}));
+    world.linear("graphql BoxItem", json!({"body": {"issue": {
+        "description": "## Done when\n- [x] Done\n  Evidence: yes\n", "state": {"name": "Done", "type": "completed"}
+    }}}));
     quiet_github(&mut world);
     world.gh(
         &closed_page("owner/repo", 1),
@@ -3223,6 +3229,70 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
     let lane = world.fleet()["lanes"][0].clone();
     assert_eq!(lane["status"], "done", "{lane}");
     assert_eq!(lane["cycle"]["pr"], json!(7), "{lane}");
+}
+
+/// The watch's terminal close of an item the integration completed with
+/// its branch boxes ticked but no Evidence line under them (an open box
+/// keeps the item open to the watch) records the evidence its merged pull
+/// request's `## Done-when evidence` section gives, before the close:
+/// through the real tracker duty, a hosted parked lane whose pull request 7
+/// merged, the close completes the item through `issues complete` with
+/// both boxes met and closes the lane.
+#[test]
+fn a_terminal_close_records_the_proved_boxes_a_completed_item_left_unevidenced() {
+    if !isolated_row("a_terminal_close_records_the_proved_boxes_a_completed_item_left_unevidenced")
+    {
+        return;
+    }
+    let mut world = World::new();
+    let lane = cycle_lane(&world, true);
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
+        "lanes": [lane]}),
+    );
+    let unevidenced = "## Done when\n\n- [x] first\n- [x] second\n";
+    world.linear("statuses list", statuses());
+    world.linear("issues list", json!({"body": []}));
+    world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
+        {"identifier": "KEN-1", "state": {"type": "completed"}, "description": unevidenced, "children": {"nodes": []}}
+    ]}}}));
+    world.linear(
+        "graphql BoxItem",
+        json!({"body": {"issue": {
+            "description": unevidenced, "state": {"name": "Done", "type": "completed"}
+        }}}),
+    );
+    world.linear(
+        "issues complete",
+        json!({"body": {"success": true, "identifier": "KEN-1", "state": "Done"}}),
+    );
+    quiet_github(&mut world);
+    world.gh(
+        &closed_page("owner/repo", 1),
+        json!({"body": [merged_pull(7, "ken-1")]}),
+    );
+    let mut proved = merged_pull(7, "ken-1");
+    proved["body"] =
+        json!("## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n");
+    world.gh("repos/owner/repo/pulls/7", json!({ "body": proved }));
+    world.gh("graphql number=7 cursor=", timeline_seven());
+    installed_cycle_recorder(&world);
+    let clock = FakeClock::new();
+    let mut body = tracker::body(world.context(world.settings(&[]), None));
+    let mut baseline = Baseline::default();
+    let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap());
+    assert_eq!(
+        said.last().map(String::as_str),
+        Some("EVENT lane-closed KEN-1"),
+        "{said:?}"
+    );
+    assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+    let calls = world.linear_calls();
+    let complete = calls
+        .iter()
+        .find(|c| c.starts_with("issues complete KEN-1 "))
+        .unwrap_or_else(|| panic!("no completion: {calls:?}"));
+    assert!(complete.contains(" --done-when-met 1,2 "), "{complete}");
 }
 
 #[test]
