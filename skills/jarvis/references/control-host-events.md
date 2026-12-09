@@ -55,6 +55,8 @@ The loop adds `EVENT owner-unanswered` for a delivered owner message that no rep
 - The loop judges coverage from the default handoff and its archive.
 - The event reminds the session; it never means the message is unread.
 
+A local pass emits no `EVENT mail` block for the home's own `to-overseer` box, on a main home and a satellite alike. That box holds the owner notices and asks the home sent. The pass still reads the box, so the `to-overseer.seen` count saved after the next drained batch covers those sends.
+
 Every 30 seconds the loop reads the home's own controller for a wall: `jarvis-env.sh wall HOME` names the bound controller and its rows file.
 
 - For a Claude Code or Pi controller, `orch-runtime watch wall --file PATH` reads agent-runtime's session verdict of the rows its hooks write for the controller's pane.

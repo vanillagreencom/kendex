@@ -1093,7 +1093,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                 for envelope in envelopes:
                     peer_ref = None
                     if box == "to-lane":
-                        if side == "local" and root == home:
+                        if home_read:
                             if owner_row(envelope):
                                 root_delivered.append({"id": envelope["id"], "at": envelope["at"]})
                             continue
@@ -1104,7 +1104,10 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                         metadata = "%s %s re %s" % tuple(line_value(value, True) for value in
                             (envelope["id"], envelope["kind"], envelope.get("re", "")))
                     else:
-                        if envelope.get("to") != "owner":
+                        # The home's own box holds what it sent the owner: its
+                        # session already knows that text. The read above still
+                        # moves the count a drained batch marks for the relay.
+                        if envelope.get("to") != "owner" or home_read:
                             continue
                         metadata = "%s %s to=owner ref=%s options=%s recommend=%s deadline=%s" % tuple(line_value(value, True) for value in (
                             envelope["id"], envelope["kind"], envelope.get("ref") or "",
