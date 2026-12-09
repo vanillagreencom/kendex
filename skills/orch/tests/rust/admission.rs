@@ -98,6 +98,7 @@ impl Fleet {
             skills.join("github"),
         )
         .unwrap();
+        plant_worker_token(&fleet.state_dir());
         fleet
     }
 

@@ -15778,6 +15778,7 @@ fn a_pi_root_the_private_env_file_names_is_the_root_a_seat_lane_is_judged_and_ru
         "export PI_CODING_AGENT_DIR=$HOME/relocated-pi\n",
     )
     .unwrap();
+    plant_worker_token(&work);
     // The real executable reading the project's private file.
     let launch = |item: &str| {
         let mut request = launch_request(item, &work);

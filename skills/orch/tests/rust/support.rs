@@ -359,6 +359,7 @@ pub fn isolated() -> Command {
     // directory that is the ceiling itself and would walk up from it.
     let cwd = std::env::temp_dir().join("isolated-cwd");
     std::fs::create_dir_all(&cwd).expect("the isolated working directory");
+    plant_worker_token(&cwd);
     let mut command = program(binary());
     command
         .arg("--no-private-env")
@@ -1242,6 +1243,7 @@ impl Runner {
     /// The binary run from `checkout`, whose settings roots it reads, with
     /// `extra` environment over the runner's own.
     pub fn run_in(&self, checkout: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        plant_worker_token(checkout);
         let mut command = isolated();
         command
             .args(["--state-dir", &self.state_dir().display().to_string()])
@@ -1317,6 +1319,7 @@ impl Runner {
             Some(tools) => tool_path(&[path_prefix, tools.as_path()]),
             None => tool_path(&[path_prefix]),
         };
+        plant_worker_token(checkout);
         let mut command = isolated();
         command
             .args(["--state-dir", &self.state_dir().display().to_string()])
@@ -1595,6 +1598,48 @@ pub fn plant_fixture_origin(dir: &Path) {
         let out = git(&["remote", "add", "origin", &origin]);
         assert!(out.status.success(), "the fixture origin: {}", stderr(&out));
     }
+}
+
+/// The workers' Linear token in the private file of the checkout the
+/// binary runs in at `dir`, its settings roots' project, as Fleet publishes
+/// it, so a confined launch of a Linear item hands its lane a token rather
+/// than refusing `linear-worker-credential-missing`. A file that names a
+/// token keeps it; one that names none gains the line. Written whole by
+/// rename, as rows share the isolated working directory.
+pub fn plant_worker_token(dir: &Path) {
+    const LINE: &str = "LINEAR_WORKER_APP_TOKEN=worker-token-fixture\n";
+    let project = agent_runtime::settings::roots(dir)
+        .expect("the checkout's settings roots")
+        .project;
+    // A linked file is planted at its target, so the link stands.
+    let file = match std::fs::canonicalize(project.join(".env.local")) {
+        Ok(target) => target,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => project.join(".env.local"),
+        Err(e) => panic!("the private file under {}: {e}", project.display()),
+    };
+    let held = match std::fs::read_to_string(&file) {
+        Ok(held) => held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => panic!("the private file {}: {e}", file.display()),
+    };
+    if held
+        .lines()
+        .any(|line| line.starts_with("LINEAR_WORKER_APP_TOKEN="))
+    {
+        return;
+    }
+    let mut text = held;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(LINE);
+    let tmp = file.with_file_name(format!(
+        ".env.local.{}.{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::write(&tmp, text).expect("the private file's next text");
+    std::fs::rename(&tmp, &file).expect("the private file in place");
 }
 
 /// The class and reason a test's launch states.
