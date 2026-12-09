@@ -1335,7 +1335,9 @@ impl Mailbox {
     }
 
     /// Ask from the publishing worktree. A new attempt has its own ask ID,
-    /// so a retry cannot read earlier tips from a previous attempt.
+    /// so a retry cannot read earlier tips from a previous attempt; inside
+    /// the mailbox's one-minute repeat window, `duplicate id=` names the
+    /// standing ask for the same binding, and the wait reads its answer.
     #[allow(
         clippy::disallowed_methods,
         reason = "the publication evidence wait owns its one injected deadline and bounded mailbox reads"
@@ -1357,7 +1359,17 @@ impl Mailbox {
                 None,
                 Some(worktree),
             )
-            .and_then(|answer| answer.ok("ask"))
+            .and_then(|answer| match answer.keyed() {
+                Some(keyed)
+                    if !answer.success
+                        && keyed
+                            .strip_prefix("duplicate id=")
+                            .is_some_and(valid_ask_id) =>
+                {
+                    Ok(keyed.replacen("duplicate ", "", 1))
+                }
+                _ => answer.ok("ask"),
+            })
             .map_err(publication_unread)?;
         let id = asked
             .trim_end()
@@ -1745,6 +1757,10 @@ pub fn decode_directive_send(line: &str) -> Option<DirectiveSend> {
     let (_, record) = rest.split_once(" record=")?;
     serde_json::from_str(record).ok()
 }
+
+#[cfg(test)]
+#[path = "../../tests/rust/mailbox_repeat.rs"]
+mod repeat_tests;
 
 #[cfg(test)]
 mod tests {
