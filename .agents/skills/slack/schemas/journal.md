@@ -298,6 +298,7 @@ One thread read was refused.
 | `connection_since` | The UTC second the state began |
 | `connection_error` | The keyed refusal of the last refused connect or drop while `reconnecting` |
 | `held_by` | `jarvis` while a hold stands, empty otherwise |
+| `app_in_channel` | Whether the relay's own bot user, the one `auth.test` names for `SLACK_BOT_TOKEN`, is a member of the bound channel; `null` before the first read or when the read was refused |
 
 - A re-execution onto updated code keeps `pid`.
 - `code` is 12 hex characters of one sha256 over `scripts/slack`, sorted `scripts/lib/*.py`, and the mailbox store, projection definitions and common-root resolver from the mailbox package installed beside Slack.
@@ -306,12 +307,13 @@ One thread read was refused.
 - `connection` is `connected` while the Socket Mode connection is open, `reconnecting` while the relay tries to open one, and `disconnected` for a `--once` run or the unused socket default in queue mode.
 - The reader uses `inbound` to choose its output, including for `--once` records.
 - `connection_error` is empty once a connection opens.
+- `app_in_channel` is read from Slack's `users.conversations` list of the bot user's private channels when the relay starts and then once a minute. A refused read leaves it `null` and records each poll until the next read as failed with that refusal, after the poll's posts.
 
 `listen --status` prints per root:
 
 - `state`:
   - `ok` inside two poll intervals plus five seconds of a successful poll.
-  - `failing` inside two poll intervals plus five seconds of a refused poll, or of a poll with a `connection_error` after 120 seconds `reconnecting`.
+  - `failing` inside two poll intervals plus five seconds of a refused poll, of a poll whose `app_in_channel` is `false`, or of a poll with a `connection_error` after 120 seconds `reconnecting`.
   - `stale` past two poll intervals plus five seconds of the last poll.
   - `never` with no record.
 - `channel`.
@@ -325,7 +327,8 @@ One thread read was refused.
     - For a record an older relay wrote without the connection fields, `unknown` since its `last_poll`, its state read from freshness and `last_poll_ok` alone.
 - `last_delivered_ts`, `open_asks`, `oldest_unknown`, `refused`, `calls_last_minute`.
 - `held-by=jarvis` while a hold stands.
-- `fix=` when the state is not `ok`: `last_error` for a refused poll, else `connection_error` for `failing`, a restart for `stale`, the start command for `never`.
+- `cause=app-not-in-channel` before `fix=` when a fresh record's `app_in_channel` is `false`, whether or not its poll was refused.
+- `fix=` when the state is not `ok`: inviting the relay's app for `cause=app-not-in-channel`, followed by a refused poll's `last_error`; else `last_error` for a refused poll, else `connection_error` for `failing`, a restart for `stale`, the start command for `never`.
 
 A `never` line carries `fix=` alone, with no other field.
 

@@ -194,6 +194,12 @@ RETRY_MAX_SECONDS = 60
 # Seconds a relay may stay reconnecting before `listen --status` reads it as
 # failing: two of the longest waits between connects.
 RECONNECT_BOUND_SECONDS = 2 * RETRY_MAX_SECONDS
+# Seconds between reads of the channels the relay's own app is in. Every
+# relay of one workspace app shares users.conversations' Tier 3 limit, 50+
+# per minute (https://docs.slack.dev/reference/methods/users.conversations),
+# so one read a minute leaves room for fifty relays and keeps an idle poll
+# free of Slack calls.
+MEMBERSHIP_SECONDS = 60
 NOT_OWNER = "Only the channel's owners steer this session; this message is not routed."
 NO_TEXT = "Only text and files are routed; this message has neither."
 NOT_OWNER_COMMAND = "Only the relay's owners run its commands; nothing ran."
@@ -679,6 +685,9 @@ class RootRelay:
         # journal holds deliveries and positions alone.
         record = read_status(path) or {}
         self.compacted_day: str = str(record.get("compacted_day", ""))
+        # Whether the relay's own bot user is a member of the bound channel,
+        # as the last poll read it; None before a read or after a refused one.
+        self.app_in_channel: Optional[bool] = None
 
 
     def presence_stamp(self, names: Tuple[str, ...] = ()) -> tuple:
@@ -2142,7 +2151,7 @@ class RootRelay:
                 "connection_since": since,
                 "connection_error": connection_error,
                 "held_by": JARVIS_SESSION if self.state.held else "",
-
+                "app_in_channel": self.app_in_channel,
             },
         )
 
@@ -2183,6 +2192,10 @@ class Relay:
         for path in roots:
             self.claim_channel(path, read_binding(path).channel)
         self.bot_user = str(api.get("auth.test")["user_id"])
+        # The channels the bot user is in, or the refusal of the last read;
+        # None before the first.
+        self.joined: Optional[Union[Set[str], Refusal]] = None
+        self.joined_at = 0.0
         self.socket: Optional[WebSocket] = None
         # `connected`, `reconnecting` while the relay tries to open a
         # connection, or `disconnected` for a run that opens none; `since`
@@ -2254,10 +2267,17 @@ class Relay:
         for path in self.paths:
             if path not in active and not self.start_root(path):
                 clean = False
+        if self.clock() - self.joined_at >= MEMBERSHIP_SECONDS:
+            self.read_joined()
         for root in self.roots:
             try:
+                root.app_in_channel = root.channel in self.joined if isinstance(self.joined, set) else None
                 root.compact_daily(today)
                 root.poll(self.bot_user)
+                # A refused membership read holds no post back; it fails the
+                # poll's record after the posts, so --status names it.
+                if isinstance(self.joined, Refusal):
+                    raise self.joined
                 root.record_status(code_error == "", code_error, self.code, self.connection, self.since, self.connection_error)
                 self.root_errors.pop(root.path, None)
             except Exception as err:
@@ -2265,6 +2285,24 @@ class Relay:
                 self.root_failed(root, err)
                 clean = False
         return clean
+
+    def read_joined(self) -> None:
+        """The private channels the relay's own bot user is a member of,
+        from one complete read, or the refusal of that read. Slack lists a
+        private channel to a member alone
+        (https://docs.slack.dev/reference/methods/users.conversations), so
+        a bound channel absent from it is one whose messages the app never
+        hears. The read runs on the worker every root's poll waits on, so a
+        429 ends it unretried and the last answer or refusal stands until
+        Slack's Retry-After has passed."""
+        if not self.api.method_ready("users.conversations"):
+            return
+        try:
+            self.joined = {str(item["id"]) for item in self.api.paged(
+                "users.conversations", "channels", retries=0, user=self.bot_user, types="private_channel")}
+        except Refusal as err:
+            self.joined = err
+        self.joined_at = self.clock()
 
     def read_code(self) -> str:
         """One reading of the code on disk; `settled` once it differs from
@@ -2310,6 +2348,9 @@ class Relay:
         catch-up included; otherwise the connection loop, which a dead token
         or a settled code update alone ends."""
         print(keyed("listening", f"{len(self.paths)} poll_seconds={self.settings.poll_seconds}"), flush=True)
+        # At start, beside the bot user's own read, so the first status record
+        # carries the answer and no poll waits on it.
+        self.read_joined()
         if once:
             self.progress("poll")
             queue_ok = self.poll_queue() if self.settings.inbound == "queue" else True

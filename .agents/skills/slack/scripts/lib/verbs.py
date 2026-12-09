@@ -346,12 +346,42 @@ def unit_dir() -> Path:
     return Path(base) / "systemd" / "user"
 
 
+# The runtime cache roots agent-runtime reads from the environment alone
+# (`agent_runtime_cache` in the agent-runtime skill's key.sh). The installed
+# relay inherits the user manager's environment, not the installer's, so the
+# lane-mail it runs would look in the default cache.
+RUNTIME_CACHE_NAMES = ("AGENT_RUNTIME_CACHE", "XDG_CACHE_HOME")
+# An absolute path systemd reads back unchanged from an unquoted Environment=
+# line, which it unquotes and expands specifiers in, and where a space or `=`
+# needs quotes (https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Environment=):
+# no space, `=`, quote, backslash or `%`.
+UNIT_PATH = re.compile(r"/[A-Za-z0-9/._+,:~-]*")
+
+
+def unit_environment() -> str:
+    """One Environment= line per runtime cache root set where install ran,
+    taken from the caller environment the launcher saved, never from a
+    settings file. An empty value is unset, as `agent_runtime_cache` reads it."""
+    lines = []
+    for name in RUNTIME_CACHE_NAMES:
+        value = CALLER_ENV.get(name, "")
+        if not value:
+            continue
+        if not UNIT_PATH.fullmatch(value):
+            raise Refusal("setting-invalid", f"{name}={value} fix=install with {name} an absolute path of letters,"
+                                             " digits and / . _ + , : ~ -, which the unit holds unquoted")
+        lines.append(f"Environment={name}={value}\n")
+    return "".join(lines)
+
+
 def install(roots: List[Path], print_only: bool) -> int:
     for root in roots:
         read_binding(root)
+    environment = unit_environment()
     template = UNIT_TEMPLATE.read_text()
     exec_line = " ".join([str(LAUNCHER), "listen", *[f"--root {r}" for r in roots]])
-    unit = template.replace("@EXEC_START@", exec_line).replace("@WORKING_DIRECTORY@", str(roots[0]))
+    unit = (template.replace("@EXEC_START@", exec_line).replace("@WORKING_DIRECTORY@", str(roots[0]))
+            .replace("@ENVIRONMENT@\n", environment))
     if print_only:
         sys.stdout.write(unit)
         return 0
@@ -415,6 +445,14 @@ def status(roots: List[Path], now: float) -> int:
             link_error = ""
         if not fresh:
             state, fix = "stale", " fix=restart the relay and read its last lines"
+        elif record.get("app_in_channel") is False:
+            # No owner message in the channel reaches an app that is not in
+            # it, whether its polls succeed or Slack refuses its reads and
+            # posts there for the same reason; the invite is the fix either
+            # way, and a refused poll's own error follows it. A record without
+            # the field is an older relay's, read as before.
+            refusal = "" if record["last_poll_ok"] else f"; last poll: {record.get('last_error') or 'read the relay log'}"
+            state, fix = "failing", f" cause=app-not-in-channel fix=invite the relay's Slack app to the channel{refusal}"
         elif not record["last_poll_ok"]:
             state, fix = "failing", f" fix={record.get('last_error') or 'read the relay log'}"
         elif link_error:

@@ -72,7 +72,9 @@ SLACK_HOME_COMMAND = ""
 
 # The bot token of your Slack app. It lives in the private env file or the
 # process environment only, never in this file. Unset, Slack is off: setup
-# and the relay refuse and name the key.
+# and the relay refuse and name the key. In queue mode it is the bot token of
+# the one workspace app whose Event Subscriptions feed the hosted receiver:
+# Slack sends that app only the messages of channels it is in.
 SLACK_BOT_TOKEN = ""
 
 # The app-level token of the same Slack app, scope connections:write, which

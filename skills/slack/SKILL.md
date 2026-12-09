@@ -37,6 +37,7 @@ What each verb does, every setting, and every keyed line: `slack --help`.
 - Socket Mode is the standard mode without a hosted receiver: one app per machine and one relay per app over that machine's roots. Slack sends each message to one of an app's open connections.
 - A hosted receiver uses one app per workspace.
   - Set `SLACK_INBOUND=queue` before setup and listen.
+  - `SLACK_BOT_TOKEN` is the bot token of that one workspace app, whose Event Subscriptions feed the receiver. The receiver hears only the channels its app is in, and `setup` and `listen --status` check the relay's own app.
   - Its worker calls `slack deliver --root ROOT`.
   - Switching keeps the binding and journal.
 - Webhooks cannot work through a proxy that swaps headers only. Every message post uses `chat.postMessage`.
@@ -44,6 +45,7 @@ What each verb does, every setting, and every keyed line: `slack --help`.
   - After changing `SLACK_OWNERS`, run `slack setup` for each bound root: it invites an added owner to the channel and restarts the unit `install` wrote.
   - A plain restart drops a removed owner but never invites an added one.
   - After changing either token, restart the relay.
+- `install` records the installer's runtime cache, `AGENT_RUNTIME_CACHE` and `XDG_CACHE_HOME` where set, in the unit. After a change to either, run `slack install` again: `slack setup` restarts the unit as it stands.
 - The channel binding is installation state written by `setup`, never a setting.
 - The alert channel is the caller's `--channel` argument.
 - Settings live in the project's `kendex.settings.toml` and the two tokens, `SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN`, in its private env file: [kendex.settings.toml.example](kendex.settings.toml.example).

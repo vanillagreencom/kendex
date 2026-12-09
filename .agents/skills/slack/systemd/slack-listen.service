@@ -11,6 +11,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=@WORKING_DIRECTORY@
 ExecStart=@EXEC_START@
+@ENVIRONMENT@
 Restart=on-failure
 RestartSec=60
 # One poll's messages and one streamed upload: tens of megabytes. The cap
