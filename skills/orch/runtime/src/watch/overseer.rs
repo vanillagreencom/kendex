@@ -1483,28 +1483,15 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             None,
         );
     }
-    if let Some(overseer) = pass.fleet.overseer.as_ref() {
-        if overseer.extra.get("off").is_some_and(|off| !off.is_null()) {
-            return judged(
-                Verdict::Unwatched {
-                    cause: "controller-off",
-                },
-                None,
-            );
-        }
-        let verdict = match agent_runtime::controller::status::observe_herdr(overseer) {
-            Ok(Some(true)) => Some(Verdict::Live),
-            Ok(Some(false)) => Some(Verdict::Exited {
-                source: Source::Pane,
-            }),
-            Ok(None) => None,
-            Err(error) => Some(Verdict::Unreadable {
-                cause: error.key().to_owned(),
-            }),
-        };
-        if let Some(verdict) = verdict {
-            return judged(verdict, None);
-        }
+    if let Some(overseer) = pass.fleet.overseer.as_ref()
+        && overseer.extra.get("off").is_some_and(|off| !off.is_null())
+    {
+        return judged(
+            Verdict::Unwatched {
+                cause: "controller-off",
+            },
+            None,
+        );
     }
     let Some(record) = Record::read(pass.fleet.overseer.as_ref()) else {
         return judged(
@@ -1513,15 +1500,6 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             },
             None,
         );
-    };
-    let RecordHost::Tmux {
-        server,
-        server_start,
-        pane: pane_id,
-        ..
-    } = &record.host
-    else {
-        unreachable!("a Herdr controller is judged by its binding alone")
     };
     let key = record.terminal_key();
     // Rows of a pane that is no longer the controller's go with it.
@@ -1532,47 +1510,84 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             }
         }
     }
-    // `None` is the pane id gone from the very server the record names,
-    // confirmed by pid and start, kept there dead after its process exited,
-    // or that server proven gone, its pid dead or reused: no session runs in
-    // a pane that is gone or dead.
-    let sockets = agent_runtime::effects::fleet_sockets(
-        &[],
-        pass.fleet.overseer.as_ref().and_then(overseer_socket),
-        pass.server.map(Path::to_path_buf),
-    );
-    let (reads, pane_pid) =
-        match (pass.readers.pane)(sockets.fallback(), *server, *server_start, pane_id) {
-            Reading::Live(PaneState::Running(fields)) => {
-                let process =
-                    (pass.readers.foreground)(fields.pid, record.harness, record.identity.as_ref());
-                let harness_gone = matches!(process, ProcessReading::ShellsOnly)
-                    && match record.identity.as_ref() {
-                        Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
-                        None => record.harness.is_some(),
-                    };
-                let (rows, record_failure) = session_rows(&record, pass);
-                (
-                    Some(Reads {
-                        process,
-                        screen: (pass.readers.capture)(&fields.pane),
-                        rows,
-                        record_failure,
-                        harness_gone,
-                    }),
-                    Some(fields.pid),
-                )
+    let (reads, pane_pid) = match &record.host {
+        // `None` is the pane id gone from the very server the record names,
+        // confirmed by pid and start, kept there dead after its process
+        // exited, or that server proven gone, its pid dead or reused: no
+        // session runs in a pane that is gone or dead.
+        RecordHost::Tmux {
+            server,
+            server_start,
+            pane: pane_id,
+            ..
+        } => {
+            let sockets = agent_runtime::effects::fleet_sockets(
+                &[],
+                pass.fleet.overseer.as_ref().and_then(overseer_socket),
+                pass.server.map(Path::to_path_buf),
+            );
+            match (pass.readers.pane)(sockets.fallback(), *server, *server_start, pane_id) {
+                Reading::Live(PaneState::Running(fields)) => {
+                    let process = (pass.readers.foreground)(
+                        fields.pid,
+                        record.harness,
+                        record.identity.as_ref(),
+                    );
+                    let harness_gone = matches!(process, ProcessReading::ShellsOnly)
+                        && match record.identity.as_ref() {
+                            Some(id) => matches!((pass.readers.start_epoch)(id), Reading::Gone),
+                            None => record.harness.is_some(),
+                        };
+                    let (rows, record_failure) = session_rows(&record, pass);
+                    (
+                        Some(Reads {
+                            process,
+                            screen: (pass.readers.capture)(&fields.pane),
+                            rows,
+                            record_failure,
+                            harness_gone,
+                        }),
+                        Some(fields.pid),
+                    )
+                }
+                Reading::Live(PaneState::Dead(_)) | Reading::Gone => (None, None),
+                Reading::Unreadable { cause } => {
+                    return judged(
+                        Verdict::Unreadable {
+                            cause: cause.to_owned(),
+                        },
+                        Some(key),
+                    );
+                }
             }
-            Reading::Live(PaneState::Dead(_)) | Reading::Gone => (None, None),
-            Reading::Unreadable { cause } => {
-                return judged(
-                    Verdict::Unreadable {
-                        cause: cause.to_owned(),
+        }
+        // A lost binding is the binding's own exit, which no dead case
+        // here recovers.
+        RecordHost::Herdr(binding) => {
+            let screen = match herdr_screen(binding) {
+                Ok(screen) => screen,
+                Err(verdict) => return judged(verdict, None),
+            };
+            let (rows, record_failure) = session_rows(&record, pass);
+            (
+                Some(Reads {
+                    process: ProcessReading::Harness {
+                        identity: binding.foreground.clone(),
                     },
-                    Some(key),
-                );
-            }
-        };
+                    screen,
+                    rows,
+                    record_failure,
+                    harness_gone: false,
+                }),
+                None,
+            )
+        }
+    };
+    // A Herdr controller's wall is resumed only under the binding its
+    // reading of room was taken on; one that names no account, session or
+    // generation is walked and never resumed at its reset.
+    let room = herdr_room(&record);
+    let resumable = matches!(record.host, RecordHost::Tmux { .. }) || room.is_some();
     // The overseer's own context record, read once per pass where the
     // fleet has a mailbox root: the reading the judge is handed, the
     // wedge and the stale and gap judgements all read this one record.
@@ -1711,14 +1726,14 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     // one.
     let mut resume = false;
     if verdict == Verdict::Live && pending && !working {
-        let room = marks_now.as_ref().is_some_and(Marks::reads_room);
-        if room && with_room() == Some(State::Idle) {
+        let reads_room = marks_now.as_ref().is_some_and(Marks::reads_room);
+        if reads_room && resumable && with_room() == Some(State::Idle) {
             resume = true;
         } else {
             verdict = Verdict::Walled {
                 source: Source::Account,
                 kind: WallKind::Usage,
-                text: format!("pending-wall room={room}"),
+                text: format!("pending-wall room={reads_room}"),
             };
         }
     }
@@ -1766,7 +1781,17 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
             if resume {
-                resume_at_reset(&key, pass, out);
+                resume_at_reset(&key, room.as_ref(), pass, out);
+            } else if matches!(record.host, RecordHost::Herdr(_))
+                && let Some(row) = pass.baseline.get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
+                && row.split_once('|').map(|(cause, _)| cause) == Some(wake::WALL_CAUSE)
+                && !(wake::resume_cause(row, &key) == Some(wake::WALL_CAUSE)
+                    && wake::wall_room(row) == room)
+            {
+                // Re-adopted on another account or session: the room the
+                // row bound is no longer this controller's.
+                out.changes
+                    .push(clear(wake::RESUME_KIND, wake::OVERSEER_TARGET));
             }
             if !held {
                 end_wall(&key, marks_now.as_ref(), pass, out);
@@ -1779,13 +1804,18 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             ) && matches!((&context, pass.context_record),
                 (Some(Owned::Own(reading)), Some(path))
                     if reset_context_fresh(reading, path, &record, pass.now));
-            mark_check(&record, &key, marks_now.as_ref(), pass, out, near_reset);
-            context_check(&record, &key, context.as_ref(), context_ms, pass, out);
-            if let Some(pid) = pane_pid {
-                oom_baseline(&key, pid, pass, out);
-            }
-            if let (Some(reads), Some(idle)) = (&reads, pane.and_then(|pane| pane.idle)) {
-                continue_overseer(&record, reads, idle, pass, out);
+            // A Herdr controller's marks and context are its own hook's to
+            // judge (`herdr_marks`), and its provider stops are not resumed
+            // here.
+            if let RecordHost::Tmux { .. } = record.host {
+                mark_check(&record, &key, marks_now.as_ref(), pass, out, near_reset);
+                context_check(&record, &key, context.as_ref(), context_ms, pass, out);
+                if let Some(pid) = pane_pid {
+                    oom_baseline(&key, pid, pass, out);
+                }
+                if let (Some(reads), Some(idle)) = (&reads, pane.and_then(|pane| pane.idle)) {
+                    continue_overseer(&record, reads, idle, pass, out);
+                }
             }
         }
         return judged(verdict, Some(key));
@@ -1811,7 +1841,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     }
     // A working overseer on its reserve is the only cased one with a
     // context to judge: neither a dead nor a walled one runs a turn.
-    if case == OverseerCase::Reserve {
+    if case == OverseerCase::Reserve && matches!(record.host, RecordHost::Tmux { .. }) {
         context_check(&record, &key, context.as_ref(), context_ms, pass, out);
     }
     let prefix = case_prefix(case);
@@ -1857,7 +1887,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
                         kind: WallKind::Usage,
                         ..
                     },
-                ) if !record_held => OwnRoom::Lifts(own_reset(
+                ) if !record_held && resumable => OwnRoom::Lifts(own_reset(
                     &record,
                     &key,
                     marks_read.get_or_insert_with(read_marks),
@@ -1878,9 +1908,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     }
     // The line, with the wall's own words under it, before anything moves.
     let record_field = match case {
-        OverseerCase::Dead if record.held_successor().is_none() => {
-            Some(format!("{server}:{pane_id}"))
-        }
+        OverseerCase::Dead if record.held_successor().is_none() => Some(match &record.host {
+            RecordHost::Tmux { server, pane, .. } => format!("{server}:{pane}"),
+            RecordHost::Herdr(_) => key.clone(),
+        }),
         OverseerCase::Dead | OverseerCase::Walled | OverseerCase::Reserve => None,
     };
     // A new episode counts its own transfers, owes its own alerts and keeps
@@ -1965,6 +1996,35 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     }
     out.next_due = (plan_relaunch || case == OverseerCase::Dead).then_some(pass_next_due());
     judged(verdict, Some(key))
+}
+
+/// A Herdr controller's screen, read while its adopted foreground holds
+/// the terminal on both sides of the capture, so the screen is this
+/// binding's. The capture's own failure is the screen's; a lost binding is
+/// `Exited`, an unproved one `Unreadable`.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the controller duty's one read of a Herdr controller's screen, between two proofs of its binding on the recorded core; agent-runtime exposes no controller screen read"
+)]
+fn herdr_screen(
+    binding: &agent_runtime::host::HerdrController,
+) -> Result<Result<String, String>, Verdict> {
+    let standing = || match binding.live() {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Verdict::Exited {
+            source: Source::Pane,
+        }),
+        Err(error) => Err(Verdict::Unreadable {
+            cause: error.key().to_owned(),
+        }),
+    };
+    standing()?;
+    let screen = binding
+        .terminal
+        .capture()
+        .map_err(|error| error.key().to_owned());
+    standing()?;
+    Ok(screen)
 }
 
 fn terminal_window(record: &Record) -> &str {
@@ -2937,19 +2997,32 @@ fn own_reset(
 /// its usage banner once (`deliver --account-room`), the room being this
 /// pass's own reading. The episode's announce instant names the wall, so a
 /// newer failure row on the same wall asks nothing new, and a new wall
-/// with the same reset asks its own.
-fn resume_at_reset(key: &str, pass: &Pass, out: &mut Produced) {
+/// with the same reset asks its own. A Herdr controller's row carries
+/// `room`, the binding that reading was taken on. The ask ends the case on
+/// the same pass, so nothing waits on the resumed turn: an unconfirmed
+/// resume is the wake's to tell the owner, and the next wall opens a new
+/// episode.
+fn resume_at_reset(key: &str, room: Option<&wake::Room>, pass: &Pass, out: &mut Produced) {
     let field = |kind: &str| pass.baseline.get(kind, key).unwrap_or("unknown");
     out.changes.push(set(
         wake::RESUME_KIND,
         wake::OVERSEER_TARGET,
-        format!(
-            "{}|{key}|{}|wall:{}",
-            wake::WALL_CAUSE,
-            field(WALL_RESET_ROW),
-            field(WALLED_AT_ROW)
-        ),
+        wake::wall_resume_row(key, field(WALL_RESET_ROW), field(WALLED_AT_ROW), room),
     ));
+}
+
+/// The binding a Herdr controller's wall resume is typed under: none for
+/// a tmux pane, or a record that names no generation, session or account.
+fn herdr_room(record: &Record) -> Option<wake::Room> {
+    let RecordHost::Herdr(_) = record.host else {
+        return None;
+    };
+    let named = |word: &Option<String>| word.clone().filter(|word| !word.is_empty());
+    Some(wake::Room {
+        generation: record.generation?,
+        session: named(&record.session_id)?,
+        account: named(&record.account)?,
+    })
 }
 
 /// The owner's one notice for a dead case the watch found no successor for
