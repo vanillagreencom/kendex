@@ -41,6 +41,7 @@
 use agent_runtime::controller::successor::{self as choice, HeadroomReset, Leaving};
 use agent_runtime::controller::{Pending, TransferCause};
 use agent_runtime::effects::job::Launch as JobLaunch;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -3876,16 +3877,22 @@ fn registered_watch_pane() -> Option<(agent_runtime::intent::TmuxEndpoint, Strin
 )]
 fn body<'a>(ctx: Observation) -> Body<'a> {
     Box::new(move |tick: &Tick| {
+        // The host's account renewal schedule, owned by this duty so it runs
+        // every pass whatever the fleet holds or the controller's verdict.
+        let renewal = accounts::env(&ctx.settings, &ctx.settings.accounts);
+        let time = ReadTime {
+            snapshot: tick.wall,
+            clock: tick.clock,
+        };
+        for line in agent_runtime::accounts::renewal::renew_ahead(&renewal, time) {
+            let _ = writeln!(std::io::stderr(), "{line}");
+        }
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {
             return Ok(Produced::default());
         };
         let watch = ctx.settings.watch.get()?;
         let succession = ctx.settings.controller.succession.get()?;
         let readers = LaneReaders::kernel();
-        let time = ReadTime {
-            snapshot: tick.wall,
-            clock: tick.clock,
-        };
         // The accounts judge over the fleet's own state and the kernel's
         // identity reader: the marks, the overseer walk and the wall
         // route's pick, each a verdict this duty receives.

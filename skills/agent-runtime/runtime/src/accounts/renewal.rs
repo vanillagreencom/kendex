@@ -15,7 +15,14 @@
 //! the lock the file is read again and a token a peer wrote that is no
 //! longer due for renewal is taken as it stands. The refresh token travels on stdin, never on an
 //! argument vector, which is world-readable on Linux.
+//!
+//! A confined worker leaves its Claude token to the host for the last ten
+//! minutes before expiry, so the host renews on a schedule of its own
+//! ([`renew_ahead`]), not only when something reads the accounts. Each
+//! attempt, scheduled or inside a read, is one line in `renewal.log` under
+//! the account records' root.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -28,9 +35,9 @@ use crate::record;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::TAG;
-use super::listing::CLAUDE_OAUTH_BETA;
+use super::listing::{self, CLAUDE_OAUTH_BETA};
 use super::usage::{self, Credential};
+use super::{Env, ReadTime, TAG};
 use crate::settings::AccountSettings;
 
 /// The token endpoint answers HTTP 429 to a POST carrying no User-Agent,
@@ -56,6 +63,11 @@ const STEP_ARG: &str = "accounts-renewal-step";
 /// What `codex app-server` reads on stdin for a renewal: the handshake,
 /// then `account/read` with `refreshToken`, the request its protocol
 /// documents as asking the CLI to refresh its token before answering.
+/// The renewal log under the account records' root, and the generation
+/// it moves to once it reaches [`LOG_CAP`] bytes.
+const LOG: &str = "renewal.log";
+const LOG_PREVIOUS: &str = "renewal.log.1";
+const LOG_CAP: u64 = 1024 * 1024;
 const CODEX_RENEW_REQUESTS: &str = concat!(
     "{\"method\":\"initialize\",\"id\":0,\"params\":{\"clientInfo\":{\"name\":\"agent-runtime\",\"version\":\"1\"}}}\n",
     "{\"method\":\"initialized\"}\n",
@@ -70,6 +82,16 @@ pub struct Refused {
     pub code: Option<u16>,
     pub retry_after: Option<String>,
     pub cause: String,
+}
+
+/// The live access token a renewal answered with and its expiry in epoch
+/// milliseconds. `renewed` is false where the read under the lock found a
+/// token a peer wrote that is no longer due, and nothing was renewed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Live {
+    pub token: String,
+    pub expires_ms: u64,
+    pub renewed: bool,
 }
 
 impl Refused {
@@ -107,7 +129,7 @@ pub fn renew(
     harness: Harness,
     dir: &str,
     now: u64,
-) -> Result<String, Refused> {
+) -> Result<Live, Refused> {
     let step = Step {
         harness,
         dir: dir.to_owned(),
@@ -164,12 +186,17 @@ pub fn step(first: Option<&OsStr>) -> bool {
         .map_err(|e| e.to_string())
         .and_then(|_| serde_json::from_str::<Step>(&request).map_err(|e| e.to_string()))
     {
-        Ok(step) => renew_here(&step, crate::confine::confined(), || {
-            crate::clock::Clock::wall(&crate::clock::SystemClock)
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-        }),
+        Ok(step) => renew_here(
+            &step,
+            crate::confine::confined(),
+            || {
+                crate::clock::Clock::wall(&crate::clock::SystemClock)
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            },
+            claude,
+        ),
         Err(cause) => Err(Refused::own(
             "error",
             format!("the renewal step's request could not be read: {cause}"),
@@ -188,7 +215,7 @@ pub fn step(first: Option<&OsStr>) -> bool {
 /// The renewal under the credentials lock: agent-runtime's record lock,
 /// and where `flock(1)` is not on `PATH` the `mkdir` mutex the shell
 /// renewers take there instead, so either kind of renewer excludes the
-/// other.
+/// other. `grant` is the Claude renewal, [`claude`] outside a test.
 #[allow(
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
@@ -197,7 +224,8 @@ fn renew_here(
     step: &Step,
     confined: bool,
     wall_now: impl FnOnce() -> u64,
-) -> Result<String, Refused> {
+    grant: impl FnOnce(&Step, u64) -> Result<Live, Refused>,
+) -> Result<Live, Refused> {
     let lock = Path::new(&step.dir).join(".lanes-refresh");
     let lock_file = record::lock_path(&lock);
     let mut guard = record::lock(&lock).map_err(|_| {
@@ -228,12 +256,16 @@ fn renew_here(
         Ok(match credential {
             Credential::Token {
                 token, expires_ms, ..
-            } if !usage::access_renewal_due(step.harness, expires_ms, now, confined) => Ok(token),
+            } if !usage::access_renewal_due(step.harness, expires_ms, now, confined) => Ok(Live {
+                token,
+                expires_ms,
+                renewed: false,
+            }),
             Credential::Token { .. }
             | Credential::Missing(_)
             | Credential::Invalid(_)
             | Credential::NoToken { .. } => match step.harness {
-                Harness::Claude => claude(step, now),
+                Harness::Claude => grant(step, now),
                 Harness::Codex | Harness::Copilot | Harness::Pi => codex(&step.dir, step.now),
             },
         })
@@ -270,7 +302,7 @@ fn renew_here(
     clippy::disallowed_methods,
     reason = "the one refresh-token grant at the Claude token endpoint, `curl` as PATH finds it, through the one runner under its tag, the refresh token on its stdin"
 )]
-fn claude(step: &Step, now: u64) -> Result<String, Refused> {
+fn claude(step: &Step, now: u64) -> Result<Live, Refused> {
     let dir = step.dir.as_str();
     let client_id = step
         .client_id
@@ -386,9 +418,14 @@ fn claude(step: &Step, now: u64) -> Result<String, Refused> {
     let oauth = &mut file["claudeAiOauth"];
     oauth["accessToken"] = json!(token);
     oauth["refreshToken"] = json!(rotated);
-    oauth["expiresAt"] = json!((now + expires_in) * 1000);
+    let expires_ms = (now + expires_in) * 1000;
+    oauth["expiresAt"] = json!(expires_ms);
     write_whole(Path::new(&path), &file).map_err(|cause| Refused::own("error", cause))?;
-    Ok(token)
+    Ok(Live {
+        token,
+        expires_ms,
+        renewed: true,
+    })
 }
 
 /// The endpoint's own error object as a suffix for the cause, so an
@@ -462,7 +499,7 @@ fn write_whole(path: &Path, value: &Value) -> Result<(), String> {
     clippy::disallowed_methods,
     reason = "the one run of the Codex CLI's own renewal, `codex app-server` in the account's config dir through the one runner under its tag, the requests on its stdin held open for the answer; the CLI writes auth.json and this reads it back"
 )]
-fn codex(dir: &str, now: u64) -> Result<String, Refused> {
+fn codex(dir: &str, now: u64) -> Result<Live, Refused> {
     let path = usage::credential_path(Harness::Codex, dir);
     let refresh = read_json(&path)
         .pointer("/tokens/refresh_token")
@@ -513,7 +550,11 @@ fn codex(dir: &str, now: u64) -> Result<String, Refused> {
     match usage::credential(Harness::Codex, dir) {
         Credential::Token {
             token, expires_ms, ..
-        } if !usage::expired(expires_ms, now) => Ok(token),
+        } if !usage::expired(expires_ms, now) => Ok(Live {
+            token,
+            expires_ms,
+            renewed: true,
+        }),
         Credential::Token { .. } => Err(codex_refusal(dir, &said, &answer)),
         Credential::Missing(_) | Credential::Invalid(_) | Credential::NoToken { .. } => {
             Err(Refused::own(
@@ -618,9 +659,219 @@ fn on_path(program: &str) -> bool {
     })
 }
 
+/// Who ran a renewal attempt, as its log line names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    Schedule,
+    Listing,
+}
+
+/// What one renewal attempt came to: a token renewed, one not yet inside
+/// its window (left alone, or renewed by a peer first), or a refusal.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Attempt<'a> {
+    Renewed { expires_ms: u64 },
+    NotDue { expires_ms: u64 },
+    Refused(&'a Refused),
+}
+
+impl<'a> Attempt<'a> {
+    pub(super) fn of(answer: &'a Result<Live, Refused>) -> Attempt<'a> {
+        match answer {
+            Ok(live) if live.renewed => Attempt::Renewed {
+                expires_ms: live.expires_ms,
+            },
+            Ok(live) => Attempt::NotDue {
+                expires_ms: live.expires_ms,
+            },
+            Err(refused) => Attempt::Refused(refused),
+        }
+    }
+}
+
+/// One attempt's line in the renewal log under `root`, the account records'
+/// root: the UTC time `now`, the account (its alias where the settings name
+/// one, else its home), who ran it and the outcome, `cause` last and to the
+/// end of the line. The log moves to `renewal.log.1` once it reaches 1 MiB;
+/// two writers crossing the cap together can drop that older generation.
+/// `Err` is why the line was not written, which stops no renewal.
+pub(super) fn log_attempt(
+    root: &Path,
+    accounts: &AccountSettings,
+    dir: &str,
+    by: By,
+    attempt: Attempt,
+    now: u64,
+) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let account = accounts
+        .aliases
+        .iter()
+        .find(|a| super::lane_named(dir, &a.name))
+        .map_or(dir, |a| a.alias.as_str());
+    let by = match by {
+        By::Schedule => "schedule",
+        By::Listing => "listing",
+    };
+    let outcome = match attempt {
+        Attempt::Renewed { expires_ms } => {
+            format!(
+                "outcome=renewed expires={}",
+                crate::clock::iso_utc(expires_ms / 1000)
+            )
+        }
+        Attempt::NotDue { expires_ms } => {
+            format!(
+                "outcome=not-due expires={}",
+                crate::clock::iso_utc(expires_ms / 1000)
+            )
+        }
+        Attempt::Refused(refused) => {
+            let code = refused
+                .code
+                .map(|c| format!(" code={c}"))
+                .unwrap_or_default();
+            format!(
+                "outcome=refused status={}{code} cause={}",
+                refused.status,
+                refused.cause.replace(['\n', '\r'], " ")
+            )
+        }
+    };
+    let line = format!(
+        "{} account-renewal account={account} by={by} {outcome}\n",
+        crate::clock::iso_utc(now)
+    );
+    let path = root.join(LOG);
+    let failed = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+    std::fs::create_dir_all(root).map_err(|e| failed("no folder for", e))?;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.len() >= LOG_CAP => {
+            match std::fs::rename(&path, root.join(LOG_PREVIOUS)) {
+                // A peer writer rotated it first.
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(failed("could not rotate", e));
+                }
+                Ok(()) | Err(_) => {}
+            }
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(failed("could not read", e)),
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&path)
+        .and_then(|mut file| file.write_all(line.as_bytes()))
+        .map_err(|e| failed("could not append to", e))
+}
+
+/// The host's renewal schedule, one pass of it: each Claude home a confined
+/// Claude worker of this user runs on, whatever fleet started it, renewed
+/// inside the window such a worker leaves to the host, through the same
+/// renewal and refusal record an account read uses. With no confined
+/// Claude worker running it reads no setting or credential and writes
+/// nothing. The answer is the lines for the caller's own log: a process or
+/// setting it could not read, a log line it could not write.
+pub fn renew_ahead<'a>(env: &Env<'a>, time: ReadTime<'a>) -> Vec<String> {
+    let mut notes = Vec::new();
+    let homes = confined_homes(&running_claude(&mut notes), env.home, &mut notes);
+    if homes.is_empty() {
+        return notes;
+    }
+    let accounts = match env.accounts.get() {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            notes.push(format!("account-renewal-unread cause={e}"));
+            return notes;
+        }
+    };
+    match listing::Ctx::with_time(env, &accounts, time) {
+        Ok(mut ctx) => {
+            for dir in &homes {
+                listing::renew_scheduled(&mut ctx, dir);
+            }
+            notes.append(&mut ctx.notes);
+        }
+        Err(cause) => notes.push(format!("account-renewal-unread cause={cause}")),
+    }
+    notes
+}
+
+/// This user's Claude processes, by the command name a Claude session is
+/// observed by. Only Linux confines a worker (`confine`'s macOS profile is
+/// unbuilt) and shows another process's environment under `/proc`, so
+/// elsewhere there is none to find.
+#[cfg(target_os = "linux")]
+fn running_claude(notes: &mut Vec<String>) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let owner = |pid: &str| std::fs::metadata(Path::new("/proc").join(pid)).map(|m| m.uid());
+    let Ok(me) = owner("self") else {
+        notes.push("account-renewal-unread cause=proc-unreadable".to_owned());
+        return Vec::new();
+    };
+    match crate::process::table() {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|row| {
+                Harness::Claude.owns_process(&row.name)
+                    && owner(&row.pid.to_string()).is_ok_and(|uid| uid == me)
+            })
+            .map(|row| row.pid)
+            .collect(),
+        Err(unreadable) => {
+            notes.push(format!("account-renewal-unread cause={}", unreadable.cause));
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_claude(_notes: &mut Vec<String>) -> Vec<u32> {
+    Vec::new()
+}
+
+/// The Claude homes of the confined ones among `pids`, each once: a
+/// process whose environment holds `AGENT_RUNTIME_CONFINED=1` runs on its
+/// `CLAUDE_CONFIG_DIR`, else on the default home under `home`. Those two
+/// values are all this takes from an environment, which also holds the
+/// worker's secrets. A process that ended meanwhile is passed over; one
+/// that could not be read is a note.
+fn confined_homes(pids: &[u32], home: Option<&str>, notes: &mut Vec<String>) -> BTreeSet<String> {
+    let mut homes = BTreeSet::new();
+    for &pid in pids {
+        let var = |name| crate::effects::process_var(pid, name);
+        let read =
+            var(crate::confine::CONFINED_VAR).and_then(|confined| match confined.as_deref() {
+                Some("1") => var(Harness::Claude.home_var()).map(Some),
+                _ => Ok(None),
+            });
+        match (read, home) {
+            (Ok(None) | Err("process-gone"), _) => {}
+            (Ok(Some(Some(dir))), _) => {
+                homes.insert(dir);
+            }
+            (Ok(Some(None)), Some(home)) => {
+                let dir = crate::session::default_home_at(Harness::Claude, Path::new(home));
+                homes.insert(dir.display().to_string());
+            }
+            (Ok(Some(None)), None) => {
+                notes.push(format!("account-renewal-unread pid={pid} cause=home-unset"));
+            }
+            (Err(cause), _) => {
+                notes.push(format!("account-renewal-unread pid={pid} cause={cause}"))
+            }
+        }
+    }
+    homes
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn locked_claude_read_renews_only_when_the_current_access_token_is_due() {
@@ -659,18 +910,405 @@ mod tests {
             );
             locked_at
         };
+        let taken = |confined| {
+            let live = renew_here(&step, confined, lock_time, claude).unwrap();
+            (live.token, live.renewed)
+        };
         plant("fixture-due", (locked_at + 600) * 1000);
-        assert_eq!(renew_here(&step, true, lock_time).unwrap(), "fixture-due");
-        let refused = renew_here(&step, false, lock_time).unwrap_err();
+        assert_eq!(taken(true), ("fixture-due".to_owned(), false));
+        let refused = renew_here(&step, false, lock_time, claude).unwrap_err();
         assert_eq!((refused.status.as_str(), refused.code), ("error", None));
         assert!(refused.cause.contains("AGENT_RUNTIME_CLAUDE_CLIENT_ID"));
 
         plant("fixture-peer", (locked_at + 600) * 1000 + 1);
-        assert_eq!(renew_here(&step, false, lock_time).unwrap(), "fixture-peer");
+        assert_eq!(taken(false), ("fixture-peer".to_owned(), false));
         plant("fixture-no-expiry", 0);
+        assert_eq!(taken(false), ("fixture-no-expiry".to_owned(), false));
+    }
+
+    const NOW: u64 = 1_800_000_000;
+
+    struct FixedClock(std::time::Instant);
+
+    impl crate::clock::Clock for FixedClock {
+        fn now(&self) -> std::time::Instant {
+            self.0
+        }
+        fn wall(&self) -> std::time::SystemTime {
+            UNIX_EPOCH + Duration::from_secs(NOW)
+        }
+        fn sleep(&self, _: Duration) {
+            panic!("the schedule waits on no fixture clock")
+        }
+    }
+
+    /// One host: an account records' root and a Claude home whose token
+    /// expires `expires_in` seconds after [`NOW`], named `alias` where set.
+    struct Host {
+        _temp: tempfile::TempDir,
+        state: crate::settings::Judged<std::path::PathBuf>,
+        accounts: crate::settings::Judged<AccountSettings>,
+        tokens: crate::settings::Judged<Vec<(String, std::path::PathBuf)>>,
+        home: String,
+        clock: FixedClock,
+    }
+
+    impl Host {
+        fn new(expires_in: u64, alias: Option<&str>) -> Host {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let home = root.join("lane-a");
+            std::fs::create_dir(&home).unwrap();
+            let home = home.to_str().unwrap().to_owned();
+            std::fs::write(
+                usage::credential_path(Harness::Claude, &home),
+                json!({"claudeAiOauth": {
+                    "accessToken": "fixture-access", "refreshToken": "fixture-refresh",
+                    "expiresAt": (NOW + expires_in) * 1000,
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            let mut accounts = super::super::tests::settings();
+            accounts.aliases = alias
+                .map(|alias| crate::settings::Alias {
+                    name: "lane-a".to_owned(),
+                    alias: alias.to_owned(),
+                })
+                .into_iter()
+                .collect();
+            Host {
+                state: crate::settings::Judged::of("state", Ok(root.join("state"))),
+                accounts: crate::settings::Judged::of("accounts", Ok(accounts)),
+                tokens: crate::settings::Judged::of("tokens", Ok(Vec::new())),
+                _temp: temp,
+                home,
+                clock: FixedClock(crate::clock::Clock::now(&crate::clock::SystemClock)),
+            }
+        }
+
+        fn env(&self) -> Env<'_> {
+            Env {
+                accounts: &self.accounts,
+                account_state: &self.state,
+                home: None,
+                copilot_home: None,
+                controller_preference: "",
+                account_tokens: &self.tokens,
+            }
+        }
+
+        /// One scheduled pass over the home, renewing through `renew`: the
+        /// notes it left.
+        fn pass(&self, homes: &BTreeSet<String>, renew: &listing::TestRenewal) -> Vec<String> {
+            let env = self.env();
+            let accounts = self.accounts.get().unwrap();
+            let time = ReadTime {
+                snapshot: NOW,
+                clock: &self.clock,
+            };
+            let mut ctx = listing::Ctx::with_time(&env, &accounts, time).unwrap();
+            ctx.confined = false;
+            ctx.renew = renew;
+            for dir in homes {
+                listing::renew_scheduled(&mut ctx, dir);
+            }
+            ctx.notes
+        }
+
+        fn log(&self) -> String {
+            std::fs::read_to_string(self.state.get().unwrap().join("renewal.log"))
+                .unwrap_or_default()
+        }
+    }
+
+    /// A log line's fields: its time, its event word, each `key=value`, and
+    /// `cause`, which runs to the end of the line.
+    fn fields(line: &str) -> BTreeMap<String, String> {
+        let (head, cause) = match line.split_once(" cause=") {
+            Some((head, cause)) => (head, Some(cause)),
+            None => (line, None),
+        };
+        let mut words = head.split(' ');
+        let mut fields = BTreeMap::from([
+            ("time".to_owned(), words.next().unwrap().to_owned()),
+            ("event".to_owned(), words.next().unwrap().to_owned()),
+        ]);
+        for word in words {
+            let (key, value) = word.split_once('=').unwrap();
+            fields.insert(key.to_owned(), value.to_owned());
+        }
+        if let Some(cause) = cause {
+            fields.insert("cause".to_owned(), cause.to_owned());
+        }
+        fields
+    }
+
+    #[test]
+    fn a_scheduled_pass_with_no_account_read_logs_each_attempt_by_its_outcome() {
+        let renewed = || {
+            Ok(Live {
+                token: "fixture-renewed".to_owned(),
+                expires_ms: (NOW + 28_800) * 1000,
+                renewed: true,
+            })
+        };
+        let refused = || {
+            Err(Refused {
+                status: "expired".to_owned(),
+                code: Some(400),
+                retry_after: None,
+                cause: "fixture refusal (invalid_grant)".to_owned(),
+            })
+        };
+        struct Row {
+            expires_in: u64,
+            alias: Option<&'static str>,
+            answer: Option<fn() -> Result<Live, Refused>>,
+            line: &'static [(&'static str, &'static str)],
+        }
+        let rows = [
+            Row {
+                expires_in: 300,
+                alias: Some("10claude"),
+                answer: Some(renewed),
+                line: &[
+                    ("account", "10claude"),
+                    ("outcome", "renewed"),
+                    ("expires", "2027-01-15T16:00:00Z"),
+                ],
+            },
+            Row {
+                expires_in: 300,
+                alias: Some("10claude"),
+                answer: Some(refused),
+                line: &[
+                    ("account", "10claude"),
+                    ("outcome", "refused"),
+                    ("status", "expired"),
+                    ("code", "400"),
+                    ("cause", "fixture refusal (invalid_grant)"),
+                ],
+            },
+            Row {
+                expires_in: 3600,
+                alias: None,
+                answer: None,
+                line: &[("outcome", "not-due"), ("expires", "2027-01-15T09:00:00Z")],
+            },
+        ];
+        for Row {
+            expires_in,
+            alias,
+            answer,
+            line: expected,
+        } in rows
+        {
+            let host = Host::new(expires_in, alias);
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let renew = |_: &AccountSettings, harness, dir: &str, now| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                assert_eq!(
+                    (harness, dir, now),
+                    (Harness::Claude, host.home.as_str(), NOW)
+                );
+                answer.expect("a token outside the window was renewed")()
+            };
+            let notes = host.pass(&BTreeSet::from([host.home.clone()]), &renew);
+            assert_eq!(notes, Vec::<String>::new());
+            assert_eq!(
+                calls.into_inner(),
+                usize::from(answer.is_some()),
+                "{expected:?}"
+            );
+            let log = host.log();
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines.len(), 1, "{log}");
+            let line = fields(lines[0]);
+            let mut want = BTreeMap::from([
+                ("time", "2027-01-15T08:00:00Z"),
+                ("event", "account-renewal"),
+                ("account", host.home.as_str()),
+                ("by", "schedule"),
+            ]);
+            want.extend(expected.iter().copied());
+            let want: BTreeMap<String, String> = want
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
+            assert_eq!(line, want);
+        }
+    }
+
+    #[test]
+    fn two_schedules_on_one_due_home_renew_it_once() {
+        let host = Host::new(300, None);
+        let homes = BTreeSet::from([host.home.clone()]);
+        let both_due = std::sync::Barrier::new(2);
+        let grants = std::sync::atomic::AtomicUsize::new(0);
+        let grant = |step: &Step, now: u64| {
+            grants.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let expires_ms = (now + 28_800) * 1000;
+            std::fs::write(
+                usage::credential_path(Harness::Claude, &step.dir),
+                json!({"claudeAiOauth": {
+                    "accessToken": "fixture-renewed", "refreshToken": "fixture-rotated",
+                    "expiresAt": expires_ms,
+                }})
+                .to_string(),
+            )
+            .unwrap();
+            Ok(Live {
+                token: "fixture-renewed".to_owned(),
+                expires_ms,
+                renewed: true,
+            })
+        };
+        // The step's own run under the credentials lock, its process left out.
+        let renew = |accounts: &AccountSettings, harness, dir: &str, now| {
+            both_due.wait();
+            let step = Step {
+                harness,
+                dir: dir.to_owned(),
+                now,
+                client_id: accounts.claude_client_id.clone(),
+                token_url: accounts.claude_token_url.clone(),
+            };
+            renew_here(&step, false, || now, grant)
+        };
+        let notes = std::thread::scope(|scope| {
+            let passes = [
+                scope.spawn(|| host.pass(&homes, &renew)),
+                scope.spawn(|| host.pass(&homes, &renew)),
+            ];
+            passes.map(|pass| pass.join().unwrap())
+        });
+        assert_eq!(notes, [Vec::<String>::new(), Vec::new()]);
+        assert_eq!(grants.into_inner(), 1);
+        let log = host.log();
+        let mut outcomes: Vec<(String, String)> = log
+            .lines()
+            .map(fields)
+            .map(|line| (line["outcome"].clone(), line["expires"].clone()))
+            .collect();
+        outcomes.sort();
+        let renewed_expiry = "2027-01-15T16:00:00Z".to_owned();
         assert_eq!(
-            renew_here(&step, false, lock_time).unwrap(),
-            "fixture-no-expiry"
+            outcomes,
+            [
+                ("not-due".to_owned(), renewed_expiry.clone()),
+                ("renewed".to_owned(), renewed_expiry),
+            ]
         );
+    }
+
+    /// A process the test started under a program named `claude` (the
+    /// command name the kernel records is the name it was run by), with
+    /// `vars` its whole environment; killed and reaped on drop.
+    #[cfg(target_os = "linux")]
+    struct Worker(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Worker {
+        fn start(dir: &Path, name: &str, vars: &[(&str, &str)]) -> Worker {
+            use std::os::unix::process::CommandExt;
+            let sleep = ["/usr/bin/sleep", "/bin/sleep"]
+                .into_iter()
+                .find(|path| Path::new(path).exists())
+                .expect("no sleep binary");
+            let program = dir.join(name);
+            if !program.exists() {
+                std::os::unix::fs::symlink(sleep, &program).unwrap();
+            }
+            // A multi-call binary picks its program by argv[0].
+            let child = std::process::Command::new(&program)
+                .arg0("sleep")
+                .arg("60")
+                .env_clear()
+                .envs(vars.iter().copied())
+                .spawn()
+                .unwrap();
+            Worker(child)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_schedule_renews_a_confined_claude_worker_s_home_and_carries_no_other_environment_value()
+    {
+        const SECRET: &str = "sk-ant-oat01-fixture-planted-secret";
+        let host = Host::new(300, Some("10claude"));
+        let bin = tempfile::tempdir().unwrap();
+        let confined = Worker::start(
+            bin.path(),
+            "claude",
+            &[
+                ("AGENT_RUNTIME_CONFINED", "1"),
+                ("CLAUDE_CONFIG_DIR", &host.home),
+                ("CLAUDE_CODE_OAUTH_TOKEN", SECRET),
+                ("ANTHROPIC_API_KEY", SECRET),
+            ],
+        );
+        let unconfined = Worker::start(
+            bin.path(),
+            "claude",
+            &[
+                ("CLAUDE_CONFIG_DIR", "/fixture/unconfined"),
+                ("ANTHROPIC_API_KEY", SECRET),
+            ],
+        );
+        let other = Worker::start(
+            bin.path(),
+            "not-claude",
+            &[
+                ("AGENT_RUNTIME_CONFINED", "1"),
+                ("CLAUDE_CONFIG_DIR", "/fixture/other"),
+            ],
+        );
+
+        let mut notes = Vec::new();
+        let running = running_claude(&mut notes);
+        assert!(running.contains(&confined.pid()));
+        assert!(running.contains(&unconfined.pid()));
+        assert!(!running.contains(&other.pid()));
+
+        // An idle host: no confined Claude worker, so nothing to renew.
+        assert_eq!(
+            confined_homes(&[unconfined.pid()], None, &mut notes),
+            BTreeSet::new()
+        );
+        let homes = confined_homes(&[unconfined.pid(), confined.pid()], None, &mut notes);
+        assert_eq!(homes, BTreeSet::from([host.home.clone()]));
+
+        let renew = |_: &AccountSettings, _, _: &str, _| {
+            Ok(Live {
+                token: "fixture-renewed".to_owned(),
+                expires_ms: (NOW + 28_800) * 1000,
+                renewed: true,
+            })
+        };
+        notes.extend(host.pass(&homes, &renew));
+        let log = host.log();
+        let lines: Vec<BTreeMap<String, String>> = log.lines().map(fields).collect();
+        assert_eq!(lines.len(), 1, "{log}");
+        assert_eq!(
+            (lines[0]["account"].as_str(), lines[0]["outcome"].as_str()),
+            ("10claude", "renewed")
+        );
+        for said in notes.iter().chain([&log]) {
+            assert!(!said.contains(SECRET), "{said}");
+        }
     }
 }
