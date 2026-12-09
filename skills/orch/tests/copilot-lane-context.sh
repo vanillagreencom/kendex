@@ -154,12 +154,14 @@ assert_eq "$(run_scope)" "$USER_HOME/.copilot/hooks" "with COPILOT_HOME empty th
 
 echo "=== every gap is written to the timeline once ==="
 MISSING="warning kendex-lane-context: hooks-missing=$REPO/.github/hooks,$COP_HOME/hooks"
-# With no scope holding the hooks, two readings run nothing. A session that
-# can be a fleet session, by the inputs lane-mail-check's session gate starts
-# from, is told once; any other is no lane and hears nothing.
+# With no scope holding the hooks, the project scope holding all but
+# lane-mail-start, two readings run nothing. A session that can be a fleet
+# session, by the inputs lane-mail-check's session gate starts from, is told
+# once; any other is no lane and hears nothing.
 # `label|mailbox root|env|timeline`
 while IFS='|' read -r label mailroot envs want; do
   clear_scopes
+  hooks_in "$REPO/.github/hooks" "lane-mail-check lane-mail-compact"
   [[ "$mailroot" == - ]] || mkdir -p "$REPO/tmp/lane-mail"
   # shellcheck disable=SC2086
   run_ext no-scope "$(events "$(event 0 10 100)" "$(event 20 11 100)")" $envs
@@ -167,6 +169,8 @@ while IFS='|' read -r label mailroot envs want; do
 done <<ROWS
 a session naming its lane item is told, naming both scopes|-|LANE_MAIL_ITEM=KEN-1|$MISSING
 a session in a tmux pane is told|-|TMUX=/tmp/tmux-1/default,1,0 TMUX_PANE=%1|$MISSING
+an engine overseer the runtime launched is told by its recorded terminal|-|AGENT_RUNTIME_TERMINAL=c1/t1|$MISSING
+a session started by hand in an engine terminal is told|-|HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/run/hc/hc.sock|$MISSING
 a session whose checkout holds a lane mailbox root is told|root||$MISSING
 a session with none of them is no fleet session and hears nothing|-||none
 a tmux session naming no pane is none either|-|TMUX=/tmp/tmux-1/default,1,0|none

@@ -125,6 +125,7 @@ run() { # WRAPPER PAYLOAD [ENV=VAL...]
   RC=0
   printf '%s' "$payload" |
     (cd "$CHECKOUT" && env -u CLAUDE_PROJECT_DIR -u CODEX_HOME -u LANE_MAIL_ITEM \
+      -u AGENT_RUNTIME_TERMINAL -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SOCKET \
       "PATH=$TMUX_BIN:$PATH" TMUX=fake TMUX_PANE=%9 TMUX_SERVER_ID=7000 \
       CLAUDE_CONFIG_DIR=/accounts/one "$@" bash -c "$(declare -f in_pane); in_pane \"\$@\"" _ \
       bash "$CHECKOUT/$HOOK_HOME/$wrapper.sh") \
@@ -156,6 +157,34 @@ for wrapper in session-start-row session-end-row stop-failure-row; do
   assert_eq "RC=$RC first=$(first_line)" "RC=0 first=$wrapper: judge=$CHECKOUT/.claude/hooks/lane-mail-check.sh" \
     "$wrapper with no judge beside it is reported and passed"
 done
+
+echo "=== an engine session's rows ==="
+# A session the runtime launched on an engine core outside tmux keys its rows
+# by the core id and local address its launch passed in
+# AGENT_RUNTIME_TERMINAL, the rows writer's `session-hc-managed-` file named
+# for the SHA-256 of `<core>/<address>`. Two cores hand out the same address,
+# so the same address on two cores writes two files, one start row in each.
+sha256_of() { # TEXT
+  local sum
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum=$(printf '%s' "$1" | sha256sum) || return 1
+  else
+    sum=$(printf '%s' "$1" | shasum -a 256) || return 1
+  fi
+  printf '%s\n' "${sum%% *}"
+}
+new_checkout two_cores
+for terminal in c1/t1 c2/t1; do
+  run session-start-row "$START" TMUX= TMUX_PANE= "AGENT_RUNTIME_TERMINAL=$terminal"
+  assert_eq "RC=$RC stderr=$(tr '\n' ' ' <"$ERR_FILE")" "RC=0 stderr=" "the start of the session on $terminal passes silently"
+done
+for terminal in c1/t1 c2/t1; do
+  ROWS="$CHECKOUT/tmp/lane-mail/overseer/session-hc-managed-$(sha256_of "$terminal").jsonl"
+  assert_eq "rows=$(row_count) $(last_row '"\(.event) \(.session_id)"')" "rows=1 SessionStart 5f0c" \
+    "the session on $terminal writes its one start row to its own core's file"
+done
+assert_eq "$(cd "$CHECKOUT/tmp/lane-mail/overseer" && printf '%s\n' session-* | wc -l | tr -d ' ')" 2 \
+  "the two cores' sessions write two rows files and no tmux one"
 
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
