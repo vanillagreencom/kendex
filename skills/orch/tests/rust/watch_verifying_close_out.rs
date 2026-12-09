@@ -75,8 +75,10 @@ fn a_refused_hosted_close_out_read_is_gone_only_where_a_held_full_close_left_no_
     }
 }
 
-/// One item's unread close-out holds that item's row and fails no step:
-/// the same pass judges the item beside it.
+/// One item's unread close-out holds that item's row, raises no
+/// verifying-invalid alert and fails no step: the same pass judges the item
+/// beside it. The held item's prior row is not the invalid row, so reading
+/// the unread close-out as closed out would set that row and alert.
 #[test]
 #[allow(
     clippy::disallowed_methods,
@@ -102,7 +104,7 @@ fn an_unread_close_out_holds_its_item_and_the_pass_judges_the_others() {
         ),
     );
     let mut baseline = hosted_lane(&fleet, &provider, &serde_json::json!([]));
-    baseline.apply(lanes::set(DEADLINE_ROW, HOSTED_ID, INVALID_ROW.to_owned()));
+    baseline.apply(lanes::set(DEADLINE_ROW, HOSTED_ID, "boxes=0".to_owned()));
     let settings = crate::settings::load(
         &agent_runtime::settings::Roots {
             project: root.to_path_buf(),
@@ -150,4 +152,6 @@ fn an_unread_close_out_holds_its_item_and_the_pass_judges_the_others() {
     }));
     assert!(!produced.changes.iter().any(|change| matches!(change,
         Change::Set { identity, .. } | Change::Clear { identity, .. } if identity == HOSTED_ID)));
+    assert!(!produced.events.iter().any(|event| matches!(event,
+        Event::VerifyingInvalid { id } if id == HOSTED_ID)));
 }
