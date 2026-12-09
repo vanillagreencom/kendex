@@ -25,8 +25,9 @@
 //! account folder, so the schedule skips it as unconfigured. Each attempt,
 //! scheduled or inside a read, is one line in `renewal.log` under the
 //! account records' root, written by its caller once the step answers: an
-//! attempt whose caller ended at its ceiling writes none, and the next pass
-//! reads the token the step renewed as not due.
+//! attempt whose caller ended at its ceiling writes none. Where a confined
+//! Claude worker runs on that account, the schedule's next pass logs the
+//! token the step renewed as not due; otherwise the renewal leaves no line.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;

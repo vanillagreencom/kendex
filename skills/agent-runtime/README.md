@@ -73,7 +73,7 @@ The host renews Claude access tokens with ten minutes left, so it updates the sh
 - A worker is found by the command name `claude` or that of the Claude binary `AGENT_RUNTIME_HARNESS_BINARIES` names. The schedule renews only a worker's Claude home that is one of the configured account folders.
 - A machine with no fleet watch has no schedule. There, something must read accounts at least once every four minutes, since an account read also renews a token inside the window.
 - Each renewal attempt writes one line to `renewal.log` under `AGENT_RUNTIME_ACCOUNT_STATE_DIR`. At 1 MiB the log moves to `renewal.log.1`.
-- An account read that ends at its caller's time limit before the renewal answers writes no line, though the renewal still completes. The schedule's next pass logs the renewed token as `not-due`; an account read logs nothing for a token that is not due.
+- An account read that ends at its caller's time limit before the renewal answers writes no line, though the renewal still completes. Where a confined Claude worker runs on that account, the schedule's next pass logs the renewed token as `not-due`. Otherwise the renewal leaves no line, since an account read logs nothing for a token that is not due.
 - A line holds the UTC time, `account-renewal`, `account=` (the alias, else the account folder), `by=schedule` or `by=listing`, and `outcome=renewed`, `not-due`, `refused` or `skipped`.
 - In `account=`, `%` and each whitespace character are written as `%XX` escapes of their UTF-8 bytes.
 - A `renewed` or `not-due` line adds `expires=`. A `refused` line adds `status=`, `code=` where the endpoint answered, and `cause=`, which runs to the end of the line.
