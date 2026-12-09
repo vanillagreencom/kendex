@@ -33,6 +33,8 @@
    - Several outcomes of one matter stay on one item. Make a child item only for a step that needs its own actor or its own wait at the same time as another step, and key it to its matter, request and outcome.
 2. When no item retains the outcome, create one in the selected project through the tracker's existing creation route.
    - Put the original request reference, outcome, acceptance check and acceptance owner in its description.
+   - Give it a priority: urgent, high, normal or low. With `progress-log`, pass it as `--priority` under [Retain the next action](#5-retain-the-next-action).
+   - The work order lives on the items as their priority and next action, never in a progress record's Decision.
    - Follow the installed Linear skill's Issue Creation Routing when using Linear.
    - An exchange that owes only a reply can end with that checked reply; retain any further requested result as work on the item.
 3. Read back the binding before delegation or waiting.
@@ -110,7 +112,9 @@
    - If a match is terminal or archived, follow [Check the outcome](#4-check-the-outcome).
    - Keep its State entry until the restored item or the surviving open item reads back as the work's destination.
    - Then name that item with `--item ID`.
-5. For authorized capture with no terminal or archived binding to resolve, replace `--item ID` with `--task-project UUID --outcome TEXT`.
+5. For authorized capture with no terminal or archived binding to resolve, replace `--item ID` with `--task-project UUID --outcome TEXT --priority LEVEL`.
+   - LEVEL is `urgent`, `high`, `normal` or `low`, and sets the priority of an item the command creates. An item discovery finds keeps its priority.
+   - Without `--priority`, a create uses `normal` and prints `progress-log: priority-default=normal`. Set the item's priority through the tracker's update route when normal is wrong.
    - Use the original request reference and the same outcome text on repeat calls.
    - If creation refuses `tracker-opening-invalid`, file the item through [Bind the request](#2-bind-the-request) with an opening in everyday words. Preserve the original request reference and the exact outcome text in the binding. Read it back, then run the command with `--item ID`.
    - If discovery reports ambiguity, read the named candidates.

@@ -165,6 +165,7 @@ Write a record only for a decision, a state change, a send whose delivery or eff
 
 - In Observed result and source, mark unread evidence as unread.
 - In Decision, link any recorded disposition under [Lane results](#lane-results).
+- A work order lives on the tracker items as their priority and next action under [5. Retain the next action](../workflows/tasks.md#5-retain-the-next-action), never in a record's Decision.
 - A State change set carries the complete replacement for an entry [State retention](#state-retention) admits, on one line.
 
 Write and replay records by these rules:

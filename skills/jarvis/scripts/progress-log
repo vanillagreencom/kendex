@@ -4,7 +4,7 @@
 Usage: progress-log [--handoff PATH]  # check the candidate commit
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --state-change TEXT
        progress-log [--handoff PATH] --operation TEXT --result TEXT --decision TEXT --next-action TEXT
-                    --source REF --ask N (--item ID | --task-project UUID --outcome TEXT)
+                    --source REF --ask N (--item ID | --task-project UUID --outcome TEXT [--priority LEVEL])
                     [--delivered REF] [--state-key KEY] [--retire-comment ID]
        progress-log [--handoff PATH] --archived FILE
        progress-log [--handoff PATH] --check-state
@@ -53,7 +53,10 @@ Discovery matches the item that holds a line of request REF. Otherwise it
 matches an item bound to REF and the outcome. Lines of REF on two items, a
 line of REF on one item and that binding on another, or an uncertain or second
 binding, refuse tracker-item-ambiguous. Otherwise it
-creates the item in the named project with the configured Linear team.
+creates the item in the named project with the configured Linear team, at
+--priority urgent, high, normal or low. A create with no --priority uses
+normal and prints `progress-log: priority-default=normal` on stderr. An
+existing item keeps its priority.
 --retire-comment ID selects one older `Jarvis next action:` comment on the
 resolved item. A different kind of comment refuses before writing. An absent
 id needs no deletion, including on retry. Once the line reads back, the
@@ -117,6 +120,8 @@ FIX_LINEAR = "fix=" + str(PACKAGE / "workflows/setup-linear.md") + "#steps"
 # The sibling package's own CLI, located as watch.lane_mail locates the mailbox.
 LINEAR = PACKAGE.parent / "linear/scripts/linear.sh"
 SETTINGS = PACKAGE.parent / "mailbox/scripts/lib/kendex-env.sh"
+# linear.sh issues create --priority takes Linear's number: 1=Urgent, 2=High, 3=Normal, 4=Low.
+PRIORITIES = {"urgent": "1", "high": "2", "normal": "3", "low": "4"}
 ACTION_PREFIX = "Jarvis next action: "
 SOURCE_PREFIX = "Jarvis request source: "
 OUTCOME_PREFIX = "Jarvis requested outcome: "
@@ -454,6 +459,11 @@ def resolve_item(home, action):
     if existing is not None:
         return existing
     linear_call(home, "auth-check", "--strict")
+    priority = action.priority
+    if priority is None:
+        priority = "normal"
+        print("progress-log: priority-default=normal pass --priority urgent|high|normal|low to place the new item",
+              file=sys.stderr)
     description = (
         "> **Story:** " + outcome + "\n\n"
         "> **Why this matters:** The work needs a tracker item so a later session can continue it.\n\n"
@@ -466,7 +476,8 @@ def resolve_item(home, action):
     )
     # issues create --format=ids emits the confirmed mutation's identifier alone.
     created = linear_call(home, "issues", "create", "--project", project, "--title", outcome, "--description",
-                          description, "--no-agent-label", "--format=ids").rstrip("\n")
+                          description, "--no-agent-label", "--priority", PRIORITIES[priority],
+                          "--format=ids").rstrip("\n")
     if state_ids(created)[0] != [created]:
         raise Refusal("tracker-item-unconfirmed", project)
     row = read_issue(home, created)
@@ -905,6 +916,7 @@ def main():
     parser.add_argument("--source", help="original request reference: the outcome line's request id")
     parser.add_argument("--ask", help="the outcome's place in that request, from 1")
     parser.add_argument("--outcome", help="requested outcome for discovery")
+    parser.add_argument("--priority", choices=PRIORITIES, help="priority of an item discovery creates")
     parser.add_argument("--delivered", help="the delivery to the user that closes the outcome line")
     parser.add_argument("--state-key", help="local entry key when it differs from the item id")
     parser.add_argument("--retire-comment", help="id of the old Jarvis next-action comment to retire")
@@ -913,13 +925,13 @@ def main():
     given = [option for option, value in zip(options, values.values()) if value is not None]
     action_fields = {field: getattr(args, field) for field in
                      ("next_action", "item", "task_project", "source", "ask", "outcome", "delivered", "state_key",
-                      "retire_comment")
+                      "retire_comment", "priority")
                      if getattr(args, field) is not None}
     if action_fields:
         if args.next_action is None or args.state_change is not None or args.check_state or args.archived is not None:
             parser.error("tracker options require --next-action and take no --state-change, --check-state or --archived")
-        if args.item is not None and args.outcome is not None:
-            parser.error("--item takes no --outcome")
+        if args.item is not None and (args.outcome is not None or args.priority is not None):
+            parser.error("--item takes no --outcome or --priority")
         if None in (args.source, args.ask) or (args.item is None and None in (args.task_project, args.outcome)):
             parser.error("--next-action requires --source, --ask, and --item or --task-project with --outcome")
         for field, value in action_fields.items():

@@ -392,6 +392,53 @@ class ProgressLog(ProgressLogCommands):
             ("issues", "list"), ("comments", "bulk-list"), *NAMED_READBACK[1:],
             ("issues", "list"), ("comments", "bulk-list"), ("issues", "get")])
 
+    def test_created_item_priority(self):
+        # linear.sh issues create --priority: 1=Urgent, 2=High, 3=Normal, 4=Low.
+        for level, number in (("urgent", "1"), ("high", "2"), ("normal", "3"), ("low", "4"), (None, "3")):
+            with self.subTest(priority=level):
+                self.handoff.write_text(state_handoff(""))
+                self.action_world(issues={})
+                fields = self.action_args(discover=True)
+                if level is not None:
+                    fields["--priority"] = level
+                result = self.log(fields)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                creates = [args for args in self.action_calls(full=True) if args[:2] == ("issues", "create")]
+                self.assertEqual(len(creates), 1)
+                self.assertEqual(creates[0].count("--priority"), 1)
+                self.assertEqual(creates[0][creates[0].index("--priority") + 1], number)
+                # The advisory's key is the line a session reads to learn the default was taken.
+                advisory = [line.split()[1] for line in result.stderr.splitlines()
+                            if line.startswith("progress-log: priority-default=")]
+                self.assertEqual(advisory, [] if level is not None else ["priority-default=normal"])
+                self.assertEqual(len(records(self.handoff.read_text())), 1)
+                self.assert_action("KEN-2", ACTION, "none")
+
+    def test_existing_item_keeps_priority(self):
+        bound = {"KEN-1": self.issue(description="Jarvis request source: " + REQUEST + "\n\n"
+                                                 "Jarvis requested outcome: " + OUTCOME)}
+        rows = (("discovered with priority", dict(discover=True), "high", 0),
+                ("named", {}, None, 0),
+                ("named with priority", {}, "high", 2))
+        for name, target, level, code in rows:
+            with self.subTest(row=name):
+                before = state_handoff("")
+                self.handoff.write_text(before)
+                self.action_world(issues=json.loads(json.dumps(bound)))
+                fields = self.action_args(**target)
+                if level is not None:
+                    fields["--priority"] = level
+                result = self.log(fields)
+                self.assertEqual(result.returncode, code, result.stderr)
+                calls = self.action_calls(full=True)
+                self.assertFalse([args for args in calls if "--priority" in args or args[:2] == ("issues", "create")])
+                self.assertNotIn("priority-default", result.stderr)
+                if code:
+                    self.assertEqual(self.handoff.read_text(), before)
+                    self.assertEqual(calls, [])
+                else:
+                    self.assert_action("KEN-1", ACTION, "none")
+
     def test_create_opening_refusal_preserves_the_original_outcome_for_recovery(self):
         if LINEAR_BASH is None:
             self.skipTest(NO_LINEAR_BASH)
