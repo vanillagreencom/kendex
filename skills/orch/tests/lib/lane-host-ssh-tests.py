@@ -5763,13 +5763,13 @@ def worker_fleet_fixture(runtime):
         "pi": ("PI_CODING_AGENT_DIR", "auth.json"),
     }
 
-    def enroll(harness, name):
+    def enroll(harness, name, sign_in=None):
         seat = seats / harness / name
         seat.mkdir(parents=True)
         for parent in (seat.parent, seats, seats.parent):
             parent.chmod(0o755)
         auth = seat / native_seats[harness][1]
-        auth.write_text(name + "\n")
+        auth.write_text(name + "\n" if sign_in is None else json.dumps(sign_in))
         os.chown(auth, 1, 1)
         auth.chmod(0o600)
         os.chown(seat, 1, 1)
@@ -5800,6 +5800,78 @@ printf planted > "${variable}/settings.json"
         assert not (pool / f"{item}.first.seat").exists()
         assert (seat[1] / native_seats[seat[0]][1]).read_text() == expected
         assert not (seat[1] / "settings.json").exists()
+
+    def claude_seats():
+        filename = native_seats["claude"][1]
+        host_pid_namespace = os.readlink("/proc/self/ns/pid")
+        observed = {}
+        for item, sibling in (("claude-one", "claude-two"), ("claude-two", "claude-one")):
+            access = {"accessToken": f"fixture-{item}", "expiresAt": 2_000_000_000_000,
+                      "scopes": ["user:inference"], "subscriptionType": "max", "rateLimitTier": "tier"}
+            source = {"claudeAiOauth": {**access, "refreshToken": "fixture-refresh",
+                                       "refreshTokenExpiresAt": 2_000_000_000_001},
+                      "unrelated": "not part of the grant"}
+            seat = enroll("claude", item, source)
+            enrolled = seat[1] / filename
+            original = enrolled.read_bytes()
+            call("create", item, seat=seat)
+            staged = pool / f"{item}.first.seat" / filename
+            result = invoke(route_words(item, f"""
+test "$CLAUDE_CONFIG_DIR" = /run/kendex-seat
+test -f "$CLAUDE_CONFIG_DIR/{filename}"
+test ! -e {shlex.quote(str(enrolled))}
+test ! -e {shlex.quote(str(pool / f"{sibling}.first.seat"))}
+if (: >> "$CLAUDE_CONFIG_DIR/{filename}") 2>/dev/null; then exit 41; fi
+if (: > "$CLAUDE_CONFIG_DIR/another") 2>/dev/null; then exit 42; fi
+readlink /proc/self/ns/pid
+""", seat=seat))
+            observed[item] = (seat, enrolled, original, staged, access, result)
+
+        assert not os.path.samefile(observed["claude-one"][3], observed["claude-two"][3])
+        failures = {}
+        for item, (seat, enrolled, original, staged, access, result) in observed.items():
+            projected = json.loads(staged.read_bytes())
+            mode = staged.stat().st_mode & 0o777
+            # A host-side replacement models a changed view without trusting
+            # a credential write from inside the worker.
+            replacement = staged.with_name("replacement")
+            replacement.write_text('{"fixture":"changed after launch"}\n')
+            os.chown(replacement, 1, 1)
+            replacement.chmod(0o600)
+            replacement.replace(staged)
+            closed = call("close", item, seat=seat)
+            failures[item] = [
+                name for name, passed in (
+                    ("access-only", projected == {"claudeAiOauth": access}),
+                    ("read-only", result.returncode == 0 and mode == 0o400),
+                    ("private-pid", result.stdout.strip().startswith("pid:[")
+                     and result.stdout.strip() != host_pid_namespace),
+                    ("no-write-back", enrolled.read_bytes() == original),
+                    ("closed", closed["state"] == "closed" and closed.get("seat") == {
+                        "returned": False, "cause": "write-back-disabled"} and not staged.parent.exists()),
+                ) if not passed
+            ]
+        assert not any(failures.values()), failures
+
+        legacy = "claude-legacy"
+        seat = enroll("claude", legacy)
+        enrolled = seat[1] / filename
+        original = enrolled.read_bytes()
+        call("create", legacy, seat=seat)
+        # The old provider recorded this digest before publishing its full copy.
+        staged = pool / f"{legacy}.first.seat"
+        staged.mkdir(mode=0o700)
+        os.chown(staged, 1, 1)
+        shutil.copy2(enrolled, staged / filename)
+        os.chown(staged / filename, 1, 1)
+        record_path = pool / f"{legacy}.json"
+        record = json.loads(record_path.read_bytes())
+        record["seat"]["sign_in"] = {"name": filename, "sha256": hashlib.sha256(original).hexdigest()}
+        record_path.write_text(json.dumps(record))
+        assert refusal(invoke(route_words(legacy, "exit 0", seat=seat))) == \
+            ["worker-seat-untrusted", "cause=seat-view-legacy"]
+        assert call("close", legacy, seat=seat)["seat"] == {"returned": False, "cause": "write-back-disabled"}
+        assert enrolled.read_bytes() == original and not staged.exists()
 
     # Each probe of the export path names its own cause.
     linked = fixture / "linked-export"
@@ -5919,7 +5991,8 @@ done
         read_generation("first")
         assert (checkout / "entered").exists()
         call("create", "duplicate-seat", seat=parent_seat, refused="worker-seat-in-use")
-        for harness in ("claude", "copilot", "pi"):
+        claude_seats()
+        for harness in ("copilot", "pi"):
             sibling = sibling_seat if harness == "pi" else enroll(harness, harness)
             name = sibling[1].name
             call("create", harness, seat=sibling)
