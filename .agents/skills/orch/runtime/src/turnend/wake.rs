@@ -13,12 +13,14 @@ use std::path::{Path, PathBuf};
 use agent_runtime::harness::Harness;
 use agent_runtime::process::{self, CommandLine, HookWaiters};
 use agent_runtime::reading::Reading;
+use agent_runtime::session;
 use agent_runtime::settings::{self as shared, Keys};
 use regex::Regex;
 
 use super::answer::Said;
 use super::identity::Lane;
 use super::marks;
+use super::model;
 use super::payload::Payload;
 use super::{Flow, Turn, Vars};
 use crate::watch::claim;
@@ -65,6 +67,32 @@ pub(super) fn check(
     fleet: &Path,
 ) -> Flow {
     let harness = Harness::parse(marks::harness_word(turn.harness));
+    if harness == Some(Harness::Copilot) {
+        match copilot_task_completed(vars, payload) {
+            Reading::Live(true) => {
+                // See the measured Task complete exit in watch-delivery.md.
+                return held(
+                    turn,
+                    payload,
+                    Said::WakeUnarmed,
+                    "lane-mail-check: wake-stop=task-complete\n\
+                     Copilot holds the attached waiter's result after task_complete. \
+                     End the turn without calling task_complete so the waiter can wake it.",
+                );
+            }
+            Reading::Unreadable { cause } => {
+                return report_gap(
+                    turn,
+                    (
+                        "wake-stop-record",
+                        payload.session.clone(),
+                        cause.to_owned(),
+                    ),
+                );
+            }
+            Reading::Live(false) | Reading::Gone => {}
+        }
+    }
     let wake = match wake(lane, vars, fleet, harness) {
         Ok(Some(wake)) => wake,
         Ok(None) => return Ok(()),
@@ -104,6 +132,15 @@ pub(super) fn check(
         Ok(None) => held(turn, payload, Said::WakeUnarmed, start),
         Err(cause) => report_gap(turn, ("wake-process", pattern.as_str().to_owned(), cause)),
     }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the turn-end hook reads only its own Copilot session to judge this stop"
+)]
+fn copilot_task_completed(vars: &Vars, payload: &Payload) -> Reading<bool> {
+    let home = model::harness_home(Harness::Copilot, vars);
+    session::copilot_task_completed(&home, &payload.session, payload.copilot_stop_time())
 }
 
 fn check_copilot_watch(

@@ -66,6 +66,7 @@ fn registered_stop(
     env: &[(String, String)],
     harness: &str,
     waiter: Option<HookWaiter<'_>>,
+    payload: &Value,
 ) -> TurnOut {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let hooks = world.checkout.join(".github/hooks");
@@ -99,7 +100,6 @@ fn registered_stop(
         config["hooks"]["agentStop"][0]["bash"].as_str().unwrap(),
     ]);
     let command = hook_in_harness(&world.root, harness, registered, waiter, None);
-    let payload = json!({ "sessionId": SESSION });
     world.run_hook(command, &world.checkout, &payload.to_string(), env)
 }
 
@@ -208,7 +208,8 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
             assert!(foreign.0.try_wait().unwrap().is_none());
         }
     }
-    let out = registered_stop(&world, &env, "claude", None);
+    let stop = json!({ "sessionId": SESSION });
+    let out = registered_stop(&world, &env, "claude", None, &stop);
     let wake: Vec<_> = out
         .keyed()
         .into_iter()
@@ -226,7 +227,13 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
     #[cfg(target_os = "linux")]
     {
         let fifo = world.root.join("empty-argv-stdin");
-        let out = registered_stop(&world, &env, "copilot", Some(HookWaiter::EmptyArgv(&fifo)));
+        let out = registered_stop(
+            &world,
+            &env,
+            "copilot",
+            Some(HookWaiter::EmptyArgv(&fifo)),
+            &stop,
+        );
         assert_eq!(out.code, 2, "{}", out.stderr);
         assert_eq!(
             serde_json::from_str::<Value>(&out.stdout).unwrap(),
@@ -248,6 +255,64 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
             "{}",
             out.stderr
         );
+    }
+
+    // This valid pass is the one the ordinary Stop above accepted. Keep it
+    // running in every case so the event, not its argv, decides the result.
+    let dir = cwd.join("tmp/waiter.claimed-log");
+    let script = dir.join("follow.sh");
+    let log = dir.join("watch.log");
+    let session = account.join("session-state").join(SESSION);
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("workspace.yaml"), "").unwrap();
+    let task = json!({"type": "session.task_complete", "timestamp": "1970-01-01T00:00:02Z"});
+    let prompt = json!({
+        "type": "user.message",
+        "timestamp": "1970-01-01T00:00:03Z",
+        "data": { "delivery": "idle" }
+    });
+    let cases: [(_, &[_], _, _); 4] = [
+        ("current stop", &[&task], 2500, false),
+        ("continued stop", &[&task], 2500, true),
+        ("previous turn", &[&task, &prompt], 3500, false),
+        ("after the stop", &[&task], 1500, false),
+    ];
+    for (case, rows, stop_ms, continued) in cases {
+        let events = rows
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>();
+        fs::write(session.join("events.jsonl"), events).unwrap();
+        let out = registered_stop(
+            &world,
+            &env,
+            "copilot",
+            Some(HookWaiter::Follow {
+                script: &script,
+                log: &log,
+                cursor: 2320,
+            }),
+            &json!({"sessionId": SESSION, "timestamp": stop_ms, "stop_hook_active": continued}),
+        );
+        assert_eq!(out.code, 0, "{case}: {}", out.stderr);
+        let wake: Vec<_> = out
+            .keyed()
+            .into_iter()
+            .filter(|key| key.starts_with("wake"))
+            .collect();
+        let completed = matches!(case, "current stop" | "continued stop");
+        let expected = if completed {
+            &["wake=unarmed", "wake-stop=task-complete"][..]
+        } else {
+            &[]
+        };
+        assert_eq!(wake, expected, "{case}: {}", out.stderr);
+        if completed && !continued {
+            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+            assert_eq!(answer["decision"], "block", "{case}: {answer}");
+        } else {
+            assert!(out.stdout.is_empty(), "{case}: {}", out.stdout);
+        }
     }
 }
 
@@ -291,7 +356,13 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
     };
     assert_unarmed("no waiter", copilot_turn(&world, &env, None));
 
-    let unseen = registered_stop(&world, &env, "claude", None);
+    let unseen = registered_stop(
+        &world,
+        &env,
+        "claude",
+        None,
+        &json!({ "sessionId": SESSION }),
+    );
     assert_eq!(unseen.code, 2, "{}", unseen.stderr);
     let wake: Vec<_> = unseen
         .keyed()
@@ -748,7 +819,13 @@ fn each_wake_gap_is_reported_under_its_key() {
         json!({ "session_id": SESSION }).to_string(),
     )
     .unwrap();
-    let out = registered_stop(&world, &env, "copilot", None);
+    let out = registered_stop(
+        &world,
+        &env,
+        "copilot",
+        None,
+        &json!({ "sessionId": SESSION }),
+    );
     assert_eq!(out.code, 0, "{}", out.stderr);
     let answer: Value = serde_json::from_str(&out.stdout).unwrap();
     let reason = answer["reason"].as_str().unwrap();
@@ -774,7 +851,13 @@ fn copilot_jarvis_warns_after_an_unjudged_mark_passes() {
         ("ORCH_HANDOFF_CONTEXT_PCT".to_owned(), "most".to_owned()),
     ]);
 
-    let out = registered_stop(&world, &env, "copilot", None);
+    let out = registered_stop(
+        &world,
+        &env,
+        "copilot",
+        None,
+        &json!({ "sessionId": SESSION }),
+    );
     assert_eq!(out.code, 2, "{}", out.stderr);
     assert_eq!(
         serde_json::from_str::<Value>(&out.stdout).unwrap(),
