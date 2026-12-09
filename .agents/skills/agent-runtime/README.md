@@ -69,10 +69,13 @@ Each version was tested on Linux on 2026-10-26. The runtime refuses a harness na
 The host renews Claude access tokens with ten minutes left, so it updates the shared sign-in before a confined worker tries to refresh it. Claude CLI 2.1.339 attempted refresh with 298 seconds left and did not at 302 seconds, in two isolated probes at each time.
 
 - The orch fleet watch owns the renewal schedule. Each observation pass, every 240 seconds by default, renews the account of each confined Claude worker of the same user on the machine, whatever fleet started it.
+- A worker is found by the command name `claude` or that of the Claude binary `AGENT_RUNTIME_HARNESS_BINARIES` names. The schedule renews only a worker's Claude home that is one of the configured account folders.
 - A machine with no fleet watch has no schedule. There, something must read accounts at least once every four minutes, since an account read also renews a token inside the window.
 - Each renewal attempt writes one line to `renewal.log` under `AGENT_RUNTIME_ACCOUNT_STATE_DIR`. At 1 MiB the log moves to `renewal.log.1`.
-- A line holds the UTC time, `account-renewal`, `account=` (the alias, else the account folder), `by=schedule` or `by=listing`, and `outcome=renewed`, `not-due` or `refused`.
+- A line holds the UTC time, `account-renewal`, `account=` (the alias, else the account folder), `by=schedule` or `by=listing`, and `outcome=renewed`, `not-due`, `refused` or `skipped`.
+- In `account=`, `%` and each whitespace character are written as `%XX` escapes of their UTF-8 bytes.
 - A `renewed` or `not-due` line adds `expires=`. A `refused` line adds `status=`, `code=` where the endpoint answered, and `cause=`, which runs to the end of the line.
+- A `skipped` line comes from the schedule, for a token due for renewal that it did not try to renew. It adds `cause=refresh-expired` where the refresh token has expired, or `cause=refusal-recorded` while the token endpoint's last refusal stands.
 
 - For Codex, `plan` is the plan name reported by Codex and `available_full_resets` is the number of saved resets for its usage limits. Each field is `null` when the usage data omits it.
 - For Claude, `extra_usage` reports the monthly spending allowance separately from cloud `credits`. It is `null` when the usage data omits it. The object carries `is_enabled`, `monthly_limit`, `used_credits`, `utilization` as a percentage, `currency` and `decimal_places`. The amounts use the currency scale reported by Claude. Missing members are `null`.

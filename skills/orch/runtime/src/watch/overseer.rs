@@ -3879,12 +3879,24 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
     Box::new(move |tick: &Tick| {
         // The host's account renewal schedule, owned by this duty so it runs
         // every pass whatever the fleet holds or the controller's verdict.
-        let renewal = accounts::env(&ctx.settings, &ctx.settings.accounts);
         let time = ReadTime {
             snapshot: tick.wall,
             clock: tick.clock,
         };
-        for line in agent_runtime::accounts::renewal::renew_ahead(&renewal, time) {
+        let renewal = match ctx.settings.accounts_now() {
+            Ok(restated) => {
+                let accounts = agent_runtime::settings::Judged {
+                    read: Ok(restated.accounts),
+                };
+                agent_runtime::accounts::renewal::renew_ahead(
+                    &accounts::env(&ctx.settings, &accounts),
+                    &ctx.settings.engine.harness_binaries,
+                    time,
+                )
+            }
+            Err(e) => vec![format!("account-renewal-unread cause={e}")],
+        };
+        for line in renewal {
             let _ = writeln!(std::io::stderr(), "{line}");
         }
         let Some(fleet) = read_fleet_if_present(&ctx.path)? else {

@@ -728,57 +728,67 @@ fn measure_login(
                 account_id,
                 codex_fingerprint,
             } => {
-                if harness == Harness::Claude && usage::expired(refresh_expires_ms, ctx.now) {
-                    let mut reading = Reading::refused(
-                        "expired",
-                        "refresh token expired; sign in again".to_owned(),
-                    );
-                    reading.plan = plan;
-                    return (row(ctx, reading), UsageRefusal::None);
-                }
-                let renewal_now = ctx.renewal_now(harness);
-                if usage::access_renewal_due(harness, expires_ms, renewal_now, ctx.confined) {
-                    let early = !usage::expired(expires_ms, renewal_now);
-                    let key = usage_key(harness, dir, None, &token, codex_fingerprint);
-                    match renewed_token(ctx, harness, key, early, renewal::By::Listing) {
-                        Ok(token) => {
-                            renewed = true;
-                            if harness != Harness::Codex {
-                                (token, account_id, plan, None)
-                            } else if let Credential::Token {
-                                token: current,
-                                account_id,
-                                codex_fingerprint,
-                                ..
-                            } = usage::credential(harness, dir)
-                                && current == token
-                            {
-                                (current, account_id, plan, codex_fingerprint)
-                            } else {
-                                let reading = Reading::refused(
-                                    "error",
-                                    "Codex credential changed after renewal".to_owned(),
-                                );
-                                return (row(ctx, reading), UsageRefusal::None);
-                            }
-                        }
-                        Err(reading)
-                            if early && !usage::expired(expires_ms, ctx.renewal_now(harness)) =>
+                let key = usage_key(harness, dir, None, &token, codex_fingerprint);
+                match renew_login(
+                    ctx,
+                    harness,
+                    key,
+                    expires_ms,
+                    refresh_expires_ms,
+                    renewal::By::Listing,
+                ) {
+                    Renewing::NotDue { .. } => (token, account_id, plan, codex_fingerprint),
+                    Renewing::RefreshExpired => {
+                        let mut reading = Reading::refused(
+                            "expired",
+                            "refresh token expired; sign in again".to_owned(),
+                        );
+                        reading.plan = plan;
+                        return (row(ctx, reading), UsageRefusal::None);
+                    }
+                    Renewing::Asked {
+                        answer: Ok(token), ..
+                    } => {
+                        renewed = true;
+                        if harness != Harness::Codex {
+                            (token, account_id, plan, None)
+                        } else if let Credential::Token {
+                            token: current,
+                            account_id,
+                            codex_fingerprint,
+                            ..
+                        } = usage::credential(harness, dir)
+                            && current == token
                         {
-                            ctx.notes.push(format!(
-                                "account-renewal-deferred account={alias} refusal={} cause={}",
-                                reading.status, reading.detail
-                            ));
-                            (token, account_id, plan, codex_fingerprint)
-                        }
-                        Err(reading) => {
-                            let mut reading = *reading;
-                            reading.plan = plan;
+                            (current, account_id, plan, codex_fingerprint)
+                        } else {
+                            let reading = Reading::refused(
+                                "error",
+                                "Codex credential changed after renewal".to_owned(),
+                            );
                             return (row(ctx, reading), UsageRefusal::None);
                         }
                     }
-                } else {
-                    (token, account_id, plan, codex_fingerprint)
+                    Renewing::Recorded { early, reading }
+                    | Renewing::Asked {
+                        early,
+                        answer: Err(reading),
+                    } if early && !usage::expired(expires_ms, ctx.renewal_now(harness)) => {
+                        ctx.notes.push(format!(
+                            "account-renewal-deferred account={alias} refusal={} cause={}",
+                            reading.status, reading.detail
+                        ));
+                        (token, account_id, plan, codex_fingerprint)
+                    }
+                    Renewing::Recorded { reading, .. }
+                    | Renewing::Asked {
+                        answer: Err(reading),
+                        ..
+                    } => {
+                        let mut reading = *reading;
+                        reading.plan = plan;
+                        return (row(ctx, reading), UsageRefusal::None);
+                    }
                 }
             }
         },
@@ -968,10 +978,58 @@ impl LoginUnread {
     }
 }
 
+/// Where a login's token stands at a renewal check: the one judgement an
+/// account read and the schedule share, each keeping only what it does
+/// with the answer.
+enum Renewing {
+    /// Outside its renewal window: the token stands as read.
+    NotDue { expires_ms: u64 },
+    /// The Claude refresh token is past its expiry at the read's time:
+    /// only a fresh sign-in recovers the login, so nothing is asked.
+    RefreshExpired,
+    /// Inside its window, held by the refusal its record keeps for the
+    /// token endpoint: nothing was posted. `early` where the access token
+    /// is still live.
+    Recorded { early: bool, reading: Box<Reading> },
+    /// Inside its window and asked of the renewal now, the attempt one
+    /// line in the renewal log: the live token, or why none was renewed.
+    Asked {
+        early: bool,
+        answer: Result<String, Box<Reading>>,
+    },
+}
+
+/// The renewal check of the login `key` names, whose access token expires
+/// at `expires_ms` and refresh token at `refresh_expires_ms`, run by `by`.
+fn renew_login(
+    ctx: &mut Ctx,
+    harness: Harness,
+    key: cache::Key<'_>,
+    expires_ms: u64,
+    refresh_expires_ms: u64,
+    by: renewal::By,
+) -> Renewing {
+    if harness == Harness::Claude && usage::expired(refresh_expires_ms, ctx.now) {
+        return Renewing::RefreshExpired;
+    }
+    let now = ctx.renewal_now(harness);
+    if !usage::access_renewal_due(harness, expires_ms, now, ctx.confined) {
+        return Renewing::NotDue { expires_ms };
+    }
+    let early = !usage::expired(expires_ms, now);
+    match recorded_refusal(ctx, harness, key) {
+        Some(reading) => Renewing::Recorded { early, reading },
+        None => Renewing::Asked {
+            early,
+            answer: renewed_token(ctx, harness, key, early, by),
+        },
+    }
+}
+
 /// The schedule's renewal of the Claude account at `dir`
-/// ([`renewal::renew_ahead`]): a token inside its renewal window renewed as
-/// a read renews it, one outside logged `not-due`. A home with no token or
-/// a dead refresh token is left to the account read that reports it.
+/// ([`renewal::renew_ahead`]), one line in the renewal log whatever it
+/// came to: renewed or refused, not yet due, or skipped where nothing
+/// could be asked, so a worker the schedule saw is never silent there.
 pub(super) fn renew_scheduled(ctx: &mut Ctx, dir: &str) {
     let harness = Harness::Claude;
     let Credential::Token {
@@ -981,26 +1039,26 @@ pub(super) fn renew_scheduled(ctx: &mut Ctx, dir: &str) {
         ..
     } = usage::credential(harness, dir)
     else {
+        // No token to renew: the account read reports the home's state.
         return;
     };
-    let now = ctx.renewal_now(harness);
-    if usage::expired(refresh_expires_ms, now) {
-        return;
-    }
-    if !usage::access_renewal_due(harness, expires_ms, now, ctx.confined) {
-        log_attempt(
-            ctx,
-            dir,
-            renewal::By::Schedule,
-            renewal::Attempt::NotDue { expires_ms },
-            now,
-        );
-        return;
-    }
-    let early = !usage::expired(expires_ms, now);
     let key = usage_key(harness, dir, None, &token, None);
-    // The attempt's line and its refusal record carry the outcome.
-    let _ = renewed_token(ctx, harness, key, early, renewal::By::Schedule);
+    let attempt = match renew_login(
+        ctx,
+        harness,
+        key,
+        expires_ms,
+        refresh_expires_ms,
+        renewal::By::Schedule,
+    ) {
+        Renewing::NotDue { expires_ms } => renewal::Attempt::NotDue { expires_ms },
+        Renewing::RefreshExpired => renewal::Attempt::Skipped(renewal::Skip::RefreshExpired),
+        Renewing::Recorded { .. } => renewal::Attempt::Skipped(renewal::Skip::RefusalRecorded),
+        // The attempt's line and its refusal record carry the outcome.
+        Renewing::Asked { .. } => return,
+    };
+    let now = ctx.renewal_now(harness);
+    log_attempt(ctx, dir, renewal::By::Schedule, attempt, now);
 }
 
 fn log_attempt(ctx: &mut Ctx, dir: &str, by: renewal::By, attempt: renewal::Attempt, now: u64) {
@@ -1012,19 +1070,10 @@ fn log_attempt(ctx: &mut Ctx, dir: &str, by: renewal::By, attempt: renewal::Atte
     }
 }
 
-/// The live token of an account due for renewal: the refusal its record
-/// holds for the token endpoint, else the renewal under the
-/// credentials lock, its outcome one line in the renewal log. A refusal
-/// the endpoint answered is recorded for its window, so no caller on the
-/// host posts the refused grant again; one this machine raised on its own
-/// posted nothing, and nothing stops the next listing from posting.
-fn renewed_token(
-    ctx: &mut Ctx,
-    harness: Harness,
-    key: cache::Key<'_>,
-    early: bool,
-    by: renewal::By,
-) -> Result<String, Box<Reading>> {
+/// The refusal the login's record holds for the token endpoint, while its
+/// window runs: a refusal the endpoint answered is recorded so no caller
+/// on the host posts the refused grant again.
+fn recorded_refusal(ctx: &Ctx, harness: Harness, key: cache::Key<'_>) -> Option<Box<Reading>> {
     let dir = key.dir;
     let path = key.path(&ctx.usage_dir);
     // An early refusal can coexist with a fresh usage response. Keep its
@@ -1040,12 +1089,29 @@ fn renewed_token(
     let early_refusal = (harness == Harness::Claude)
         .then(|| refusal_at(&early_path))
         .flatten();
-    if let Some((refusal, age)) = early_refusal.or_else(|| refusal_at(&path)) {
-        let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
-        reading.age = Some(age);
-        reading.refused_endpoint = Some("token");
-        return Err(Box::new(reading));
-    }
+    let (refusal, age) = early_refusal.or_else(|| refusal_at(&path))?;
+    let mut reading = Reading::refused(&refusal.status, refusal.detail.clone());
+    reading.age = Some(age);
+    reading.refused_endpoint = Some("token");
+    Some(Box::new(reading))
+}
+
+/// The live token of an account due for renewal, by the renewal under the
+/// credentials lock, its outcome one line in the renewal log. A refusal
+/// the endpoint answered is recorded for its window ([`recorded_refusal`]);
+/// one this machine raised on its own posted nothing, and nothing stops
+/// the next listing from posting.
+fn renewed_token(
+    ctx: &mut Ctx,
+    harness: Harness,
+    key: cache::Key<'_>,
+    early: bool,
+    by: renewal::By,
+) -> Result<String, Box<Reading>> {
+    let dir = key.dir;
+    let path = key.path(&ctx.usage_dir);
+    let early_path = key.path(&ctx.usage_dir.join("token"));
+    let now = ctx.renewal_now(harness);
     #[cfg(not(test))]
     let renew = renewal::renew;
     #[cfg(test)]
