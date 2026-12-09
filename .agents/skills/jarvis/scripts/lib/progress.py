@@ -17,6 +17,8 @@ from sections import headings, section
 DEFAULT_HANDOFF = Path("state/handoff.md")
 HEAD = "Id and time"
 FIELDS = ("Operation", "Observed result and source", "Decision", "State change")
+# progress-log adds this line to Observed result once a next action reads back on its item.
+TRACKER_NEXT = "Tracker next action: "
 _RECORD_ID = r"P-\d{8}T\d{6}Z(?:-\d+)?"
 _HEAD = re.compile(r"^- " + HEAD + r": (" + _RECORD_ID + r") (\S+)$")
 _FIELD = re.compile(r"^  - (" + "|".join(map(re.escape, FIELDS)) + r"): ?(.*)$")
@@ -271,6 +273,12 @@ def checkpoint_session(line):
     return found[1].rstrip(",;") if found else None
 
 
+def confirmed(record):
+    """Whether a record's own write confirmed its home: a State change, or a next action read back on its item."""
+    result = record.get("Observed result and source", "").splitlines()
+    return record.get("State change", "none") != "none" or any(line.startswith(TRACKER_NEXT) for line in result)
+
+
 def checkpoint_index(lines):
     """The index of State's one Checkpoint line in keepends lines, or None when it has none.
 
@@ -284,23 +292,33 @@ def checkpoint_index(lines):
     return found[0] if found else None
 
 
-def set_checkpoint(lines, identity, stamp, log_first, sessions=()):
-    """Point State's Checkpoint line at record identity, written at stamp.
+def set_checkpoint(lines, identity, stamp, logged, sessions=()):
+    """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
 
-    The covered range keeps the first record id the line names; a line that
-    names none, or a missing line, starts at log_first, the log's first record.
-    The line keeps its session unless sessions, the identities of the entry
-    this record set, are given and it names none of them. A missing line is
-    added at the end of State.
+    logged is the log's records before this one. The covered range keeps the
+    first record id the line names, or starts at the log's first record. It
+    ends at identity when every record after the line's last id is confirmed;
+    otherwise at the last confirmed record before the first unconfirmed one,
+    or none when no record is covered. The line keeps its session unless
+    sessions, the identities of the entry this record set, are given and it
+    names none of them. A missing line is added at the end of State.
     """
     index = checkpoint_index(lines)
     held = lines[index] if index is not None else ""
-    first = re.search(_RECORD_ID, held)
+    named = re.findall(_RECORD_ID, held)
+    known = [record["id"] for record in logged]
+    after = logged[known.index(named[-1]) + 1:] if named and named[-1] in known else logged
+    unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
+    if unconfirmed is None:
+        covered_to = identity
+    else:
+        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else (named[-1] if named else None)
+    first = named[0] if named else logged[0]["id"] if logged else identity
     session = checkpoint_session(held)
     if sessions and session not in sessions:
         session = sessions[0]
-    line = "Checkpoint: checked %s; %slog %s..%s\n" % (
-        stamp, "session %s; " % session if session else "", first[0] if first else log_first, identity)
+    line = "Checkpoint: checked %s; %slog %s\n" % (
+        stamp, "session %s; " % session if session else "", "%s..%s" % (first, covered_to) if covered_to else "none")
     updated = list(lines)
     if index is not None:
         updated[index] = line

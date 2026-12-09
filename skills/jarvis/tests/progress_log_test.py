@@ -1144,30 +1144,52 @@ class ProgressLog(ProgressLogCommands):
                     self.assertEqual(rules, [] if passes else ["session-checkpoint"])
 
     def test_record_writes_keep_the_checkpoint(self):
-        # Both writers, the State change and the tracker next action, set the line under one write.
+        # A write that confirms its home in the call sets the line: a State change, or a
+        # next action read back on its item. A none record's home stays unread, so the
+        # range never reaches past it.
         earlier = "P-20261018T220000Z"
         record = "P-20261018T230501Z"
-        log = ("- Id and time: %s 2026-10-18T22:00:00Z\n  - Operation: earlier\n  - Observed result and source: seen\n"
-               "  - Decision: kept\n  - State change: none\n" % earlier)
+        set_change = "set State wake=mail hold"
+
+        def logged(change, result="seen"):
+            return ("- Id and time: %s 2026-10-18T22:00:00Z\n  - Operation: earlier\n"
+                    "  - Observed result and source: %s\n  - Decision: kept\n  - State change: %s\n"
+                    % (earlier, result, change))
+        state_set = logged("set State wake=mail wait")
+        unread = logged("none")
+        read_back = logged("none", "seen\n    Tracker next action: KEN-1 outcome=" + REQUEST + " ask=1")
         held = "Checkpoint: checked 2000-01-01; session control; log P-20000101T000000Z..P-20000101T000001Z\n"
         moved = "Checkpoint: checked %s; session control; log P-20000101T000000Z..%s\n" % (STAMP, record)
         added = "Checkpoint: checked %s; log %s..%s\n" % (STAMP, earlier, record)
+        hold = "- wake=mail: hold (record=%s)\n" % record
         rows = (
-            ("record keeps first id", "- wake=mail: wait\n" + held, False, "- wake=mail: wait\n" + moved),
-            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + held, True,
+            ("set keeps first id", "- wake=mail: wait\n" + held, state_set, "set", hold + moved),
+            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + held, state_set, "next",
              "- wake=mail: wait\n" + moved),
-            ("record adds missing line", "- wake=mail: wait\n", False, "- wake=mail: wait\n" + added),
-            ("next action adds missing line", "- KEN-1: retry\n- wake=mail: wait\n", True, "- wake=mail: wait\n" + added),
-            ("record refuses two lines", held + "- wake=mail: wait\n" + held, False, "checkpoint-ambiguous=State"),
-            ("next action refuses two lines", held + "- KEN-1: retry\n" + held, True, "checkpoint-ambiguous=State"),
+            ("set adds missing line", "- wake=mail: wait\n", state_set, "set", hold + added),
+            ("next action adds missing line", "- KEN-1: retry\n- wake=mail: wait\n", state_set, "next",
+             "- wake=mail: wait\n" + added),
+            ("read-back next action in range", "- wake=mail: wait\n", read_back, "set", hold + added),
+            ("none leaves line", "- wake=mail: wait\n" + held, state_set, "none", "- wake=mail: wait\n" + held),
+            ("none adds no line", "- wake=mail: wait\n", state_set, "none", "- wake=mail: wait\n"),
+            ("unread record stops range", "- wake=mail: wait\n" + held, unread, "set",
+             hold + "Checkpoint: checked %s; session control; log P-20000101T000000Z..P-20000101T000001Z\n" % STAMP),
+            ("unread first record covers none", "- wake=mail: wait\n", unread, "set",
+             hold + "Checkpoint: checked %s; log none\n" % STAMP),
+            ("set refuses two lines", held + "- wake=mail: wait\n" + held, state_set, "set", "checkpoint-ambiguous=State"),
+            ("next action refuses two lines", held + "- KEN-1: retry\n" + held, state_set, "next",
+             "checkpoint-ambiguous=State"),
         )
-        for name, state, tracked, expected in rows:
+        for name, state, log, write, expected in rows:
             with self.subTest(row=name):
                 before = ("# Handoff\n\n## State\n\n" + state + "\n## Sub-agents\n\nnone\n\n"
                           "## Instructions in force\n\nnone\n\n## Progress log\n\n" + log)
                 self.handoff.write_text(before)
                 self.action_world()
-                result = self.next_action() if tracked else self.log()
+                if write == "next":
+                    result = self.next_action()
+                else:
+                    result = self.log(dict(FIELDS, **{"--state-change": set_change if write == "set" else "none"}))
                 text = self.handoff.read_text()
                 if expected.startswith("checkpoint-"):
                     self.assertEqual(result.returncode, 2, result.stderr)
@@ -1214,16 +1236,11 @@ class ProgressLog(ProgressLogCommands):
                   "  - Observed result and source: sent, receipt id=1\n  - Decision: answer now\n"
                   "  - State change: none\n")
         unterminated = HANDOFF.replace("\n\n## Notes\n\nlast\n", "")
-        # A State with no Checkpoint line gets one covering the log from its first record.
-        covered = "work: KEN-1\nCheckpoint: checked %s; log P-20261018T220000Z..P-20261018T230501Z\n" % STAMP
         rows = (
             ("appends", HANDOFF, FIELDS,
-             HANDOFF.replace("none\n\n## Notes", "none\n" + record + "\n## Notes").replace("work: KEN-1\n", covered)),
-            ("unterminated", unterminated, FIELDS, unterminated.replace("work: KEN-1\n", covered) + "\n" + record),
-            ("empty section", "## State\n\n## Progress log", FIELDS,
-             "## State\n\nCheckpoint: checked %s; log P-20261018T230501Z..P-20261018T230501Z\n\n## Progress log\n\n%s"
-             % (STAMP, record)),
-            ("no State", "## Progress log", FIELDS, "section-missing=State"),
+             HANDOFF.replace("none\n\n## Notes", "none\n" + record + "\n## Notes")),
+            ("unterminated", unterminated, FIELDS, unterminated + "\n" + record),
+            ("empty section", "## Progress log", FIELDS, "## Progress log\n\n" + record),
             ("empty operation", HANDOFF, dict(FIELDS, **{"--operation": " "}), "field-empty=operation"),
             ("empty decision", HANDOFF, dict(FIELDS, **{"--decision": ""}), "field-empty=decision"),
             ("typed time", HANDOFF, dict(FIELDS, **{"--result": "23:04Z sent"}), "time-typed=observed-result-and-source"),
@@ -1535,9 +1552,7 @@ class ProgressLog(ProgressLogCommands):
                     self.assertEqual(row["Decision"], FIELDS["--decision"])
                     self.assertEqual(row["State change"], FIELDS["--state-change"])
                 before, after = HANDOFF.split("## Progress log", 1)[0], "## Notes\n\nlast\n"
-                kept = "".join(line for line in selected.read_text().splitlines(keepends=True)
-                               if not line.startswith("Checkpoint: "))
-                self.assertTrue(kept.startswith(before))
+                self.assertTrue(selected.read_text().startswith(before))
                 self.assertTrue(selected.read_text().endswith(after))
                 self.assertEqual(self.handoff.read_text(), HANDOFF)
         for text, mode, category in (

@@ -27,11 +27,14 @@ ID, ID: and a backticked ID name the same entry.
 A set replaces the whole matching entry with ID, NEXT ACTION and this record id;
 a remove deletes it, and a remove that matches no entry refuses.
 Session entries use durable session, wake or ask ids.
-Every record write also sets State's one Checkpoint line, adding it at the end
-of State when missing: the record's time, the covered log range ending at the
-record id with its first id kept, and `session ID` when the entry the record
-sets names a session the line does not. More than one Checkpoint line refuses
-checkpoint-ambiguous.
+A write whose home it confirms in the same call, a State set or remove or a
+--next-action line read back on its item, also sets State's one Checkpoint
+line, adding it at the end of State when missing: the record's time, the
+covered log range with its first id kept, and `session ID` when the entry
+the record sets names a session the line does not. The range ends at the
+record id, or before the first later record whose home its write left unread.
+More than one Checkpoint line refuses checkpoint-ambiguous. A
+--state-change none record reads no State and leaves the line as it is.
 Success prints `progress-log: recorded id=ID at=TIME`.
 
 --next-action writes the line of one requested outcome, ask N of request REF,
@@ -108,7 +111,7 @@ sys.path.insert(0, str(PACKAGE / "scripts/lib"))
 from progress import (DEFAULT_HANDOFF, FIELDS, INDEX, archive_dir, check_state, checkpoint_index,  # noqa: E402
                       checkpoint_session, format_record, change_state, enrich_index, expired_succession_copy,
                       handoff_path, ids, index_ends, index_line, named_entry, record_id, records, session_identities,
-                      set_checkpoint, state_entries, state_ids, state_key)
+                      set_checkpoint, state_entries, state_ids, state_key, TRACKER_NEXT)
 from sections import headings, section  # noqa: E402
 import watch  # noqa: E402
 
@@ -232,10 +235,13 @@ def append(handoff, values, *, home, action=None):
         lines = text.splitlines(keepends=True)
         identity = record_id(stamp, ids(text))
         retiring = None
+        # A none record's home, such as a memory note or a mailbox, is unread
+        # here, so it leaves the checkpoint for the succession reconcile.
+        covered = action is not None or values["State change"] != "none"
         if action is None:
             lines, _ = edit_state(lines, values["State change"], identity, load_families=state_families)
             # The entry this record set carries the record id; the checkpoint follows its session.
-            openings = [entry.splitlines()[0] for _, entry in in_state(state_entries, lines)]
+            openings = [entry.splitlines()[0] for _, entry in in_state(state_entries, lines)] if covered else []
             sessions = [session for opening in openings if opening.endswith("(record=%s)" % identity)
                         for session in session_identities(opening)]
         else:
@@ -255,13 +261,14 @@ def append(handoff, values, *, home, action=None):
                     raise Refusal("tracker-comment-not-next-action", action.retire_comment)
             key = (binding_source(action.source), action.ask)
             write_outcome(home, item, key, outcome_box(key, action.next_action, action.delivered))
-            values["Observed result and source"] += "\nTracker next action: %s outcome=%s ask=%s" % (item, *key)
+            values["Observed result and source"] += "\n%s%s outcome=%s ask=%s" % (TRACKER_NEXT, item, *key)
             if retiring is not None:
                 values["Observed result and source"] += "\nRetiring comment=%s %s" % (retiring["id"], retiring["body"].strip())
         start, end = progress_section(lines, "Progress log")
-        logged = records("".join(lines[start:end]))
-        lines = in_state(set_checkpoint, lines, identity, stamp, logged[0]["id"] if logged else identity, sessions)
-        start, end = progress_section(lines, "Progress log")
+        if covered:
+            logged = records("".join(lines[start:end]))
+            lines = in_state(set_checkpoint, lines, identity, stamp, logged, sessions)
+            start, end = progress_section(lines, "Progress log")
         last = next((index for index in range(end - 1, start, -1) if lines[index].strip()), start)
         prefix = "".join(lines[:last + 1])
         # An unterminated last line gets its newline before the record.
