@@ -1628,14 +1628,49 @@ fn close_out_owns_boxes(
     else {
         return Ok(false);
     };
-    let proof = hosted::CloseOutProof::Named(&delivery);
-    match if hosted::host_of(lane) == "local" {
+    close_out_stands(
+        project,
+        state_dir,
+        lane,
+        hosted::CloseOutProof::Named(&delivery),
+        held.is_some(),
+    )
+}
+
+/// Whether the lane's close-out for `proof` still stands, so its boxes
+/// stay the lane's to tick.
+fn close_out_stands(
+    project: &Path,
+    state_dir: &Path,
+    lane: &Lane,
+    proof: hosted::CloseOutProof<'_>,
+    full_close_held: bool,
+) -> std::result::Result<bool, String> {
+    let host = hosted::host_of(lane);
+    let scripts = super::overseer::scripts_dir(project);
+    let left = if host == "local" {
         hosted::left_locally_for(project, state_dir, lane, proof)
     } else {
-        hosted::record_left_for(&super::overseer::scripts_dir(project), lane, proof)
-    } {
+        hosted::record_left_for(&scripts, lane, proof)
+    };
+    match left {
         hosted::Answer::Live(()) => Ok(true),
         hosted::Answer::Gone => Ok(false),
+        // A held full close can tear the sandbox down before the merge
+        // lands, and a provider then refuses the read itself (Daytona's
+        // `item-unknown`). The provider's `list`, the protocol's presence
+        // read, judges whether the sandbox, and the close-out with it, is gone.
+        hosted::Answer::Unreadable { cause } if full_close_held && host != "local" => {
+            match (hosted::Unread::Failed { cause })
+                .listed(|| hosted::lists_item(&scripts, host, &lane.item))
+            {
+                hosted::Unread::Gone { .. } => Ok(false),
+                hosted::Unread::Failed { cause } | hosted::Unread::Stopped { cause, .. } => {
+                    Err(cause)
+                }
+                busy @ hosted::Unread::Busy { .. } => Err(busy.to_string()),
+            }
+        }
         hosted::Answer::Unreadable { cause } => Err(cause),
     }
 }
@@ -1737,11 +1772,14 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                     tick.wall,
                 ) {
                     Ok(true) => continue,
+                    // The unread close-out holds this item's row alone: the
+                    // pass judges the other items and the next pass reads again.
                     Err(cause) => {
-                        let id = &item.id;
-                        produced.failed.get_or_insert_default().push_str(&format!(
-                            "verifying-close-out-unread issue={id} cause={cause}\n"
-                        ));
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "verifying-close-out-unread issue={} cause={cause}",
+                            item.id
+                        );
                         continue;
                     }
                     Ok(false) => {}
@@ -1940,6 +1978,10 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
 pub fn row_kinds() -> [&'static str; 2] {
     [DEADLINE_ROW, SUPERSESSION_ROW]
 }
+
+#[cfg(test)]
+#[path = "../../../tests/rust/watch_verifying_close_out.rs"]
+mod close_out_tests;
 
 #[cfg(test)]
 mod tests {
