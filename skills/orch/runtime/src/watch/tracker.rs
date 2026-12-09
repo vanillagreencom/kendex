@@ -894,6 +894,11 @@ impl<'a> CloseRead<'a> {
         Ok(&self.primary_node()?.identifier)
     }
 
+    /// The primary item reads canceled or Duplicate ([`dropped`]).
+    pub(crate) fn primary_dropped(&self) -> Result<bool> {
+        Ok(dropped(&self.primary_node()?.state.kind))
+    }
+
     /// Box repair is the only step here that can change the primary item's
     /// state. Re-read that state by the key resolved before repair.
     pub(crate) fn settle(&self, settings: &Settings, refresh_primary: bool) -> Result<()> {

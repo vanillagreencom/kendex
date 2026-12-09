@@ -8874,10 +8874,11 @@ impl Fleet {
         std::fs::create_dir_all(&bin).unwrap();
         std::os::unix::fs::symlink(fixtures().join("linear-api/curl"), bin.join("curl")).unwrap();
         std::os::unix::fs::symlink(fixtures().join("gh/gh"), bin.join("gh")).unwrap();
-        let kind = if state == "Done" {
-            "completed"
-        } else {
-            "started"
+        let kind = match state {
+            "Done" => "completed",
+            "Canceled" => "canceled",
+            "Duplicate" => "duplicate",
+            _ => "started",
         };
         std::fs::write(
             bin.join("linear-api.json"),
@@ -9531,14 +9532,16 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
 }
 
 /// A merged item its lane left with branch-provable boxes open, in
-/// Verifying or Done, its sandbox gone or its harness exited, has the boxes
-/// the merged pull request's `## Done-when evidence` section proves ticked
-/// by the close, `close-lane` or a direct `close-owned-resources`, through
-/// the linear package's own `issues complete`, each
-/// Evidence line citing the merge and the close's cause, and the state the
-/// command sets. Missing proof on the recorded cycle refuses the close
-/// before any tracker write. A retry keeps the admitted checklist mode.
-/// Its boxes disposal records the evidence gap on confirmation.
+/// Verifying or Done, its sandbox gone, its harness exited or its lane
+/// parked on the pull request that merged, has the boxes the merged pull
+/// request's `## Done-when evidence` section proves ticked by the close,
+/// `close-lane` or a direct `close-owned-resources`, through the linear
+/// package's own `issues complete`, each Evidence line citing the merge and
+/// the close's cause, and the state the command sets. Missing proof refuses
+/// the close before any tracker write. A retry keeps the admitted checklist
+/// mode. Its boxes disposal records the evidence gap on confirmation. A
+/// canceled or Duplicate item gets no completion, whatever ground the close
+/// took.
 #[test]
 fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not() {
     const NO_EVIDENCE: &str = "## Summary\n- work\n";
@@ -9557,6 +9560,10 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         absent: bool,
         /// The provider reads the lane's harness exited.
         exited: bool,
+        /// The lane is parked on its own pull request, which merged, and
+        /// its record holds no cycle: the merge is proved by the close's
+        /// own GitHub read.
+        parked: bool,
         op: &'static str,
     }
     let cases = [
@@ -9570,6 +9577,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: false,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9582,6 +9590,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: true,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9594,6 +9603,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: false,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9606,6 +9616,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: Some(("with evidence: 1", "without evidence: 2")),
             absent: false,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9618,6 +9629,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: Some(("with evidence: none", "without evidence: 1,2")),
             absent: false,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9630,6 +9642,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: false,
             exited: false,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9642,6 +9655,7 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: false,
             exited: true,
+            parked: false,
             op: "close-lane",
         },
         Case {
@@ -9654,6 +9668,85 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             comment: None,
             absent: false,
             exited: true,
+            parked: false,
+            op: "close-owned-resources",
+        },
+        Case {
+            name: "Verifying, parked on its merged pull request, through close-lane",
+            state: "Verifying",
+            ticked: false,
+            body: proved,
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
+            after: "Done",
+            comment: None,
+            absent: false,
+            exited: false,
+            parked: true,
+            op: "close-lane",
+        },
+        Case {
+            name: "Verifying, parked on its merged pull request, through close-owned-resources",
+            state: "Verifying",
+            ticked: false,
+            body: proved,
+            note: Some("boxes-ticked by=close cause=lane-ended boxes=1,2"),
+            after: "Done",
+            comment: None,
+            absent: false,
+            exited: false,
+            parked: true,
+            op: "close-owned-resources",
+        },
+        Case {
+            name: "one box without evidence, through close-owned-resources",
+            state: "Verifying",
+            ticked: false,
+            body: one,
+            note: Some("boxes-unticked cause=evidence-partial boxes=2"),
+            after: "Verifying",
+            comment: Some(("with evidence: 1", "without evidence: 2")),
+            absent: false,
+            exited: true,
+            parked: false,
+            op: "close-owned-resources",
+        },
+        Case {
+            name: "Canceled, through close-lane",
+            state: "Canceled",
+            ticked: false,
+            body: proved,
+            note: None,
+            after: "Canceled",
+            comment: None,
+            absent: false,
+            exited: true,
+            parked: false,
+            op: "close-lane",
+        },
+        Case {
+            name: "Canceled, through a bare close-owned-resources",
+            state: "Canceled",
+            ticked: false,
+            body: proved,
+            note: None,
+            after: "Canceled",
+            comment: None,
+            absent: false,
+            exited: true,
+            parked: false,
+            op: "close-owned-resources",
+        },
+        Case {
+            name: "Duplicate, through a bare close-owned-resources",
+            state: "Duplicate",
+            ticked: false,
+            body: proved,
+            note: None,
+            after: "Duplicate",
+            comment: None,
+            absent: false,
+            exited: true,
+            parked: false,
             op: "close-owned-resources",
         },
     ];
@@ -9668,6 +9761,14 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
         }
         if case.exited {
             fleet.answer("HARNESS_STATE", "exited");
+        }
+        if case.parked {
+            let mut lane = fleet.lane("KEN-1");
+            lane.as_object_mut().unwrap().remove("cycle");
+            lane["status"] = json!("parked");
+            lane["parked"] = json!({"pr": 7, "repo": "o/r", "head": "abc",
+                "at": "2026-01-29T16:00:00Z"});
+            fleet.write_lanes(vec![lane]);
         }
         let before = fleet.issue()["description"].clone();
         let mut request = json!({"op": case.op, "item": "KEN-1"});
@@ -9704,16 +9805,23 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
                 assert_eq!(retry["refusal"]["key"], "boxes-unsettled", "{retry}");
                 assert!(fleet.sent("issueUpdate").is_empty());
             }
-            request["landing"] = json!({"disposed": {"by": "overseer", "id": "1769700000-9-31",
-                "reason": "the lane wrote no evidence", "of": "boxes"}});
+            let disposed = json!({"by": "overseer", "id": "1769700000-9-31",
+                "reason": "the lane wrote no evidence", "of": "boxes"});
+            // A direct request names its disposal at its top level.
+            if case.op == "close-owned-resources" {
+                request["disposed"] = disposed;
+            } else {
+                request["landing"] = json!({ "disposed": disposed });
+            }
         }
         let answer = fleet.close(request);
         let result = &answer["result"];
         assert_eq!(answer["ok"], true, "{name}: {answer}");
+        // A direct close with no landing notes answers none.
         let notes: Vec<&str> = result["notes"]
             .as_array()
-            .unwrap()
-            .iter()
+            .into_iter()
+            .flatten()
             .filter_map(Value::as_str)
             .filter(|n| n.starts_with("boxes-"))
             .collect();
@@ -9977,6 +10085,34 @@ fn a_merged_items_proved_boxes_are_ticked_by_the_close_where_its_lane_could_not(
             .unwrap();
         assert_eq!(closed["box_gap"].is_null(), operator_settled, "{closed}");
     }
+}
+
+/// A direct `close-owned-resources` request with no stated ground over a
+/// local lane whose harness still runs refuses `lane-live` before it writes
+/// to the tracker, though a relaunch kept the phase's merge, every box
+/// proved, on the record: the item keeps its description and gets no
+/// comment.
+#[test]
+fn a_direct_close_of_a_live_lane_refuses_before_any_tracker_write() {
+    let fleet = Fleet::boxes_world(
+        "Verifying",
+        &done_when(false),
+        "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
+    );
+    let harness = Owned::sleep();
+    let mut lane = record("KEN-1", "running", Some(&harness), fleet.state_dir());
+    lane["tracker"] = json!("linear");
+    lane["repo"] = json!("o/r");
+    lane.as_object_mut().unwrap().remove("pending_pr");
+    lane["cycle"] = json!({"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}});
+    fleet.write_lanes(vec![lane]);
+    let before = fleet.issue()["description"].clone();
+    let answer = fleet.close(json!({"op": "close-owned-resources", "item": "KEN-1"}));
+    assert_eq!(answer["refusal"]["key"], "lane-live", "{answer}");
+    assert_eq!(fleet.issue()["description"], before);
+    assert!(fleet.sent("issueUpdate").is_empty());
+    assert!(fleet.sent("commentCreate").is_empty());
+    assert_eq!(fleet.lane("KEN-1")["status"], "running");
 }
 
 #[test]
