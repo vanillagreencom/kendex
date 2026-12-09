@@ -471,10 +471,12 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # Absolute session handoff mark in whole tokens.
 # ORCH_HANDOFF_CONTEXT_TOKENS = "650000"
 # Attached agent result reserve before the earlier context mark, in
-# nonnegative whole tokens. Which launches it holds back:
+# nonnegative whole tokens, applied as written. Unset, it is a sixth of the
+# reading's window mark, at most 150000, and 150000 where a reading names
+# no window. Which launches it holds back:
 # references/oversee-events.md § Hand off a lane before it runs out and
 # workflows/review-pr.md § 2.
-# ORCH_HANDOFF_AGENT_RESERVE_TOKENS = "150000"
+# ORCH_HANDOFF_AGENT_RESERVE_TOKENS = ""
 
 # The recording policy: the most bytes one fleet log row's text may carry,
 # the fleet log rows a successor overseer reads at takeover, the days past a

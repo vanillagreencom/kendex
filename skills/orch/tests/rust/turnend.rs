@@ -2723,19 +2723,21 @@ fn an_attached_launch_keeps_the_reserve_only_while_an_agent_may_be_out() {
         .chain(claude_notification("a1", "completed"))
         .collect();
     let none: Vec<Value> = Vec::new();
+    // The window 200000: 180000 plain, 150000 less the sixth kept unset.
     let rows: &[(u64, &[Value], Env, i32, &str)] = &[
         (20_000, &launched, &[off], 0, ""),
-        (30_000, &none, &[off], 0, ""),
+        (149_999, &launched, &[off], 0, ""),
+        (150_000, &none, &[off], 0, ""),
         (
-            30_000,
+            150_000,
             &launched,
             &[off],
             2,
-            "lane-mail-check: agent-reserve=Agent tokens=30000 reserve=150000",
+            "lane-mail-check: agent-reserve=Agent tokens=150000 reserve=30000",
         ),
-        (30_000, &ended, &[off], 0, ""),
+        (150_000, &ended, &[off], 0, ""),
         (
-            30_000,
+            150_000,
             &launched,
             &[off, ("ORCH_HANDOFF_AGENT_RESERVE_TOKENS", "0")],
             0,
@@ -2983,15 +2985,15 @@ fn a_helper_from_another_session_keeps_the_reserve_unobserved() {
     for (launched_in, first) in [
         (
             "s1",
-            "lane-mail-check: agent-reserve=Agent tokens=30000 reserve=150000",
+            "lane-mail-check: agent-reserve=Agent tokens=160000 reserve=30000",
         ),
         (
             "s0",
-            "lane-mail-check: agent-unobserved=Agent tokens=30000 reserve=150000",
+            "lane-mail-check: agent-unobserved=Agent tokens=160000 reserve=30000",
         ),
     ] {
         let mut lines = claude_launch("a1", Some(launched_in));
-        lines.push(claude_usage("claude-haiku-4-5", 30_000));
+        lines.push(claude_usage("claude-haiku-4-5", 160_000));
         let transcript = world.transcript("t.jsonl", &lines);
         let payload =
             json!({"session_id": "s1", "transcript_path": transcript, "tool_name": "Agent"})
@@ -3545,8 +3547,9 @@ fn a_copilot_lanes_extension_reading_comes_first_and_its_compaction_flag_holds()
 }
 
 /// A Copilot lead's attached launch: refused on the gap where no reading
-/// stands, and past the mark less the reserve refused unobserved, since no
-/// record of Copilot's names an attached agent's return.
+/// stands, passed below the mark less the reserve its window scales, and
+/// past that mark refused unobserved, since no record of Copilot's names an
+/// attached agent's return.
 #[test]
 fn a_copilot_attached_launch_is_refused_on_a_gap_and_unobserved_past_the_reserve() {
     let world = World::launched();
@@ -3573,10 +3576,13 @@ fn a_copilot_attached_launch_is_refused_on_a_gap_and_unobserved_past_the_reserve
     );
     world.status_line(30_000, 200_000, None, None);
     let out = launch();
+    assert_eq!((out.code, out.first()), (0, ""), "{}", out.stderr);
+    world.status_line(130_000, 200_000, None, None);
+    let out = launch();
     assert_eq!(out.code, 2, "{}", out.stderr);
     assert_eq!(
         out.first(),
-        "lane-mail-check: agent-unobserved=task tokens=30000 reserve=150000"
+        "lane-mail-check: agent-unobserved=task tokens=130000 reserve=24000"
     );
     assert!(
         out.stderr.contains("agent-roster=unread harness=copilot"),
@@ -3807,11 +3813,11 @@ fn the_admission_judges_the_session_its_own_tool_call_bound() {
     let transcript = world.root.join("t.jsonl");
     world.tool_call("claude", Some(&transcript), &env);
     // `(tokens, launch, setting, verdict or first keyed line)`, the window
-    // 200000 and the mark 90 percent: 180000 plain, 30000 less the reserve.
+    // 200000 and the mark 90 percent: 180000 plain, 150000 less the reserve.
     let reserve = |value| ("ORCH_HANDOFF_AGENT_RESERVE_TOKENS", value);
     let rows: &[(u64, &str, Setting, i32, &str)] = &[
         (20_000, "--attached-launch", None, 0, "room"),
-        (30_000, "--attached-launch", None, 0, "due"),
+        (150_000, "--attached-launch", None, 0, "due"),
         (30_000, "--checkpoint", None, 0, "room"),
         (180_000, "--checkpoint", None, 0, "room"),
         (180_001, "--checkpoint", None, 0, "due"),
@@ -4451,14 +4457,33 @@ fn the_admission_names_codex_alternate_review_and_copilot_compaction() {
     env.push(("ORCH_COMPACTION_OVERRIDES", overrides.as_str()));
     let transcript = world.root.join("r.jsonl");
     world.tool_call("codex", Some(&transcript), &env);
-    // The token cap is 650000; the reserve 150000 leaves 500000 below it.
-    let rows: &[(u64, &str, &str)] = &[
-        (499_999, "--attached-launch", "room"),
-        (510_000, "--attached-launch", "alternate-review"),
-        (510_000, "--checkpoint", "room"),
-        (650_000, "--attached-launch", "due"),
+    // The token cap is 650000; the reserve 150000 a 1000000-token window
+    // keeps unset leaves 500000 below it and 750000 below the window mark,
+    // and a reserve set to 200000 is kept as written.
+    let set = ("ORCH_HANDOFF_AGENT_RESERVE_TOKENS", "200000");
+    let rows: &[(u64, &str, Setting, &str, u64)] = &[
+        (499_999, "--attached-launch", None, "room", 150_000),
+        (
+            510_000,
+            "--attached-launch",
+            None,
+            "alternate-review",
+            150_000,
+        ),
+        (510_000, "--checkpoint", None, "room", 0),
+        (650_000, "--attached-launch", None, "due", 150_000),
+        (449_999, "--attached-launch", Some(set), "room", 200_000),
+        (
+            450_000,
+            "--attached-launch",
+            Some(set),
+            "alternate-review",
+            200_000,
+        ),
     ];
-    for (tokens, launch, want) in rows {
+    for (tokens, launch, setting, want, reserve) in rows {
+        let mut env = env.clone();
+        env.extend(setting.iter().copied());
         world.transcript(
             "r.jsonl",
             &[
@@ -4468,15 +4493,20 @@ fn the_admission_names_codex_alternate_review_and_copilot_compaction() {
             ],
         );
         let out = world.admission(launch, &env);
+        let row = format!("{tokens} {launch} {setting:?}");
         assert_eq!(
             admitted(&out),
             (0, (*want).to_owned()),
-            "{tokens} {launch}: {}",
+            "{row}: {}",
             out.stderr
         );
+        let decision = &out.json()["decision"];
+        assert_eq!(decision["reserve_tokens"], json!(reserve), "{row}");
+        if *reserve > 0 {
+            assert_eq!(decision["reserve_applied"], json!(true), "{row}");
+            assert_eq!(decision["window_mark"], json!(900_000 - reserve), "{row}");
+        }
         if *want == "alternate-review" {
-            let decision = &out.json()["decision"];
-            assert_eq!(decision["reserve_applied"], json!(true));
             assert_eq!(out.json()["source"]["harness"], json!("codex"));
         }
     }
@@ -4491,6 +4521,28 @@ fn the_admission_names_codex_alternate_review_and_copilot_compaction() {
         "pane_key": format!("{SERVER_PID} %3"), "gap": null, "at": "2026-11-11T00:00:00Z"}));
     let out = copilot.admission("--attached-launch", &env);
     assert_eq!(admitted(&out), (0, "room".to_owned()), "{}", out.stderr);
+    // A 160000-token limit's capacity of 128000: its plain mark of 115200
+    // less the sixth it keeps unset leaves room early, and past the plain
+    // mark the launch is due.
+    for (tokens, want) in [(20_000, "room"), (96_000, "due"), (115_201, "due")] {
+        copilot.plant_record(
+            json!({"harness": "copilot", "model": null, "tokens": tokens,
+            "window": 128_000, "capacity_source": EXTENSION, "session_id": "s1",
+            "pane_key": format!("{SERVER_PID} %3"), "gap": null, "at": "2026-11-11T00:00:00Z"}),
+        );
+        let out = copilot.admission("--attached-launch", &env);
+        assert_eq!(
+            admitted(&out),
+            (0, want.to_owned()),
+            "{tokens}: {}",
+            out.stderr
+        );
+        assert_eq!(
+            out.json()["decision"]["reserve_tokens"],
+            json!(19_200),
+            "{tokens}"
+        );
+    }
     fs::write(
         copilot.mail_root().join(ITEM).join("compaction.json"),
         json!({"harness": "copilot", "trigger": "auto", "session_id": "s1"}).to_string(),

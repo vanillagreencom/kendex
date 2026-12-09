@@ -421,16 +421,24 @@ fn handoff_marks(
     pct: u32,
     reserve: Option<u64>,
 ) -> (u64, Option<i128>) {
+    let plain = plain_window_mark(window, pct);
     let pct = u64::from(pct.min(CONTEXT_PCT_CEILING));
     let window = window.filter(|w| *w > 0);
     match reserve {
-        None => (cap, window.map(|w| i128::from(w * pct / 100))),
+        None => (cap, plain.map(i128::from)),
         Some(reserve) if reserve >= cap => (0, None),
         Some(reserve) => (
             cap - reserve,
             window.map(|w| i128::from((w * pct).div_ceil(100)) - i128::from(reserve)),
         ),
     }
+}
+
+/// A reading's window mark with no reserve: `pct` percent of the window,
+/// rounded down, `pct` held to [`CONTEXT_PCT_CEILING`].
+pub(crate) fn plain_window_mark(window: Option<u64>, pct: u32) -> Option<u64> {
+    let pct = u64::from(pct.min(CONTEXT_PCT_CEILING));
+    window.filter(|w| *w > 0).map(|w| w * pct / 100)
 }
 
 /// The reading as the handoff record carries it, the marks it was judged
