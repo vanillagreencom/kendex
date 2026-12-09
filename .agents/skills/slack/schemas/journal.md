@@ -327,8 +327,8 @@ One thread read was refused.
     - For a record an older relay wrote without the connection fields, `unknown` since its `last_poll`, its state read from freshness and `last_poll_ok` alone.
 - `last_delivered_ts`, `open_asks`, `oldest_unknown`, `refused`, `calls_last_minute`.
 - `held-by=jarvis` while a hold stands.
-- `cause=app-not-in-channel` before `fix=` when the record's `app_in_channel` is `false`.
-- `fix=` when the state is not `ok`: `last_error` for a refused poll, else inviting the relay's app for `cause=app-not-in-channel`, else `connection_error` for `failing`, a restart for `stale`, the start command for `never`.
+- `cause=app-not-in-channel` before `fix=` when a fresh record's `app_in_channel` is `false`, whether or not its poll was refused.
+- `fix=` when the state is not `ok`: inviting the relay's app for `cause=app-not-in-channel`, followed by a refused poll's `last_error`; else `last_error` for a refused poll, else `connection_error` for `failing`, a restart for `stale`, the start command for `never`.
 
 A `never` line carries `fix=` alone, with no other field.
 

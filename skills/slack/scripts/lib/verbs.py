@@ -445,13 +445,16 @@ def status(roots: List[Path], now: float) -> int:
             link_error = ""
         if not fresh:
             state, fix = "stale", " fix=restart the relay and read its last lines"
+        elif record.get("app_in_channel") is False:
+            # No owner message in the channel reaches an app that is not in
+            # it, whether its polls succeed or Slack refuses its reads and
+            # posts there for the same reason; the invite is the fix either
+            # way, and a refused poll's own error follows it. A record without
+            # the field is an older relay's, read as before.
+            refusal = "" if record["last_poll_ok"] else f"; last poll: {record.get('last_error') or 'read the relay log'}"
+            state, fix = "failing", f" cause=app-not-in-channel fix=invite the relay's Slack app to the channel{refusal}"
         elif not record["last_poll_ok"]:
             state, fix = "failing", f" fix={record.get('last_error') or 'read the relay log'}"
-        elif record.get("app_in_channel") is False:
-            # Every poll succeeds, yet no owner message in the channel reaches
-            # an app that is not in it. A record without the field is an older
-            # relay's, read as before.
-            state, fix = "failing", " cause=app-not-in-channel fix=invite the relay's Slack app to the channel"
         elif link_error:
             state, fix = "failing", f" fix={link_error}"
         else:
