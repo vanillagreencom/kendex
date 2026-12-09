@@ -39,7 +39,14 @@
 //! to read room and for any standing halt to lift, then is typed past its usage banner (`deliver
 //! --account-room`). The overseer's wall is asked as
 //! `usage-limit|<key>|<reset>|wall:<epoch>` once the controller duty reads
-//! its account with room, and is typed past its banner the same way.
+//! its account with room, and is typed past its banner the same way. A
+//! Herdr controller's row ends in `|room:<json>`, the generation, native
+//! session and account that reading read room on ([`Room`]); only a target
+//! that still holds all three carries that account, so a row bound to
+//! another is typed nothing, and every delivery to that target, mail and
+//! follow included, is typed past the banner under it. A standing resume
+//! mark is confirmed from the session file before its screen is read, so
+//! a retained banner or the resumed turn's work never hides the turn.
 //!
 //! Hosted: a running lane whose host's line reads `launch=ssh`,
 //! `pane=local`, `status=verb` runs its harness on that host under the ssh
@@ -125,6 +132,37 @@ const RESUME_READ_ROW: &str = "resume-read-unavailable";
 /// The resume row's cause for a session at a usage wall: typed past the
 /// banner once its account reads room.
 pub const WALL_CAUSE: &str = "usage-limit";
+/// The separator of a Herdr wall resume's room binding, last in its row.
+const ROOM_FIELD: &str = "|room:";
+
+/// The binding a Herdr controller's wall resume carries: the controller
+/// generation, native session and account its own-account reading read
+/// room on. A delivery under it refuses once the record names another.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Room {
+    pub generation: u64,
+    pub session: String,
+    pub account: String,
+}
+
+/// The overseer's wall resume row under the terminal `key`
+/// (`usage-limit|<key>|<reset>|wall:<walled_at>`), with `room` appended
+/// for a Herdr controller.
+pub fn wall_resume_row(key: &str, reset: &str, walled_at: &str, room: Option<&Room>) -> String {
+    let row = format!("{WALL_CAUSE}|{key}|{reset}|wall:{walled_at}");
+    match room.and_then(|room| serde_json::to_string(room).ok()) {
+        Some(room) => format!("{row}{ROOM_FIELD}{room}"),
+        None => row,
+    }
+}
+
+/// The room a wall resume row binds; none for a row without one. The key
+/// before it is a terminal name, which never holds the separator, so the
+/// first separator opens the binding whatever its account holds.
+pub fn wall_room(row: &str) -> Option<Room> {
+    let (_, room) = row.split_once(ROOM_FIELD)?;
+    serde_json::from_str(room).ok()
+}
 
 pub(super) fn restack_key(item: &str) -> String {
     format!("{RESTACK_CAUSE}:{item}")
@@ -424,6 +462,10 @@ struct Target {
     route: Route,
     prompt_rows: Option<std::result::Result<Capabilities, String>>,
     rows_root: RowsRoot,
+    /// A Herdr controller's account its standing wall resume read room
+    /// on, bound to this target's generation and session: every delivery
+    /// carries it (`deliver --controller-room-account`).
+    room_account: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -821,6 +863,7 @@ fn running_target(lane: &Lane, key: WakeTarget, socket: &LaneReach) -> Option<Ta
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        room_account: None,
     })
 }
 
@@ -867,6 +910,7 @@ fn overseer_target(
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        room_account: None,
     })
 }
 
@@ -1092,6 +1136,7 @@ const TARGET_REFUSALS: &[&str] = &[
     "hc-address-mismatch",
     "hc-core-mismatch",
     "hc-program-mismatch",
+    "hc-room-account-moved",
 ];
 
 /// Register the wake duty on `runner` for the fleet state at `fleet`, as
@@ -1131,7 +1176,7 @@ impl Wake {
             .rows
             .iter()
             .any(|r| r.kind == UNREAD_KIND && r.identity == OVERSEER_TARGET);
-        if let Err(cause) = self.follow(tick.wall, mail_owed, &mut produced) {
+        if let Err(cause) = self.follow(tick, mail_owed, &mut produced) {
             produced.failed = Some(cause.to_string());
         }
         Ok(produced)
@@ -1169,7 +1214,15 @@ impl Wake {
         })
     }
 
-    fn controller_target(&self, fleet: &FleetState) -> Result<Option<Target>> {
+    /// The overseer as a target. A Herdr controller's carries the room of
+    /// the standing wall resume (`baseline`) only where that row names this
+    /// terminal, its generation and native session, and the account the
+    /// record names now: a room read on another binding is no room here.
+    fn controller_target(
+        &self,
+        fleet: &FleetState,
+        baseline: &super::Baseline,
+    ) -> Result<Option<Target>> {
         let Some(overseer) = fleet.overseer.as_ref().filter(|overseer| {
             overseer.extra.get("off").is_none_or(Value::is_null)
                 && !fleet
@@ -1181,7 +1234,25 @@ impl Wake {
         };
         let herdr = overseer.herdr()?;
         let socket = herdr.is_none().then(|| self.socket(fleet)).transpose()?;
-        Ok(overseer_target(overseer, herdr, socket))
+        let Some(mut target) = overseer_target(overseer, herdr, socket) else {
+            return Ok(None);
+        };
+        if let WakeTarget::Herdr { herdr } = &target.key {
+            let account = overseer.extra.get("account").and_then(Value::as_str);
+            target.room_account = baseline
+                .get(RESUME_KIND, OVERSEER_TARGET)
+                .filter(|row| {
+                    resume_cause(row, &herdr.binding.terminal.local_name()) == Some(WALL_CAUSE)
+                })
+                .and_then(wall_room)
+                .filter(|room| {
+                    room.generation == herdr.generation
+                        && room.session == herdr.lookup.session_id
+                        && Some(room.account.as_str()) == account
+                })
+                .map(|room| room.account);
+        }
+        Ok(Some(target))
     }
 
     fn unread_and_resumes(&self, tick: &Tick) -> Result<Produced> {
@@ -1367,15 +1438,24 @@ impl Wake {
                 continue;
             }
             if name == OVERSEER_TARGET {
-                let Some(target) = self.controller_target(&fleet)? else {
+                let Some(target) = self.controller_target(&fleet, tick.baseline)? else {
                     continue;
                 };
-                // The current wall producer names a tmux pane on its server.
-                let WakeTarget::Tmux { pane, server, .. } = &target.key else {
-                    continue;
+                let session = match &target.key {
+                    WakeTarget::Tmux { pane, server, .. } => format!("{server} {pane}"),
+                    WakeTarget::Herdr { herdr } => herdr.binding.terminal.local_name(),
+                    WakeTarget::Provider { .. } => continue,
                 };
-                let session = format!("{server} {pane}");
                 if resume_cause(&row, &session).is_none() {
+                    continue;
+                }
+                // A Herdr wall's room is the row's binding alone: a row
+                // bound to another account, generation or session types
+                // nothing, and the controller duty clears it.
+                if resume.wall
+                    && matches!(target.key, WakeTarget::Herdr { .. })
+                    && target.room_account.is_none()
+                {
                     continue;
                 }
                 if let Some(mark) = record
@@ -1530,7 +1610,7 @@ impl Wake {
                 continue;
             }
             let target = if name == OVERSEER_TARGET {
-                self.controller_target(&fleet)?
+                self.controller_target(&fleet, tick.baseline)?
             } else {
                 let Some(lane) = fleet.lanes.iter().find(|l| l.item == name) else {
                     continue;
@@ -1764,16 +1844,21 @@ impl Wake {
             None | Some(WakeOutcome::Unconfirmed { .. }) => {}
         }
         // The paste may have gone in: the file alone says whether the turn
-        // arrived, and nothing is typed again for this mark.
+        // arrived, and nothing is typed again for this mark. The screen is
+        // read only past a confirmation that matched nothing: a retained
+        // banner or the resumed turn's own work never hides the turn.
         let confirmation = if matches!(target.route, Route::Pane) {
             if let Some(cause) = target.unreached() {
                 unreached(produced, &name, cause);
                 return Ok(());
             }
-            match self.read(target, false)? {
-                Read::Idle { .. } => self.confirm(target, &mark)?,
-                Read::Limit { harness, cause } => Confirmation::Limit { harness, cause },
-                Read::Refused => Confirmation::Refused,
+            match self.confirm(target, &mark)? {
+                matched @ Confirmation::Matched { .. } => matched,
+                unmatched => match self.read(target, false)? {
+                    Read::Idle { .. } => unmatched,
+                    Read::Limit { harness, cause } => Confirmation::Limit { harness, cause },
+                    Read::Refused => Confirmation::Refused,
+                },
             }
         } else {
             if mark.outcome.is_some() && !hosted_open(&mark) {
@@ -1885,7 +1970,8 @@ impl Wake {
     /// through the claim's one judge, its start recorded where one runs,
     /// else the follow line typed where a line stands at or past the start
     /// and no guard holds. `mail_owed` is an overseer unread row standing.
-    fn follow(&self, now: u64, mail_owed: bool, produced: &mut Produced) -> Result<()> {
+    fn follow(&self, tick: &Tick, mail_owed: bool, produced: &mut Produced) -> Result<()> {
+        let now = tick.wall;
         let paths = claim::Paths::of(&self.fleet)?;
         let Some(held) = claim::read(&paths)? else {
             return Ok(());
@@ -1960,7 +2046,7 @@ impl Wake {
         if handoff["standing"].as_str() != Some("none") {
             return Ok(());
         }
-        let Some(target) = self.controller_target(&fleet)? else {
+        let Some(target) = self.controller_target(&fleet, tick.baseline)? else {
             return Ok(());
         };
         let target = Target {
@@ -2550,7 +2636,7 @@ impl Wake {
                         key: "wake-lookup-encode",
                         cause: error.to_string(),
                     })?;
-                return Ok(vec![
+                let mut args = vec![
                     "deliver".to_owned(),
                     "--controller-record".to_owned(),
                     self.fleet.display().to_string(),
@@ -2562,7 +2648,11 @@ impl Wake {
                     encoded_lookup,
                     "--session-id".to_owned(),
                     lookup.session_id.clone(),
-                ]);
+                ];
+                if let Some(account) = &target.room_account {
+                    args.extend(["--controller-room-account".to_owned(), account.clone()]);
+                }
+                return Ok(args);
             }
             WakeTarget::Tmux {
                 pane,
