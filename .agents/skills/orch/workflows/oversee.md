@@ -230,6 +230,11 @@ Before the first launch, set the fleet's merge autonomy.
 printf 'ORCH_MERGE_AUTONOMY=ask\n' >> "$(.agents/skills/orch/scripts/orch-env KENDEX_ENV_FILE .env.local)"
 ```
 
+Launch nothing while the watch log holds an unhandled `owner-note` or `peer-note` line written before the launch ([oversee-events.md § `owner-note`](../references/oversee-events.md#owner-note), [§ `peer-note`](../references/oversee-events.md#peer-note)).
+
+- Before each launch, handle every line from the next unhandled one through the log's current end, read as [takeover § 1](oversee-takeover.md#mailbox-and-handoff-reads) step 7 reads it.
+- The follow delivers those lines again: a line at or below the last one handled is already handled.
+
 Launch each item through [lane-launch.md](../references/lane-launch.md), in this order:
 
 1. Assign its tier under [§ Item Tier](../references/lane-launch.md#item-tier).

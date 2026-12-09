@@ -60,6 +60,17 @@ The overseer mailbox carries owner and delegate notes, and data notices a progra
    - Read the whole `fleet_log` or `lanes[]` only for a named unresolved question.
    - Load only the reference section the current event needs.
 7. Fill the launch queue from the tracker, before [§ 2](#2-claim-and-follow-the-watch) reports the watch ready.
+   - First handle every watch-log line past the handoff's cursor under [§ 3](#3-handle-delivered-events), `owner-note` and `peer-note` lines included.
+   - The log is `oversee-watch.log` in `[OVERSEE_STATE_DIR]` ([§ Fleet state address](#fleet-state-address)). Read it from the next unhandled line the handoff's Watch line names, `[NEXT_LINE]`, through its current end, `[LAST_LINE]`, the count the first command below prints.
+   - At a fleet's first start, `[NEXT_LINE]` is 1, whatever a standing handoff names ([watch-delivery.md § Reader directory](../references/watch-delivery.md#reader-directory)).
+   - No line waits when `[LAST_LINE]` is below `[NEXT_LINE]`, or with no log beside the fleet state, as before a registered session's first watch start: skip the `sed` read. A failed read holds every launch: report its cause under [Owner delivery](../references/communication-modes.md#owner-delivery).
+
+   ```bash
+   wc -l < [OVERSEE_STATE_DIR]/oversee-watch.log
+   sed -n '[NEXT_LINE],[LAST_LINE]p' [OVERSEE_STATE_DIR]/oversee-watch.log
+   ```
+
+   - [§ 2](#watch-reader)'s follow starts at the line after `[LAST_LINE]`.
    - Read the current queue with `orch-runtime state get --fleet /launch_queue`.
    - Run [oversee.md § 2](oversee.md#2-select-work) selection against the tracker live, through every page. Read the items whose latest carrying lane is running, preparing or parked with `orch-runtime state get --fleet --view launch-holders`. The view includes joined items.
    - Read the handoff's queue list as an index only. Once the selection completes, an item the list names that the selection does not keep leaves the queue, and an item the selection keeps that the list lacks joins it.
@@ -98,10 +109,10 @@ The fleet's record is the oversee state ([workflow-state.md § Oversee state](..
 
 1. Read [watch-delivery.md](../references/watch-delivery.md) § The watch, § Reader directory, § Claim and the section and row for this harness.
 2. Read the claim through `orch-runtime watch status --fleet`.
-3. With a live claim, follow the log from the handoff's next unhandled line.
+3. With a live claim, follow the log from the line after the last one [§ 1](#mailbox-and-handoff-reads) step 7 read.
 4. With no live claim, in a session the fleet state records as its overseer, start the watch from this session with the command of [oversee.md § 4](oversee.md#4-watch-and-advance).
    - Do this before following the log or reporting the watch ready.
-   - Follow the log once `watch status` reads the claim `live`.
+   - Follow the log from step 3's line once `watch status` reads the claim `live`.
 5. On a refusal, report it to the owner and do not report the watch ready.
    - `watch-running` names a claim another session holds; the runner's own keyed line names its cause.
    - A failed claim read takes watch-delivery.md § Claim's rule.
