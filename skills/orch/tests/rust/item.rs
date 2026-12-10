@@ -6923,7 +6923,8 @@ esac
 fn begin_round_mints_supersedes_and_opens_in_one_write() {
     let dir = tempfile::tempdir().unwrap();
     let path = item_file(dir.path());
-    let before = object(&path);
+    let mut before = object(&path);
+    assert!(before.shift_remove("dev_delegated_at").is_some());
     let applied = apply(&path, &begin(RoundKind::Dev), &env(), LOCK).unwrap();
     let Report::BeginRound(begun) = &applied.report else {
         panic!("{:?}", applied.report)
@@ -6931,7 +6932,11 @@ fn begin_round_mints_supersedes_and_opens_in_one_write() {
     assert_eq!(begun.round_id, "1769700000123456789-4242");
     assert_eq!(begun.superseded, vec![Some(ROUND.to_owned())]);
     let after = object(&path);
-    assert_eq!(keys(&after), keys(&before), "top-level key sequence");
+    assert_eq!(
+        keys(&after),
+        keys(&before),
+        "key order after clearing dev_delegated_at"
+    );
     for (key, value) in &before {
         if key != "dev_round_id" && key != "stages" {
             assert_eq!(&after[key], value, "{key}");

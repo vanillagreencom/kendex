@@ -657,15 +657,25 @@ fn op_applies_a_request_and_prints_the_committed_transition() {
     let round_id = result["report"]["round_id"].as_str().unwrap().to_owned();
     let state: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let before: serde_json::Value = serde_json::from_str(ITEM).unwrap();
+    let mut before: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(ITEM).unwrap();
+    assert!(before.shift_remove("dev_delegated_at").is_some());
     assert!(state.get("record_version").is_none());
     assert!(state.get("revision").is_none());
     assert_eq!(state["dev_round_id"], round_id);
     assert_eq!(state["stages"][1]["round_id"], round_id);
     assert_eq!(state["stages"][0]["superseded"], true);
     let keys: Vec<&String> = state.as_object().unwrap().keys().collect();
-    let before_keys: Vec<&String> = before.as_object().unwrap().keys().collect();
-    assert_eq!(keys, before_keys, "the key sequence is the file's");
+    let before_keys: Vec<&String> = before.keys().collect();
+    assert_eq!(
+        keys, before_keys,
+        "key order after clearing dev_delegated_at"
+    );
+    for (key, value) in &before {
+        if !matches!(key.as_str(), "dev_round_id" | "stages") {
+            assert_eq!(&state[key], value, "{key}");
+        }
+    }
     // The released fields the type does not name are still there.
     assert_eq!(
         state["round_prunes"]["1769600000123456789-1837"]["action"],
