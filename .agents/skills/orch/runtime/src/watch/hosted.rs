@@ -52,7 +52,7 @@ use crate::verify::wire::{Branch, Nullable, Pull};
 use super::Produced;
 use super::baseline::Change;
 use super::events::Event;
-use super::github::{FinishedMerge, finished_merge};
+use super::github::{FinishedDelivery, FinishedMerge, finished_merge};
 use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
     lane_name, set, standing_record, step_of, validation_runs_of, watch_state_dir,
@@ -1976,9 +1976,9 @@ pub enum Closed {
 /// The close verb's request for `lane` at `reason`: a lane read exited on
 /// two passes keeps its sandbox; a stopped record's owed park is that park
 /// again, its wait alone, as an operator asks it: the verb takes the judged
-/// head from the record; a finished lane's delivery is the merge the GitHub
-/// duty read for this launch.
-fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
+/// head from the record. A finished close uses the pull request selected
+/// before the watch checked the receipt.
+fn close_request(lane: &Lane, reason: &str, delivery: Option<FinishedDelivery<'_>>) -> Value {
     let mut request = serde_json::json!({"op": "close-lane", "item": lane.item});
     if reason == "held-terminal" {
         request["mode"] = Value::from("if-terminal");
@@ -1994,11 +1994,18 @@ fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
         }
         request["mode"] = serde_json::json!({ "park": wait });
     }
-    if reason == "finished"
-        && let FinishedMerge::Eligible { repo, pr } = finished_merge(pass.baseline, lane)
+    if let Some(FinishedDelivery {
+        repo,
+        pr,
+        recover_close_out,
+    }) = delivery
     {
         request["delivery"] = serde_json::json!({"pr": {"pr": pr, "repo": repo}});
-        request["require_merge"] = Value::Bool(true);
+        request[if recover_close_out {
+            "recover_close_out"
+        } else {
+            "require_merge"
+        }] = Value::Bool(true);
     }
     request
 }
@@ -2387,7 +2394,13 @@ fn unconfirmed(item: &str, marker: &Path) -> String {
 /// does a close that gave no answer.
 /// `None` is a close not asked: a marker standing from an earlier close, or
 /// one this pass could not write, each the pass's failure.
-fn close_once(pass: &Pass, lane: &Lane, reason: &str, out: &mut Produced) -> Option<Closed> {
+fn close_once(
+    pass: &Pass,
+    lane: &Lane,
+    reason: &str,
+    delivery: Option<FinishedDelivery<'_>>,
+    out: &mut Produced,
+) -> Option<Closed> {
     let item = &lane.item;
     let path = close_marker_path(watch_state_dir(pass.claim_store), item);
     let marker = CloseMarker {
@@ -2415,13 +2428,14 @@ fn close_once(pass: &Pass, lane: &Lane, reason: &str, out: &mut Produced) -> Opt
     }
     let dir = watch_state_dir(pass.claim_store);
     let request = close_request_path(dir, item);
-    let (closed, observation) = match write_request(&request, &close_request(pass, lane, reason)) {
-        Ok(()) => run_close(pass.scripts, pass.state_dir, &request),
-        Err(cause) => {
-            let cause = format!("request-unwritten {cause}");
-            (Closed::Failed { cause }, None)
-        }
-    };
+    let (closed, observation) =
+        match write_request(&request, &close_request(lane, reason, delivery)) {
+            Ok(()) => run_close(pass.scripts, pass.state_dir, &request),
+            Err(cause) => {
+                let cause = format!("request-unwritten {cause}");
+                (Closed::Failed { cause }, None)
+            }
+        };
     // The lane's last mail the close read before its sandbox went, said
     // whatever the close's word: no later read reaches that box.
     super::mail::closing_mail(
@@ -2868,7 +2882,7 @@ fn cloud_stall_close(pass: &Pass, lane: &Lane, since: u64, out: &mut Produced) -
     if tracker_held(pass, lane) {
         return false;
     }
-    let Some(closed) = close_once(pass, lane, "cloud-stall", out) else {
+    let Some(closed) = close_once(pass, lane, "cloud-stall", None, out) else {
         return false;
     };
     say_closed(&lane.item, &closed, out);
@@ -3959,13 +3973,17 @@ pub(super) fn work_left(
     }
 }
 
-fn named_work_left(
+pub(super) fn named_work_left(
     lane: &Lane,
     pass: &Pass,
     caps: &Capabilities,
-    pull: &state::BoxDelivery,
+    delivery: FinishedDelivery<'_>,
 ) -> Option<Answer<Option<PathBuf>>> {
-    let proof = CloseOutProof::Named(pull);
+    let pull = state::BoxDelivery {
+        repo: delivery.repo.to_owned(),
+        pr: delivery.pr,
+    };
+    let proof = CloseOutProof::Named(&pull);
     if host_of(lane) == "local" {
         Some(
             match left_locally_for(pass.hosted.project, pass.state_dir, lane, proof) {
@@ -3997,6 +4015,8 @@ fn named_work_left(
 /// reads no exit and keeps the slot. Failed and deferred closes and
 /// unreadable prerequisites, including an undated merge for a dated
 /// attempt, keep `close-pending` while the notification remains reported.
+/// A merge from an earlier session of the same phase needs a receipt
+/// naming the original delivery and the replacement attempt.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after
@@ -4025,10 +4045,17 @@ pub fn close_finished(
         ));
     };
     let held = held_full_close(pass, lane);
-    let merge = if held.is_none() {
-        finished_merge(pass.baseline, lane)
+    let delivery = if held.is_none() {
+        match finished_merge(pass.baseline, lane) {
+            FinishedMerge::Eligible(delivery) => Some(delivery),
+            FinishedMerge::Undated => {
+                defer(out, told);
+                return None;
+            }
+            FinishedMerge::None => None,
+        }
     } else {
-        FinishedMerge::None
+        None
     };
     let reason = if let Some(held) = held {
         if held.close_completion.is_some()
@@ -4038,19 +4065,15 @@ pub fn close_finished(
         } else {
             "held"
         }
-    } else if matches!(merge, FinishedMerge::Undated) {
-        defer(out, told);
-        return None;
-    } else if let FinishedMerge::Eligible { repo, pr } = merge {
+    } else if let Some(delivery) = delivery {
         let caps = hosts.of(lane).ok()?;
-        let left = if row == "lane-exited" && !lane.extra.contains_key(state::LAUNCH_ATTEMPT) {
+        let left = if !delivery.recover_close_out
+            && row == "lane-exited"
+            && !lane.extra.contains_key(state::LAUNCH_ATTEMPT)
+        {
             work_left(lane, pass, &caps)
         } else {
-            let pull = state::BoxDelivery {
-                repo: repo.to_owned(),
-                pr,
-            };
-            named_work_left(lane, pass, &caps, &pull)
+            named_work_left(lane, pass, &caps, delivery)
         }?;
         match left {
             Answer::Live(Some(path)) if matches!(row, "lane-idle" | "lane-exited") => {
@@ -4101,7 +4124,7 @@ pub fn close_finished(
         defer(out, told);
         return None;
     }
-    let closed = close_once(pass, lane, reason, out)?;
+    let closed = close_once(pass, lane, reason, delivery, out)?;
     say_closed(&lane.item, &closed, out);
     match closed {
         Closed::Failed { .. } | Closed::Deferred => {
@@ -4122,7 +4145,7 @@ pub fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut 
     if held_full_close(pass, lane).is_none()
         && !matches!(
             finished_merge(pass.baseline, lane),
-            FinishedMerge::Eligible { .. }
+            FinishedMerge::Eligible(_)
         )
     {
         return;
@@ -4193,7 +4216,7 @@ pub fn complete_parks(pass: &Pass, out: &mut Produced) {
         }
     }
     for lane in owed {
-        let Some(closed) = close_once(pass, lane, PARK_REASON, out) else {
+        let Some(closed) = close_once(pass, lane, PARK_REASON, None, out) else {
             continue;
         };
         let result = park_result(&lane.item, &closed);

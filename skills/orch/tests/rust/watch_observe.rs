@@ -7495,10 +7495,64 @@ fn hosted_pane_lane(server: &Server, item: &str, window: &str, dir: &Path) -> (V
 
 const MERGED_CLOSE_SESSION: &str = "2026-09-20T11:00:00Z";
 const MERGED_CLOSE_AT: &str = "2026-09-20T11:20:00Z";
+const MERGED_CLOSE_LIST: &str =
+    "repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1";
 
 fn dated_close_merge(pull: &str) -> String {
     let at = clock::epoch_secs(MERGED_CLOSE_AT).unwrap();
     format!("{pull}@{at}")
+}
+
+fn merged_close_answers() -> Value {
+    let pull = json!({
+        "number": 7, "state": "closed", "title": "work", "merged_at": MERGED_CLOSE_AT,
+        "updated_at": MERGED_CLOSE_AT,
+        "body": "", "author_association": "NONE", "merge_commit_sha": null, "user": null,
+        "head": {"sha": "h2", "ref": "issue-1", "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}},
+        "base": {"ref": "main", "sha": "b1"}
+    });
+    json!({
+        "repos/o/r/actions/workflows?per_page=100&page=1": {"body": {"total_count": 0, "workflows": []}},
+        MERGED_CLOSE_LIST: {"body": [pull.clone()]},
+        "repos/o/r/pulls/7": {"body": pull},
+        "graphql number=7 cursor=": pull_seven_timeline(),
+        "sign-in": {"stored": "valid"},
+    })
+}
+
+fn read_close_merges(fleet: &Fleet, driver: &mut LaneDriver<'_>, gh: PathBuf) -> Vec<String> {
+    let since = "2026-09-20T10:00:00Z";
+    let mut github = github::body(github::Context {
+        fleet: fleet.path(),
+        settings: driver.settings.clone(),
+        locking: Locking::FLOCK,
+        env: agent_runtime::journal::Env {
+            now_secs: driver.now,
+            now_nanos: u128::from(driver.now) * 1_000_000_000,
+            nonce: 7,
+            owner: None,
+        },
+        since: clock::epoch_secs(since),
+        since_iso: Some(since.to_owned()),
+        repos: Vec::new(),
+        gh,
+        pr_watch: PathBuf::new(),
+        shared: Default::default(),
+    });
+    let clock = FakeClock::new();
+    let read = github(&orch_runtime::watch::Tick {
+        duty: orch_runtime::schedule::Duty::GitHub,
+        now: clock.now(),
+        wall: driver.now,
+        baseline: &driver.baseline,
+        clock: &clock,
+    })
+    .unwrap();
+    apply(&mut driver.baseline, &read);
+    event_lines(&read)
+        .into_iter()
+        .filter(|line| line.starts_with("EVENT merged "))
+        .collect()
 }
 
 fn close_out_attempt(item: &str) -> String {
@@ -8679,48 +8733,18 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
     fleet.set_lanes(vec![lane.clone()]);
     let state = fleet.read();
-    let since = "2026-09-20T10:00:00Z";
-    world.plant_gh(json!({
-        "repos/o/r/actions/workflows?per_page=100&page=1": {"body": {"total_count": 0, "workflows": []}},
-        "repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1": {"body": [{
-            "number": 7, "state": "closed", "title": "work", "merged_at": "2026-09-20T11:20:00Z",
-            "updated_at": "2026-09-20T11:20:00Z",
-            "body": "", "author_association": "NONE", "merge_commit_sha": null, "user": null,
-            "head": {"sha": "h2", "ref": "issue-1", "repo": {"full_name": "o/r", "owner": {"login": "o", "type": "User"}}},
-            "base": {"ref": "main", "sha": "b1"}
-        }]},
-        "graphql number=7 cursor=": pull_seven_timeline(),
-    }));
+    world.plant_gh(merged_close_answers());
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
-    let mut github = github::body(github::Context {
-        fleet: fleet.path(),
-        settings: driver.settings.clone(),
-        locking: Locking::FLOCK,
-        env: agent_runtime::journal::Env {
-            now_secs: driver.now,
-            now_nanos: u128::from(driver.now) * 1_000_000_000,
-            nonce: 7,
-            owner: None,
-        },
-        since: clock::epoch_secs(since),
-        since_iso: Some(since.to_owned()),
-        repos: Vec::new(),
-        gh: world.gh(),
-        pr_watch: PathBuf::new(),
-        shared: Default::default(),
+    assert!(read_close_merges(&fleet, &mut driver, world.gh()).is_empty());
+    assert_eq!(driver.baseline.get("merged", "issue-1"), None);
+
+    // The lane duty can run before the GitHub duty clears an old baseline.
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: dated_close_merge("o/r#7"),
     });
-    let clock = FakeClock::new();
-    let read = github(&orch_runtime::watch::Tick {
-        duty: orch_runtime::schedule::Duty::GitHub,
-        now: clock.now(),
-        wall: driver.now,
-        baseline: &driver.baseline,
-        clock: &clock,
-    })
-    .unwrap();
-    assert!(event_lines(&read).contains(&"EVENT merged 7 issue-1 o/r".to_owned()));
-    apply(&mut driver.baseline, &read);
 
     let observed = driver.pass(&state);
     assert_eq!(observed.failed, None);
@@ -8736,13 +8760,142 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
     assert_eq!(closes(&fleet, "issue-1"), 0);
 
-    // A merge at the current attempt's timestamp can still finish it.
-    lane["session_since"] = json!("2026-09-20T11:20:00Z");
+    // A merge at the current attempt's timestamp takes precedence over Recovery.
+    lane["phase_since"] = json!(MERGED_CLOSE_SESSION);
+    lane["session_since"] = json!(MERGED_CLOSE_AT);
     fleet.set_lanes(vec![lane]);
+    driver.baseline.apply(Change::Clear {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+    });
+    assert_eq!(
+        read_close_merges(&fleet, &mut driver, world.gh()),
+        ["EVENT merged 7 issue-1 o/r"]
+    );
+    assert!(read_close_merges(&fleet, &mut driver, world.gh()).is_empty());
+    let earlier = clock::epoch_secs("2026-09-20T11:19:00Z").unwrap();
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: format!("{} o/r#8@{earlier}", dated_close_merge("o/r#7")),
+    });
     let observed = driver.pass(&fleet.read());
     assert_eq!(observed.failed, None);
-    assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
+    let closed = fleet.read();
+    assert_eq!(closed.lanes[0].status, state::LaneStatus::Done);
+    assert_eq!(closed.lanes[0].extra["cycle"]["pr"], 7);
     assert_eq!(closes(&fleet, "issue-1"), 1);
+
+    for (competing_repo, bound, status) in [
+        (Some("o/r"), true, state::LaneStatus::Done),
+        (Some("o/other"), false, state::LaneStatus::Done),
+        (None, false, state::LaneStatus::Stopped),
+    ] {
+        hosted_exit_after_an_earlier_merge(competing_repo, bound, status);
+    }
+}
+
+fn hosted_exit_after_an_earlier_merge(
+    competing_repo: Option<&str>,
+    bound: bool,
+    expected: state::LaneStatus,
+) {
+    const COMPETING_MERGE: &str = "2026-09-20T11:25:00Z";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let item = "issue-1";
+    let (world, host) = HostedWorld::ssh(dir.path(), &server, &fleet, &[item]);
+    drop(host.lead(item, "claude"));
+    let root = host.lane_root(item).display().to_string();
+    let mut lane = hosted_lane(dir.path(), item, "gh-1", &root);
+    lane["repo"] = json!("o/r");
+    lane["launched_at"] = json!(MERGED_CLOSE_SESSION);
+    lane["session_since"] = json!("2026-09-20T11:30:00Z");
+    let mut answers = merged_close_answers();
+    if competing_repo.is_some() {
+        lane["phase_since"] = json!(MERGED_CLOSE_SESSION);
+        lane["launch_attempt"] = json!(close_out_attempt(item));
+    }
+    if bound {
+        // A queue park preserves this binding without a dependency PR.
+        lane["pending_pr"] = json!({"pr": 7, "repo": "o/r", "head": "h2"});
+        let mut competitor = answers["repos/o/r/pulls/7"]["body"].clone();
+        competitor["number"] = json!(8);
+        competitor["head"]["sha"] = json!("h3");
+        competitor["merged_at"] = json!(COMPETING_MERGE);
+        competitor["updated_at"] = json!(COMPETING_MERGE);
+        answers[MERGED_CLOSE_LIST]["body"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, competitor);
+    }
+    let mut snapshot = fleet.runner.fleet();
+    snapshot["lanes"] = json!([lane]);
+    snapshot["fleet_log"] = json!([{
+        "kind": "close", "item": item, "at": "2026-09-20T11:19:59Z"
+    }]);
+    fleet.runner.write_fleet(&snapshot);
+    world.plant_gh(answers);
+    lane_driver!(server, fleet, readers, driver);
+    driver.scripts = world.scripts.clone();
+    let mut events = read_close_merges(&fleet, &mut driver, world.gh());
+    let delivery = dated_close_merge("o/r#7");
+    if let Some(repo) = competing_repo {
+        let competing_epoch = clock::epoch_secs(COMPETING_MERGE).unwrap();
+        let competing = format!("{repo}#8@{competing_epoch}");
+        if bound {
+            events.sort_unstable();
+            assert_eq!(
+                events,
+                ["EVENT merged 7 issue-1 o/r", "EVENT merged 8 issue-1 o/r"]
+            );
+            let indexed = driver.baseline.get("merged", item).unwrap();
+            let mut rows: Vec<_> = indexed.split_whitespace().collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [delivery.as_str(), competing.as_str()]);
+        } else {
+            assert_eq!(events, ["EVENT merged 7 issue-1 o/r"]);
+            // A GitHub pass can leave merges from other watched repositories.
+            driver.baseline.apply(Change::Set {
+                kind: "merged".into(),
+                identity: item.into(),
+                value: format!("{delivery} {competing}"),
+            });
+        }
+    } else {
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(driver.baseline.get("merged", item), None);
+        driver.baseline.apply(Change::Set {
+            kind: "merged".into(),
+            identity: item.into(),
+            value: delivery,
+        });
+    }
+
+    assert_eq!(driver.pass(&fleet.read()).failed, None);
+    let exited = driver.pass(&fleet.read());
+    assert_eq!(exited.failed, None, "{:?}", lines(&exited));
+    assert!(event_lines(&exited).contains(&"EVENT lane-exited gh-1".to_owned()));
+    if competing_repo.is_some() {
+        assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
+        assert_eq!(closes(&fleet, item), 0);
+        let state_dir = host.clone_of(item).join("tmp");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(support::item_record(&state_dir, item), "{}").unwrap();
+        remove_close_out_state(&fleet, &state_dir, item, "o/r#7");
+        let recovered = driver.pass(&fleet.read());
+        assert_eq!(recovered.failed, None, "{:?}", lines(&recovered));
+    }
+    let closed = fleet.read();
+    assert_eq!(closed.lanes[0].status, expected, "{competing_repo:?}");
+    assert_eq!(closes(&fleet, item), 1);
+    if competing_repo.is_some() {
+        assert_eq!(closed.lanes[0].extra["cycle"]["pr"], 7);
+    } else {
+        assert!(host.clone_of(item).is_dir());
+        assert!(closed.lanes[0].extra.get("cycle").is_none());
+    }
 }
 
 /// What a hosted lane's work leaves on its host, the finished close's proof
@@ -8873,15 +9026,14 @@ fn close_out_checkout(worktree: &Path, state_dir: &Path) {
 
 /// A merged local lane whose work left nothing behind is closed by the
 /// watch's own pass whatever its screen reads, and its slot is free: a
-/// local Claude Code lane drawn at the harness's working hint, its item's
-/// live state record gone from the fleet's state directory, the GitHub
-/// duty's merged row standing, is asked closed through the real close verb
-/// with the merge as the delivery (its cycle recorded by the real
-/// `pr-timeline` over the `gh` fixture); the pass says `lane-closed`, the
-/// record reads done, the harness is ended, and `lane charges` counts one
-/// slot fewer for the lane's account than before the pass.
+/// local lane's earlier merge cannot finish it, even with a stale baseline
+/// row. A merge at launch is announced once and recorded as the delivery
+/// when the real close releases its slot. A resumed record's phase keeps
+/// that merge in the watch's index after its session time advances. A
+/// fresh legacy session can still restart even if its branch had a merge
+/// between the previous close and the session start.
 #[test]
-fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() {
+fn a_local_merge_delivers_only_the_lane_launched_by_its_merge_time() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let fleet = Fleet::new(&server);
@@ -8907,29 +9059,109 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
         &worktree,
     );
     lane["repo"] = json!("o/r");
-    lane["session_since"] = json!(MERGED_CLOSE_SESSION);
+    lane["launched_at"] = json!("2026-09-20T11:20:01Z");
     lane["launch_attempt"] = json!(close_out_attempt("issue-1"));
-    fleet.set_lanes(vec![lane]);
-    let state = fleet.read();
+    fleet.set_lanes(vec![lane.clone()]);
     let state_dir = fleet.runner.state_dir();
     close_out_checkout(&worktree, state_dir);
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
     std::fs::write(
         dir.path().join("bin/gh.json"),
-        json!({"graphql number=7 cursor=": pull_seven_timeline()}).to_string(),
+        merged_close_answers().to_string(),
     )
     .unwrap();
     let before = charges(&fleet);
     assert_eq!(before["/home/me/.eclaude"], json!(1), "{before}");
-    lane_driver!(server, fleet, readers, driver);
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("ORCH_WALL_RELAUNCH", "auto")]
+    );
     driver.scripts = scripts;
     std::fs::write(support::item_record(state_dir, "issue-1"), "{}").unwrap();
     remove_close_out_state(&fleet, state_dir, "issue-1", "o/r#7");
+    let gh = dir.path().join("bin/gh");
+    assert!(read_close_merges(&fleet, &mut driver, gh.clone()).is_empty());
+    assert_eq!(driver.baseline.get("merged", "issue-1"), None);
+
     driver.baseline.apply(Change::Set {
         kind: "merged".into(),
         identity: "issue-1".into(),
         value: dated_close_merge("o/r#7"),
     });
+    let observed = driver.pass(&fleet.read());
+    assert_eq!(observed.failed, None);
+    assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
+    assert_eq!(closes(&fleet, "issue-1"), 0);
+    assert!(read_close_merges(&fleet, &mut driver, gh.clone()).is_empty());
+    assert_eq!(driver.baseline.get("merged", "issue-1"), None);
+
+    lane["launched_at"] = json!(MERGED_CLOSE_AT);
+    lane["phase_since"] = json!(MERGED_CLOSE_AT);
+    lane["session_since"] = json!(MERGED_CLOSE_AT);
+    fleet.set_lanes(vec![lane.clone()]);
+    assert_eq!(
+        read_close_merges(&fleet, &mut driver, gh.clone()),
+        ["EVENT merged 7 issue-1 o/r"]
+    );
+    lane["session_since"] = json!("2026-09-20T11:30:00Z");
+    fleet.set_lanes(vec![lane.clone()]);
+    assert!(read_close_merges(&fleet, &mut driver, gh.clone()).is_empty());
+    let delivery = dated_close_merge("o/r#7");
+    assert_eq!(
+        driver.baseline.get("merged", "issue-1"),
+        Some(delivery.as_str())
+    );
+
+    let exited = server.open_window("gh-2", &worktree, "bash --norc --noprofile");
+    await_bare(&server, &exited);
+    let mut legacy = relaunchable(lane_record(
+        "issue-1",
+        "gh-2",
+        "claude",
+        &server,
+        &exited,
+        Some(&gone_harness()),
+        &worktree,
+    ));
+    legacy["repo"] = lane["repo"].clone();
+    legacy["launched_at"] = json!("2026-09-20T11:00:00Z");
+    legacy["session_since"] = lane["session_since"].clone();
+    legacy["session_id"] = json!("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c");
+    legacy.as_object_mut().unwrap().remove("account");
+    let mut snapshot = fleet.runner.fleet();
+    snapshot["lanes"] = json!([legacy]);
+    snapshot["fleet_log"] = json!([{
+        "kind": "close", "item": "issue-1", "at": "2026-09-20T11:19:59Z"
+    }]);
+    fleet.runner.write_fleet(&snapshot);
+    assert!(read_close_merges(&fleet, &mut driver, gh).is_empty());
+    assert_eq!(driver.baseline.get("merged", "issue-1"), None);
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: delivery.clone(),
+    });
+    let legacy = fleet.read();
+    driver.pass(&legacy);
+    let observed = driver.pass(&legacy);
+    assert!(event_lines(&observed).contains(&"EVENT lane-exited gh-2".to_owned()));
+    assert!(driver.baseline.get("lane-restart", "gh-2").is_some());
+
+    // An earlier session's row follows the current session's merge in
+    // the local baseline. Only the current merge can deliver this close.
+    lane["phase_since"] = json!("2026-09-20T11:00:00Z");
+    lane["session_since"] = json!(MERGED_CLOSE_AT);
+    fleet.set_lanes(vec![lane]);
+    let earlier = clock::epoch_secs("2026-09-20T11:19:00Z").unwrap();
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: format!("{delivery} o/r#8@{earlier}"),
+    });
+    let state = fleet.read();
     let first = driver.pass(&state);
     let said = lines(&first);
     assert!(
@@ -8940,6 +9172,7 @@ fn a_merged_local_lane_read_working_is_closed_by_the_watch_and_frees_its_slot() 
     let closed = fleet.read();
     let record = closed.lanes.iter().find(|l| l.item == "issue-1").unwrap();
     assert_eq!(record.status, state::LaneStatus::Done, "{record:?}");
+    assert_eq!(record.extra["cycle"]["pr"], 7);
     let close = closed
         .fleet_log
         .iter()
