@@ -3086,9 +3086,7 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
     if !isolated_row("scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass") {
         return;
     }
-    let mut fleet = Fleet::new();
-    github_skill_under(&fleet.root);
-    plant_fixture_origin(&fleet.root);
+    let fleet = Fleet::new();
     let clock = FakeClock::new();
     let root_read = "status --item KEN-1 --harness claude --worktree";
     let row_read = |root: &Path| {
@@ -3102,15 +3100,11 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         "Resume the orch workflow for KEN-1 from where this session stopped: your last turn ended on a provider error. {}",
         inbox_line()
     );
-    let caps = VERB_LINE
-        .trim_end()
-        .replace("park=none", "park=verb")
-        .replace("accounts=none", "accounts=verb");
+    let caps = VERB_LINE.trim_end().replace("park=none", "park=verb");
     let (mut lane, log) = viewed_lane(
         &fleet,
         json!({
             "capabilities": {"stdout": format!("{caps}\tworktree-status=verb\n")},
-            "accounts": {"stdout": ""},
             "list": {"stdout": ""},
             "list --json": {"stdout": "[]\n"},
             "status --item KEN-1 --harness claude": {"stdout": "running\n"},
@@ -3121,21 +3115,6 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         }),
     );
     let host = lane["host"].as_str().unwrap().to_owned();
-    let accounts = fleet.root.join("accounts");
-    let account_state = fleet.root.join("account-state");
-    let recovery_account = accounts.join("home/.aclaude");
-    let now = clock.wall_secs();
-    let planted = plant_listing(&accounts, &account_state, &[account_row(20, now)], now);
-    let mut settings: Vec<_> = planted
-        .env
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    settings.extend([
-        ("ORCH_LANE_HOST", host.as_str()),
-        ("ORCH_OVERSEER_LANES", "4"),
-    ]);
-    fleet.settings = settings_with(&fleet.root, agent_runtime(), &settings);
     lane["mail_root"] = Value::Null;
     lane["repo"] = json!("o/r");
     let launch = &lane["launch"];
@@ -3150,15 +3129,9 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
     fleet.set_lanes(vec![
         lane,
         json!({"item": "KEN-2", "repo": "o/r", "host": host, "status": "stopped"}),
-        json!({
-            "item": "KEN-3", "repo": "o/r", "host": "local", "status": "stopped",
-            "harness": "claude", "account": recovery_account, "read_only": true,
-            "mail_root": fleet.root, "touched": [],
-        }),
     ]);
     let mut snapshot = fleet.read_fleet();
     snapshot["intents"] = json!([intent]);
-    snapshot["launch_queue"] = json!(["KEN-3"]);
     fleet.write_fleet(&snapshot);
 
     let mut record = WakeRecord::default();
@@ -3262,17 +3235,13 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
             "{log:?}"
         );
     };
-    run_driven(runner, &clock, &fleet.paths, &identity, || {
+    let ended = run_driven(runner, &clock, &fleet.paths, &identity, || {
         clock.await_sleepers(2);
-        let first = calls(&log);
-        let watch_log = std::fs::read_to_string(&fleet.paths.log).unwrap();
         assert!(
-            watch_log.contains("launch-queue KEN-3 verdict=ready"),
-            "{watch_log}"
+            watch::claim::names_runner(&fleet.paths, &identity).unwrap(),
+            "the watch owns its claim while serving the passes"
         );
-        // The roster's first read and the named recovery's live occupancy
-        // read both reach the configured provider.
-        assert_eq!(count(&first, "accounts"), 2, "{first:?}");
+        let first = calls(&log);
         let observed = Baseline::load(&fleet.paths.baseline).unwrap();
         assert!(
             observed
@@ -3298,6 +3267,8 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         check_pass(&both[first.len()..], &next_root);
     })
     .unwrap();
+    assert_eq!(ended.stopped, "requested");
+    assert!(!fleet.paths.pid.exists(), "the watch released its claim");
 }
 
 fn short_hosted_body(fleet: &Fleet) -> watch::Body<'static> {
