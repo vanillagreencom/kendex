@@ -77,6 +77,26 @@ export interface ConsumeQueryResult {
 	failure?: ClaudeAttemptFailure;
 }
 
+// The SDK's MCP guide recommends rechecking a pending init status. Bound the
+// control request even when the child stops answering after its final result.
+async function requiredServerConnected(sdkQuery: ReturnType<typeof query>, name: string): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<false>((resolve) => {
+		timer = setTimeout(() => resolve(false), 10_000);
+		timer.unref?.();
+	});
+	try {
+		return await Promise.race([
+			sdkQuery.mcpServerStatus().then((servers) => servers.some((server) => server.name === name && server.status === "connected")),
+			deadline,
+		]);
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 export async function consumeQuery(
 	sdkQuery: ReturnType<typeof query>,
 	// The CAPTURED context of the query being consumed, never the live ctx():
@@ -98,10 +118,10 @@ export async function consumeQuery(
 	// the mirror the catch re-classifies from the thrown error, misses
 	// rateLimitInfo, and double-counts the router cooldown.
 	attemptFailureBox?: { failure?: ClaudeAttemptFailure },
-	requiredServer?: string,
+	required?: { name: string; releaseInput: () => void },
 ): Promise<ConsumeQueryResult> {
 	let capturedSessionId: string | undefined;
-	let requiredServerConnected = false;
+	let requiredServerStatus: "pending" | "connected" | undefined;
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
 	let accountInfoProbe: Promise<AccountInfo> | undefined;
@@ -150,11 +170,24 @@ export async function consumeQuery(
 					if (!failure) holdFailure({ kind: classifyClaudeFailure(sdkError), message: String(sdkError) });
 					break;
 				}
+				if (required && sdkError === "authentication_failed") throw new RequiredConnectorUnavailable("authentication");
 				if (!streamLive && !queryCtx.turnSawToolCall) break;
 				processAssistantMessage(message, model, customToolNameToPi, queryCtx);
 				break;
 			}
 			case "result":
+				if (required) {
+					try {
+						if (message.subtype === "success" && !message.is_error && !failure && requiredServerStatus !== "connected") {
+							const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required.name);
+							if (wasAborted()) break;
+							if (!ready) throw new RequiredConnectorUnavailable("calendar");
+							requiredServerStatus = "connected";
+						}
+					} finally {
+						required.releaseInput();
+					}
+				}
 				// A failure signal followed by a result whose visible output already
 				// committed (e.g. the SDK's fallback-model reroute recovering after a
 				// rejected rate limit) means the query ultimately SUCCEEDED: the
@@ -169,9 +202,6 @@ export async function consumeQuery(
 				// managed attempt holds a terminal failure signal, that text is still
 				// error metadata, not assistant output.
 				if (account && failure) break;
-				if (message.subtype === "success" && requiredServer && !requiredServerConnected) {
-					throw new RequiredConnectorUnavailable("calendar");
-				}
 				if (!queryCtx.turnSawStreamEvent && message.subtype === "success") {
 					if (!streamLive) break;
 					const text = message.result || "";
@@ -216,12 +246,10 @@ export async function consumeQuery(
 				}
 				break;
 			case "system":
-				if (requiredServer && message.subtype === "init") {
-					// The SDK emits this after the first-turn connection wait for
-					// explicitly supplied servers. Require a connected Calendar
-					// before this turn can deliver a result.
-					requiredServerConnected = message.mcp_servers?.some(({ name, status }) => name === requiredServer && status === "connected") ?? false;
-					if (!requiredServerConnected) throw new RequiredConnectorUnavailable("calendar");
+				if (required && message.subtype === "init") {
+					const status = message.mcp_servers?.find(({ name }) => name === required.name)?.status;
+					if (status !== "pending" && status !== "connected") throw new RequiredConnectorUnavailable("calendar");
+					requiredServerStatus = status;
 				}
 				if (!streamLive) break;
 				if ((message as any).subtype === "init" && (message as any).session_id) {

@@ -8,14 +8,13 @@
 // the org UUID in the request path does not select the account.
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
-import { subscriberProfileEnv } from "./account-router.js";
-import { preflightClaudeExecutable, resolveClaudeExecutable, spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
+import { dirname, resolve } from "node:path";
+import { type CredentialRefreshOutcome } from "./account-host.js";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, listAccountConnectors, resolveClaudeOAuth, type ConnectorInventory } from "./connector-inventory.js";
-import { CLAUDE_BRIDGE_TOOL_ISOLATION, connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers, denyAllToolsHook } from "./connectors.js";
+import { connectorServerName, listAccountConnectors, resolveClaudeOAuthSource, type ClaudeOAuthCredentials, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
-import { sdkQueryFactory } from "./sdk-query.js";
 
 export type SessionConnectorScope = "account-default" | "none" | "required-google-calendar";
 type ScopedConnectors = Exclude<SessionConnectorScope, "account-default">;
@@ -55,17 +54,18 @@ const requiredConnectorMessages = {
 	disabled: "Account connectors are off. Enable them and retry.",
 	declarations: "Connector declarations are off. Turn them on and retry.",
 	authentication: "Claude is not connected. Sign in to Claude and retry.",
+	refreshLaunch: "Claude Code could not run to renew the sign-in. Check the configured Claude executable and retry.",
+	refreshTimeout: "Claude Code timed out renewing the sign-in. Retry the turn.",
 	credentials: "The bridge could not read the connector list. Retry the turn.",
 	inventory: "The connector list is unavailable. Retry the turn.",
 	calendar: "Google Calendar is not available. Check its connection and retry.",
 } as const;
 
 export class RequiredConnectorUnavailable extends Error {
-	readonly code: "required_connector_unavailable" | "required_connector_authentication_failed";
+	readonly code = "required_connector_unavailable";
 
 	constructor(cause: keyof typeof requiredConnectorMessages) {
 		super(requiredConnectorMessages[cause]);
-		this.code = cause === "authentication" ? "required_connector_authentication_failed" : "required_connector_unavailable";
 		debug(`${this.code}: ${cause}`);
 	}
 }
@@ -75,7 +75,7 @@ export type ConnectorQueryScope = {
 	enableCloudMcp: boolean;
 	nativeCloudDiscovery: boolean;
 	connectorServers: ConnectorServers;
-	requiredServer?: string;
+	requiredServer?: { name: string; credentialDir: string };
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
@@ -102,12 +102,25 @@ export function prepareConnectorInventory(
 	scope: SessionConnectorScope,
 	connectorsEnabled: () => boolean,
 	source: ConnectorInventorySource,
-	refreshCredentials: () => Promise<void>,
-): Promise<ConnectorInventoryRead> | undefined {
-	if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined) {
-		return loadConnectorServers(source, {}, refreshCredentials);
-	}
-	return undefined;
+	refresh: RenewalCaller["refresh"],
+): PreparedConnectorInventory | undefined {
+	if (scope !== "required-google-calendar" || requiredConnectorRefusal(connectorsEnabled()) !== undefined) return undefined;
+	const key = connectorMemoryKey(source.env);
+	const entry = loadConnectorServers(source);
+	const caller: RenewalCaller = { refresh };
+	entry.callers.add(caller);
+	return {
+		result: entry.result,
+		release() {
+			entry.callers.delete(caller);
+			if (entry.callers.size === 0 && entry.renewal) {
+				entry.renewal.abort();
+				// A later caller gets a fresh attempt, independent of the child
+				// we just stopped. A background read alone is never cancelled.
+				if (connectorServerPending.get(key) === entry) connectorServerPending.delete(key);
+			}
+		},
+	};
 }
 
 export function resolveConnectorQueryScope(
@@ -130,7 +143,8 @@ export function resolveConnectorQueryScope(
 			const calendar = connectorMcpDeclarations(inventory.connectors)[name];
 			if (!calendar) throw new RequiredConnectorUnavailable("calendar");
 			return {
-				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar }, requiredServer: name,
+				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar },
+				requiredServer: { name, credentialDir: inventory.credentialDir },
 			};
 		}
 		default: {
@@ -151,11 +165,20 @@ export function readCredentialFile(path: string): string | undefined {
 }
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
-export type ConnectorInventoryRead = CompleteInventory | { ok: false; cause: "authentication" | "credentials" | "inventory" };
+type InventoryFailure = "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout";
+export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | { ok: false; cause: InventoryFailure };
+type PreparedConnectorInventory = {
+	result: Promise<ConnectorInventoryRead>;
+	release(): void;
+};
+type RenewalCaller = {
+	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>;
+};
 type PendingConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
 	piDirs: Set<string>;
-	refreshCredentials?: () => Promise<void>;
+	callers: Set<RenewalCaller>;
+	renewal?: AbortController;
 };
 const connectorServerCache = new Map<string, CompleteInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
@@ -171,42 +194,6 @@ const connectorServerFailureAt = new Map<string, number>();
 // ACCOUNT_PROBE_DEADLINE_MS.
 const CONNECTOR_PRIME_TIMEOUT_MS = 10_000;
 const CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 60_000;
-
-export async function refreshConnectorCredentials(cwd: string, childEnv: NodeJS.ProcessEnv, configuredExecutable?: string): Promise<void> {
-	const claudeExecutable = resolveClaudeExecutable(configuredExecutable);
-	if (claudeExecutable) preflightClaudeExecutable(claudeExecutable, cwd);
-	const abortController = new AbortController();
-	const env = subscriberProfileEnv({ configDir: childEnv.CLAUDE_CONFIG_DIR }, { ...childEnv, CLAUDE_CODE_OAUTH_TOKEN: undefined });
-	// The CLI's built-in /usage command renewed and saved an expired token in a
-	// loopback probe of the bundled SDK (0.3.323). The inventory reader never
-	// uses the refresh token or writes credentials itself.
-	const query = sdkQueryFactory({
-		prompt: "/usage",
-		options: {
-			cwd, abortController, persistSession: false, strictMcpConfig: true, settingSources: [],
-			...CLAUDE_BRIDGE_TOOL_ISOLATION,
-			hooks: { PreToolUse: [{ hooks: [denyAllToolsHook()] }] },
-			env: { ...env, ENABLE_CLAUDEAI_MCP_SERVERS: "0", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" },
-			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
-			spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
-		},
-	});
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const deadline = new Promise<void>((resolve) => {
-		timer = setTimeout(resolve, CONNECTOR_PRIME_TIMEOUT_MS);
-		timer.unref?.();
-	});
-	try {
-		// The credential write may follow the result message. Wait for the child
-		// to finish before the caller rereads the file.
-		const consume = async () => { for await (const _ of query) { /* drain the local command */ } };
-		await Promise.race([consume(), deadline]);
-	} finally {
-		clearTimeout(timer);
-		abortController.abort();
-		query.close();
-	}
-}
 
 /** Overrides for tests; production callers use the defaults. */
 export type PrimeConnectorOverrides = {
@@ -261,56 +248,59 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 	void loadConnectorServers(source, overrides);
 }
 
-function joinPendingConnectorRead(key: string, piDir: string, refreshCredentials?: () => Promise<void>): Promise<ConnectorInventoryRead> | undefined {
+function joinPendingConnectorRead(key: string, piDir: string): PendingConnectorInventory | undefined {
 	const pending = connectorServerPending.get(key);
-	if (pending) {
-		pending.piDirs.add(piDir);
-		pending.refreshCredentials ??= refreshCredentials;
-	}
-	return pending?.result;
+	pending?.piDirs.add(piDir);
+	return pending;
 }
 
-function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}, refreshCredentials?: () => Promise<void>): Promise<ConnectorInventoryRead> {
+function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): PendingConnectorInventory {
 	const key = connectorMemoryKey(env);
-	const pending = joinPendingConnectorRead(key, piDir, refreshCredentials);
+	const pending = joinPendingConnectorRead(key, piDir);
 	if (pending) return pending;
 	const cacheKey = connectorCacheScopeKey(env);
 	const piDirs = new Set([piDir]);
 	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
-		const fail = (reason: string, cause: "authentication" | "inventory" = "inventory", error?: unknown): ConnectorInventoryRead => {
-			const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
-			if (error === undefined) debug(message);
-			else debug(message, error);
+		const fail = (reason: string, cause: InventoryFailure = "inventory"): ConnectorInventoryRead => {
+			debug(`connectors: ${reason}`);
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
 			return { ok: false, cause };
 		};
 		try {
-			const credentials = resolveClaudeOAuth(readCredentialFile, env);
+			const credentials = resolveClaudeOAuthSource(readCredentialFile, env);
 			if (!credentials) {
 				debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
 				return { ok: false, cause: "credentials" };
 			}
-			const readInventory = (credentials: NonNullable<ReturnType<typeof resolveClaudeOAuth>>) => listAccountConnectors({
+			const readInventory = (credentials: ClaudeOAuthCredentials) => listAccountConnectors({
 				credentials,
-				// A hung inventory request must not outlive the deadline: the abort
-				// surfaces as `ok: false` and starts the background prime cooldown.
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
 			});
+			const credentialPath = credentials.credentialPath;
+			const credentialDir = dirname(resolve(credentialPath));
 			let inventory = await readInventory(credentials);
-			const refresh = entry.refreshCredentials;
-			if (inventory.ok === false && inventory.httpStatus === 401 && refresh) {
-				let renewed = resolveClaudeOAuth(readCredentialFile, env);
-				if (!renewed || renewed.accessToken === credentials.accessToken) {
+			const caller = entry.callers.values().next().value;
+			if (inventory.ok === false && inventory.httpStatus === 401 && caller) {
+				const readRenewal = () => {
+					const latest = resolveClaudeOAuthSource(readCredentialFile, env);
+					return latest?.credentialPath === credentialPath && latest.accessToken !== credentials.accessToken ? latest : undefined;
+				};
+				let renewed = readRenewal();
+				let outcome: CredentialRefreshOutcome = "complete";
+				if (!renewed) {
+					const renewal = new AbortController();
+					entry.renewal = renewal;
 					try {
-						await refresh();
-					} catch {
-						// Check the stored token even if the local command failed after saving it.
-						debug("connectors: Claude credential refresh command failed");
+						outcome = await caller.refresh(credentialDir, renewal.signal);
+					} finally {
+						entry.renewal = undefined;
 					}
-					renewed = resolveClaudeOAuth(readCredentialFile, env);
+					if (renewal.signal.aborted || outcome === "cancelled") return { ok: false, cause: "authentication" };
+					renewed = readRenewal();
 				}
-				if (!renewed || renewed.accessToken === credentials.accessToken) {
-					return fail("Claude did not renew the rejected credential", "authentication");
+				if (!renewed) {
+					const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
+					return fail(`Claude credential renewal ended with ${cause}`, cause);
 				}
 				inventory = await readInventory(renewed);
 			}
@@ -326,16 +316,16 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
-			return inventory;
-		} catch (error) {
-			return fail("declaration lookup threw", "inventory", error);
+			return { ...inventory, credentialDir };
+		} catch {
+			return fail("declaration lookup threw");
 		} finally {
-			connectorServerPending.delete(key);
+			if (connectorServerPending.get(key) === entry) connectorServerPending.delete(key);
 		}
 	});
-	const entry: PendingConnectorInventory = { result: attempt, piDirs, refreshCredentials };
+	const entry: PendingConnectorInventory = { result: attempt, piDirs, callers: new Set() };
 	connectorServerPending.set(key, entry);
-	return attempt;
+	return entry;
 }
 
 /** Synchronous snapshot for the query path; `{}` until priming resolves. */

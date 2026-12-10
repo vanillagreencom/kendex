@@ -43,7 +43,7 @@ import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, m
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getRequestOwner, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordRequestOwner, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
-import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, refreshConnectorCredentials, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
+import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
 import { getClaudeDir } from "cc-session-io";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
@@ -64,7 +64,7 @@ import {
 	type ClaudeAccountRoute,
 	type ClaudeAccountRouterV1,
 } from "./account-router.js";
-import { BRIDGE_ACCOUNT_HOST, probeClaudeModels } from "./account-host.js";
+import { BRIDGE_ACCOUNT_HOST, probeClaudeModels, refreshConnectorCredentials } from "./account-host.js";
 import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingIdentityAttempt, deleteBillingIdentityLane } from "./billing-identity.js";
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
@@ -285,10 +285,10 @@ export function planDeferredUserReplay(messages: Context["messages"], capturedTh
 	};
 }
 
-async function* wrapPromptStream(blocks: ContentBlockParam[]): AsyncIterable<SDKUserMessage> {
+async function* wrapPromptStream(content: ContentBlockParam[] | string): AsyncIterable<SDKUserMessage> {
 	yield {
 		type: "user",
-		message: { role: "user", content: blocks } as MessageParam,
+		message: { role: "user", content } as MessageParam,
 		parent_tool_use_id: null,
 	};
 }
@@ -615,6 +615,7 @@ function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegis
  *  summary, the retained messages and the results of the tool calls that
  *  already ran. */
 export const HISTORY_REPLACED_PROMPT = "Pi rewrote the conversation history before this message (compaction or history navigation). That history is complete, including the results of every tool call that has already run. The request above was still being answered when it was rewritten: continue it from where the history ends, and do not repeat a tool call whose result is already in the history.";
+const stopDeferredConnectorWait = new WeakMap<QueryContext, () => void>();
 
 /** Whether `a` and `b` are one user message Pi handed over twice. Pi deep-copies
  *  its context for every provider call (its extension context transform), so
@@ -801,6 +802,7 @@ function streamClaudeAgentSdkInLane(
 				// Nothing the dying query still emits belongs to the new history.
 				queryCtx.currentPiStream = null;
 				debug(`provider: pi replaced this query's history; restarting from ${context.messages.length} message(s)`);
+				stopDeferredConnectorWait.get(queryCtx)?.();
 				abortSdkQuery(queryCtx.activeQuery);
 				return stream;
 			}
@@ -1040,7 +1042,10 @@ function streamClaudeAgentSdkInLane(
 	const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
 		scopeForChild(), () => connectorsEnabledFor(config ??= loadConfig(cwd)), inventorySource,
-		() => refreshConnectorCredentials(cwd, { ...childEnv, ...inventorySource.env }, config?.provider?.pathToClaudeCodeExecutable),
+		(credentialDir, signal) => refreshConnectorCredentials({
+			cwd, childEnv: { ...childEnv, ...inventorySource.env }, credentialDir, signal,
+			configuredExecutable: config?.provider?.pathToClaudeCodeExecutable,
+		}),
 	);
 	const resolveConnectors = (inventory: ConnectorInventoryRead | undefined, enabled: boolean) =>
 		resolveConnectorQueryScope(scopeForChild(), enabled, inventorySource, inventory);
@@ -1069,22 +1074,28 @@ function streamClaudeAgentSdkInLane(
 		}));
 	};
 	const signal = options?.signal;
-	const onAbort = () => failBeforeQuery("Operation aborted", "aborted");
-	if (signal?.aborted && scopeForChild() === "required-google-calendar") return onAbort();
+	if (signal?.aborted && scopeForChild() === "required-google-calendar") return failBeforeQuery("Operation aborted", "aborted");
 	const bridgeConfig = loadConfig(cwd);
 	const pending = prepareConnectors(bridgeConfig);
 	if (!pending) return launch(bridgeConfig);
 
 	// Only required Calendar can wait here. Do not claim a query context or
 	// touch the transcript until the lookup succeeds and the request is live.
+	const onAbort = () => {
+		pending.release();
+		failBeforeQuery("Operation aborted", "aborted");
+	};
 	signal?.addEventListener("abort", onAbort, { once: true });
-	void pending.then((inventory) => {
+	void pending.result.then((inventory) => {
 		if (signal?.aborted) return;
 		signal?.removeEventListener("abort", onAbort);
 		launch(loadConfig(cwd), inventory);
 	}).catch((error) => {
 		if (!signal?.aborted) failBeforeQuery(String(error));
-	}).finally(() => signal?.removeEventListener("abort", onAbort));
+	}).finally(() => {
+		pending.release();
+		signal?.removeEventListener("abort", onAbort);
+	});
 	return stream;
 }
 
@@ -1270,6 +1281,24 @@ function startClaudeQuery({
 		? wrapPromptStream(promptBlocks)
 		: promptText;
 	const { queryOptions } = built;
+	const startScopedQuery = (input: typeof prompt, sdkOptions: typeof queryOptions, scope: ConnectorQueryScope) => {
+		if (!scope.requiredServer) return { query: sdkQueryFactory({ prompt: input, options: sdkOptions }), required: undefined };
+		// Use the store whose token proved Calendar's inventory. The Pi launch
+		// may still carry an expired token in its environment on later turns.
+		sdkOptions.env = { ...sdkOptions.env, CLAUDE_SECURESTORAGE_CONFIG_DIR: scope.requiredServer.credentialDir };
+		delete sdkOptions.env.CLAUDE_CODE_OAUTH_TOKEN;
+		const { promise, resolve: releaseInput } = Promise.withResolvers<void>();
+		async function* keepControlOpen() {
+			yield* typeof input === "string" ? wrapPromptStream(input) : input;
+			// A single-string SDK query closes stdin as it sees the result.
+			// Keep controls open until the consumer checks required MCP status.
+			await promise;
+		}
+		return {
+			query: sdkQueryFactory({ prompt: keepControlOpen(), options: sdkOptions }),
+			required: { name: scope.requiredServer.name, releaseInput },
+		};
+	};
 	if (resumeSessionId) queryOptions.resume = resumeSessionId;
 	// A one-shot has no tools by design, so its empty set is not a gap to report.
 	if (!built.bridgedToolsPresent && !piOneShot) reportToolBridgeGap(context.messages.length);
@@ -1290,7 +1319,8 @@ function startClaudeQuery({
 	let streamIdleTimedOut = false;
 	let retryRequested = false;
 	let retryFailure: ClaudeAttemptFailure | undefined;
-	const sdkQuery = sdkQueryFactory({ prompt, options: queryOptions });
+	const primary = startScopedQuery(prompt, queryOptions, connectorScope);
+	const sdkQuery = primary.query;
 	ctx().activeQuery = sdkQuery;
 	let releaseTeardownWaiters: () => void;
 	const teardownDone = new Promise<void>((resolve) => { releaseTeardownWaiters = resolve; });
@@ -1303,8 +1333,12 @@ function startClaudeQuery({
 	// A closed SDK transport need not settle its pending iterator read. The
 	// request owns the stop promise across the original child and every replay.
 	let stopConsumption: () => void;
+	let releaseDeferredInventory: (() => void) | undefined;
 	const consumptionStopped = new Promise<ConsumeQueryResult>((resolve) => {
-		stopConsumption = () => resolve({});
+		stopConsumption = () => {
+			releaseDeferredInventory?.();
+			resolve({});
+		};
 	});
 	// A reentrant (subagent) query must never write the module-level shared
 	// session: its completion/failure handlers would overwrite the PARENT's
@@ -1448,7 +1482,7 @@ function startClaudeQuery({
 		: null;
 	// The lane stays claimed between children, but only an SDK child can go
 	// idle. Calendar inventory has its own deadline and shares request cancellation.
-	const consumeAttempt = async (child: typeof sdkQuery, scope: ConnectorQueryScope, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => {
+	const consumeAttempt = async ({ query: child, required }: typeof primary, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => {
 		const watchdog = watchdogForChild(child);
 		try {
 			if (watchdog) {
@@ -1456,10 +1490,11 @@ function startClaudeQuery({
 				watchdog.refresh();
 			}
 			return await Promise.race([
-				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox, scope.requiredServer),
+				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut || abortCtx.restartRequest !== null, recordBillingIdentity, account, router, failureBox, required),
 				consumptionStopped,
 			]);
 		} finally {
+			required?.releaseInput();
 			watchdog?.dispose();
 			activeStreamIdleWatchdogs.delete(abortCtx);
 		}
@@ -1526,7 +1561,7 @@ function startClaudeQuery({
 	// query CAN end in that window (abort, child process death throwing out of
 	// the generator). Live-ctx handlers there mutated the subagent's turn state
 	// and stream and skipped the parent's own teardown entirely.
-	consumeAttempt(sdkQuery, connectorScope, attemptFailure)
+	consumeAttempt(primary, attemptFailure)
 		.then(async ({ capturedSessionId, failure }) => {
 			debug(`provider: consumeQuery completed, stopReason=${abortCtx.turnOutput?.stopReason}, failure=${failure?.kind ?? "none"}, aborted=${wasAborted}`);
 			if (abortCtx.restartRequest) {
@@ -1617,17 +1652,29 @@ function startClaudeQuery({
 					try {
 						const withConnectorScope = built.withConnectorScope;
 						const pending = withConnectorScope ? prepareConnectors() : undefined;
-						const inventory = pending ? await Promise.race([pending, consumptionStopped.then(() => undefined)]) : undefined;
+						let inventory: ConnectorInventoryRead | undefined;
+						if (pending) {
+							releaseDeferredInventory = pending.release;
+							stopDeferredConnectorWait.set(abortCtx, stopConsumption);
+							try {
+								inventory = await Promise.race([pending.result, consumptionStopped.then(() => undefined)]);
+							} finally {
+								pending.release();
+								releaseDeferredInventory = undefined;
+								stopDeferredConnectorWait.delete(abortCtx);
+							}
+						}
 						if ((pending && inventory === undefined) || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
 						const scope = resolveReplayConnectors(inventory, withConnectorScope !== undefined);
 						const scoped = withConnectorScope ? withConnectorScope(scope) : built;
 						const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 						// Replay image blocks as blocks rather than plain text.
-						contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
+						const attempt = startScopedQuery(steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, contOptions, scope);
+						contQuery = attempt.query;
 						abortCtx.activeQuery = contQuery;
 						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
 
-						const continuation = await consumeAttempt(contQuery, scope);
+						const continuation = await consumeAttempt(attempt);
 						// Superseded: the restart killed this attempt, so its end is not
 						// an outcome to record. The replacement carries this steer and
 						// the remaining ones as its live prompt.

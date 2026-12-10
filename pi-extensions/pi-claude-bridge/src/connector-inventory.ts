@@ -180,7 +180,15 @@ export function resolveClaudeOAuth(
 	readFile: (path: string) => string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
 ): ClaudeOAuthCredentials | undefined {
-	let accessToken: string | undefined;
+	const source = resolveClaudeOAuthSource(readFile, env);
+	return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
+}
+
+export function resolveClaudeOAuthSource(
+	readFile: (path: string) => string | undefined,
+	env: NodeJS.ProcessEnv,
+): (ClaudeOAuthCredentials & { credentialPath: string }) | undefined {
+	let token: { accessToken: string; credentialPath: string } | undefined;
 	let organizationUuid: string | undefined;
 
 	for (const path of credentialCandidatePaths(env)) {
@@ -192,13 +200,14 @@ export function resolveClaudeOAuth(
 		} catch {
 			continue;
 		}
-		accessToken ??= nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+		if (!token) {
+			const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+			if (accessToken) token = { accessToken, credentialPath: path };
+		}
 		organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-		if (accessToken && organizationUuid) break;
+		if (token && organizationUuid) return { ...token, organizationUuid };
 	}
-
-	if (!accessToken || !organizationUuid) return undefined;
-	return { accessToken, organizationUuid };
+	return undefined;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -267,7 +276,8 @@ export async function listAccountConnectors(deps: ListConnectorsDeps): Promise<C
 	try {
 		bodyText = await response.text();
 	} catch (error) {
-		return fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+		const failure = fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+		return response.ok ? failure : { ...failure, httpStatus: response.status };
 	}
 
 	if (!response.ok) {

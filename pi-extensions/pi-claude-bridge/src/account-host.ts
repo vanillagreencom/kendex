@@ -3,7 +3,7 @@
 // profile's credential scope. Extracted from index.ts (pure move).
 
 import { join } from "node:path";
-import { claudeDirForProfile, subscriberProfileEnv, type ClaudeAccountRoute, type ClaudeBridgeAccountHostV1 } from "./account-router.js";
+import { claudeDirForProfile, classifyClaudeFailure, subscriberProfileEnv, type ClaudeAccountRoute, type ClaudeBridgeAccountHostV1 } from "./account-router.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable, spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { isolatedFromEnv, loadConfig } from "./config.js";
 import { CLAUDE_BRIDGE_TOOL_ISOLATION, connectorsEnabledFor, denyAllToolsHook, settingSourcesForQuery } from "./connectors.js";
@@ -111,62 +111,74 @@ export async function probeClaudeModels(input: {
 // child spawn is part of the budget here.
 const ACCOUNT_PROBE_DEADLINE_MS = 10_000;
 
+type UsageProbe = ReturnType<typeof sdkQueryFactory>;
+type UsageChildInput = {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	configuredExecutable?: string;
+	signal?: AbortSignal;
+	deadlineMs?: number;
+	purpose: "account-probe" | "credential-refresh";
+};
+type UsageChildResult<T> = { kind: "complete"; result: T } | { kind: "cancelled" | "timeout" };
+
+async function runUsageChild<T>(input: UsageChildInput, consume: (probe: UsageProbe) => Promise<T>): Promise<UsageChildResult<T>> {
+	if (input.signal?.aborted) return { kind: "cancelled" };
+	const claudeExecutable = resolveClaudeExecutable(input.configuredExecutable);
+	if (claudeExecutable) preflightClaudeExecutable(claudeExecutable, input.cwd);
+	const refreshing = input.purpose === "credential-refresh";
+	const probe = sdkQueryFactory({
+		prompt: "/usage",
+		options: {
+			cwd: input.cwd,
+			env: { ...input.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0", DISABLE_AUTO_COMPACT: "1" },
+			maxTurns: 1,
+			permissionMode: "bypassPermissions",
+			...CLAUDE_BRIDGE_TOOL_ISOLATION,
+			hooks: { PreToolUse: [{ hooks: [denyAllToolsHook()] }] },
+			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
+			spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
+			...(refreshing ? { persistSession: false, strictMcpConfig: true, settingSources: [] } : makeCliDebugOptions(input.purpose)),
+		},
+	});
+	let stop: (result: UsageChildResult<T>) => void;
+	const stopped = new Promise<UsageChildResult<T>>((resolve) => { stop = resolve; });
+	const onAbort = () => stop({ kind: "cancelled" });
+	const timer = setTimeout(() => stop({ kind: "timeout" }), input.deadlineMs ?? ACCOUNT_PROBE_DEADLINE_MS);
+	timer.unref?.();
+	input.signal?.addEventListener("abort", onAbort, { once: true });
+	if (input.signal?.aborted) onAbort();
+	const consuming = consume(probe).then((result): UsageChildResult<T> => ({ kind: "complete", result }));
+	try {
+		const result = await Promise.race([stopped, consuming]);
+		if (result.kind !== "complete") void probe.interrupt().catch(() => {});
+		return result;
+	} finally {
+		clearTimeout(timer);
+		input.signal?.removeEventListener("abort", onAbort);
+		probe.close();
+	}
+}
+
+type ProfileUsage = {
+	identity?: { email?: string; organization?: string; subscriptionType?: string; authMethod?: string };
+	usage?: unknown;
+};
+
 export async function probeClaudeAccountProfile(input: {
 	profile: ClaudeAccountRoute;
 	cwd: string;
 	signal?: AbortSignal;
 	/** Deadline override for tests; production callers use the default. */
 	deadlineMs?: number;
-}): Promise<{
-	identity?: { email?: string; organization?: string; subscriptionType?: string; authMethod?: string };
-	usage?: unknown;
-}> {
+}): Promise<ProfileUsage> {
 	const config = loadConfig(input.cwd);
-	const claudeExecutable = resolveClaudeExecutable(config.provider?.pathToClaudeCodeExecutable);
-	if (claudeExecutable) preflightClaudeExecutable(claudeExecutable, input.cwd);
-	const probe = sdkQueryFactory({
-		prompt: "/usage",
-		options: {
-			cwd: input.cwd,
-			env: {
-				...subscriberProfileEnv(input.profile),
-				ENABLE_CLAUDEAI_MCP_SERVERS: "0",
-				DISABLE_AUTO_COMPACT: "1",
-			},
-			maxTurns: 1,
-			// bypassPermissions makes tool containment the only gate, so the probe
-			// gets BOTH layers: the standard bridge isolation lists AND a deny-all
-			// PreToolUse hook — a /usage probe has no business executing anything.
-			permissionMode: "bypassPermissions",
-			...CLAUDE_BRIDGE_TOOL_ISOLATION,
-			hooks: { PreToolUse: [{ hooks: [denyAllToolsHook()] }] },
-			...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
-			spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
-			...makeCliDebugOptions("account-probe"),
-		},
-	});
-	const onAbort = () => {
-		void probe.interrupt().catch(() => {});
-		try { probe.close(); } catch {}
-	};
-	if (input.signal?.aborted) onAbort();
-	else input.signal?.addEventListener("abort", onAbort, { once: true });
-	let controls: Promise<{
-		identity?: { email?: string; organization?: string; subscriptionType?: string; authMethod?: string };
-		usage?: unknown;
-	}> | undefined;
-	let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-	const deadline = new Promise<"deadline">((resolveDeadline) => {
-		deadlineTimer = setTimeout(() => {
-			debug(`account-probe: deadline expired for ${input.profile.label}; killing probe child`);
-			onAbort();
-			resolveDeadline("deadline");
-		}, input.deadlineMs ?? ACCOUNT_PROBE_DEADLINE_MS);
-		deadlineTimer.unref?.();
-	});
-	const consume = (async () => {
+	const outcome = await runUsageChild({
+		...input, purpose: "account-probe", env: subscriberProfileEnv(input.profile), configuredExecutable: config.provider?.pathToClaudeCodeExecutable,
+	}, async (probe) => {
+		let controls: Promise<ProfileUsage> | undefined;
 		for await (const message of probe) {
-			if (message.type === "system" && (message as any).subtype === "init" && !controls) {
+			if (message.type === "system" && message.subtype === "init" && !controls) {
 				controls = Promise.allSettled([
 					probe.accountInfo(),
 					probe.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(),
@@ -181,20 +193,43 @@ export async function probeClaudeAccountProfile(input: {
 			}
 		}
 		return controls ? await controls : {};
-	})();
+	});
+	if (outcome.kind === "timeout") debug(`account-probe: deadline expired for ${input.profile.label}; killed probe child`);
+	return outcome.kind === "complete" ? outcome.result : {};
+}
+
+export type CredentialRefreshOutcome = "complete" | "launch-failed" | "timeout" | "cancelled";
+
+export async function refreshConnectorCredentials(input: {
+	cwd: string;
+	childEnv: NodeJS.ProcessEnv;
+	configuredExecutable?: string;
+	credentialDir: string;
+	signal: AbortSignal;
+}): Promise<CredentialRefreshOutcome> {
+	const { childEnv, credentialDir, ...launch } = input;
+	const env = subscriberProfileEnv({ configDir: childEnv.CLAUDE_CONFIG_DIR }, childEnv);
+	delete env.CLAUDE_CODE_OAUTH_TOKEN;
+	env.CLAUDE_SECURESTORAGE_CONFIG_DIR = credentialDir;
+	env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 	try {
-		// The race — not close() alone — is what guarantees the promise settles: a
-		// truly wedged child can survive close(), and then the for-await above
-		// never ends.
-		const result = await Promise.race([consume, deadline]);
-		return result === "deadline" ? {} : result;
-	} finally {
-		clearTimeout(deadlineTimer);
-		input.signal?.removeEventListener("abort", onAbort);
-		probe.close();
-		// After a deadline kill the consumer may still reject; that outcome is
-		// already accounted for.
-		void consume.catch(() => {});
+		const outcome = await runUsageChild({ ...launch, env, purpose: "credential-refresh" }, async (probe) => {
+			// The bundled CLI's /usage command can save its replacement token
+			// after emitting the result. Wait for its iterator to finish.
+			let rejected = false;
+			try {
+				for await (const message of probe) {
+					if (message.type === "assistant" && message.error === "authentication_failed") rejected = true;
+				}
+			} catch (error) {
+				if (!rejected && classifyClaudeFailure(error) !== "auth") throw error;
+			}
+		});
+		return outcome.kind;
+	} catch {
+		// The caller still checks the stored credential. Child errors can
+		// contain credentials or arbitrary stderr, so carry only the category.
+		return input.signal.aborted ? "cancelled" : "launch-failed";
 	}
 }
 
