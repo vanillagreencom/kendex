@@ -280,10 +280,9 @@ fn overseer_marks(
     read: &Read,
 ) -> Flow {
     let context = match read {
-        Read::Measured { tokens, window, .. } => Some(format!(
-            "{tokens}:{}",
-            window.map(|w| w.to_string()).unwrap_or_default()
-        )),
+        Read::Measured { tokens, window, .. } => {
+            Some(judge.context_sample(turn, *tokens, *window).argument())
+        }
         Read::Unbound(_) | Read::Unmeasured(_) | Read::Compacted => None,
     };
     let harness = match read {
@@ -344,6 +343,7 @@ fn overseer_marks(
     };
     let decision = judged.decision.unwrap_or(Value::Null);
     let cap = marks::decision_cap(&decision);
+    let codex_mark = decision["context_mark_tokens"].as_u64();
     let instruction = judge.instruction(turn, decision, Some(kind.word()))?;
     let window = match read {
         Read::Measured {
@@ -361,6 +361,7 @@ fn overseer_marks(
         mark: judged.mark,
         window,
         cap,
+        codex_mark,
         instruction,
     });
     if let Some(reset) = reset {
@@ -545,6 +546,7 @@ fn gap_record(turn: &mut Turn, mailbox: &Path, session: &str, key: &str, gap: &s
         window: None,
         model: None,
         capacity_source: None,
+        codex: None,
         session_id: nul(session),
         pane_key: Some(key.to_owned()),
         transcript: None,
@@ -828,6 +830,7 @@ fn tool_mark(turn: &mut Turn, judge: &Judge, read: &Read) -> Flow<bool> {
             let decision = marks["context_decision"].clone();
             let kind = MarkKind::Context;
             let cap = marks::decision_cap(&decision);
+            let codex_mark = decision["context_mark_tokens"].as_u64();
             let instruction = judge.instruction(turn, decision, Some(kind.word()))?;
             let said = Said::ControllerMark(Box::new(Reached {
                 kind,
@@ -835,6 +838,7 @@ fn tool_mark(turn: &mut Turn, judge: &Judge, read: &Read) -> Flow<bool> {
                 mark: pct.to_string(),
                 window: window.map(|w| w.to_string()).unwrap_or_default(),
                 cap,
+                codex_mark,
                 instruction,
             }));
             turn.note(&said, "");

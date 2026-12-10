@@ -1,7 +1,7 @@
 //! What a harness session's context holds, read from the file the harness
 //! itself writes for the session and never from a pane: the tokens the last
-//! response left in the context, the window a reading is judged against
-//! where that window is a verified point, and the model. One reader per
+//! response left in the context, the window the harness reports or the
+//! adapter verifies, and the model. One reader per
 //! harness, for every caller; a value only the caller's own rules know (a
 //! launch's compaction overrides, a window a hook payload named) comes in
 //! as an argument.
@@ -21,9 +21,9 @@ use crate::reading::Reading;
 /// What one read of a session's file found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Usage {
-    /// The last usage line's figures. `window` is the point the harness
-    /// stops or compacts at where that point is verified, `None` where the
-    /// effective configuration leaves it unresolved.
+    /// The last usage line's figures. For Codex, `window` is the reported
+    /// model window. Other adapters report the point the harness stops or
+    /// compacts at when they can verify it.
     Measured {
         tokens: u64,
         window: Option<u64>,
@@ -421,13 +421,14 @@ pub fn read_claude_hook(path: &Path) -> Result<(Usage, Option<&'static str>), St
     Ok((usage, source))
 }
 
+/// The capacity source of the model window a Codex rollout reports.
+pub const CODEX_WINDOW_SOURCE: &str = "model_context_window from the Codex token_count event";
+
 /// One reading of a Codex rollout: the last `token_count` event's
-/// `last_token_usage.total_tokens`, the model the last `turn_context` names.
-/// The event's `model_context_window` is the verified point only where
-/// `floor`, the count below which the session's settings let no compaction
-/// fire ([`codex_compaction_floor`]), is no smaller than that window; no
-/// floor leaves the point unresolved and never discards the count.
-pub fn codex(text: &str, floor: Option<u64>) -> Result<Usage, String> {
+/// `last_token_usage.total_tokens` and `model_context_window`, and the
+/// model the last `turn_context` names. The compaction limit comes from
+/// the session's settings, read separately by [`codex_compaction_floor`].
+pub fn codex(text: &str) -> Result<Usage, String> {
     let mut turn = Named::default();
     let mut last: Option<Option<(u64, Option<u64>)>> = None;
     for line in objects(text) {
@@ -441,7 +442,7 @@ pub fn codex(text: &str, floor: Option<u64>) -> Result<Usage, String> {
             Some(Response::Spent(spent)) => {
                 last = Some(Some((
                     spent.context,
-                    spent.window.filter(|w| floor.is_some_and(|f| f >= *w)),
+                    spent.window.filter(|window| *window > 0),
                 )));
             }
         }
@@ -1400,11 +1401,11 @@ mod tests {
     }
 
     #[test]
-    fn a_codex_rollout_names_its_window_only_where_no_compaction_fires_below_it() {
+    fn a_codex_rollout_reports_the_window_of_its_last_token_count() {
         let last = [
             codex_context("gpt-6-astra"),
             codex_count(1000, 258_400),
-            codex_count(232_560, 258_400),
+            codex_count(474_305, 475_000),
         ]
         .join("\n");
         let null_info = [
@@ -1418,29 +1419,14 @@ mod tests {
             r#"{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{},"model_context_window":258400}}}"#.to_owned(),
         ]
         .join("\n");
-        let rows: [(&str, Option<u64>, Usage); 7] = [
-            (
-                &last,
-                Some(u64::MAX),
-                measured(232_560, Some(258_400), "gpt-6-astra"),
-            ),
-            (
-                &last,
-                Some(258_400),
-                measured(232_560, Some(258_400), "gpt-6-astra"),
-            ),
-            (&last, Some(258_399), measured(232_560, None, "gpt-6-astra")),
-            (&last, None, measured(232_560, None, "gpt-6-astra")),
-            (
-                &null_info,
-                Some(u64::MAX),
-                measured(1000, Some(258_400), "gpt-6-astra"),
-            ),
-            (&unread, Some(u64::MAX), Usage::Unread),
-            (&codex_context("gpt-6-astra"), Some(u64::MAX), Usage::Absent),
+        let rows: [(&str, Usage); 4] = [
+            (&last, measured(474_305, Some(475_000), "gpt-6-astra")),
+            (&null_info, measured(1000, Some(258_400), "gpt-6-astra")),
+            (&unread, Usage::Unread),
+            (&codex_context("gpt-6-astra"), Usage::Absent),
         ];
-        for (text, floor, want) in rows {
-            assert_eq!(codex(text, floor), Ok(want), "{text} {floor:?}");
+        for (text, want) in rows {
+            assert_eq!(codex(text), Ok(want), "{text}");
         }
     }
 
@@ -1795,8 +1781,8 @@ mod tests {
         let path = root.path().join("rollout.jsonl");
         std::fs::write(&path, measured_rollout()).unwrap();
         assert_eq!(
-            read_file(&path, |t| codex(t, None)),
-            Ok(measured(264_601, None, "gpt-6.1-sol"))
+            read_file(&path, codex),
+            Ok(measured(264_601, Some(400_000), "gpt-6.1-sol"))
         );
     }
 

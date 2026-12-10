@@ -281,6 +281,7 @@ pub enum Said {
         window: Option<u64>,
         cap: String,
         mark: u32,
+        codex_mark: Option<u64>,
         instruction: String,
     },
     /// An attached launch, as `TOOL tokens=N`, at the context mark.
@@ -452,6 +453,7 @@ pub struct Reached {
     pub mark: String,
     pub window: String,
     pub cap: String,
+    pub codex_mark: Option<u64>,
     pub instruction: String,
 }
 
@@ -729,22 +731,26 @@ impl Said {
                     mark,
                     window,
                     cap,
+                    codex_mark,
                     instruction,
                 } = reached.as_ref();
-                match kind {
-                agent_runtime::controller::views::MarkKind::Context => format!(
+                match (kind, codex_mark) {
+                (agent_runtime::controller::views::MarkKind::Context, Some(codex_mark)) => format!(
+                    "At {value} tokens used, this overseer reached its {codex_mark}-token handoff mark. Succeed this session at the next safe point.\n{instruction}"
+                ),
+                (agent_runtime::controller::views::MarkKind::Context, None) => format!(
                     "this overseer requires handoff under the shared context rule at {value} tokens used. Handoff is required at {cap} tokens used, or strictly past {mark} percent of the printed window ({window} tokens). Succeed this session yourself at the next safe point. Context is reported at every tool call and turn end; the watch reports account triggers.\n{instruction}"
                 ),
-                agent_runtime::controller::views::MarkKind::Headroom => format!(
+                (agent_runtime::controller::views::MarkKind::Headroom, _) => format!(
                     "The orch runtime reads the account this overseer runs its credential out of as having {value} percent headroom left, at or below the AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT mark of {mark}. Succeed this session yourself: a walled overseer runs no turn at all, so it reads no mail, handles no event and cannot hand over once the wall lands.\n{instruction}"
                 ),
-                agent_runtime::controller::views::MarkKind::Rate => format!(
+                (agent_runtime::controller::views::MarkKind::Rate, _) => format!(
                     "The orch runtime projects that this overseer account will reach its wall in {value} minutes, at or before the ORCH_OVERSEER_WALL_MINUTES mark of {mark}. Succeed this session yourself before the account walls.\n{instruction}"
                 ),
-                agent_runtime::controller::views::MarkKind::Memory => format!(
+                (agent_runtime::controller::views::MarkKind::Memory, _) => format!(
                     "The orch runtime reads the memory of this overseer's harness process at {value} percent of its cgroup cap, at or past the ORCH_OVERSEER_MEMORY_PCT mark of {mark}. Succeed this session yourself before the cap ends it with no handoff.\n{instruction}"
                 ),
-                agent_runtime::controller::views::MarkKind::Dead =>
+                (agent_runtime::controller::views::MarkKind::Dead, _) =>
                     "The dead-session mark applies only to successor requests for stopped sessions.".to_owned(),
                 }
             }
@@ -865,6 +871,7 @@ impl Said {
             Said::WindowUnread(model) => format!(
                 "the adapter read this session's tokens but could not verify its compaction point from the effective settings and window for {model}. The reading is below the independent token cap. The percentage mark is unmeasured, and the account mark is judged as usual"
             ),
+            Said::CompactionUnread("codex") => "The Codex compaction settings could not be read. The token cap and any model window in the rollout still determine the handoff mark.".to_owned(),
             Said::CompactionUnread(harness) => format!(
                 "the {harness} compaction settings could not be read. The token cap is still judged; the percentage mark has no verified point:"
             ),
@@ -878,9 +885,18 @@ impl Said {
             ),
             Said::Context {
                 tokens,
+                codex_mark: Some(codex_mark),
+                instruction,
+                ..
+            } => format!(
+                "At {tokens} tokens used, this lane reached its {codex_mark}-token handoff mark. Write the handoff so the next session can continue the work.\n{instruction}"
+            ),
+            Said::Context {
+                tokens,
                 window,
                 cap,
                 mark,
+                codex_mark: None,
                 instruction,
             } => format!(
                 "this lane requires handoff under the shared context rule: tokens used={tokens}, effective capacity={}. Handoff is required at {cap} tokens used, or strictly past {mark} percent of the printed window. An empty capacity means unknown. No handoff record stands. Write the handoff so the next session can continue the work.\n{instruction}",
