@@ -7516,7 +7516,7 @@ fn merged_close_answers() -> Value {
         MERGED_CLOSE_LIST: {"body": [pull.clone()]},
         "repos/o/r/pulls/7": {"body": pull},
         "graphql number=7 cursor=": pull_seven_timeline(),
-        "sign-in": {},
+        "sign-in": {"stored": "valid"},
     })
 }
 
