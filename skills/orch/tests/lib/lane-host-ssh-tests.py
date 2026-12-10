@@ -5,8 +5,9 @@ close, and list, which reads the inventory every verb reads first.
 """
 import json
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -301,6 +302,147 @@ exit 2
             self.assertEqual(error.exception.reply(),
                              {"key": "worker-seat-unconfirmed", "cause": "runtime-usage"})
             self.assertEqual((root / "calls").read_text().splitlines(), ["--access-only"])
+
+    def test_a_claude_registration_lasts_while_its_assignment_may_launch_on_the_staged_token(self):
+        class Staging(Exception):
+            pass
+
+        def failed_launch(assignment, _phase):
+            with assignment.seat.admission(assignment.registration, assignment.process):
+                raise Staging
+
+        def close(assignment, phase):
+            assignment.close(phase)
+
+        def stop(assignment, phase):
+            assignment.stop(phase)
+
+        # name, registered before, phase, operation, raised, registered after, process record after
+        rows = [
+            ("a first staging fails", False, "prepared", failed_launch, Staging, False, True),
+            ("a relaunch's staging fails", True, "prepared", failed_launch, Staging, True, True),
+            ("stop confirms the group gone", True, "prepared", stop, None, False, True),
+            ("stop resumed after it recorded stopped", True, "stopped", stop, None, False, True),
+            ("close", True, "prepared", close, None, False, False),
+        ]
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        for name, registered, phase, operation, raised, kept, process_kept in rows:
+            with self.subTest(name), tempfile.TemporaryDirectory(dir=scratch) as directory:
+                base = Path(directory)
+                seat_dir, root = base / "provider/claude/seat", base / "root"
+                seat_dir.mkdir(parents=True)
+                root.mkdir()
+                args = SimpleNamespace(seat_dir=seat_dir, seat_harness="claude", uid=os.getuid(), root=root)
+                seat = self.entry["WorkerSeat"](args, "provider")
+                entry = seat_dir.stat()
+                seat.identity = (entry.st_dev, entry.st_ino)
+                assignment_type = self.entry["Assignment"]
+                assignment = assignment_type.__new__(assignment_type)
+                assignment.root, assignment.root_fd = root, os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                self.addCleanup(os.close, assignment.root_fd)
+                assignment.seat, assignment.fleet, assignment.uid = seat, None, os.getuid()
+                assignment.binding = {"item": "test-1"}
+                assignment.record = root / "test-1.json"
+                assignment.registration = "test-1.g1"
+                assignment.process = root / "test-1.g1.process"
+                assignment.checkout = root / "test-1.g1.checkout"
+                assignment.seat_view = root / "test-1.g1.seat"
+                assignment.process_result = mock.Mock(return_value={"stop": {"outcome": "already-gone"}})
+                assignment.write_phase(phase)
+                assignment.process.write_text("{}")
+                registration = seat_dir / ".fenced-assignments" / assignment.registration
+                if registered:
+                    with seat.admission(assignment.registration, assignment.process):
+                        pass
+                if raised is None:
+                    operation(assignment, phase)
+                else:
+                    with self.assertRaises(raised):
+                        operation(assignment, phase)
+                self.assertEqual((registration.exists(), assignment.process.exists()), (kept, process_kept))
+
+    def test_a_claude_relaunch_retires_the_old_group_record_before_renewal_can_read_it(self):
+        class Staging(Exception):
+            pass
+
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        for group, stage_fails, refusal in (
+            ({"reading": "gone"}, False, None),
+            ({"reading": "gone"}, True, None),
+            ({"reading": "live"}, False, {"key": "group-live", "cause": None}),
+            ({"reading": "unreadable", "cause": "stat-unread"}, False,
+             {"key": "group-unread", "cause": "stat-unread"}),
+        ):
+            with self.subTest(group=group, stage_fails=stage_fails), ExitStack() as stack:
+                base = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
+                seat_dir, root = base / "provider/claude/seat", base / "root"
+                seat_dir.mkdir(parents=True)
+                root.mkdir()
+                args = SimpleNamespace(seat_dir=seat_dir, seat_harness="claude", uid=os.getuid(), root=root)
+                seat = self.entry["WorkerSeat"](args, "provider")
+                seat.check = mock.Mock()
+                assignment_type = self.entry["Assignment"]
+                assignment = assignment_type.__new__(assignment_type)
+                assignment.root, assignment.root_fd = root, os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, assignment.root_fd)
+                assignment.seat, assignment.uid = seat, os.getuid()
+                assignment.registration = "test-1.g1"
+                assignment.process = root / "test-1.g1.process"
+                assignment.seat_view = root / "test-1.g1.seat"
+                assignment.seat_view.mkdir()
+                old_record = "previous group record"
+                assignment.process.write_text(old_record)
+                with seat.admission(assignment.registration, assignment.process):
+                    pass
+                registration = seat_dir / ".fenced-assignments" / assignment.registration
+                credentials_lock = seat_dir / ".lanes-refresh.lock"
+                admit = seat.admission
+
+                @contextmanager
+                def read_at_unlock(name, process):
+                    with admit(name, process):
+                        yield
+                    with credentials_lock.open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        recorded = Path(json.loads(registration.read_text())["process"])
+                        self.assertEqual(recorded, assignment.process)
+                        self.assertFalse(recorded.exists())
+
+                seat.admission = read_at_unlock
+
+                def check_locked():
+                    with credentials_lock.open("rb") as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(assignment.process.read_text(), old_record)
+
+                def read_group(_verb):
+                    check_locked()
+                    return group
+
+                def stage(_source, _target):
+                    check_locked()
+                    if stage_fails:
+                        raise Staging
+
+                assignment.process_result = mock.Mock(side_effect=read_group)
+                assignment.copy_sign_in = mock.Mock(side_effect=stage)
+                if refusal is not None:
+                    with self.assertRaises(self.entry["Refusal"]) as error:
+                        assignment.seat_mount()
+                    self.assertEqual(error.exception.reply(), refusal)
+                    assignment.copy_sign_in.assert_not_called()
+                elif stage_fails:
+                    with self.assertRaises(Staging):
+                        assignment.seat_mount()
+                else:
+                    assignment.seat_mount()
+                assignment.process_result.assert_called_once_with("group")
+                self.assertEqual(json.loads(registration.read_text())["process"], str(assignment.process))
+                if refusal is not None or stage_fails:
+                    self.assertEqual(assignment.process.read_text(), old_record)
 
     def test_final_gate_frame_distinguishes_a_refusal_from_successful_exec_eof(self):
         for frame in (b"", b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"io-failed","cause":"errno-2"}}\n'):
@@ -5894,6 +6036,27 @@ readlink /proc/self/ns/pid
             ["worker-seat-untrusted", "cause=seat-view-legacy"]
         assert call("close", legacy, seat=seat)["seat"] == {"returned": False, "cause": "write-back-disabled"}
         assert enrolled.read_bytes() == original and not staged.exists()
+
+        # A renewal may rotate the enrolled token once a launch's group is
+        # gone; the read-only view cannot refresh, so a relaunch needs the new one.
+        relaunched = "claude-relaunched"
+        seat = enroll("claude", relaunched, {"claudeAiOauth": {
+            "accessToken": "fixture-first", "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}})
+        enrolled = seat[1] / filename
+        call("create", relaunched, seat=seat)
+        for token in ("fixture-first", "fixture-renewed"):
+            renewed = enrolled.with_name("renewed")
+            renewed.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": token, "expiresAt": 2_000_000_000_000, "refreshToken": "fixture-refresh"}}))
+            os.chown(renewed, 1, 1)
+            renewed.chmod(0o600)
+            renewed.replace(enrolled)
+            launched = invoke(route_words(relaunched, f"""
+sign_in=$(<"$CLAUDE_CONFIG_DIR/{filename}")
+case "$sign_in" in *'"{token}"'*) ;; *) exit 45 ;; esac
+""", seat=seat))
+            assert launched.returncode == 0, (token, launched)
+        assert call("close", relaunched, seat=seat)["state"] == "closed"
 
     # Each probe of the export path names its own cause.
     linked = fixture / "linked-export"

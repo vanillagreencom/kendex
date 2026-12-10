@@ -28,6 +28,13 @@
 //! attempt whose caller ended at its ceiling writes none. Where a confined
 //! Claude worker runs on that account, the schedule's next pass logs the
 //! token the step renewed as not due; otherwise the renewal leaves no line.
+//!
+//! A fenced Claude worker runs on a staged copy of its account's access
+//! token, which a refresh-token grant retires. lane-host-worker admits such
+//! an assignment only under the credentials lock, registering it in the
+//! account's [`FENCED`] folder before it stages the token, so a renewal
+//! holding that lock has closed admission; its grant goes out only once
+//! every registered assignment reads stopped ([`fenced_unstopped`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -72,6 +79,13 @@ const STEP_ARG: &str = "accounts-renewal-step";
 const LOG: &str = "renewal.log";
 const LOG_PREVIOUS: &str = "renewal.log.1";
 const LOG_CAP: u64 = 1024 * 1024;
+/// The folder in a Claude account's config directory where lane-host-worker
+/// registers each fenced assignment that may launch on a staged copy of the
+/// account's access token, from its first launch to its stop: one file per
+/// assignment, `ITEM.GENERATION`, holding `{"process": PATH}`, the group
+/// record `process lead` writes for it.
+/// A name with a leading `.` is a write's temporary file.
+const FENCED: &str = ".fenced-assignments";
 /// What `codex app-server` reads on stdin for a renewal: the handshake,
 /// then `account/read` with `refreshToken`, the request its protocol
 /// documents as asking the CLI to refresh its token before answering.
@@ -222,7 +236,10 @@ pub fn step(first: Option<&OsStr>) -> bool {
 /// The renewal under the credentials lock: agent-runtime's record lock,
 /// and where `flock(1)` is not on `PATH` the `mkdir` mutex the shell
 /// renewers take there instead, so either kind of renewer excludes the
-/// other. `grant` is the Claude renewal, [`claude`] outside a test.
+/// other. `grant` is the Claude renewal, [`claude`] outside a test, sent
+/// only once no fenced assignment on the account is left running.
+/// The lock is held through the grant and the file's write, so each fenced
+/// launch admitted after it stages the renewed token.
 #[allow(
     clippy::disallowed_methods,
     reason = "the credentials lock every renewer of an account takes, through agent-runtime's record lock and, where flock(1) is absent, its mkdir mutex; the one wait is the lock's"
@@ -272,7 +289,10 @@ fn renew_here(
             | Credential::Missing(_)
             | Credential::Invalid(_)
             | Credential::NoToken { .. } => match step.harness {
-                Harness::Claude => grant(step, now),
+                Harness::Claude => match fenced_unstopped(Path::new(&step.dir)) {
+                    Ok(()) => grant(step, now),
+                    Err(refused) => Err(refused),
+                },
                 Harness::Codex | Harness::Copilot | Harness::Pi => codex(&step.dir, step.now),
             },
         })
@@ -295,6 +315,87 @@ fn renew_here(
             ),
         })
     })
+}
+
+/// Whether every fenced assignment registered on the Claude account at
+/// `dir` reads stopped; else the refusal naming each one that does not,
+/// with the reason. With no [`FENCED`] folder no assignment was ever
+/// admitted on the account. A registration that cannot be read, or an
+/// assignment whose stop cannot be read, is no confirmed stop.
+fn fenced_unstopped(dir: &Path) -> Result<(), Refused> {
+    let registry = dir.join(FENCED);
+    let unread = |e: std::io::Error| {
+        Refused::own(
+            "error",
+            format!(
+                "the fenced assignments in {} could not be read: {e}",
+                registry.display()
+            ),
+        )
+    };
+    let entries = match std::fs::read_dir(&registry) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unread(e)),
+    };
+    let mut unstopped = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(unread)?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(cause) = assignment_running(&entry.path()) {
+            unstopped.push(format!("{name} ({cause})"));
+        }
+    }
+    if unstopped.is_empty() {
+        return Ok(());
+    }
+    unstopped.sort();
+    Err(Refused::own(
+        "unreachable",
+        format!(
+            "fenced assignments on the account are not confirmed stopped: {}",
+            unstopped.join(", ")
+        ),
+    ))
+}
+
+/// Why the fenced assignment registered at `registration` may still run,
+/// `None` once it is stopped or its stop removed the registration.
+///
+/// Stopped is the recorded group gone, leader and members
+/// ([`crate::process::group_table`]). The assignment runs in the worker
+/// view, a Bubblewrap sandbox in a pid namespace under that leader: a
+/// process that leaves the group or daemonizes stays in the namespace, and
+/// the leader's exit sends SIGKILL down the sandbox (`--die-with-parent`)
+/// and the namespace's init takes every process in it (pid_namespaces(7)).
+/// No group record is an assignment staged but not yet started, which
+/// holds the token it is about to run on.
+fn assignment_running(registration: &Path) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Registration {
+        process: PathBuf,
+    }
+    let bytes = match std::fs::read(registration) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some("registration-unreadable"),
+    };
+    let process = match serde_json::from_slice::<Registration>(&bytes) {
+        Ok(Registration { process }) if process.is_absolute() => process,
+        Ok(_) | Err(_) => return Some("registration-unreadable"),
+    };
+    match crate::group::read(&process) {
+        Ok(None) => Some("not-started"),
+        Err(_) => Some("record-unreadable"),
+        Ok(Some(leader)) => match crate::process::group_table(&leader) {
+            crate::reading::Reading::Gone => None,
+            crate::reading::Reading::Live(_) => Some("running"),
+            crate::reading::Reading::Unreadable { cause } => Some(cause),
+        },
+    }
 }
 
 /// A refresh-token grant at the Claude token endpoint, the new token, the
@@ -972,6 +1073,364 @@ fn confined_homes(pids: &[u32], notes: &mut Vec<String>) -> Vec<(u32, String)> {
         }
     }
     homes
+}
+
+/// The order of a Claude renewal against the fenced assignments on its
+/// account: admission closed while the renewal runs, and no grant while an
+/// admitted assignment may still run.
+#[cfg(test)]
+mod fenced_tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const NOW: u64 = 1_800_000_000;
+
+    /// A Claude account folder whose access token is due, as the renewal step
+    /// is asked to renew it.
+    fn due_account(dir: &Path) -> Step {
+        std::fs::write(
+            usage::credential_path(Harness::Claude, dir.to_str().unwrap()),
+            json!({"claudeAiOauth": {
+                "accessToken": "fixture-access", "refreshToken": "fixture-refresh",
+                "expiresAt": (NOW - 60) * 1000,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        Step {
+            harness: Harness::Claude,
+            dir: dir.to_str().unwrap().to_owned(),
+            now: NOW,
+            client_id: None,
+            token_url: String::new(),
+        }
+    }
+
+    fn granted() -> Result<Live, Refused> {
+        Ok(Live {
+            token: "fixture-renewed".to_owned(),
+            expires_ms: (NOW + 28_800) * 1000,
+            renewed: true,
+        })
+    }
+
+    /// One renewal of the account at `step`: its answer and how many grants
+    /// it sent, `during` run inside each grant.
+    fn renew_counting(step: &Step, during: impl Fn()) -> (Result<Live, Refused>, usize) {
+        let grants = AtomicUsize::new(0);
+        let answer = renew_here(
+            step,
+            false,
+            || NOW,
+            |_, _| {
+                grants.fetch_add(1, Ordering::SeqCst);
+                during();
+                granted()
+            },
+        );
+        (answer, grants.into_inner())
+    }
+
+    /// What lane-host-worker registers for an assignment: its name in the
+    /// account's fenced folder and its group record's path.
+    fn register(account: &Path, name: &str, process: &Path) {
+        let registry = account.join(FENCED);
+        std::fs::create_dir_all(&registry).unwrap();
+        std::fs::write(registry.join(name), json!({"process": process}).to_string()).unwrap();
+    }
+
+    /// A process group this test leads and records as `process lead` does,
+    /// killed and reaped on drop, with any member it left behind.
+    struct Group {
+        leader: Child,
+        member: Option<u32>,
+    }
+
+    impl Group {
+        /// `script` run by `sh` as the leader of a new group; it says `ready`
+        /// once running, with any pid it adds, then waits on its stdin.
+        fn start(script: &str) -> (Group, crate::process::Identity) {
+            let mut leader = Command::new("sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            BufReader::new(leader.stdout.take().unwrap())
+                .read_line(&mut said)
+                .unwrap();
+            let member = said.trim().strip_prefix("ready").unwrap().trim();
+            let member = (!member.is_empty()).then(|| member.parse().unwrap());
+            let identity = match crate::process::identity(leader.id()) {
+                crate::reading::Reading::Live(identity) => identity,
+                other => panic!("the leader's identity: {other:?}"),
+            };
+            (Group { leader, member }, identity)
+        }
+
+        /// The leader exits and is reaped; a member it left keeps running.
+        fn end_leader(&mut self) {
+            drop(self.leader.stdin.take());
+            self.leader.wait().unwrap();
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            let _ = self.leader.kill();
+            let _ = self.leader.wait();
+            if let Some(member) = self.member {
+                let _ = Command::new("kill")
+                    .args(["-KILL", &member.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    #[test]
+    fn a_claude_renewal_sends_its_grant_only_once_each_fenced_assignment_on_the_account_reads_stopped()
+     {
+        #[derive(Clone, Copy)]
+        enum Plant {
+            /// The leader still runs.
+            Running,
+            /// The leader exited; a process it started in its group still runs.
+            MemberLeft,
+            /// The leader exited with no member left.
+            Gone,
+            /// Staged, with no group record yet.
+            NotStarted,
+            /// A group record that does not read.
+            RecordUnreadable,
+            /// A registration that does not read.
+            RegistrationUnreadable,
+            /// A write's temporary file, which registers nothing.
+            Temporary,
+        }
+        struct Row {
+            name: &'static str,
+            plants: &'static [(&'static str, Plant)],
+            /// No fenced folder at all.
+            no_folder: bool,
+            /// The registrations the refusal names; empty where the grant goes.
+            named: &'static [&'static str],
+        }
+        let rows = [
+            Row {
+                name: "no fenced folder",
+                plants: &[],
+                no_folder: true,
+                named: &[],
+            },
+            Row {
+                name: "an empty fenced folder",
+                plants: &[],
+                no_folder: false,
+                named: &[],
+            },
+            Row {
+                name: "a write's temporary file",
+                plants: &[(".tmp-a", Plant::Temporary)],
+                no_folder: false,
+                named: &[],
+            },
+            Row {
+                name: "a stopped assignment",
+                plants: &[("lane-a.g1", Plant::Gone)],
+                no_folder: false,
+                named: &[],
+            },
+            Row {
+                name: "a running assignment",
+                plants: &[("lane-a.g1", Plant::Running)],
+                no_folder: false,
+                named: &["lane-a.g1"],
+            },
+            Row {
+                name: "a leader gone with a member of its group left",
+                plants: &[("lane-a.g1", Plant::MemberLeft)],
+                no_folder: false,
+                named: &["lane-a.g1"],
+            },
+            Row {
+                name: "an assignment staged and not yet started",
+                plants: &[("lane-a.g1", Plant::NotStarted)],
+                no_folder: false,
+                named: &["lane-a.g1"],
+            },
+            Row {
+                name: "an unreadable group record",
+                plants: &[("lane-a.g1", Plant::RecordUnreadable)],
+                no_folder: false,
+                named: &["lane-a.g1"],
+            },
+            Row {
+                name: "an unreadable registration",
+                plants: &[("lane-a.g1", Plant::RegistrationUnreadable)],
+                no_folder: false,
+                named: &["lane-a.g1"],
+            },
+            Row {
+                name: "one stopped beside one running",
+                plants: &[("lane-a.g1", Plant::Gone), ("lane-b.g2", Plant::Running)],
+                no_folder: false,
+                named: &["lane-b.g2"],
+            },
+        ];
+        for row in rows {
+            let temp = tempfile::tempdir().unwrap();
+            let account = temp.path().join("account");
+            let provider = temp.path().join("provider");
+            std::fs::create_dir(&account).unwrap();
+            std::fs::create_dir(&provider).unwrap();
+            if !row.no_folder {
+                std::fs::create_dir(account.join(FENCED)).unwrap();
+            }
+            let mut groups = Vec::new();
+            for &(name, plant) in row.plants {
+                let process = provider.join(format!("{name}.process"));
+                let record = |identity: &crate::process::Identity| {
+                    std::fs::write(&process, serde_json::to_vec(identity).unwrap()).unwrap();
+                };
+                match plant {
+                    Plant::Running => {
+                        let (group, identity) = Group::start("echo ready; read go");
+                        record(&identity);
+                        groups.push(group);
+                    }
+                    Plant::MemberLeft => {
+                        let (mut group, identity) = Group::start(
+                            "sleep 300 </dev/null >/dev/null 2>&1 & echo ready $!; read go",
+                        );
+                        record(&identity);
+                        group.end_leader();
+                        groups.push(group);
+                    }
+                    Plant::Gone => {
+                        let (mut group, identity) = Group::start("echo ready; read go");
+                        record(&identity);
+                        group.end_leader();
+                        groups.push(group);
+                    }
+                    Plant::NotStarted => {}
+                    Plant::RecordUnreadable => std::fs::write(&process, "not a record").unwrap(),
+                    Plant::RegistrationUnreadable => {
+                        std::fs::write(account.join(FENCED).join(name), "{}").unwrap();
+                        continue;
+                    }
+                    Plant::Temporary => {
+                        std::fs::write(account.join(FENCED).join(name), "{").unwrap();
+                        continue;
+                    }
+                }
+                register(&account, name, &process);
+            }
+            let step = due_account(&account);
+            let (answer, grants) = renew_counting(&step, || {});
+            if row.named.is_empty() {
+                assert_eq!(answer, granted(), "{}", row.name);
+                assert_eq!(grants, 1, "{}", row.name);
+                continue;
+            }
+            assert_eq!(grants, 0, "{}: a grant was sent", row.name);
+            let refused = answer.expect_err(row.name);
+            assert_eq!(
+                (refused.status.as_str(), refused.code),
+                ("unreachable", None),
+                "{}",
+                row.name
+            );
+            for &(name, _) in row.plants {
+                assert!(
+                    refused.cause.contains(name) == row.named.contains(&name),
+                    "{}: assignment {name}",
+                    row.name
+                );
+            }
+        }
+    }
+
+    /// lane-host-worker's own admission of a fenced Claude assignment on the
+    /// account at `account`, named `name` with its group record at `process`:
+    /// `admitted`, or the refusal's key.
+    fn admit(account: &Path, name: &str, process: &Path) -> String {
+        const SCRIPT: &str = r#"
+import os, runpy, sys, types
+from pathlib import Path
+entry, seat, name, process = sys.argv[1:5]
+worker = runpy.run_path(entry, run_name="lane-host-worker-fixture")
+seat = Path(seat)
+args = types.SimpleNamespace(seat_dir=seat, seat_harness="claude", uid=os.getuid(),
+                             root=seat.parent.parent.parent / "root")
+try:
+    with worker["WorkerSeat"](args, seat.parent.parent.name).admission(name, Path(process)):
+        pass
+    print("admitted")
+except worker["Refusal"] as refusal:
+    print(refusal.key)
+"#;
+        let entry =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../orch/scripts/lane-host-worker");
+        assert!(
+            entry.is_file(),
+            "orch's lane-host-worker beside this package: {}",
+            entry.display()
+        );
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(&entry)
+            .arg(account)
+            .arg(name)
+            .arg(process)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    #[test]
+    fn lane_host_worker_admits_no_fenced_assignment_while_a_claude_renewal_holds_the_account() {
+        let temp = tempfile::tempdir().unwrap();
+        // The enrolled seat's canonical place: PROVIDER/claude/SEAT.
+        let account = temp.path().join("provider").join("claude").join("seat");
+        std::fs::create_dir_all(&account).unwrap();
+        let process = temp.path().join("lane-a.g1.process");
+        let registration = account.join(FENCED).join("lane-a.g1");
+
+        let step = due_account(&account);
+        let (answer, grants) = renew_counting(&step, || {
+            assert_eq!(
+                admit(&account, "lane-a.g1", &process),
+                "worker-seat-renewing"
+            );
+            assert!(!registration.exists(), "a refused admission registered");
+        });
+        assert_eq!((answer, grants), (granted(), 1));
+
+        // Admitted once the renewal ends, its registration holds the next
+        // renewal until the assignment reads stopped.
+        assert_eq!(admit(&account, "lane-a.g1", &process), "admitted");
+        let (answer, grants) = renew_counting(&step, || {});
+        assert_eq!(grants, 0);
+        assert!(answer.unwrap_err().cause.contains("lane-a.g1"));
+        let (mut group, identity) = Group::start("echo ready; read go");
+        std::fs::write(&process, serde_json::to_vec(&identity).unwrap()).unwrap();
+        let (_, grants) = renew_counting(&step, || {});
+        assert_eq!(grants, 0, "a grant under a running assignment");
+        group.end_leader();
+        let (answer, grants) = renew_counting(&step, || {});
+        assert_eq!((answer, grants), (granted(), 1));
+    }
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -32,6 +33,11 @@ VIEW_GITHUB_KIT = Path("/opt/kendex/github")
 VIEW_FLEET = Path("/run/kendex-fleet")
 VIEW_GH_CONFIG = Path("/run/kendex-gh")
 VIEW_SEAT = Path("/run/kendex-seat")
+# agent-runtime's Claude renewal holds the account's credentials lock from its
+# due check through the renewed file's write, and sends its grant only once
+# each assignment registered in the account's fenced folder reads stopped.
+CREDENTIALS_LOCK = ".lanes-refresh.lock"
+FENCED = ".fenced-assignments"
 GITHUB_KIT_DIRECTORIES = ("scripts/lane-bin", "scripts/lib", "native", "native/git-core", "exec")
 GITHUB_KIT_PROGRAMS = (
     "scripts/lane-bin/git", "scripts/lane-bin/gh", "native/git", "native/gh",
@@ -1133,6 +1139,54 @@ class WorkerSeat:
             raise Refusal("worker-seat-untrusted", "seat-replaced")
         self.identity = identity
 
+    @contextlib.contextmanager
+    def admission(self, name, process):
+        """Admit one fenced assignment on the account while no renewal runs.
+
+        The registration names the assignment's group record for the
+        renewal's stop check, and lands before the access token is staged.
+        A failed first staging holds no token, so its registration goes; a
+        relaunch's keeps the view an earlier launch staged, and its own.
+        """
+        fd = os.open(self.path / CREDENTIALS_LOCK,
+                     os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refusal("worker-seat-renewing") from None
+            registry = self.path / FENCED
+            with contextlib.suppress(FileExistsError):
+                registry.mkdir(mode=0o700)
+            entry = registry / name
+            registered = metadata(entry) is not None
+            with tempfile.NamedTemporaryFile(mode="w", dir=registry, prefix=".", delete=False) as stream:
+                staged = Path(stream.name)
+                try:
+                    json.dump({"process": str(process)}, stream)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                    os.replace(staged, entry)
+                finally:
+                    staged.unlink(missing_ok=True)
+            directory = os.open(registry, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            try:
+                yield
+            except BaseException:
+                if not registered:
+                    entry.unlink(missing_ok=True)
+                raise
+        finally:
+            os.close(fd)
+
+    def release(self, name):
+        """Drop the registration of an assignment that can never launch again."""
+        (self.path / FENCED / name).unlink(missing_ok=True)
+
 
 class Assignment:
     def __init__(self, args, root_fd):
@@ -1155,6 +1209,8 @@ class Assignment:
         self.process = self.root / f"{stem}.process"
         # The assignment's own native config directory, never another's.
         self.seat_view = self.root / f"{stem}.seat"
+        # Its name in the Claude account's fenced folder.
+        self.registration = stem
         self.binding = {"version": 1, "uid": self.uid, "repo": self.repo,
                         "item": self.item, "assignment": self.generation}
         if args.verb.startswith("task-"):
@@ -1315,30 +1371,54 @@ class Assignment:
             # Older assignments may already hold a full sign-in. Close must
             # discard that view before another launch can use the seat.
             raise Refusal("worker-seat-untrusted", "seat-view-legacy")
-        if metadata(self.seat_view) is None:
+        if self.seat.access_only or metadata(self.seat_view) is None:
             self.seat.check()
-            stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
-            try:
-                self.copy_sign_in(self.seat.path, stage)
-                if not self.seat.access_only:
-                    staged = os.listdir(stage)
-                    if len(staged) != 1:
-                        raise Refusal("worker-seat-unconfirmed")
-                    # Close compares the enrolled file with this record, so the
-                    # record lands before the directory any close would find.
-                    self.seat.sign_in = {"name": staged[0],
-                                         "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
-                    self.write_phase(self.current_phase)
-                os.rename(stage, self.seat_view)
+        # Every Claude launch is an admission and stages the enrolled file's
+        # current token: a renewal may have rotated it after an earlier
+        # launch of this assignment ended.
+        admitted = (self.seat.admission(self.registration, self.process) if self.seat.access_only
+                    else contextlib.nullcontext())
+        with admitted:
+            previous_group = self.seat.access_only and metadata(self.process) is not None
+            if previous_group:
+                result = self.process_result("group")
+                if result.get("reading") == "live":
+                    raise Refusal("group-live")
+                if result.get("reading") != "gone":
+                    raise Refusal("group-unread", result.get("cause"))
+            if metadata(self.seat_view) is None:
+                self.stage_seat()
+            elif self.seat.access_only:
+                self.copy_sign_in(self.seat.path, self.seat_view)
+            entry = metadata(self.seat_view)
+            if entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
+                raise Refusal("worker-seat-untrusted", "seat-view")
+            if previous_group:
+                # Until agent-runtime records the next group, renewal must
+                # see a pending launch instead of the previous group's stop.
+                self.process.unlink()
                 os.fsync(self.root_fd)
-            finally:
-                if metadata(stage) is not None:
-                    shutil.rmtree(stage)
-        entry = metadata(self.seat_view)
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
-            raise Refusal("worker-seat-untrusted", "seat-view")
         return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino),
                           writable=not self.seat.access_only)
+
+    def stage_seat(self):
+        stage = Path(tempfile.mkdtemp(dir=self.root, prefix=".seat-"))
+        try:
+            self.copy_sign_in(self.seat.path, stage)
+            if not self.seat.access_only:
+                staged = os.listdir(stage)
+                if len(staged) != 1:
+                    raise Refusal("worker-seat-unconfirmed")
+                # Close compares the enrolled file with this record, so the
+                # record lands before the directory any close would find.
+                self.seat.sign_in = {"name": staged[0],
+                                     "sha256": hashlib.sha256((stage / staged[0]).read_bytes()).hexdigest()}
+                self.write_phase(self.current_phase)
+            os.rename(stage, self.seat_view)
+            os.fsync(self.root_fd)
+        finally:
+            if metadata(stage) is not None:
+                shutil.rmtree(stage)
 
     def return_seat(self):
         if self.seat is None or metadata(self.seat_view) is None:
@@ -1622,16 +1702,19 @@ class Assignment:
     def stop(self, phase):
         if phase is None:
             return "absent"
-        if phase in ("stopped", "closing"):
-            return "stopped"
-        if phase != "stopping":
-            self.write_phase("stopping")
-        result = self.process_result("stop")
-        stopped = result.get("stop")
-        if not isinstance(stopped, dict) or stopped.get("outcome") not in ("stopped", "already-gone"):
-            cause = stopped.get("cause") or stopped.get("outcome") if isinstance(stopped, dict) else None
-            raise Refusal("process-stop-unconfirmed", cause)
-        self.write_phase("stopped")
+        if phase not in ("stopped", "closing"):
+            if phase != "stopping":
+                self.write_phase("stopping")
+            result = self.process_result("stop")
+            stopped = result.get("stop")
+            if not isinstance(stopped, dict) or stopped.get("outcome") not in ("stopped", "already-gone"):
+                cause = stopped.get("cause") or stopped.get("outcome") if isinstance(stopped, dict) else None
+                raise Refusal("process-stop-unconfirmed", cause)
+            self.write_phase("stopped")
+        # A stopped assignment never launches again, so a renewal need not
+        # wait on the token its view still holds until close.
+        if self.seat is not None and self.seat.access_only:
+            self.seat.release(self.registration)
         return "stopped"
 
     def close(self, phase):
