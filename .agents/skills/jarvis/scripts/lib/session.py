@@ -490,7 +490,7 @@ class Session:
         result, code, refusal, diagnostic = self.reply(*args, timeout=timeout, track_launch=track_launch, host=host)
         return result, code, refusal.get("key"), diagnostic
 
-    def reply(self, *args, timeout=None, track_launch=False, host=None, timeout_answers=False, overrides=None):
+    def reply(self, *args, timeout=None, track_launch=False, host=None, timeout_answers=False):
         """agent-runtime's reply to ARGS: (result, status, refusal, diagnostic),
         the refusal whole, its key, its fields as pairs and its text, or empty.
 
@@ -500,7 +500,6 @@ class Session:
         private server's environment instead. HOST, a recorded Herdr seat,
         puts the call on that seat's core."""
         env = dict(os.environ, **{name: self.env[name] for name in POLICY_NAMES if name in self.env})
-        env.update(overrides or {})
         if host is not None:
             env = dict(self.hc_env(host.socket, env), AGENT_RUNTIME_HOST="hc")
         operation = "agent-runtime " + " ".join(map(str, args[:2]))
@@ -1318,24 +1317,9 @@ class Session:
                           + str(state or refusal.get("key") or "idle") + ".", "failed")
 
         socket = self.destination(recorded["harness"], seat)
-        handoff = Path(self.home) / "state/handoff.md"
-
-        def choose(recorded):
-            # The failed session says nothing about the pool. Let the context
-            # judge keep its measured seat before walking the owner's ladder.
-            choice, code, refusal, errors = self.reply(
-                "controller", "successor", "--record", self.fleet(), "--cwd", self.home, "--predecessor",
-                predecessor(recorded).name, "--mark", "context", "--handoff", handoff,
-                overrides={"AGENT_RUNTIME_CONTROLLER_PREFERENCE": ""})
-            if code:
-                sys.stderr.write(errors)
-                raise Refusal("handover-failed", "The recorded account could not be judged: "
-                              + str(refusal.get("key")) + ".", "failed")
-            if (choice["walk"]["chosen"] or {}).get("kept"):
-                return choice
-            return self.wall_choice(recorded, "headroom", handoff)
-
-        return self._hand_over(record, "headroom", socket, cause="dead", choose=choose, policy_binding=binding)
+        # The pane cannot take another turn, but the runtime still owns
+        # retirement of the recorded foreground after proving the successor.
+        return self._hand_over(record, "headroom", socket, cause="dead", policy_binding=binding)
 
     def session_facts(self, recorded):
         """`agent-runtime deliver`'s facts of the RECORDED controller's session."""
