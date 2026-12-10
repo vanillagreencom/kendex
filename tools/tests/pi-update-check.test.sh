@@ -179,21 +179,33 @@ while IFS='|' read -r label cleared marker latest issues create rc outcome opene
   fi
 done <<<"$ROWS"
 
-world 1.6.0 1.6.0 1.6.1 none ok
+# A hold advances the last audited release while leaving the last cleared release behind.
+world 1.5.2 1.6.0 1.6.1 none ok
 run_in "$DIR"
 body=$(cat -- "$DIR/created-body")
-if refusal=$(require_issue_opening "$body" 2>&1); then
-  ok 'the issue body passes the opening check'
-else
+# Triage reads these two blocks as the plain-language opening of the filed issue.
+expected_opening='> **Story:** A new version of the coding assistant is available. Check whether the release changes affect the add-ons. Fix any problems the check finds and record the result.
+
+> **Why this matters:** A compatibility check can catch problems before users encounter them in their work.'
+if ! refusal=$(require_issue_opening "$body" 2>&1); then
   bad 'the issue body passes the opening check' "$refusal"
+elif [[ $body != "$expected_opening"$'\n\n## '* ]]; then
+  bad 'the issue body passes the opening check' "opening=${body%%$'\n\n## '*}"
+else
+  ok 'the issue body passes the opening check'
 fi
 
 reach=$(issue_marked_value "$body" 'Reached by')
 owner=$(issue_marked_value "$body" 'Owner')
+supersession=$(issue_marked_value "$body" 'Supersession')
 if ! refusal=$(LINEAR_REQUIRE_REACH=1 require_issue_reach "$body" 2 0 2>&1); then
   bad 'the issue body records its filing provenance' "$refusal"
-elif [[ $reach != *'https://github.com/fixture/repo/actions/runs/12345)'* || $owner != *'KEN-5568'* ]]; then
-  bad 'the issue body records its filing provenance' "reached-by=$reach owner=$owner"
+elif [[ $reach != *'https://github.com/fixture/repo/actions/runs/12345)'* ||
+        $reach != *"found version 1.6.1 of \`@earendil-works/pi-coding-agent\`"* ||
+        $reach != *'last audited version, 1.6.0.' ||
+        $owner != *'KEN-5568'* ||
+        $supersession != *"\`@earendil-works/pi-coding-agent\` above 1.6.0." ]]; then
+  bad 'the issue body records its filing provenance' "reached-by=$reach owner=$owner supersession=$supersession"
 else
   ok 'the issue body records its filing provenance'
 fi
