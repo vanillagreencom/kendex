@@ -637,7 +637,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - § 6's `tmp/ close-out` line reads `left to the overseer's close`.
    - A refusal keeps the worktree, and its key goes on that line.
 
-   **The close-out elsewhere.** In an unconfined lane, save the item's record for the overseer's cycle row before the close-out:
+   **The close-out elsewhere.** In an unconfined lane, save the item's record for the overseer's cycle row before the close-out. The copy to Git-ignored `tmp/cycle-state/` needs no path admission under [dev § Round Contract](../../dev/SKILL.md#round-contract).
 
    - Read its path, the reply's `result.path`, with `orch-runtime state path --item [STATE_KEY]` from `[MAIN_REPO_ROOT]`.
    - Create `[MAIN_REPO_ROOT]/tmp/cycle-state/` if needed.
@@ -650,7 +650,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - The close-out removes only the item's records, so a hold on stopping or removing a hosted lane's host does not cover it.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
-   - Where § 4 found an issue worktree, name its `tmp/` for the close-out's archive. Otherwise drop the `--archive` pair:
+   - Where § 4 found an issue worktree, pass its `tmp/` as input to `--archive`. Otherwise omit the `--archive` pair. When an archive root is configured, the command writes the tarball there without path admission.
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]" --archive [WORKTREE_PATH]/tmp

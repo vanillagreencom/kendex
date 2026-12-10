@@ -86,7 +86,9 @@ Code standards are [`../code-quality/SKILL.md`](../code-quality/SKILL.md): corre
 - A finding on a mechanism this diff introduces or arms is a fix whatever the round, unless Step 0 of the disposition flow excludes it.
 - A `Declined:` there takes one of the reason forms [`../reviewer/references/finding-disposition.md`](../reviewer/references/finding-disposition.md) § Decision flow sets out, never a label or a test count.
 
-**Admitted paths.** A delegation's `Admitted paths:` line carries the JSON set of paths the lane may change. An array lists the admitted entries. An object lists those entries in `include` and the released entries in `exclude`. Each entry covers the name and paths beneath it, with or without a trailing `/`, as defined by `covers` in `skills/orch/runtime/src/ops/admission.rs`. Use the most specific entry covering the edit. An exclusion wins if include and exclude name the same path. An empty `include` allows no edits. A delegation with no such line sets no bound.
+**Admitted paths.** A delegation's `Admitted paths:` line bounds edits to tracked repository files and new files the lane plans to commit. Git-ignored scratch writes, including the close-out copy to `tmp/cycle-state/`, need no admission. Close-out can also archive the worktree's `tmp/` to the configured archive root without path admission.
+
+The JSON array lists the admitted entries. A JSON object lists those entries in `include` and the released entries in `exclude`. Each entry covers the name and paths beneath it, with or without a trailing `/`, as defined by `covers` in `skills/orch/runtime/src/ops/admission.rs`. Use the most specific entry covering the edit. An exclusion wins if include and exclude name the same path. An empty `include` admits no repository edits within the bound. A delegation with no such line sets no bound.
 
 Check the planned paths and record the starting tree before editing. Follow [Admitted paths](workflows/dev-implement.md#241-admitted-paths) for the pre-edit check, stop and rollback in either kind of round.
 
