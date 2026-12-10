@@ -182,6 +182,11 @@ pub fn wall_room(row: &str) -> Option<Room> {
     serde_json::from_str(room).ok()
 }
 
+pub(super) fn wall_announced_at(row: &str) -> Option<u64> {
+    let (request, _) = row.split_once(ROOM_FIELD)?;
+    request.rsplit_once("|wall:")?.1.parse().ok()
+}
+
 pub(super) fn bound_wall_room(row: &str, current: Option<&Room>) -> bool {
     current.is_some_and(|room| {
         resume_cause(row, &room.target.binding.terminal.local_name()) == Some(WALL_CAUSE)

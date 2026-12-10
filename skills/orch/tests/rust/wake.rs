@@ -4809,6 +4809,7 @@ struct HerdrQuota {
     gate: PathBuf,
     slot: orch_runtime::watch::overseer::Slot,
     walks: std::cell::Cell<u32>,
+    excluded: std::cell::RefCell<Vec<String>>,
     alerts: std::cell::RefCell<Vec<String>>,
 }
 
@@ -4897,6 +4898,9 @@ while IFS= read -r line; do
         'fixture turn hit quota')
             printf '\033[2J\033[H%s\n%s\n%s\n' {quota_banner} '❯ ' '  ? for shortcuts'
             ;;
+        'fixture turn completed')
+            printf '\033[2J\033[H%s\n%s\n%s\n' 'Turn completed after sign-in' '❯ ' '  ? for shortcuts'
+            ;;
         *)
             printf '%s\n' "$line" >> {input}
             {after_input}
@@ -4943,6 +4947,7 @@ done
             gate,
             slot: orch_runtime::watch::overseer::Slot::new(),
             walks: std::cell::Cell::new(0),
+            excluded: std::cell::RefCell::new(Vec::new()),
             alerts: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -4991,6 +4996,43 @@ done
             .terminal_key()
     }
 
+    fn hook_row(
+        &self,
+        at: u64,
+        account: &Path,
+        transcript: &Path,
+        stop_failure: Option<(&str, &str)>,
+    ) {
+        use agent_runtime::rows::{self, Fields, SessionRow};
+        let dir = self.fleet.cwd.join(rows::OVERSEER_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let binding = self.state().overseer.unwrap().herdr().unwrap().unwrap();
+        let (error, message) = stop_failure.unzip();
+        rows::write_session(
+            &rows::herdr_session_file(&dir, &binding),
+            &SessionRow {
+                event: if error.is_some() {
+                    "StopFailure"
+                } else {
+                    "Stop"
+                },
+                harness: "claude",
+                account: account.to_str().unwrap(),
+                at,
+                fields: Fields {
+                    session_id: Some(self.session),
+                    transcript_path: transcript.to_str(),
+                    cwd: self.fleet.cwd.to_str(),
+                    error,
+                    message,
+                    ..Fields::default()
+                },
+            },
+            rows::WAIT,
+        )
+        .unwrap();
+    }
+
     fn pending(&self) -> Baseline {
         let mut baseline = Baseline::default();
         self.wall_to_pending(&mut baseline, 1);
@@ -5033,8 +5075,9 @@ done
                 own: Some(own),
             })
         };
-        let walk = |_: &agent_runtime::accounts::walk::WalkRequest| {
+        let walk = |request: &agent_runtime::accounts::walk::WalkRequest| {
             self.walks.set(self.walks.get() + 1);
+            self.excluded.replace(request.exclude.clone());
             Ok(Walked {
                 answer: WalkAnswer::None,
                 walk: String::new(),
@@ -5064,7 +5107,13 @@ done
                 preference: None,
                 now,
                 transfer: &|_| panic!("the walk answered none: nothing transfers"),
-                context_record: None,
+                context_record: Some(
+                    &self
+                        .fleet
+                        .cwd
+                        .join(agent_runtime::rows::OVERSEER_DIR)
+                        .join("context.json"),
+                ),
                 alert: &|_, text| {
                     self.alerts.borrow_mut().push(text.to_owned());
                     Ok(())
@@ -5248,7 +5297,10 @@ fn a_walled_herdr_overseer_is_walked_and_resumed_at_its_reset_by_the_wake() {
             .alerts
             .borrow()
             .iter()
-            .any(|text| text.starts_with("overseer-walled-pending:") && text.contains(&key)),
+            .any(|text| text.starts_with(&format!(
+                "overseer-walled-pending: the overseer in terminal {key} is at a usage wall on account {}",
+                quota.first.display()
+            ))),
         "{:?}",
         quota.alerts.borrow()
     );
@@ -5736,6 +5788,24 @@ fn herdr_reset_settles_a_requested_transfer_before_resuming() {
     let mut baseline = Baseline::default();
     let now = quota.wall_to_announced(&mut baseline, 100);
     let key = quota.key();
+    failed_quota_transfer(&quota, &mut baseline, &controller);
+    let pass = quota.pass(&mut baseline, Account::Room, now);
+    let settled = pass.changes.iter().position(|change| matches!(change, Change::Clear { kind, identity } if kind == "overseer-transfer" && identity == &key)).unwrap();
+    let resumed = pass.changes.iter().position(|change| matches!(change, Change::Set { kind, identity, .. } if kind == wake::RESUME_KIND && identity == OVERSEER_TARGET)).unwrap();
+    assert!(settled < resumed);
+    assert!(quota.resume_row(&baseline).is_some());
+    assert_eq!(baseline.get("overseer-walled", &key), None);
+    assert_eq!(baseline.get("overseer-transfer", &key), None);
+    assert_eq!(quota.walks.get(), 0);
+    assert!(
+        quota.alerts.borrow().is_empty(),
+        "{:?}",
+        quota.alerts.borrow()
+    );
+}
+
+fn failed_quota_transfer(quota: &HerdrQuota, baseline: &mut Baseline, controller: &Value) {
+    let key = quota.key();
     let mut fleet = quota.fleet.read_fleet();
     let intent = "requested-quota-transfer";
     fleet["intents"] = json!([{
@@ -5748,6 +5818,8 @@ fn herdr_reset_settles_a_requested_transfer_before_resuming() {
         "cause": "walled",
         "observation": {"note": "fixture transfer failed"},
     }]);
+    fleet["controller"]["unproved"] =
+        json!([{"account": quota.second, "at": "2026-01-29T17:01:00Z"}]);
     quota.fleet.write_fleet(&fleet);
     for (kind, value) in [
         ("overseer-walled", "requested"),
@@ -5759,17 +5831,176 @@ fn herdr_reset_settles_a_requested_transfer_before_resuming() {
             value: value.into(),
         });
     }
-    let pass = quota.pass(&mut baseline, Account::Room, now);
-    assert!(pass.changes.iter().any(|change| matches!(change, Change::Set { kind, identity, value } if kind == "overseer-walled" && identity == &key && value == "reported")), "{pass:?}");
-    assert!(quota.resume_row(&baseline).is_some());
+}
+
+#[test]
+fn a_failed_herdr_transfer_keeps_the_working_wall_eligible() {
+    for prior in ["pending", "announced"] {
+        let Some(quota) = HerdrQuota::start(
+            "a_failed_herdr_transfer_keeps_the_working_wall_eligible",
+            false,
+        ) else {
+            return;
+        };
+        let controller = quota.adopt(&quota.first);
+        let key = quota.key();
+        let mut baseline = Baseline::default();
+        let before_failure = if prior == "pending" {
+            quota.wall_to_pending(&mut baseline, 1_769_706_000)
+        } else {
+            quota.wall_to_announced(&mut baseline, 1_769_706_000)
+        };
+        let wall_rows = [
+            "overseer-walled-at",
+            "overseer-wall-reset",
+            "overseer-notice",
+        ];
+        let held = wall_rows.map(|row| baseline.get(row, &key).map(str::to_owned));
+        let notices = quota.alerts.borrow().clone();
+        let walks = quota.walks.get();
+        failed_quota_transfer(&quota, &mut baseline, &controller);
+
+        quota.set_screen("fixture login completed", "esc to interrupt");
+        quota.pass(&mut baseline, Account::Spent, before_failure + 90);
+        assert_eq!(
+            baseline.get("overseer-walled", &key),
+            Some(prior),
+            "the failed transfer must preserve the working wall"
+        );
+        assert_eq!(baseline.get("overseer-transfer", &key), None);
+        assert_eq!(
+            wall_rows.map(|row| baseline.get(row, &key).map(str::to_owned)),
+            held
+        );
+        assert_eq!(*quota.alerts.borrow(), notices);
+        assert_eq!(quota.walks.get(), walks);
+        assert_eq!(quota.resume_row(&baseline), None);
+
+        quota.set_screen("fixture turn hit quota", QUOTA_BANNER);
+        quota.pass(&mut baseline, Account::Spent, before_failure + 91);
+        assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+        assert_eq!(quota.walks.get(), walks + 1);
+        assert!(
+            quota
+                .excluded
+                .borrow()
+                .iter()
+                .any(|account| account == quota.second.to_str().unwrap())
+        );
+        assert_eq!(quota.alerts.borrow().len(), 1);
+
+        quota.pass(&mut baseline, Account::Room, before_failure + 92);
+        assert_eq!(baseline.get("overseer-walled", &key), None);
+        assert!(quota.resume_row(&baseline).is_some());
+        let mut body = quota.fleet.body();
+        let clock = FakeClock::new();
+        run_once(&mut body, &baseline, &clock).unwrap();
+        run_once(&mut body, &baseline, &clock).unwrap();
+        assert_eq!(quota.pastes(), [format!("paste {}", quota.first.display())]);
+    }
+}
+
+#[test]
+fn an_idle_herdr_provider_refusal_retires_only_its_bound_quota_episode() {
+    use orch_runtime::watch::overseer::Verdict;
+
+    let Some(quota) = HerdrQuota::start(
+        "an_idle_herdr_provider_refusal_retires_only_its_bound_quota_episode",
+        false,
+    ) else {
+        return;
+    };
+    let controller = quota.adopt(&quota.first);
+    assert!(controller["session_rows"].is_null());
+    let key = quota.key();
+    let transcript = quota.fleet.session_file(quota.session);
+    let refusal = Some(("invalid_request", "Our safeguards flagged this message"));
+    let mut baseline = Baseline::default();
+    let now = quota.wall_to_pending(&mut baseline, 100);
+    let wrong_home = quota.second.join(transcript.file_name().unwrap());
+    for (at, account, path) in [
+        (99, quota.first.as_path(), transcript.as_path()),
+        (now, quota.second.as_path(), transcript.as_path()),
+        (now, quota.first.as_path(), wrong_home.as_path()),
+    ] {
+        quota.hook_row(at, account, path, refusal);
+        quota.pass(&mut baseline, Account::Spent, now);
+        assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+        assert_eq!(quota.resume_row(&baseline), None);
+    }
+
+    quota.hook_row(now + 1, &quota.first, &transcript, refusal);
+    quota.pass(&mut baseline, Account::Spent, now + 1);
+    assert_eq!(quota.verdict(), Verdict::Live);
     assert_eq!(baseline.get("overseer-walled", &key), None);
-    assert_eq!(baseline.get("overseer-transfer", &key), None);
-    assert_eq!(quota.walks.get(), 0);
-    assert!(
-        quota.alerts.borrow().is_empty(),
-        "{:?}",
-        quota.alerts.borrow()
+    assert_eq!(baseline.get("overseer-wall-reset", &key), None);
+    assert_eq!(quota.resume_row(&baseline), None);
+
+    quota.hook_row(now + 2, &quota.first, &transcript, None);
+    let reset = quota.wall_to_pending(&mut baseline, now + 3);
+    quota.pass(&mut baseline, Account::Room, reset);
+    assert!(quota.resume_row(&baseline).is_some());
+    quota.hook_row(reset + 1, &quota.first, &transcript, refusal);
+    quota.pass(&mut baseline, Account::Room, reset + 1);
+    assert_eq!(quota.resume_row(&baseline), None);
+    let mut body = quota.fleet.body();
+    run_once(&mut body, &baseline, &FakeClock::new()).unwrap();
+    assert!(quota.pastes().is_empty());
+
+    let readopted = quota.adopt(&quota.second);
+    assert_eq!(readopted["herdr"], controller["herdr"]);
+    assert_eq!(readopted["generation"], controller["generation"]);
+    quota.wall_to_pending(&mut baseline, reset + 2);
+    assert_eq!(quota.resume_row(&baseline), None);
+}
+
+#[test]
+fn a_bound_herdr_sign_in_failure_supersedes_a_usage_wall() {
+    use agent_runtime::observe::WallKind;
+    use orch_runtime::watch::overseer::Verdict;
+
+    let Some(quota) = HerdrQuota::start(
+        "a_bound_herdr_sign_in_failure_supersedes_a_usage_wall",
+        false,
+    ) else {
+        return;
+    };
+    quota.adopt(&quota.first);
+    let key = quota.key();
+    let mut baseline = Baseline::default();
+    let now = quota.wall_to_pending(&mut baseline, 100);
+    quota.hook_row(
+        now,
+        &quota.first,
+        &quota.fleet.session_file(quota.session),
+        Some(("authentication_failed", "Sign in again")),
     );
+    for at in now..now + 2 {
+        quota.pass(&mut baseline, Account::Room, at);
+        assert!(matches!(
+            quota.verdict(),
+            Verdict::Walled {
+                kind: WallKind::Auth,
+                ..
+            }
+        ));
+        assert_eq!(quota.resume_row(&baseline), None);
+    }
+    assert_eq!(baseline.get("overseer-wall-reset", &key), None);
+    assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+    assert!(quota.pastes().is_empty());
+
+    quota.set_screen("fixture turn completed", "after sign-in");
+    quota.hook_row(
+        now + 2,
+        &quota.first,
+        &quota.fleet.session_file(quota.session),
+        None,
+    );
+    quota.pass(&mut baseline, Account::Room, now + 2);
+    assert_eq!(quota.verdict(), Verdict::Live);
+    assert_eq!(baseline.get("overseer-walled", &key), None);
+    assert_eq!(quota.resume_row(&baseline), None);
 }
 
 #[test]

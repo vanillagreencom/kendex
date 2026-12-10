@@ -1089,6 +1089,11 @@ fn judge(
                     source: Source::Process,
                 };
             }
+            // Herdr hook rows have to prove the current lookup and account
+            // before an auth stop can displace the current wall.
+            SessionVerdict::Walled {
+                kind: WallKind::Auth,
+            } if matches!(record.host, RecordHost::Herdr(_)) && !reads.record_failure => {}
             SessionVerdict::Walled { kind } => {
                 let message = row
                     .message
@@ -1561,11 +1566,12 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     } else {
         wall_prior
     };
-    if herdr.is_some()
-        && let Some(row) = pass.baseline.get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
-        && row.split_once('|').map(|(cause, _)| cause) == Some(wake::WALL_CAUSE)
-        && !wake::bound_wall_room(row, room.as_ref())
-    {
+    let standing_resume = pass
+        .baseline
+        .get(wake::RESUME_KIND, wake::OVERSEER_TARGET)
+        .filter(|row| row.split_once('|').map(|(cause, _)| cause) == Some(wake::WALL_CAUSE));
+    let bound_resume = standing_resume.filter(|row| wake::bound_wall_room(row, room.as_ref()));
+    if herdr.is_some() && standing_resume.is_some() && bound_resume.is_none() {
         out.changes
             .push(clear(wake::RESUME_KIND, wake::OVERSEER_TARGET));
     }
@@ -1690,15 +1696,12 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     let with_room = || {
         reads.as_ref().and_then(|reads| {
-            Some(
-                observe::observe_pane(
-                    reads.screen.as_ref().ok()?,
-                    record.harness?,
-                    &reads.process,
-                    Some(true),
-                )
-                .state,
-            )
+            Some(observe::observe_pane(
+                reads.screen.as_ref().ok()?,
+                record.harness?,
+                &reads.process,
+                Some(true),
+            ))
         })
     };
     // An announced wall whose walk is not yet pending, or the transfer that
@@ -1708,33 +1711,78 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     let turn = || {
         pane.as_ref()
             .is_some_and(|pane| pane.state == State::Working)
-            || with_room() == Some(State::Working)
+            || with_room().is_some_and(|pane| pane.state == State::Working)
     };
     let running = (pending || announced || herdr.is_some()) && turn();
     let working = pending && running;
     let returned = announced && running;
-    let mut verdict = match &reads {
-        Some(_) if working => Verdict::Live,
-        Some(reads) => judge(
+    // A current idle stop can replace a quota episode even while its
+    // former banner or the account's headroom still says usage.
+    let herdr_stop = herdr.and_then(|(_, binding)| {
+        let lookup = wall_binding.as_ref()?.lookup.as_ref()?;
+        let idle = with_room()?.idle?;
+        if running {
+            return None;
+        }
+        let since = wall_kind
+            .and_then(|_| pass.baseline.get(WALLED_AT_ROW, &key)?.parse().ok())
+            .into_iter()
+            .chain(bound_resume.and_then(wake::wall_announced_at))
+            .max();
+        // A native failure reader already proved the last turn on its
+        // bound session. Its auth and usage verdicts take precedence.
+        if let Some(reads) = &reads
+            && reads.record_failure
+            && let Some(Reading::Live(row)) = &reads.rows
+        {
+            return match row.verdict {
+                SessionVerdict::Live => Some(HerdrStop::Provider),
+                SessionVerdict::Unsupported
+                | SessionVerdict::Ended
+                | SessionVerdict::Walled { .. }
+                | SessionVerdict::Wedged => None,
+            };
+        }
+        herdr_hook_stop(
+            &record,
+            binding,
+            lookup,
+            pass.context_record,
+            since,
+            wall_kind == Some(WallKind::Auth),
+        )
+        .or_else(|| idle.stopped().map(|_| HerdrStop::Provider))
+    });
+    let auth_returned = matches!(herdr_stop, Some(HerdrStop::Returned));
+    let provider_stopped = match &herdr_stop {
+        Some(HerdrStop::Provider) => {
+            if bound_resume.is_some() {
+                out.changes
+                    .push(clear(wake::RESUME_KIND, wake::OVERSEER_TARGET));
+            }
+            true
+        }
+        Some(HerdrStop::Auth(_) | HerdrStop::Returned) | None => false,
+    };
+    let mut verdict = match (&reads, herdr_stop) {
+        (Some(_), Some(HerdrStop::Auth(text))) => Verdict::Walled {
+            source: Source::Rows,
+            kind: WallKind::Auth,
+            text,
+        },
+        (Some(_), _) if working || provider_stopped => Verdict::Live,
+        (Some(reads), _) => judge(
             &record,
             reads,
             pane.as_ref().map(|pane| &pane.state),
             &mut marks,
         ),
-        None => Verdict::Exited {
+        (None, _) => Verdict::Exited {
             source: Source::Pane,
         },
     };
-    let herdr_working = herdr.is_some()
-        && running
-        && matches!(
-            verdict,
-            Verdict::Live
-                | Verdict::Walled {
-                    kind: WallKind::Usage,
-                    ..
-                }
-        );
+    let herdr_working =
+        herdr.is_some() && running && matches!(verdict, Verdict::Live | Verdict::Walled { .. });
     if herdr_working {
         verdict = Verdict::Live;
     }
@@ -1742,6 +1790,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     let mut reserve = false;
     if verdict == Verdict::Live
         && !working
+        && !provider_stopped
         && let Some(m) = marks()
         && m.key == MarkKey::Reached(MarkKind::Headroom)
         && m.value == "0"
@@ -1815,12 +1864,17 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     // one.
     let mut resume = false;
     let announced_usage = announced && wall_kind == Some(WallKind::Usage);
-    if verdict == Verdict::Live && (pending || announced_usage) && !working {
+    if verdict == Verdict::Live
+        && !provider_stopped
+        && !auth_returned
+        && (pending || announced_usage)
+        && !working
+    {
         let reads_room = marks_now.as_ref().is_some_and(Marks::reads_room);
         if reads_room
             && resumable
             && wall_kind != Some(WallKind::Auth)
-            && with_room() == Some(State::Idle)
+            && with_room().is_some_and(|pane| pane.state == State::Idle)
         {
             resume = true;
         } else {
@@ -1832,6 +1886,8 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
         }
     }
     if verdict == Verdict::Live
+        && !provider_stopped
+        && !auth_returned
         && announced
         && !returned
         && !marks_now.as_ref().is_some_and(Marks::reads_room)
@@ -1842,7 +1898,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             text: "announced-wall room=false".to_owned(),
         };
     }
-    let held = pending && working;
+    let held = working && (pending || (herdr.is_some() && announced));
     let (case, source, passes_needed) = match &verdict {
         Verdict::Exited { source } => (
             Some(OverseerCase::Dead),
@@ -1880,7 +1936,11 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
                     "overseer-walled",
                     &key,
                     "",
-                    TransferSettlement::EndEpisode,
+                    if held {
+                        TransferSettlement::HoldWall { pending }
+                    } else {
+                        TransferSettlement::EndEpisode
+                    },
                     pass,
                     out,
                 );
@@ -2206,6 +2266,67 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
     }
 }
 
+/// A directly adopted terminal need not record a row path. Its hook writes
+/// under the exact foreground key beside the overseer's context record.
+/// The last row must also name the same native session and account because
+/// a re-adoption can keep that foreground while changing the lookup.
+fn herdr_hook_stop(
+    record: &Record,
+    binding: &agent_runtime::host::HerdrController,
+    lookup: &agent_runtime::controller::NativeLookup,
+    context: Option<&Path>,
+    since: Option<u64>,
+    auth_wall: bool,
+) -> Option<HerdrStop> {
+    let path = match &record.session_rows {
+        Some(path) => path.clone(),
+        None => rows::herdr_session_file(context?.parent()?, binding),
+    };
+    let snapshot = std::fs::read_to_string(path).ok()?;
+    let Reading::Live(row) = rows::last_row_in(&snapshot) else {
+        return None;
+    };
+    if row.harness.as_deref() != Some(lookup.harness.name())
+        || row.session_id.as_deref() != Some(&lookup.session_id)
+        || since.is_some_and(|since| row.at.is_none_or(|at| at < since))
+    {
+        return None;
+    }
+    // A compact Stop names the session alone. Only a return later than
+    // this binding's auth wall proves the session took another turn.
+    if auth_wall && row.event.as_deref() == Some("Stop") && row.at > since && since.is_some() {
+        return Some(HerdrStop::Returned);
+    }
+    let kind = rows::stop_of(&row)?;
+    if !matches!(kind, Kind::Auth | Kind::Provider) {
+        return None;
+    }
+    let metadata: Value = serde_json::from_str(snapshot.lines().nth(row.position - 1)?).ok()?;
+    let field = |key| metadata.get(key).and_then(Value::as_str);
+    let transcript = Path::new(field("transcript_path")?);
+    let home = lookup.home.as_deref()?;
+    if !transcript.starts_with(home)
+        || !agent_runtime::session::same_directory(Path::new(field("cwd")?), &lookup.cwd)
+        || canon(field("account")?) != canon(record.account.as_deref()?)
+    {
+        return None;
+    }
+    match kind {
+        Kind::Auth => Some(HerdrStop::Auth(
+            row.message
+                .unwrap_or_else(|| "message=unrecorded".to_owned()),
+        )),
+        Kind::Provider => Some(HerdrStop::Provider),
+        Kind::Usage | Kind::Exited => None,
+    }
+}
+
+enum HerdrStop {
+    Auth(String),
+    Provider,
+    Returned,
+}
+
 /// Copilot's recorded native home locates its transcript. Codex keeps
 /// the account-first order of the overseer's native failure reader.
 pub(super) fn session_home(caller: &Caller, harness: Harness) -> Option<&str> {
@@ -2474,6 +2595,7 @@ fn pass_next_due() -> std::time::Instant {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferSettlement {
     Recover,
+    HoldWall { pending: bool },
     EndEpisode,
 }
 
@@ -2486,9 +2608,9 @@ enum TransferSettlement {
 /// successors); any other failure would ask for the same successor. A dead
 /// recovery, its successor held or walked ([`dead_successor`]), is asked
 /// [`DEAD_ATTEMPTS`] times by its row. A recovery asked no more is
-/// `reported` and, for a dead or walled controller, the owner told once
-/// with the step as its cause, whatever pending notice the episode gave.
-/// An ending episode records the failed attempt and clears its request.
+/// `reported`. If the controller still needs a successor, the owner gets
+/// a replacement notice. A returned turn settles the request separately
+/// from the wall, which may still be held while the turn works.
 fn transfer_settled(
     record: &Record,
     row: &str,
@@ -2525,6 +2647,7 @@ fn transfer_settled(
         .unwrap_or_else(|| "failed".to_owned());
     let retry = match settlement {
         TransferSettlement::EndEpisode => false,
+        TransferSettlement::HoldWall { .. } => true,
         TransferSettlement::Recover if row == "overseer-dead" => attempt < DEAD_ATTEMPTS,
         TransferSettlement::Recover => left_unproved(intent, pass),
     };
@@ -2540,15 +2663,26 @@ fn transfer_settled(
             if retry { "pending" } else { "exhausted" }
         ),
     );
-    if retry {
-        out.changes
-            .push(set(row, key, format!("{prefix}announced")));
-        out.next_due = Some(pass_next_due());
-    } else {
-        out.changes.push(set(row, key, format!("{prefix}reported")));
-        out.changes.push(clear(TRANSFER_ROW, key));
-        if prefix.is_empty() && settlement == TransferSettlement::Recover {
-            no_successor(record, key, &format!("transfer failed: {step}"), pass, out);
+    match settlement {
+        TransferSettlement::Recover if retry => {
+            out.changes
+                .push(set(row, key, format!("{prefix}announced")));
+            out.next_due = Some(pass_next_due());
+        }
+        TransferSettlement::Recover => {
+            out.changes.push(set(row, key, format!("{prefix}reported")));
+            out.changes.push(clear(TRANSFER_ROW, key));
+            if prefix.is_empty() {
+                no_successor(record, key, &format!("transfer failed: {step}"), pass, out);
+            }
+        }
+        TransferSettlement::HoldWall { pending } => {
+            let phase = if pending { PENDING } else { "announced" };
+            out.changes.push(set(row, key, phase.to_owned()));
+            out.changes.push(clear(TRANSFER_ROW, key));
+        }
+        TransferSettlement::EndEpisode => {
+            out.changes.push(clear(TRANSFER_ROW, key));
         }
     }
 }
@@ -3058,8 +3192,8 @@ const DEAD_PENDING_STATE: &str = "dead-pending";
 /// its reset.
 const ACCOUNT_UNREAD_STATE: &str = "account-unread";
 
-/// The owner's one notice for a walled case the walk found no successor
-/// for, `found` saying what the walk answered: the case stays pending.
+/// The pending notice uses the walk's answer when the controller has
+/// enough account information to run the walk.
 fn walled_pending(
     record: &Record,
     key: &str,
@@ -3069,12 +3203,16 @@ fn walled_pending(
     pass: &Pass,
     out: &mut Produced,
 ) {
+    let address = record.predecessor_name();
+    let location = match &record.host {
+        RecordHost::Tmux { window, .. } => format!("pane {address} (window {window})"),
+        RecordHost::Herdr(_) => format!("terminal {address}"),
+    };
     if matches!(record.host, RecordHost::Herdr(_))
         && record.account.as_deref().is_none_or(str::is_empty)
     {
         let text = format!(
-            "overseer-walled-pending: the overseer in terminal {} needs a recorded account before the watch can move it. Add --account when you run agent-runtime controller adopt. See Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-            record.predecessor_name()
+            "overseer-walled-pending: the overseer in {location} needs a recorded account before the watch can move it. Add --account when you run agent-runtime controller adopt. See Pending walled case in the orch skill's references/overseer-session-events.md.\n",
         );
         notice(record, key, WALLED_STATE, &text, pass, out);
         return;
@@ -3091,9 +3229,7 @@ fn walled_pending(
         OwnRoom::Never => String::new(),
     };
     let text = format!(
-        "overseer-walled-pending: the overseer in pane {} (window {}) is at a {} wall on account {account} and the watch found no successor for it: {found}. The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
-        record.predecessor_name(),
-        terminal_window(record),
+        "overseer-walled-pending: the overseer in {location} is at a {} wall on account {account} and the watch found no successor for it: {found}. The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
         kind_word(kind)
     );
     notice(record, key, WALLED_STATE, &text, pass, out);

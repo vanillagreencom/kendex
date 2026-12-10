@@ -24,8 +24,8 @@ The watch recovers a stopped overseer by the stop's kind, which agent-runtime na
 
 1. A usage limit, spent credit or an empty pool is the account's limit. The overseer moves to the first account with room in the walk. If no account has room, the walled case is pending (§ Pending walled case).
 2. An ended or refused sign-in moves the overseer to another account at once, never back to the same one. The owner gets one notice naming the account to sign in again. With no other account, the walled case is pending, and its own account's reset does not resume it.
-3. An overload, a server error, a broken stream, a network drop, a safety flag or Codex's capacity refusal is the provider not answering. The wake resumes the overseer on its own account once per pass. The first turn that returns ends the episode, and so does a failure read after 30 minutes with none read. After 30 minutes the overseer moves to the first entry with room on another provider, a move asked and retried as any recovery is. With no such entry, or a move refused or asked no more, it is resumed still.
-4. The owner is told once, with the cause, when a walled case becomes pending, when its own account stays unread 30 minutes past its reset, and when the watch asks a transfer no more. The wake tells the owner once when no turn confirms a resume at the reset, naming the terminal and the line to type there.
+3. An overload, a server error, a broken stream, a network drop, a safety flag or Codex's capacity refusal is a provider stop. For tmux, the wake resumes the overseer on its own account once per pass. The first turn that returns ends the episode, and so does a failure read after 30 minutes with none read. After 30 minutes the overseer moves to the first entry with room on another provider. With no such entry, or a move refused or asked no more, it is resumed still. On an idle Herdr terminal, a current provider stop ends an earlier quota episode and retires its reset request.
+4. The owner is told once, with the cause, when a walled case becomes pending or its own account stays unread 30 minutes past its reset. The watch sends a replacement notice when recovery is exhausted and the controller still needs a successor. The wake tells the owner once when no turn confirms a resume at the reset, naming the terminal and the line to type there.
 5. The owner's notices go through the overseer mailbox's owner channel, each kind once per episode. A notice the channel did not take is sent again on each pass until it lands, whatever its episode has done since.
 
 A walk that is refused or leaves an entry unread decides no successor: the watch walks again on the next pass.
@@ -34,10 +34,10 @@ A usage-limit banner on the overseer's pane proves no wall by itself: the pane a
 
 ### Pending walled case
 
-A walled case is pending when its walk chooses no successor, or leaves a provider unread 30 minutes after the case was announced. A pending case has two ways out:
+A walled case is pending when its walk chooses no successor, or leaves a provider unread 30 minutes after the case was announced. While the same wall stands:
 
 - The watch walks again on each pass. Once the walk chooses an account with room, the watch requests the transfer.
-- When the account judgement reads the overseer's own account with room, whatever mark it answers, and the pane, read with that room, stands idle, the watch asks the wake to resume the overseer there, once for the wall. The wake types the resume past the usage banner, as it does for a lane at a passed wall.
+- At a usage wall, when the account judgement reads the overseer's own account with room and the pane stands idle, the watch asks the wake to resume the overseer once for the wall. The wake types the resume past the usage banner.
 
 The resume ends the case on the pass that asks it. The wake checks the transcript for the resume before it makes a separate idle check. Tmux confirmation still requires a screen capture. A later wall on the same account is a new episode.
 
@@ -45,21 +45,22 @@ A Herdr controller needs a recorded account before the watch can walk it. If the
 
 - The watch binds a wall to the adopted controller, its generation, the native transcript lookup and the recorded account. A reset resume requires the full binding and a reading of room on that account.
 - A newly observed wall of a different kind starts its own episode. The watch settles any transfer requested for the earlier wall before it records the new one.
+- A recorded turn that returns after sign-in ends the auth wall on its bound terminal. Room on the account by itself leaves the auth wall pending.
 - A usage wall already announced can ask for a resume before its first walk when the account reads room and the composer stands idle. Any transfer already requested settles first.
 - The wake types and confirms the resume only under its original binding. Re-adoption that changes the binding clears the old request. A delivery after the account changed refuses `hc-room-account-moved`.
 - Digest-only confirmation reads the original transcript after proving the live binding. It can confirm an exact turn when screen capture fails.
 - While the bound request stands, the wake keeps that resume's original digest and cursor when new mail replaces its mark. New mail can be typed past the banner on an idle composer while confirmation is pending.
-- A visibly working turn postpones usage-wall recovery, including after the watch asks for the resume.
+- A visibly working turn holds an announced or pending wall. If a transfer failed and left the original controller in place, the watch clears the failed request and keeps the wall's phase, reset and notice.
 
-A turn run on the overseer, as one the owner types, holds the case on every pass it runs without ending it: nothing announces the wall again, resumes the overseer or moves it, whatever the account or the session's last failure reads. Once the turn stops, the case is pending as before, and only the walk or the resume ends it. This holds for a wall that a session's own record holds too.
+A turn run on an overseer with a pending wall holds recovery while it works. When the turn stops at the same wall, the watch can walk again or, for an eligible usage wall, ask the wake to resume at its reset. A newly observed Herdr wall of a different kind starts a new recovery.
 
 A failed turn that a Codex or Copilot session's own record holds stays walled whatever its account reads (§ Recovery requests), so its own account's room never resumes it: only the walk ends it.
 
-Every other pass that does not read the own account with room keeps the case walled: the account read fails, its headroom is unmeasured or unreadable, or the judgement answers before reading it. Such a pass walks and reads the reset as a walled pass does.
+While the same wall stands, an unread or unmeasured account reading keeps it pending. The watch walks and keeps reading the reset.
 
-If the own account reads room and the pane stands idle, the overseer is resumed on it and nothing is walked on that pass, even where another account has room.
+When the watch asks for a reset resume, it skips the walk on that pass.
 
-The owner gets one notice when the case becomes pending. It says whether the walk answered none or could not read a provider. A later failure on the same wall starts no new episode and sends no new notice. A resumed turn that stops at a new wall is a new episode, with its own notice and its own resume.
+The owner gets one notice when the case becomes pending. For a recorded account it reports whether the walk answered none or could not read a provider. For an accountless Herdr controller it gives the adoption instruction above. A resumed turn that stops at a new wall gets its own recovery and notice.
 
 The watch keeps the reset it last read for the own account. If a later read of that account fails or leaves it unread, the reset stands. If the account is still unread 30 minutes past that reset, the owner is told once, with the cause.
 
@@ -69,7 +70,7 @@ The line announces a recovery; the duty's next run submits its request. An admit
 
 - `transfer-refused cause=[KEY]` under a `watch-step-failed` line: the request was refused. The recovery stays announced, and the next pass asks again.
 - `successor-unread cause=[LINE]` under a `watch-step-failed` line: the walk could not answer. The recovery stays announced, and the next pass walks again. `[LINE]` names each unread host with its cause, or each unread entry with its judge's answer. For a dead controller, `account-unread account=[ACCOUNT] reason=[CAUSE]` says the account judge could not read the account its successor would start on.
-- `overseer-relaunch-failed pane=[PANE] attempt=[N] retry=[pending|exhausted] step=[STEP]`, or `overseer-capacity-failed` for a reserve recovery: the transfer failed. `retry=pending` asks again on the duty's next run: a dead recovery once more, held or walked, and a walled or reserve recovery while each failure leaves its successor's account unproved, which the next walk holds out. Read the failed intent with `.agents/skills/orch/scripts/orch-runtime state inspect --fleet`.
+- `overseer-relaunch-failed pane=[PANE] attempt=[N] retry=[pending|exhausted] step=[STEP]`, or `overseer-capacity-failed` for a reserve recovery: the transfer failed. `retry=pending` keeps recovery eligible. A dead recovery has one more attempt, held or walked. A walled or reserve recovery holds the unproved successor's account out on its next walk. A working Herdr controller can hold its wall until the turn stops. Read the failed intent with `.agents/skills/orch/scripts/orch-runtime state inspect --fleet`.
 - `overseer-provider-move pane=[PANE] cause=[CAUSE] since=[EPOCH] intent=[INTENT]`: a provider stop past 30 minutes asked the move to another provider.
 - `overseer-notice-sent pane=[PANE] notice=[auth|walled|dead-pending|account-unread|no-successor]`: the owner got that kind's notice for the episode. The sign-in notice is `overseer-auth-wall.txt` in the fleet state directory, and every other notice is `overseer-no-successor.txt` there. `overseer-notice-failed` says a send the next pass repeats.
 - `overseer-record-unreadable pane=[PANE] harness=[HARNESS] cause=[CAUSE]`: a Codex or Copilot controller's own session record could not be read, so its hook rows were judged alone.
