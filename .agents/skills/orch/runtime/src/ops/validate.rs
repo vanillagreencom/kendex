@@ -636,9 +636,9 @@ pub fn failure_cause(line: &str) -> Option<String> {
 
 /// The word a sentinel line names: the memory cap's cause is a failure
 /// whatever the leader's exit, since the leader of a tree can exit 0 after
-/// the kill took one of its members; `verdict=no-verdict` is no verdict,
-/// `guard-exit=0` a pass, any other exit a failure. `None` for a line that
-/// is no sentinel.
+/// the kill took one of its members; an explicit lost result or no verdict
+/// keeps its own outcome. Exit zero is a pass and any other exit is a
+/// failure. `None` for a line that is no sentinel.
 pub fn sentinel_outcome(line: &str) -> Option<StageOutcome> {
     let (fields, _) = sentinel_parts(line);
     let exit = fields.strip_prefix("guard-exit=")?;
@@ -646,6 +646,11 @@ pub fn sentinel_outcome(line: &str) -> Option<StageOutcome> {
     exit.parse::<u32>().ok()?;
     Some(if memory_cap_cause(line).is_some() {
         StageOutcome::Fail
+    } else if fields
+        .split_whitespace()
+        .any(|field| field == "verdict=lost")
+    {
+        StageOutcome::Lost
     } else if fields.contains(" verdict=no-verdict") {
         StageOutcome::NoVerdict
     } else if exit == "0" {

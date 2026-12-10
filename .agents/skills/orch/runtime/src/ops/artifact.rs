@@ -886,6 +886,7 @@ struct Run {
     compared_from: Option<String>,
     start: u64,
     verdict: String,
+    lost_result: bool,
     time: Value,
     lanes: Option<String>,
     selection: String,
@@ -909,6 +910,13 @@ fn run_record(path: &Path) -> Result<Run> {
     file.record().map_err(unreadable)?;
     let (lanes, selection) = file.selection().map_err(unreadable)?;
     let field = |key: &str| Some(file.get(key)).filter(|s| !s.is_empty());
+    // A concurrent stop can determine the stage's ending, but cannot make
+    // a lost result eligible for a receipt claiming no verdict.
+    let lost_result = file
+        .sentinel
+        .as_deref()
+        .and_then(super::validate::sentinel_outcome)
+        == Some(StageOutcome::Lost);
     let mut run = Run {
         mode: file.get("validate-mode").to_owned(),
         head: file.get("head").to_owned(),
@@ -916,7 +924,13 @@ fn run_record(path: &Path) -> Result<Run> {
         base: field("class-base").map(str::to_owned),
         compared_from: field("validate-base").map(str::to_owned),
         start: file.get("start").parse().unwrap_or_default(),
-        verdict: file.verdict().map_err(unreadable)?.to_owned(),
+        verdict: if lost_result {
+            "FAILING"
+        } else {
+            file.verdict().map_err(unreadable)?
+        }
+        .to_owned(),
+        lost_result,
         lanes,
         selection,
         ..Run::default()
@@ -1983,9 +1997,7 @@ fn hand_over(settings: &Settings, r: &WriteReturn, commit: &str) -> Result<bool>
 /// The round's own stage: the one `begin-round` opened, whatever kind a
 /// check later set on it.
 fn round_stage(settings: &Settings, issue: &str, round_id: &str) -> Result<Option<Stage>> {
-    Ok(stages(settings, issue)?
-        .into_iter()
-        .find(|s| s.kind != StageKind::Validate && s.round_id.as_deref() == Some(round_id)))
+    Ok(state::round_stage(&stages(settings, issue)?, round_id).cloned())
 }
 
 /// The exception a FAILING receipt cites beside its run: the one its round
@@ -2083,6 +2095,9 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
         _ => return Err(refuse("required", "one validation evidence source")),
     };
     if let Some(run) = &run {
+        if run.lost_result && exception.is_some() {
+            return Err(refuse("exception-run", "outcome=lost"));
+        }
         if !r.validate.starts_with("FAILING:")
             && r.validate != run.verdict
             && !(r.validate == "pass" && run.mode == "ci" && run.verdict == "pending")

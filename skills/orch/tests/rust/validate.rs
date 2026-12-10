@@ -229,6 +229,14 @@ impl World {
             extra,
         )
     }
+
+    fn begin_dev_round(&self, exception: Option<&Value>) -> String {
+        let begun = ok(&self.op(
+            &json!({"op": "begin-round", "kind": "dev", "exception": exception}),
+            &[],
+        ));
+        begun["report"]["round_id"].as_str().unwrap().to_owned()
+    }
 }
 
 fn ok(out: &Output) -> Value {
@@ -290,6 +298,60 @@ impl World {
 fn text(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).trim().into()
 }
+
+#[test]
+fn validation_child_receives_only_its_rounds_excused_checks() {
+    let exception = json!({
+        "by": "overseer", "id": "approval", "excused": ["z check", "line one\nline two", "a check"]
+    });
+    for (case, admitted, excused, expected) in [
+        (
+            "admitted with exception",
+            true,
+            Some(&exception),
+            "z check,line one\nline two,a check",
+        ),
+        ("admitted without exception", true, None, "<unset>"),
+        ("ad hoc", false, None, "<unset>"),
+    ] {
+        let w = World::new();
+        w.begin_dev_round(Some(&json!({
+            "by": "overseer", "id": "earlier", "excused": ["wrong round"]
+        })));
+        let mut args = vec!["--reproduce"];
+        let admission;
+        if admitted {
+            let round = w.begin_dev_round(excused);
+            admission = ok(&w.op(
+                &json!({"op": "record-validation-admission", "round_id": round}),
+                &[],
+            ));
+            args.extend(["--run-id", admission["report"]["run_id"].as_str().unwrap()]);
+        }
+        let out = w.local(
+            &args,
+            &[
+                ("DEV_VALIDATE_EXCUSED", "inherited"),
+                (
+                    "DEV_VALIDATE_CMD",
+                    r#"printf '%s' "${DEV_VALIDATE_EXCUSED-<unset>}" > tmp/observed"#,
+                ),
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "{case}\n{}\n{}",
+            text(&out),
+            stderr(&out)
+        );
+        assert_eq!(
+            fs::read_to_string(w.worktree.join("tmp/observed")).unwrap(),
+            expected,
+            "{case}"
+        );
+    }
+}
+
 fn directory(out: &Output) -> String {
     text(out)
         .lines()
@@ -8597,6 +8659,15 @@ impl HostLane {
         self.dir = admitted["report"]["run_dir"].as_str().unwrap().to_owned();
     }
 
+    fn admit_with_exception(&mut self) -> (String, Value) {
+        let exception = json!({
+            "by": "overseer", "id": "approval", "excused": ["z check", "a check"]
+        });
+        let round = self.w.begin_dev_round(Some(&exception));
+        self.admit(json!({"op": "record-validation-admission", "round_id": round}));
+        (round, exception)
+    }
+
     /// The host run's caller, `host` the provider its environment names for
     /// host runs, each call after a run read running `poll` seconds apart,
     /// `extra` in its environment.
@@ -8790,17 +8861,23 @@ fn a_host_run_returns_its_folder_to_the_admitted_directory_naming_the_host() {
     // time logged outside the unit, which the run's end removes.
     let marks = tempfile::tempdir().unwrap();
     let asked = marks.path().join("asked");
-    let lane = HostLane::with(HOST_COMMAND, "", |wt| {
-        render_setup(
-            wt,
-            &skills,
-            &format!(
-                "#!/bin/bash\ndate +%s.%N >> '{asked}'\nif [ ! -e '{asked}.built' ]; then : > '{asked}.built'; echo 'orch-runtime-setup: runtime-building key=row log=row'; exit 0; fi\nexec '{setup}' \"$@\"\n",
-                asked = asked.display(),
-                setup = skills.join("orch/scripts/setup").display()
-            ),
-        );
-    });
+    let mut lane = HostLane::with(
+        r#"test "$DEV_VALIDATE_EXCUSED" = 'z check,a check' &&
+           sleep 2 && echo 'validate: lanes=unit selection=all'"#,
+        "",
+        |wt| {
+            render_setup(
+                wt,
+                &skills,
+                &format!(
+                    "#!/bin/bash\ndate +%s.%N >> '{asked}'\nif [ ! -e '{asked}.built' ]; then : > '{asked}.built'; echo 'orch-runtime-setup: runtime-building key=row log=row'; exit 0; fi\nexec '{setup}' \"$@\"\n",
+                    asked = asked.display(),
+                    setup = skills.join("orch/scripts/setup").display()
+                ),
+            );
+        },
+    );
+    let _ = lane.admit_with_exception();
     let out = lane.run(&lane.host.provider());
     lane.assert_returned(&out);
     assert_eq!(lane.ssh_calls("/tree/.agents/skills/orch/scripts/setup"), 2);
@@ -8819,6 +8896,154 @@ fn a_host_run_returns_its_folder_to_the_admitted_directory_naming_the_host() {
         calls[1..].iter().all(|call| call.contains(&validate)),
         "{calls:?}"
     );
+}
+
+#[test]
+fn a_host_result_without_its_exception_cannot_prove_the_round() {
+    for mode in ["ci", "full"] {
+        let mut lane = HostLane::new("echo 'validate: lanes=unit selection=all'");
+        let (round, exception) = lane.admit_with_exception();
+        lane.w.commit_files(&[(INVENTORY, "[]\n")]);
+        let identity = [
+            "--worktree",
+            lane.w.worktree.to_str().unwrap(),
+            "--issue",
+            ITEM_ID,
+            "--round-id",
+            &round,
+        ];
+        let mut stamp = vec!["round", "stamp"];
+        stamp.extend(identity);
+        stamp.extend(["--item", "1", "Prove hosted checks", "fix round fixture"]);
+        ok(&lane.w.run(&stamp, &[]));
+        lane.w.commit("fix.rs");
+        let provider = lane.host.provider();
+        let legacy = lane.w.root.join("old-host-provider");
+        // The old executor strips unknown inputs from the returned run folder.
+        support::write_executable(
+            &legacy,
+            r#"#!/bin/bash
+"$FIXTURE_HOST_PROVIDER" "$@" || exit $?
+if [[ $1 == validate && ${@: -2:1} == --into ]]; then
+    rm -- "${!#}/excused"
+fi
+"#,
+        );
+        let mut extra = [
+            ("FIXTURE_HOST_PROVIDER", provider.as_str()),
+            ("DEV_VALIDATE_CMD", lane.command),
+        ]
+        .to_vec();
+        let ci_env;
+        if mode == "ci" {
+            ci_env = ci_world(&lane.w, "queue-required");
+            lane.w.commit("queue.rs");
+            extra.extend([
+                ("PATH", ci_env.0.as_str()),
+                ("GH_FAKE_REPLIES", ci_env.1.as_str()),
+                ("GH_FAKE_LOG", ci_env.2.as_str()),
+                ("GH_REPO", "o/r"),
+                ("ORCH_DELIVERY", "pr"),
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                (
+                    "DEV_VALIDATE_SELECTION_CMD",
+                    r#"if [ "$DEV_VALIDATE_SCOPED" = true ]; then
+                           echo 'validate: lanes=unit selection=subset'
+                       else
+                           echo selection=subset
+                       fi"#,
+                ),
+            ]);
+        }
+        let out = lane.run_with(legacy.to_str().unwrap(), &extra);
+        let tree = git(&lane.w.worktree, &["rev-parse", "HEAD^{tree}"]);
+        let cited = lane.w.root.join("exception.json");
+        fs::write(&cited, exception.to_string()).unwrap();
+        let proof = lane.w.read_proof(
+            &[
+                "--need",
+                "round",
+                "--round",
+                &round,
+                "--tree",
+                &tree,
+                "--exception-file",
+                cited.to_str().unwrap(),
+            ],
+            &extra,
+        );
+        assert_eq!(proof["proof"], "missing", "{mode}: {proof}");
+        let head = lane.w.head();
+        let mut write = vec!["dev-return", "write"];
+        write.extend(identity);
+        write.extend([
+            "--kind",
+            "fix",
+            "--branch",
+            "main",
+            "--commit",
+            &head,
+            "--validate-run-dir",
+            &lane.dir,
+            "--item",
+            "1",
+            "Applied",
+            "Checked the hosted result",
+            "--no-labels",
+            "--no-summary",
+        ]);
+        let mut check = vec!["dev-return", "check"];
+        check.extend(identity);
+        check.push("--expect-items-from-round");
+        let verdict = || ok(&lane.w.run(&check, &extra))["verdict"].clone();
+        for (claim, options, expected) in [
+            (
+                "no-verdict",
+                ["--validate-note", "The host discarded the exception"],
+                "validate-disagrees",
+            ),
+            (
+                "FAILING: z check",
+                ["--exception-file", cited.to_str().unwrap()],
+                "exception-run",
+            ),
+        ] {
+            let mut args = write.clone();
+            args.extend(["--validate", claim]);
+            args.extend(options);
+            let receipt = lane.w.run(&args, &extra);
+            let answer = if receipt.status.success() {
+                format!("receipt={}", verdict())
+            } else {
+                refusal(&receipt)
+            };
+            assert_eq!(answer, expected, "{mode}: {claim}");
+        }
+        write.extend(["--validate", "FAILING: hosted validation"]);
+        ok(&lane.w.run(&write, &extra));
+        assert_eq!(verdict(), "retry", "{mode}");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{mode}\n{}\n{}",
+            text(&out),
+            stderr(&out)
+        );
+        assert_eq!(lane.w.wait_marked(&lane.dir)["outcome"], "lost", "{mode}");
+        let log = run_file(&lane.dir, "log");
+        assert!(
+            log.contains("validate-host: host-excused-input-unconfirmed cause=missing "),
+            "{mode}\n{log}"
+        );
+        let record = read_record(&lane.w, &lane.dir);
+        assert_eq!(field(&record, "validate-mode"), mode, "{record}");
+        if mode == "ci" {
+            assert_eq!(field(&record, "scoped"), "true", "{record}");
+        }
+        assert_eq!(field(&record, "verdict"), "FAILING", "{record}");
+        assert!(field(&record, "lanes").is_empty(), "{record}");
+        assert!(!lane.unit().exists(), "{mode}");
+    }
 }
 
 #[test]

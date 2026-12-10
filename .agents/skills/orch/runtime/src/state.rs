@@ -277,8 +277,33 @@ impl StageOutcome {
 pub struct Exception {
     #[serde(flatten)]
     pub authorization: Authorization,
-    pub excused: BTreeSet<String>,
+    pub excused: ExcusedChecks,
 }
+
+/// Check names in the order recorded when the round began.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ExcusedChecks(Vec<String>);
+
+impl ExcusedChecks {
+    pub fn contains(&self, name: &(impl AsRef<str> + ?Sized)) -> bool {
+        let name = name.as_ref();
+        self.0.iter().any(|check| check == name)
+    }
+
+    pub(crate) fn csv(&self) -> String {
+        self.0.join(",")
+    }
+}
+
+impl PartialEq for ExcusedChecks {
+    fn eq(&self, other: &Self) -> bool {
+        // Receipts cite the same set of checks regardless of order or repetition.
+        BTreeSet::from_iter(&self.0) == BTreeSet::from_iter(&other.0)
+    }
+}
+
+impl Eq for ExcusedChecks {}
 
 impl Exception {
     /// The exception a file holds, refused `exception-invalid` where it is
@@ -303,11 +328,12 @@ impl Exception {
         if self.authorization.id.trim().is_empty() {
             return Err("id=empty".into());
         }
-        if self.excused.is_empty() {
+        if self.excused.0.is_empty() {
             return Err("excused=empty".into());
         }
         match self
             .excused
+            .0
             .iter()
             .find(|name| name.is_empty() || name.trim() != name.as_str() || name.contains(','))
         {
@@ -392,6 +418,13 @@ pub struct Stage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     pub at: u64,
+}
+
+/// The stage that began the round, regardless of the kind later recorded on it.
+pub(crate) fn round_stage<'a>(stages: &'a [Stage], round_id: &str) -> Option<&'a Stage> {
+    stages.iter().find(|stage| {
+        stage.kind != StageKind::Validate && stage.round_id.as_deref() == Some(round_id)
+    })
 }
 
 /// Who accepted a round's step, recorded on its stage at the close:
@@ -2951,6 +2984,20 @@ pub(crate) mod fixtures {
 mod tests {
     use super::*;
     use agent_runtime::record::{Locking, array_mut, element_mut, object_mut, set};
+
+    #[test]
+    fn exception_citations_compare_check_sets() {
+        let recorded: Exception = serde_json::from_value(serde_json::json!({
+            "by": "overseer", "id": "approval", "excused": ["z check", "a check"]
+        }))
+        .unwrap();
+        let cited: Exception = serde_json::from_value(serde_json::json!({
+            "by": "overseer", "id": "approval", "excused": ["a check", "z check", "a check"]
+        }))
+        .unwrap();
+
+        assert_eq!(recorded, cited);
+    }
 
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
         let path = dir.join(name);

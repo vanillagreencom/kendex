@@ -46,6 +46,7 @@ const RUN_DIR_PREFIX: &str = "dev-validate-";
 /// The run inventory the lane facts and the report read.
 const RUN_INDEX: &str = "validation-runs";
 pub(super) const MERGE_GROUP_CONTEXT_FILE: &str = "merge-group-context.json";
+pub(super) const EXCUSED_FILE: &str = "excused";
 pub(super) const MERGE_GROUP_CONTEXT_ENV: &str = "DEV_VALIDATE_MERGE_GROUP_CONTEXT";
 
 /// The directory of run `id` in `worktree`: the start that runs it and a
@@ -1555,6 +1556,7 @@ fn ci_admission(
 /// the run directory takes, and whether a command runs at all.
 struct Resolved {
     proof: Proof,
+    excused: Option<String>,
     conflict_base: Option<String>,
     /// The head whose standing conflict pass a narrowed conflict run
     /// selects from: publication holds the run's pass to that source.
@@ -2168,6 +2170,7 @@ fn resolve(
     }
     Ok(Resolved {
         proof,
+        excused: None,
         conflict_base,
         conflict_source,
         class_log: log,
@@ -2304,6 +2307,9 @@ fn write_run_dir(
     }
     write("paths", &paths)?;
     write("cmd", &resolved.proof.cmd)?;
+    if let Some(excused) = &resolved.excused {
+        write(EXCUSED_FILE, excused)?;
+    }
     if let Some(context) = &resolved.merge_group {
         let json = serde_json::to_string(context).map_err(|error| {
             format!("run-dir-unwritable file={MERGE_GROUP_CONTEXT_FILE} cause={error}")
@@ -2894,12 +2900,10 @@ fn start_admitted(
             .map(|host| run::host_ready(&worktree, host))
             .transpose()?;
         let scratch = Scratch::new(env)?;
-        let checkpoint = stages.iter().any(|stage| {
-            stage.kind == StageKind::Dev
-                && stage.round_id.as_deref() == Some(round.as_str())
-                && stage.checkpoint_base.is_some()
-        });
-        let resolved = resolve(
+        let round_stage = state::round_stage(&stages, &round);
+        let checkpoint = round_stage
+            .is_some_and(|stage| stage.kind == StageKind::Dev && stage.checkpoint_base.is_some());
+        let mut resolved = resolve(
             settings,
             &scratch,
             &worktree,
@@ -2908,6 +2912,9 @@ fn start_admitted(
             RunSource::Admitted { checkpoint },
             env,
         )?;
+        resolved.excused = round_stage
+            .and_then(|stage| stage.exception.as_ref())
+            .map(|exception| exception.excused.csv());
         let run_dir_given = req.run_dir.clone().or_else(|| {
             stages
                 .iter()

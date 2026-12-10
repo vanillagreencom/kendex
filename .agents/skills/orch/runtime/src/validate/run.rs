@@ -16,8 +16,8 @@ use agent_runtime::{
 use serde::Serialize;
 
 use super::files::StopRecord;
+use super::{EXCUSED_FILE, MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
-use super::{MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use crate::error::{Error, Result};
 use crate::ops::validate::{self, MarkNotice, RecordEnd, RecordStop, Validate, Validated};
 use crate::ops::{self, ReconcileRound, Request, job_ended};
@@ -94,6 +94,22 @@ pub fn execute(run_dir: &Path, clock: &dyn Clock, group_leader: &Path) -> Result
     execute_reading_tree(run_dir, clock, group_leader, agent_runtime::process::tree)
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the executor reads its optional exception input from the run directory"
+)]
+fn read_excused(run_dir: &Path) -> Result<Option<String>> {
+    let path = run_dir.join(EXCUSED_FILE);
+    match fs::read_to_string(&path) {
+        Ok(names) => Ok(Some(names)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(super::files::unreadable(
+            EXCUSED_FILE,
+            format!("{}: {e}", path.display()),
+        )),
+    }
+}
+
 type TreeReader = fn(u32) -> std::result::Result<Vec<Member>, Unreadable>;
 
 #[allow(
@@ -132,6 +148,7 @@ fn execute_reading_tree(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail("sentinel", e.to_string())),
     }
+    let excused = read_excused(run_dir)?;
     executor_mark(run_dir)?;
     let mut claim = fs::OpenOptions::new()
         .write(true)
@@ -270,6 +287,8 @@ fn execute_reading_tree(
         )
         .env("DEV_VALIDATE_MODE", field("validate-mode"))
         .env("DEV_VALIDATE_PATHS", &paths)
+        .env_remove("DEV_VALIDATE_EXCUSED")
+        .envs(excused.map(|names| ("DEV_VALIDATE_EXCUSED", names)))
         .env_remove(MERGE_GROUP_CONTEXT_ENV)
         .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
         .envs(ci_env(field("ci-event"), field("ci-fallback")))
@@ -1394,7 +1413,13 @@ const HOST_TAG: &str = "validate";
 const HOST_CALL_BOUND: Duration = Duration::from_secs(2 * super::READ_TIMEOUT.as_secs());
 
 /// The run files the executor reads, which a host's copy of a run keeps.
-const EXECUTOR_INPUTS: [&str; 4] = ["start", "cmd", "paths", MERGE_GROUP_CONTEXT_FILE];
+const EXECUTOR_INPUTS: [&str; 5] = [
+    "start",
+    "cmd",
+    "paths",
+    EXCUSED_FILE,
+    MERGE_GROUP_CONTEXT_FILE,
+];
 
 /// The run files the executor writes and the record reads, which a host's
 /// run hands back: `exit` last, since a reader takes its sentinel as the
@@ -1644,6 +1669,7 @@ fn unit_kept(stderr: &[u8]) -> Option<String> {
 )]
 pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock) -> Result<()> {
     let start = super::files::fields(&run_dir.join("start"))?;
+    let excused = read_excused(run_dir)?;
     let field = |key: &str| start.get(key).map(String::as_str).unwrap_or("");
     let poll = Duration::from_secs(field("poll-secs").parse().unwrap_or(super::POLL_DEFAULT));
     let quiet = Duration::from_secs(field("quiet-secs").parse().unwrap_or(super::QUIET_SECS));
@@ -1669,7 +1695,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
         "--into",
         &into,
     ];
-    let end = |status: i32, why: &str| {
+    let end = |why: &str| {
         let released = match host_stop(run_dir) {
             Ok(()) => String::new(),
             Err(cause) => format!(" {cause}"),
@@ -1677,7 +1703,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
         host_end(
             run_dir,
             &start,
-            status,
+            HostEnding::Unavailable,
             &format!("{why}{released}"),
             host,
             clock,
@@ -1688,7 +1714,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
     let mut kept = None;
     while fs::symlink_metadata(&staged).is_err() {
         if stop_recorded(run_dir) {
-            return end(3, "host-run-stopped");
+            return end("host-run-stopped");
         }
         let failed = match crate::provider::call(host, &argv, None, HOST_CALL_BOUND, HOST_TAG) {
             // A full pool is this machine's wait, not the host's silence.
@@ -1699,7 +1725,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
             Err(failure) => Some(failure.to_string()),
             Ok(out) => match out.status.code() {
                 Some(0) if fs::symlink_metadata(&staged).is_err() => {
-                    return end(3, &format!("host-stage-missing path={into}"));
+                    return end(&format!("host-stage-missing path={into}"));
                 }
                 Some(0) => {
                     fetched = true;
@@ -1719,13 +1745,10 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
                 }
                 Some(HOST_REFUSED) => {
                     let stderr = String::from_utf8_lossy(&out.stderr);
-                    return end(
-                        3,
-                        &format!(
-                            "host-launch-refused {}",
-                            crate::provider::cause_line(&stderr)
-                        ),
-                    );
+                    return end(&format!(
+                        "host-launch-refused {}",
+                        crate::provider::cause_line(&stderr)
+                    ));
                 }
                 code => Some(format!(
                     "exit={} {}",
@@ -1737,7 +1760,7 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
         if let Some(cause) = failed
             && clock.now().saturating_duration_since(answered) >= quiet
         {
-            return end(3, &format!("host-call-failed {cause}"));
+            return end(&format!("host-call-failed {cause}"));
         }
         host_wait(run_dir, poll, clock);
     }
@@ -1746,10 +1769,23 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
         .ok()
         .and_then(|fields| fields.get("head").cloned());
     if staged_head.as_deref() != Some(field("head")) {
-        return end(3, &format!("host-stage-foreign path={into}"));
+        return end(&format!("host-stage-foreign path={into}"));
     }
+    // Older executors discard inputs they do not understand. A return that
+    // lost or changed the recorded names cannot prove an excused run.
+    let excused_problem = excused.and_then(|expected| match read_excused(&staged) {
+        Ok(Some(returned)) if returned == expected => None,
+        Ok(Some(_)) => Some("mismatch".to_owned()),
+        Ok(None) => Some("missing".to_owned()),
+        Err(error) => Some(error.to_string()),
+    });
     let mut outputs = Vec::new();
-    for name in EXECUTOR_OUTPUTS {
+    let returned = if excused_problem.is_some() {
+        &[][..]
+    } else {
+        &EXECUTOR_OUTPUTS[..]
+    };
+    for &name in returned {
         match fs::read_to_string(staged.join(name)) {
             Ok(text) => outputs.push((name, text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1791,13 +1827,30 @@ pub fn execute_on_host(run_dir: &Path, host: &str, item: &str, clock: &dyn Clock
             &format!("validate-host: host-unit-kept {note} host={host}"),
         )?;
     }
+    if let Some(cause) = excused_problem {
+        return host_end(
+            run_dir,
+            &start,
+            HostEnding::UnconfirmedException,
+            &format!("host-excused-input-unconfirmed cause={cause}"),
+            host,
+            clock,
+        );
+    }
     for (name, text) in &sentinel {
         atomic(run_dir, name, text)?;
     }
     if fs::symlink_metadata(run_dir.join("exit")).is_err() {
         // The host's run ended with no sentinel, so no command exit is
         // known: the run fails, as a lost local run does.
-        return host_end(run_dir, &start, 1, "host-run-lost", host, clock);
+        return host_end(
+            run_dir,
+            &start,
+            HostEnding::MissingSentinel,
+            "host-run-lost",
+            host,
+            clock,
+        );
     }
     Ok(())
 }
@@ -1820,13 +1873,18 @@ fn append_log(run_dir: &Path, line: &str) -> Result<()> {
         })
 }
 
+enum HostEnding {
+    Unavailable,
+    MissingSentinel,
+    UnconfirmedException,
+}
+
 /// The executor's own end of a host run it could not hand back: the log
 /// opens with the runner's line where nothing wrote one, as the executor
 /// opens it, then names why on a finding line, then the timing from the
-/// start, then the sentinel of `status`, an exit 3 reading no verdict. The
-/// command gave no verdict here, so the run must never stand as finding-free
-/// evidence (`files::last_pass`): the line takes the project's finding
-/// prefix.
+/// start, then the sentinel for the ending. An unconfirmed exception loses
+/// the host's result. The line takes the project's finding prefix so the
+/// run cannot stand as finding-free evidence (`files::last_pass`).
 #[allow(
     clippy::disallowed_methods,
     reason = "the host executor appends its cause to the run's log before its sentinel"
@@ -1834,7 +1892,7 @@ fn append_log(run_dir: &Path, line: &str) -> Result<()> {
 fn host_end(
     run_dir: &Path,
     start: &std::collections::BTreeMap<String, String>,
-    status: i32,
+    ending: HostEnding,
     why: &str,
     host: &str,
     clock: &dyn Clock,
@@ -1881,18 +1939,19 @@ fn host_end(
             ended - started
         ),
     )?;
-    atomic(
-        run_dir,
-        "exit",
-        &sentinel(
-            status,
+    let ended = match ending {
+        HostEnding::Unavailable => sentinel(
+            3,
             &ended_at,
             &End::Exited,
             None,
             false,
             worker_scoped_ci(start),
         ),
-    )
+        HostEnding::MissingSentinel => sentinel(1, &ended_at, &End::Exited, None, false, false),
+        HostEnding::UnconfirmedException => format!("guard-exit=1 at={ended_at} verdict=lost\n"),
+    };
+    atomic(run_dir, "exit", &ended)
 }
 
 /// The host's own copy of a run the lane's start wrote, made ready for this
