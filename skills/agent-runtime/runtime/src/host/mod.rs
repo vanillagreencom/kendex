@@ -1282,8 +1282,14 @@ mod herdr {
         let path_end = words.iter().position(|b| *b == 0)?;
         let argv_begin = words.get(path_end..)?.iter().position(|b| *b != 0)? + path_end;
         let mut rest = words.get(argv_begin..)?;
-        for _ in 0..usize::try_from(argc).ok()? {
-            rest = rest.get(rest.iter().position(|b| *b == 0)? + 1..)?;
+        for index in 0..usize::try_from(argc).ok()? {
+            let end = rest.iter().position(|b| *b == 0)?;
+            // Herdr's launchd core restores its environment after exec.
+            // Darwin exposes the exec environment, so it cannot identify that core's config.
+            if index == 1 && &rest[..end] == b"--hc-launchd" {
+                return None;
+            }
+            rest = rest.get(end + 1..)?;
         }
         Some(rest.to_vec())
     }

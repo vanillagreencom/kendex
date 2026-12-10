@@ -100,8 +100,6 @@ def herdr_available():
 
 
 def herdr_row_class(cls):
-    if sys.platform == "darwin":
-        return unittest.skip("macOS: Herdr fixture provisioning awaits KEN-6399")(cls)
     return unittest.skipUnless(herdr_available(), "hc-missing: Herdr's hc is not installed here")(cls)
 
 
@@ -157,12 +155,18 @@ class PrivateHerdr:
         config = Path(env.get("XDG_CONFIG_HOME") or login / ".config") / "herdr-core/config.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text("shell = " + json.dumps([str(guard)]) + "\nnotes = false\n")
-        self.engine("server", "start")
+        self.start()
         LIVE_CORES[id(self)] = self
         self.id = self.engine("server", "status", "--json")["core"]["id"]
 
-    def engine(self, *words, check=True):
-        result = subprocess.run([self.hc, *words], env=self.env, capture_output=True, text=True, timeout=30)
+    def start(self):
+        # Herdr's direct SSH startup puts the fixture's config environment in exec.
+        env = dict(self.env, SSH_CONNECTION="test-direct") if sys.platform == "darwin" else self.env
+        self.engine("server", "start", env=env)
+
+    def engine(self, *words, check=True, env=None):
+        result = subprocess.run([self.hc, *words], env=self.env if env is None else env,
+                                capture_output=True, text=True, timeout=30)
         if check and result.returncode:
             raise AssertionError("hc " + " ".join(words) + " exit=" + str(result.returncode) + "\n" + result.stderr)
         try:
@@ -2007,7 +2011,7 @@ class HerdrWorld:
         # A stopped core parks its kept terminals, ending every program in
         # them; a restart alone keeps them under their holder.
         self.core.engine("server", "stop")
-        self.core.engine("server", "start")
+        self.core.start()
 
     def home_terminal(self):
         return self.core.id, self.seat_of(self.controller())
@@ -2050,17 +2054,14 @@ class HerdrSessionContract(HerdrWorld, SessionContract):
         terminal = self.wait()["terminal"]
         client = self.pty_client([str(SCRIPT), "attach", "--home", str(self.home)], [])
         deadline = time.monotonic() + 10
-        argv = None
-        while time.monotonic() < deadline:
-            try:
-                argv = Path("/proc/%d/cmdline" % client.pid).read_bytes().split(b"\0")[:-1]
-            except OSError:
-                argv = None
-            if argv and Path(argv[0].decode()).name == "hc":
+        expected = f"hc attach {terminal['pane']}"
+        while True:
+            command = subprocess.run(["ps", "-ww", "-p", str(client.pid), "-o", "args="],
+                                     capture_output=True, text=True, timeout=5).stdout.strip()
+            if command == expected or client.poll() is not None or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
-        # The attach became stock hc, on the recorded terminal of this core.
-        self.assertEqual([Path(argv[0].decode()).name, *map(bytes.decode, argv[1:])], ["hc", "attach", terminal["pane"]])
+        self.assertEqual(command, expected)
         self.assertEqual(terminal["server"], self.core.id)
 
 
