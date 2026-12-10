@@ -160,7 +160,9 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
         }
     }
     symlink(shared.join("sessions"), linked.join("sessions")).unwrap();
-    let database = plain.join("state_5.sqlite");
+    let database_dir = plain.join("shared-state");
+    fs::create_dir(&database_dir).unwrap();
+    let database = database_dir.join("state_5.sqlite");
     create_sqlite_database(&database, "delete");
     let database_link = rollback.join("state_5.sqlite");
     symlink(&database, &database_link).unwrap();
@@ -202,6 +204,18 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
         rollback.display(),
         database_link.display(),
         database.display()
+    )));
+    let (lines, _) = ready_in(
+        &root,
+        &["--duty", "launch"],
+        &[
+            ("AGENT_RUNTIME_ACCOUNT_DIRS", &dirs),
+            ("ORCH_LANE_WRITABLE", database_dir.as_os_str()),
+        ],
+    );
+    assert!(lines.contains(&format!(
+        "confinement=on harness=codex seat={}",
+        rollback.display()
     )));
 }
 

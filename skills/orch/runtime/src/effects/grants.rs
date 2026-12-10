@@ -1471,11 +1471,6 @@ pub(super) fn of(
 pub(crate) fn writable_beside_checkout(settings: &Settings) -> Result<Vec<PathBuf>> {
     let state = resolved(&settings.state_dir).unwrap_or_else(|| settings.state_dir.clone());
     let usage = settings.account_state.get()?.join("usage");
-    let home = settings
-        .home
-        .as_deref()
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute());
     let mut folders = vec![
         crate::state::items_dir(&state),
         resolved(&usage).unwrap_or(usage),
@@ -1491,17 +1486,23 @@ pub(crate) fn writable_beside_checkout(settings: &Settings) -> Result<Vec<PathBu
             .into_iter()
             .filter_map(|(_, dir)| resolved(Path::new(&dir))),
     );
-    folders.extend(lane_writable(
-        settings.lane_writable.as_deref(),
-        home.as_deref(),
-        &[],
-    )?);
+    folders.extend(configured_writable(settings)?);
     Ok(folders)
+}
+
+fn configured_writable(settings: &Settings) -> Result<Vec<PathBuf>> {
+    let home = settings
+        .home
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.is_absolute());
+    lane_writable(settings.lane_writable.as_deref(), home, &[])
 }
 
 /// Configured Codex seats and the links that keep them from confinement.
 pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> {
     let writable = writable_beside_checkout(settings)?;
+    let configured_writable = configured_writable(settings)?;
     let configured = agent_runtime::accounts::listing::configured(
         &settings.accounts.get()?.account_dirs,
         settings.home.as_deref(),
@@ -1525,7 +1526,8 @@ pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> 
             .collect();
         let mut sqlite_refusals = Vec::new();
         if blocked.is_empty() {
-            let mut seat_writable = vec![seat.clone()];
+            let mut seat_writable = configured_writable.clone();
+            seat_writable.push(seat.clone());
             links.grant_shared_folders(&mut seat_writable);
             sqlite_refusals.extend(
                 links
