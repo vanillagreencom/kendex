@@ -161,6 +161,48 @@ impl RoundCheckpoint {
     }
 }
 
+/// The refs this item attempted to create, with the repository and tip each
+/// send owned. An attempted send can have landed before its reply was lost.
+pub(crate) fn review_checkpoint_sends(
+    record: &Path,
+    doc: &Document,
+    item: &str,
+) -> impl Iterator<Item = (String, String, Vec<String>)> {
+    doc.get("push_attempt")
+        .into_iter()
+        .chain(
+            doc.get("push_attempt_history")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|history| history.values()),
+        )
+        .filter(|attempt| {
+            attempt["mode"] == "checkpoint"
+                && matches!(attempt["state"].as_str(), Some("confirmed" | "attempted"))
+        })
+        .filter_map(move |attempt| {
+            let round: RoundCheckpoint = serde_json::from_value(attempt["round"].clone()).ok()?;
+            let send: SendIdentity = if let Some(send) = attempt.get("send") {
+                serde_json::from_value(send.clone()).ok()?
+            } else {
+                let name = attempt["receipt"]
+                    .as_str()
+                    .filter(|name| valid_item(name))?;
+                let AttemptReceipt::Sending(send) =
+                    AttemptReceipt::read(&record.with_file_name(name)).ok()??
+                else {
+                    return None;
+                };
+                send
+            };
+            (round.matches(item, &send) && publication_oid(&send.head)).then_some((
+                send.reference,
+                send.head,
+                send.repositories,
+            ))
+        })
+}
+
 impl RecordPush {
     fn worktree(&self) -> &Path {
         match self {

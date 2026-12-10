@@ -3,17 +3,21 @@
 //! worktree package's `remove`, the one owner of what a removal must
 //! preserve.
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
-use agent_runtime::record::Locking;
+use agent_runtime::record::{Document, Locking};
+use serde_json::{Value, json};
 
 use crate::marker;
 use crate::ops::push;
+use crate::repo::{self, EndpointHost};
 use crate::settings::Settings;
+use crate::state::BoxDelivery;
 use crate::watch::github;
 
 fn close_env(credential: &github::Credential) -> Vec<(&str, &OsStr)> {
@@ -772,6 +776,228 @@ pub(super) fn merged(cli: &Path, project: &Path, item: &str) -> std::result::Res
         Some(code) => Err(format!("status={code}")),
         None => Err(format!("status={}", out.status)),
     }
+}
+
+fn checkpoint_git(
+    program: &Path,
+    checkout: &Path,
+    operation: &'static str,
+    args: &[&str],
+) -> Result<String, String> {
+    let out = host::run_tagged_in(
+        "close",
+        "git",
+        program,
+        operation,
+        args,
+        host::Place {
+            cwd: Some(checkout),
+            env: &[("LC_ALL", OsStr::new("C"))],
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| format!("{operation}: {}", e.key()))?;
+    if !out.status.success() {
+        // Push porcelain's rejected row identifies this ref's refusal
+        // without the remote URLs Git can print in its diagnostics.
+        let stdout = host::stdout_text(&out);
+        let detail = stdout.lines().find_map(|line| {
+            let (_, reason) = line.strip_prefix("!\t")?.split_once('\t')?;
+            Some(reason.to_owned())
+        });
+        let detail = detail.or_else(|| {
+            // HTTP can refuse before Git receives a per-ref status. Git's
+            // transport error includes the URL, so keep only the HTTP code.
+            host::stderr_text(&out).lines().find_map(|line| {
+                let (_, code) = line.rsplit_once("The requested URL returned error: ")?;
+                let code = code
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|c| (400..600).contains(c))?;
+                Some(format!("HTTP {code}"))
+            })
+        });
+        return Err(match detail {
+            Some(detail) => format!("{operation}: {} {detail}", out.status),
+            None => format!("{operation}: {}", out.status),
+        });
+    }
+    String::from_utf8(out.stdout).map_err(|_| format!("{operation}: invalid output"))
+}
+
+fn one_line(output: &str) -> Option<&str> {
+    let line = output.strip_suffix('\n')?;
+    (!line.is_empty() && !line.contains(['\n', '\r', '\0'])).then_some(line)
+}
+
+fn has_url_credentials(endpoint: &str) -> bool {
+    endpoint.split_once("://").is_some_and(|(scheme, rest)| {
+        let authority = rest.split('/').next().unwrap_or_default();
+        authority
+            .rsplit_once('@')
+            .is_some_and(|(user, _)| !(scheme == "ssh" && user == "git"))
+    })
+}
+
+/// Bind the checkpoint push identities to this checkout and its current
+/// origin before asking GitHub about the PR. A split origin needs two
+/// independent proofs and this close only has one.
+fn checkpoint_origin(
+    checkout: &Path,
+    auth: &Path,
+    item: &str,
+    delivery: &BoxDelivery,
+    doc: &Document,
+) -> Result<String, String> {
+    if doc.get("issue_id").and_then(Value::as_str) != Some(item)
+        || !doc
+            .get("worktree")
+            .and_then(Value::as_str)
+            .is_some_and(|path| std::fs::canonicalize(path).is_ok_and(|p| p == checkout))
+    {
+        return Err("checkout-mismatch".into());
+    }
+    let git = Path::new("git");
+    let read = |operation, args: &[&str]| checkpoint_git(auth, checkout, operation, args);
+    let fetch = read(
+        "checkpoint-origin-fetch",
+        &["remote", "get-url", "--all", "origin"],
+    )?;
+    let push = read(
+        "checkpoint-origin-push",
+        &["remote", "get-url", "--push", "--all", "origin"],
+    )?;
+    let endpoint = one_line(&push).ok_or("origin-unbound")?;
+    let resolver = repo::resolver(checkout);
+    if one_line(&fetch) != Some(endpoint)
+        || has_url_credentials(endpoint)
+        || !repo::public_endpoint(&resolver, endpoint, EndpointHost::Checkout)
+            .is_ok_and(|repo| repo.eq_ignore_ascii_case(&delivery.repo))
+    {
+        return Err("origin-mismatch".into());
+    }
+    let branch = checkpoint_git(
+        git,
+        checkout,
+        "checkpoint-branch",
+        &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    )?;
+    let head = checkpoint_git(git, checkout, "checkpoint-head", &["rev-parse", "HEAD"])?;
+    let branch = one_line(&branch).ok_or("branch-unread")?;
+    let head = one_line(&head).ok_or("head-unread")?;
+    match github::checkpoint_merge_proven(checkout, item, delivery, branch, head) {
+        Ok(true) => Ok(endpoint.to_owned()),
+        Ok(false) => Err("merge-unproven".into()),
+        Err(e) => Err(format!("merge-unread: {}", e.key())),
+    }
+}
+
+/// Use the merging lane's credential. The on-remote lease compares Git's
+/// observed tip to the ref at the instant of deletion, per git-push(1).
+pub(crate) fn release_review_checkpoints(
+    checkout: &Path,
+    record: &Path,
+    item: &str,
+    delivery: &BoxDelivery,
+    doc: &Document,
+) -> Option<Value> {
+    let mut refs = BTreeMap::<_, Vec<_>>::new();
+    for (reference, head, repositories) in push::review_checkpoint_sends(record, doc, item) {
+        refs.entry(reference)
+            .or_default()
+            .push((head, repositories));
+    }
+    if refs.is_empty() {
+        return None;
+    }
+    let auth = checkout.join(".agents/skills/github/scripts/git-https-auth");
+    let endpoint = match checkpoint_origin(checkout, &auth, item, delivery, doc) {
+        Ok(bound) => bound,
+        Err(cause) => return Some(json!({"unread": cause})),
+    };
+    // A longest rewrite pins the advertisement to the effective push URL.
+    // This is the same binding used by worktree's origin_push_refs.
+    let name = format!("kendex-checkpoint-{}", std::process::id());
+    let alias = format!("{endpoint}/{name}");
+    let bind = format!("url.{endpoint}.insteadOf={alias}");
+    // The explicit push URL bypasses pushInsteadOf. Using the pinned
+    // destination avoids resolving origin again between proof and delete.
+    let pushurl = format!("remote.{name}.pushurl={alias}");
+    let url = format!("remote.{name}.url={alias}");
+    let pinned = ["-c", &bind, "-c", &url, "-c", &pushurl];
+    let run = |operation, args: &[&str]| checkpoint_git(&auth, checkout, operation, args);
+    let push = |operation, args: &[&str]| {
+        let args = pinned
+            .iter()
+            .copied()
+            .chain(args.iter().copied())
+            .collect::<Vec<_>>();
+        run(operation, &args)
+    };
+    let resolved = match push(
+        "checkpoint-delete-endpoint",
+        &["ls-remote", "--get-url", "--", &name],
+    ) {
+        Ok(resolved) => resolved,
+        Err(cause) => return Some(json!({"unread": cause})),
+    };
+    if one_line(&resolved) != Some(endpoint.as_str()) {
+        return Some(json!({"unread": "origin-unbound"}));
+    }
+    let mut deleted = Vec::new();
+    let mut kept = Vec::new();
+    for (reference, sends) in refs {
+        let release = (|| -> Result<bool, String> {
+            let row = run(
+                "checkpoint-tip",
+                &[
+                    "-c",
+                    &bind,
+                    "-c",
+                    "protocol.version=2",
+                    "ls-remote",
+                    "--refs",
+                    "--symref",
+                    "--server-option=kendex-ref-proof",
+                    "--",
+                    &alias,
+                    &reference,
+                ],
+            )?;
+            if row.is_empty() {
+                return Ok(false);
+            }
+            let (tip, advertised_ref) = one_line(&row)
+                .and_then(|line| line.split_once('\t'))
+                .ok_or("ref-unread")?;
+            if advertised_ref != reference || !crate::mailbox::publication_oid(tip) {
+                return Err("ref-unread".into());
+            }
+            if !sends
+                .iter()
+                .any(|(head, repositories)| head == tip && repositories.contains(&endpoint))
+            {
+                return Err("checkpoint-tip-or-destination-changed".into());
+            }
+            push(
+                "checkpoint-delete",
+                &[
+                    "push",
+                    "--porcelain",
+                    &format!("--force-with-lease={reference}:{tip}"),
+                    &name,
+                    &format!(":{reference}"),
+                ],
+            )?;
+            Ok(true)
+        })();
+        match release {
+            Ok(true) => deleted.push(reference),
+            Ok(false) => {}
+            Err(cause) => kept.push(json!({"ref": reference, "cause": cause})),
+        }
+    }
+    Some(json!({"deleted": deleted, "kept": kept}))
 }
 
 /// What the worktree package's `release-branches` did with an item's origin

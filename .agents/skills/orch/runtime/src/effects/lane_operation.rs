@@ -51,6 +51,7 @@ use agent_runtime::journal::{OutcomeWritten, Progress, RecordOutcome};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Locking};
 
+pub(crate) use worktree::release_review_checkpoints;
 pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
 
 use lane_obligations::{LaneDischarge, LaneObligations, ValidationEnd, WorktreeEnd};

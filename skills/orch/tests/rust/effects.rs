@@ -6963,6 +6963,223 @@ fn a_confined_lanes_close_out_stamp_of_this_attempt_ends_its_merged_lane() {
     );
 }
 
+#[test]
+fn a_merging_lanes_close_releases_only_its_recorded_review_checkpoints() {
+    const ITEM: &str = "KEN-6378";
+    const BRANCH: &str = "ken-6378";
+    const URL: &str = "https://github.com/o/r.git";
+    const FIRST: &str = "refs/heads/recovery/ken-6378-review-1-2";
+    const SECOND: &str = "refs/heads/recovery/ken-6378-review-3-4";
+    const UNOWNED: &str = "refs/heads/recovery/ken-6378-review-5-6";
+    const PARKED: &str = "refs/heads/recovery/ken-6378-park";
+    for (case, merged, delivery, head_repo, reject, confined) in [
+        ("squash", true, "o/r#7", "o/r", false, false),
+        ("open", false, "o/r#7", "o/r", false, false),
+        ("wrong PR", true, "o/r#8", "o/r", false, false),
+        ("fork", true, "o/r#7", "o/fork", false, false),
+        ("wrong origin", true, "o/other#7", "o/r", false, false),
+        ("remote refusal", true, "o/r#7", "o/r", true, true),
+        ("HTTP refusal", true, "o/r#7", "o/r", true, true),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = repository_fixture(temp.path());
+        let remote = temp.path().join("origin.git");
+        git(
+            temp.path(),
+            &["init", "-q", "--bare", remote.to_str().unwrap()],
+        );
+        for checkout in [&repo, &remote] {
+            git(checkout, &["config", "gc.auto", "0"]);
+            git(checkout, &["config", "maintenance.auto", "false"]);
+        }
+        git(&repo, &["checkout", "-qb", BRANCH]);
+        std::fs::write(repo.join("feature"), "delivered\n").unwrap();
+        git(&repo, &["add", "feature"]);
+        commit(&repo, "checkpoint");
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        for reference in [FIRST, SECOND, UNOWNED, PARKED] {
+            git(
+                &remote,
+                &[
+                    "fetch",
+                    "-q",
+                    repo.to_str().unwrap(),
+                    &format!("{BRANCH}:{reference}"),
+                ],
+            );
+        }
+        git(&repo, &["checkout", "-q", "main"]);
+        git(&repo, &["merge", "--squash", BRANCH]);
+        commit(&repo, "squash delivery");
+        assert_ne!(git(&repo, &["merge-base", "HEAD", BRANCH]), head);
+        git(&repo, &["checkout", "-q", BRANCH]);
+        git(
+            &repo,
+            &["remote", "set-url", "origin", "git@github.com:o/r.git"],
+        );
+
+        let tools = temp.path().join("tools");
+        let scripts = repo.join(".agents/skills/github/scripts");
+        std::fs::create_dir_all(scripts.join("lib")).unwrap();
+        std::fs::create_dir_all(&tools).unwrap();
+        let github = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../github/scripts/lib");
+        for library in ["gh-repo.sh", "gh-origin.sh"] {
+            std::fs::copy(github.join(library), scripts.join("lib").join(library)).unwrap();
+        }
+        write_executable(&scripts.join("gh-auth-ladder"), "#!/bin/sh\nexit 0\n");
+        write_executable(
+            &scripts.join("git-https-auth"),
+            r#"#!/bin/bash
+case "$*" in
+    *"push --porcelain"*)
+        [ "$ORCH_GH_PUSH_TOKEN_FILE" = "$CHECKPOINT_PUSH_CREDENTIAL" ] || exit 9
+        [ "$(git "$1" "$2" "$3" "$4" "$5" "$6" ls-remote --get-url -- "${@: -2:1}")" = 'https://github.com/o/r.git' ] || exit 10
+        if [ "${@: -1}" = ":$CHECKPOINT_HTTP_REFUSAL" ]; then
+            echo "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403" >&2
+            exit 128
+        fi
+        ;;
+    *"ls-remote --refs"*)
+        ;;
+    *) exec git -c url.https://github.com/.insteadOf=git@github.com: "$@" ;;
+esac
+export GIT_ALLOW_PROTOCOL=file
+args=("$@")
+args[1]="url.$CHECKPOINT_ORIGIN.insteadOf=${args[1]#*.insteadOf=}"
+exec git "${args[@]}"
+"#,
+        );
+        let pull = json!({
+            "number": 7, "state": if merged { "closed" } else { "open" },
+            "merged_at": merged.then_some("2026-12-08T17:40:00Z"),
+            "merge_commit_sha": null, "title": "Deliver the checkpoint", "body": null,
+            "author_association": "MEMBER", "user": null,
+            "head": {"sha": head, "ref": BRANCH, "repo": {"full_name": head_repo, "owner": {"login": "o", "type": "Organization"}}},
+            "base": {"sha": head, "ref": "main"}
+        });
+        write_executable(
+            &tools.join("gh"),
+            format!(
+                "#!/bin/sh\n[ \"$1\" = api ] || exit 9\n[ \"$GH_HOST\" = github.com ] || exit 10\nprintf '%s\\n' '{}'\n",
+                pull
+            ),
+        );
+        if case == "remote refusal" {
+            write_executable(
+                &remote.join("hooks/update"),
+                format!("#!/bin/sh\n[ \"$1\" != \"{SECOND}\" ]\n"),
+            );
+        }
+
+        let state = temp.path().join("state");
+        let record = item_record(&state, ITEM);
+        let send = |id, reference| {
+            json!({"version": 1, "publisher": 1, "head": head, "ref": reference,
+                   "repositories": [URL], "observations": [], "lease": "", "before": "",
+                   "phase": "sending", "id": id})
+        };
+        let current = send("current", SECOND);
+        std::fs::write(
+            record.with_file_name("push-attempt-current"),
+            current.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &record,
+            json!({
+                "issue_id": ITEM, "worktree": repo.canonicalize().unwrap(),
+                "push_attempt": {"mode": "checkpoint", "state": "attempted",
+                                 "round": {"id": "3-4", "head": head}, "receipt": "push-attempt-current"},
+                "push_attempt_history": {"first": {"mode": "checkpoint", "state": "confirmed",
+                    "round": {"id": "1-2", "head": head}, "send": send("first", FIRST)}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+        let close = || {
+            isolated()
+                .current_dir(&repo)
+                .env("PATH", &path)
+                .env("AGENT_RUNTIME_CONFINED", if confined { "1" } else { "0" })
+                .env("KENDEX_LANE_ATTEMPT", "launch-session:KEN-6378:fixture")
+                .env("CHECKPOINT_ORIGIN", &remote)
+                .env("CHECKPOINT_PUSH_CREDENTIAL", temp.path().join("push-token"))
+                .env("ORCH_GH_PUSH_TOKEN_FILE", temp.path().join("push-token"))
+                .env(
+                    "CHECKPOINT_HTTP_REFUSAL",
+                    if case == "HTTP refusal" { SECOND } else { "" },
+                )
+                .args([
+                    "--state-dir",
+                    state.to_str().unwrap(),
+                    "state",
+                    "remove",
+                    "--item",
+                    ITEM,
+                    "--merged",
+                    delivery,
+                ])
+                .output()
+                .unwrap()
+        };
+        let out = close();
+        assert!(out.status.success(), "{case}: {}", stderr(&out));
+        let receipt_path = if confined {
+            record
+        } else {
+            record.with_file_name("close-out.json")
+        };
+        let receipt = std::fs::read(&receipt_path).unwrap();
+        let report: Value = serde_json::from_slice(&receipt).unwrap();
+        let refs = git(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        );
+        let releases = case == "squash" || reject;
+        assert_eq!(
+            refs.lines().any(|r| r == FIRST),
+            !releases,
+            "{case}: {report}\n{refs}"
+        );
+        assert_eq!(
+            refs.lines().any(|r| r == SECOND),
+            case != "squash",
+            "{case}: {report}\n{refs}"
+        );
+        for retained in [UNOWNED, PARKED] {
+            assert!(refs.lines().any(|r| r == retained), "{case}: {refs}");
+        }
+        let release = &report["review_checkpoint_release"];
+        if case == "squash" {
+            assert_eq!(release["deleted"], json!([FIRST, SECOND]), "{report}");
+            assert_eq!(release["kept"], json!([]), "{report}");
+        } else if reject {
+            assert_eq!(release["deleted"], json!([FIRST]), "{report}");
+            assert_eq!(release["kept"][0]["ref"], SECOND, "{report}");
+            let cause = release["kept"][0]["cause"].as_str().unwrap();
+            let refusal = if case == "HTTP refusal" {
+                "HTTP 403"
+            } else {
+                "[remote rejected]"
+            };
+            assert!(cause.contains(refusal) && !cause.contains(URL), "{report}");
+        } else {
+            assert!(release["unread"].is_string(), "{case}: {report}");
+        }
+        let replay = close();
+        assert!(replay.status.success(), "{case}: {}", stderr(&replay));
+        assert_eq!(
+            std::fs::read(&receipt_path).unwrap(),
+            receipt,
+            "{case}: replay"
+        );
+    }
+}
+
 /// A merged item's Done-when with its branch-provable box ticked with its
 /// evidence and its post-merge box open: merge-pr's completion has run.
 const POST_MERGE_ONLY: &str = "## Done when\n- [x] branch proof\n  Evidence: branch tests\n- [ ] Post-merge: health; Where: logs; Why after merge: deployment; Deadline: 2026-10-02T00:00:00Z";

@@ -3902,6 +3902,11 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
             });
             let close =
                 orch_runtime::archive::CloseOutDelivery::new(env.now_secs, delivery, attempt);
+            let close = if merged.is_some() {
+                close.with_merging_checkout(settings.roots.project.clone())
+            } else {
+                close
+            };
             if confine::confined() {
                 close.stamp_confined(
                     &state::item_path(&settings.state_dir, &item),

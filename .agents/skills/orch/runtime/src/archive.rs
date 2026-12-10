@@ -447,14 +447,79 @@ pub struct CloseOut {
 pub struct CloseOutDelivery {
     now: u64,
     stamp: state::CloseOutStamp,
+    merging_checkout: Option<PathBuf>,
 }
+
+const REVIEW_CHECKPOINT_RELEASE: &str = "review_checkpoint_release";
 
 impl CloseOutDelivery {
     pub fn new(now: u64, delivery: Option<state::BoxDelivery>, attempt: Option<String>) -> Self {
         let mut stamp = state::CloseOutStamp::from(now);
         stamp.close_out_delivery = delivery;
         stamp.close_out_attempt = attempt;
-        Self { now, stamp }
+        Self {
+            now,
+            stamp,
+            merging_checkout: None,
+        }
+    }
+
+    pub fn with_merging_checkout(mut self, checkout: PathBuf) -> Self {
+        self.merging_checkout = Some(checkout);
+        self
+    }
+
+    fn same_stamp(&self, doc: &record::Document) -> bool {
+        let recorded_delivery = doc.get(state::CLOSE_OUT_DELIVERY);
+        let same_delivery = match &self.stamp.close_out_delivery {
+            Some(delivery) => recorded_delivery
+                .and_then(|prior| serde_json::from_value::<state::BoxDelivery>(prior.clone()).ok())
+                .is_some_and(|prior| prior.same_pull(delivery)),
+            None => recorded_delivery.is_some_and(Value::is_null),
+        };
+        doc.get(state::CLOSE_OUT_ATTEMPT).and_then(Value::as_str)
+            == self.stamp.close_out_attempt.as_deref()
+            && doc.get(state::CLOSED_OUT_AT).is_some_and(Value::is_string)
+            && same_delivery
+    }
+
+    fn receipt(&self, item: &str, record: &Path, live: Option<&record::Document>) -> Result<Value> {
+        let mut stamp = serde_json::to_value(&self.stamp)?;
+        if let Some(prior) = live.and_then(|doc| doc.get(REVIEW_CHECKPOINT_RELEASE))
+            && (self.stamp.close_out_delivery.is_none()
+                || live.is_some_and(|doc| self.same_stamp(doc)))
+        {
+            stamp[REVIEW_CHECKPOINT_RELEASE] = prior.clone();
+        } else if let (Some(checkout), Some(delivery), Some(doc)) =
+            (&self.merging_checkout, &self.stamp.close_out_delivery, live)
+            && let Some(released) =
+                crate::effects::release_review_checkpoints(checkout, record, item, delivery, doc)
+        {
+            stamp[REVIEW_CHECKPOINT_RELEASE] = released;
+        }
+        Ok(stamp)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the close receipt replaces the record under the item's lock"
+    )]
+    fn write_receipt(&self, item: &str, record: &Path, receipt: &Path) -> Result<()> {
+        let live = if self.merging_checkout.is_some() {
+            if state::load(receipt)?.is_some_and(|snapshot| self.same_stamp(&snapshot.doc)) {
+                return Ok(());
+            }
+            state::load(record)?
+        } else {
+            // A plain close can archive an unreadable record as-is. Read a
+            // confined merge's release only to carry its evidence forward.
+            state::load(record).ok().flatten()
+        };
+        record::replace_atomically(
+            receipt,
+            &self.receipt(item, record, live.as_ref().map(|snapshot| &snapshot.doc))?,
+        )?;
+        Ok(())
     }
 
     fn missing_receipt(&self, item: &str) -> crate::Error {
@@ -512,26 +577,24 @@ impl CloseOutDelivery {
                 return Ok(());
             };
             let mut doc = snapshot.doc;
-            // Compare the bound pair first so replay keeps its timestamp.
-            if self.stamp.close_out_attempt.is_some()
-                && doc.get(state::CLOSE_OUT_ATTEMPT)
-                    == Some(&serde_json::to_value(&self.stamp.close_out_attempt)?)
-                && doc.get(state::CLOSE_OUT_DELIVERY)
-                    == Some(&serde_json::to_value(&self.stamp.close_out_delivery)?)
-                && doc
-                    .get(state::CLOSED_OUT_AT)
-                    .and_then(Value::as_str)
-                    .is_some()
+            if self.same_stamp(&doc)
+                && (self.stamp.close_out_attempt.is_some()
+                    || doc.contains_key(REVIEW_CHECKPOINT_RELEASE))
             {
                 return Ok(());
             }
-            let stamp = serde_json::to_value(&self.stamp)?;
+            let stamp = self.receipt(item, path, Some(&doc))?;
             for key in [
                 state::CLOSED_OUT_AT,
                 state::CLOSE_OUT_DELIVERY,
                 state::CLOSE_OUT_ATTEMPT,
             ] {
                 record::set(&mut doc, key, stamp[key].clone());
+            }
+            if let Some(released) = stamp.get(REVIEW_CHECKPOINT_RELEASE) {
+                record::set(&mut doc, REVIEW_CHECKPOINT_RELEASE, released.clone());
+            } else {
+                record::delete(&mut doc, REVIEW_CHECKPOINT_RELEASE);
             }
             record::replace_atomically(path, &Value::Object(doc))?;
             Ok(())
@@ -746,10 +809,6 @@ fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the receipt is written under the held item lock by the operation removing its state"
-)]
 fn close_out_held(
     root: &ArchiveRoot,
     project: &Path,
@@ -811,9 +870,15 @@ fn close_out_held(
     if let Some(index) = state {
         targets.remove(index);
     }
-    let removed = remove(&targets).and_then(|()| {
-        if write_receipt {
-            record::replace_atomically(&receipt, &serde_json::to_value(&close.stamp)?)?;
+    let merge_receipt = write_receipt && close.merging_checkout.is_some();
+    let removed: Result<()> = (|| {
+        if merge_receipt {
+            // An interrupted checkpoint send can still have its sidecar.
+            close.write_receipt(item, &record, &receipt)?;
+        }
+        remove(&targets)?;
+        if write_receipt && !merge_receipt {
+            close.write_receipt(item, &record, &receipt)?;
         }
         if state.is_some() {
             // Keep the unlink last so a crash leaves either the state or its receipt.
@@ -821,7 +886,7 @@ fn close_out_held(
             targets.push(record);
         }
         Ok(())
-    });
+    })();
     if let Err(e) = removed {
         let kept = archive
             .as_ref()
