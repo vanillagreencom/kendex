@@ -2998,6 +2998,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
         State::Idle
         | State::Working
         | State::Walled { .. }
+        | State::ManagedPolicyFailed
         | State::Exited
         | State::Unjudged { .. } => {
             let word = serde_json::to_value(&judged.state)

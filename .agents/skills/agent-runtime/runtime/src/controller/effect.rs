@@ -1694,6 +1694,7 @@ fn succeed(
                 kind: WallKind::Usage,
                 ..
             }
+            | State::ManagedPolicyFailed
             | State::Exited
             | State::Unjudged { .. } => blocks(state),
         };
@@ -2331,6 +2332,7 @@ fn pastes(state: &State) -> bool {
         | State::Asking { .. }
         | State::RateLimitSwitch
         | State::Walled { .. }
+        | State::ManagedPolicyFailed
         | State::Exited => false,
     }
 }
@@ -2340,7 +2342,10 @@ fn pastes(state: &State) -> bool {
 /// recognises. A screen no rule knows holds nothing.
 fn blocks(state: &State) -> bool {
     match state {
-        State::Asking { .. } | State::RateLimitSwitch | State::Walled { .. } => true,
+        State::Asking { .. }
+        | State::RateLimitSwitch
+        | State::Walled { .. }
+        | State::ManagedPolicyFailed => true,
         State::Idle | State::Working | State::Exited | State::Unjudged { .. } => false,
     }
 }

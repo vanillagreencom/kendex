@@ -40,6 +40,8 @@ pub enum State {
     RateLimitSwitch,
     /// The account refused the turn.
     Walled { kind: WallKind, banner: String },
+    /// Copilot cannot take another turn in this session after policy application failed.
+    ManagedPolicyFailed,
     /// Nothing but shells run under the pane.
     Exited,
     /// The screen settles nothing.
@@ -370,6 +372,11 @@ pub fn codex_capacity_refused(slice: &str) -> bool {
 // editor when that drawing has only a bottom rule.
 static COPILOT_POLICY_LOADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*! Managed account policy is still loading\.").unwrap());
+// Copilot pauses queued turns after either failure (recorded in KEN-6421).
+// Its per-request error hook cannot distinguish that from a retryable error.
+static COPILOT_POLICY_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:(?:[!✗] |(?:✗ )?(?:Error: )?Execution failed: Error: GenericFailure, )Managed (?:plugin|MCP) policy could not be applied\b|Managed plugin policy could not be applied\. Managed policy application failed\.)").unwrap()
+});
 const COPILOT_PROMPT_INDICATOR: &str = "Start of Prompt Indicator";
 
 /// Copilot can drop Enter while it loads account policy. The editor still
@@ -975,6 +982,17 @@ fn judge_slice(
     }
     if is_working(slice) || (harness == Harness::Pi && pi_working(slice)) {
         return State::Working;
+    }
+    if harness == Harness::Copilot
+        && matches!(
+            process,
+            ProcessReading::HarnessUp | ProcessReading::Harness { .. }
+        )
+        && slice
+            .lines()
+            .any(|line| COPILOT_POLICY_FAILED.is_match(line))
+    {
+        return State::ManagedPolicyFailed;
     }
     if composer_drawn(slice, harness) {
         return match process {
