@@ -1324,11 +1324,21 @@ fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
     // A directory at the lock path refuses the actual read-write open even
     // when the test runner can bypass file permissions.
     let lock = lock_path(&record);
+    let invalid_host = ("AGENT_RUNTIME_HOST", "invalid");
+    let invalid_verify = ("AGENT_RUNTIME_TMUX_VERIFY_SECS", "0");
     let rows = [
         (
-            "verify",
+            "verify takes priority over host",
             fresh.as_str(),
-            "0",
+            &[invalid_verify, invalid_host][..],
+            false,
+            "setting-invalid",
+            Some("refused"),
+        ),
+        (
+            "host",
+            fresh.as_str(),
+            &[invalid_host][..],
             false,
             "setting-invalid",
             Some("refused"),
@@ -1336,7 +1346,7 @@ fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
         (
             "fresh lock",
             fresh.as_str(),
-            "6",
+            &[][..],
             true,
             "io-failed",
             Some("refused"),
@@ -1344,14 +1354,21 @@ fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
         (
             "standing lock",
             standing.as_str(),
-            "6",
+            &[invalid_host][..],
             true,
             "io-failed",
             None,
         ),
-        ("unread fleet", "{", "0", false, "json-invalid", None),
+        (
+            "unread fleet",
+            "{",
+            &[invalid_verify][..],
+            false,
+            "json-invalid",
+            None,
+        ),
     ];
-    for (case, fleet, verify, lock_blocked, key, admission) in rows {
+    for (case, fleet, overrides, lock_blocked, key, admission) in rows {
         std::fs::write(&record, fleet).unwrap();
         if lock_blocked {
             std::fs::create_dir(&lock).unwrap();
@@ -1367,7 +1384,7 @@ fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
             .arg(cwd.join("mail"))
             .arg("--mail-root")
             .arg(&cwd)
-            .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", verify)
+            .envs(overrides.iter().copied())
             .output()
             .unwrap();
         assert_eq!(
@@ -1392,12 +1409,8 @@ fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
             assert_eq!(field("path"), lock.to_str(), "{case}: {reply}");
             std::fs::remove_dir(&lock).unwrap();
         }
-        if case == "verify" {
-            assert_eq!(
-                field("key"),
-                Some("AGENT_RUNTIME_TMUX_VERIFY_SECS"),
-                "{reply}"
-            );
+        if key == "setting-invalid" {
+            assert_eq!(field("key"), Some(overrides[0].0), "{case}: {reply}");
         }
         assert_eq!(std::fs::read_to_string(&record).unwrap(), fleet, "{case}");
     }

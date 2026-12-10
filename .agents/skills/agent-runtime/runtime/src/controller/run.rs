@@ -163,19 +163,20 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
         run.engine.env,
         run.engine.locking,
         |current| {
-            admit_fresh().map_err(transfer_refused)?;
-            if let Request::RequestTransfer(r) = request
-                && r.recovery
-                    .as_ref()
-                    .is_some_and(|recovery| recovery.prepared.is_some())
-            {
-                return Err(transfer_refused(Error::refused(
-                    "model-handoff-requires-orch",
-                    &[],
-                )));
-            }
+            let check_request = || {
+                admit_fresh()?;
+                if let Request::RequestTransfer(r) = request
+                    && r.recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.prepared.is_some())
+                {
+                    return Err(Error::refused("model-handoff-requires-orch", &[]));
+                }
+                run.settings.engine.launch_host.get()
+            };
+            let launch_host = check_request().map_err(transfer_refused)?;
             let reach = TransferReach::resolve(
-                run.settings.engine.launch_host.get()?,
+                launch_host,
                 run.engine.reach.socket.clone(),
                 current,
                 run.engine.settings,
