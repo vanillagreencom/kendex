@@ -35,8 +35,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use agent_runtime::clock;
 use agent_runtime::host;
@@ -419,15 +420,13 @@ impl Hosts {
     }
 }
 
-/// Observations shared by the due duties of one scheduler pass. Each key
-/// records its answer, including a refusal. Only callers of that same key
-/// wait for its provider read, and the map lock is released before I/O.
+/// Observations shared by the due duties of one scheduler pass.
 #[derive(Clone, Default)]
-pub(crate) struct PassReads(Arc<Readings>);
+pub(crate) struct PassReads(Arc<Readings>, Option<Arc<CapabilityJobs>>);
 
 #[derive(Default)]
 struct Readings {
-    capabilities: ReadingsBy<PathBuf, Result<Capabilities, String>>,
+    capabilities: Mutex<BTreeMap<PathBuf, Arc<CapabilityObservation>>>,
     roots: ReadingsBy<Attempt, Result<String, String>>,
     rows: ReadingsBy<(Attempt, String), Answer<SessionRows>>,
 }
@@ -443,29 +442,133 @@ impl<K, V> Default for ReadingsBy<K, V> {
 }
 
 impl<K: Ord, V: Clone> ReadingsBy<K, V> {
-    fn cell(&self, key: K) -> ReadingCell<V> {
-        Arc::clone(super::lock(&self.0).entry(key).or_default())
-    }
-
     fn read(&self, key: K, read: impl FnOnce() -> V) -> V {
-        super::lock(&self.cell(key))
-            .get_or_insert_with(read)
-            .clone()
+        let cell = Arc::clone(super::lock(&self.0).entry(key).or_default());
+        super::lock(&cell).get_or_insert_with(read).clone()
+    }
+}
+
+/// The watch owns at most one outstanding worker per host. Workers can
+/// outlive a caller's deadline without retaining that pass's observations.
+#[derive(Default)]
+pub(super) struct CapabilityJobs(Mutex<BTreeMap<PathBuf, JoinHandle<()>>>);
+
+impl CapabilityJobs {
+    fn start(&self, host: &str, read: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        let mut jobs = super::lock(&self.0);
+        Self::reap_finished(&mut jobs);
+        let std::collections::btree_map::Entry::Vacant(slot) = jobs.entry(host_key(host)) else {
+            return Err("prior-pass-read-in-progress".to_owned());
+        };
+        let job = thread::Builder::new()
+            .name("watch-capabilities".into())
+            .spawn(read)
+            .map_err(|error| error.to_string())?;
+        slot.insert(job);
+        Ok(())
     }
 
-    /// A deadline-bound publication can use an existing answer or start
-    /// its own bounded read. It cannot wait on another reader's budget.
-    fn try_read(&self, key: K, read: impl FnOnce() -> Option<V>) -> Result<V, &'static str> {
-        let cell = self.cell(key);
-        let mut answer = match cell.try_lock() {
-            Ok(answer) => answer,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
-            Err(TryLockError::WouldBlock) => return Err("host-capabilities-in-progress"),
-        };
-        if answer.is_none() {
-            *answer = read();
+    pub(super) fn reap(&self) {
+        Self::reap_finished(&mut super::lock(&self.0));
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the watch joins only completed capability workers during a pass"
+    )]
+    fn reap_finished(jobs: &mut BTreeMap<PathBuf, JoinHandle<()>>) {
+        for (_, job) in jobs.extract_if(.., |_, job| job.is_finished()) {
+            let _ = job.join();
         }
-        answer.clone().ok_or("read-deadline-passed")
+    }
+}
+
+impl Drop for CapabilityJobs {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "shutdown joins watch-owned provider reads after both scheduler threads exit"
+    )]
+    fn drop(&mut self) {
+        let jobs = self
+            .0
+            .get_mut()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for job in std::mem::take(jobs).into_values() {
+            let _ = job.join();
+        }
+    }
+}
+
+#[derive(Default)]
+enum CapabilityState {
+    #[default]
+    New,
+    Reading,
+    Complete(Result<Capabilities, String>),
+}
+
+#[derive(Default)]
+struct CapabilityObservation {
+    state: Mutex<CapabilityState>,
+    completed: Condvar,
+}
+
+impl CapabilityObservation {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a provider process and its shared completion wait use the caller's elapsed-time I/O budget"
+    )]
+    fn read(
+        self: &Arc<Self>,
+        host: &str,
+        jobs: Option<&CapabilityJobs>,
+        remaining: impl Fn() -> Option<Duration>,
+    ) -> Result<Capabilities, String> {
+        let deadline =
+            || format!("host-capabilities-unread host={host} cause=read-deadline-passed");
+        let mut state = super::lock(&self.state);
+        if let CapabilityState::Complete(answer) = &*state {
+            return answer.clone();
+        }
+        if matches!(*state, CapabilityState::New) {
+            let bound = remaining().ok_or_else(deadline)?;
+            if let Some(jobs) = jobs {
+                // A short caller can leave before the host answers. Its
+                // deadline bounds its wait, never the shared query.
+                let provider = host.to_owned();
+                let observer = Arc::downgrade(self);
+                if let Err(cause) = jobs.start(host, move || {
+                    let answer = read_capabilities(&provider, READ_BOUND, TAG);
+                    if let Some(observer) = observer.upgrade() {
+                        *super::lock(&observer.state) = CapabilityState::Complete(answer);
+                        observer.completed.notify_all();
+                    }
+                }) {
+                    let answer = Err(format!(
+                        "host-capabilities-unread host={host} cause={cause}"
+                    ));
+                    *state = CapabilityState::Complete(answer.clone());
+                    return answer;
+                }
+                *state = CapabilityState::Reading;
+            } else {
+                // Standalone duties have no concurrent readers to serve.
+                let answer = read_capabilities(host, bound.min(READ_BOUND), TAG);
+                *state = CapabilityState::Complete(answer.clone());
+                return answer;
+            }
+        }
+        let left = remaining().ok_or_else(deadline)?;
+        let (state, _) = self
+            .completed
+            .wait_timeout_while(state, left, |state| {
+                matches!(state, CapabilityState::Reading)
+            })
+            .unwrap_or_else(|poison| poison.into_inner());
+        match &*state {
+            CapabilityState::Complete(answer) => answer.clone(),
+            CapabilityState::Reading | CapabilityState::New => Err(deadline()),
+        }
     }
 }
 
@@ -506,27 +609,41 @@ impl Attempt {
 }
 
 impl PassReads {
-    pub(super) fn capabilities(&self, _scripts: &Path, host: &str) -> Result<Capabilities, String> {
-        self.capability_line(host)
+    pub(super) fn scheduled(jobs: &Arc<CapabilityJobs>) -> Self {
+        Self(Arc::default(), Some(Arc::clone(jobs)))
     }
 
-    pub(crate) fn capability_line(&self, host: &str) -> Result<Capabilities, String> {
-        self.0
-            .capabilities
-            .read(host_key(host), || read_capabilities(host, READ_BOUND, TAG))
+    pub(super) fn capabilities(&self, _scripts: &Path, host: &str) -> Result<Capabilities, String> {
+        self.capability_line(host, READ_BOUND)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a provider wait uses the same real elapsed-time bound as its child process"
+    )]
+    pub(crate) fn capability_line(
+        &self,
+        host: &str,
+        bound: Duration,
+    ) -> Result<Capabilities, String> {
+        let deadline = Instant::now() + bound;
+        self.capability_line_bounded(host, || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            (!left.is_zero()).then_some(left)
+        })
     }
 
     fn capability_line_bounded(
         &self,
         host: &str,
-        remaining: impl FnOnce() -> Option<Duration>,
+        remaining: impl Fn() -> Option<Duration>,
     ) -> Result<Capabilities, String> {
-        self.0
-            .capabilities
-            .try_read(host_key(host), || {
-                remaining().map(|left| read_capabilities(host, left.min(READ_BOUND), TAG))
-            })
-            .map_err(str::to_owned)?
+        let observation = Arc::clone(
+            super::lock(&self.0.capabilities)
+                .entry(host_key(host))
+                .or_default(),
+        );
+        observation.read(host, self.1.as_deref(), remaining)
     }
 
     /// The launch journal proves its mail root. For a legacy journal with

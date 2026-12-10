@@ -239,12 +239,12 @@ struct AccountsAnswer {
 
 impl Reads<'_> {
     fn line(&mut self, host: &str) -> Result<Capabilities, String> {
-        if let Some(pass) = self.pass {
-            return pass.capability_line(host);
-        }
         self.lines
             .entry(hosted::host_key(host))
-            .or_insert_with(|| hosted::read_capabilities(host, REQUEST_BOUND, TAG))
+            .or_insert_with(|| match self.pass {
+                Some(pass) => pass.capability_line(host, REQUEST_BOUND),
+                None => hosted::read_capabilities(host, REQUEST_BOUND, TAG),
+            })
             .clone()
     }
 

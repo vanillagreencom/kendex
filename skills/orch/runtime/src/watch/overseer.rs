@@ -4064,12 +4064,13 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
             .map_err(|e| e.to_string())
         };
         let exited = |lane: &crate::state::Lane| {
-            crate::effects::relaunch::composed(
+            crate::effects::relaunch::composed_with_reads(
                 &ctx.settings,
                 &ctx.path,
                 &lane.item,
                 &occupancy_host,
                 time,
+                Some(reads),
             )
             .map_err(|e| e.to_string())
         };

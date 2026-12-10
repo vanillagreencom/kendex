@@ -8413,9 +8413,9 @@ exec '{}' "$@"
         await_ready(&ready);
         clock.release(lookup_overrun);
         std::fs::write(&release, "").unwrap();
-        // Owner mail and the shared scheduler can sleep while lane mail
-        // answers. Wait for the lane mail thread too before shutdown.
-        clock.await_sleepers(3)
+        // The idle shared scheduler can sleep while mail is still answering.
+        // Let mail finish before the shutdown helper advances its clock.
+        clock.await_sleepers(2)
     })
     .unwrap();
 
