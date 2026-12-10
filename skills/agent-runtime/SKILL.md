@@ -96,8 +96,10 @@ The wrapper applies each `Grants` member only as the intent spells it:
 - Each `read_only` path must exist; the wrapper refuses a missing one.
 - `runtime_dir`: the user's runtime folder is hidden, and with it the tmux and session-bus sockets. With no `runtime_dir`, the folder stays in reach.
 - `seats`: the account paths the launch records.
-- `seat_mounts`: ordered source and destination binds for a seat view, each with an explicit read-only or writable mode. The wrapper applies them after the ordinary writable and read-only paths.
+- `seat_mounts`: ordered source and destination binds, each with an explicit read-only or writable mode. The wrapper applies them after the ordinary writable and read-only paths.
 - `Grants` in `runtime/src/confine.rs` names the other members.
+
+For Codex, the launcher puts the targets of linked settings, instructions, hooks, rules and skills in `seat_mounts` as read-only binds. A private launch home's alias of its account's ordinary skills directory keeps its existing access. A linked state directory uses a writable bind of the directory itself. A state file linked into another Codex account uses a writable file bind. For a SQLite database outside an existing writable directory, the launcher holds a shared database lock until Bubblewrap exits and binds the database, WAL and SHM separately. The shared database must already use WAL mode. A link the launcher cannot grant the required access gives the launch the `linked-seat` cause.
 
 When a launch runs unconfined:
 

@@ -406,11 +406,34 @@ pub fn report(
         lines.extend(lacking.iter().map(Unready::line));
         if duty == Duty::Launch {
             lines.extend(unconfined_lines());
-            lines.extend(
-                crate::effects::linked_seats(settings)?
-                    .iter()
-                    .map(|seat| linked_seat_line(seat)),
-            );
+            if agent_runtime::confine::Host::this() == agent_runtime::confine::Host::Linux {
+                // Seat lines describe the configured grants. The launch duty
+                // reports whether the host can run the wrapper.
+                for status in crate::effects::linked_seats(settings)? {
+                    if status.blocked.is_empty() && status.sqlite_refusals.is_empty() {
+                        lines.push(format!(
+                            "confinement=on harness={} seat={}",
+                            Harness::Codex.name(),
+                            status.seat.display()
+                        ));
+                    } else {
+                        lines.extend(
+                            status.blocked.iter().map(|link| {
+                                linked_seat_line(&status.seat, &link.path, &link.target)
+                            }),
+                        );
+                        lines.extend(status.sqlite_refusals.iter().map(|(link, cause)| {
+                            format!(
+                                "confinement=refused harness={} cause={cause} seat={} link={} target={}",
+                                Harness::Codex.name(),
+                                status.seat.display(),
+                                link.path.display(),
+                                link.target.display()
+                            )
+                        }));
+                    }
+                }
+            }
         }
     }
     Ok((lines, ready))
@@ -488,16 +511,18 @@ fn unconfined_lines() -> Vec<String> {
 }
 
 /// The line naming a configured Codex seat whose lanes run unconfined,
-/// in the form of [`unconfined_lines`] with the seat beside the cause.
-fn linked_seat_line(seat: &Path) -> String {
+/// including the link and where it leads.
+fn linked_seat_line(seat: &Path, link: &Path, target: &Path) -> String {
     let cause = serde_json::to_value(agent_runtime::confine::Cause::LinkedSeat)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
     format!(
-        "confinement=off harness={} cause={cause} seat={}",
+        "confinement=off harness={} cause={cause} seat={} link={} target={}",
         Harness::Codex.name(),
-        seat.display()
+        seat.display(),
+        link.display(),
+        target.display()
     )
 }
 

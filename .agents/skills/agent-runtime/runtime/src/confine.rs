@@ -1304,9 +1304,13 @@ pub struct Grants {
     pub seats: Vec<PathBuf>,
     /// Mounts from a host path to another path inside, in parent-first
     /// order after the writable and read-only binds: seat views and their
-    /// entries, and a file the lane reads in place of a host file.
+    /// entries, canonical targets of read-only links, and a file the lane
+    /// reads in place of a host file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_mounts: Vec<SeatMount>,
+    /// Linked Codex databases outside the seat's writable directories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_sqlite: Option<SharedSqlite>,
     /// Paths inside a writable grant kept read-only, such as the settings
     /// and the code folders of a seat its harness must write whole.
     /// Each must stand: the wrapper refuses a missing one.
@@ -1345,6 +1349,145 @@ pub struct SeatMount {
     pub writable: bool,
 }
 
+/// The launch command that holds the database files while Bubblewrap runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSqlite {
+    pub launcher: PathBuf,
+    pub databases: Vec<PathBuf>,
+}
+
+pub const SHARED_SQLITE_ARG: &str = "--hold-shared-sqlite";
+
+pub fn sqlite_files(database: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    ["", "-wal", "-shm"].into_iter().map(move |suffix| {
+        let mut path = database.as_os_str().to_os_string();
+        path.push(suffix);
+        PathBuf::from(path)
+    })
+}
+
+/// Take the database locks before creating or binding the WAL and SHM files.
+/// The launcher waits for Bubblewrap so the file handles outlive its mounts.
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the confined launch owns the database locks until Bubblewrap exits"
+)]
+pub fn run_with_shared_sqlite(
+    databases: &[PathBuf],
+    words: &[std::ffi::OsString],
+) -> Result<std::process::ExitStatus> {
+    let locks = databases
+        .iter()
+        .map(|database| lock_shared_sqlite(database))
+        .collect::<Result<Vec<_>>>()?;
+    let status = std::process::Command::new(WRAPPER)
+        .args(words)
+        .status()
+        .map_err(|error| Error::io("run shared SQLite confinement", Path::new(WRAPPER), error));
+    drop(locks);
+    status
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "inspect the database and open its companions under the database lock"
+)]
+fn lock_shared_sqlite(database: &Path) -> Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let failed = |path: &Path, error| Error::io("hold shared SQLite file", path, error);
+    let (mut file, metadata) = open_shared_sqlite(database)?;
+    // SQLite takes an exclusive POSIX lock before deleting the WAL and SHM.
+    // See https://www.sqlite.org/walformat.html#operations_that_require_locks_and_which_locks_those_operations_use.
+    let mut lock = libc::flock {
+        l_type: libc::F_RDLCK as _,
+        l_whence: libc::SEEK_SET as _,
+        l_start: 0,
+        l_len: 0,
+        l_pid: 0,
+    };
+    #[allow(
+        unsafe_code,
+        reason = "fcntl reads an initialized flock for the open database"
+    )]
+    // SAFETY: the file descriptor and flock remain live through fcntl.
+    let acquired = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_OFD_SETLK, &mut lock) };
+    if acquired == -1 {
+        return Err(failed(database, std::io::Error::last_os_error()));
+    }
+
+    require_sqlite_wal(database, &mut file)?;
+    for companion in sqlite_files(database).skip(1) {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(metadata.mode() & 0o666)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&companion)
+            .map_err(|error| failed(&companion, error))?;
+        let metadata = file.metadata().map_err(|error| failed(&companion, error))?;
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(Error::refused(
+                "shared-sqlite-file",
+                &[("path", &companion.display().to_string())],
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Inspect the same database form the launch revalidates under its lock.
+pub fn check_shared_sqlite(database: &Path) -> Result<()> {
+    let (mut file, _) = open_shared_sqlite(database)?;
+    require_sqlite_wal(database, &mut file)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the shared database before the wrapper begins"
+)]
+fn open_shared_sqlite(database: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let failed = |error| Error::io("open shared SQLite database", database, error);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(database)
+        .map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(Error::refused(
+            "shared-sqlite-file",
+            &[("path", &database.display().to_string())],
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn require_sqlite_wal(database: &Path, file: &mut std::fs::File) -> Result<()> {
+    use std::io::{ErrorKind, Read as _};
+
+    // SQLite's WAL-mode header sets both format versions to 2.
+    // See https://www.sqlite.org/fileformat2.html#file_format_version_numbers.
+    let mut header = [0; 20];
+    match file.read_exact(&mut header) {
+        Ok(()) if &header[..16] == b"SQLite format 3\0" && header[18..] == [2, 2] => return Ok(()),
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
+        Err(error) => return Err(Error::io("read shared SQLite header", database, error)),
+    }
+    Err(Error::refused(
+        "shared-sqlite-wal-required",
+        &[("path", &database.display().to_string())],
+    ))
+}
+
 /// The variable `gh` takes its token from before any stored login.
 pub const GH_TOKEN_VAR: &str = "GH_TOKEN";
 
@@ -1360,12 +1503,8 @@ pub enum Cause {
     /// The host is not Linux: only bwrap's words are spelled, so a launch
     /// there runs as it did before any confinement.
     MacosProfileUnbuilt,
-    /// The Codex home holds a link its harness writes through that leads
-    /// outside the grants, as a seat whose state stores and session folders
-    /// link a shared folder does: binding each link's target alone cannot
-    /// hold SQLite, whose `-wal` and `-shm` beside the target another
-    /// session's last close unlinks and makes anew, so a lane's binds
-    /// would keep the old files. The launcher names it in [`Grants::unconfined`].
+    /// The launcher could not grant a Codex home link the access its
+    /// entry needs. The launcher names it in [`Grants::unconfined`].
     LinkedSeat,
 }
 
@@ -1517,6 +1656,10 @@ impl Confinement {
 /// would confine, and for a confined one the wrapper. A relative path is
 /// refused, since the pane's directory is not this process's.
 pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Confinement> {
+    let shared_paths = grants
+        .shared_sqlite
+        .iter()
+        .flat_map(|shared| std::iter::once(&shared.launcher).chain(&shared.databases));
     let paths = grants
         .writable
         .iter()
@@ -1531,7 +1674,8 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         .chain(&grants.runtime_dir)
         .chain(&grants.sockets)
         .chain(&grants.gh_token)
-        .chain([&grants.file]);
+        .chain([&grants.file])
+        .chain(shared_paths.clone());
     for path in paths {
         if !path.is_absolute() {
             return Err(Error::refused(
@@ -1547,6 +1691,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         .seat_mounts
         .iter()
         .flat_map(|mount| [&mount.source, &mount.destination])
+        .chain(shared_paths)
     {
         if path.to_str().is_none() {
             return Err(Error::refused(
@@ -1562,15 +1707,32 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         (Answer::Unconfined { cause }, _) | (Answer::Confined, Some(cause)) => {
             Confinement::Unconfined { cause }
         }
-        (Answer::Confined, None) => Confinement::Confined {
-            wrapper: Wrapper {
-                program: WRAPPER.to_owned(),
-                env: linux_env(grants),
-                words: linux_words_with_masks(grants, checked_credential_masks()?),
-                file: grants.file.clone(),
-                text: serde_json::to_string(grants).expect("grants serialize"),
-            },
-        },
+        (Answer::Confined, None) => {
+            let words = linux_words_with_masks(grants, checked_credential_masks()?);
+            let (program, words) = if let Some(shared) = &grants.shared_sqlite {
+                let mut guarded = vec![plain(SHARED_SQLITE_ARG)];
+                guarded.extend(
+                    shared
+                        .databases
+                        .iter()
+                        .map(|path| plain(&path.display().to_string())),
+                );
+                guarded.push(plain("--"));
+                guarded.extend(words);
+                (shared.launcher.display().to_string(), guarded)
+            } else {
+                (WRAPPER.to_owned(), words)
+            };
+            Confinement::Confined {
+                wrapper: Wrapper {
+                    program,
+                    env: linux_env(grants),
+                    words,
+                    file: grants.file.clone(),
+                    text: serde_json::to_string(grants).expect("grants serialize"),
+                },
+            }
+        }
     })
 }
 
@@ -1600,6 +1762,15 @@ fn linux_words_with_masks(
     }
     for path in &grants.writable {
         pair(&mut words, "--bind", path);
+    }
+    if let Some(shared) = &grants.shared_sqlite {
+        for path in shared
+            .databases
+            .iter()
+            .flat_map(|database| sqlite_files(database))
+        {
+            pair(&mut words, "--bind", &path);
+        }
     }
     for path in &grants.read_only {
         pair(&mut words, "--ro-bind", path);
@@ -1882,6 +2053,7 @@ mod tests {
             writable: vec![PathBuf::from(writable)],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
+            shared_sqlite: None,
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),

@@ -7512,6 +7512,7 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         writable: vec![wt.clone()],
         seats: Vec::new(),
         seat_mounts: Vec::new(),
+        shared_sqlite: None,
         read_only: Vec::new(),
         runtime_dir: None,
         sockets: Vec::new(),
