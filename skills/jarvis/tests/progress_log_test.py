@@ -189,6 +189,8 @@ elif verb == ("issues", "update"):
         body = body.replace("  Evidence: delivered ", "  Evidence: confirmed ")
     if mode == "wrong-body":
         body = body.replace("Jarvis outcome", "Jarvis outcome edited")
+    for original, replacement in world.get("body_rewrites", []):
+        body = body.replace(original, replacement)
     issues[args[2]]["description"] = body
     world["written"] = True
     store.write_text(json.dumps(world))
@@ -713,6 +715,39 @@ class ProgressLog(ProgressLogCommands):
                 if expected is not None:
                     self.assertEqual(self.world()["issues"]["KEN-1"]["description"], OPENING + expected + FILING)
                 self.assertEqual(self.action_calls().count(("issues", "update")), writes)
+
+    def test_next_action_linear_autolinks(self):
+        # Linear descriptions in MEM-583 and KEN-6421 use angle-bracket link destinations.
+        existing_link = "[example.org](<https://example.org>)"
+        action = f"Ask ops@example.com to check https://example.com/help and observe.rs for {existing_link}."
+        linked = ("Ask [ops@example.com](<mailto:ops@example.com>) to check "
+                  "[https://example.com/help](<https://example.com/help>) and [observe.rs](<http://observe.rs>)"
+                  f" for {existing_link}.")
+        before = state_handoff("- KEN-1: retry\n")
+        for name, extra, status, writes in (
+            ("autolinks only", [], 0, 1),
+            ("authored link removed", [(existing_link, "example.org")], 2, 2),
+        ):
+            with self.subTest(case=name):
+                self.handoff.write_text(before)
+                self.action_world(issues={"KEN-1": self.issue(body=OPENING + SIBLING + FILING)},
+                                  mode="normalize-checked")
+                world = self.world()
+                world["body_rewrites"] = [(action, linked), *extra]
+                self.action_store.write_text(json.dumps(world))
+                result = self.next_action(action=action, delivered=DELIVERY)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual(self.action_calls().count(("issues", "update")), writes)
+                if status:
+                    self.assertEqual(result.stderr.split("=", 1)[0], "progress-log: tracker-body-changed")
+                    self.assertEqual(self.handoff.read_text(), before)
+                else:
+                    self.assertEqual(self.world()["issues"]["KEN-1"]["description"],
+                                     OPENING + SIBLING + box(REQUEST, 1, linked, DELIVERY).replace("[x]", "[X]", 1)
+                                     + FILING)
+                    saved, = records(self.handoff.read_text())
+                    self.assertIn(f"Tracker next action: KEN-1 outcome={REQUEST} ask=1",
+                                  saved["Observed result and source"])
 
     def test_two_writers_keep_both_lines(self):
         self.action_world(issues={"KEN-1": self.issue(body=OPENING + SIBLING + FILING)},
