@@ -9,9 +9,9 @@
 // one host differ only by which credential directory was read.
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
-import { readCachedConnectors, scopeKeyFor, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, listAccountConnectors, resolveClaudeOAuth } from "./connector-inventory.js";
-import { connectorDeclarationsDisabled, connectorMcpServers } from "./connectors.js";
+import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
+import { connectorServerName, listAccountConnectors, resolveClaudeOAuth, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 
 export type SessionConnectorScope = "account-default" | "none" | "required-google-calendar";
@@ -48,11 +48,20 @@ export function sessionConnectorScope(sessionId: string | undefined): SessionCon
 	return (sessionId === undefined ? undefined : sessionScopes.get(sessionId)) ?? "account-default";
 }
 
+const requiredConnectorMessages = {
+	disabled: "Account connectors are off. Enable them and retry.",
+	declarations: "Connector declarations are off. Turn them on and retry.",
+	credentials: "Claude is not connected. Sign in to Claude and retry.",
+	inventory: "The connector list is unavailable. Retry the turn.",
+	calendar: "Google Calendar is not available. Check its connection and retry.",
+} as const;
+
 export class RequiredConnectorUnavailable extends Error {
 	readonly code = "required_connector_unavailable";
 
-	constructor(reason: string) {
-		super(`Google Calendar is required for this Pi session. ${reason}`);
+	constructor(cause: keyof typeof requiredConnectorMessages) {
+		super(requiredConnectorMessages[cause]);
+		debug(`${this.code}: ${cause}`);
 	}
 }
 
@@ -64,44 +73,58 @@ export type ConnectorQueryScope = {
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
+	return accountDefaultScopeForEnvironment(enabled, connectorCredentialEnv(claudeConfigDir));
+}
+
+function accountDefaultScopeForEnvironment(enabled: boolean, env: NodeJS.ProcessEnv): ConnectorQueryScope {
 	return {
 		enableCloudMcp: enabled,
 		nativeCloudDiscovery: enabled,
-		connectorServers: enabled ? connectorServersSnapshot(claudeConfigDir) : {},
+		connectorServers: enabled ? snapshotForEnvironment(env) : {},
 	};
 }
 
+function requiredConnectorRefusal(enabled: boolean): "disabled" | "declarations" | undefined {
+	if (!enabled) return "disabled";
+	if (connectorDeclarationsDisabled()) return "declarations";
+	return undefined;
+}
+
+// This check only avoids an unnecessary network request. It does not authorize
+// a child; the caller must resolve its scope synchronously after any wait.
+export function prepareConnectorInventory(
+	scope: SessionConnectorScope,
+	connectorsEnabled: () => boolean,
+	env: NodeJS.ProcessEnv,
+): Promise<ConnectorInventoryRead> | undefined {
+	if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined) {
+		return loadConnectorServers(env);
+	}
+	return undefined;
+}
+
 export function resolveConnectorQueryScope(
-	scopeForChild: () => SessionConnectorScope,
+	scope: SessionConnectorScope,
 	enabled: boolean,
-	claudeConfigDir?: string,
-): ConnectorQueryScope | Promise<ConnectorQueryScope> {
-	const scope = scopeForChild();
+	env: NodeJS.ProcessEnv,
+	inventory?: ConnectorInventoryRead,
+): ConnectorQueryScope {
 	switch (scope) {
 		case "account-default":
-			return accountDefaultConnectorQueryScope(enabled, claudeConfigDir);
+			return accountDefaultScopeForEnvironment(enabled, env);
 		case "none":
 			return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
 		case "required-google-calendar": {
-			if (!enabled) throw new RequiredConnectorUnavailable("Account connectors are disabled.");
-			if (connectorDeclarationsDisabled()) {
-				throw new RequiredConnectorUnavailable("CLAUDE_BRIDGE_CONNECTOR_DECLARE disables explicit declarations. Unset it or set it to on.");
-			}
+			const refusal = requiredConnectorRefusal(enabled);
+			if (refusal !== undefined) throw new RequiredConnectorUnavailable(refusal);
+			if (inventory === undefined) throw new RequiredConnectorUnavailable("inventory");
+			if (inventory.ok === false) throw new RequiredConnectorUnavailable(inventory.cause);
 			const name = connectorServerName("Google Calendar");
-			const calendarOnly = (calendar: unknown): ConnectorQueryScope => ({
+			const calendar = connectorMcpDeclarations(inventory.connectors)[name];
+			if (!calendar) throw new RequiredConnectorUnavailable("calendar");
+			return {
 				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar },
-			});
-			const ready = connectorServerCache.get(connectorScopeKey(claudeConfigDir))?.[name];
-			if (ready) return calendarOnly(ready);
-			// Disk snapshots may still list a removed Calendar. A negative live
-			// snapshot must also refresh so a connection made since then can work.
-			return loadConnectorServers(claudeConfigDir).then((inventory) => {
-				if (scopeForChild() !== scope) return resolveConnectorQueryScope(scopeForChild, enabled, claudeConfigDir);
-				if (inventory.ok === false) throw new RequiredConnectorUnavailable(`Could not read the account connector inventory: ${inventory.reason}`);
-				const calendar = inventory.servers[name];
-				if (calendar) return calendarOnly(calendar);
-				throw new RequiredConnectorUnavailable("The account connector inventory has no usable Google Calendar server. Check the connection and retry.");
-			});
+			};
 		}
 		default: {
 			const unexpected: never = scope;
@@ -120,9 +143,10 @@ export function readCredentialFile(path: string): string | undefined {
 	}
 }
 
-type ConnectorServerLoad = { ok: true; servers: ConnectorServers } | { ok: false; reason: string };
-const connectorServerCache = new Map<string, ConnectorServers>();
-const connectorServerPending = new Map<string, Promise<ConnectorServerLoad>>();
+type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
+export type ConnectorInventoryRead = CompleteInventory | { ok: false; cause: "credentials" | "inventory" };
+const connectorServerCache = new Map<string, CompleteInventory>();
+const connectorServerPending = new Map<string, Promise<ConnectorInventoryRead>>();
 // Epoch ms of the last FAILED inventory attempt per scope, so a persistently
 // failing account cools down instead of issuing one HTTPS request per turn
 //  Missing credentials are exempt: that check is a local file read
@@ -143,28 +167,32 @@ export type PrimeConnectorOverrides = {
 	now?: () => number;
 };
 
-function connectorScopeKey(claudeConfigDir: string | undefined = process.env.CLAUDE_CONFIG_DIR): string {
-	// One rule for every scope key — the on-disk cache and this in-memory cache
-	// must name the same scopes (see scopeKeyFor).
-	return scopeKeyFor(claudeConfigDir);
+function connectorMemoryKey(env: NodeJS.ProcessEnv): string {
+	// Disk keeps its published default key; a pending live read may only
+	// be shared by children that probe the same credential paths.
+	return JSON.stringify([connectorCacheScopeKey(env), env.CLAUDE_CONFIG_DIR === undefined ? env.HOME?.trim() : undefined]);
 }
 
 // Credential resolution env for a selected scope: managed requests always pass
 // their RESOLVED dir (accountSessionScope), so the parent's CLAUDE_CONFIG_DIR
 // never leaks into another profile's lookup; legacy passes undefined and keeps
 // the process-env rule.
-export function connectorCredentialEnv(claudeConfigDir: string | undefined = process.env.CLAUDE_CONFIG_DIR): NodeJS.ProcessEnv {
-	const env = { ...process.env };
-	if (claudeConfigDir?.trim()) env.CLAUDE_CONFIG_DIR = claudeConfigDir.trim();
-	else delete env.CLAUDE_CONFIG_DIR;
-	return env;
+export function connectorCredentialEnv(claudeConfigDir?: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+	return {
+		CLAUDE_CONFIG_DIR: (claudeConfigDir ?? base.CLAUDE_CONFIG_DIR)?.trim() || undefined,
+		HOME: base.HOME,
+	};
 }
 
 // Account-default callers prime on registration and read a synchronous
 // snapshot. Only an explicit required-connector query waits for live results
 // and bypasses the background prime's cooldown.
 export function primeConnectorServers(claudeConfigDir?: string, overrides: PrimeConnectorOverrides = {}): void {
-	const key = connectorScopeKey(claudeConfigDir);
+	primeForEnvironment(connectorCredentialEnv(claudeConfigDir), overrides);
+}
+
+function primeForEnvironment(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOverrides = {}): void {
+	const key = connectorMemoryKey(env);
 	if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
@@ -173,23 +201,24 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 		debug("connectors: prime cooling down after failure; declaring none until retry window opens");
 		return;
 	}
-	void loadConnectorServers(claudeConfigDir, overrides);
+	void loadConnectorServers(env, overrides);
 }
 
-function loadConnectorServers(claudeConfigDir?: string, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorServerLoad> {
-	const key = connectorScopeKey(claudeConfigDir);
+function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorInventoryRead> {
+	const key = connectorMemoryKey(env);
+	const cacheKey = connectorCacheScopeKey(env);
 	const pending = connectorServerPending.get(key);
 	if (pending) return pending;
-	const attempt = Promise.resolve().then(async (): Promise<ConnectorServerLoad> => {
-		const fail = (reason: string): ConnectorServerLoad => {
+	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
+		const fail = (): ConnectorInventoryRead => {
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
-			return { ok: false, reason };
+			return { ok: false, cause: "inventory" };
 		};
 		try {
-			const credentials = resolveClaudeOAuth(readCredentialFile, connectorCredentialEnv(claudeConfigDir));
+			const credentials = resolveClaudeOAuth(readCredentialFile, env);
 			if (!credentials) {
 				debug("connectors: no OAuth credentials; declaring none (will retry)");
-				return { ok: false, reason: "Claude OAuth credentials were not found." };
+				return { ok: false, cause: "credentials" };
 			}
 			const inventory = await listAccountConnectors({
 				credentials,
@@ -199,20 +228,18 @@ function loadConnectorServers(claudeConfigDir?: string, overrides: PrimeConnecto
 			});
 			if (!inventory.ok) {
 				debug(`connectors: inventory failed (${inventory.reason}); declaring none (will retry after cooldown)`);
-				return fail(inventory.reason);
+				return fail();
 			}
-			const servers = connectorMcpServers(inventory);
-			debug(() => `connectors: declaring ${Object.keys(servers).length} of ${inventory.connectors.length} installed ${Object.keys(servers).join(", ") || "none"}`);
-			connectorServerCache.set(key, servers);
+			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
 			// Persist completed inventories, including an empty account.
-			if (writeCachedConnectors(inventory.connectors, key)) {
+			if (writeCachedConnectors(inventory.connectors, cacheKey)) {
 				debug(`connectors: cached ${inventory.connectors.length} entries`);
 			}
-			return { ok: true, servers };
+			return inventory;
 		} catch (error) {
 			debug("connectors: declaration lookup threw; declaring none (will retry after cooldown)", error);
-			return fail("Connector lookup failed.");
+			return fail();
 		} finally {
 			connectorServerPending.delete(key);
 		}
@@ -223,16 +250,19 @@ function loadConnectorServers(claudeConfigDir?: string, overrides: PrimeConnecto
 
 /** Synchronous snapshot for the query path; `{}` until priming resolves. */
 export function connectorServersSnapshot(claudeConfigDir?: string): Record<string, unknown> {
-	const key = connectorScopeKey(claudeConfigDir);
-	const ready = connectorServerCache.get(key);
-	if (ready) return ready;
+	return snapshotForEnvironment(connectorCredentialEnv(claudeConfigDir));
+}
+
+function snapshotForEnvironment(env: NodeJS.ProcessEnv): ConnectorServers {
+	const ready = connectorServerCache.get(connectorMemoryKey(env));
+	if (ready) return connectorMcpServers(ready);
 	// Always start (or continue) the live fetch — the cache is a head start, not
 	// a replacement, and the refresh keeps the next process current.
-	primeConnectorServers(claudeConfigDir);
+	primeForEnvironment(env);
 	// Fall back to the previous run's inventory, read synchronously. This is the
 	// only thing that can populate turn 1 of a cold process, because priming
 	// cannot finish before the first query is built.
-	const cached = readCachedConnectors(key);
+	const cached = readCachedConnectors(connectorCacheScopeKey(env));
 	if (!cached) return {};
 	const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached });
 	if (Object.keys(servers).length === 0) return {};

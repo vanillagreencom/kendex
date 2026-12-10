@@ -47,6 +47,8 @@ export interface BuildClaudeQueryOptionsInput {
 	/** The model this attempt actually runs (router may substitute). */
 	queryModel: Model<any>;
 	account?: ClaudeAccountRoute;
+	/** Child identity captured when the provider schedules connector inventory. */
+	childEnv?: NodeJS.ProcessEnv;
 	bridgeConfig: Config;
 	systemPrompt?: string;
 	/** Pi reasoning level from the stream options, if any. */
@@ -136,7 +138,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 		// threshold with CC's, including CC's anti-thrashing guard.
 	// Manual /compact in CC still works (we never invoke it).
 	const childEnv = {
-		...(account ? subscriberProfileEnv(account) : process.env),
+		...(input.childEnv ?? (account ? subscriberProfileEnv(account) : process.env)),
 		DISABLE_AUTO_COMPACT: "1",
 	};
 	const commonOptions: QueryOptions = {

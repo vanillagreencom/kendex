@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,6 +9,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import claudeBridge, {
 	__testSetSdkQueryFactory,
+	connectorServersSnapshot,
 	onPiHistoryReplaced,
 	primeConnectorServers,
 	setSessionConnectorScope,
@@ -16,8 +17,8 @@ import claudeBridge, {
 } from "../src/index.ts";
 import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
-import { ctx, deleteQueryLane } from "../src/query-state.ts";
-import { deleteSharedSessionLane, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
+import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
+import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { deleteBillingIdentityLane } from "../src/billing-identity.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
 import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
@@ -39,6 +40,11 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 	const root = mkdtempSync(join(tmpdir(), "bridge-connector-scope-"));
 	const env = {
 		CLAUDE_CONFIG_DIR: root,
+		HOME: root,
+		XDG_CONFIG_HOME: join(root, "config"),
+		XDG_DATA_HOME: join(root, "data"),
+		XDG_STATE_HOME: join(root, "state"),
+		XDG_CACHE_HOME: join(root, "cache"),
 		PI_CODING_AGENT_DIR: root,
 		CLAUDE_BRIDGE_ISOLATED: "1",
 		CLAUDE_BRIDGE_ENABLE_CONNECTORS: "1",
@@ -68,9 +74,13 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 	});
 	setEnv(env);
 	clearPackageConfigCache();
-	writeFileSync(join(root, "claude-bridge.json"), JSON.stringify({
-		provider: { appendSystemPrompt: false, strictMcpConfig: false, fastMode: true, settingSources: ["user"] },
-	}));
+	const setProvider = (settings) => {
+		writeFileSync(join(root, "claude-bridge.json"), JSON.stringify({
+			provider: { appendSystemPrompt: false, strictMcpConfig: false, fastMode: true, settingSources: ["user"], ...settings },
+		}));
+		clearPackageConfigCache();
+	};
+	setProvider();
 	writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "offline-fixture" } }));
 	writeFileSync(join(root, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "fixture-org" } }));
 	const fetch = t.mock.method(globalThis, "fetch", live);
@@ -85,7 +95,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 		const tools = options.cacheRetention === "none" ? undefined : [tool];
 		return streamClaudeAgentSdk(model, piContext({ messages, tools }), { sessionId: id, cwd: root, ...options });
 	};
-	return { root, queries, start, fetch, setEnv, async turn(id, messages, options) {
+	return { root, queries, start, fetch, setEnv, setProvider, async turn(id, messages, options) {
 		const result = await terminal(start(id, messages, options));
 		assert.equal(await waitFor(() => runInRequestLane(id, () => ctx().activeQuery === null)), true);
 		return result;
@@ -186,22 +196,87 @@ test("Pi one-shot summaries use no account connectors and leave the live scope a
 	const { queries, turn } = fixture(t, [gmail, calendar]);
 	const id = "live";
 	setSessionConnectorScope(id, "required-google-calendar");
-	// Pi's completeSummarization reuses the live id for /bug and can mint a
-	// fresh id for compaction or a branch summary.
+	assert.equal((await turn(id))?.type, "done");
+	const live = structuredClone(runInRequestLane(id, getSharedSession));
+	assert.ok(live?.sessionId);
+	assert.ok(live.cursor > 0);
+	// /bug can pass the live Pi id even though the request is marked one-shot.
 	for (const summaryId of [id, "branch-summary"]) {
 		assert.equal((await turn(summaryId, [user("summarize")], { cacheRetention: "none" }))?.type, "done");
 		const options = queries.at(-1);
 		assert.deepEqual(Object.keys(options.mcpServers ?? {}), [], summaryId);
 		assert.equal(options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0", summaryId);
 		assert.equal(options.strictMcpConfig, true, summaryId);
+		assert.deepEqual(runInRequestLane(id, getSharedSession), live);
 	}
 	assert.equal((await turn(id))?.type, "done");
 	assert.deepEqual(Object.keys(queries.at(-1).mcpServers).filter((name) => name !== "custom-tools"), [calendarServer]);
 });
 
-test("a deferred steer starts with the current Pi connector scope", { timeout: 5000 }, async (t) => {
-	const { start, queries } = fixture(t, [gmail, calendar]);
+test("a one-shot preflight failure releases its query lane and preserves the error", (t) => {
+	const { root, queries, start, setProvider } = fixture(t, [calendar]);
+	const executable = join(root, "missing-claude");
+	setProvider({ pathToClaudeCodeExecutable: executable });
+	const before = __testQueryLaneCount();
+	assert.throws(() => start("live", undefined, { cacheRetention: "none" }), {
+		name: "ClaudeExecutablePreflightError", code: "ENOENT", path: executable,
+	});
+	assert.equal(__testQueryLaneCount(), before);
+	assert.deepEqual(queries, []);
+});
+
+function gatedInventory(t) {
+	const entered = Promise.withResolvers();
+	const inventory = Promise.withResolvers();
+	t.after(() => inventory.resolve(Response.json({ results: [] })));
+	return {
+		entered: entered.promise,
+		live: () => {
+			entered.resolve();
+			return inventory.promise;
+		},
+		release: () => inventory.resolve(Response.json({ results: [gmail, calendar] })),
+	};
+}
+
+test("a fresh child uses the scope and permission at launch after a live read", { timeout: 5000 }, async (t) => {
+	for (const [label, change, spawns] of [
+		["connector environment disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" }), false],
+		["connector config disabled", (bridge) => bridge.setProvider({ enableConnectors: false }), false],
+		["declarations disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_CONNECTOR_DECLARE: "off" }), false],
+		["scope set to none", (_bridge, id) => setSessionConnectorScope(id, "none"), true],
+	]) {
+		await t.test(label, async (t) => {
+			const gate = gatedInventory(t);
+			const bridge = fixture(t, undefined, gate.live);
+			if (label === "connector config disabled") {
+				bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: undefined });
+				bridge.setProvider({ enableConnectors: true });
+			}
+			const id = "pending-calendar";
+			setSessionConnectorScope(id, "required-google-calendar");
+			const result = terminal(bridge.start(id));
+			await gate.entered;
+			assert.deepEqual(bridge.queries, []);
+			change(bridge, id);
+			gate.release();
+			if (spawns) {
+				assert.equal((await result)?.type, "done");
+				assert.deepEqual(Object.keys(bridge.queries[0].mcpServers), ["custom-tools"]);
+				assert.equal(bridge.queries[0].settings.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
+			} else {
+				assertRequiredRefusal(await result);
+				assert.deepEqual(bridge.queries, []);
+			}
+		});
+	}
+});
+
+async function deferredSteer(t, change) {
+	const gate = change === undefined ? undefined : gatedInventory(t);
+	const { start, queries, setEnv } = fixture(t, [gmail, calendar], gate?.live);
 	const id = "steering";
+	if (gate) setSessionConnectorScope(id, "none");
 	const sessionId = randomUUID();
 	const toolCall = { type: "toolCall", id: "queued-call", name: "echo", arguments: { value: "input" } };
 	const held = heldSdkQuery([
@@ -217,9 +292,9 @@ test("a deferred steer starts with the current Pi connector scope", { timeout: 5
 	const opening = terminal(start(id, [first]));
 	await held.record.entered;
 	assert.equal((await opening)?.reason, "toolUse");
-	assert.equal(queries[0].env.ENABLE_CLAUDEAI_MCP_SERVERS, "1");
-	assert.ok(queries[0].mcpServers[calendarServer]);
-	setSessionConnectorScope(id, "none");
+	assert.equal(queries[0].env.ENABLE_CLAUDEAI_MCP_SERVERS, gate ? "0" : "1");
+	if (!gate) assert.ok(queries[0].mcpServers[calendarServer]);
+	setSessionConnectorScope(id, gate ? "required-google-calendar" : "none");
 	const replay = terminal(start(id, [
 		first,
 		{ role: "assistant", content: [toolCall], timestamp: Date.now() },
@@ -227,35 +302,87 @@ test("a deferred steer starts with the current Pi connector scope", { timeout: 5
 		user("queued steer"),
 	]));
 	held.release([{ type: "result", subtype: "success", result: "initial done" }]);
+	if (gate) {
+		await gate.entered;
+		assert.equal(queries.length, 1);
+		if (change === "disable") setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" });
+		else setSessionConnectorScope(id, "none");
+		gate.release();
+	}
+	if (change === "disable") {
+		assertRequiredRefusal(await replay);
+		assert.equal(queries.length, 1);
+		return;
+	}
 	assert.equal((await replay)?.type, "done");
 	assert.equal(queries.length, 2);
 	assert.equal(queries[1].resume, sessionId);
 	assert.deepEqual(Object.keys(queries[1].mcpServers), ["custom-tools"]);
 	assert.equal(queries[1].mcpServers["custom-tools"], queries[0].mcpServers["custom-tools"]);
 	assert.equal(queries[1].env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
+	assert.deepEqual(queries[1].settingSources, ["user"]);
+	assert.equal(queries[1].settings.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
 	assert.equal(queries[1].strictMcpConfig, true);
 	assert.equal(queries[1].hooks, undefined);
+}
+
+test("a deferred steer starts with the current Pi connector scope", { timeout: 5000 }, async (t) => {
+	for (const [label, change] of [
+		["scope changed before replay", undefined],
+		["scope changed while inventory was pending", "none"],
+		["connectors disabled while inventory was pending", "disable"],
+	]) await t.test(label, (t) => deferredSteer(t, change));
 });
 
-test("only a completed empty inventory replaces a disk snapshot", async (t) => {
-	for (const [label, live] of [
+test("a warm Calendar cannot start another child without a new positive live read", async (t) => {
+	for (const [label, next] of [
 		["completed empty", () => Response.json({ results: [] })],
 		["fetch failed", () => new Response(null, { status: 503 })],
 	]) {
 		await t.test(label, async (t) => {
-			const { root, queries, turn } = fixture(t, [calendar], live);
+			let live = () => Response.json({ results: [calendar] });
+			const { root, queries, turn, fetch } = fixture(t, [calendar], () => live());
 			const path = connectorCachePath(root);
-			const previous = readFileSync(path);
 			const id = "stale-calendar";
 			setSessionConnectorScope(id, "required-google-calendar");
+			assert.equal((await turn(id))?.type, "done");
+			assert.ok(queries[0].mcpServers[calendarServer]);
+			const previous = readFileSync(path);
+			live = next;
 			assertRequiredRefusal(await turn(id));
-			assert.deepEqual(queries, []);
+			assert.equal(fetch.mock.callCount(), 2);
+			assert.equal(queries.length, 1);
 			if (label === "completed empty") {
 				assert.deepEqual(JSON.parse(readFileSync(path, "utf8")).connectors, []);
 				assert.equal(readCachedConnectors(root), undefined);
 			} else {
 				assert.deepEqual(readFileSync(path), previous);
 			}
+		});
+	}
+});
+
+test("a snapshot prime keeps its scheduled credential environment", { timeout: 5000 }, async (t) => {
+	for (const profile of ["CLAUDE_CONFIG_DIR", "HOME"]) {
+		await t.test(profile, async (t) => {
+			const { root, fetch, setEnv } = fixture(t, undefined, () => Response.json({ results: [calendar] }));
+			const other = join(root, "other-home");
+			for (const [home, id] of [[root, "scheduled"], [other, "other"]]) {
+				const dir = profile === "HOME" ? join(home, ".claude") : home;
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(join(dir, ".credentials.json"), JSON.stringify({
+					claudeAiOauth: { accessToken: id },
+					oauthAccount: { organizationUuid: id },
+				}));
+			}
+			const key = profile === "HOME" ? "<default>" : root;
+			if (profile === "HOME") setEnv({ CLAUDE_CONFIG_DIR: undefined });
+			assert.deepEqual(connectorServersSnapshot(), {});
+			setEnv({ [profile]: other });
+			assert.equal(await waitFor(() => readCachedConnectors(key)?.[0]?.name === calendar.name), true);
+			assert.equal(fetch.mock.callCount(), 1);
+			assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, "Bearer scheduled");
+			assert.equal(readCachedConnectors(other), undefined);
 		});
 	}
 });

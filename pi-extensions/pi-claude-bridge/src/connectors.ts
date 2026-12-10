@@ -1,7 +1,7 @@
 import { type HookCallback, type query, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { normalizeConnectorWriteMode, type Config, type ConnectorWriteMode } from "./config.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
-import { connectorProxyUrl, connectorServerName, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorProxyUrl, connectorServerName, type ConnectorEntry, type ConnectorInventory } from "./connector-inventory.js";
 
 // Disable Claude Code built-ins in the provider path. Pi owns tool execution;
 // Claude reaches Pi tools through the bridged MCP server instead.
@@ -734,8 +734,13 @@ export function connectorMcpServers(inventory: ConnectorInventory): Record<strin
 	// slow or numerous connectors therefore has an unquantified turn-1 delay,
 	// and this switch lets account-default sessions use native discovery instead.
 	if (connectorDeclarationsDisabled()) return {};
+	return connectorMcpDeclarations(inventory.connectors);
+}
+
+/** Convert inventory data after the caller has enabled explicit declarations. */
+export function connectorMcpDeclarations(connectors: readonly ConnectorEntry[]): Record<string, unknown> {
 	const servers: Record<string, unknown> = {};
-	for (const entry of inventory.connectors) {
+	for (const entry of connectors) {
 		if (entry.installState !== "connected") continue;
 		// The disk cache validates the connector name, not the installed ID.
 		if (typeof entry.installedServerId !== "string" || !entry.installedServerId.trim()) continue;
