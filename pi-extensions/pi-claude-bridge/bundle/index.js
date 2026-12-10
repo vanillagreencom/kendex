@@ -53201,10 +53201,6 @@ function startClaudeQuery({
   const consumptionStopped = new Promise((resolve5) => {
     stopConsumption = () => resolve5({});
   });
-  const consumeAttempt = (child, failureBox) => Promise.race([
-    consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
-    consumptionStopped
-  ]);
   const persistSession = (next) => {
     if (isReentrant || foreignContext) return;
     const restartPending = abortCtx.restartRequest !== null;
@@ -53252,17 +53248,16 @@ function startClaudeQuery({
     return true;
   };
   const streamIdleTimeoutMs = streamIdleTimeoutMsFromEnv();
-  const streamIdleWatchdog = streamIdleTimeoutMs > 0 ? createStreamIdleWatchdog({
+  const watchdogForChild = (child) => streamIdleTimeoutMs > 0 ? createStreamIdleWatchdog({
     getState: () => ({
-      activeQuery: abortCtx.activeQuery,
+      activeQuery: child,
       currentPiStream: abortCtx.currentPiStream,
       turnOutput: abortCtx.turnOutput,
       turnSawStreamEvent: abortCtx.turnSawStreamEvent,
       turnStarted: abortCtx.turnStarted
     }),
     onTimeout: ({ idleMs, timeoutMs }) => {
-      const activeQuery = abortCtx.activeQuery;
-      if (streamIdleTimedOut || wasAborted || options?.signal?.aborted || activeQuery === null) return;
+      if (streamIdleTimedOut || wasAborted || options?.signal?.aborted) return;
       streamIdleTimedOut = true;
       dropDeferredUserMessages("stream-idle-timeout");
       markRebuildForThisQuery({ forceRotate: true });
@@ -53270,7 +53265,7 @@ function startClaudeQuery({
       debug("provider: stream idle timeout", `model=${queryModel.id}`, `timeout=${timeoutMs}`, `idle=${idleMs}`);
       const idleFailure = { kind: "network", message: errorMessage };
       if (requestRotation(idleFailure)) {
-        abortSdkQuery(activeQuery);
+        abortSdkQuery(child);
         stopConsumption();
         return;
       }
@@ -53299,15 +53294,27 @@ function startClaudeQuery({
       abortCtx.currentPiStream?.push({ type: "error", reason: "error", error: abortCtx.turnOutput });
       abortCtx.currentPiStream?.end();
       abortCtx.currentPiStream = null;
-      abortSdkQuery(activeQuery);
+      abortSdkQuery(child);
       stopConsumption();
     },
     timeoutMs: streamIdleTimeoutMs
   }) : null;
-  if (streamIdleWatchdog) {
-    activeStreamIdleWatchdogs.set(abortCtx, streamIdleWatchdog);
-    streamIdleWatchdog.refresh();
-  }
+  const consumeAttempt = async (child, failureBox) => {
+    const watchdog = watchdogForChild(child);
+    try {
+      if (watchdog) {
+        activeStreamIdleWatchdogs.set(abortCtx, watchdog);
+        watchdog.refresh();
+      }
+      return await Promise.race([
+        consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
+        consumptionStopped
+      ]);
+    } finally {
+      watchdog?.dispose();
+      activeStreamIdleWatchdogs.delete(abortCtx);
+    }
+  };
   const onAbort = () => runInRequestLane(laneId, () => {
     wasAborted = true;
     abortCtx.abortedQueryTeardown = teardownDone;
@@ -53417,7 +53424,6 @@ function startClaudeQuery({
           const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
           contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
           abortCtx.activeQuery = contQuery;
-          streamIdleWatchdog?.refresh();
           debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
           const continuation = await consumeAttempt(contQuery);
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
@@ -53486,8 +53492,6 @@ function startClaudeQuery({
     if (!wasAborted && !options?.signal?.aborted) persistSession(null);
     surfaceFailure(failure2, Boolean(options?.signal?.aborted));
   }).finally(() => {
-    streamIdleWatchdog?.dispose();
-    activeStreamIdleWatchdogs.delete(abortCtx);
     if (options?.signal) options.signal.removeEventListener("abort", onAbort);
     const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
     teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);

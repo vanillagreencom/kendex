@@ -1253,10 +1253,6 @@ function startClaudeQuery({
 	const consumptionStopped = new Promise<ConsumeQueryResult>((resolve) => {
 		stopConsumption = () => resolve({});
 	});
-	const consumeAttempt = (child: typeof sdkQuery, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => Promise.race([
-		consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
-		consumptionStopped,
-	]);
 	// A reentrant (subagent) query must never write the module-level shared
 	// session: its completion/failure handlers would overwrite the PARENT's
 	// record with the child's session id and cursor. A foreign-conversation
@@ -1340,18 +1336,17 @@ function startClaudeQuery({
 	};
 
 	const streamIdleTimeoutMs = streamIdleTimeoutMsFromEnv();
-	const streamIdleWatchdog = streamIdleTimeoutMs > 0
+	const watchdogForChild = (child: typeof sdkQuery) => streamIdleTimeoutMs > 0
 		? createStreamIdleWatchdog({
 			getState: () => ({
-				activeQuery: abortCtx.activeQuery,
+				activeQuery: child,
 				currentPiStream: abortCtx.currentPiStream,
 				turnOutput: abortCtx.turnOutput,
 				turnSawStreamEvent: abortCtx.turnSawStreamEvent,
 				turnStarted: abortCtx.turnStarted,
 			}),
 			onTimeout: ({ idleMs, timeoutMs }) => {
-				const activeQuery = abortCtx.activeQuery;
-				if (streamIdleTimedOut || wasAborted || options?.signal?.aborted || activeQuery === null) return;
+				if (streamIdleTimedOut || wasAborted || options?.signal?.aborted) return;
 				streamIdleTimedOut = true;
 				dropDeferredUserMessages("stream-idle-timeout");
 				markRebuildForThisQuery({ forceRotate: true });
@@ -1363,7 +1358,7 @@ function startClaudeQuery({
 				// specifics (needsRebuild/forceRotate, killing the child) stay here;
 				// eligibility and retry bookkeeping are requestRotation's.
 				if (requestRotation(idleFailure)) {
-					abortSdkQuery(activeQuery);
+					abortSdkQuery(child);
 					stopConsumption();
 					return;
 				}
@@ -1392,16 +1387,30 @@ function startClaudeQuery({
 				abortCtx.currentPiStream?.push({ type: "error", reason: "error", error: abortCtx.turnOutput! });
 				abortCtx.currentPiStream?.end();
 				abortCtx.currentPiStream = null;
-				abortSdkQuery(activeQuery);
+				abortSdkQuery(child);
 				stopConsumption();
 			},
 			timeoutMs: streamIdleTimeoutMs,
 		})
 		: null;
-	if (streamIdleWatchdog) {
-		activeStreamIdleWatchdogs.set(abortCtx, streamIdleWatchdog);
-		streamIdleWatchdog.refresh();
-	}
+	// The lane stays claimed between children, but only an SDK child can go
+	// idle. Calendar inventory has its own deadline and shares request cancellation.
+	const consumeAttempt = async (child: typeof sdkQuery, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => {
+		const watchdog = watchdogForChild(child);
+		try {
+			if (watchdog) {
+				activeStreamIdleWatchdogs.set(abortCtx, watchdog);
+				watchdog.refresh();
+			}
+			return await Promise.race([
+				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
+				consumptionStopped,
+			]);
+		} finally {
+			watchdog?.dispose();
+			activeStreamIdleWatchdogs.delete(abortCtx);
+		}
+	};
 	// Runs in the ABORTER's async context (AbortSignal listeners do not inherit
 	// AsyncLocalStorage), so re-enter this request's lane explicitly: the
 	// mismatch report marks the shared record of whatever lane is current.
@@ -1562,7 +1571,6 @@ function startClaudeQuery({
 						// Replay image blocks as blocks rather than plain text.
 						contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
 						abortCtx.activeQuery = contQuery;
-						streamIdleWatchdog?.refresh();
 						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
 
 						const continuation = await consumeAttempt(contQuery);
@@ -1659,8 +1667,6 @@ function startClaudeQuery({
 			surfaceFailure(failure, Boolean(options?.signal?.aborted));
 		})
 		.finally(() => {
-			streamIdleWatchdog?.dispose();
-			activeStreamIdleWatchdogs.delete(abortCtx);
 			if (options?.signal) options.signal.removeEventListener("abort", onAbort);
 			const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
 			teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
