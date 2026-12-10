@@ -4,7 +4,7 @@
 //! kendex's own repository and from a fork holding the same bytes.
 
 use crate::test_util;
-use test_util::{checkout_root, rooted};
+use test_util::rooted;
 
 use std::ffi::OsStr;
 use std::fs;
@@ -63,18 +63,22 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// A repository at `repo` under the fake git base, holding this
-/// checkout's tracked package files, read from the working tree.
+/// package's tracked files, read from the working tree.
 #[allow(clippy::unwrap_used)]
-fn publish(checkout: &Path, home: &Path, repo: &str) {
+fn publish(source: &Path, home: &Path, repo: &str) {
     let upstream = home.join("git").join(repo);
-    let package = format!("skills/{PACKAGE}");
-    let tracked = git(checkout, &["ls-files", "-z", "--", &package]);
-    assert!(!tracked.is_empty(), "{package} has no tracked files");
+    let package = upstream.join("skills").join(PACKAGE);
+    let tracked = git(source, &["ls-files", "-z", "--", "."]);
+    assert!(
+        !tracked.is_empty(),
+        "{} has no tracked files",
+        source.display()
+    );
     for entry in tracked.strip_suffix(&[0]).unwrap().split(|byte| *byte == 0) {
         let path = Path::new(OsStr::from_bytes(entry));
-        let target = upstream.join(path);
+        let target = package.join(path);
         fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::copy(checkout.join(path), target).unwrap();
+        fs::copy(source.join(path), target).unwrap();
     }
     fs::write(upstream.join("kendex.toml"), "is_source_catalog = true\n").unwrap();
     git(&upstream, &["init", "--quiet", "-b", "main"]);
@@ -100,9 +104,9 @@ fn publish(checkout: &Path, home: &Path, repo: &str) {
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    let checkout = checkout_root();
-    publish(&checkout, &home, KENDEX);
-    publish(&checkout, &home, FORK);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/agent-runtime");
+    publish(&source, &home, KENDEX);
+    publish(&source, &home, FORK);
     fs::create_dir_all(home.join(".claude")).unwrap();
     let base = format!("file://{}", home.join("git").display());
     World {
@@ -133,7 +137,7 @@ fn published_repositories_exclude_untracked_build_output() {
         .unwrap();
 
     for repo in [KENDEX, FORK] {
-        publish(&checkout, &home, repo);
+        publish(&checkout.join(&package), &home, repo);
         let published = home.join("git").join(repo);
         assert_eq!(
             fs::read(published.join(&skill)).unwrap(),
