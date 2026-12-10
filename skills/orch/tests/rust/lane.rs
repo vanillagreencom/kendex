@@ -6211,8 +6211,18 @@ fn a_park_is_judged_before_anything_is_signalled() {
         ),
         (
             "no clean status",
-            park(json!({"pr": 7})),
+            hold_request(),
             |f| f.undisk("/w/ken-1/tmp/park-status.json"),
+            Some("clean-status-unread"),
+        ),
+        (
+            "unreadable clean status",
+            hold_request(),
+            |f| {
+                f.answer("CAT_PATH", "/w/ken-1/tmp/park-status.json");
+                f.answer("CAT_STATUS", "4");
+                f.answer("CAT_STATE", "stopped");
+            },
             Some("clean-status-unread"),
         ),
         (
@@ -6400,20 +6410,26 @@ fn a_park_is_judged_before_anything_is_signalled() {
             }
             Some(reason) => {
                 assert_eq!(answer["refusal"]["key"], "park-refused", "{case}: {answer}");
-                assert_eq!(
-                    refusal_fields(&answer)["reason"],
-                    reason,
-                    "{case}: {answer}"
-                );
-                if reason == "attention" {
+                let fields = refusal_fields(&answer);
+                assert_eq!(fields["reason"], reason, "{case}: {answer}");
+                let expected_cause = match case {
+                    "no clean status" => Some("missing /w/ken-1/tmp/park-status.json"),
+                    "unreadable clean status" => {
+                        Some("cat exit=4 lane-stopped item=KEN-1 state=stopped verb=cat")
+                    }
+                    _ => None,
+                };
+                if let Some(cause) = expected_cause {
                     assert_eq!(
-                        refusal_fields(&answer)["kinds"],
-                        "threads-open",
+                        fields.get("cause").map(String::as_str),
+                        Some(cause),
                         "{case}: {answer}"
                     );
                 }
+                if reason == "attention" {
+                    assert_eq!(fields["kinds"], "threads-open", "{case}: {answer}");
+                }
                 if reason == "unpushed" {
-                    let fields = refusal_fields(&answer);
                     let remote = if case.ends_with("no remote branch") {
                         "absent"
                     } else {
@@ -6423,7 +6439,6 @@ fn a_park_is_judged_before_anything_is_signalled() {
                     assert_eq!(fields["remote"], remote, "{case}: {answer}");
                 }
                 if reason == "ask-not-open" {
-                    let fields = refusal_fields(&answer);
                     assert_eq!(fields["ask"], "a2", "{case}: {answer}");
                     assert_eq!(fields["open"], "a1", "{case}: {answer}");
                 }

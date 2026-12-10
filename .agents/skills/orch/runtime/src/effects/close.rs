@@ -2942,15 +2942,15 @@ impl Close<'_> {
     /// through the provider's `cat`.
     fn clean_status(&self, head: &str, branch: &str, source: &str) -> Result<()> {
         let root = self.lane.mail_root.as_deref().unwrap_or("");
-        let clean = match hosted::fetch(
-            self.scripts,
-            self.host,
-            self.item(),
-            &format!("{root}/tmp/park-status.json"),
-        ) {
+        let path = format!("{root}/tmp/park-status.json");
+        let clean = match hosted::fetch(self.scripts, self.host, self.item(), &path) {
             HostAnswer::Live(text) => text,
-            HostAnswer::Gone | HostAnswer::Unreadable { .. } => {
-                return Err(self.park_refused("clean-status-unread", &[]));
+            HostAnswer::Gone => {
+                let cause = format!("missing {path}");
+                return Err(self.park_refused("clean-status-unread", &[("cause", &cause)]));
+            }
+            HostAnswer::Unreadable { cause } => {
+                return Err(self.park_refused("clean-status-unread", &[("cause", &cause)]));
             }
         };
         let clean: Value = serde_json::from_str(&clean).unwrap_or(Value::Null);
