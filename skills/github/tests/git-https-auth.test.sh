@@ -604,6 +604,46 @@ assert_eq() {
   fi
 }
 
+lane_gh_without_home() {
+  local native_gh config="$TMP_ROOT/lane-gh-config" shim="$TMP_ROOT/inspect-gh"
+  local arg expected actual status
+  local -a worker_env=(env -i "PATH=$PATH" HOME=/dev/null XDG_CONFIG_HOME=/dev/null/config
+    XDG_DATA_HOME=/dev/null/data XDG_STATE_HOME=/dev/null/state XDG_CACHE_HOME=/dev/null/cache
+    GH_NO_UPDATE_NOTIFIER=1 GH_TELEMETRY=0)
+  native_gh="$(type -P gh)" || { echo 'lane-gh: native gh unavailable' >&2; return 1; }
+  mkdir "$config"
+  cat >"$shim" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${GH_TOKEN+x}${GITHUB_TOKEN+x}" ]]; then
+  echo 'lane-gh: token inherited by native gh' >&2
+  exit 1
+fi
+if [[ "${GH_CONFIG_DIR:-}" != "$ORCH_LANE_GH_CONFIG_DIR" ]]; then
+  echo 'lane-gh: native gh did not receive the lane config directory' >&2
+  exit 1
+fi
+exec "$FIXTURE_NATIVE_GH" "$@"
+EOF
+  chmod +x "$shim"
+
+  for arg in --version help; do
+    expected="$("${worker_env[@]}" GH_CONFIG_DIR="$config" "$native_gh" "$arg")" || return
+    [[ -n "$expected" ]] || { echo "lane-gh: native gh $arg produced no output" >&2; return 1; }
+    status=0
+    actual="$("${worker_env[@]}" ORCH_LANE_GH_MODE=worker ORCH_LANE_GH_CONFIG_DIR="$config" \
+      ORCH_LANE_NATIVE_GH="$shim" FIXTURE_NATIVE_GH="$native_gh" \
+      GH_TOKEN=fixture-gh-token GITHUB_TOKEN=fixture-github-token \
+      "$REPO_ROOT/skills/github/scripts/lane-bin/gh" "$arg")" || status=$?
+    assert_eq "$status" 0 "lane gh $arg runs with no usable HOME and no credentials"
+    if [[ "$status" == 0 ]]; then
+      assert_eq "$actual" "$expected" "lane gh $arg returns native output"
+    fi
+  done
+}
+
+lane_gh_without_home
+
 mkdir -p "$TMP_ROOT/bin"
 cat >"$TMP_ROOT/bin/gh" <<'EOF'
 #!/usr/bin/env bash
