@@ -26,7 +26,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - Start refuses `account-walled` when the accounts judge reads a spent account where Start would open: the recorded account a resume keeps, or the account `--account` names. A spent account has used 100 percent of its monthly, weekly or model window, or its plan has ended. The detail names that account.
   - Start makes that refusal before it records the start, so Start records no failure. Where no controller runs, status keeps its reading.
 - Start and `succeed` open the controller on the host agent-runtime's `AGENT_RUNTIME_HOST` names: a pane of the home's private tmux server by default, or a terminal on the selected Herdr core where it reads `hc`.
-  - The Jarvis tests cover Herdr on Linux only until KEN-6399 restores macOS coverage.
+  - On macOS, start the Herdr core directly, as from an SSH session. Jarvis refuses cores started through launchd because Herdr restores its config environment after exec and Darwin exposes only the exec environment.
   - The caller's environment outranks the home's `kendex.settings.toml` `[env]` for that name.
   - To move a running seat to the other host, change the setting and run `succeed`. agent-runtime's mixed-host hand-over opens the successor there and then retires the predecessor.
 - Append `--model MODEL --effort LEVEL`, both or neither, to launch a stated model.
