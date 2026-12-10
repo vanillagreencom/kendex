@@ -20,6 +20,8 @@ import {
 	supportsNativeProvider,
 } from "../src/native-provider.ts";
 import * as piAi from "@earendil-works/pi-ai";
+import { probeClaudeModels } from "../src/account-host.ts";
+import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
 // probes; production embedders and CI are linux, so pin the unconfigured-case
@@ -42,6 +44,80 @@ const MODELS = [
 // A pi-ai namespace carrying every export the probe requires, so a row can
 // remove exactly one and nothing else.
 const supportedHost = () => ({ createProvider() {}, getCurrentTools() {}, getCurrentSystemPrompt() {} });
+
+it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe failure", async () => {
+	const oldOpus = { ...MODELS[0], id: "claude-opus-4-5", contextWindow: 400_000, maxTokens: 8_000 };
+	const liveOpus = {
+		...oldOpus, id: "claude-opus-7-1", provider: "anthropic", reasoning: true,
+		input: ["text", "image"], contextWindow: 900_000, maxTokens: 90_000,
+	};
+	const newId = "claude-opus-7-2";
+	let catalog = [];
+	let read = async () => [
+		{ value: "default", resolvedModel: newId, displayName: "Default" },
+		{ value: "opus", resolvedModel: newId, displayName: "New Opus", supportedEffortLevels: ["medium", "xhigh"] },
+		{ value: "claude-haiku-special", displayName: "Special Haiku" },
+	];
+	const probeSignals = [];
+	const cancellationClosed = Promise.withResolvers();
+	let closed = 0;
+	__testSetSdkQueryFactory(({ options }) => {
+		probeSignals.push(options.abortController.signal);
+		return { supportedModels: () => read(), close: () => { if (++closed === 4) cancellationClosed.resolve(); } };
+	});
+	try {
+		const provider = buildNativeProvider(piAi, [...MODELS, oldOpus], () => {}, {}, () => true, {
+			readCatalog: () => catalog,
+			probe: (signal) => probeClaudeModels({ cwd: process.cwd(), env: {}, signal, deadlineMs: 500 }),
+		});
+		const models = piAi.createModels();
+		models.setProvider(provider);
+		await models.refresh({ allowNetwork: false });
+		assert.equal(probeSignals.length, 0);
+		catalog = [liveOpus];
+		const result = await models.refresh();
+		assert.equal(result.errors.size, 0);
+		const refreshed = provider.getModels();
+		assert.deepEqual(new Set(refreshed.map(({ id }) => id)), new Set([
+			MODELS[0].id, oldOpus.id, liveOpus.id, newId, "claude-haiku-special",
+		]));
+		assert.equal(refreshed.length, 5);
+		const discovered = refreshed.find(({ id }) => id === newId);
+		assert.equal(discovered.name, "New Opus");
+		assert.equal(discovered.contextWindow, 900_000);
+		assert.equal(discovered.maxTokens, 90_000);
+		assert.equal(discovered.reasoning, true);
+		assert.deepEqual(discovered.input, ["text", "image"]);
+		assert.deepEqual(discovered.thinkingLevelMap, { medium: "medium", xhigh: "xhigh" });
+		assert.equal(discovered.provider, "pi-claude");
+		assert.equal(discovered.api, "claude-bridge");
+
+		for (const probeFailure of [
+			async () => { throw new Error("SDK read refused"); },
+			() => new Promise(() => {}),
+		]) {
+			read = probeFailure;
+			const result = await models.refresh();
+			assert.equal(result.errors.size, 0);
+			assert.deepEqual(provider.getModels(), refreshed);
+		}
+		assert.deepEqual(probeSignals.map(({ aborted }) => aborted), [false, false, true]);
+		assert.equal(closed, 3);
+
+		const controller = new AbortController();
+		read = () => {
+			controller.abort();
+			return new Promise(() => {});
+		};
+		assert.equal((await models.refresh({ signal: controller.signal })).aborted, true);
+		await cancellationClosed.promise;
+		assert.deepEqual(provider.getModels(), refreshed);
+		assert.equal(probeSignals.at(-1).aborted, true);
+		assert.equal(closed, 4);
+	} finally {
+		__testSetSdkQueryFactory();
+	}
+});
 
 describe("supportsNativeProvider", () => {
 	it("detects the installed pi-ai as supported", () => {

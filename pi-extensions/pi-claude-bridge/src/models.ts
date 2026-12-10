@@ -1,19 +1,19 @@
 import * as piAi from "@earendil-works/pi-ai";
+import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { resolveGetModels } from "./pi-ai-compat.js";
 
-type BridgeModelMetadata = {
+export type BridgeModelMetadata = {
 	id: string;
 	name: string;
 	reasoning: boolean;
-	thinkingLevelMap?: Record<string, string | null>;
+	thinkingLevelMap?: unknown;
 	input: ("text" | "image")[];
 	contextWindow: number;
 	maxTokens: number;
 };
 
-// Pi owns model membership, ordering and metadata. Claude Code owns its default
-// safety fallback: the bridge sends no fallbackModel override.
-export function buildModels(piAiModels: BridgeModelMetadata[]) {
+// Pi supplies catalog metadata. Claude Code owns its safety fallback.
+export function buildModels(piAiModels: readonly BridgeModelMetadata[]) {
 	return piAiModels.map(({ id, name, reasoning, input, contextWindow, maxTokens, thinkingLevelMap }) => ({
 		id, name, reasoning, input, contextWindow, maxTokens, thinkingLevelMap,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -22,6 +22,62 @@ export function buildModels(piAiModels: BridgeModelMetadata[]) {
 const getModels = await resolveGetModels(piAi);
 export const MODELS = buildModels(getModels("anthropic"));
 
+export let currentBridgeModels: () => readonly BridgeModelMetadata[] = () => MODELS;
+
+export function setBridgeModelSource(source: () => readonly BridgeModelMetadata[]): void {
+	currentBridgeModels = source;
+}
+
 export function modelDisplayName(modelId: string): string {
-	return MODELS.find((model) => model.id === modelId)?.name ?? modelId;
+	return currentBridgeModels().find((model) => model.id === modelId)?.name ?? modelId;
+}
+
+function modelFamilyAndVersion(id: string) {
+	const match = /^claude-([a-z]+)(?:-(\d+)(?:-(\d{1,2})(?=-|$))?)?(?:-|$)/u.exec(id);
+	return match && { family: match[1], version: Number(match[2] ?? 0) * 100 + Number(match[3] ?? 0) };
+}
+
+function nearestCatalogModel(id: string, catalog: readonly BridgeModelMetadata[]) {
+	const target = modelFamilyAndVersion(id);
+	let nearest: BridgeModelMetadata | undefined;
+	let distance = Infinity;
+	let smallest: BridgeModelMetadata | undefined;
+	for (const model of catalog) {
+		if (!smallest || model.contextWindow < smallest.contextWindow ||
+			(model.contextWindow === smallest.contextWindow && model.maxTokens < smallest.maxTokens)) smallest = model;
+		const candidate = modelFamilyAndVersion(model.id);
+		if (!candidate || candidate.family !== target?.family) continue;
+		const gap = target.version ? Math.abs(target.version - candidate.version) : -candidate.version;
+		if (gap < distance) {
+			nearest = model;
+			distance = gap;
+		}
+	}
+	// An older Pi may predate a whole Claude family. Use its smallest known
+	// limits until the host has a closer reference.
+	return nearest ?? smallest;
+}
+
+export function mergeBridgeModels(
+	catalog: readonly BridgeModelMetadata[],
+	supported: readonly ModelInfo[],
+) {
+	const models = new Map(catalog.map((model) => [model.id, model]));
+	const rows = new Map<string, ModelInfo>();
+	for (const row of supported) {
+		const id = row.resolvedModel ?? row.value;
+		const previous = rows.get(id);
+		if (!previous || row.value === id || previous.value === "default") rows.set(id, row);
+	}
+	for (const [id, row] of rows) {
+		const existing = models.get(id);
+		if (existing && row.value !== id) continue;
+		const metadata = existing ?? nearestCatalogModel(id, catalog);
+		if (!metadata) continue;
+		const thinkingLevelMap = row.supportedEffortLevels
+			? Object.fromEntries(row.supportedEffortLevels.map((level) => [level, level]))
+			: existing?.thinkingLevelMap;
+		models.set(id, { ...metadata, id, name: row.displayName, thinkingLevelMap });
+	}
+	return buildModels([...models.values()]);
 }

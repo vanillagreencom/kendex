@@ -8,6 +8,52 @@ import { loadConfig } from "./config.js";
 import { CLAUDE_BRIDGE_TOOL_ISOLATION, denyAllToolsHook } from "./connectors.js";
 import { debug, makeCliDebugOptions } from "./debug.js";
 import { sdkQueryFactory } from "./sdk-query.js";
+import type { Query } from "@anthropic-ai/claude-agent-sdk";
+
+// Finish inside Pi's model picker deadline even when the SDK never settles.
+const MODEL_PROBE_DEADLINE_MS = 3_000;
+
+export async function probeClaudeModels(input: {
+	cwd: string;
+	env: NodeJS.ProcessEnv;
+	signal: AbortSignal;
+	deadlineMs?: number;
+}) {
+	input.signal.throwIfAborted();
+	const executable = resolveClaudeExecutable(loadConfig(input.cwd).provider?.pathToClaudeCodeExecutable);
+	if (executable) preflightClaudeExecutable(executable, input.cwd);
+	const controller = new AbortController();
+	const abort = () => controller.abort(input.signal.reason);
+	input.signal.addEventListener("abort", abort, { once: true });
+	const deadline = setTimeout(() => controller.abort(new Error("Claude model probe deadline")), input.deadlineMs ?? MODEL_PROBE_DEADLINE_MS);
+	const cancelled = new Promise<never>((_, reject) => {
+		controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+	});
+	let probe: Query | undefined;
+	try {
+		probe = sdkQueryFactory({
+			// supportedModels() waits for SDK initialization. An empty input
+			// stream starts the control channel without sending a model turn.
+			prompt: (async function* () {})(),
+			options: {
+				cwd: input.cwd,
+				abortController: controller,
+				env: { ...input.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
+				persistSession: false,
+				settingSources: [],
+				strictMcpConfig: true,
+				tools: [],
+				...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
+				spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
+			},
+		});
+		return await Promise.race([probe.supportedModels(), cancelled]);
+	} finally {
+		clearTimeout(deadline);
+		input.signal.removeEventListener("abort", abort);
+		probe?.close();
+	}
+}
 
 /** Local /usage probe for the reciprocal account-host service: the companion
  *  account manager asks the bridge (the SDK owner) to read a profile's identity

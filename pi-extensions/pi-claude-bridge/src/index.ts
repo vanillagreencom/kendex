@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type Provider, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import * as piAi from "@earendil-works/pi-ai";
-import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type McpSdkServerConfigWithInstance, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { MODELS, modelDisplayName } from "./models.js";
+import { MODELS, currentBridgeModels, modelDisplayName, setBridgeModelSource } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, ctx, deleteQueryLane, drainPendingToolCalls, drainStrandedToolCalls, stackDepth, pushContext, failedTurnOutput, summarizeDroppedUserMessages, takeQueuedOrParkedResult, takeUnknownModelNotice, toolCallDrainCause, type DeferredUserMessage, type QueryRestartRequest } from "./query-state.js";
@@ -63,7 +63,7 @@ import {
 	type ClaudeAccountRoute,
 	type ClaudeAccountRouterV1,
 } from "./account-router.js";
-import { BRIDGE_ACCOUNT_HOST } from "./account-host.js";
+import { BRIDGE_ACCOUNT_HOST, probeClaudeModels } from "./account-host.js";
 import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingIdentityAttempt, deleteBillingIdentityLane } from "./billing-identity.js";
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
@@ -525,8 +525,10 @@ function releaseProviderTokens(event: string): void {
 // its own streamSimple — the exact split-brain the tokens exist to prevent.
 // On a pre-0.81 host the extension declines loudly (once) instead of
 // registering wrongly through the legacy overload.
-let nativeProviderInstance: unknown;
+let nativeProviderInstance: Provider | undefined;
+let modelRefreshContext: Pick<ExtensionContext, "modelRegistry" | "cwd" | "sessionManager"> | undefined;
 let notifiedNativeUnsupported = false;
+setBridgeModelSource(() => nativeProviderInstance?.getModels() ?? MODELS);
 
 function applyProviderRegistration(trigger: string): void {
 	const pi = extensionApi;
@@ -563,8 +565,12 @@ function applyProviderRegistration(trigger: string): void {
 			// Availability includes a companion account pool: the router owns
 			// credentials the direct existence probes cannot see.
 			() => hasClaudeCredentials() || Boolean(resolveClaudeAccountRouter()),
+			{
+				readCatalog: () => modelRefreshContext?.modelRegistry?.getProvider("anthropic")?.getModels() ?? [],
+				probe: (signal) => probeClaudeModels({ cwd: modelRefreshContext?.cwd ?? process.cwd(), env: process.env, signal }),
+			},
 		);
-		(pi.registerProvider as (provider: unknown) => void)(nativeProviderInstance);
+		pi.registerProvider(nativeProviderInstance);
 	} catch (err) {
 		// Self-heal: release ONLY the stream guard we just claimed so a later
 		// re-check retries cleanly. Keep PRIMARY_INSTANCE_KEY: releasing it would
@@ -1100,7 +1106,7 @@ function startClaudeQuery({
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
-	if (!MODELS.some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
+	if (!currentBridgeModels().some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
 		debug(`model-resolution: unknown=${queryModel.id}`);
 		safeNotify(`Pi Claude uses ${queryModel.id} as requested. Claude Code chooses its fallback.`, "warning");
 	}
@@ -1811,6 +1817,7 @@ export default function (pi: ExtensionAPI) {
 		recordStartedLane(ctx.sessionManager, ctx.sessionManager.getSessionId());
 		recordProjectTrust(ctx);
 		setPiUI(ctx.ui);
+		modelRefreshContext = { modelRegistry: ctx.modelRegistry, cwd: ctx.cwd, sessionManager: ctx.sessionManager };
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
 		}
@@ -1830,6 +1837,7 @@ export default function (pi: ExtensionAPI) {
 			clearSession("session_shutdown");
 			releaseProviderTokens("session_shutdown");
 		});
+		if (modelRefreshContext?.sessionManager === ctx.sessionManager) modelRefreshContext = undefined;
 		deleteSharedSessionLane(sessionId);
 		deleteQueryLane(sessionId);
 		deleteBillingIdentityLane(sessionId);
