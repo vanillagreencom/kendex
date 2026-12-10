@@ -101,9 +101,9 @@ function holdsHooks(dir) {
 // the inputs that gate starts from: a lane is named by LANE_MAIL_ITEM or its
 // branch under the checkout's `tmp/lane-mail` mailbox root, and the overseer
 // runs in a tmux pane or an engine terminal: AGENT_RUNTIME_TERMINAL is the
-// core and address a runtime launch recorded, the one mark a confined session
-// keeps, and HC_TERMINAL_ID the address Herdr hands every terminal, a session
-// started by hand included. Copilot runs this extension for every session on
+// core and address a runtime launch recorded, the one mark that still names
+// the core once confinement removes HC_TERMINAL_SOCKET, and HC_TERMINAL_ID the
+// address Herdr hands every terminal, a session started by hand included. Copilot runs this extension for every session on
 // the home, so a session with none of them is no fleet session, and hooks
 // missing there are nothing to report.
 function fleetSession(root) {

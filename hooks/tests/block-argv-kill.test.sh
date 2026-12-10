@@ -59,8 +59,9 @@ run_with_tmux() { # TMUX-value command -> rc, stderr in ERR_FILE; an empty value
 # The engine rule reads the terminal marks from the hook's own environment, so
 # these rows clear every mark and the core selector, then set the ones a row's
 # place names: `managed` a runtime launch's recorded core and address, the one
-# mark a confined worker keeps; `terminal` the address and socket Herdr hands
-# a terminal, a session started by hand; `out` none. TMUX is cleared so the
+# mark that still names the core once confinement removes HC_TERMINAL_SOCKET;
+# `terminal` the address and socket Herdr hands a terminal, a session started
+# by hand; `out` none. TMUX is cleared so the
 # tmux rule cannot answer for it.
 TERMINAL_SOCKET="$TMP_ROOT/core/hc.sock"
 mkdir -p "$TMP_ROOT/core"
@@ -191,10 +192,13 @@ a flag before server names no core|terminal|stop|hc --json server stop
 a path in front of hc is still hc|terminal|stop|/usr/local/bin/hc server stop
 a stop after an earlier hc command on the line is found|terminal|stop|hc ls; hc server stop
 a socket of another core names it|terminal|passes|HC_SOCKET=/tmp/other/hc.sock hc server stop
+a socket of another core names it in a runtime launch|managed|passes|HC_SOCKET=/tmp/other/hc.sock hc server stop
 an env naming another core's socket names it|terminal|passes|env HC_SOCKET=/tmp/other/hc.sock hc server restart
 the terminal's own socket names the caller's core|terminal|stop|HC_SOCKET=@/hc.sock hc server stop
 the terminal's own socket spelled another way is the same file|terminal|stop|HC_SOCKET=@/./hc.sock hc server stop
 a socket the shell expands names no literal core|terminal|stop|HC_SOCKET=$OTHER hc server stop
+an empty socket names no core|terminal|stop|HC_SOCKET= hc server stop
+a socket from the home names no literal core|terminal|stop|HC_SOCKET=~/other/hc.sock hc server stop
 an env that unsets the selector names no core|terminal|stop|env -u HC_SOCKET hc server stop
 a server command that stops nothing passes|terminal|passes|hc server status
 outside an engine terminal no core is inherited|out|passes|hc server stop
