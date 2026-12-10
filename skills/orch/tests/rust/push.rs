@@ -364,6 +364,242 @@ mod push {
     use super::*;
 
     #[test]
+    fn conflicted_restack_publishes_only_after_its_worker_check() {
+        const RANGE: &str = r#"
+            set -eu
+            test "$DEV_VALIDATE_MODE" = range
+            test "$DEV_VALIDATE_SCOPED" = false
+            test -z "${DEV_VALIDATE_MERGE_GROUP_CONTEXT:-}"
+            test "$(git diff --name-only --no-renames "$DEV_VALIDATE_BASE" HEAD)" = "$(cat "$DEV_VALIDATE_PATHS")"
+            test "$DEV_VALIDATE_BASE" = "$EXPECTED_BASE"
+            test "$(cat "$DEV_VALIDATE_PATHS")" = "feature
+restored.rs"
+            test "$(cat restored.rs)" = 'resolved'
+            printf 'validate: lanes=range-worker selection=subset\n'
+            exit "$WORKER_EXIT"
+        "#;
+        const SELECTOR: &str = "printf 'validate: lanes=ci-selector selection=subset\\n'";
+        for (row, worker_exit, selector) in [
+            ("range pass", "0", ""),
+            ("range fail", "1", ""),
+            ("queue-only selector", "0", SELECTOR),
+        ] {
+            let repo = Repo::new(
+                "KEN-1",
+                "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"*.rs\"\n",
+            );
+            repo.link_agents();
+            repo.record(json!({}));
+            commit(&repo.wt, "restored.rs", "worker\n", "worker restored");
+            let original = repo.head();
+            assert_eq!(exit(&repo.push("branch")), Some(0));
+            let base = commit(&repo.main, "restored.rs", "upstream\n", "upstream restored");
+            git(&repo.main, &["push", "-q", "origin", "main"]);
+            assert_eq!(exit(&repo.op(json!({"op":"record-push","mode":"check-live-round","worktree":repo.wt,"landing":true}))), Some(0));
+            let worktree = |args: &[&str]| {
+                program(worktree_cli())
+                    .args(args)
+                    .env("ORCH_RUNTIME_BINARY", support::binary())
+                    .env("PATH", tool_path(&[&repo.root.join("bin")]))
+                    .current_dir(&repo.main)
+                    .output()
+                    .unwrap()
+            };
+            let paused = worktree(&["create", "KEN-1", "--restack", "--report-disposition"]);
+            assert!(
+                !paused.status.success() && stderr(&paused).contains("restored.rs"),
+                "{}",
+                stderr(&paused)
+            );
+            fs::write(repo.wt.join("restored.rs"), "resolved\n").unwrap();
+            git(&repo.wt, &["add", "--", "restored.rs"]);
+            let landed = worktree(&[
+                "restack",
+                "continue",
+                repo.wt.to_str().unwrap(),
+                "--report-disposition",
+            ]);
+            assert!(landed.status.success(), "{}", stderr(&landed));
+            assert!(stderr(&landed).contains(&format!("restack-base: {base}")));
+            let head = repo.head();
+            fs::write(repo.wt.join("tmp/restack-conflict-KEN-1"), "conflict\n").unwrap();
+            let replies = repo.root.join("gh.json");
+            fs::write(&replies, json!({
+                "repo view": {"text":"o/r\n"},
+                "pr view --json": {"body":{"state":"OPEN","baseRefName":"main"}},
+                "repos/o/r/rules/branches/main?per_page=100&page=1":{"body":[
+                    {"type":"merge_queue"},
+                    {"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"}]}}
+                ]},
+                "repos/o/r/branches/main": {"body":{
+                    "commit":{"sha":base,"commit":{"committer":null}},"protected":false,
+                    "protection":{"required_status_checks":{"contexts":[],"checks":[]}}
+                }}
+            }).to_string()).unwrap();
+            let gh_log = repo.root.join("gh.log");
+            let path = tool_path(&[
+                &support::fixtures().join("validate-gh"),
+                &repo.root.join("bin"),
+            ]);
+            let env = [
+                ("PATH", path.as_str()),
+                ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+                ("GH_FAKE_LOG", gh_log.to_str().unwrap()),
+                ("GH_REPO", "o/r"),
+                ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                ("DEV_VALIDATE_CMD", "echo full-must-not-run; exit 1"),
+                ("DEV_VALIDATE_RANGE_CMD", RANGE),
+                ("DEV_VALIDATE_SELECTION_CMD", selector),
+                ("WORKER_EXIT", worker_exit),
+                ("EXPECTED_BASE", &base),
+            ];
+            let publish = || {
+                repo.op_env(
+                    &repo.item,
+                    &json!({
+                        "op":"record-push", "mode":"branch", "worktree":repo.wt,
+                        "args":["--publish-candidate",head,base]
+                    }),
+                    &env,
+                )
+            };
+            assert!(
+                refusal(&publish()).contains("restack-conflict-validation"),
+                "{row}"
+            );
+            assert_eq!(repo.remote("ken-1"), original, "{row}");
+            let run = isolated()
+                .args([
+                    "validate",
+                    "entry",
+                    "--foreground",
+                    "--poll",
+                    "1",
+                    "--worktree",
+                    repo.wt.to_str().unwrap(),
+                    "--validate-mode",
+                    "ci",
+                    "--base",
+                    &base,
+                    "--restack",
+                    "--restack-conflict",
+                ])
+                .current_dir(&repo.wt)
+                .envs(env)
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&run.stdout);
+            let run_dir = output
+                .split_whitespace()
+                .find_map(|word| word.strip_prefix("run-dir="))
+                .map(Path::new)
+                .unwrap_or_else(|| panic!("{row}: {output}\n{}", stderr(&run)));
+            let start = run_dir.join("start");
+            let saved = fs::read_to_string(&start).unwrap();
+            if run.status.success()
+                && selector.is_empty()
+                && saved.contains("ci-event=merge_group\n")
+            {
+                for field in ["validate-base", "class-base"] {
+                    let pin = format!("{field}={base}\n");
+                    assert!(saved.contains(&pin), "{saved}");
+                    fs::write(
+                        &start,
+                        saved.replace(&pin, &format!("{field}={original}\n")),
+                    )
+                    .unwrap();
+                    let wrong_base = publish();
+                    fs::write(&start, &saved).unwrap();
+                    assert!(
+                        refusal(&wrong_base).contains("restack-conflict-validation"),
+                        "{field}"
+                    );
+                    assert_eq!(repo.remote("ken-1"), original, "{field}");
+                }
+                let rules = fs::read_to_string(&replies).unwrap();
+                fs::write(&replies, rules.replace("{\"type\":\"merge_queue\"},", "")).unwrap();
+                let no_queue = publish();
+                fs::write(&replies, rules).unwrap();
+                assert!(
+                    refusal(&no_queue).contains("restack-conflict-validation"),
+                    "queue removed"
+                );
+            }
+            let publish = publish();
+            if worker_exit == "1" {
+                assert!(!run.status.success(), "{row}");
+                assert!(
+                    fs::read_to_string(run_dir.join("log"))
+                        .unwrap()
+                        .contains("lanes=range-worker"),
+                    "{row}"
+                );
+                assert!(
+                    refusal(&publish).contains("restack-conflict-validation"),
+                    "{row}"
+                );
+                assert_eq!(repo.remote("ken-1"), original, "{row}");
+                continue;
+            }
+            assert!(
+                publish.status.success(),
+                "{row}: {}\n{}\n{}",
+                stderr(&publish),
+                String::from_utf8_lossy(&run.stdout),
+                stderr(&run)
+            );
+            assert!(run.status.success(), "{}", stderr(&run));
+            let published = result(&publish);
+            assert_eq!(published["attempt"]["outcome"], "confirmed", "{row}");
+            assert_eq!(published["attempt"]["commit"], head, "{row}");
+            assert_eq!(repo.remote("ken-1"), head, "{row}");
+            assert_eq!(published["stage"].as_str(), run_dir.to_str(), "{row}");
+            assert_eq!(
+                fs::read_to_string(run_dir.join("cmd")).unwrap(),
+                if selector.is_empty() { RANGE } else { SELECTOR },
+                "{row}"
+            );
+            let start = fs::read_to_string(run_dir.join("start")).unwrap();
+            assert!(
+                start.contains("validate-mode=ci\n") && start.contains("ci-event=merge_group\n"),
+                "{row}: {start}"
+            );
+            let tree = git(&repo.wt, &["rev-parse", "HEAD^{tree}"]);
+            let read_proof = |head: &str, base: &str| {
+                isolated()
+                    .args([
+                        "--state-dir",
+                        repo.state.to_str().unwrap(),
+                        "read-proof",
+                        "--item",
+                        &repo.item,
+                        "--need",
+                        "submit",
+                        "--tree",
+                        &tree,
+                        "--head",
+                        head,
+                        "--base",
+                        base,
+                    ])
+                    .current_dir(&repo.wt)
+                    .envs(env)
+                    .output()
+                    .unwrap()
+            };
+            assert_eq!(
+                result(&read_proof(&head, &base))["proof"],
+                "pending",
+                "{row}"
+            );
+            if selector.is_empty() {
+                assert_eq!(result(&read_proof(&head, &original))["proof"], "missing");
+                assert_eq!(result(&read_proof(&original, &base))["proof"], "missing");
+            }
+        }
+    }
+
+    #[test]
     fn shared_publication_uses_pushed_tips_and_holds_only_conflicting_scoped_paths() {
         use agent_runtime::{process, reading::Reading, record};
 

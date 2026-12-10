@@ -170,6 +170,12 @@ fn execute_reading_tree(
         .ok_or_else(|| fail("runner-unreadable", run_dir.display().to_string()))?;
     writeln!(log, "{line}").map_err(|e| fail("log", e.to_string()))?;
     let paths = run_dir.join("paths");
+    // The queue owes full validation. The worker runs the declared range
+    // command with the same inputs it receives on the local range route.
+    let range_worker = scoped_ci(&start)
+        && field("ci-event") == "merge_group"
+        && field("ci-fallback") == super::RANGE_WORKER
+        && !field("restack-conflict-base").is_empty();
     // The launcher's line names the cap it set on the run's unit; the run's
     // own cgroup is read before the command so the kill count it ends with
     // is the command's alone.
@@ -209,7 +215,8 @@ fn execute_reading_tree(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let merge_group_path = if scoped_ci(&start) && field("ci-event") == "merge_group" {
+    let ci_selector = scoped_ci(&start) && !range_worker;
+    let merge_group_path = if ci_selector && field("ci-event") == "merge_group" {
         let path = std::path::absolute(run_dir.join(MERGE_GROUP_CONTEXT_FILE))
             .map_err(|e| fail("merge-group-context", e.to_string()))?;
         let verified = MergeGroupContext::read(&path).and_then(|context| {
@@ -279,19 +286,29 @@ fn execute_reading_tree(
         .env("DEV_VALIDATE_BASE", field("validate-base"))
         .env(
             "DEV_VALIDATE_SCOPED",
-            if field("scoped") == "true" {
+            if field("scoped") == "true" && !range_worker {
                 "true"
             } else {
                 "false"
             },
         )
-        .env("DEV_VALIDATE_MODE", field("validate-mode"))
+        .env(
+            "DEV_VALIDATE_MODE",
+            if range_worker {
+                "range"
+            } else {
+                field("validate-mode")
+            },
+        )
         .env("DEV_VALIDATE_PATHS", &paths)
         .env_remove("DEV_VALIDATE_EXCUSED")
         .envs(excused.map(|names| ("DEV_VALIDATE_EXCUSED", names)))
         .env_remove(MERGE_GROUP_CONTEXT_ENV)
         .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
-        .envs(ci_env(field("ci-event"), field("ci-fallback")))
+        .envs(ci_env(
+            if range_worker { "" } else { field("ci-event") },
+            field("ci-fallback"),
+        ))
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(log)

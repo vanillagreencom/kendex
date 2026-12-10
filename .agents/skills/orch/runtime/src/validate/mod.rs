@@ -1089,6 +1089,7 @@ enum CiAdmission {
     Admitted {
         event: String,
         preview_only: bool,
+        target_sha: String,
     },
     Fallback(CiFallback),
 }
@@ -1134,7 +1135,7 @@ impl CiFallback {
             CiFallback::PrNotOpen => "pr-not-open",
             CiFallback::RulesUnread => "rules-unread",
             CiFallback::ContextUnrequired => "context-unrequired",
-            CiFallback::SelectionUndeclared => "selection-undeclared",
+            CiFallback::SelectionUndeclared => RANGE_WORKER,
             CiFallback::SelectionUnread => "selection-unread",
         }
     }
@@ -1156,6 +1157,9 @@ impl CiFallback {
         }
     }
 }
+
+/// On a scoped CI record this marks the range command in place of the selector.
+pub(crate) const RANGE_WORKER: &str = "selection-undeclared";
 
 /// Whether a recorded `ci-fallback` cause says required CI declined the
 /// snapshot its run validated. A word this table does not hold is no
@@ -1547,7 +1551,39 @@ fn ci_admission(
         }
         .to_owned(),
         preview_only,
+        target_sha,
     })
+}
+
+fn admitted_conflict_range(admission: &CiAdmission, base: &str) -> bool {
+    matches!(admission, CiAdmission::Admitted { event, target_sha, .. }
+        if event == "merge_group" && target_sha == base)
+}
+
+/// Recheck queue admission over the whole candidate against its pinned base.
+pub(crate) fn conflict_range_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+) -> Result<bool> {
+    if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
+        return Ok(false);
+    }
+    let mut log = String::new();
+    let class = classify(
+        settings,
+        &Scratch::new(env)?,
+        worktree,
+        Some(base),
+        head,
+        &mut log,
+    )?;
+    Ok(admitted_conflict_range(
+        &ci_admission(settings, worktree, &class, false, &mut log)?,
+        base,
+    ))
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -1740,15 +1776,23 @@ fn settle(
         let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
             && !req.restack
             && settings.validate.selection_cmd.is_some();
-        match ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)? {
-            CiAdmission::Admitted { .. }
+        let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
+        match admission {
+            CiAdmission::Admitted { ref event, .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
+                if settings.validate.range_cmd.is_some()
+                    && admitted_conflict_range(&admission, &round_class_base)
+                {
+                    mode = ValidateMode::Ci;
+                    ci_event.clone_from(event);
+                }
             }
             CiAdmission::Admitted {
                 event,
                 preview_only: defer_selector,
+                ..
             } => {
                 preview_only |= defer_selector;
                 ci_event = event;
@@ -1888,7 +1932,10 @@ fn settle(
             scoped = true;
         }
     }
-    if scoped {
+    if mode == ValidateMode::Ci && ci_fallback == Some(CiFallback::SelectionUndeclared) {
+        scoped = true;
+        cmd = settings.validate.range_cmd.clone().unwrap_or_default();
+    } else if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
         if mode == ValidateMode::Ci && !req.restack {
             // Keep the comparison that the captured paths actually used.
@@ -2093,7 +2140,7 @@ fn resolve(
         expected_secs: preview.expected_secs,
         class_base: (!class_base.is_empty()).then_some(class_base),
         ci_fallback: ci_fallback
-            .filter(|_| mode != ValidateMode::Ci)
+            .filter(|cause| mode != ValidateMode::Ci || *cause == CiFallback::SelectionUndeclared)
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         class_fallback: class.fallback.clone(),
