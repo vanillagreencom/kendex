@@ -945,7 +945,7 @@ function streamClaudeAgentSdkInLane(
 		const message = "Claude account not connected — connect an account (or run `claude login`) and retry.";
 		debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
 		return failBeforeQuery(scopeForChild() === "required-google-calendar"
-			? new RequiredConnectorUnavailable("credentials")
+			? new RequiredConnectorUnavailable("authentication")
 			: message);
 	}
 
@@ -1001,19 +1001,21 @@ function streamClaudeAgentSdkInLane(
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
 		scopeForChild(), () => connectorsEnabledFor(config ?? loadConfig(cwd)), credentialEnv,
 	);
-	const resolveConnectors = (inventory: ConnectorInventoryRead | undefined, config = loadConfig(cwd)) =>
-		resolveConnectorQueryScope(scopeForChild(), connectorsEnabledFor(config), credentialEnv, inventory);
+	const resolveConnectors = (inventory: ConnectorInventoryRead | undefined, enabled: boolean) =>
+		resolveConnectorQueryScope(scopeForChild(), enabled, credentialEnv, inventory);
 	const launch = (bridgeConfig: Config, inventory?: ConnectorInventoryRead) => {
 		let connectorScope: ConnectorQueryScope;
 		try {
-			connectorScope = resolveConnectors(inventory, bridgeConfig);
+			connectorScope = resolveConnectors(inventory, connectorsEnabledFor(bridgeConfig));
 		} catch (error) {
 			if (!(error instanceof RequiredConnectorUnavailable)) throw error;
 			return failBeforeQuery(error);
 		}
 		return startClaudeQuery({
 			model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
-			account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors, resolveConnectors,
+			account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors,
+			resolveReplayConnectors: (inventory, allowedAtStart) =>
+				resolveConnectors(inventory, allowedAtStart && connectorsEnabledFor(loadConfig(cwd))),
 		});
 	};
 	const signal = options?.signal;
@@ -1038,7 +1040,7 @@ function streamClaudeAgentSdkInLane(
 
 function startClaudeQuery({
 	model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
-	account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors, resolveConnectors,
+	account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors, resolveReplayConnectors,
 }: {
 	model: Model<any>;
 	context: Context;
@@ -1057,7 +1059,7 @@ function startClaudeQuery({
 	childEnv: NodeJS.ProcessEnv;
 	connectorScope: ConnectorQueryScope;
 	prepareConnectors: () => Promise<ConnectorInventoryRead> | undefined;
-	resolveConnectors: (inventory?: ConnectorInventoryRead) => ConnectorQueryScope;
+	resolveReplayConnectors: (inventory: ConnectorInventoryRead | undefined, allowedAtStart: boolean) => ConnectorQueryScope;
 }): AssistantMessageEventStream {
 	const laneId = currentRequestLaneId();
 	// 1. Determine reentrancy and push parent context if needed.
@@ -1563,10 +1565,12 @@ function startClaudeQuery({
 
 					let contQuery: typeof sdkQuery | undefined;
 					try {
-						const pending = prepareConnectors();
+						const withConnectorScope = built.withConnectorScope;
+						const pending = withConnectorScope ? prepareConnectors() : undefined;
 						const inventory = pending ? await Promise.race([pending, consumptionStopped.then(() => undefined)]) : undefined;
 						if ((pending && inventory === undefined) || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
-						const scoped = built.withConnectorScope(resolveConnectors(inventory));
+						const scope = resolveReplayConnectors(inventory, withConnectorScope !== undefined);
+						const scoped = withConnectorScope ? withConnectorScope(scope) : built;
 						const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
 						// Replay image blocks as blocks rather than plain text.
 						contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });

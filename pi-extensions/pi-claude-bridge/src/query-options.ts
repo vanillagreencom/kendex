@@ -66,7 +66,7 @@ type ScopedQueryOptions = {
 };
 
 export interface BuiltClaudeQueryOptions extends ScopedQueryOptions {
-	withConnectorScope: (scope: ConnectorQueryScope) => ScopedQueryOptions;
+	withConnectorScope?: (scope: ConnectorQueryScope) => ScopedQueryOptions;
 	/** Whether pi's tools reached the child on the bridged custom-tools server. */
 	bridgedToolsPresent: boolean;
 	// Diagnostics-ish bits the caller's debug line reports.
@@ -179,7 +179,9 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 
 	return {
 		...withConnectorScope(input.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
-		withConnectorScope,
+		// Only a fresh turn can enable connectors after settings sources were
+		// selected with connectors off.
+		...(connectorsEnabled ? { withConnectorScope } : {}),
 		bridgedToolsPresent,
 		appendSystemPrompt,
 		promptContextLabels: promptContextAppend.labels,

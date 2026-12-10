@@ -46,6 +46,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 		XDG_STATE_HOME: join(root, "state"),
 		XDG_CACHE_HOME: join(root, "cache"),
 		PI_CODING_AGENT_DIR: root,
+		CLAUDE_CODE_OAUTH_TOKEN: undefined,
 		CLAUDE_BRIDGE_ISOLATED: "1",
 		CLAUDE_BRIDGE_ENABLE_CONNECTORS: "1",
 		CLAUDE_BRIDGE_CONNECTOR_DECLARE: "on",
@@ -192,6 +193,19 @@ test("required Calendar fails before the SDK when its declaration is unavailable
 	}
 });
 
+test("required Calendar refuses an environment-only Claude login without connector credentials", async (t) => {
+	const { root, queries, turn, fetch, setEnv } = fixture(t, [calendar]);
+	rmSync(join(root, ".credentials.json"));
+	rmSync(join(root, ".claude.json"));
+	setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture" });
+	const id = "calendar-env-login";
+	assert.equal((await turn(id))?.type, "done");
+	setSessionConnectorScope(id, "required-google-calendar");
+	assertRequiredRefusal(await turn(id));
+	assert.equal(fetch.mock.callCount(), 0);
+	assert.equal(queries.length, 1);
+});
+
 test("Pi one-shot summaries use no account connectors and leave the live scope alone", async (t) => {
 	const { queries, turn } = fixture(t, [gmail, calendar]);
 	const id = "live";
@@ -217,11 +231,14 @@ test("a one-shot preflight failure releases its query lane and preserves the err
 	const { root, queries, start, setProvider } = fixture(t, [calendar]);
 	const executable = join(root, "missing-claude");
 	setProvider({ pathToClaudeCodeExecutable: executable });
+	const billingLanes = globalThis[Symbol.for("kendex.pi.claude-bridge.billing-identity-lanes.v1")];
 	const before = __testQueryLaneCount();
+	const billingBefore = billingLanes.size;
 	assert.throws(() => start("live", undefined, { cacheRetention: "none" }), {
 		name: "ClaudeExecutablePreflightError", code: "ENOENT", path: executable,
 	});
 	assert.equal(__testQueryLaneCount(), before);
+	assert.equal(billingLanes.size, billingBefore);
 	assert.deepEqual(queries, []);
 });
 
@@ -273,9 +290,11 @@ test("a fresh child uses the scope and permission at launch after a live read", 
 });
 
 async function deferredSteer(t, change) {
-	const gate = change === undefined ? undefined : gatedInventory(t);
-	const { start, queries, setEnv } = fixture(t, [gmail, calendar], gate?.live);
+	const enabling = change === "enable";
+	const gate = change === "none" || change === "disable" ? gatedInventory(t) : undefined;
+	const { start, queries, setEnv, setProvider } = fixture(t, [gmail, calendar], gate?.live);
 	const id = "steering";
+	if (enabling) setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: undefined });
 	if (gate) setSessionConnectorScope(id, "none");
 	const sessionId = randomUUID();
 	const toolCall = { type: "toolCall", id: "queued-call", name: "echo", arguments: { value: "input" } };
@@ -292,15 +311,16 @@ async function deferredSteer(t, change) {
 	const opening = terminal(start(id, [first]));
 	await held.record.entered;
 	assert.equal((await opening)?.reason, "toolUse");
-	assert.equal(queries[0].env.ENABLE_CLAUDEAI_MCP_SERVERS, gate ? "0" : "1");
-	if (!gate) assert.ok(queries[0].mcpServers[calendarServer]);
-	setSessionConnectorScope(id, gate ? "required-google-calendar" : "none");
+	assert.equal(queries[0].env.ENABLE_CLAUDEAI_MCP_SERVERS, gate || enabling ? "0" : "1");
+	if (!gate && !enabling) assert.ok(queries[0].mcpServers[calendarServer]);
+	if (!enabling) setSessionConnectorScope(id, gate ? "required-google-calendar" : "none");
 	const replay = terminal(start(id, [
 		first,
 		{ role: "assistant", content: [toolCall], timestamp: Date.now() },
 		{ role: "toolResult", toolCallId: toolCall.id, toolName: toolCall.name, content: [{ type: "text", text: "output" }], isError: false, timestamp: Date.now() },
 		user("queued steer"),
 	]));
+	if (enabling) setProvider({ enableConnectors: true });
 	held.release([{ type: "result", subtype: "success", result: "initial done" }]);
 	if (gate) {
 		await gate.entered;
@@ -331,6 +351,7 @@ test("a deferred steer starts with the current Pi connector scope", { timeout: 5
 		["scope changed before replay", undefined],
 		["scope changed while inventory was pending", "none"],
 		["connectors disabled while inventory was pending", "disable"],
+		["connectors enabled after a steer was queued", "enable"],
 	]) await t.test(label, (t) => deferredSteer(t, change));
 });
 

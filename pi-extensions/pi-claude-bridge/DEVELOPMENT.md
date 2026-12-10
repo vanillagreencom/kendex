@@ -42,7 +42,7 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
   - A host below the peer floor gets `NATIVE_PROVIDER_UNSUPPORTED_MESSAGE` once instead of a wrong registration.
   - Both native entry points route through the Claude Code subprocess; there is no raw API path, which is what keeps billing on the subscription.
 - The stream-idle watchdog monitors only silence before the first output (`src/stream-idle-watchdog.ts::shouldMonitor`).
-  - Each queued-message replay starts a new pre-output deadline.
+  - The deadline starts at each SDK child launch, including queued-message replay, after any Calendar inventory read.
   - After output starts, long gaps are legitimate: a child-executed connector call blocks the SDK message flow while the Pi turn stays open, and extended thinking can be delta-sparse.
   - A child that dies mid-message throws from the generator and is surfaced that way.
   - Cancellation and the idle deadline stop the current child and release the request without waiting for its iterator to settle.

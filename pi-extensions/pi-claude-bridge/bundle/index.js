@@ -47201,7 +47201,8 @@ function sessionConnectorScope(sessionId) {
 var requiredConnectorMessages = {
   disabled: "Account connectors are off. Enable them and retry.",
   declarations: "Connector declarations are off. Turn them on and retry.",
-  credentials: "Claude is not connected. Sign in to Claude and retry.",
+  authentication: "Claude is not connected. Sign in to Claude and retry.",
+  credentials: "The bridge could not read the connector list. Retry the turn.",
   inventory: "The connector list is unavailable. Retry the turn.",
   calendar: "Google Calendar is not available. Check its connection and retry."
 };
@@ -47290,7 +47291,7 @@ function primeForEnvironment(env, overrides = {}) {
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
   if (failedAt !== void 0 && now() - failedAt < cooldownMs) {
-    debug("connectors: prime cooling down after failure; declaring none until retry window opens");
+    debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
   void loadConnectorServers(env, overrides);
@@ -47301,25 +47302,25 @@ function loadConnectorServers(env, overrides = {}) {
   const pending = connectorServerPending.get(key);
   if (pending) return pending;
   const attempt = Promise.resolve().then(async () => {
-    const fail = () => {
+    const fail = (reason, ...details) => {
+      debug(`connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`, ...details);
       connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
       return { ok: false, cause: "inventory" };
     };
     try {
       const credentials = resolveClaudeOAuth(readCredentialFile, env);
       if (!credentials) {
-        debug("connectors: no OAuth credentials; declaring none (will retry)");
+        debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
         return { ok: false, cause: "credentials" };
       }
       const inventory = await listAccountConnectors({
         credentials,
         // A hung inventory request must not outlive the deadline: the abort
-        // surfaces as `ok: false` and takes the cooldown path below.
+        // surfaces as `ok: false` and starts the background prime cooldown.
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
       });
       if (!inventory.ok) {
-        debug(`connectors: inventory failed (${inventory.reason}); declaring none (will retry after cooldown)`);
-        return fail();
+        return fail(`inventory failed (${inventory.reason})`);
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
@@ -47328,8 +47329,7 @@ function loadConnectorServers(env, overrides = {}) {
       }
       return inventory;
     } catch (error62) {
-      debug("connectors: declaration lookup threw; declaring none (will retry after cooldown)", error62);
-      return fail();
+      return fail("declaration lookup threw", error62);
     } finally {
       connectorServerPending.delete(key);
     }
@@ -52507,7 +52507,9 @@ function buildClaudeQueryOptions(input2) {
   };
   return {
     ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
-    withConnectorScope,
+    // Only a fresh turn can enable connectors after settings sources were
+    // selected with connectors off.
+    ...connectorsEnabled ? { withConnectorScope } : {},
     bridgedToolsPresent,
     appendSystemPrompt,
     promptContextLabels: promptContextAppend.labels,
@@ -52965,7 +52967,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     }
     const message = "Claude account not connected \u2014 connect an account (or run `claude login`) and retry.";
     debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-    return failBeforeQuery(scopeForChild() === "required-google-calendar" ? new RequiredConnectorUnavailable("credentials") : message);
+    return failBeforeQuery(scopeForChild() === "required-google-calendar" ? new RequiredConnectorUnavailable("authentication") : message);
   }
   const router = resolveClaudeAccountRouter();
   const rotationOptions = options;
@@ -53018,11 +53020,11 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     () => connectorsEnabledFor(config2 ?? loadConfig(cwd)),
     credentialEnv
   );
-  const resolveConnectors = (inventory, config2 = loadConfig(cwd)) => resolveConnectorQueryScope(scopeForChild(), connectorsEnabledFor(config2), credentialEnv, inventory);
+  const resolveConnectors = (inventory, enabled) => resolveConnectorQueryScope(scopeForChild(), enabled, credentialEnv, inventory);
   const launch = (bridgeConfig2, inventory) => {
     let connectorScope;
     try {
-      connectorScope = resolveConnectors(inventory, bridgeConfig2);
+      connectorScope = resolveConnectors(inventory, connectorsEnabledFor(bridgeConfig2));
     } catch (error62) {
       if (!(error62 instanceof RequiredConnectorUnavailable)) throw error62;
       return failBeforeQuery(error62);
@@ -53045,7 +53047,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       childEnv,
       connectorScope,
       prepareConnectors,
-      resolveConnectors
+      resolveReplayConnectors: (inventory2, allowedAtStart) => resolveConnectors(inventory2, allowedAtStart && connectorsEnabledFor(loadConfig(cwd)))
     });
   };
   const signal = options?.signal;
@@ -53082,7 +53084,7 @@ function startClaudeQuery({
   childEnv,
   connectorScope,
   prepareConnectors,
-  resolveConnectors
+  resolveReplayConnectors
 }) {
   const laneId = currentRequestLaneId();
   const isReentrant = ctx().activeQuery !== null;
@@ -53417,10 +53419,12 @@ function startClaudeQuery({
         }
         let contQuery;
         try {
-          const pending = prepareConnectors();
+          const withConnectorScope = built.withConnectorScope;
+          const pending = withConnectorScope ? prepareConnectors() : void 0;
           const inventory = pending ? await Promise.race([pending, consumptionStopped.then(() => void 0)]) : void 0;
           if (pending && inventory === void 0 || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
-          const scoped = built.withConnectorScope(resolveConnectors(inventory));
+          const scope = resolveReplayConnectors(inventory, withConnectorScope !== void 0);
+          const scoped = withConnectorScope ? withConnectorScope(scope) : built;
           const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
           contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
           abortCtx.activeQuery = contQuery;

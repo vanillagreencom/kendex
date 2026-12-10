@@ -94,7 +94,7 @@ Open `/extensions:settings`; settings appear under the **Pi Claude** tab, and `/
 
 Environment variables:
 
-- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a turn may stay silent before its first output; bare numbers are seconds, `ms`, `s` and `m` suffixes are accepted, `0` disables.
+- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a Claude child may stay silent before its first output. The timer starts when the SDK launches the child, after any Calendar connector lookup. Bare numbers are seconds. Use `ms`, `s` or `m` to specify a unit, or `0` to turn off the timeout.
 - `CLAUDE_BRIDGE_DEBUG=1`: write the bridge log, the integrity diagnostics and per-query Claude Code CLI logs under the Pi agent directory; `CLAUDE_BRIDGE_DEBUG_PATH` and `CLAUDE_BRIDGE_DIAG_PATH` move the two log files. Nothing is written to disk without it.
 - `CLAUDE_BRIDGE_ISOLATED=1`: for embedding hosts that own every config directory; the bridge then reads nothing from the working directory or home. Details in [DEVELOPMENT.md](DEVELOPMENT.md).
 

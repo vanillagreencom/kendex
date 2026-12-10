@@ -48,11 +48,10 @@ const CACHE_VERSION = 2;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * THE canonical credential-scope key: a trimmed CLAUDE_CONFIG_DIR, or the
- * `"<default>"` sentinel for the default account. The on-disk cache format has
- * an external reader (see the module header), and the in-memory prime cache in
- * connector-runtime.ts keys the same scopes — both MUST agree on this rule, so
- * there is exactly one implementation.
+ * The published disk key must stay compatible with external readers (see the
+ * module header). The in-memory key in connector-runtime.ts identifies which
+ * credentials a read probes, so it also includes HOME when CLAUDE_CONFIG_DIR
+ * is absent.
  */
 export function scopeKeyFor(claudeConfigDir?: string): string {
 	return claudeConfigDir?.trim() || "<default>";

@@ -4,9 +4,8 @@
 //
 // Connector declarations for the query path, cached per credential scope. The
 // inventory is one HTTPS round trip; account-default turns do not wait for it.
-// Keyed by CLAUDE_CONFIG_DIR because that is what selects the
-// account — the org UUID in the request path is ignored, so two accounts on
-// one host differ only by which credential directory was read.
+// Two accounts on one host differ by which credential directory was read:
+// the org UUID in the request path does not select the account.
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
@@ -51,7 +50,8 @@ export function sessionConnectorScope(sessionId: string | undefined): SessionCon
 const requiredConnectorMessages = {
 	disabled: "Account connectors are off. Enable them and retry.",
 	declarations: "Connector declarations are off. Turn them on and retry.",
-	credentials: "Claude is not connected. Sign in to Claude and retry.",
+	authentication: "Claude is not connected. Sign in to Claude and retry.",
+	credentials: "The bridge could not read the connector list. Retry the turn.",
 	inventory: "The connector list is unavailable. Retry the turn.",
 	calendar: "Google Calendar is not available. Check its connection and retry.",
 } as const;
@@ -198,7 +198,7 @@ function primeForEnvironment(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOv
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
 	if (failedAt !== undefined && now() - failedAt < cooldownMs) {
-		debug("connectors: prime cooling down after failure; declaring none until retry window opens");
+		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
 	void loadConnectorServers(env, overrides);
@@ -210,25 +210,25 @@ function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorO
 	const pending = connectorServerPending.get(key);
 	if (pending) return pending;
 	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
-		const fail = (): ConnectorInventoryRead => {
+		const fail = (reason: string, ...details: unknown[]): ConnectorInventoryRead => {
+			debug(`connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`, ...details);
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
 			return { ok: false, cause: "inventory" };
 		};
 		try {
 			const credentials = resolveClaudeOAuth(readCredentialFile, env);
 			if (!credentials) {
-				debug("connectors: no OAuth credentials; declaring none (will retry)");
+				debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
 				return { ok: false, cause: "credentials" };
 			}
 			const inventory = await listAccountConnectors({
 				credentials,
 				// A hung inventory request must not outlive the deadline: the abort
-				// surfaces as `ok: false` and takes the cooldown path below.
+				// surfaces as `ok: false` and starts the background prime cooldown.
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
 			});
 			if (!inventory.ok) {
-				debug(`connectors: inventory failed (${inventory.reason}); declaring none (will retry after cooldown)`);
-				return fail();
+				return fail(`inventory failed (${inventory.reason})`);
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
@@ -238,8 +238,7 @@ function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorO
 			}
 			return inventory;
 		} catch (error) {
-			debug("connectors: declaration lookup threw; declaring none (will retry after cooldown)", error);
-			return fail();
+			return fail("declaration lookup threw", error);
 		} finally {
 			connectorServerPending.delete(key);
 		}
