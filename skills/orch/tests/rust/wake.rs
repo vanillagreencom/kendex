@@ -3236,7 +3236,7 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         );
     };
     let ended = run_driven(runner, &clock, &fleet.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         assert!(
             watch::claim::names_runner(&fleet.paths, &identity).unwrap(),
             "the watch owns its claim while serving the passes"

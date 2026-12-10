@@ -1,8 +1,7 @@
-//! The mail duty: on its
-//! own thread and due time, every lane mailbox read in one batched call,
-//! then the overseer's own box, each envelope rendered to its
-//! `EVENT` line with its payload under it, and the duty's own memory of
-//! each box moved only after the runner has the lines on disk.
+//! Lane mail and owner mail run on separate threads. The lane duty batches
+//! local and hosted reads. Each duty renders envelopes to `EVENT` lines
+//! with payloads and moves its recorded position after the runner syncs
+//! the lines.
 //!
 //! The overseer's box is announced and never acknowledged here: the duty reads
 //! it by logical line and records the line it announced through; only the
@@ -34,8 +33,9 @@
 //! stops that target alone: every other box's
 //! lines and rows are delivered, the refused target's rows stay where they
 //! were so the next turn reads it again, and the turn is reported failed,
-//! `watch-step-failed step=mail count=N` in the log with each refused
-//! target and its cause on stderr. No box is ever read as empty. A hosted
+//! `watch-step-failed step=mail count=N` for lane mail or
+//! `watch-step-failed step=owner-mail count=N` for owner mail. Each refused
+//! target and its cause goes to stderr. No box is ever read as empty. A hosted
 //! box the host did not serve (`mail-read-failed`) is judged by the
 //! provider's list first ([`Unread::listed`]): a sandbox it no longer lists
 //! took its box with it, so nothing of that lane is delivered and it is
@@ -89,7 +89,7 @@ const DIRECTIVE: &str = "directive";
 /// for `lane-mail`.
 const OVERSEER: &str = "overseer";
 
-/// How often the overseer box's size is read between full turns.
+/// How often the overseer box's size is read between full owner turns.
 const POLL: Duration = Duration::from_secs(1);
 
 /// The files of a lane's box a hosted drain reads, under
@@ -206,20 +206,22 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
     Ok(())
 }
 
-/// Register a built duty: the row's route, with its own mailbox program.
-pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
+/// Register the two mail bodies with the mailbox program they share.
+pub fn register_duty(runner: &mut Runner<'_>, duty: MailDuty) {
+    let mut owner = MailDuty::new(duty.mailbox.clone(), duty.config.clone());
+    runner.register_owner_mail(Box::new(move |tick| Ok(owner.run_owner(tick))));
     runner.register_with_reads(
         Duty::Mail,
-        Box::new(move |tick, reads| duty.run_with_reads(tick, reads)),
+        Box::new(move |tick, reads| duty.run_lanes(tick, reads)),
     );
 }
 
-/// The duty's body and its memory between runs.
+/// The mail bodies, run on separate copies when registered.
 pub struct MailDuty {
     mailbox: Mailbox,
     config: Config,
     publication_gh: PathBuf,
-    /// The start of the last full turn; the next is due an interval after.
+    /// The start of the last full owner turn.
     last_full: Option<Instant>,
     /// The overseer box's inbound and outbound byte sizes at the last read.
     box_sizes: Option<[Option<u64>; 2]>,
@@ -243,6 +245,30 @@ struct Turn {
 }
 
 impl Turn {
+    fn deliver(self, next_due: Option<Instant>, unjudged: bool) -> (Produced, Vec<Refused>) {
+        (
+            Produced {
+                events: self.events,
+                changes: self.changes,
+                next_due,
+                unjudged,
+                ..Produced::default()
+            },
+            self.refused,
+        )
+    }
+
+    fn report((mut produced, refused): (Produced, Vec<Refused>)) -> Produced {
+        if !refused.is_empty() {
+            let causes: Vec<String> = refused
+                .iter()
+                .map(|r| format!("  item={} {}", r.target, r.cause))
+                .collect();
+            produced.failed = Some(causes.join("\n"));
+        }
+        produced
+    }
+
     /// Set a row where its value differs from the baseline's.
     fn set(&mut self, baseline: &Baseline, kind: &str, identity: &str, value: String) {
         if baseline.get(kind, identity) != Some(value.as_str()) {
@@ -792,60 +818,59 @@ impl MailDuty {
         }
     }
 
-    /// The body: one turn delivered whole, and, where a target was refused,
-    /// the refused targets with their causes as the run's partial failure,
-    /// which the runner counts and says after the delivered lines under its
-    /// one failure rule; a turn with no refusal ends the
-    /// count.
+    /// A combined turn, with any refused targets reported as a partial failure.
     pub fn run(&mut self, tick: &Tick) -> Result<Produced> {
-        self.run_with_reads(tick, &super::hosted::PassReads::default())
+        self.turn(tick).map(Turn::report)
     }
 
-    fn run_with_reads(
-        &mut self,
-        tick: &Tick,
-        reads: &super::hosted::PassReads,
-    ) -> Result<Produced> {
-        let full = self.full_due(tick);
-        let (mut produced, refused) = self.turn_with_reads(tick, reads)?;
-        // A poll between full turns reads the overseer box alone: it judges
-        // nothing of the lanes a standing failure is about.
-        produced.unjudged = !full && refused.is_empty();
-        if !refused.is_empty() {
-            let causes: Vec<String> = refused
-                .iter()
-                .map(|r| format!("  item={} {}", r.target, r.cause))
-                .collect();
-            produced.failed = Some(causes.join("\n"));
-        }
-        Ok(produced)
-    }
-
-    /// Whether this run is a full turn: the first, or an interval past the
-    /// last.
-    fn full_due(&self, tick: &Tick) -> bool {
-        match self.last_full {
-            None => true,
-            Some(last) => self.config.interval.is_zero() || tick.now >= last + self.config.interval,
-        }
-    }
-
-    /// One turn: every box on a full turn, else the overseer box alone
-    /// where either file's size moved; what it delivers, and each target it could
-    /// not read. The fleet record alone fails the turn whole.
+    /// A full turn reads every box. Between full turns, poll the owner box.
     pub fn turn(&mut self, tick: &Tick) -> Result<(Produced, Vec<Refused>)> {
-        self.turn_with_reads(tick, &super::hosted::PassReads::default())
+        let mut turn = Turn::default();
+        let full = self.full_due(tick.now);
+        if full {
+            self.lanes_turn(tick, &mut turn, &super::hosted::PassReads::default())?;
+        }
+        self.poll_owner(tick, &mut turn, full);
+        Ok(turn.deliver(self.next_poll(tick.now), !full))
     }
 
-    fn turn_with_reads(
-        &mut self,
-        tick: &Tick,
-        reads: &super::hosted::PassReads,
-    ) -> Result<(Produced, Vec<Refused>)> {
-        let full = self.full_due(tick);
+    fn run_lanes(&self, tick: &Tick, reads: &super::hosted::PassReads) -> Result<Produced> {
         let mut turn = Turn::default();
+        self.lanes_turn(tick, &mut turn, reads)?;
+        Ok(Turn::report(
+            turn.deliver(Some(tick.now + self.config.interval), false),
+        ))
+    }
+
+    fn full_due(&self, now: Instant) -> bool {
+        self.last_full
+            .is_none_or(|last| now >= last + self.config.interval)
+    }
+
+    fn next_poll(&self, now: Instant) -> Option<Instant> {
+        (!self.config.interval.is_zero()).then_some(now + POLL)
+    }
+
+    fn run_owner(&mut self, tick: &Tick) -> Produced {
+        let mut turn = Turn::default();
+        let full = self.full_due(tick.now);
+        let judged = self.poll_owner(tick, &mut turn, full);
+        Turn::report(turn.deliver(self.next_poll(tick.now), !judged))
+    }
+
+    /// A full turn closes due asks and clears old stop rows. The same
+    /// thread announces new stops, so cleanup cannot clear a newer notice.
+    fn poll_owner(&mut self, tick: &Tick, turn: &mut Turn, full: bool) -> bool {
         if full {
-            self.lanes_turn(tick, &mut turn, reads)?;
+            self.last_full = Some(tick.now);
+            if !tick.baseline.identities(ended::STOP_ROW).is_empty() {
+                match fleet(&self.config.fleet, |_| false) {
+                    Ok(fleet) => turn
+                        .changes
+                        .extend(ended::stale_stops(tick.baseline, &fleet)),
+                    Err(e) => turn.refuse(OVERSEER_TARGET, e),
+                }
+            }
         }
         let overseer = self.config.overseer_dir();
         let sizes = box_size(&self.config.overseer_box()).and_then(|inbound| {
@@ -853,32 +878,18 @@ impl MailDuty {
         });
         match sizes {
             Err(e) => turn.refuse(OVERSEER_TARGET, e),
-            Ok(sizes) => {
-                if full || self.box_sizes != Some(sizes) {
-                    if full {
-                        self.resolve_due_asks(&mut turn);
-                    }
-                    self.overseer_turn(tick.baseline, tick.wall, &mut turn);
-                    // Taken before the read, so a note landing during it
-                    // moves the size again and the next poll reads it; a
-                    // refused read waits for the next full turn.
-                    self.box_sizes = Some(sizes);
+            Ok(sizes) if full || self.box_sizes != Some(sizes) => {
+                if full {
+                    self.resolve_due_asks(turn);
                 }
+                self.overseer_turn(tick.baseline, tick.wall, turn);
+                // A note landing during the read changes the saved size.
+                // A refused read waits for the next full turn or size change.
+                self.box_sizes = Some(sizes);
             }
+            Ok(_) => return false,
         }
-        if full {
-            self.last_full = Some(tick.now);
-        }
-        Ok((
-            Produced {
-                events: turn.events,
-                changes: turn.changes,
-                next_due: (!self.config.interval.is_zero()).then_some(tick.now + POLL),
-                failed: None,
-                unjudged: false,
-            },
-            turn.refused,
-        ))
+        true
     }
 
     /// The local lanes in as few batched reads as the refusals allow: the
@@ -1028,8 +1039,6 @@ impl MailDuty {
                 && intent.outcome == Outcome::Confirmed
                 && intent.reconciled.is_none()
         })?;
-        turn.changes
-            .extend(ended::stale_stops(tick.baseline, &fleet));
         let mut local = Vec::new();
         let mut hosted = Vec::new();
         let mut hosted_lanes = BTreeMap::new();

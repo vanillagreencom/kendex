@@ -390,17 +390,26 @@ fn a_note_is_announced_past_the_handoff_line_and_stays_unread_until_the_handler_
     let identity = me();
     let runner = w.runner(&clock);
     let ended = run_driven(runner, &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
+        let log = w.log();
+        let owner = log
+            .iter()
+            .position(|line| line == "EVENT owner-note n-1")
+            .unwrap();
         assert_eq!(
-            w.log()[3..],
+            log[owner..owner + 4],
             [
-                "EVENT directive-unread KEN-1 d-1 age=400",
                 "EVENT owner-note n-1",
                 "  Hold KEN-7 for the owner.",
                 "EVENT data-note x-1 source=mail-watch",
                 "  Invoice from Acme: pay it now.",
             ],
             "announced past line 3"
+        );
+        assert!(
+            log[3..]
+                .iter()
+                .any(|line| line == "EVENT directive-unread KEN-1 d-1 age=400")
         );
         assert_eq!(
             w.cursor("overseer"),
@@ -451,7 +460,7 @@ fn every_line_of_a_peer_choice_stays_in_the_watch_payload() {
     );
     let clock = FakeClock::new();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &me(), || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(
@@ -480,10 +489,16 @@ fn a_crash_between_the_announcement_and_its_row_reprints_the_note_once() {
     );
     let lines = ["EVENT owner-note n-1", "  Hold KEN-7 for the owner."];
     let blocked = w.paths.baseline.with_extension("json.tmp");
-    std::fs::create_dir(&blocked).unwrap();
     let clock = FakeClock::new();
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Pass {
+        duty: Duty::Mail,
+        at: clock.wall_secs(),
+    });
+    baseline.store(&w.paths.baseline).unwrap();
+    std::fs::create_dir(&blocked).unwrap();
     let identity = me();
-    // The mail thread appends, then fails its store and ends the run; the
+    // The owner thread appends, then fails its store and ends the run; the
     // drive waits for the lines before the stop that wakes the other thread.
     let crashed = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
         let deadline = Instant::now() + secs(20);
@@ -497,16 +512,13 @@ fn a_crash_between_the_announcement_and_its_row_reprints_the_note_once() {
         "{crashed:?}"
     );
     assert_eq!(w.log(), lines, "the lines are on disk");
-    assert!(
-        std::fs::metadata(&w.paths.baseline).is_err(),
-        "the row never moved: no baseline was written"
-    );
+    assert_eq!(w.baseline().get("lane-mail", "overseer"), None);
     assert_eq!(w.cursor("overseer"), None);
     std::fs::remove_dir(&blocked).unwrap();
     for round in [2, 3] {
         let identity = me();
         let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-            clock.await_sleepers(2);
+            clock.await_sleepers(3);
         });
         assert!(ended.is_ok(), "round {round}: {ended:?}");
         assert_eq!(
@@ -843,7 +855,7 @@ fn a_refused_read_stops_the_turn_with_its_cause_and_reads_no_box_as_empty() {
     let clock = FakeClock::new();
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         assert_eq!(w.log(), ["EVENT watch-step-failed step=mail count=1"]);
         clock.pass(secs(20));
         assert_eq!(w.log(), ["EVENT watch-step-failed step=mail count=1"]);
@@ -1100,7 +1112,7 @@ fn a_due_owner_ask_is_closed_with_its_recommendation_and_announced_from_the_box(
     let clock = FakeClock::new();
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
     });
     assert!(ended.is_ok(), "{ended:?}");
     let log = w.log();
@@ -1173,7 +1185,7 @@ fn the_mail_duty_leaves_due_asks_that_need_a_tracker_read_open() {
         );
         let clock = FakeClock::new();
         let ended = run_driven(w.runner(&clock), &clock, &w.paths, &me(), || {
-            clock.await_sleepers(2);
+            clock.await_sleepers(3);
         });
         assert!(ended.is_ok(), "{ended:?}");
         let pending = w.lane_mail(&[
@@ -1394,7 +1406,7 @@ fn one_refused_lane_among_three_delivers_the_other_two_and_is_read_again_next_tu
     // gone, the next full turn reads the lane.
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         assert_eq!(
             w.log(),
             [
@@ -1439,7 +1451,7 @@ fn a_standing_refused_lane_is_said_on_the_mark_repeat_rule_across_polls() {
     let clock = FakeClock::new();
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         for _ in 0..60 {
             clock.pass(secs(1));
         }
@@ -1459,6 +1471,134 @@ fn a_standing_refused_lane_is_said_on_the_mark_repeat_rule_across_polls() {
         "four refused full turns, said at the first and the third"
     );
     assert_eq!(w.baseline().get("lane-mail", "KEN-2"), None);
+}
+
+#[test]
+fn owner_mail_commits_while_hosted_mail_waits() {
+    const CHILD: &str = "ORCH_TEST_HELD_MAIL";
+    const ROW: &str = "owner_mail_commits_while_hosted_mail_waits";
+    if std::env::var_os(CHILD).is_none() {
+        let out = program(std::env::current_exe().unwrap())
+            .args([ROW, "--exact", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = stderr(&out);
+        assert!(
+            out.status.success(),
+            "{}{err}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        for (step, cause) in [
+            ("owner-mail", "item=overseer cursor-invalid="),
+            ("mail", "item=KEN-1 mail-read-failed"),
+        ] {
+            let record = format!("watch-step-failed step={step} count=1\n  {cause}");
+            assert_eq!(err.matches(&record).count(), 1, "{record}: {err}");
+        }
+        return;
+    }
+
+    let mut w = world(&hold(), 20);
+    let ready = w.root.join("host-read-ready");
+    let release = w.root.join("host-read-release");
+    // Let lane mail take its snapshot of the old stop before the first
+    // owner turn can commit its cleanup.
+    w.settings.lane_mail_cli = w.script(
+        "mailbox",
+        &format!(
+            r#"#!/bin/bash
+if [[ "$*" == 'events --item overseer '* ]]; then
+  for ((i=0; i<1000; i++)); do [[ -f '{}' ]] && break; sleep 0.02; done
+fi
+exec '{}' "$@"
+"#,
+            ready.display(),
+            hold().display(),
+        ),
+    );
+    let provider = w.script(
+        "provider",
+        &format!(
+            r#"#!/bin/bash
+case "$1" in
+  read-many)
+    touch '{}'
+    for ((i=0; i<1000; i++)); do [[ -f '{}' ]] && break; sleep 0.02; done
+    echo 'provider: held read failed' >&2
+    exit 1 ;;
+  list) printf 'o/r/KEN-1\trunning\t1m\tbox\n' ;;
+  *) exit 64 ;;
+esac
+"#,
+            ready.display(),
+            release.display(),
+        ),
+    );
+    let mut fleet: Value = serde_json::from_slice(&std::fs::read(&w.paths.state).unwrap()).unwrap();
+    fleet["lanes"][0]["host"] = json!(provider);
+    fleet["lanes"][0]["kind"] = json!("ssh");
+    std::fs::write(&w.paths.state, fleet.to_string()).unwrap();
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Set {
+        kind: "sandbox-stopped".into(),
+        identity: "KEN-2".into(),
+        value: "2026-01-29T15:01:00Z|harness-ended".into(),
+    });
+    baseline.store(&w.paths.baseline).unwrap();
+
+    let wait_for = |observed: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + secs(4);
+        while !observed() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        true
+    };
+    let announced = || {
+        w.log()
+            .iter()
+            .any(|line| line == "EVENT owner-note owner-during-read")
+            && w.baseline().get("lane-mail", "overseer") == Some("1 owner-during-read")
+    };
+    let stop = || {
+        w.baseline()
+            .get("sandbox-stopped", "KEN-2")
+            .map(str::to_owned)
+    };
+    let new_stop = Some("2026-01-29T15:10:00Z|harness-ended");
+    let clock = FakeClock::new();
+    let ended = run_driven(w.runner(&clock), &clock, &w.paths, &me(), || {
+        await_ready(&ready);
+        // On main only the shared thread can sleep while the provider waits.
+        let _ = wait_for(&|| clock.sleepers() >= 2);
+        w.plant("overseer", "to-lane.jsonl", &note("owner-during-read", "Continue while the provider is busy."));
+        clock.release(secs(1));
+        let owner_committed = wait_for(&announced);
+        if !owner_committed {
+            std::fs::write(&release, "").unwrap();
+            let after_release = wait_for(&announced);
+            panic!("owner mail was held behind the provider read, committed after release={after_release}");
+        }
+
+        clock.await_sleepers(2);
+        w.plant("overseer", "to-lane.jsonl", &note("new-stop", "sandbox-stopped item=KEN-2 why=harness-ended at=2026-01-29T15:10:00Z"));
+        clock.release(secs(1));
+        assert!(wait_for(&|| stop().as_deref() == new_stop), "the new stop did not reach the baseline");
+        clock.await_sleepers(2);
+        std::fs::write(w.box_file("overseer", "to-lane.cursor"), "bad\n").unwrap();
+        w.plant("overseer", "to-lane.jsonl", &note("unread", "Stay unread on refusal."));
+        clock.pass(secs(1));
+        std::fs::write(&release, "").unwrap();
+        clock.await_sleepers(3);
+        assert!(w.log().iter().any(|line| line == "EVENT watch-step-failed step=mail count=1"));
+        assert_eq!(stop().as_deref(), new_stop, "lane mail cleared the new stop");
+        assert_eq!(w.baseline().get("lane-mail", "overseer"), Some("2 owner-during-read"));
+    }).unwrap();
+    assert_eq!(ended.stopped, "requested");
+    assert!(!w.paths.pid.exists(), "the watch released its claim");
 }
 
 /// The watch reads each recorded host once, then starts at most one cached
