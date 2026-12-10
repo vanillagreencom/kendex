@@ -135,10 +135,8 @@ fn ready_names_a_host_without_the_confinement_and_its_fix() {
     );
 }
 
-/// A configured Codex seat whose state links lead outside the grants holds
-/// its lanes unconfined: `ready` names it beside the launch duty, and a seat
-/// whose links are its settings file and the hook registration and
-/// instructions it keeps read-only goes unnamed.
+/// Readiness names the outside state link and its target. A stow-style
+/// Codex seat with only links to read-only entries reports confinement on.
 #[test]
 #[cfg(target_os = "linux")]
 fn ready_names_a_codex_seat_linked_outside_its_grants() {
@@ -150,11 +148,13 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     write(&shared, "config.toml", "");
     write(&shared, "hooks.json", "{\"hooks\": {}}\n");
     write(&shared, "AGENTS.md", "operator\n");
+    fs::create_dir_all(shared.join("rules")).unwrap();
+    fs::create_dir_all(shared.join("skills")).unwrap();
     let [linked, plain] = ["codex-linked", "codex-plain"].map(|name| root.join(name));
     for seat in [&linked, &plain] {
         fs::create_dir_all(seat).unwrap();
         write(seat, "auth.json", "{}");
-        for name in ["config.toml", "hooks.json", "AGENTS.md"] {
+        for name in ["config.toml", "hooks.json", "AGENTS.md", "rules", "skills"] {
             symlink(shared.join(name), seat.join(name)).unwrap();
         }
     }
@@ -169,12 +169,27 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
         .iter()
         .filter(|line| line.starts_with("confinement=off harness=codex"))
         .collect();
+    assert!(
+        !named
+            .iter()
+            .any(|line| line.contains(&format!("seat={}", plain.display()))),
+        "stow-style seat gave confinement=off cause=linked-seat: {lines:?}"
+    );
     assert_eq!(
         named,
         [&format!(
-            "confinement=off harness=codex cause=linked-seat seat={}",
-            linked.display()
+            "confinement=off harness=codex cause=linked-seat seat={} link={} target={}",
+            linked.display(),
+            linked.join("sessions").display(),
+            shared.join("sessions").display()
         )],
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&format!(
+            "confinement=on harness=codex seat={}",
+            plain.display()
+        )),
         "{lines:?}"
     );
 }

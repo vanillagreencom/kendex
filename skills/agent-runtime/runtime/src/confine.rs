@@ -1304,7 +1304,8 @@ pub struct Grants {
     pub seats: Vec<PathBuf>,
     /// Mounts from a host path to another path inside, in parent-first
     /// order after the writable and read-only binds: seat views and their
-    /// entries, and a file the lane reads in place of a host file.
+    /// entries, canonical targets of read-only links, and a file the lane
+    /// reads in place of a host file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub seat_mounts: Vec<SeatMount>,
     /// Paths inside a writable grant kept read-only, such as the settings
@@ -1360,12 +1361,8 @@ pub enum Cause {
     /// The host is not Linux: only bwrap's words are spelled, so a launch
     /// there runs as it did before any confinement.
     MacosProfileUnbuilt,
-    /// The Codex home holds a link its harness writes through that leads
-    /// outside the grants, as a seat whose state stores and session folders
-    /// link a shared folder does: binding each link's target alone cannot
-    /// hold SQLite, whose `-wal` and `-shm` beside the target another
-    /// session's last close unlinks and makes anew, so a lane's binds
-    /// would keep the old files. The launcher names it in [`Grants::unconfined`].
+    /// The launcher could not grant a Codex home link the access its
+    /// entry needs. The launcher names it in [`Grants::unconfined`].
     LinkedSeat,
 }
 
