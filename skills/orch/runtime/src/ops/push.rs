@@ -176,9 +176,20 @@ pub(crate) enum CheckpointRelease {
     Deleted,
     Absent,
     Kept { cause: String },
+    Unconfirmed { cause: String },
 }
 
 impl CheckpointRelease {
+    pub(crate) fn unsettled(&self) -> bool {
+        matches!(self, Self::Pending | Self::Unconfirmed { .. })
+    }
+
+    pub(crate) fn unconfirmed(cause: impl Into<String>) -> Self {
+        Self::Unconfirmed {
+            cause: cause.into(),
+        }
+    }
+
     pub(crate) fn kept(cause: impl Into<String>) -> Self {
         Self::Kept {
             cause: cause.into(),
@@ -278,6 +289,7 @@ impl CheckpointSend {
     pub(crate) fn release(
         &self,
         project: &Path,
+        worktree_cli: &Path,
         item: &str,
         delivery: &state::BoxDelivery,
     ) -> CheckpointRelease {
@@ -287,10 +299,10 @@ impl CheckpointSend {
         let out = host::run_tagged_in(
             "close",
             "worktree",
-            &project.join(settings::WORKTREE_CLI_DEFAULT),
-            "release-checkpoint",
+            worktree_cli,
+            "_orch-checkpoint-transport",
             &[
-                "release-checkpoint",
+                "_orch-checkpoint-transport",
                 item,
                 &delivery.repo,
                 &self.reference,
@@ -306,21 +318,27 @@ impl CheckpointSend {
         match out {
             Ok(out) if out.status.success() => match host::stdout_text(&out).trim() {
                 "checkpoint-deleted" => CheckpointRelease::Deleted,
+                "checkpoint-unconfirmed" => CheckpointRelease::unconfirmed("delete-reply-unread"),
                 "checkpoint-absent" => CheckpointRelease::Absent,
                 "checkpoint-kept symbolic-ref" => CheckpointRelease::kept("symbolic-ref"),
                 "checkpoint-kept tip-changed" => CheckpointRelease::kept("tip-changed"),
-                "checkpoint-kept origin-mismatch" => CheckpointRelease::kept("origin-mismatch"),
+                "checkpoint-unconfirmed origin-mismatch" => {
+                    CheckpointRelease::unconfirmed("origin-mismatch")
+                }
                 "checkpoint-kept destination-url-refused" => {
                     CheckpointRelease::kept("destination-url-refused")
                 }
-                "checkpoint-kept origin-unbound" => CheckpointRelease::kept("origin-unbound"),
-                "checkpoint-kept ref-unread" => CheckpointRelease::kept("ref-unread"),
+                "checkpoint-unconfirmed origin-unbound" => {
+                    CheckpointRelease::unconfirmed("origin-unbound")
+                }
+                "checkpoint-unconfirmed ref-unread" => CheckpointRelease::unconfirmed("ref-unread"),
                 "checkpoint-kept ref-rejected" => CheckpointRelease::kept("ref-rejected"),
-                "checkpoint-kept delete-refused" => CheckpointRelease::kept("delete-refused"),
-                _ => CheckpointRelease::kept("release-reply-unread"),
+                _ => CheckpointRelease::unconfirmed("release-reply-unread"),
             },
-            Ok(out) => CheckpointRelease::kept(format!("release-failed: {}", out.status)),
-            Err(error) => CheckpointRelease::kept(format!("release-failed: {}", error.key())),
+            Ok(out) => CheckpointRelease::unconfirmed(format!("release-failed: {}", out.status)),
+            Err(error) => {
+                CheckpointRelease::unconfirmed(format!("release-failed: {}", error.key()))
+            }
         }
     }
 }

@@ -317,8 +317,9 @@ checkpoint_url_is_public() {
 
 release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
   local repo="$2" ref="$3" tip="$4" url="$5" wt="$CALLER_ROOT"
-  local lower="" fetch_url="" slug="" rows="" reason="" prefix=""
-  lower="$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$1")" || return 1
+  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" prefix=""
+  local LC_ALL=C
+  lower="$(tr '[:upper:]' '[:lower:]' <<<"$1")" || return 1
   prefix="refs/heads/recovery/$lower-review-"
   [[ "$ref" == "$prefix"?* && "${ref#"$prefix"}" =~ ^[A-Za-z0-9._-]+$ &&
      "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
@@ -327,13 +328,19 @@ release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
   elif ! declare -F kendex_github_run_bounded >/dev/null || ! read_committed_unexport ||
        ! bind_origin_push "$wt" checkpoint 2>/dev/null ||
        ! fetch_url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)"; then
-    reason=origin-unbound
-  elif [[ "$fetch_url" != "$ORIGIN_PUSH_URL" || "$url" != "$ORIGIN_PUSH_URL" ]] ||
-       ! slug="$(git() { printf '%s\n' "$ORIGIN_PUSH_URL"; }; kendex_github_origin_slug "$wt" 2>/dev/null)" ||
-       [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$slug")" != "$repo" ]]; then
-    reason=origin-mismatch
+    printf '%s\n' 'checkpoint-unconfirmed origin-unbound'
+    return
+  elif [[ "$url" != "$ORIGIN_PUSH_URL" ]] || ! checkpoint_url_is_public "$fetch_url" ||
+       ! fetch_slug="$(git() { printf '%s\n' "$fetch_url"; }; kendex_github_origin_slug "$wt" 2>/dev/null)" ||
+       ! push_slug="$(git() { printf '%s\n' "$ORIGIN_PUSH_URL"; }; kendex_github_origin_slug "$wt" 2>/dev/null)" ||
+       ! fetch_slug="$(tr '[:upper:]' '[:lower:]' <<<"$fetch_slug")" ||
+       ! push_slug="$(tr '[:upper:]' '[:lower:]' <<<"$push_slug")" ||
+       [[ "$fetch_slug" != "$repo" || "$push_slug" != "$repo" ]]; then
+    printf '%s\n' 'checkpoint-unconfirmed origin-mismatch'
+    return
   elif ! rows="$(origin_push_refs "$wt" "$ref" 2>/dev/null)"; then
-    reason=ref-unread
+    printf '%s\n' 'checkpoint-unconfirmed ref-unread'
+    return
   elif [[ -z "$rows" ]]; then
     printf '%s\n' checkpoint-absent
     return
@@ -343,17 +350,19 @@ release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
     else
       reason=tip-changed
     fi
-  elif delete_origin_ref "$wt" "$ref" "$tip" bound; then
+  elif LC_ALL=C delete_origin_ref "$wt" "$ref" "$tip" bound; then
     # A lost or empty porcelain reply is not a confirmed deletion.
     if [[ "$DELETE_OUTPUT" == *$'-\t:'"$ref"$'\t[deleted]'* ]]; then
       printf '%s\n' checkpoint-deleted
       return
     fi
-    reason=ref-unread
+    printf '%s\n' checkpoint-unconfirmed
+    return
   elif push_ref_rejected "$DELETE_OUTPUT" "$ref"; then
     reason=ref-rejected
   else
-    reason=delete-refused
+    printf '%s\n' checkpoint-unconfirmed
+    return
   fi
   printf 'checkpoint-kept %s\n' "$reason"
 }
@@ -5707,7 +5716,8 @@ case "${1:-}" in
     release_item_branches "$2"
     ;;
 
-  release-checkpoint)
+  # Private transport used after orch verifies the merge and its recorded send.
+  _orch-checkpoint-transport)
     [[ $# -eq 6 ]] || exit 1
     validate_issue_id "$2" || exit 1
     release_review_checkpoint "$2" "$3" "$4" "$5" "$6"
