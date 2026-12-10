@@ -98,6 +98,18 @@ Before stamping any group's round, apply [Finding occurrences § Query and admis
 
 With `checkpoint: true`, an independent group takes its starting HEAD as `checkpoint_base`. When a fresh token replaces an unaccepted round and keeps its commits, read that round's entry with `orch-runtime state get --item [ISSUE_ID] /stages` before minting. Copy its `checkpoint_base` into the replacement, including when the replacement authorizes additions, clears a failed comparison, or cuts paths from the retained work. Stop and report an unread or missing baseline before minting a replacement that keeps those commits. Stalled-round recovery copies the baseline when it mints the replacement.
 
+### Validation-only replacement
+
+When the earlier fix round committed its work and exhausted its validation recovery, an overseer may authorize a fresh round to validate that existing commit. Record the authorization with the original fix round's token and the full commit SHA it approves. Use the original round's item set in its recorded order. Follow § Checkpoint baseline where a checkpoint is required.
+
+In step 4, add `--validation-only-from [ORIGINAL_FIX_ROUND_ID] [APPROVED_HEAD_SHA]` to the stamp command and omit `--adds`. The stamp reads the original round in this worktree under the same issue key and carries forward its base and protected additions. It requires the approved commit at clean HEAD and the original base as a strict ancestor.
+
+Stop the validation-only route if HEAD moves off the approved commit or the original base fails the strict ancestry requirement. Report the cause to the overseer. If the stamp refuses, stop before delegation and report the refusal. A new token needs its own authorization.
+
+If stalled-round recovery returns `redelegate`, stop before its stamp step and request a new ruling. When the overseer authorizes validating the same commit under the replacement token, stamp from the original fix token and approved SHA using this section's flag. Carry the validation-only instruction into the replacement brief.
+
+Tell the worker to proceed to validation with the existing fix, use the new stamp's `base_sha` as the comparison base and use the approved HEAD for the receipt. The worker skips the edit and commit steps, and reports the existing fix's item decisions.
+
 ### Steps
 
 1. **Determine the agent.** `dev_agent` wins. Otherwise read state, and fall back to the issue's `agent:*` label or the component paths:
@@ -191,9 +203,10 @@ With `checkpoint: true`, an independent group takes its starting HEAD as `checkp
    Validation admission: .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/validation-admission-[ISSUE_ID]-[DEV_ROUND_ID].json
    QA: [QA_AGENT]
    Finding occurrences: [UNCHANGED_QUERY_JSON]
+   [For an authorized validation-only replacement: "Validate the existing fix at [APPROVED_HEAD_SHA]. Skip edits and commit. Use the round stamp's base_sha for validation and report the existing fix's item decisions in the receipt."]
    [If the round may add files: "Adds: [REPO_RELATIVE_PATHS]"]
    [Where step 2 made more than one group: "Group: [N] of [GROUPS]"]
-   [Where N is below GROUPS: "Hand-over: this group may commit its work and write its receipt with --validate handed-over; the last group validates"]
+   [For an ordinary fix round where N is below GROUPS: "Hand-over: this group may commit its work and write its receipt with --validate handed-over; the last group validates"]
    [Where the round began with an exception: "Exception: [WORKTREE_PATH]/tmp/round-exception-[ISSUE_ID].json — pass it as --exception-file beside a FAILING run of an excused check"]
    [For each near_ceiling line read from workflow state: "Near-ceiling: [LINE]"]
    [Where dev-start.md § 2 step 9 holds a set: "Admitted paths: [SET]"]
@@ -296,6 +309,7 @@ Follow § Checkpoint baseline before a retry mints a replacement token.
 
 | `reason` | Action |
 |---|---|
+| `head_moved` in a validation-only replacement | Stop under [§ Validation-only replacement](#validation-only-replacement) and report the moved HEAD. |
 | `protected_paths_unreadable` | Report `hint` and leave the existing round open. Repeat Check A for that round after the policy is readable. |
 | `unapproved_additions` | Start a fresh round that names each deliberate path the reply's `files` lists in `Adds:`, or order the files cut |
 | `comparison_failed` | Mint a fresh round; the dev agent has nothing to repair |

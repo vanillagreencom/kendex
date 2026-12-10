@@ -180,6 +180,7 @@ The writer reports `validate-disagrees` when `--validate` differs from the named
 
 A `fix` receipt that names a run must bind it to its round record ([dev-round.md](dev-round.md)), or the writer refuses `run-off-round`:
 
+- For an authorized [validation-only replacement](../workflows/dev-fix.md#validation-only-replacement), the stamp carries the original fix round's `base_sha` and records the approved HEAD. A run comparing from that base uses the round-base proof rule below. The receipt names the approved HEAD, which must still be the worktree's HEAD at acceptance.
 - A `pass` or `no-verdict` run validated the receipt's committed tree. A `FAILING` run binds over the tree it ran, staged work included, and the receipt stores that tree as `validate_tree`.
 - The run's HEAD contains the record's `base_sha`; or the base's tree is the run's tree; or the run's start record names that base as its `validate-base`; or the run's HEAD contains the base's rewritten commit in the worktree-private `kendex-rebase-map` (ordered hops per [workflow-state.md](workflow-state.md), `rebase_map` rules). Where no map file stands, the rewritten commit is the first one the item record's `rebase_map` maps the base to, hop by hop, that the worktree's HEAD contains.
 - A run directory whose start record names no tree, and a foreground record, prove their recorded HEAD's tree only while that HEAD is the worktree's HEAD and `git status --porcelain --untracked-files=all` prints nothing.
@@ -187,7 +188,7 @@ A `fix` receipt that names a run must bind it to its round record ([dev-round.md
 - Where the receipt commit still contains `base_sha`, a passing range run can compare from an earlier commit. The comparison commit must be a strict ancestor of `base_sha` and an ancestor of the run's HEAD. The cited run must be admitted to this round, pass its declared range command, and be the run the round's receipt selector chooses. The comparison commit then qualifies in either of two ways:
   - The item holds complete proof of the comparison commit's tree from before the run's admission. A documentation-only delta recorded as `docs_only=true` qualifies when the validator still runs the declared command in `range` mode.
   - The comparison commit is the receipt commit's merge base with `refs/remotes/origin/<base>`, and every path that differs between `base_sha` and the receipt's tree also differs between that merge base and the tree. A path the round put back to the base branch's content falls outside the range, and the refusal names each such path as `uncovered=<path>`.
-- A range `pass` the rules above refuse can still bind after a rewrite where all of these hold.
+- In an ordinary fix round, a range `pass` the rules above refuse can still bind after a rewrite where all of these hold.
   - The receipt commit no longer contains the record's `base_sha`.
   - The proof reader answers the tree `complete` from one of the boundaries below and selects the named run first. Each selected row records its own declared range command passing with `docs_only=false`. A `pass-run` reuse supplies no proof on these routes.
   - The named run can compare from the exact mapped round base when the mapping preserves it as a separate commit and both the run's HEAD and the receipt commit contain it. The round's receipt selector must select the named run. This route works without a remote merge base.
@@ -229,10 +230,11 @@ The check answers `no-change` for a valid receipt. It answers `retry` with reaso
 
 ## Hand-over receipt
 
-In a grouped round, each group but the last commits its work and writes `--validate handed-over`. The next group takes the work and validates. The writer admits the receipt only where each of these holds:
+In grouped implementation and ordinary fix rounds, each group but the last commits its work and writes `--validate handed-over`. The next group takes the work and validates. The writer admits the receipt only where each of these holds:
 
 - The receipt is a `fix` receipt, a `--bundled` one, or one that names `--item`s; otherwise `handover-kind`.
 - The round's stage records a `group` that is not the last, as `begin-round` recorded it; otherwise `handover-final`, with the group or `group=unrecorded`.
+- A fix comes from an ordinary fix round. A validation-only replacement returns `handover-unmoved`.
 - The commit differs from its base and descends from it; otherwise `handover-unmoved`. A fix hand-over's base is the stamped round's `base_sha`. An implementation hand-over's base is the item's recorded `pre_delegate_sha`.
 - No evidence source is named.
 
