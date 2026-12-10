@@ -1474,6 +1474,7 @@ class Session:
                                                "cause": cause,
                                                **({"exclude_account": recorded["account"]} if cause == "walled" else {})}))
                 choice = None
+                effect_exit = ("--effect-exit",)
                 if policy_binding is not None:
                     # The walk reads the fleet again. Keep the predecessor's
                     # binding only once the request is ready to submit.
@@ -1481,9 +1482,22 @@ class Session:
                     record.update(intent="succeed", failure=None, reason="new-requested",
                                   policy_submission=dict(submission, binding=policy_binding))
                     self.write(record)
-                result, code, refusal, errors = self.runtime("controller", "transfer", *self.reach(socket),
-                                                             "--request", request, "--effect-exit", timeout=3600)
+                    # The transfer dispatcher tags post-admission refusals
+                    # with persisted_intent; --effect-exit's later settle
+                    # read can fail without that tag. Read the outcome below.
+                    effect_exit = ()
+                result, code, refusal, errors = self.reply("controller", "transfer", *self.reach(socket),
+                                                           "--request", request, *effect_exit, timeout=3600)
                 print(errors, end="", file=sys.stderr)
+                refusal_key = refusal.get("key")
+                fields = refusal.get("fields")
+                if (policy_binding is not None and code == 1 and refusal_key and fields is not None
+                        and "persisted_intent" not in dict(fields)):
+                    del record["policy_submission"]
+                    self.write(record)
+                    detail = refusal.get("text") or refusal_key
+                    raise Refusal("handover-failed", short("Controller transfer refused: " + detail),
+                                  "failed", cause=refusal_key)
                 # From here the transfer's own report decides: every read
                 # runs under the settle's bound, the call's deadline its
                 # backstop.
@@ -1505,7 +1519,7 @@ class Session:
                     print("jarvis-session: successor-unproved account=" + attempted
                           + " note=" + str(failure.get("note")), file=sys.stderr)
                     continue
-                note = ((((result or {}).get("settled") or {}).get("observation")) or {}).get("note") or refusal
+                note = ((((result or {}).get("settled") or {}).get("observation")) or {}).get("note") or refusal_key
                 raise Refusal("handover-failed", short("The successor on " + str(attempted) + " failed"
                                                        + (": " + note if note else "") + "." + kept), "failed")
         finally:

@@ -2088,11 +2088,19 @@ for _name, _reason in HERDR_SKIPS.items():
 
 
 class PolicyRecoveryContract(unittest.TestCase):
-    def test_policy_recovery_retries_preparation_but_reconciles_a_lost_transfer(self):
-        module = runpy.run_path(str(SCRIPT.parent / "lib/session.py"))
+    def test_policy_recovery_retries_only_with_runtime_evidence(self):
+        with patch.dict(os.environ, {"JARVIS_BASH": os.environ["JARVIS_TEST_BASH"]}):
+            module = runpy.run_path(str(SCRIPT.parent / "lib/session.py"))
         Session, Refusal = module["Session"], module["Refusal"]
-        for lost_reply in (False, True):
-            with self.subTest(lost_reply=lost_reply), tempfile.TemporaryDirectory() as directory:
+        rows = (
+            ("roomless", "handover-failed", ["handoff", "walk", "walk", "walk", "transfer"]),
+            ("admission-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
+            ("terminal-failure", "handover-failed",
+             ["handoff", "walk", "transfer", "reconcile", "walk", "walk", "transfer"]),
+            ("lost-reply", "launch-failed", ["handoff", "walk", "transfer", "reconcile", "reconcile"]),
+        )
+        for row, first_refusal, expected_effects in rows:
+            with self.subTest(row=row), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory).resolve()
                 handoff = root / "state/handoff.md"
                 handoff.parent.mkdir()
@@ -2104,12 +2112,17 @@ class PolicyRecoveryContract(unittest.TestCase):
                 status = {"recorded": controller, "live": True, "open_intents": [], "server_start": 3}
                 binding = module["controller_binding"](status)
                 successor = {"harness": "copilot", "account": str(root / "successor")}
-                room, ready = lost_reply, False
-                effects = []
+                fallback = dict(successor, account=str(root / "fallback"))
+                repaired = False
+                effects, submissions = [], []
 
-                def publish():
-                    status.update(recorded=dict(controller, **successor, generation=2, pane="%2",
+                def publish(selected):
+                    status.update(recorded=dict(controller, **selected, generation=2, pane="%2",
                                                 session_id="successor"), open_intents=[])
+
+                def refused(argv, key, fields, text=""):
+                    refusal = {"key": key, "fields": fields, "text": text}
+                    return subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "refusal": refusal}), "")
 
                 def run(argv, **_):
                     if argv[0] == "tmux":
@@ -2120,8 +2133,7 @@ class PolicyRecoveryContract(unittest.TestCase):
                     if command == ("controller", "status"):
                         result = status
                     elif command == ("deliver", "--no-paste"):
-                        refusal = {"key": "deliver-refused", "fields": [["state", "managed-policy-failed"]]}
-                        return subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "refusal": refusal}), "")
+                        return refused(argv, "deliver-refused", [["state", "managed-policy-failed"]])
                     elif command == ("controller", "handoff"):
                         effects.append("handoff")
                         body = Path(argv[argv.index("--body") + 1]).read_text()
@@ -2129,20 +2141,35 @@ class PolicyRecoveryContract(unittest.TestCase):
                         result = {"generation": 1}
                     elif command == ("controller", "successor"):
                         effects.append("walk")
-                        result = {"expected": {"generation": 1}, "successor": successor if room else None}
+                        selected = successor
+                        if row == "roomless" and not repaired:
+                            selected = None
+                        elif row == "terminal-failure" and status["recorded"].get("unproved"):
+                            selected = fallback if repaired else None
+                        result = {"expected": {"generation": 1}, "successor": selected}
                     elif command == ("controller", "transfer"):
                         effects.append("transfer")
                         request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
                         self.assertEqual(request["expected"]["generation"], 1)
-                        if lost_reply:
+                        submissions.append(request["successor"]["account"])
+                        if row == "admission-refused" and not repaired:
+                            return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"],
+                                                                      ["value", "0"]])
+                        if row in ("lost-reply", "terminal-failure") and not repaired:
                             status["open_intents"] = [{"id": "transfer", "op": "request-transfer",
                                                        "target": "controller"}]
-                            return subprocess.CompletedProcess(argv, 75, "", "")
-                        publish()
+                            if row == "lost-reply":
+                                return subprocess.CompletedProcess(argv, 75, "", "")
+                            return refused(argv, "job-unclaimed", [["persisted_intent", "transfer"]])
+                        publish(successor if row != "terminal-failure" else fallback)
                     elif command == ("controller", "reconcile"):
                         effects.append("reconcile")
-                        if ready:
-                            publish()
+                        if row == "terminal-failure":
+                            status.update(open_intents=[], recorded=dict(controller, unproved=[
+                                {"account": successor["account"], "note": "successor-not-ready",
+                                 "at": "2026-12-10T00:00:00Z"}]))
+                        elif repaired:
+                            publish(successor)
                     else:
                         self.fail(f"unexpected runtime command: {command}")
                     return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
@@ -2158,26 +2185,31 @@ class PolicyRecoveryContract(unittest.TestCase):
                 instance.write(instance.fresh(None, None))
                 with patch.dict(Session.succeed.__globals__, {"environment": lambda *args, **kwargs: {}}), \
                         patch.object(Session, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
-                    if lost_reply:
-                        with self.assertRaises(Refusal) as lost:
-                            instance.succeed(policy_failed=binding)
-                        self.assertEqual(lost.exception.reason, "launch-failed")
+                    with self.assertRaises(Refusal) as failed:
+                        instance.succeed(policy_failed=binding)
+                    self.assertEqual(failed.exception.reason, first_refusal)
+                    self.assertEqual(status["recorded"]["generation"], 1)
+                    if row == "admission-refused":
+                        self.assertEqual(failed.exception.cause, "setting-invalid")
+                    if row == "roomless":
+                        with self.assertRaises(Refusal) as refused_again:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(refused_again.exception.reason, first_refusal)
+                    if row == "lost-reply":
                         answer, code = session().succeed(policy_failed=binding)
                         self.assertEqual((answer["state"], code), ("handing-over", 0))
-                        ready = True
+                        repaired = True
                         with self.assertRaises(Refusal) as stale:
                             session().succeed(policy_failed=binding)
                         self.assertEqual(stale.exception.cause, "policy-controller-changed")
-                        self.assertEqual(effects, ["handoff", "walk", "transfer", "reconcile", "reconcile"])
                     else:
-                        for _ in range(2):
-                            with self.assertRaises(Refusal) as refused:
-                                session().succeed(policy_failed=binding)
-                            self.assertEqual(refused.exception.reason, "handover-failed")
-                        room = True
+                        repaired = True
                         answer, code = session().succeed(policy_failed=binding)
-                        self.assertEqual((answer["account"], code), (successor["account"], 0))
-                        self.assertEqual(effects, ["handoff", "walk", "walk", "walk", "transfer"])
+                        selected = fallback if row == "terminal-failure" else successor
+                        self.assertEqual((answer["account"], code), (selected["account"], 0))
+                    self.assertEqual(effects, expected_effects)
+                    if row == "terminal-failure":
+                        self.assertEqual(submissions, [successor["account"], fallback["account"]])
                     self.assertEqual(status["recorded"]["generation"], 2)
 
 
