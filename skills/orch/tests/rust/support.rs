@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
 
 use agent_runtime::clock::Clock;
+use agent_runtime::launch::shell_quote;
 use agent_runtime::process::Identity;
 use orch_runtime::error::Error;
 use orch_runtime::watch;
@@ -598,9 +599,8 @@ pub fn stub(name: &str) -> PathBuf {
     fixtures().join(name).join("claude")
 }
 
-/// The shell every private server's panes run, resolved once: bash from
-/// this process's PATH, else `/bin/sh`. Set explicitly on each server so no
-/// user tmux configuration or login shell reaches a row.
+/// The Bash executable selected for private servers, resolved once from
+/// this process's PATH, with `/bin/bash` as the fallback.
 pub fn pane_shell() -> &'static str {
     static SHELL: OnceLock<String> = OnceLock::new();
     SHELL.get_or_init(|| {
@@ -610,16 +610,22 @@ pub fn pane_shell() -> &'static str {
                     .map(|dir| dir.join("bash"))
                     .find(|p| p.is_file())
             })
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "/bin/sh".to_owned())
+            .map(|p| {
+                std::path::absolute(p)
+                    .expect("the absolute Bash path")
+                    .display()
+                    .to_string()
+            })
+            .unwrap_or_else(|| "/bin/bash".to_owned())
     })
 }
 
 /// A private tmux server on its own socket with one detached session, ended
 /// on drop so a panicking test still reaps it, and by its guard when this
 /// test process ends with no drop (a signal, `timeout`, an interrupted run).
-/// It reads no configuration file and names its pane shell, so the host's
-/// `~/.tmux.conf` and login shell reach no row.
+/// It reads only a configuration supplied by the fixture. Its first pane and
+/// panes opened with the server default run interactive Bash without startup
+/// files.
 pub struct Server {
     pub socket: PathBuf,
     pub session: String,
@@ -653,7 +659,16 @@ impl Server {
     /// A server reading `config` as its configuration file: the one way a
     /// row plants a hook on the server before any window opens.
     pub fn start_with_config(dir: &Path, session: &str, config: &Path) -> Server {
-        let socket = dir.join("tmux.sock");
+        Self::start_server(dir.join("tmux.sock"), session, config)
+    }
+
+    /// A server at a fixture's chosen socket path, such as a display socket.
+    pub fn start_on_socket(socket: PathBuf, session: &str) -> Server {
+        Self::start_server(socket, session, Path::new("/dev/null"))
+    }
+
+    fn start_server(socket: PathBuf, session: &str, config: &Path) -> Server {
+        let dir = socket.parent().expect("the fixture socket's directory");
         // Rows plant their tmux answers first on `PATH`, and the runtime asks
         // a known server through that server's own program only where it is
         // named `tmux`: this server runs a copy named otherwise, so every
@@ -680,9 +695,12 @@ impl Server {
         // test process's own.
         let mut command = Command::new(&copy);
         isolation_env(&mut command);
-        // The first window opens before `default-shell` is set below and
-        // would run the passwd login shell: name the pane shell here too.
-        command.env("SHELL", pane_shell());
+        let shell = pane_shell();
+        // Pass the command explicitly to the first pane, which opens before
+        // the defaults are set. Exec keeps the pane PID on interactive Bash,
+        // and argv[0] keeps tmux's foreground name stable for paths with spaces.
+        let default_command = format!("exec -a bash {} --noprofile --norc -i", shell_quote(shell));
+        command.env("SHELL", shell);
         let out = command
             .arg("-S")
             .arg(&socket)
@@ -700,14 +718,26 @@ impl Server {
                 "-c",
                 &dir.display().to_string(),
             ])
+            .args([
+                &default_command,
+                ";",
+                "set-option",
+                "-g",
+                "default-shell",
+                shell,
+                ";",
+                "set-option",
+                "-g",
+                "default-command",
+                &default_command,
+            ])
             .output()
             .expect("tmux");
-        assert!(out.status.success(), "new-session: {}", stderr(&out));
-        let shell = tmux(
-            &socket,
-            &["set-option", "-g", "default-shell", pane_shell()],
+        assert!(
+            out.status.success(),
+            "start the tmux fixture: {}",
+            stderr(&out)
         );
-        assert!(shell.status.success(), "default-shell: {}", stderr(&shell));
         let id = tmux(&socket, &["display-message", "-p", "#{pid} #{start_time}"]);
         let text = String::from_utf8_lossy(&id.stdout);
         let mut parts = text.split_whitespace();
@@ -789,25 +819,32 @@ impl Server {
     /// Open a window running `command` in `cwd`, as a window something other
     /// than the runtime opened. Returns the pane id.
     pub fn open_window(&self, name: &str, cwd: &Path, command: &str) -> String {
+        self.new_window(name, cwd, Some(command))
+    }
+
+    /// Open a window with the server's default shell command. Returns the pane id.
+    pub fn open_shell_window(&self, name: &str, cwd: &Path) -> String {
+        self.new_window(name, cwd, None)
+    }
+
+    fn new_window(&self, name: &str, cwd: &Path, command: Option<&str>) -> String {
         let target = format!("={}:", self.session);
         let cwd = cwd.display().to_string();
-        let out = tmux(
-            &self.socket,
-            &[
-                "new-window",
-                "-d",
-                "-P",
-                "-F",
-                "#{pane_id}",
-                "-t",
-                &target,
-                "-n",
-                name,
-                "-c",
-                &cwd,
-                command,
-            ],
-        );
+        let mut args = vec![
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "-t",
+            &target,
+            "-n",
+            name,
+            "-c",
+            &cwd,
+        ];
+        args.extend(command);
+        let out = tmux(&self.socket, &args);
         assert!(out.status.success(), "new-window: {}", stderr(&out));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
