@@ -744,6 +744,14 @@ impl Settings {
         }
     }
 
+    pub(crate) fn private_env_override(&self) -> Option<&str> {
+        self.restated
+            .iter()
+            .rev()
+            .filter(|(key, _)| key == shared::ENV_FILE_KEY)
+            .find_map(|(_, value)| value.to_str())
+    }
+
     /// The account settings an account reading judges by: the keys the
     /// load judged, and this machine's stated plan ends
     /// (`AGENT_RUNTIME_ACCOUNT_RETIRE`) read and judged from the settings
