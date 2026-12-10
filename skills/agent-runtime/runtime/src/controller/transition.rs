@@ -1379,16 +1379,33 @@ fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Re
         MixedReach::HerdrToHerdr { .. } => (None, None),
     };
     let open = journal::intents_matching(path, doc, |row| row.open() && row.id != intent.id)?;
-    // The departure goes first, so it stands for any older record of its
-    // server, and is read like every retained endpoint: a server that ended
-    // before the outcome, as a dead recovery admits, is not kept.
+    // A recorded departure goes first and supplies its process start when
+    // known. A dead recovery may lack that start, so keep the older evidence.
+    let recorded_departure = departing.filter(|endpoint| endpoints.contains(endpoint));
     let mut candidates: Vec<TmuxEndpoint> = Vec::new();
-    for endpoint in departing.into_iter().cloned().chain(endpoints) {
-        if !candidates.contains(&endpoint) {
+    for endpoint in recorded_departure.into_iter().cloned().chain(endpoints) {
+        if let Some(candidate) = candidates
+            .iter_mut()
+            .find(|candidate| **candidate == endpoint)
+        {
+            if candidate.process_start.is_none() {
+                candidate.process_start = endpoint.process_start;
+            }
+        } else {
             candidates.push(endpoint);
         }
     }
-    let kept = retained_lane_servers(candidates, &open, continuing);
+    let mut kept = retained_lane_servers(candidates, &open, continuing);
+    // An open intent can pin a recorded endpoint. A new departure that
+    // already ended has no server to retain.
+    if let Some(departure) = departing.filter(|_| recorded_departure.is_none())
+        && !matches!(
+            crate::effects::endpoint_server(departure),
+            crate::effects::Observed::Gone { .. }
+        )
+    {
+        kept.insert(0, departure.clone());
+    }
     // Compared as written: a departure carrying the process start that an
     // older record of the same server lacks is still written.
     let kept = value(path, &kept)?;
@@ -1826,6 +1843,36 @@ mod tests {
         fs::write(&path, ended.to_string()).unwrap();
         run(&path, &confirm).unwrap();
         assert_eq!(object(&path)["lane_tmux_servers"], json!([retained]));
+
+        // A lane launch can still owe an opening on the ended server, even
+        // if that server was never retained.
+        let mut pinned = ended;
+        pinned["intents"].as_array_mut().unwrap().push(json!({
+            "id": "launch-session:ken-2:1-1", "op": "launch-session", "target": "ken-2",
+            "created_at": "2026-12-05T09:00:00Z", "outcome": "not-started",
+            "phase": {"phase": "opening", "server": source.pid, "server_start": source.start,
+                "socket": source.socket, "since_ms": 0},
+        }));
+        fs::write(&path, pinned.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(
+            object(&path)["lane_tmux_servers"],
+            json!([retained]),
+            "an open launch does not add an ended server"
+        );
+
+        // If the open launch pins an already retained endpoint, the endpoint
+        // keeps its known process start for later pruning.
+        pinned["lane_tmux_servers"] = json!([retained, source]);
+        pinned["intents"][0]["obligations"]["standing"][0]["lane_tmux_servers"] =
+            json!([retained, source]);
+        fs::write(&path, pinned.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(
+            object(&path)["lane_tmux_servers"],
+            json!([source, retained]),
+            "an open launch pins the departed server with its known process start"
+        );
     }
 
     /// Transfer pruning releases a retained server whose pid another live
