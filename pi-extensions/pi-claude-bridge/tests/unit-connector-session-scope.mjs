@@ -1,48 +1,31 @@
+import "./lib/debug-env.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { after, test } from "node:test";
+import { test } from "node:test";
 import { createSession, getSessionPath, openSession } from "cc-session-io";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
-import { piContext } from "./lib/transcript.mjs";
-import { waitFor } from "./lib/wait-for.mjs";
-
-// The connector refusal kind is recorded in debug output at construction.
-const logDir = mkdtempSync(join(tmpdir(), "bridge-connector-debug-"));
-const logPath = join(logDir, "debug.log");
-const debugEnv = {
-	CLAUDE_BRIDGE_DEBUG: "1",
-	CLAUDE_BRIDGE_DEBUG_PATH: logPath,
-	CLAUDE_BRIDGE_DIAG_PATH: join(logDir, "diag.log"),
-};
-const previousDebugEnv = Object.fromEntries(Object.keys(debugEnv).map((key) => [key, process.env[key]]));
-after(() => rmSync(logDir, { recursive: true, force: true }));
-Object.assign(process.env, debugEnv);
-await import("../src/debug.ts");
-for (const [key, value] of Object.entries(previousDebugEnv)) {
-	if (value === undefined) delete process.env[key];
-	else process.env[key] = value;
-}
-
-const {
-	default: claudeBridge,
+import claudeBridge, {
 	__testSetSdkQueryFactory,
 	connectorServersSnapshot,
 	onPiHistoryReplaced,
 	primeConnectorServers,
 	setSessionConnectorScope,
 	streamClaudeAgentSdk,
-} = await import("../src/index.ts");
-const { connectorCachePath, readCachedConnectors, writeCachedConnectors } = await import("../src/connector-cache.ts");
-const { clearPackageConfigCache } = await import("../src/package-config.ts");
-const { __testQueryLaneCount, ctx, deleteQueryLane } = await import("../src/query-state.ts");
-const { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } = await import("../src/bridge-state.ts");
-const { deleteBillingIdentityLane } = await import("../src/billing-identity.ts");
-const { runInRequestLane } = await import("../src/request-lane.ts");
+} from "../src/index.ts";
+import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
+import { DEBUG_LOG_PATH } from "../src/debug.ts";
+import { clearPackageConfigCache } from "../src/package-config.ts";
+import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
+import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
+import { deleteBillingIdentityLane } from "../src/billing-identity.ts";
+import { runInRequestLane } from "../src/request-lane.ts";
+import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { piContext } from "./lib/transcript.mjs";
+import { waitFor } from "./lib/wait-for.mjs";
 
 const model = {
 	id: "claude-haiku-4-5", api: "claude-bridge", provider: "pi-claude",
@@ -221,10 +204,10 @@ test("required Calendar refuses an environment-only Claude login without connect
 	const id = "calendar-env-login";
 	assert.equal((await turn(id))?.type, "done");
 	setSessionConnectorScope(id, "required-google-calendar");
-	const logStart = readFileSync(logPath).length;
+	const logStart = readFileSync(DEBUG_LOG_PATH).length;
 	assertRequiredRefusal(await turn(id));
 	const refusalKinds = Array.from(
-		readFileSync(logPath).subarray(logStart).toString().matchAll(/\] required_connector_unavailable: (\w+)$/gm),
+		readFileSync(DEBUG_LOG_PATH).subarray(logStart).toString().matchAll(/\] required_connector_unavailable: (\w+)$/gm),
 		([, kind]) => kind,
 	);
 	assert.deepEqual(refusalKinds, ["credentials"]);
