@@ -147,7 +147,7 @@ refuse() { # KEY FIELD=VALUE...
 # release it after the last duplicate closes, including a callback's children.
 # Return 2 for contention and 3 when we cannot establish ownership.
 claim_update_lease() {
-  local result=0
+  local result=0 reply
   if command -v flock >/dev/null 2>&1; then
     flock -n -E 2 9 2>/dev/null || result=$?
     case "$result" in
@@ -157,29 +157,39 @@ claim_update_lease() {
   fi
   # macOS has native flock(2) but no system flock command. Require native
   # flock in Perl as its fcntl emulation would release the lease on exit.
-  perl -MConfig -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
-    exit 3 unless ($Config{d_flock} || "") eq "define";
-    flock(STDIN, LOCK_EX | LOCK_NB) or exit(($! == EAGAIN || $! == EWOULDBLOCK) ? 2 : 3);
+  # Perl startup can exit with a status that also looks like contention.
+  reply="$(perl -MConfig -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
+    exit 1 unless ($Config{d_flock} || "") eq "define";
+    unless (flock(STDIN, LOCK_EX | LOCK_NB)) {
+      exit 1 unless $! == EAGAIN || $! == EWOULDBLOCK;
+      print "busy\n";
+      exit;
+    }
     my @held = stat(STDIN);
     my @named = lstat($ARGV[0]);
-    exit(@held && @named && $held[0] == $named[0] && $held[1] == $named[1] ? 0 : 3);
-  ' -- "$1" <&9 2>/dev/null
+    exit 1 unless @held && @named && $held[0] == $named[0] && $held[1] == $named[1];
+    print "locked\n";
+  ' -- "$1" <&9 2>/dev/null)" || return 3
+  case "$reply" in
+    locked) return 0 ;;
+    busy) return 2 ;;
+    *) return 3 ;;
+  esac
 }
 
 # Only claim decisions touch this short guard. Cargo and publication hold
 # the keyed owner record instead, so a contender can inspect a live build.
 with_claim_update() (
-  local guard="$1" error attempts=0 status=0 lease=3 recovered=0
+  local guard="$1" error attempts=0 status=0 lease=0 recovered=0
   shift
   until error="$(mkdir -- "$guard" 2>&1)"; do
     [ -w "${guard%/*}" ] && [ -x "${guard%/*}" ] ||
       refuse cache-unwritable "path=$guard cause=$error"
-    lease=3
+    lease=0
     if [ ! -L "$guard" ] && [ -f "$guard/.flock" ] && { exec 9<"$guard"; } 2>/dev/null; then
       # Check again after opening. An older setup or a new holder may have
       # created an unmarked directory in place of the one we observed.
       if [ -f "$guard/.flock" ]; then
-        lease=0
         claim_update_lease "$guard" || lease=$?
         if [ "$lease" -eq 0 ] && [ -f "$guard/.flock" ]; then
           recovered=1
@@ -192,7 +202,9 @@ with_claim_update() (
     if [ "$attempts" -ge 30 ]; then
       [ -d "$guard" ] || refuse cache-unwritable "path=$guard cause=$error"
       [ "$lease" -ne 2 ] || refuse claim-update-timeout "path=$guard"
-      refuse claim-update-timeout "path=$guard" holder=unknown \
+      local holder=(holder=unknown)
+      [ "$lease" -ne 3 ] || holder+=(cause=lease-unavailable)
+      refuse claim-update-timeout "path=$guard" "${holder[@]}" \
         'fix=stop all setup processes using this cache, then remove the guard directory and retry'
     fi
     sleep 0.1
@@ -209,10 +221,10 @@ with_claim_update() (
     # Without a lease provider the mkdir guard still excludes contenders.
     : >"$guard/.flock" || refuse cache-unwritable "path=$guard operation=mark-lease"
   fi
-  # Bash 3.2 suppresses a nested EXIT trap when claim release already runs
-  # inside EXIT. Catch callback refusals and remove the guard explicitly.
-  ( "$@" ) || status=$?
+  # The callback can outlive this updater. Keep the guard named until the
+  # callback returns, even when only mkdir protects the update.
   trap - EXIT
+  ( "$@" ) || status=$?
   remove_guard || { [ "$status" -ne 0 ] || status=1; }
   exit "$status"
 )

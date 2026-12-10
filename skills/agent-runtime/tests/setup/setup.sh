@@ -208,7 +208,8 @@ key_of() { # OUT — the key the success line names
 }
 
 claim_update_recovery() {
-  local cache="$TMP_ROOT/cache-update" hold="$TMP_ROOT/update-hold" key guard pid updater
+  local signal="$1" killed_status="$2" mode="${3:-}"
+  local cache="$TMP_ROOT/cache-update-$signal" hold="$TMP_ROOT/update-hold-$signal" key guard pid updater
   local before status=0 retry_status=0 expected
   key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
   guard="$cache/build/agent-runtime/$key.lock.update"
@@ -225,18 +226,18 @@ claim_update_recovery() {
     fail 'claim update: the launched setup reaches the claim callback' "$TMP_ROOT/holder.err"
     return
   fi
-  kill -KILL "$updater"
+  kill -s "$signal" "$updater"
   wait "$pid" || status=$?
-  assert_eq "$status" 137 'claim update: the update holder was killed inside the callback'
-  if [ "${1:-}" != dead-only ]; then
+  assert_eq "$status" "$killed_status" "claim update ($signal): the update holder was stopped inside the callback"
+  if [ "$mode" != dead-only ]; then
     run "$cache" "$SETUP"
     assert_eq "$RC|$ERR|$(calls)" "1|agent-runtime-setup: claim-update-timeout path=$guard|$before" \
-      'claim update: a surviving callback keeps the guard held after the updater dies'
+      "claim update ($signal): a surviving callback keeps the guard held after the updater dies"
   fi
   # The shim exits without writing a claim. There is no cleanup from the
   # killed updater. Two contenders must share one successful build.
   rm -- "$hold"
-  [ -d "$guard" ] || fail 'claim update: the killed holder left its guard'
+  [ -d "$guard" ] || fail "claim update ($signal): the stopped holder left its guard"
   AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/update-retry.out" 2>"$TMP_ROOT/update-retry.err" &
   pid=$!
   run "$cache" "$SETUP"
@@ -244,22 +245,58 @@ claim_update_recovery() {
   expected="agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key"
   assert_eq "$RC|$retry_status|$OUT|$(cat "$TMP_ROOT/update-retry.out")|$(calls)" \
     "0|0|$expected|$expected|$((before + 1))" \
-    'claim update: the next setups recover the dead holder and build once' "$TMP_ROOT/err"
-  if [ "${1:-}" = dead-only ]; then return; fi
-  if [ -d "$guard" ]; then fail 'claim update: the finished build releases its guard'; return; fi
+    "claim update ($signal): the next setups recover the dead holder and build once" "$TMP_ROOT/err"
+  if [ -d "$guard" ]; then fail "claim update ($signal): the finished build releases its guard"; fi
+}
 
-  cache="$TMP_ROOT/cache-update-legacy"
+claim_update_unknown_holder() {
+  local state="$1" cache="$TMP_ROOT/cache-update-$1" key guard before
+  local diagnostic=holder=unknown
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
   guard="$cache/build/agent-runtime/$key.lock.update"
   mkdir -p -- "$guard"
-  run "$cache" "$SETUP"
-  assert_eq "$RC" 1 'claim update: an unmarked legacy guard refuses the build'
-  assert_contains "$ERR" "claim-update-timeout path=$guard holder=unknown fix=" \
-    'claim update: the refusal identifies the unverified guard and recovery step'
-  [ -d "$guard" ] || fail 'claim update: the legacy guard is left for manual recovery'
+  before="$(calls)"
+  if [ "$state" = perl-startup ]; then
+    # Hide flock even on hosts that install it. Apply PERL5OPT only to the
+    # lease interpreter, since macOS can use Perl to compute the SHA digest.
+    local without_flock="$TMP_ROOT/no-flock-bin" real_perl tool found
+    real_perl="$(command -v perl)"
+    mkdir -- "$without_flock"
+    for tool in awk bash cargo cat cut date find mkdir sha256sum shasum sleep sort wc; do
+      if found="$(command -v "$tool")"; then ln -s "$found" "$without_flock/$tool"; fi
+    done
+    cat >"$without_flock/perl" <<'SHIM'
+#!/bin/sh
+PERL5OPT=-MKendex::Fixture::MissingModule exec "$SETUP_TEST_PERL" "$@"
+SHIM
+    chmod 755 "$without_flock/perl"
+    : >"$guard/.flock"
+    SETUP_TEST_PERL="$real_perl" PATH="$without_flock" run "$cache" "$SETUP"
+    diagnostic="$diagnostic cause=lease-unavailable"
+    [ -f "$guard/.flock" ] || fail 'claim update (perl-startup): the lease marker remains'
+  else
+    run "$cache" "$SETUP"
+  fi
+  assert_eq "$RC|$(calls)" "1|$before" "claim update ($state): an unverified guard refuses the build"
+  assert_contains "$ERR" "claim-update-timeout path=$guard $diagnostic fix=" \
+    "claim update ($state): the refusal identifies the unverified guard and recovery step"
+  [ -d "$guard" ] || fail "claim update ($state): the guard is left for manual recovery"
+}
+
+claim_update_cases() {
+  claim_update_recovery KILL 137
+  claim_update_recovery TERM 143
+  claim_update_unknown_holder legacy
+  claim_update_unknown_holder perl-startup
 }
 
 if [ "${1:-}" = claim-update ]; then
-  claim_update_recovery "${2:-}"
+  case "${2:-}" in
+    dead-only) claim_update_recovery KILL 137 dead-only ;;
+    term) claim_update_recovery TERM 143 ;;
+    perl-startup) claim_update_unknown_holder perl-startup ;;
+    *) claim_update_cases ;;
+  esac
   exit "$((FAIL != 0))"
 fi
 
@@ -660,7 +697,7 @@ if [ "${1:-}" = wrapper-timeout ]; then
   exit "$((FAIL != 0))"
 fi
 
-claim_update_recovery
+claim_update_cases
 concurrent_placement
 
 # --- --offline reaches cargo ----------------------------------------------
