@@ -255,33 +255,86 @@ fn open_lines(
 /// The baseline row kind each account's reading is kept under.
 const ACCOUNT_ROW: &str = "account";
 const ACCOUNT_RESET_ROW: &str = "account-reset";
+const RESET_FORMAT: &str = "per-account";
 
-pub(super) fn account_reset_at(baseline: &Baseline) -> Option<u64> {
-    baseline.get(ACCOUNT_RESET_ROW, "fleet")?.parse().ok()
+fn has_account_deadlines(baseline: &Baseline) -> bool {
+    baseline.get(ACCOUNT_RESET_ROW, "fleet") == Some(RESET_FORMAT)
 }
 
-fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick) -> Option<Change> {
-    let recorded = account_reset_at(tick.baseline);
-    // An incomplete roster cannot cancel a known future reset.
-    let incomplete = listing.is_none_or(|listing| listing.provider_failure.is_some());
-    let next = listing
+fn account_deadlines(baseline: &Baseline) -> impl Iterator<Item = (&str, u64)> {
+    let migrated = has_account_deadlines(baseline);
+    baseline.rows.iter().filter_map(move |row| {
+        let at = if migrated {
+            (row.kind == ACCOUNT_RESET_ROW && row.identity != "fleet")
+                .then(|| row.value.parse().ok())
+                .flatten()
+        } else if row.kind == ACCOUNT_ROW {
+            // Old comparison rows include past resets and are kept for
+            // accounts no longer in the roster.
+            clock::epoch_secs(row.value.split('|').nth(2)?)
+        } else {
+            None
+        }?;
+        Some((row.identity.as_str(), at))
+    })
+}
+
+pub(super) fn account_reset_at(baseline: &Baseline, wall: u64) -> Option<u64> {
+    let migrated = has_account_deadlines(baseline);
+    account_deadlines(baseline)
+        .map(|(_, at)| at)
+        .filter(|&at| migrated || at > wall)
+        .min()
+}
+
+fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick, changes: &mut Vec<Change>) {
+    let rows: BTreeMap<_, _> = listing
         .into_iter()
         .flat_map(|listing| &listing.rows)
-        .filter_map(|row| clock::epoch_secs(row.binding_resets_at.as_deref()?))
-        .chain(recorded.filter(|_| incomplete))
-        .filter(|&reset| reset > tick.wall)
-        .min();
-    match next {
-        Some(reset) if Some(reset) != recorded => Some(Change::Set {
-            kind: ACCOUNT_RESET_ROW.to_owned(),
-            identity: "fleet".to_owned(),
-            value: reset.to_string(),
-        }),
-        None if tick.baseline.get(ACCOUNT_RESET_ROW, "fleet").is_some() => Some(Change::Clear {
-            kind: ACCOUNT_RESET_ROW.to_owned(),
-            identity: "fleet".to_owned(),
-        }),
-        _ => None,
+        .map(|row| (row.key(), row))
+        .collect();
+    let incomplete = listing.is_none_or(|listing| listing.provider_failure.is_some());
+    let migrated = has_account_deadlines(tick.baseline);
+    let mut prior: BTreeMap<_, _> = account_deadlines(tick.baseline).collect();
+    let set = |identity: String, value: String| Change::Set {
+        kind: ACCOUNT_RESET_ROW.to_owned(),
+        identity,
+        value,
+    };
+    if !migrated {
+        changes.push(set("fleet".to_owned(), RESET_FORMAT.to_owned()));
+    }
+    for (key, row) in rows {
+        let was = prior.remove(key.as_str());
+        let next = clock::epoch_secs(row.binding_resets_at.as_deref().unwrap_or_default())
+            // A failed local usage read can return a row without figures.
+            .or_else(|| {
+                was.filter(|_| {
+                    row.verdict == "unmeasured"
+                        && !matches!(row.status.as_str(), "expired" | "retired")
+                })
+            })
+            .filter(|&reset| reset > tick.wall);
+        match next {
+            Some(at) if !migrated || Some(at) != was => changes.push(set(key, at.to_string())),
+            None if migrated && was.is_some() => changes.push(Change::Clear {
+                kind: ACCOUNT_RESET_ROW.to_owned(),
+                identity: key,
+            }),
+            _ => {}
+        }
+    }
+    for (key, at) in prior {
+        if incomplete && at > tick.wall {
+            if !migrated {
+                changes.push(set(key.to_owned(), at.to_string()));
+            }
+        } else if migrated {
+            changes.push(Change::Clear {
+                kind: ACCOUNT_RESET_ROW.to_owned(),
+                identity: key.to_owned(),
+            });
+        }
     }
 }
 
@@ -791,10 +844,19 @@ fn produce(
     // `ORCH_LANE_HOST` names, else this machine), read once through the
     // accounts judge. Account events precede the rest of the output and
     // the owed verdicts of records on that same host reuse the listing.
+    let regular = matches!(pass, Pass::Heartbeat { .. });
     let (mut events, mut changes, mut failed) = match &roster {
         Ok(listing) => {
             let (events, changes) = check_accounts(listing, tick);
-            (events, changes, None)
+            let failed = if regular {
+                None
+            } else {
+                listing
+                    .provider_failure
+                    .as_ref()
+                    .map(|cause| format!("account-roster partial cause={cause}"))
+            };
+            (events, changes, failed)
         }
         Err(cause) => (
             Vec::new(),
@@ -805,7 +867,7 @@ fn produce(
             )),
         ),
     };
-    changes.extend(schedule_account_reset(roster.as_ref().ok(), tick));
+    schedule_account_reset(roster.as_ref().ok(), tick, &mut changes);
     // The ended lanes, ahead of the heartbeat line as the account events
     // are. Each cause is said beside any other failure of the pass: a host
     // whose list did not read keeps its lanes' notice stops.
@@ -824,7 +886,6 @@ fn produce(
             .is_some_and(|(first, last)| rank(&first.id) != rank(&last.id))
     });
     let mut fleet = read_fleet(&ctx.path, compare_owed);
-    let regular = matches!(pass, Pass::Heartbeat { .. });
     if let Pass::Heartbeat { recovery } = pass {
         let items = ended::Items {
             open: open_items.as_ref(),
@@ -912,6 +973,8 @@ fn produce(
         {
             body(line.clone());
         }
+    } else {
+        events.push(Event::AccountReset { at: tick.wall });
     }
     let mut body = |line: String| events.push(Event::Body { line });
     let mut listings: BTreeMap<String, Option<Roster>> = BTreeMap::new();
@@ -970,7 +1033,11 @@ fn produce(
             let repo = ctx.repos.first().map(String::as_str);
             let queued: Vec<_> = lane::queued_launch_candidates(fleet, repo).collect();
             if queued.is_empty() && !compare_owed {
-                queue_file_waits(tick, &fleet.launch_queue, &[], &mut changes)
+                if regular {
+                    queue_file_waits(tick, &fleet.launch_queue, &[], &mut changes)
+                } else {
+                    Vec::new()
+                }
             } else {
                 match lane::ordinary_occupancy(&ctx.path, fleet, &env, &host) {
                     Ok(occupied) => {
@@ -1167,7 +1234,11 @@ fn produce(
                             ranked_queue
                                 .push((rank(item), queued_line(item, verdict, compare, winner)));
                         }
-                        queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes)
+                        if regular {
+                            queue_file_waits(tick, &fleet.launch_queue, &checks, &mut changes)
+                        } else {
+                            Vec::new()
+                        }
                     }
                     Err(error) => {
                         fail(format!("launch-queue-unread cause={} {error}", error.key()));
@@ -1270,11 +1341,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn account_reset_compares_the_roster_and_checks_waiting_launches() {
+    fn account_reset_preserves_future_deadlines_across_unread_roster_rows() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let path = record::fleet_path(&dir);
-        let doc = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []});
+        let doc = json!({"issue_id": "oversee", "launch_queue": [], "lanes": []});
         record::create_document(&path, doc.as_object().unwrap()).unwrap();
         let settings = settings::load(
             &Roots {
@@ -1319,68 +1390,120 @@ mod tests {
             .unwrap()
         };
         let initial = 1_800_000_000;
-        let cadence = ctx.interval.as_secs() * u64::from(ctx.max_loops);
-        let last_heartbeat = 2 * cadence;
-        let first_reset = initial + last_heartbeat + 10;
-        let second_reset = initial + last_heartbeat + 20;
+        let first_reset = initial + 10;
+        let second_reset = initial + 20;
+        let third_reset = initial + 30;
+        let fourth_reset = initial + 40;
         let first = clock::iso_utc(first_reset);
         let second = clock::iso_utc(second_reset);
+        let third = clock::iso_utc(third_reset);
+        let fourth = clock::iso_utc(fourth_reset);
         let clock = SystemClock;
         let now = clock.now();
         let mut baseline = Baseline::default();
-        let listing = |verdict, reset| {
+        // A pre-upgrade baseline has comparison rows only.
+        let old_rows = [
+            account("a", "walled", Some(&first)),
+            account("b", "walled", Some(&second)),
+            account("c", "walled", Some(&third)),
+            account("d", "walled", Some(&fourth)),
+        ];
+        for row in &old_rows {
+            baseline.apply(Change::Set {
+                kind: ACCOUNT_ROW.to_owned(),
+                identity: row.key(),
+                value: format!("ok|walled|{}|-", row.binding_resets_at.as_deref().unwrap()),
+            });
+        }
+        assert_eq!(account_reset_at(&baseline, initial), Some(first_reset));
+        assert_eq!(account_reset_at(&baseline, first_reset), Some(second_reset));
+        // A stale wait is cleared only on the next regular heartbeat.
+        let wait = Change::Set {
+            kind: QUEUE_WAIT_ROW.to_owned(),
+            identity: "KEN-Q".to_owned(),
+            value: format!("{initial} src/main.rs"),
+        };
+        let listing = |rows, provider_failure: Option<&str>| {
             Ok(Roster {
-                rows: vec![
-                    account("b", "walled", Some(&second)),
-                    account("malformed", "walled", Some("unreadable")),
-                    account("a", verdict, reset),
-                ],
-                provider_failure: None,
+                rows,
+                provider_failure: provider_failure.map(str::to_owned),
                 notes: Vec::new(),
             })
         };
         let passes = [
-            (0, listing("walled", Some(&first)), Some(first_reset), None),
             (
-                cadence,
+                initial,
                 Err("fixture read failure".into()),
-                Some(first_reset),
+                [
+                    Some(first_reset),
+                    Some(second_reset),
+                    Some(third_reset),
+                    Some(fourth_reset),
+                ],
+                true,
                 None,
             ),
             (
-                last_heartbeat,
-                Ok(Roster {
-                    rows: vec![account("b", "walled", Some(&second))],
-                    provider_failure: Some("fixture provider read failure".into()),
-                    notes: Vec::new(),
-                }),
-                Some(first_reset),
-                None,
-            ),
-            (
-                last_heartbeat + 10,
-                listing("room", None),
-                Some(second_reset),
+                first_reset,
+                listing(
+                    vec![account("a", "room", None)],
+                    Some("fixture provider read failure"),
+                ),
+                [
+                    None,
+                    Some(second_reset),
+                    Some(third_reset),
+                    Some(fourth_reset),
+                ],
+                true,
                 Some("headroom,reset"),
             ),
-            (last_heartbeat + 20, listing("room", None), None, None),
+            (
+                first_reset + 1,
+                listing(
+                    vec![
+                        account("b", "unmeasured", None),
+                        account("c", "walled", None),
+                        account("malformed", "walled", Some("unreadable")),
+                    ],
+                    None,
+                ),
+                [None, Some(second_reset), None, None],
+                false,
+                None,
+            ),
+            (
+                second_reset,
+                listing(vec![account("b", "walled", Some(&second))], None),
+                [None; 4],
+                false,
+                None,
+            ),
+            (
+                second_reset + 1,
+                listing(vec![account("b", "walled", Some(&second))], None),
+                [None; 4],
+                false,
+                None,
+            ),
         ];
-        for (elapsed, listing, next, change) in passes {
-            let wall = initial + elapsed;
+        for (wall, listing, deadlines, failed, change) in passes {
+            if wall == first_reset {
+                baseline.apply(wait.clone());
+            }
             let tick = Tick {
                 duty: Duty::Heartbeat,
-                now: now + Duration::from_secs(elapsed),
+                now: now + Duration::from_secs(wall - initial),
                 wall,
                 baseline: &baseline,
                 clock: &clock,
             };
-            let regular = elapsed <= last_heartbeat;
+            let regular = wall != first_reset && wall != second_reset;
             let pass = if regular {
                 Pass::Heartbeat { recovery: None }
             } else {
                 Pass::AccountReset
             };
-            let unread = listing.is_err();
             let produced = produce(
                 &ctx,
                 &tick,
@@ -1391,7 +1514,7 @@ mod tests {
                 },
                 listing,
             );
-            assert_eq!(produced.failed.is_some(), unread);
+            assert_eq!(produced.failed.is_some(), failed);
             if change.is_some() {
                 assert!(matches!(
                     produced.events.first(),
@@ -1409,21 +1532,26 @@ mod tests {
                     .collect::<Vec<_>>(),
                 change.into_iter().collect::<Vec<_>>()
             );
-            assert!(produced.events.iter().any(|event| matches!(
-                event,
-                Event::Body { line } if line == "launch-queue KEN-Q verdict=queue-repo-unresolved"
-            )));
-            assert_eq!(
-                produced
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, Event::Heartbeat { .. })),
-                regular
-            );
             for change in produced.changes {
                 baseline.apply(change);
             }
-            assert_eq!(account_reset_at(&baseline), next);
+            if wall == first_reset {
+                assert!(baseline.get(QUEUE_WAIT_ROW, "KEN-Q").is_some());
+            }
+            for (row, deadline) in old_rows.iter().zip(deadlines) {
+                assert_eq!(
+                    baseline
+                        .get(ACCOUNT_RESET_ROW, &row.key())
+                        .and_then(|value| value.parse().ok()),
+                    deadline,
+                    "wall={wall} account={}",
+                    row.alias,
+                );
+            }
+            assert_eq!(
+                account_reset_at(&baseline, wall),
+                deadlines.into_iter().flatten().min()
+            );
         }
     }
 }

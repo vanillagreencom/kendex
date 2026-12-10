@@ -669,6 +669,28 @@ struct Thread<'r, 'a> {
     follow: Option<&'r Follow<'r>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WatchStep {
+    Duty(Duty),
+    AccountReset,
+}
+
+impl WatchStep {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Duty(duty) => duty.word(),
+            Self::AccountReset => events::ACCOUNT_RESET_STEP,
+        }
+    }
+
+    fn failed(self, count: u64) -> Event {
+        match self {
+            Self::Duty(step) => Event::WatchStepFailed { step, count },
+            Self::AccountReset => Event::AccountResetFailed { count },
+        }
+    }
+}
+
 impl Thread<'_, '_> {
     /// Record how this thread's loop ended and stop the other.
     fn ended(&self, ended: Result<()>, failure: &Mutex<Option<Error>>) {
@@ -695,10 +717,10 @@ impl Thread<'_, '_> {
         bodies: &mut [(Duty, Body<'body>)],
         mut account_reset: Option<&mut Body<'body>>,
     ) -> Result<()> {
-        let mut reset_at = account_reset
-            .as_ref()
-            .and_then(|_| heartbeat::account_reset_at(&lock(self.store).baseline));
-        let mut failures: BTreeMap<(Duty, bool), u64> = BTreeMap::new();
+        let mut reset_at = account_reset.as_ref().and_then(|_| {
+            heartbeat::account_reset_at(&lock(self.store).baseline, epoch(self.clock))
+        });
+        let mut failures = BTreeMap::<WatchStep, u64>::new();
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(());
@@ -728,9 +750,13 @@ impl Thread<'_, '_> {
                 && !due.contains(&Duty::Heartbeat);
             let passes = due
                 .into_iter()
-                .map(|duty| (duty, false))
-                .chain(reset_due.then_some((Duty::Heartbeat, true)));
-            for (duty, reset_only) in passes {
+                .map(WatchStep::Duty)
+                .chain(reset_due.then_some(WatchStep::AccountReset));
+            for step in passes {
+                let (duty, reset_only) = match step {
+                    WatchStep::Duty(duty) => (duty, false),
+                    WatchStep::AccountReset => (Duty::Heartbeat, true),
+                };
                 let body = if reset_only {
                     account_reset
                         .as_deref_mut()
@@ -773,10 +799,10 @@ impl Thread<'_, '_> {
                 match produced.failed.take() {
                     None if produced.unjudged => {}
                     None => {
-                        failures.remove(&(duty, reset_only));
+                        failures.remove(&step);
                     }
                     Some(cause) => {
-                        let count = failures.entry((duty, reset_only)).or_insert(0);
+                        let count = failures.entry(step).or_insert(0);
                         *count += 1;
                         // The cause is said once, here, for the launcher's
                         // record of this run's stderr; the line carries the
@@ -785,13 +811,10 @@ impl Thread<'_, '_> {
                         let _ = writeln!(
                             std::io::stderr(),
                             "watch-step-failed step={} count={count}\n{cause}",
-                            duty.word()
+                            step.word()
                         );
                         if *count == 1 || count.is_multiple_of(u64::from(self.mark_repeat)) {
-                            produced.events.push(Event::WatchStepFailed {
-                                step: duty,
-                                count: *count,
-                            });
+                            produced.events.push(step.failed(*count));
                         }
                     }
                 }
@@ -806,7 +829,7 @@ impl Thread<'_, '_> {
                 commit(self.store, produced, stamp)?;
                 if duty == Duty::Heartbeat && account_reset.is_some() {
                     reset_at = if stamped {
-                        heartbeat::account_reset_at(&lock(self.store).baseline)
+                        heartbeat::account_reset_at(&lock(self.store).baseline, ended_wall)
                     } else {
                         None
                     };
@@ -936,13 +959,19 @@ pub fn status(paths: &Paths) -> Result<Status> {
 mod tests {
     use super::*;
     use crate::settings::{self, Flags as SettingsFlags};
-    use agent_runtime::clock::SystemClock;
-    use agent_runtime::process;
+    use agent_runtime::clock::{SystemClock, iso_utc};
+    use agent_runtime::journal::Env;
+    use agent_runtime::record::Locking;
     use agent_runtime::settings::Roots;
+    use agent_runtime::{process, record};
+    use serde_json::json;
+
+    const RESET_WALL: u64 = 1_027;
 
     struct ResetClock {
         start: Instant,
         elapsed: Mutex<Duration>,
+        account_rows: std::path::PathBuf,
     }
 
     impl Clock for ResetClock {
@@ -954,9 +983,21 @@ mod tests {
             UNIX_EPOCH + Duration::from_secs(1_000) + *lock(&self.elapsed)
         }
 
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "the fixture changes its provider's account reading as the fake clock reaches the reset"
+        )]
         fn sleep(&self, wait: Duration) {
             let mut elapsed = lock(&self.elapsed);
+            let before = 1_000 + elapsed.as_secs();
             *elapsed += wait;
+            if before < RESET_WALL && 1_000 + elapsed.as_secs() >= RESET_WALL {
+                std::fs::write(
+                    &self.account_rows,
+                    "account=/accounts/worker\tharness=codex\tweekly-pct=10\tobserved-age=0\n",
+                )
+                .unwrap();
+            }
             assert!(
                 *elapsed <= Duration::from_secs(41),
                 "watch did not reach its second heartbeat"
@@ -969,16 +1010,103 @@ mod tests {
         clippy::disallowed_methods,
         reason = "the fixture starts an isolated watch with its own process identity and drives its clock"
     )]
-    fn account_reset_runs_between_heartbeats_without_moving_other_duties() {
+    fn registered_account_reset_reads_the_roster_and_queue_before_the_next_heartbeat() {
+        // The launch admission reads git. Run it with the fixture's
+        // checkout binding even when a git hook starts this test.
+        const CHILD: &str = "ORCH_TEST_REGISTERED_ACCOUNT_RESET";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    concat!(
+                        module_path!(),
+                        "::registered_account_reset_reads_the_roster_and_queue_before_the_next_heartbeat"
+                    )
+                    .strip_prefix("orch_runtime::")
+                    .unwrap(),
+                ])
+                .env(CHILD, "1");
+            for key in [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+            ] {
+                child.env_remove(key);
+            }
+            let output = child.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let paths = Paths::of(&root.join("fleet.json")).unwrap();
+        let fleet = record::fleet_path(&root);
+        record::create_document(
+            &fleet,
+            json!({"issue_id": "oversee", "launch_queue": ["KEN-1"], "lanes": [
+                {"item": "KEN-1", "repo": "owner/repo", "tracker": "linear", "status": "stopped"}
+            ]})
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        let paths = Paths::of(&fleet).unwrap();
+        let provider = root.join("provider");
+        let account_rows = root.join("accounts");
+        std::fs::write(
+            &account_rows,
+            format!(
+                "account=/accounts/worker\tharness=codex\tweekly-pct=100\tweekly-resets={}\tobserved-age=0\n",
+                iso_utc(RESET_WALL)
+            ),
+        )
+        .unwrap();
+        // The provider's real lane-host.md account wire is read by the
+        // watch and cached until its reset passes.
+        crate::write_executable(
+            &provider,
+            r#"#!/bin/sh
+case "$1" in
+  capabilities) printf 'kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=verb\tpool=plan\tland=lane\tpane=local\n';;
+  accounts) exec cat "${0%/*}/accounts";;
+  *) exit 1;;
+esac
+"#,
+        );
+        let tracker = root.join("tracker");
+        crate::write_executable(
+            &tracker,
+            r#"#!/bin/sh
+[ "$1 $2 $3" = 'issues get KEN-1' ] || exit 1
+printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"completed","description":"","labels":[],"children":[],"in_pr_bundle":false,"owner_ask":false}'
+"#,
+        );
+        let environment = [
+            ("HOME", root.join("home")),
+            ("XDG_CONFIG_HOME", root.join("config")),
+            ("XDG_DATA_HOME", root.join("data")),
+            ("XDG_STATE_HOME", root.join("state")),
+            ("XDG_CACHE_HOME", root.join("cache")),
+            (
+                "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
+                root.join("account-state"),
+            ),
+            ("ORCH_LANE_HOST", provider),
+            ("OVERSEE_WATCH_TRACKER", tracker),
+        ]
+        .map(|(key, path)| (key.into(), path.into_os_string()));
         let settings = settings::load(
             &Roots {
                 project: root.clone(),
                 common: root.clone(),
             },
-            &[],
+            &environment,
             &SettingsFlags {
                 state_dir: Some(root),
                 private_env: false,
@@ -988,12 +1116,11 @@ mod tests {
         let clock = ResetClock {
             start: SystemClock.now(),
             elapsed: Mutex::new(Duration::ZERO),
+            account_rows,
         };
         let Reading::Live(identity) = process::identity(std::process::id()) else {
             panic!("test process identity is unreadable");
         };
-        let heartbeat_times = Mutex::new(Vec::new());
-        let reset_times = Mutex::new(Vec::new());
         let tracker_times = Mutex::new(Vec::new());
         let mut runner = Runner::new(
             paths.clone(),
@@ -1018,41 +1145,57 @@ mod tests {
             Duty::Tracker,
             Box::new(|tick| {
                 lock(&tracker_times).push(tick.wall);
+                if tick.wall == 1_030 {
+                    let lines: Vec<_> = events::read_since(&paths.log, 1)
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| row.line)
+                        .collect();
+                    let reset = lines
+                        .iter()
+                        .position(|line| line == &format!("EVENT account-reset at={}", iso_utc(RESET_WALL)))
+                        .unwrap_or_else(|| panic!("missing early reset pass: {lines:?}"));
+                    assert!(lines[..reset].iter().any(|line| {
+                        line.starts_with("EVENT account ") && line.contains("change=headroom,reset")
+                    }), "{lines:?}");
+                    assert!(lines[reset + 1..].iter().any(|line| {
+                        line == "launch-queue KEN-1 verdict=item-ineligible cause=selection-terminal"
+                    }), "{lines:?}");
+                    assert_eq!(tick.baseline.passes.get(&Duty::Heartbeat), Some(&1_020));
+                }
+                if tick.wall == 1_040 {
+                    claim::request_stop(&paths, &identity).unwrap();
+                }
                 Ok(Produced::default())
             }),
         );
-        runner.register(
-            Duty::Heartbeat,
-            Box::new(|tick| {
-                let mut times = lock(&heartbeat_times);
-                times.push(tick.wall);
-                let mut produced = Produced::default();
-                if times.len() == 1 {
-                    produced.changes.push(Change::Set {
-                        kind: "account-reset".into(),
-                        identity: "fleet".into(),
-                        value: "1027".into(),
-                    });
-                } else {
-                    claim::request_stop(&paths, &identity).unwrap();
-                }
-                Ok(produced)
-            }),
+        heartbeat::register(
+            &mut runner,
+            &fleet,
+            &settings,
+            Duration::from_secs(10),
+            2,
+            None,
+            Vec::new(),
+            tracker::Shared::default(),
+            verifying::Lines::default(),
+            &Env {
+                now_secs: 1_000,
+                now_nanos: 1_000_000_000_000,
+                nonce: 1,
+                owner: None,
+            },
+            Locking::FLOCK,
+            None,
         );
-        runner.register_account_reset(Box::new(|tick| {
-            lock(&reset_times).push(tick.wall);
-            assert_eq!(tick.baseline.passes.get(&Duty::Heartbeat), Some(&1_020));
-            Ok(Produced {
-                changes: vec![Change::Clear {
-                    kind: "account-reset".into(),
-                    identity: "fleet".into(),
-                }],
-                ..Produced::default()
-            })
-        }));
         runner.run().unwrap();
-        assert_eq!(*lock(&reset_times), vec![1_027]);
-        assert_eq!(*lock(&heartbeat_times), vec![1_020, 1_040]);
+        assert_eq!(
+            Baseline::load(&paths.baseline)
+                .unwrap()
+                .passes
+                .get(&Duty::Heartbeat),
+            Some(&1_040)
+        );
         assert_eq!(
             *lock(&tracker_times),
             vec![1_000, 1_010, 1_020, 1_030, 1_040]

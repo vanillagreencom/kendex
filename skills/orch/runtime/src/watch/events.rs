@@ -56,6 +56,8 @@ impl OverseerCase {
     }
 }
 
+pub(super) const ACCOUNT_RESET_STEP: &str = "account-reset";
+
 /// One line of the log. Every field is one word: an item key, a lane name,
 /// a count, a stamp; the grammar has no quoting, and a follower parses each
 /// variant's shape. A line whose tail is free-form carries the tail as one
@@ -68,6 +70,10 @@ pub enum Event {
         loops: u32,
         interval: Duration,
         since: Option<String>,
+    },
+    /// Heads the launch verdicts from a read at a scheduled account reset.
+    AccountReset {
+        at: u64,
     },
     /// A claim taken over, naming the identity it read;
     /// `start` is `None` on a record that carries no start, rendered `none`.
@@ -95,6 +101,9 @@ pub enum Event {
     /// (`watch::Thread`).
     WatchStepFailed {
         step: Duty,
+        count: u64,
+    },
+    AccountResetFailed {
         count: u64,
     },
     /// The reconcile duty could not complete or mark an
@@ -529,6 +538,10 @@ fn resumed(resume: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+fn step_failed(step: &str, count: u64) -> String {
+    format!("EVENT watch-step-failed step={step} count={count}")
+}
+
 impl Event {
     /// The line without its newline.
     pub fn render(&self) -> String {
@@ -542,6 +555,12 @@ impl Event {
                 with_unit(interval.as_secs()),
                 since.as_deref().unwrap_or("none")
             ),
+            Event::AccountReset { at } => {
+                format!(
+                    "EVENT account-reset at={}",
+                    agent_runtime::clock::iso_utc(*at)
+                )
+            }
             Event::WatchTakenOver { pid, start, reason } => {
                 format!(
                     "EVENT watch-taken-over pid={pid} start={} reason={}",
@@ -557,9 +576,8 @@ impl Event {
                 checkout,
                 cause,
             } => format!("EVENT watch-stale program={program} checkout={checkout} cause={cause}"),
-            Event::WatchStepFailed { step, count } => {
-                format!("EVENT watch-step-failed step={} count={count}", step.word())
-            }
+            Event::WatchStepFailed { step, count } => step_failed(step.word(), *count),
+            Event::AccountResetFailed { count } => step_failed(ACCOUNT_RESET_STEP, *count),
             Event::ReconcileRefused { intent, refusal } => {
                 format!("EVENT reconcile-refused intent={intent} refusal={refusal}")
             }
