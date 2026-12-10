@@ -1,7 +1,7 @@
 //! A process group a launch makes in place and records in a file, for a
 //! program that runs in no pane this crate owns, such as a hosted lane on its
 //! host: `lead` makes the group, records its leader's identity and becomes
-//! the program; `reading` and `stop` act on the recorded group alone.
+//! the program. Later reads and stops use that leader identity.
 //!
 //! The group is made, never taken from whatever started the caller: an SSH
 //! server may run a command in a group it shares with every other session's
@@ -411,26 +411,42 @@ fn with_member(mut value: Value, member: Option<bool>) -> Value {
     value
 }
 
-/// Stop the recorded group alone, every member by its own identity: TERM,
-/// `grace`, then KILL. No record is a group already gone.
+/// Stop the recorded group by member identity. A predecessor's stop job
+/// can be its descendant in a separate group.
 pub fn stop(path: &Path, grace: Duration) -> Result<Value> {
-    Ok(json!({"stop": stopped(path, grace)?}))
+    Ok(json!({"stop": stopped(path, grace, StopScope::Group)?}))
 }
 
-/// Stop the worker whose [`worker_file`] is `path` as [`stop`] does, then
-/// remove its record by that stop's own verdict ([`retire`]).
+/// Stop the recorded worker's group members and their descendants by
+/// identity: TERM, `grace`, then KILL. A descendant orphaned outside the
+/// group before the first read has no discoverable link to it. The caller
+/// owns the record.
+pub fn stop_worker_file(path: &Path, grace: Duration) -> Result<Value> {
+    Ok(json!({"stop": stopped(path, grace, StopScope::WorkerTree)?}))
+}
+
+/// Stop the worker whose [`worker_file`] is `path` as [`stop_worker_file`]
+/// does, then remove its record by that stop's own verdict ([`retire`]).
 pub fn stop_worker(path: &Path, grace: Duration) -> Result<Value> {
-    retire(path, stopped(path, grace)?)
+    retire(path, stopped(path, grace, StopScope::WorkerTree)?)
+}
+
+enum StopScope {
+    Group,
+    WorkerTree,
 }
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "the session command's exact stop of the one group its record names"
+    reason = "stop the group or worker tree named by the command's own record"
 )]
-fn stopped(path: &Path, grace: Duration) -> Result<Stop> {
-    match read(path)? {
-        Some(leader) => process::stop_group(&leader, grace),
-        None => Ok(Stop::AlreadyGone),
+fn stopped(path: &Path, grace: Duration, scope: StopScope) -> Result<Stop> {
+    let Some(leader) = read(path)? else {
+        return Ok(Stop::AlreadyGone);
+    };
+    match scope {
+        StopScope::Group => process::stop_group(&leader, grace),
+        StopScope::WorkerTree => process::stop_worker_tree(&leader, grace),
     }
 }
 

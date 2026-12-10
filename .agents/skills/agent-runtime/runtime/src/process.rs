@@ -62,6 +62,12 @@ pub struct Row {
     pub name: String,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TableEntry {
+    row: Row,
+    id: Identity,
+}
+
 /// `USER_HZ`, 100 on every Linux architecture (`include/asm-generic/
 /// param.h`): the unit of the `ticks:` start the identity reader records and
 /// of the CPU times `/proc/<pid>/stat` reports.
@@ -705,6 +711,14 @@ pub fn still_runs(id: &Identity) -> Reading<Identity> {
 /// that cannot be read or parsed makes the whole table unreadable, since a
 /// decision over an incomplete table could select the wrong process.
 pub fn table() -> std::result::Result<Vec<Row>, Unreadable> {
+    process_table().map(plain_rows)
+}
+
+fn plain_rows(entries: Vec<TableEntry>) -> Vec<Row> {
+    entries.into_iter().map(|entry| entry.row).collect()
+}
+
+fn process_table() -> std::result::Result<Vec<TableEntry>, Unreadable> {
     #[cfg(target_os = "linux")]
     {
         table_of(proc_readings()?)
@@ -714,7 +728,8 @@ pub fn table() -> std::result::Result<Vec<Row>, Unreadable> {
         let output = ps(
             "ps-table",
             &[
-                "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "comm=",
+                "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat=", "-o", "lstart=",
+                "-o", "comm=",
             ],
         )
         .map_err(|_| Unreadable {
@@ -742,17 +757,30 @@ pub fn table() -> std::result::Result<Vec<Row>, Unreadable> {
             if stat.starts_with('Z') {
                 continue;
             }
+            // In the C locale, lstart is weekday, month, day, time and year.
+            let start: Vec<_> = parts.by_ref().take(5).collect();
+            if start.len() != 5 {
+                return Err(Unreadable {
+                    cause: "ps-unparsed",
+                });
+            }
             let name = parts.collect::<Vec<_>>().join(" ");
             let name = Path::new(&name)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(&name)
                 .to_owned();
-            rows.push(Row {
-                pid,
-                ppid,
-                pgrp,
-                name,
+            rows.push(TableEntry {
+                row: Row {
+                    pid,
+                    ppid,
+                    pgrp,
+                    name,
+                },
+                id: Identity {
+                    pid,
+                    start: format!("lstart:{}", start.join(" ")),
+                },
             });
         }
         if rows.is_empty() {
@@ -765,15 +793,23 @@ pub fn table() -> std::result::Result<Vec<Row>, Unreadable> {
 /// The table from each listed pid's stat reading: an exited process is left
 /// out, an unreadable one fails the whole table.
 #[cfg(target_os = "linux")]
-fn table_of(readings: Vec<(u32, Reading<Stat>)>) -> std::result::Result<Vec<Row>, Unreadable> {
+fn table_of(
+    readings: Vec<(u32, Reading<Stat>)>,
+) -> std::result::Result<Vec<TableEntry>, Unreadable> {
     let mut rows = Vec::new();
     for (pid, reading) in readings {
         match reading {
-            Reading::Live(stat) => rows.push(Row {
-                pid,
-                ppid: stat.ppid,
-                pgrp: stat.pgrp,
-                name: stat.name,
+            Reading::Live(stat) => rows.push(TableEntry {
+                row: Row {
+                    pid,
+                    ppid: stat.ppid,
+                    pgrp: stat.pgrp,
+                    name: stat.name,
+                },
+                id: Identity {
+                    pid,
+                    start: stat.start,
+                },
             }),
             Reading::Gone => {}
             Reading::Unreadable { cause } => return Err(Unreadable { cause }),
@@ -1135,27 +1171,41 @@ fn ps_command_lines(text: &str, apple: bool) -> Vec<(u32, PsCommandLine)> {
 /// The pids at or below `root` whose name `matches`, nearest first, from one
 /// table read. `root` itself is included when it matches.
 pub fn below(rows: &[Row], root: u32, matches: &dyn Fn(&str) -> bool) -> Vec<(u32, u32)> {
-    let parents: HashMap<u32, u32> = rows.iter().map(|r| (r.pid, r.ppid)).collect();
+    below_from(rows, |row| row, |pid, _| pid == root, matches)
+        .into_iter()
+        .map(|(hops, row)| (hops, row.pid))
+        .collect()
+}
+
+fn below_from<'a, T>(
+    rows: &'a [T],
+    row_of: impl Fn(&T) -> &Row,
+    is_root: impl Fn(u32, Option<&Row>) -> bool,
+    matches: &dyn Fn(&str) -> bool,
+) -> Vec<(u32, &'a T)> {
+    let parents: HashMap<u32, &Row> = rows.iter().map(&row_of).map(|row| (row.pid, row)).collect();
     let mut found = Vec::new();
-    for row in rows {
+    for entry in rows {
+        let row = row_of(entry);
         if !matches(&row.name) {
             continue;
         }
         let mut hops = 0u32;
         let mut q = Some(row.pid);
         while let Some(pid) = q {
-            if pid == root {
-                found.push((hops, row.pid));
+            let ancestor = parents.get(&pid).copied();
+            if is_root(pid, ancestor) {
+                found.push((hops, entry));
                 break;
             }
             if hops > rows.len() as u32 {
                 break;
             }
-            q = parents.get(&pid).copied().filter(|p| *p != 0);
+            q = ancestor.map(|row| row.ppid).filter(|p| *p != 0);
             hops += 1;
         }
     }
-    found.sort();
+    found.sort_by_key(|(hops, entry)| (*hops, row_of(entry).pid));
     found
 }
 
@@ -1399,46 +1449,88 @@ pub fn group_members(leader: &Identity) -> Reading<Vec<Row>> {
 /// the group stands, so a reader that judges a process by its ancestors
 /// reads them from the same table.
 pub(crate) fn group_table(leader: &Identity) -> Reading<Vec<Row>> {
-    let leader_runs = match still_runs(leader) {
-        Reading::Live(_) => true,
-        Reading::Gone => false,
+    group_snapshot(leader).map(plain_rows)
+}
+
+fn group_snapshot(leader: &Identity) -> Reading<Vec<TableEntry>> {
+    let live_leader = match identity(leader.pid) {
+        Reading::Live(current) if current == *leader => Some(current),
+        // A shell writer can record an lstart on Linux. Validate the
+        // record in its own form, then bind the table to the native start.
+        Reading::Live(current) => match still_runs(leader) {
+            Reading::Live(_) => Some(current),
+            Reading::Gone => None,
+            Reading::Unreadable { cause } => return Reading::Unreadable { cause },
+        },
+        Reading::Gone => None,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
     };
-    let rows = match table() {
+    let entries = match process_table() {
         Ok(rows) => rows,
         Err(Unreadable { cause }) => return Reading::Unreadable { cause },
     };
-    if !leader_runs && rows.iter().any(|row| row.pid == leader.pid) {
+    if entries
+        .iter()
+        .any(|entry| entry.id.pid == leader.pid && Some(&entry.id) != live_leader.as_ref())
+    {
         return Reading::Gone;
     }
-    if leader_runs || rows.iter().any(|row| row.pgrp == leader.pid) {
-        Reading::Live(rows)
+    if live_leader.is_some() || entries.iter().any(|entry| entry.row.pgrp == leader.pid) {
+        Reading::Live(entries)
     } else {
         Reading::Gone
     }
 }
 
-/// End every member of the group `leader` leads ([`group_members`]), each by
-/// its own identity: TERM, the grace, then KILL, as [`group_stop`] judges
-/// the group's reads.
+/// End the recorded group's members by identity. A job's stopper can run
+/// below the job in its own group, so parent links do not select targets.
 pub fn stop_group(leader: &Identity, grace: Duration) -> Result<Stop> {
-    group_stop(leader.pid, grace, || group_members(leader), stop_rows)
+    stop_group_with(leader, grace, |entries| {
+        entries
+            .into_iter()
+            .filter(|entry| entry.row.pgrp == leader.pid)
+            .map(|entry| entry.id)
+            .collect()
+    })
 }
 
-/// The stop of the group `read` reads, through `more`, the stop of the
-/// members one read names. `AlreadyGone` where the first read finds the
-/// group gone. `Unreadable` with `signalled: false` where that read or a
-/// member's identity cannot be read, and with `signalled: true` where a
-/// confirming read fails after a signal. The members' verdict stands for the
-/// group only as [`confirmed`] judges it.
+/// End the recorded group's members and their descendants by the identities
+/// in the same table, even if they create another group or session. A
+/// process already orphaned outside the group at the first read has no
+/// remaining parent link to it and cannot be collected.
+pub(crate) fn stop_worker_tree(leader: &Identity, grace: Duration) -> Result<Stop> {
+    stop_group_with(leader, grace, |entries| {
+        below_from(
+            &entries,
+            |entry| &entry.row,
+            |_, row| row.is_some_and(|row| row.pgrp == leader.pid),
+            &|_| true,
+        )
+        .into_iter()
+        .map(|(_, entry)| entry.id.clone())
+        .collect()
+    })
+}
+
+fn stop_group_with(
+    leader: &Identity,
+    grace: Duration,
+    targets: impl Fn(Vec<TableEntry>) -> Vec<Identity>,
+) -> Result<Stop> {
+    let read = || group_snapshot(leader).map(&targets);
+    group_stop(leader.pid, grace, read, stop_identities)
+}
+
+/// A confirming read follows the stop of the first batch of identities.
+/// Keep each batch through reparenting until its stop confirms every exit.
 fn group_stop(
     leader: u32,
     grace: Duration,
-    mut read: impl FnMut() -> Reading<Vec<Row>>,
-    mut more: impl FnMut(&[Row], Duration) -> Result<Stop>,
+    mut read: impl FnMut() -> Reading<Vec<Identity>>,
+    mut more: impl FnMut(&[Identity], Duration) -> Result<Stop>,
 ) -> Result<Stop> {
     let stop = match read() {
-        Reading::Live(rows) => more(&rows, grace)?,
+        Reading::Live(targets) => more(&targets, grace)?,
         Reading::Gone => return Ok(Stop::AlreadyGone),
         Reading::Unreadable { cause } => return Ok(unreadable(leader, cause, false)),
     };
@@ -1457,8 +1549,8 @@ fn confirmed(
     stop: Stop,
     leader: u32,
     grace: Duration,
-    mut read: impl FnMut() -> Reading<Vec<Row>>,
-    mut more: impl FnMut(&[Row], Duration) -> Result<Stop>,
+    mut read: impl FnMut() -> Reading<Vec<Identity>>,
+    mut more: impl FnMut(&[Identity], Duration) -> Result<Stop>,
 ) -> Result<Stop> {
     let (mut signaled, mut sent) = match stop {
         Stop::Stopped { signaled } => (signaled, true),
@@ -1467,10 +1559,10 @@ fn confirmed(
     };
     let mut deadline = None;
     loop {
-        let rows = match read() {
+        let targets = match read() {
             Reading::Gone if sent => return Ok(Stop::Stopped { signaled }),
             Reading::Gone => return Ok(Stop::AlreadyGone),
-            Reading::Live(rows) => rows,
+            Reading::Live(targets) => targets,
             Reading::Unreadable { cause } => return Ok(unreadable(leader, cause, sent)),
         };
         let now = Instant::now();
@@ -1478,10 +1570,10 @@ fn confirmed(
         if now >= deadline {
             // A live group with no member row is one whose leader still runs.
             return Ok(Stop::Timeout {
-                pid: rows.first().map_or(leader, |row| row.pid),
+                pid: targets.first().map_or(leader, |id| id.pid),
             });
         }
-        match more(&rows, deadline - now)? {
+        match more(&targets, deadline - now)? {
             Stop::Stopped { signaled: more } => {
                 signaled += more;
                 sent = true;
@@ -1503,21 +1595,6 @@ fn confirmed(
             stop @ (Stop::Timeout { .. } | Stop::IdentityStale) => return Ok(stop),
         }
     }
-}
-
-/// End the processes `rows` names, each by the identity it holds now, as
-/// [`stop_identities`] does; one whose identity cannot be read ends the stop
-/// as `Unreadable`, nothing signalled.
-fn stop_rows(rows: &[Row], grace: Duration) -> Result<Stop> {
-    let mut members = Vec::new();
-    for row in rows {
-        match identity(row.pid) {
-            Reading::Live(id) => members.push(id),
-            Reading::Gone => {}
-            Reading::Unreadable { cause } => return Ok(unreadable(row.pid, cause, false)),
-        }
-    }
-    stop_identities(&members, grace)
 }
 
 #[cfg(test)]
@@ -1608,12 +1685,22 @@ mod tests {
     fn a_group_stop_ends_what_each_read_finds_and_stands_once_the_group_reads_gone() {
         struct Case {
             grace: Duration,
-            reads: Vec<Reading<Vec<Row>>>,
+            reads: Vec<Reading<Vec<Identity>>>,
             more: Vec<Stop>,
             expected: Stop,
         }
-        let group = || Reading::Live(rows(&[(41, 1, "sh"), (52, 41, "sleep")]));
-        let member = || Reading::Live(rows(&[(53, 41, "sleep")]));
+        let identities = |pids: &[u32]| {
+            Reading::Live(
+                pids.iter()
+                    .map(|&pid| Identity {
+                        pid,
+                        start: "ticks:1".to_owned(),
+                    })
+                    .collect(),
+            )
+        };
+        let group = || identities(&[41, 52]);
+        let member = || identities(&[53]);
         let unread = || Reading::Unreadable { cause: "ps-failed" };
         let unreadable = |pid, signalled| Stop::Unreadable {
             pid,
@@ -1736,10 +1823,10 @@ mod tests {
             let mut more = more.into_iter();
             let mut first = true;
             let read = || reads.next().expect("the group is read past the case");
-            let stop_more = |rows: &[Row], left: Duration| {
+            let stop_more = |targets: &[Identity], left: Duration| {
                 assert!(
                     if first { left == grace } else { left <= grace },
-                    "{rows:?} {left:?}"
+                    "{targets:?} {left:?}"
                 );
                 first = false;
                 Ok(more.next().expect("the group is stopped past the case"))
@@ -1879,7 +1966,13 @@ mod tests {
     fn a_table_leaves_out_an_exited_entry_and_is_unreadable_with_an_unread_one() {
         let live = |pid: u32| (pid, stat_reading(Ok(stat_line("claude", "S"))));
         let table = table_of(vec![live(1), (2, Reading::Gone), live(3)]).expect("readable");
-        assert_eq!(table.iter().map(|r| r.pid).collect::<Vec<_>>(), vec![1, 3]);
+        assert_eq!(
+            table
+                .iter()
+                .map(|entry| (entry.id.pid, entry.id.start.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "ticks:9912345"), (3, "ticks:9912345")]
+        );
         assert_eq!(
             table_of(vec![
                 live(1),

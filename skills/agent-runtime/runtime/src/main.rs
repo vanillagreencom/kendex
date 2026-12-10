@@ -1460,12 +1460,12 @@ enum ProcessOp {
         #[arg(long)]
         member: Option<u32>,
     },
-    /// Stop the recorded group, every member by its own identity: TERM, the
-    /// grace, then KILL; no record is a group already gone. With `--worker`,
-    /// the record is removed once the stop reads the group stopped or
-    /// already gone; a group still live after the grace refuses `group-live`
-    /// and one the stop could not read refuses `stop-unreadable`, each
-    /// keeping the record. A `--file` record is never removed.
+    /// Stop the recorded worker's group members and their descendants by identity.
+    /// Send TERM, wait for the grace period, then send KILL to survivors.
+    /// A missing record returns `already-gone`.
+    /// With `--worker`, remove the record after `stopped` or `already-gone`.
+    /// Keep it on `group-live` or `stop-unreadable`.
+    /// The caller owns a `--file` record.
     Stop {
         #[command(flatten)]
         record: GroupRecord,
@@ -3799,7 +3799,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 if named {
                     agent_runtime::group::stop_worker(&path, grace)
                 } else {
-                    agent_runtime::group::stop(&path, grace)
+                    agent_runtime::group::stop_worker_file(&path, grace)
                 }
             }
         },
