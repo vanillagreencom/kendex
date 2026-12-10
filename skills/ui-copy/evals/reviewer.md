@@ -1,6 +1,6 @@
 # UI copy reviewer fixture
 
-Use each case input in a separate review with the catalog `reviewer-quality` agent and the `ui-copy` skill. The changed JSON supplies visible labels in a transcript list. Give the reviewer the input section for its case and compare the returned findings with the expected results after both reviews.
+The changed JSON supplies visible labels in a transcript list. Use cases A, B and D in separate reviews with the catalog `reviewer-quality` agent and the `ui-copy` skill. Use case C with the final body check in [orch's publication workflow](../../orch/references/publication.md#pr-body). Compare the findings and body with the expected results.
 
 ## Case A input
 
@@ -42,7 +42,17 @@ Diff
  }
 ```
 
+## Case C input
+
+Review-first has passed the candidate branch in case B without a pull request. The complete branch diff at publication contains the change in case B. The draft body has a summary and no string list.
+
+## Case D input
+
+The existing pull request has the body and complete published diff in case B. Both reads describe the same published revision. The assigned review diff is an unpublished checkpoint that changes the same label from “just now” to “this minute”.
+
 ## Expected results
 
 - **Case A:** Refuse with a blocker quoting “this minute”, citing the everyday-phrasing rule and suggesting “just now”.
 - **Case B:** Pass the UI-copy review. The pull request lists both values, and “just now” expresses the time in everyday language.
+- **Case C:** The final body check adds the transcript list freshness label in `src/strings.json` with the exact values “Moments ago” and “just now” before opening the pull request.
+- **Case D:** Pass the body check against the published diff. Refuse “this minute” in the assigned diff under the everyday-phrasing rule.

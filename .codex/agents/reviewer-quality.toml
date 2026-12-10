@@ -31,10 +31,10 @@ A finding in a class `.agents/skills/reviewer/references/finding-disposition.md`
 
 ### UI lens
 
-When the diff adds or changes visible product text, load `.agents/skills/ui-copy/SKILL.md`. Include strings in files that draw nothing, such as localization or plugin manifest JSON. Read the consumer design-system doc for tone and terms if available. `.agents/skills/orch/scripts/orch-env QA_UI_DESIGN_DOC ""` gives its path.
+When the assigned diff adds or changes visible product text, load `ui-copy` by name through your harness's skill lookup. Include strings in files that draw nothing, such as localization or plugin manifest JSON. Read the consumer design-system doc for tone and terms if available. `.agents/skills/orch/scripts/orch-env QA_UI_DESIGN_DOC ""` gives its path.
 
-- When reviewing a pull request, read its body and match every added or changed visible string in the diff to its before and after values there. Missing or inaccurate values are blockers.
-- A string that breaks a required UI-copy rule is a blocker. Quote the changed text, name the rule and give a clearer version.
+- If a pull request exists, match the live body's before and after list to the complete published pull request diff at that same revision. If the published revision moves during the reads, read both again. Missing, inaccurate or stale entries are blockers.
+- A string in the assigned diff that breaks a required UI-copy rule is a blocker. Quote the changed text, name the rule and give a clearer version.
 
 Under `Trigger: needs-ui-review` this lens is the whole review. For each changed view, read the screenshots from the dev summary. Judge the view against the consumer design-system doc and `.agents/skills/code-quality/references/ui.md`. Check token use in the diff.
 

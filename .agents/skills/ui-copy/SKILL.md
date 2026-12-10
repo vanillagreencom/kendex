@@ -30,6 +30,11 @@ Apply these rules to product text. Use `docs-writing` for documentation and `com
 - **Use one short sentence when it conveys what the user needs.** Replace “The transcript came from Meet. Re-transcribing will keep it as it is.” with “Re-transcribing will keep your transcript as it is.”
 - **Leave out text that repeats a title or control.** Below the title “Replace this transcript?” and beside a “Replace” button, replace “Click Replace to replace this transcript.” with “Your current transcript will be deleted.” when that consequence applies.
 
+## Confirmation and empty states
+
+- In a confirmation, use the body for material values, affected items or consequences that users need to check before accepting and that the title and controls leave open.
+- When a blank area would leave users unsure what it means, show a plain line that explains the state. Add an action when it helps the user move forward.
+
 ## Pull requests
 
 For each visible string the change adds or changes, list its exact before and after text in the pull request body. Identify where it appears and mark the before value as absent for a new string. Apply the rules to each after value before submitting.
