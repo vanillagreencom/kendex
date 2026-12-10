@@ -80,6 +80,8 @@ An extension or embedding host can import `setSessionConnectorScope(piSessionId,
 
 Both scoped choices keep Pi's own bridged tools. They force strict MCP and turn off Claude Code's native cloud discovery. They do not change the connector write policy. Each new Claude Code child, including rebuilds and deferred steering messages, uses the current scope for its Pi session. Requests marked `cacheRetention: "none"`, such as Pi's `/bug` summary, do not load account connectors or change the session's scope. Pi session shutdown clears the scope. Embedding hosts that do not emit shutdown must clear it with `account-default`. The bridge refuses new overrides after 1,024 active registrations rather than silently restoring account discovery for an existing session.
 
+If you enable connectors during a turn, submit a fresh turn to use them. A queued follow-up that requires Google Calendar is refused if connectors were off when the turn started.
+
 ## Setup
 
 The settings editor writes project values to `.pi/settings.json`. The default user file is `~/.pi/agent/settings.json`. `PI_CODING_AGENT_DIR` changes the user directory. Package values are stored under `kendex.extensionManager.config["@vanillagreen/pi-claude-bridge"]`.
@@ -94,7 +96,7 @@ Open `/extensions:settings`; settings appear under the **Pi Claude** tab, and `/
 
 Environment variables:
 
-- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a Claude child may stay silent before its first output. The timer starts when the SDK launches the child, after any Calendar connector lookup. Bare numbers are seconds. Use `ms`, `s` or `m` to specify a unit, or `0` to turn off the timeout.
+- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a Claude child may stay silent while the bridge waits for output. The timer first starts when the SDK launches the child, after any Calendar connector lookup. It starts again when Pi delivers tool results and the bridge waits for the next output. Bare numbers are seconds. Use `ms`, `s` or `m` to specify a unit, or `0` to turn off the timeout.
 - `CLAUDE_BRIDGE_DEBUG=1`: write the bridge log, the integrity diagnostics and per-query Claude Code CLI logs under the Pi agent directory; `CLAUDE_BRIDGE_DEBUG_PATH` and `CLAUDE_BRIDGE_DIAG_PATH` move the two log files. Nothing is written to disk without it.
 - `CLAUDE_BRIDGE_ISOLATED=1`: for embedding hosts that own every config directory; the bridge then reads nothing from the working directory or home. Details in [DEVELOPMENT.md](DEVELOPMENT.md).
 

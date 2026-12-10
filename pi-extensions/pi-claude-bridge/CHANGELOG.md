@@ -2,6 +2,12 @@
 
 ## Consumer-impacting changes
 
+### 5.2.1
+
+- If you enable account connectors during a turn, the bridge tells you why it refuses a queued follow-up that requires Google Calendar.
+
+  You do: Send the follow-up again as a new turn.
+
 ### 5.2.0
 
 - Pi Claude adds models reported by your signed-in Claude Code when Pi refreshes its model menu. New models can appear without a Pi or bridge update.
