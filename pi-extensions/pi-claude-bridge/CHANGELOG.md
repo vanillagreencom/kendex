@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.1.0
+
+- Pi integrations can keep the account default, turn off account connectors, or require only Google Calendar for one session. If the bridge cannot declare the required Calendar server, it reports an error rather than starting an unscoped query. Pi tools and the connector write policy stay unchanged.
+
 ### 5.0.7
 
 - Update the bridge's HTTP dependencies to proxy-addr 2.0.8, hono 4.13.19 and ip-address 10.7.6, which fix GHSA-jqcg-44mw-7w3h (critical), five hono advisories and an ip-address advisory.

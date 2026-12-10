@@ -737,7 +737,8 @@ export function connectorMcpServers(inventory: ConnectorInventory): Record<strin
 	const servers: Record<string, unknown> = {};
 	for (const entry of inventory.connectors) {
 		if (entry.installState !== "connected") continue;
-		if (!entry.installedServerId) continue;
+		// The disk cache validates the connector name, not the installed ID.
+		if (typeof entry.installedServerId !== "string" || !entry.installedServerId.trim()) continue;
 		servers[connectorServerName(entry.name)] = {
 			type: "claudeai-proxy",
 			url: connectorProxyUrl(entry.installedServerId),

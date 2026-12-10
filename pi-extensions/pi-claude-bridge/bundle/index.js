@@ -23648,28 +23648,28 @@ var require_utils = __commonJS({
       for (let i2 = left.length; i2 < parts.length; i2++) expanded.push(parts[i2]);
       return compressIPv6ZeroRun(expanded);
     }
-    function normalizeIPv6(host) {
-      const bracketed = host[0] === "[" && host[host.length - 1] === "]";
-      const hasBracket = host[0] === "[" || host[host.length - 1] === "]";
-      if (hasBracket && !bracketed) return { host, isIPV6: false, error: true };
-      let input2 = bracketed ? host.slice(1, -1) : host;
+    function normalizeIPv6(host2) {
+      const bracketed = host2[0] === "[" && host2[host2.length - 1] === "]";
+      const hasBracket = host2[0] === "[" || host2[host2.length - 1] === "]";
+      if (hasBracket && !bracketed) return { host: host2, isIPV6: false, error: true };
+      let input2 = bracketed ? host2.slice(1, -1) : host2;
       if (bracketed && isIPvFuture(input2)) {
         input2 = input2.toLowerCase();
         return { host: `[${input2}]`, escapedHost: input2, isIPV6: false, isIPVFuture: true };
       }
       if (findToken(input2, ":") < 2) {
-        return { host, isIPV6: false, error: bracketed };
+        return { host: host2, isIPV6: false, error: bracketed };
       }
       let zoneIdentifier = "";
       const zoneSeparator = input2.indexOf("%");
       if (zoneSeparator !== -1) {
         const separatorLength = input2.slice(zoneSeparator, zoneSeparator + 3).toLowerCase() === "%25" ? 3 : 1;
         zoneIdentifier = input2.slice(zoneSeparator + separatorLength);
-        if (!isZoneIdentifier(zoneIdentifier)) return { host, isIPV6: false, error: true };
+        if (!isZoneIdentifier(zoneIdentifier)) return { host: host2, isIPV6: false, error: true };
         input2 = input2.slice(0, zoneSeparator);
       }
       const address = normalizeIPv6Address(input2);
-      if (address === void 0) return { host, isIPV6: false, error: true };
+      if (address === void 0) return { host: host2, isIPV6: false, error: true };
       return {
         host: address + (zoneIdentifier ? "%" + zoneIdentifier : ""),
         escapedHost: address + (zoneIdentifier ? "%25" + zoneIdentifier : ""),
@@ -23792,10 +23792,10 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
+    function reescapeHostDelimiters(host2, isIP) {
       const re4 = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re4.lastIndex = 0;
-      return host.replace(re4, (ch) => HOST_DELIMS[ch]);
+      return host2.replace(re4, (ch) => HOST_DELIMS[ch]);
     }
     function normalizePercentEncoding(input2, decodeUnreserved = false) {
       if (input2.indexOf("%") === -1) {
@@ -24011,20 +24011,20 @@ var require_utils = __commonJS({
         uriTokens.push("@");
       }
       if (component.host !== void 0) {
-        let host = component.host;
-        if (!isIPv4(host)) {
-          let ipV6res = normalizeIPv6(host);
+        let host2 = component.host;
+        if (!isIPv4(host2)) {
+          let ipV6res = normalizeIPv6(host2);
           if (ipV6res.isIPV6 !== true && ipV6res.isIPVFuture !== true) {
-            host = normalizePercentEncoding(host, true);
-            ipV6res = normalizeIPv6(host);
+            host2 = normalizePercentEncoding(host2, true);
+            ipV6res = normalizeIPv6(host2);
           }
           if (ipV6res.isIPV6 === true || ipV6res.isIPVFuture === true) {
-            host = `[${ipV6res.escapedHost}]`;
+            host2 = `[${ipV6res.escapedHost}]`;
           } else {
-            host = reescapeHostDelimiters(host, false);
+            host2 = reescapeHostDelimiters(host2, false);
           }
         }
-        uriTokens.push(host);
+        uriTokens.push(host2);
       }
       if (typeof component.port === "number" || typeof component.port === "string") {
         const port = String(component.port);
@@ -24483,12 +24483,12 @@ var require_fast_uri = __commonJS({
       }
       return false;
     }
-    function isIPLiteral(host) {
-      return host[0] === "[" && host[host.length - 1] === "]";
+    function isIPLiteral(host2) {
+      return host2[0] === "[" && host2[host2.length - 1] === "]";
     }
     function hasMalformedComponentPercentEncoding(matches) {
-      const host = matches[4];
-      return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
+      const host2 = matches[4];
+      return hasMalformedPercentEncoding(matches[3]) || host2 !== void 0 && !isIPLiteral(host2) && hasMalformedPercentEncoding(host2) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
     function canonicalizeHost(parsed, options, schemeHandler, isIP) {
       if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
@@ -24626,11 +24626,11 @@ var require_fast_uri = __commonJS({
           malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
         }
         if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
+          let host2 = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
           if (!isIP) {
-            host = normalizePercentEncoding(host.toLowerCase());
+            host2 = normalizePercentEncoding(host2.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host2, isIP) : host2;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -44718,9 +44718,9 @@ var PROJECT_TRUST_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.project-trust")
 var trustRegistry;
 function projectTrustRegistry() {
   if (trustRegistry !== void 0) return trustRegistry;
-  const host = globalThis;
-  trustRegistry = host[PROJECT_TRUST_SYMBOL] ?? {};
-  host[PROJECT_TRUST_SYMBOL] = trustRegistry;
+  const host2 = globalThis;
+  trustRegistry = host2[PROJECT_TRUST_SYMBOL] ?? {};
+  host2[PROJECT_TRUST_SYMBOL] = trustRegistry;
   return trustRegistry;
 }
 function projectTrusted(ctx2) {
@@ -45207,10 +45207,10 @@ function resolveExternalConfigValue(key, cwd) {
   return { explicit: true, value, ...source ? { source: displayPath(source) } : {} };
 }
 function registerExternalConfigResolver() {
-  const host = globalThis;
-  const existing = asRecord(host[EXTERNAL_CONFIG_RESOLVER_SYMBOL]);
+  const host2 = globalThis;
+  const existing = asRecord(host2[EXTERNAL_CONFIG_RESOLVER_SYMBOL]);
   const registry2 = existing ?? {};
-  if (!existing) host[EXTERNAL_CONFIG_RESOLVER_SYMBOL] = registry2;
+  if (!existing) host2[EXTERNAL_CONFIG_RESOLVER_SYMBOL] = registry2;
   registry2[PACKAGE_ID] = (key, cwd) => resolveExternalConfigValue(key, cwd);
 }
 
@@ -45737,7 +45737,7 @@ function connectorMcpServers(inventory) {
   const servers = {};
   for (const entry of inventory.connectors) {
     if (entry.installState !== "connected") continue;
-    if (!entry.installedServerId) continue;
+    if (typeof entry.installedServerId !== "string" || !entry.installedServerId.trim()) continue;
     servers[connectorServerName(entry.name)] = {
       type: "claudeai-proxy",
       url: connectorProxyUrl(entry.installedServerId),
@@ -45979,11 +45979,11 @@ function extractAllToolResults(messages) {
 import { AsyncLocalStorage } from "node:async_hooks";
 var REQUEST_LANE_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.request-lane.v1");
 function requestLaneStorage() {
-  const host = globalThis;
-  let storage = host[REQUEST_LANE_SYMBOL];
+  const host2 = globalThis;
+  let storage = host2[REQUEST_LANE_SYMBOL];
   if (!storage) {
     storage = new AsyncLocalStorage();
-    host[REQUEST_LANE_SYMBOL] = storage;
+    host2[REQUEST_LANE_SYMBOL] = storage;
   }
   return storage;
 }
@@ -46529,14 +46529,14 @@ var QueryContext = class {
 };
 var QUERY_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.query-lanes.v1");
 function queryLaneStore() {
-  const host = globalThis;
-  let store = host[QUERY_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[QUERY_LANES_SYMBOL];
   if (!store) {
     store = {
       defaultLane: { current: new QueryContext(), stack: [] },
       sessionLanes: /* @__PURE__ */ new Map()
     };
-    host[QUERY_LANES_SYMBOL] = store;
+    host2[QUERY_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -46697,11 +46697,11 @@ function summarizeMissingToolNames(missing) {
 // src/bridge-state.ts
 var SHARED_SESSION_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.shared-session-lanes.v1");
 function sharedSessionLaneStore() {
-  const host = globalThis;
-  let store = host[SHARED_SESSION_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[SHARED_SESSION_LANES_SYMBOL];
   if (!store) {
     store = { defaultSession: null, sessions: /* @__PURE__ */ new Map() };
-    host[SHARED_SESSION_LANES_SYMBOL] = store;
+    host2[SHARED_SESSION_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -46730,11 +46730,11 @@ function clearSharedSessionLanes() {
 }
 var STARTED_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.started-lanes.v1");
 function startedLaneStore() {
-  const host = globalThis;
-  let store = host[STARTED_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[STARTED_LANES_SYMBOL];
   if (!store) {
     store = /* @__PURE__ */ new WeakMap();
-    host[STARTED_LANES_SYMBOL] = store;
+    host2[STARTED_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -47020,8 +47020,8 @@ function hasClaudeCredentials(env = process.env, platform = osPlatform()) {
 // src/native-provider.ts
 var NATIVE_PROVIDER_UNSUPPORTED_MESSAGE = "Claude bridge 4.x requires pi >= 0.86 (native provider API and the transcript prompt/tool helpers). Upgrade the host pi.";
 function supportsNativeProvider(piAi3) {
-  const host = piAi3;
-  return ["createProvider", "getCurrentTools", "getCurrentSystemPrompt"].every((name) => typeof host?.[name] === "function");
+  const host2 = piAi3;
+  return ["createProvider", "getCurrentTools", "getCurrentSystemPrompt"].every((name) => typeof host2?.[name] === "function");
 }
 function claudeAuthSourceLabel(env = process.env) {
   if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return "CLAUDE_CODE_OAUTH_TOKEN";
@@ -47168,6 +47168,63 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
 
 // src/connector-runtime.ts
 import { readFileSync as nodeReadFileSync } from "node:fs";
+var SESSION_CONNECTOR_SCOPES = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
+var MAX_SCOPED_SESSIONS = 1024;
+var host = globalThis;
+var sessionScopes = host[SESSION_CONNECTOR_SCOPES] ??= /* @__PURE__ */ new Map();
+function setSessionConnectorScope(sessionId, scope) {
+  if (typeof sessionId !== "string") throw new TypeError("A connector scope needs a Pi session ID.");
+  switch (scope) {
+    case "account-default":
+      sessionScopes.delete(sessionId);
+      return;
+    case "none":
+    case "required-google-calendar":
+      if (sessionScopes.size >= MAX_SCOPED_SESSIONS && !sessionScopes.has(sessionId)) {
+        throw new Error("Cannot scope another Pi session: release an existing connector scope first.");
+      }
+      sessionScopes.set(sessionId, scope);
+      return;
+    default: {
+      const unexpected = scope;
+      throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+    }
+  }
+}
+function sessionConnectorScope(sessionId) {
+  return (sessionId === void 0 ? void 0 : sessionScopes.get(sessionId)) ?? "account-default";
+}
+var RequiredConnectorUnavailable = class extends Error {
+  code = "required_connector_unavailable";
+  constructor(reason) {
+    super(`Google Calendar is required for this Pi session. ${reason}`);
+  }
+};
+function resolveConnectorQueryScope(scope, enabled, claudeConfigDir) {
+  switch (scope) {
+    case "account-default":
+      return {
+        enableCloudMcp: enabled,
+        nativeCloudDiscovery: enabled,
+        connectorServers: enabled ? connectorServersSnapshot(claudeConfigDir) : {}
+      };
+    case "none":
+      return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
+    case "required-google-calendar": {
+      if (!enabled) throw new RequiredConnectorUnavailable("Account connectors are disabled.");
+      const name = connectorServerName("Google Calendar");
+      const calendar = connectorServersSnapshot(claudeConfigDir)[name];
+      if (!calendar) {
+        throw new RequiredConnectorUnavailable("No connected Google Calendar server is available in the account inventory. Check the connection and retry.");
+      }
+      return { enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar } };
+    }
+    default: {
+      const unexpected = scope;
+      throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+    }
+  }
+}
 function readCredentialFile(path) {
   try {
     return nodeReadFileSync(path, "utf8");
@@ -50594,8 +50651,8 @@ function formatAllowedRateLimitWarning(info) {
 var CLAUDE_ACCOUNT_ROUTER_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-account-router.v1");
 var CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.account-host.v1");
 function resolveClaudeAccountRouter() {
-  const host = globalThis;
-  const candidate = host[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+  const host2 = globalThis;
+  const candidate = host2[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
   return candidate?.version === 1 ? candidate : void 0;
 }
 function safeRouterCall(label, call) {
@@ -50881,11 +50938,11 @@ function restoreSharedSessionFromPi(ctx2) {
 }
 var SCHEDULED_PERSISTENCE_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.scheduled-persistence.v1");
 function scheduledPersistenceTimers() {
-  const host = globalThis;
-  let store = host[SCHEDULED_PERSISTENCE_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[SCHEDULED_PERSISTENCE_SYMBOL];
   if (!store) {
     store = /* @__PURE__ */ new Map();
-    host[SCHEDULED_PERSISTENCE_SYMBOL] = store;
+    host2[SCHEDULED_PERSISTENCE_SYMBOL] = store;
   }
   return store;
 }
@@ -51825,11 +51882,11 @@ var CLAUDE_BILLING_IDENTITY_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claud
 var FIRST_PARTY = "firstParty";
 var BILLING_IDENTITY_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.billing-identity-lanes.v1");
 function sharedBillingIdentityLanes() {
-  const host = globalThis;
-  let lanes = host[BILLING_IDENTITY_LANES_SYMBOL];
+  const host2 = globalThis;
+  let lanes = host2[BILLING_IDENTITY_LANES_SYMBOL];
   if (!lanes) {
     lanes = /* @__PURE__ */ new Map();
-    host[BILLING_IDENTITY_LANES_SYMBOL] = lanes;
+    host2[BILLING_IDENTITY_LANES_SYMBOL] = lanes;
   }
   return lanes;
 }
@@ -51873,8 +51930,8 @@ function commandCwd(ctx2) {
   return typeof value === "string" && value.length > 0 ? value : process.cwd();
 }
 async function tryOpenExtensionManagerSettings(ctx2) {
-  const host = globalThis;
-  const openQuickSettings = host[/* @__PURE__ */ Symbol.for("kendex.pi.extension-manager.open-quick-settings")];
+  const host2 = globalThis;
+  const openQuickSettings = host2[/* @__PURE__ */ Symbol.for("kendex.pi.extension-manager.open-quick-settings")];
   if (typeof openQuickSettings !== "function") return false;
   try {
     await openQuickSettings(ctx2, "@vanillagreen/pi-claude-bridge");
@@ -52336,17 +52393,29 @@ function resolveConfiguredEffort(modelId, reasoningEffort, providerConfig) {
   }
   return normalizeEffortLevel(providerConfig?.forceEffort) ?? reasoningEffort;
 }
+function nativeCloudMcpOptions(enableCloudMcp, appendSystemPrompt, providerSettings) {
+  const strictMcpConfigEnabled = !enableCloudMcp || !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
+  const settings = !enableCloudMcp || providerSettings.fastMode ? {
+    ...!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {},
+    ...providerSettings.fastMode ? { fastMode: true } : {}
+  } : void 0;
+  return { strictMcpConfigEnabled, settings };
+}
 function buildClaudeQueryOptions(input2) {
-  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable } = input2;
+  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, mcpServers, claudeExecutable } = input2;
   const providerSettings = bridgeConfig.provider ?? {};
   const accountScope = accountSessionScope(account);
-  const enableCloudMcp = connectorsEnabledFor(bridgeConfig);
+  const connectorsEnabled = connectorsEnabledFor(bridgeConfig);
+  const { enableCloudMcp, nativeCloudDiscovery, connectorServers } = resolveConnectorQueryScope(
+    input2.connectorScope ?? "account-default",
+    connectorsEnabled,
+    accountScope.claudeConfigDir
+  );
   const connectorWriteMode = connectorWriteModeFor(bridgeConfig);
   const bridgedToolsPresent = Boolean(mcpServers?.[MCP_SERVER_NAME]);
-  const connectorServers = enableCloudMcp ? connectorServersSnapshot(accountScope.claudeConfigDir) : {};
   const appendSystemPrompt = providerSettings.appendSystemPrompt !== false;
   const settingSources = settingSourcesForQuery(
-    enableCloudMcp,
+    connectorsEnabled,
     appendSystemPrompt,
     providerSettings.settingSources
   );
@@ -52355,14 +52424,14 @@ function buildClaudeQueryOptions(input2) {
   const promptContextAppend = buildPromptContextAppend(systemPrompt, cwd, bridgeConfig.promptContext ?? {});
   const appendParts = [agentsAppend, skillsAppend, promptContextAppend.text].filter((part) => Boolean(part));
   const systemPromptAppend = appendParts.length > 0 ? appendParts.join("\n\n") : void 0;
-  const strictMcpConfigEnabled = !enableCloudMcp || !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
+  const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
   const requestedEffort = reasoning ? queryModel.thinkingLevelMap?.[reasoning] ?? REASONING_TO_EFFORT[reasoning] : void 0;
   const effort = resolveConfiguredEffort(queryModel.id, requestedEffort, providerSettings);
   const extraArgs = {};
   if (effort) extraArgs["thinking-display"] = "summarized";
   const childEnv = {
     ...account ? subscriberProfileEnv(account) : process.env,
-    ENABLE_CLAUDEAI_MCP_SERVERS: enableCloudMcp ? "1" : "0",
+    ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0",
     DISABLE_AUTO_COMPACT: "1"
   };
   const queryOptions = {
@@ -52372,13 +52441,7 @@ function buildClaudeQueryOptions(input2) {
     ...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
     permissionMode: "bypassPermissions",
     includePartialMessages: true,
-    // Filesystem settings.env overrides the inherited child environment.
-    // SDK settings maps to --settings, above user/project/local settings, so
-    // pin the connector switch there as well without dropping fastMode.
-    ...!enableCloudMcp || providerSettings.fastMode ? { settings: {
-      ...!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {},
-      ...providerSettings.fastMode ? { fastMode: true } : {}
-    } } : {},
+    ...settings ? { settings } : {},
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
@@ -52389,7 +52452,6 @@ function buildClaudeQueryOptions(input2) {
     ...effort ? { effort } : {},
     ...settingSources ? { settingSources } : {},
     ...mcpServers || Object.keys(connectorServers).length > 0 ? { mcpServers: { ...mcpServers ?? {}, ...connectorServers } } : {},
-    ...resumeSessionId ? { resume: resumeSessionId } : {},
     ...claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {},
     spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
     ...makeCliDebugOptions("provider")
@@ -52690,6 +52752,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const ephemeralLane = laneId !== void 0 && piOneShot;
   const releaseEphemeralLane = () => {
     if (!ephemeralLane) return;
+    setSessionConnectorScope(laneId, "account-default");
     deleteSharedSessionLane(laneId);
     deleteQueryLane(laneId);
     deleteBillingIdentityLane(laneId);
@@ -52832,6 +52895,17 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     });
     return stream;
   }
+  const connectorScope = sessionConnectorScope(laneId);
+  const failBeforeQuery = (failure2) => {
+    const output2 = failedTurnOutput(model, "error", typeof failure2 === "string" ? failure2 : failure2.message);
+    if (typeof failure2 !== "string") output2.rawStopReason = failure2.code;
+    queueMicrotask(() => {
+      stream.push({ type: "error", reason: "error", error: output2 });
+      stream.end();
+      releaseEphemeralLane();
+    });
+    return stream;
+  };
   const recordBillingIdentity = beginBillingIdentityAttempt();
   if (!hasClaudeCredentials() && !resolveClaudeAccountRouter()) {
     try {
@@ -52840,13 +52914,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     }
     const message = "Claude account not connected \u2014 connect an account (or run `claude login`) and retry.";
     debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-    const errorOutput = failedTurnOutput(model, "error", message);
-    queueMicrotask(() => {
-      stream.push({ type: "error", reason: "error", error: errorOutput });
-      stream.end();
-      releaseEphemeralLane();
-    });
-    return stream;
+    return failBeforeQuery(connectorScope === "required-google-calendar" ? new RequiredConnectorUnavailable(message) : message);
   }
   const isReentrant = ctx().activeQuery !== null;
   if (isReentrant) pushContext();
@@ -52934,15 +53002,34 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       );
     }
   }
-  const attemptCtx = ctx();
-  const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
-  if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context);
   const resolvedSystemPrompt = getCurrentSystemPrompt(context.messages ?? []) || void 0;
   const bridgeConfig = loadConfig(cwd);
   const providerSettings = bridgeConfig.provider ?? {};
   const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;
+  let built;
+  try {
+    built = buildClaudeQueryOptions({
+      cwd,
+      queryModel,
+      account,
+      bridgeConfig,
+      systemPrompt: resolvedSystemPrompt,
+      reasoning: options?.reasoning,
+      connectorScope,
+      mcpServers: buildMcpServers(mcpTools, ctx()),
+      claudeExecutable
+    });
+  } catch (error62) {
+    if (!(error62 instanceof RequiredConnectorUnavailable)) throw error62;
+    ctx().currentPiStream = null;
+    if (isReentrant) popContext();
+    return failBeforeQuery(error62);
+  }
+  const attemptCtx = ctx();
+  const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
+  if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const accountScope = accountSessionScope(account);
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
   const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
@@ -52975,19 +53062,8 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     promptText = "[continue]";
   }
   const prompt = promptBlocks ? wrapPromptStream(promptBlocks) : promptText;
-  const mcpServers = buildMcpServers(mcpTools, ctx());
-  const built = buildClaudeQueryOptions({
-    cwd,
-    queryModel,
-    account,
-    bridgeConfig,
-    systemPrompt: resolvedSystemPrompt,
-    reasoning: options?.reasoning,
-    resumeSessionId,
-    mcpServers,
-    claudeExecutable
-  });
   const { queryOptions } = built;
+  if (resumeSessionId) queryOptions.resume = resumeSessionId;
   if (!built.bridgedToolsPresent && !piOneShot) reportToolBridgeGap(context.messages.length);
   debug(
     "provider: fresh query",
@@ -53352,9 +53428,9 @@ function index_default(pi4) {
     return;
   }
   if (claimPrimaryInstance()) {
-    const host = globalThis;
-    host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
-    host[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
+    const host2 = globalThis;
+    host2[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
+    host2[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
   }
   const clearSession = (event) => {
     const activeSession = getSharedSession();
@@ -53382,6 +53458,7 @@ function index_default(pi4) {
     deleteSharedSessionLane(sessionId);
     deleteQueryLane(sessionId);
     deleteBillingIdentityLane(sessionId);
+    setSessionConnectorScope(sessionId, "account-default");
   });
   pi4.on("message_end", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
     const message = event.message;
@@ -53488,6 +53565,7 @@ export {
   scheduleToolUseTurnEnd,
   scopeKeyFor,
   setConnectorCallAuditSink,
+  setSessionConnectorScope,
   settingSourcesForQuery,
   shouldRestorePersistedBridgeEntry,
   spawnClaudeCodeWithDiagnostics,

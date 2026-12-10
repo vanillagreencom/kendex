@@ -9,15 +9,83 @@
 // account — the org UUID in the request path is ignored, so two accounts on
 // one host differ only by which credential directory was read.
 //
-// FAILS OPEN. If credentials or the inventory call fail we return no
-// declarations and the turn proceeds exactly as it does today: connectors may
-// race, which is the bug, but a network blip must not break the turn outright.
-
 import { readFileSync as nodeReadFileSync } from "node:fs";
 import { readCachedConnectors, scopeKeyFor, writeCachedConnectors } from "./connector-cache.js";
-import { listAccountConnectors, resolveClaudeOAuth } from "./connector-inventory.js";
+import { connectorServerName, listAccountConnectors, resolveClaudeOAuth } from "./connector-inventory.js";
 import { connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
+
+export type SessionConnectorScope = "account-default" | "none" | "required-google-calendar";
+type ScopedConnectors = Exclude<SessionConnectorScope, "account-default">;
+
+const SESSION_CONNECTOR_SCOPES = Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
+// Bound registrations from embedding hosts that never emit Pi shutdown.
+// Reject a new registration rather than evict a live session to account default.
+const MAX_SCOPED_SESSIONS = 1024;
+const host = globalThis as Record<symbol, unknown>;
+const sessionScopes = (host[SESSION_CONNECTOR_SCOPES] ??= new Map<string, ScopedConnectors>()) as Map<string, ScopedConnectors>;
+
+export function setSessionConnectorScope(sessionId: string, scope: SessionConnectorScope): void {
+	if (typeof sessionId !== "string") throw new TypeError("A connector scope needs a Pi session ID.");
+	switch (scope) {
+		case "account-default":
+			sessionScopes.delete(sessionId);
+			return;
+		case "none":
+		case "required-google-calendar":
+			if (sessionScopes.size >= MAX_SCOPED_SESSIONS && !sessionScopes.has(sessionId)) {
+				throw new Error("Cannot scope another Pi session: release an existing connector scope first.");
+			}
+			sessionScopes.set(sessionId, scope);
+			return;
+		default: {
+			const unexpected: never = scope;
+			throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+		}
+	}
+}
+
+export function sessionConnectorScope(sessionId: string | undefined): SessionConnectorScope {
+	return (sessionId === undefined ? undefined : sessionScopes.get(sessionId)) ?? "account-default";
+}
+
+export class RequiredConnectorUnavailable extends Error {
+	readonly code = "required_connector_unavailable";
+
+	constructor(reason: string) {
+		super(`Google Calendar is required for this Pi session. ${reason}`);
+	}
+}
+
+export function resolveConnectorQueryScope(
+	scope: SessionConnectorScope,
+	enabled: boolean,
+	claudeConfigDir?: string,
+): { enableCloudMcp: boolean; nativeCloudDiscovery: boolean; connectorServers: Record<string, unknown> } {
+	switch (scope) {
+		case "account-default":
+			return {
+				enableCloudMcp: enabled,
+				nativeCloudDiscovery: enabled,
+				connectorServers: enabled ? connectorServersSnapshot(claudeConfigDir) : {},
+			};
+		case "none":
+			return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
+		case "required-google-calendar": {
+			if (!enabled) throw new RequiredConnectorUnavailable("Account connectors are disabled.");
+			const name = connectorServerName("Google Calendar");
+			const calendar = connectorServersSnapshot(claudeConfigDir)[name];
+			if (!calendar) {
+				throw new RequiredConnectorUnavailable("No connected Google Calendar server is available in the account inventory. Check the connection and retry.");
+			}
+			return { enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar } };
+		}
+		default: {
+			const unexpected: never = scope;
+			throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+		}
+	}
+}
 
 // Read a credential file, treating any read error as "absent" — a missing or
 // unreadable candidate must fall through to the next one, not abort resolution.

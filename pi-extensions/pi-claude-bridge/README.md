@@ -72,6 +72,14 @@ With connectors enabled, Claude Code loads user settings by default.
 
 With connectors off, the bridge pins `ENABLE_CLAUDEAI_MCP_SERVERS` to `0` in both the child environment and command-line settings. User settings cannot turn it back on. Strict MCP config also stays on, even if `strictMcpConfig` is false, so only MCP servers declared by the bridge load.
 
+An extension or embedding host can import `setSessionConnectorScope(piSessionId, scope)` from `@vanillagreen/pi-claude-bridge`. Pass the Pi session ID and set the scope before starting a turn.
+
+- `account-default` keeps the account's usual connector behavior and clears any override.
+- `none` starts the query without account connectors.
+- `required-google-calendar` starts the query with only the account's connected Google Calendar. Enable account connectors first. If the bridge cannot declare the Calendar server from its inventory snapshot, the turn fails before it starts Claude Code. A host can identify the error by the assistant message's `rawStopReason`, `required_connector_unavailable`.
+
+Both scoped choices keep Pi's own bridged tools. They force strict MCP and turn off Claude Code's native cloud discovery. They do not change the connector write policy. A scope applies to new queries, including rebuilds, for that Pi session only. Pi session shutdown clears it. Embedding hosts that do not emit shutdown must clear it with `account-default`. The bridge refuses new overrides after 1,024 active registrations rather than silently restoring account discovery for an existing session.
+
 ## Setup
 
 The settings editor writes project values to `.pi/settings.json`. The default user file is `~/.pi/agent/settings.json`. `PI_CODING_AGENT_DIR` changes the user directory. Package values are stored under `kendex.extensionManager.config["@vanillagreen/pi-claude-bridge"]`.

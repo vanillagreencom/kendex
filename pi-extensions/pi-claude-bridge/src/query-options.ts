@@ -9,7 +9,7 @@ import { extractAgentsAppend } from "./agents-md.js";
 import { spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { normalizeEffortLevel, type Config } from "./config.js";
 import { connectorQueryOptions, connectorWriteModeFor, connectorsEnabledFor, settingSourcesForQuery } from "./connectors.js";
-import { connectorServersSnapshot } from "./connector-runtime.js";
+import { resolveConnectorQueryScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { PROVIDER_ID } from "./convert.js";
 import { makeCliDebugOptions } from "./debug.js";
 import { buildPromptContextAppend } from "./prompt-context.js";
@@ -51,7 +51,7 @@ export interface BuildClaudeQueryOptionsInput {
 	systemPrompt?: string;
 	/** Pi reasoning level from the stream options, if any. */
 	reasoning?: string;
-	resumeSessionId: string | null;
+	connectorScope?: SessionConnectorScope;
 	mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
 	claudeExecutable?: string;
 }
@@ -68,14 +68,26 @@ export interface BuiltClaudeQueryOptions {
 	effort?: EffortLevel;
 }
 
+function nativeCloudMcpOptions(enableCloudMcp: boolean, appendSystemPrompt: boolean, providerSettings: NonNullable<Config["provider"]>) {
+	// Selecting filesystem settings sources alone cannot exclude MCP servers
+	// from ~/.claude.json. Strict MCP limits the child to its declarations.
+	const strictMcpConfigEnabled = !enableCloudMcp || (!appendSystemPrompt && providerSettings.strictMcpConfig !== false);
+	// Filesystem settings.env can replace the inherited value. SDK settings
+	// maps to --settings, above user/project/local settings.
+	const settings = !enableCloudMcp || providerSettings.fastMode ? {
+		...(!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {}),
+		...(providerSettings.fastMode ? { fastMode: true } : {}),
+	} : undefined;
+	return { strictMcpConfigEnabled, settings };
+}
+
 export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): BuiltClaudeQueryOptions {
-	const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable } = input;
+	const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, mcpServers, claudeExecutable } = input;
 	const providerSettings = bridgeConfig.provider ?? {};
 	const accountScope = accountSessionScope(account);
-	// Whether to expose the Claude account's claude.ai cloud MCP connectors
-	// (Gmail/Calendar/Drive). Enabled via env or config; drives setting-sources,
-	// tool isolation, and the ENABLE_CLAUDEAI_MCP_SERVERS child-env gate below.
-	const enableCloudMcp = connectorsEnabledFor(bridgeConfig);
+	const connectorsEnabled = connectorsEnabledFor(bridgeConfig);
+	const { enableCloudMcp, nativeCloudDiscovery, connectorServers } = resolveConnectorQueryScope(
+		input.connectorScope ?? "account-default", connectorsEnabled, accountScope.claudeConfigDir);
 	// Connector WRITE control: read-only by default (writes denied); the one-shot
 	// approved-write executor sets CLAUDE_BRIDGE_CONNECTOR_WRITE=allow / config.
 	const connectorWriteMode = connectorWriteModeFor(bridgeConfig);
@@ -83,26 +95,18 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	// report. It grants no permission: the tool isolation is the same either way
 	// (see toolIsolationForQuery).
 	const bridgedToolsPresent = Boolean(mcpServers?.[MCP_SERVER_NAME]);
-	// Declare the account's connected connectors explicitly so `alwaysLoad` can
-	// hold startup until they attach — otherwise the turn-1 manifest is built
-	// before the CLI has fetched them.
-	const connectorServers = enableCloudMcp ? connectorServersSnapshot(accountScope.claudeConfigDir) : {};
 	const appendSystemPrompt = providerSettings.appendSystemPrompt !== false;
-	// Settings sources and prompt appending are independent. The default source
-	// selection and the trust implications of project/local sources belong to
-	// settingSourcesForQuery.
+	// Scoping connector declarations must not change which CLAUDE.md or
+	// settings the account's provider configuration loads.
 	const settingSources: SettingSource[] | undefined = settingSourcesForQuery(
-		enableCloudMcp, appendSystemPrompt, providerSettings.settingSources);
+		connectorsEnabled, appendSystemPrompt, providerSettings.settingSources);
 	const agentsAppend = appendSystemPrompt ? extractAgentsAppend(settingSources) : undefined;
 	const skillsAppend = appendSystemPrompt ? extractSkillsBlock(systemPrompt) : undefined;
 	const promptContextAppend = buildPromptContextAppend(systemPrompt, cwd, bridgeConfig.promptContext ?? {});
 	const appendParts = [agentsAppend, skillsAppend, promptContextAppend.text].filter((part): part is string => Boolean(part));
 	const systemPromptAppend = appendParts.length > 0 ? appendParts.join("\n\n") : undefined;
 
-	// settingSources does not exclude user-scope MCP in ~/.claude.json, even
-	// with an empty list. --strict-mcp-config is the SDK/CLI boundary that keeps
-	// connectors-off children limited to the bridge's declared servers.
-	const strictMcpConfigEnabled = !enableCloudMcp || (!appendSystemPrompt && providerSettings.strictMcpConfig !== false);
+	const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
 	// Prefer the model's own thinkingLevelMap when present (pi-ai 0.72+ ships
 	// per-model overrides — e.g. opus-4-7 wants xhigh→xhigh, not xhigh→max).
 	// Fall back to our generic table for older pi-ai or unmapped levels.
@@ -130,11 +134,9 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	// also autocompact would double-flush the prompt cache and races pi's
 		// threshold with CC's, including CC's anti-thrashing guard.
 	// Manual /compact in CC still works (we never invoke it).
-	// When connectors are enabled, allow claude.ai cloud MCP servers so the
-	// authenticated account's Gmail/Calendar/Drive tools load. Default stays "0".
 	const childEnv = {
 		...(account ? subscriberProfileEnv(account) : process.env),
-		ENABLE_CLAUDEAI_MCP_SERVERS: enableCloudMcp ? "1" : "0",
+		ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0",
 		DISABLE_AUTO_COMPACT: "1",
 	};
 	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
@@ -144,13 +146,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 		...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
 		permissionMode: "bypassPermissions",
 		includePartialMessages: true,
-		// Filesystem settings.env overrides the inherited child environment.
-		// SDK settings maps to --settings, above user/project/local settings, so
-		// pin the connector switch there as well without dropping fastMode.
-		...(!enableCloudMcp || providerSettings.fastMode ? { settings: {
-			...(!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {}),
-			...(providerSettings.fastMode ? { fastMode: true } : {}),
-		} } : {}),
+		...(settings ? { settings } : {}),
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
 			append: systemPromptAppend ? systemPromptAppend : undefined,
@@ -162,7 +158,6 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 		...(mcpServers || Object.keys(connectorServers).length > 0
 			? { mcpServers: { ...(mcpServers ?? {}), ...connectorServers } as NonNullable<Parameters<typeof query>[0]["options"]>["mcpServers"] }
 			: {}),
-		...(resumeSessionId ? { resume: resumeSessionId } : {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 		spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
 		...makeCliDebugOptions("provider"),
