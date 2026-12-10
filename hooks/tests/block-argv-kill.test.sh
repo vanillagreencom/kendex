@@ -196,6 +196,8 @@ a socket of another core names it in a runtime launch|managed|passes|HC_SOCKET=/
 an env naming another core's socket names it|terminal|passes|env HC_SOCKET=/tmp/other/hc.sock hc server restart
 the terminal's own socket names the caller's core|terminal|stop|HC_SOCKET=@/hc.sock hc server stop
 the terminal's own socket spelled another way is the same file|terminal|stop|HC_SOCKET=@/./hc.sock hc server stop
+a single-quoted assignment names no literal core|terminal|stop|HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted assignment names no literal core|terminal|stop|HC_SOCKET="@/hc.sock" hc server stop
 a socket the shell expands names no literal core|terminal|stop|HC_SOCKET=$OTHER hc server stop
 an empty socket names no core|terminal|stop|HC_SOCKET= hc server stop
 a socket from the home names no literal core|terminal|stop|HC_SOCKET=~/other/hc.sock hc server stop
@@ -207,6 +209,10 @@ exec's own options and their values are passed over|managed|restart|hc exec --on
 a value exec's option takes is not its program, an hc directory included|terminal|stop|hc exec --cwd /opt/hc hc server stop
 exec's env naming another core names it|terminal|passes|hc exec --env HC_SOCKET=/tmp/other/hc.sock hc server stop
 exec's env spelled with = names it too|terminal|passes|hc exec --env=HC_SOCKET=/tmp/other/hc.sock hc server stop
+a single-quoted exec env value names no literal core|terminal|stop|hc exec --env HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted exec env value names no literal core|terminal|stop|hc exec --env HC_SOCKET="@/hc.sock" hc server stop
+a single-quoted exec equals env value names no literal core|terminal|stop|hc exec --env=HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted exec equals env value names no literal core|terminal|stop|hc exec --env=HC_SOCKET="@/hc.sock" hc server stop
 a selector outside exec does not reach the program it runs|terminal|stop|HC_SOCKET=/tmp/other/hc.sock hc exec hc server stop
 an env exec runs names the core for the stop after it|terminal|passes|hc exec env HC_SOCKET=/tmp/other/hc.sock hc server stop
 an exec of another program passes|terminal|passes|hc exec --cwd /tmp ls
