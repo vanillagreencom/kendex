@@ -639,6 +639,57 @@ impl Gh<'_> {
         }
     }
 
+    /// Read a cursor page through the same authenticated REST path as an
+    /// object. GitHub's activity endpoint uses the Link header's `after`
+    /// cursor and returns the same rows when only `page` changes.
+    pub(crate) fn cursor_page<T: DeserializeOwned>(
+        &self,
+        read: &'static str,
+        path: &str,
+    ) -> Result<Option<CursorPage<T>>> {
+        let Some(bytes) = self.answer(read, path, &["--include"])? else {
+            return Ok(None);
+        };
+        let invalid = || refused("github-response-invalid", &[("read", read), ("path", path)]);
+        let response = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let (headers, body) = response
+            .split_once("\r\n\r\n")
+            .or_else(|| response.split_once("\n\n"))
+            .filter(|(headers, _)| headers.starts_with("HTTP/"))
+            .ok_or_else(invalid)?;
+        let links = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .flat_map(|(_, value)| value.split(','));
+        let next = links
+            .filter_map(|link| link.rsplit_once(';'))
+            .find(|(_, rel)| rel.trim() == "rel=\"next\"")
+            .map(|(link, _)| {
+                // Reuse the original path and filters. Only the opaque cursor
+                // crosses from the Link header into the next request.
+                link.trim()
+                    .strip_prefix('<')
+                    .and_then(|link| link.strip_suffix('>'))
+                    .and_then(|link| link.split_once('?'))
+                    .and_then(|(_, query)| {
+                        query
+                            .split('&')
+                            .find_map(|part| part.strip_prefix("after="))
+                    })
+                    .filter(|cursor| {
+                        !cursor.is_empty()
+                            && !cursor.contains(['#', '<', '>'])
+                            && !cursor.contains(char::is_whitespace)
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        let members = serde_json::from_str(body).map_err(|_| invalid())?;
+        Ok(Some(CursorPage { members, next }))
+    }
+
     /// Every member of a list endpoint with no total (`verify::list`),
     /// past whose last page it is refused; a 404 on any page is `None`.
     pub(crate) fn list<T: DeserializeOwned>(
@@ -664,6 +715,11 @@ impl Gh<'_> {
 }
 
 // --- the wire shapes ------------------------------------------------------------------
+
+pub(crate) struct CursorPage<T> {
+    pub(crate) members: Vec<T>,
+    pub(crate) next: Option<String>,
+}
 
 /// `GET /search/issues`: the items' numbers; `pull_request` is present on
 /// a pull request alone.
