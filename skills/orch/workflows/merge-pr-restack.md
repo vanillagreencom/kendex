@@ -93,6 +93,15 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/resolve-base-branch [WT_PATH]
    ```
 
+   The mode read with `--base` can execute the configured selector in preview and build repository tools before any validation run is recorded.
+
+   When preparing a prescribed cold-cache acceptance run, skip the separate mode read with `--base` in the acceptance target.
+
+   - If the declaration alone suffices, inspect the range command declaration directly or use an already-built matching runtime to run `--resolve-mode` without `--base`. That query reports `range` or `full` without resolving a base or running the selector. The `orch-runtime` wrapper can build a missing matching runtime before it handles the query.
+   - Set up the approved caches and start measurement and accounting before any invocation that can build in the acceptance target. Include runtime bootstrap and tool builds in the single validation launch's measurement or handle them as the approved protocol specifies.
+
+   For an ordinary clean restack, read the mode with the base.
+
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --resolve-mode --worktree [WT_PATH] --base origin/[BASE_BRANCH]
    ```
