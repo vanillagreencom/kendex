@@ -632,13 +632,12 @@ pub struct MarksAsk<'a> {
 /// name the account to leave. An unmeasured figure is its own answer, never
 /// a mark that lifted and never zero.
 pub fn judge_marks(ask: &MarksAsk) -> crate::error::Result<Marks> {
-    judge_marks_with_clock(ask, &agent_runtime::clock::SystemClock, None)
+    judge_marks_with_clock(ask, &agent_runtime::clock::SystemClock)
 }
 
 fn judge_marks_with_clock(
     ask: &MarksAsk,
     clock: &dyn agent_runtime::clock::Clock,
-    reads: Option<&super::hosted::PassReads>,
 ) -> crate::error::Result<Marks> {
     let settings = ask.settings;
     let context_pct = settings.marks.context_pct.get()?;
@@ -698,7 +697,7 @@ fn judge_marks_with_clock(
             snapshot: ask.now,
             clock,
         };
-        accounts::pick_account_for_marks(settings, ask.fleet_path, ask.host, request, time, reads)
+        accounts::pick_account_for_marks(settings, ask.fleet_path, ask.host, request, time)
     };
     let account = ask.caller.own_account(harness, &mut pick, trigger, ask.now);
     let memory = match (memory_pct, &ask.caller.identity) {
@@ -4034,43 +4033,39 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
                     now: tick.wall,
                 },
                 tick.clock,
-                Some(reads),
             )
             .map_err(|e| e.to_string())
         };
         let walk = |request: &WalkRequest| {
-            accounts::walk_with_reads(
+            accounts::walk(
                 &ctx.settings,
                 &ctx.path,
                 &occupancy_host,
                 None,
                 request,
                 time,
-                Some(reads),
             )
         };
         // The lane walk a worker's recovery lands it by, the lane's own
         // charge left out, and the record's own relaunch of an exited lane.
         let lane_walk = |item: &str, request: &WalkRequest| {
-            accounts::walk_with_reads(
+            accounts::walk(
                 &ctx.settings,
                 &ctx.path,
                 &occupancy_host,
                 Some(item),
                 request,
                 time,
-                Some(reads),
             )
             .map_err(|e| e.to_string())
         };
         let exited = |lane: &crate::state::Lane| {
-            crate::effects::relaunch::composed_with_reads(
+            crate::effects::relaunch::composed(
                 &ctx.settings,
                 &ctx.path,
                 &lane.item,
                 &occupancy_host,
                 time,
-                Some(reads),
             )
             .map_err(|e| e.to_string())
         };
@@ -4189,8 +4184,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
             // fleet's checkout and settings for a record naming no
             // repository of its own.
             let gh = std::path::PathBuf::from("gh");
-            let roster =
-                || accounts::roster_with_reads(&ctx.settings, None, time, &ctx.path, Some(reads));
+            let roster = || accounts::roster(&ctx.settings, None, time);
             let hosted_reads = super::hosted::Reads {
                 gh: &gh,
                 roster: &roster,

@@ -151,8 +151,13 @@ pub fn register(
         crate::schedule::Duty::Heartbeat,
         with_recovery(recovery, Arc::clone(&ctx)),
     );
-    runner.register_account_reset(Box::new(move |tick, reads| {
-        Ok(run(&ctx, tick, Pass::AccountReset, reads))
+    runner.register_account_reset(Box::new(move |tick| {
+        Ok(run(
+            &ctx,
+            tick,
+            Pass::AccountReset,
+            &super::hosted::PassReads::default(),
+        ))
     }));
 }
 
@@ -443,22 +448,15 @@ fn wall_verdict(
     listings: &mut BTreeMap<String, Option<Roster>>,
     placement: (&str, &str, &str),
     time: ReadTime<'_>,
-    reads: &super::hosted::PassReads,
 ) -> String {
     let (placed_host, harness_word, model) = placement;
     let unjudged = format!("verdict=unjudged harness={harness_word}");
     // The item's host as recorded, `local` included: the judge reads a
     // local item on this machine's listing whatever provider is set.
     let listing = listings.entry(placed_host.to_owned()).or_insert_with(|| {
-        accounts::roster_with_reads(
-            &ctx.settings,
-            Some(placed_host),
-            time,
-            &ctx.path,
-            Some(reads),
-        )
-        .map_err(|cause| note("accounts", &cause))
-        .ok()
+        accounts::roster(&ctx.settings, Some(placed_host), time)
+            .map_err(|cause| note("accounts", &cause))
+            .ok()
     });
     let Some(listing) = listing else {
         return unjudged;
@@ -479,7 +477,7 @@ fn wall_verdict(
         model: (model != "-").then(|| model.to_owned()),
         ..PickRequest::new(harness)
     };
-    match accounts::pick_fleet_with_reads(
+    match accounts::pick_fleet(
         &ctx.settings,
         &ctx.path,
         host,
@@ -488,7 +486,6 @@ fn wall_verdict(
         &request,
         Naming::Judge,
         time,
-        Some(reads),
     ) {
         PickAnswer::Lane(_) => "verdict=queue".to_owned(),
         PickAnswer::None {
@@ -530,7 +527,6 @@ fn owed_verdict(
     listings: &mut BTreeMap<String, Option<Roster>>,
     owed: &OwedItem,
     time: ReadTime<'_>,
-    reads: &super::hosted::PassReads,
 ) -> String {
     match &owed.delivery {
         Some(delivery) => format!("verdict=merged {delivery}"),
@@ -541,7 +537,6 @@ fn owed_verdict(
             listings,
             (&owed.host, &owed.harness, &owed.model),
             time,
-            reads,
         ),
     }
 }
@@ -562,7 +557,6 @@ fn recovery_account(
     host: &Host,
     record: Option<&Lane>,
     time: ReadTime<'_>,
-    reads: &super::hosted::PassReads,
 ) -> Option<crate::error::Result<()>> {
     let record = record.filter(|r| {
         matches!(r.status, LaneStatus::Stopped | LaneStatus::Parked)
@@ -591,7 +585,6 @@ fn recovery_account(
         Some(&record.item),
         host,
         time,
-        Some(reads),
     ))
 }
 
@@ -822,7 +815,7 @@ fn run(ctx: &Context, tick: &Tick, pass: Pass, reads: &super::hosted::PassReads)
         snapshot: tick.wall,
         clock: tick.clock,
     };
-    let roster = accounts::roster_with_reads(&ctx.settings, None, time, &ctx.path, Some(reads));
+    let roster = accounts::roster_in_fleet(&ctx.settings, None, time, &ctx.path);
     produce(ctx, tick, pass, time, roster, reads)
 }
 
@@ -1006,12 +999,7 @@ fn produce(
     let mut owed_verdicts: Vec<_> = owed
         .iter()
         .flatten()
-        .map(|item| {
-            (
-                item,
-                owed_verdict(ctx, &host, &mut listings, item, time, pass_reads),
-            )
-        })
+        .map(|item| (item, owed_verdict(ctx, &host, &mut listings, item, time)))
         .collect();
     let env = Env {
         now_secs: tick.wall,
@@ -1111,8 +1099,7 @@ fn produce(
                                 && !replaces;
                             let mut verdict = judge(candidate);
                             if matches!(verdict, Ok(lane::LaunchPlace::Worker)) {
-                                let account =
-                                    recovery_account(ctx, &host, record, time, pass_reads);
+                                let account = recovery_account(ctx, &host, record, time);
                                 let can_spend = match account {
                                     Some(Err(error)) => {
                                         verdict = Err(error);
@@ -1133,7 +1120,6 @@ fn produce(
                                                         r.model.as_deref().unwrap_or("-"),
                                                     ),
                                                     time,
-                                                    pass_reads,
                                                 ) == "verdict=queue"
                                             })
                                         }),
@@ -1166,9 +1152,7 @@ fn produce(
                             {
                                 continue;
                             }
-                            if let Some(account) =
-                                recovery_account(ctx, &host, record, time, pass_reads)
-                            {
+                            if let Some(account) = recovery_account(ctx, &host, record, time) {
                                 match account {
                                     Ok(()) => *verdict = "verdict=queue".to_owned(),
                                     Err(error) => {
