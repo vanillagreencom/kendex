@@ -6921,6 +6921,9 @@ esac
 /// An operation patches only the keys it writes.
 #[test]
 fn begin_round_mints_supersedes_and_opens_in_one_write() {
+    if !support::isolated_row("begin_round_mints_supersedes_and_opens_in_one_write") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = item_file(dir.path());
     let mut before = object(&path);
