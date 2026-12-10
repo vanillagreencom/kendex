@@ -1509,9 +1509,16 @@ class RootRelay:
                 # The delegate copies this follow-up into the home mailbox
                 # when its own presentation owns the Slack thread.
                 recorded = reference.get("presentation") or {}
-                if (envelope["owner_followup"] == "issue" and recorded.get("route")
-                        and ref in state.by_envelope and at >= horizon):
-                    yield events.with_body(envelope), "owner-followup", {"question": self.presentation_question(reference)}
+                if envelope["owner_followup"] == "issue":
+                    if at < horizon:
+                        continue
+                    question = None
+                    if recorded.get("route"):
+                        pending = ref not in state.carried and at_epoch(str(reference["at"])) >= horizon
+                        if ref not in state.by_envelope and ref not in closed and (pending or ref in state.unknown):
+                            continue
+                        question = self.presentation_question(reference)
+                    yield events.with_body(envelope), "owner-followup", {"question": question}
                 elif reference.get("kind") != "ask" or not recorded.get("presenter", "").startswith("jarvis-"):
                     if self.state.post_thread(str(ref)) is not None and at >= horizon:
                         yield events.with_body(envelope), "owner-followup", {}
@@ -1952,9 +1959,12 @@ class RootRelay:
             excerpt = message.get("text") or ""
         return re.sub(r"^(?:<@[^>]+> )*", "", excerpt).startswith(OVERDUE_ASK_TITLE)
 
-    def post_ask_issue(self, followup: Dict, question: Dict) -> None:
+    def post_ask_issue(self, followup: Dict, question: Optional[Dict]) -> None:
         ref = str(followup["ref"])
-        thread = self.state.threads[self.state.by_envelope[ref]]
+        thread = self.state.threads.get(self.state.by_envelope.get(ref, ""))
+        if thread is None or question is None:
+            self._out(followup, "notice", "refused", reason="presentation-unavailable")
+            return
         post = thread.presentations.get(ref, thread)
         link = followup["text"]
         try:
@@ -1976,15 +1986,14 @@ class RootRelay:
             self.api.post("chat.update", channel=post.channel or self.channel, ts=post.ts, **{body_arg: body})
         except Refusal as err:
             if err.key == "slack-api-failed":
-                # An ambiguous edit can have applied. Replying would duplicate its link.
+                # An ambiguous edit can have applied before Slack returned an error.
                 # https://docs.slack.dev/reference/methods/chat.update/#errors
                 if not err.error or err.error in ("unknown", "internal_error", "fatal_error"):
                     self._out(followup, "notice", "unknown")
                     print_refusal(err)
                     return
                 if err.error not in ("request_timeout", "service_unavailable", "ratelimited"):
-                    self._out(followup, "notice", "retry", reason=err.key, error=err.error)
-                    self.post_notice(followup)
+                    self._out(followup, "notice", "refused", reason=err.key, error=err.error)
                     return
             self.post_refused(err, followup, "notice")
             return
