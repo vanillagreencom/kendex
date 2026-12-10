@@ -1897,4 +1897,47 @@ post_identity_rows() {
 }
 post_identity_rows || bad "root post identity fixture completed" "$ERR"
 
+# --- refusal replies without the post scope -----------------------------------
+refusal_reply_scope_rows() {
+  local mode scopes attempts poll_rc scope last_error root channel outsider empty owner before
+  while read -r mode scopes attempts poll_rc scope; do
+    root="$(sk_new_root "refusal-scope-$mode")" || return 1
+    sk_bind "$root"
+    [ "$RC" = 0 ] || return 1
+    channel="$(sk_channel "$root")" || return 1
+    printf '[env]\nSLACK_POST_NAME = "Named overseer"\n' >"$root/kendex.settings.toml" || return 1
+    sk_ctl /_test/oauth-scopes "{\"scopes\":$scopes}" >/dev/null || return 1
+    sk_poll "$root"
+    [ "$RC" = 0 ] || return 1
+    last_error=''
+    if [ "$mode" = absent-header ]; then
+      sk_ctl /_test/fault '{"method":"chat.postMessage","error":"missing_scope","times":2}' >/dev/null || return 1
+      last_error='slack-api-failed=chat.postMessage error=missing_scope'
+    fi
+    outsider="$(sk_inject "$channel" U404 'Do not deliver this outsider message')" || return 1
+    empty="$(sk_inject "$channel" U001 '')" || return 1
+    owner="$(sk_inject "$channel" U001 'Deliver after both refusals')" || return 1
+    before="$(calls_of chat.postMessage)" || return 1
+    sk_poll "$root"
+    assert_eq "$RC|$(jq -r .last_error "$root/tmp/slack/status.json")" "$poll_rc|$last_error" \
+      "$mode: the poll retains the cause when Slack refuses a reply"
+    assert_eq "$(jq -cs --arg outsider "$outsider" --arg empty "$empty" '
+      [.[] | select(.t == "in" and (.ts == $outsider or .ts == $empty)) | [.kind, .reason]]
+    ' "$(sk_journal "$root")")" '[["ignored","not-owner"],["ignored","no-text"]]' \
+      "$mode: catch-up journals both ignored reasons"
+    assert_eq "$(directives "$root")|$(jq -r .seen_ts "$root/tmp/slack/status.json")" \
+      "$channel:$owner Deliver after both refusals|$owner" "$mode: catch-up delivers the later owner message and advances"
+    assert_eq "$(calls_of chat.postMessage)|$(sk_ctl /_test/state | jq -c --arg channel "$channel" '
+      [.messages[$channel][] | select(.bot_id)]')" "$((before + attempts))|[]" \
+      "$mode: a refused reply never lands under the default identity"
+    sk_run -- listen --status --root "$root"
+    assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+      "0|slack: slack-relay=$root|failing|$scope" "$mode: status names the root and the confirmed missing grant"
+  done <<'ROWS'
+known-grant-missing "chat:write" 0 0 chat:write.customize
+absent-header null 2 1
+ROWS
+}
+refusal_reply_scope_rows || bad "refusal reply scope fixture completed" "$ERR"
+
 sk_summary

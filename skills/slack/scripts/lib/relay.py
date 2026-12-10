@@ -672,6 +672,7 @@ class RootRelay:
         self.skipped = ScratchKeys()
         self.last_ok: Optional[float] = None
         self.post_failed: Optional[Refusal] = None
+        self.refusal_reply_error: Optional[Refusal] = None
         self.names: Dict[str, str] = {}
         # Socket Mode acknowledges before delivery. History cannot recover
         # an old-thread reply, so its root retains the event until handled.
@@ -713,6 +714,10 @@ class RootRelay:
         if isinstance(self.post_identity, Refusal):
             raise self.post_identity.with_traceback(None)
         return self.api.post("chat.postMessage", channel=self.channel, **self.post_identity, **body)
+
+    @property
+    def post_scope_missing(self) -> bool:
+        return isinstance(self.post_identity, dict) and bool(self.post_identity) and self.api.post_scope_missing
 
     @property
     def presenter(self) -> str:
@@ -826,6 +831,8 @@ class RootRelay:
                     raise
                 print_refusal(err)
                 self.catch_up_at = self.clock() + err.retry_after
+        self.post_failed = self.post_failed or self.refusal_reply_error
+        self.refusal_reply_error = None
         if self.post_failed is None:
             try:
                 self.post_pending()
@@ -1085,6 +1092,17 @@ class RootRelay:
             self.journal.append(t="thread", ts=thread.ts, seen=replies[-1]["ts"])
         return True
 
+    def ignore_message(self, ts: str, thread_ts: str, reason: str, reply: str) -> None:
+        if not isinstance(self.post_identity, Refusal) and not self.post_scope_missing:
+            try:
+                self.post_message(thread_ts=thread_ts, text=reply)
+            except Refusal as err:
+                if err.key != "slack-api-failed" or err.error != "missing_scope":
+                    raise
+                # Report Slack's refusal in the poll after inbound delivery.
+                self.refusal_reply_error = err.with_traceback(None)
+        self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason=reason)
+
     def handle(self, message: Dict, bot_user: str, path: str = "catch-up", page: Optional[Page] = None,
                active: bool = True) -> None:
         ts = str(message["ts"])
@@ -1106,16 +1124,12 @@ class RootRelay:
             self.ready()
         user = str(message.get("user", ""))
         if user not in self.binding.owner_ids.values():
-            if not isinstance(self.post_identity, Refusal):
-                self.post_message(thread_ts=thread_ts, text=NOT_OWNER)
-            self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason="not-owner")
+            self.ignore_message(ts, thread_ts, "not-owner", NOT_OWNER)
             return
         text = plain((message.get("text") or "").strip(), self.user_name)
         lines = ([text] if text else []) + self.fetch_files(message)
         if not lines:
-            if not isinstance(self.post_identity, Refusal):
-                self.post_message(thread_ts=thread_ts, text=NO_TEXT)
-            self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason="no-text")
+            self.ignore_message(ts, thread_ts, "no-text", NO_TEXT)
             return
         text = "\n".join(lines)
         delivery = f"{self.channel}:{ts}"
@@ -2168,9 +2182,7 @@ class RootRelay:
                 "connection_error": connection_error,
                 "held_by": JARVIS_SESSION if self.state.held else "",
                 "app_in_channel": self.app_in_channel,
-                "post_scope_missing": (
-                    isinstance(self.post_identity, dict) and bool(self.post_identity) and self.api.post_scope_missing
-                ),
+                "post_scope_missing": self.post_scope_missing,
             },
         )
 
