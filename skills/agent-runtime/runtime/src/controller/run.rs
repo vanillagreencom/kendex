@@ -6,6 +6,7 @@
 //! open controller intent. An intent whose recorded owner still runs, or
 //! cannot be read, is that owner's: its reconcile records nothing.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::time::Duration;
 
@@ -123,6 +124,20 @@ fn persisted(intent: &str, error: Error) -> Error {
     }
 }
 
+/// Jarvis policy recovery can retry only after a proven refusal to admit a
+/// fresh transfer. Keep the original diagnostic beside that proof.
+fn transfer_refused(error: Error) -> Error {
+    let mut fields = Refusal::from(&error).fields;
+    if let Error::Io { source, .. } = &error {
+        fields.push(("cause".to_owned(), source.to_string()));
+    }
+    fields.push(("transfer_admission".to_owned(), "refused".to_owned()));
+    Error::Refused {
+        key: error.key(),
+        fields,
+    }
+}
+
 /// Judge, admit and commit `request`, then run, hand off or reconcile the
 /// live effect its intent names.
 pub fn request(run: &Run, request: &Request) -> Result<Answered> {
@@ -141,28 +156,47 @@ pub fn request(run: &Run, request: &Request) -> Result<Answered> {
     } else {
         Vec::new()
     };
+    let fresh_transfer = Cell::new(false);
     let persisted_report = apply_at(
         run.engine.path,
         request,
         run.engine.env,
         run.engine.locking,
         |current| {
-            admit_fresh()?;
-            if let Request::RequestTransfer(r) = request
-                && r.recovery
-                    .as_ref()
-                    .is_some_and(|recovery| recovery.prepared.is_some())
-            {
-                return Err(Error::refused("model-handoff-requires-orch", &[]));
-            }
-            TransferReach::resolve(
-                run.settings.engine.launch_host.get()?,
+            let check_request = || {
+                admit_fresh()?;
+                if let Request::RequestTransfer(r) = request
+                    && r.recovery
+                        .as_ref()
+                        .is_some_and(|recovery| recovery.prepared.is_some())
+                {
+                    return Err(Error::refused("model-handoff-requires-orch", &[]));
+                }
+                run.settings.engine.launch_host.get()
+            };
+            let launch_host = check_request().map_err(transfer_refused)?;
+            let reach = TransferReach::resolve(
+                launch_host,
                 run.engine.reach.socket.clone(),
                 current,
                 run.engine.settings,
-            )
+            )?;
+            // A repeat that found a standing intent skips preparation. Its
+            // failed lock open cannot prove that no transfer was admitted.
+            fresh_transfer.set(true);
+            Ok(reach)
         },
-    )?;
+    )
+    .map_err(|error| {
+        if fresh_transfer.get()
+            && matches!(&error, Error::Io { operation: "open-lock", path, .. }
+                if *path == record::lock_path(run.engine.path))
+        {
+            transfer_refused(error)
+        } else {
+            error
+        }
+    })?;
     let standing = match &persisted_report {
         Report::RequestTransfer(t) => Some(&t.effect),
         Report::StartController(s) => Some(&s.effect),

@@ -2097,7 +2097,9 @@ class PolicyRecoveryContract(unittest.TestCase):
         Session, Refusal = module["Session"], module["Refusal"]
         rows = (
             ("roomless", "handover-failed", ["handoff", "walk", "walk", "walk", "transfer"]),
-            ("admission-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
+            ("verify-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
+            ("lock-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
+            ("lock-unmarked", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
             ("terminal-failure", "handover-failed",
              ["handoff", "walk", "transfer", "reconcile", "walk", "walk", "transfer"]),
             ("unclaimed-no-mark", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
@@ -2107,7 +2109,7 @@ class PolicyRecoveryContract(unittest.TestCase):
         )
         for row, first_refusal, expected_effects in rows:
             with self.subTest(row=row), tempfile.TemporaryDirectory() as directory:
-                retry_blocked = row in ("unclaimed-no-mark", "settle-unread", "binary-missing")
+                retry_blocked = row in ("lock-unmarked", "unclaimed-no-mark", "settle-unread", "binary-missing")
                 root = Path(directory).resolve()
                 handoff = root / "state/handoff.md"
                 handoff.parent.mkdir()
@@ -2159,9 +2161,18 @@ class PolicyRecoveryContract(unittest.TestCase):
                         request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
                         self.assertEqual(request["expected"]["generation"], 1)
                         submissions.append(request["successor"]["account"])
-                        if row == "admission-refused" and not repaired:
-                            return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"],
-                                                                      ["value", "0"]])
+                        if row == "verify-refused" and not repaired:
+                            return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_TMUX_VERIFY_SECS"],
+                                                                      ["value", "0"],
+                                                                      ["transfer_admission", "refused"]])
+                        if row in ("lock-refused", "lock-unmarked") and not repaired:
+                            fields = [["operation", "open-lock"], ["path", str(root / "fleet.json.lock")]]
+                            if row == "lock-refused":
+                                fields.append(["transfer_admission", "refused"])
+                            else:
+                                status["open_intents"] = [{"id": "transfer", "op": "request-transfer",
+                                                           "target": "controller"}]
+                            return refused(argv, "io-failed", fields)
                         if row == "binary-missing" and not repaired:
                             # A launch can fail without marking the account.
                             # Only controller transfer --effect-exit includes
@@ -2191,7 +2202,7 @@ class PolicyRecoveryContract(unittest.TestCase):
                             status.update(open_intents=[], recorded=dict(controller, unproved=[
                                 {"account": successor["account"], "note": "successor-not-ready",
                                  "at": "2026-12-10T00:00:00Z"}]))
-                        elif row in ("unclaimed-no-mark", "settle-unread"):
+                        elif row in ("lock-unmarked", "unclaimed-no-mark", "settle-unread"):
                             status.update(open_intents=[])
                         elif repaired:
                             publish(successor)
@@ -2214,8 +2225,10 @@ class PolicyRecoveryContract(unittest.TestCase):
                         instance.succeed(policy_failed=binding)
                     self.assertEqual(failed.exception.reason, first_refusal)
                     self.assertEqual(status["recorded"]["generation"], 1)
-                    if row == "admission-refused":
-                        self.assertEqual(failed.exception.cause, "setting-invalid")
+                    if row in ("verify-refused", "lock-refused"):
+                        self.assertNotIn("policy_submission", instance.read())
+                        self.assertEqual(failed.exception.cause,
+                                         "setting-invalid" if row == "verify-refused" else "io-failed")
                     if row == "binary-missing":
                         # The watch routes detail into the policy recovery event.
                         self.assertIn("harness-binary-missing", failed.exception.detail)
@@ -2231,6 +2244,7 @@ class PolicyRecoveryContract(unittest.TestCase):
                             session().succeed(policy_failed=binding)
                         self.assertEqual(stale.exception.cause, "policy-controller-changed")
                     elif retry_blocked:
+                        self.assertEqual(instance.read()["policy_submission"]["binding"], binding)
                         repaired = True
                         with self.assertRaises(Refusal) as without_evidence:
                             session().succeed(policy_failed=binding)
@@ -2241,6 +2255,8 @@ class PolicyRecoveryContract(unittest.TestCase):
                         answer, code = session().succeed(policy_failed=binding)
                         selected = fallback if row == "terminal-failure" else successor
                         self.assertEqual((answer["account"], code), (selected["account"], 0))
+                        if row in ("verify-refused", "lock-refused"):
+                            self.assertEqual(submissions, [successor["account"], successor["account"]])
                     self.assertEqual(effects, expected_effects)
                     if row == "terminal-failure":
                         self.assertEqual(submissions, [successor["account"], fallback["account"]])
