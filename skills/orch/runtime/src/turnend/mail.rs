@@ -18,7 +18,7 @@ use super::identity::{Lane, Seat, shell_quoted};
 use super::payload::{Caller, Payload};
 use super::role::Binding;
 use super::{Answer, Arm, Flow, Turn, Vars};
-use crate::mailbox::{Mailbox, Noticed, Refusal, standing_halt};
+use crate::mailbox::{Envelope, Mailbox, Noticed, Refusal, standing_halt};
 use crate::state::{self, ItemState};
 use crate::validate::files;
 use crate::watch::claim;
@@ -164,12 +164,17 @@ pub(super) fn check(
         return Err(turn.refuse(said, ""));
     }
     let count = peeked.unread.len();
-    let lines = peeked
-        .unread
-        .iter()
-        .map(|(line, _)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let advisory = if overseer
+        && peeked
+            .unread
+            .iter()
+            .any(|(_, envelope)| takes_advisory(envelope))
+    {
+        overseer_advisory(turn, vars, lane).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let lines = delivery_lines(&peeked.unread, &advisory);
     let command = command.filter(|_| turn.caller == Caller::Lead);
     let unread = if overseer {
         Said::OverseerUnread {
@@ -219,6 +224,38 @@ pub(super) fn check(
         None,
         (!prompt_on_copilot).then_some(ack),
     ))
+}
+
+fn takes_advisory(envelope: &Envelope) -> bool {
+    envelope.kind() == "ask"
+}
+
+fn overseer_advisory(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Option<String> {
+    let settings = super::marks::marks_settings(turn, &lane.root, vars.private_env).ok()?;
+    let path = settings
+        .roots
+        .project
+        .join(settings.overseer_mail_advisory_file?);
+    // A named pipe or device can wait for a writer instead of yielding text.
+    if !std::fs::metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn delivery_lines(unread: &[(String, Envelope)], advisory: &str) -> String {
+    let mut lines = String::new();
+    for (line, envelope) in unread {
+        if !lines.is_empty() && !lines.ends_with('\n') {
+            lines.push('\n');
+        }
+        lines.push_str(line);
+        if !advisory.is_empty() && takes_advisory(envelope) {
+            lines.push('\n');
+            lines.push_str(advisory);
+        }
+    }
+    lines
 }
 
 /// A launched lane's harness question tool, refused after the halt arm has

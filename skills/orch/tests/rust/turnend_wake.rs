@@ -1151,6 +1151,69 @@ fn a_data_notice_handed_over_at_a_turn_end_is_framed_as_data_from_its_source() {
     assert_eq!(overseer_cursor(&world), "1");
 }
 
+/// Hook-only delivery of the mailbox's owner ask, ask with choices, notice
+/// and data envelope. The selected text file may be absent or unreadable.
+#[test]
+fn overseer_mail_advisory_is_printed_beneath_each_ask_and_mail_is_acknowledged() {
+    let ask = json!({"id": "a1", "kind": "ask", "to": "owner", "text": "Review this change?", "ask_type": "decision"});
+    let choice = json!({"id": "a2", "kind": "ask", "to": "owner", "options": ["yes", "no"], "text": "Ship this change?", "ask_type": "decision"});
+    let notice = json!({"id": "n1", "kind": "notice", "text": "Review finished."});
+    let data = json!({"id": "d1", "kind": "data", "from": "owner", "source": "fixture", "text": "Review count: 2."});
+    let mail = format!("{ask}\n{choice}\n{notice}\n{data}\n");
+    let advisory = "  Does the owner need to decide?\n\nWhere is the evidence?  \n";
+    let annotated = format!("{ask}\n{advisory}{choice}\n{advisory}{notice}\n{data}\n");
+    for (name, setting, file, delivered) in [
+        (
+            "configured",
+            true,
+            Some(advisory.as_bytes()),
+            annotated.as_str(),
+        ),
+        ("unset", false, Some(advisory.as_bytes()), mail.as_str()),
+        ("missing", true, None, mail.as_str()),
+        ("invalid UTF-8", true, Some(&[0xff]), mail.as_str()),
+    ] {
+        let world = TurnWorld::new();
+        let (mut env, account) = claude_on(&world, PANE);
+        env.push((
+            "LANE_MAIL_CLI".to_owned(),
+            lane_mail().display().to_string(),
+        ));
+        world.plant_fleet(world.controller(PANE, "claude", &account, SESSION));
+        if setting {
+            fs::write(
+                world.checkout.join("kendex.settings.toml"),
+                "[env]\nORCH_OVERSEER_MAIL_ADVISORY_FILE = 'advisory.txt'\n",
+            )
+            .unwrap();
+        }
+        if let Some(bytes) = file {
+            fs::write(world.checkout.join("advisory.txt"), bytes).unwrap();
+        }
+        let mailbox = overseer_box(&world);
+        fs::create_dir_all(&mailbox).unwrap();
+        fs::write(mailbox.join("to-lane.jsonl"), &mail).unwrap();
+
+        let out = world.turn_with(
+            program(binary()),
+            &world.checkout,
+            "claude",
+            &[],
+            &json!({"session_id": SESSION}).to_string(),
+            &env,
+        );
+        assert_eq!(out.code, 2, "{name}: {}", out.stderr);
+        assert_eq!(
+            out.keyed().first(),
+            Some(&"unread=4"),
+            "{name}: {}",
+            out.stderr
+        );
+        assert!(out.stderr.ends_with(delivered), "{name}: {}", out.stderr);
+        assert_eq!(overseer_cursor(&world), "4", "{name}");
+    }
+}
+
 /// The overseer's finished tool call that hands its mailbox over carries
 /// the call's own notice ahead of the mail, once: the gap is recorded told,
 /// so the next call hands the mail alone.
