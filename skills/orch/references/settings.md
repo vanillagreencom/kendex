@@ -147,6 +147,7 @@ See [orch-env](../scripts/orch-env) for the mode and its composed defaults, [age
 | `PM_CREATE_AUTONOMY` | Audit creation and cancellation: project-management's README. |
 | `AGENT_RUNTIME_QUESTION_TOOL` | `off` or `overseer`: whether a launched controller keeps the harness's question dialog. |
 | `ORCH_ASK_WAIT_MINUTES` | Minutes an owner ask waits when `lane-mail` gets no `--wait`. |
+| `ORCH_OVERSEER_MAIL_ADVISORY_FILE` | Text file the hook reads when it delivers asks from the overseer mailbox. It prints the file's lines in order beneath each `ask` envelope, including asks without choices. |
 | `LINEAR_OWNER_ASK_TEAM` | Destination team for ask issues. |
 | `LINEAR_OWNER_ASK_PROJECT` | Destination project for ask issues. |
 | `ORCH_OWNER_EMAIL` | The Linear account assigned to ask issues. |
@@ -156,6 +157,7 @@ The keys' rules, in the table's order:
 
 - `ORCH_USER_MODE`: the default is `engineer`. An unrecognized value uses the default.
 - `AGENT_RUNTIME_QUESTION_TOOL`: a worker never keeps the dialog.
+- `ORCH_OVERSEER_MAIL_ADVISORY_FILE`: relative paths start at the checkout. A hook carrier may trim trailing whitespace at the end of delivery. The hook delivers and acknowledges the mail as usual when the setting is empty or the file is missing or unreadable.
 - Set both destination keys to project owner asks into Linear. Leave both unset for a mailbox-only installation.
 - `KENDEX_USER_EMAIL` supplies the owner account when `ORCH_OWNER_EMAIL` is unset.
 - `ORCH_VERIFY_SCHEDULE`: it starts nothing.

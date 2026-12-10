@@ -1027,7 +1027,8 @@ impl Said {
     }
 
     /// The whole text: the keyed line, its explanation and, where a command
-    /// wrote one, the cause under them. No trailing newline.
+    /// wrote one, the cause under them. The mail explanation preserves any
+    /// trailing newline in its advisory.
     pub fn text(&self, cause: &str) -> String {
         let (key, value) = self.key();
         let mut text = format!("lane-mail-check: {key}={value}\n{}", self.explanation());

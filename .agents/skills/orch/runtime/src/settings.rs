@@ -164,6 +164,7 @@ pub const EXTERNAL_TRIAGE_KEY: &str = "ORCH_EXTERNAL_TRIAGE";
 /// separated by whitespace, lowercased and deduplicated as the shell
 /// `orch_connected_repos` reads them.
 pub const CONNECTED_REPOS_KEY: &str = "ORCH_CONNECTED_REPOS";
+const OVERSEER_MAIL_ADVISORY_FILE_KEY: &str = "ORCH_OVERSEER_MAIL_ADVISORY_FILE";
 /// The owner assigned to Linear ask issues.
 pub const OWNER_EMAIL_KEY: &str = "ORCH_OWNER_EMAIL";
 /// The fallback for `ORCH_OWNER_EMAIL`.
@@ -382,6 +383,7 @@ const READ_KEYS: &[&str] = &[
     REVIEW_TARGETS_KEY,
     LANE_WRITABLE_KEY,
     MERGE_AUTONOMY_KEY,
+    OVERSEER_MAIL_ADVISORY_FILE_KEY,
     HOST_ACCOUNTS_TIMEOUT_KEY,
     crate::provider::MAX_CALLS_KEY,
     crate::provider::BUSY_WAIT_KEY,
@@ -650,6 +652,8 @@ pub struct Settings {
     /// readers take.
     pub claim_store: PathBuf,
     pub lane_mail_cli: PathBuf,
+    /// Text to print with asks the turn-end hook delivers to the overseer.
+    pub(crate) overseer_mail_advisory_file: Option<PathBuf>,
     /// The mailbox and tmux server a watch's start named on its command
     /// line; `None` in every other process. `effects::fleet_mailbox` and
     /// `effects::fleet_reach` are its readers.
@@ -1248,6 +1252,7 @@ pub fn load(
         cloud_lane_cap,
         claim_store,
         lane_mail_cli,
+        overseer_mail_advisory_file: get(OVERSEER_MAIL_ADVISORY_FILE_KEY).map(PathBuf::from),
         reach: None,
         lane_relaunch: None,
         private_env: flags.private_env,
