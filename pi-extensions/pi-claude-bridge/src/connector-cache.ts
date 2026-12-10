@@ -74,9 +74,9 @@ function connectorCacheScopeDigest(scopeKey: string): string {
  * write into someone else's tree. Hashed rather than escaped because a config
  * dir is an arbitrary absolute path.
  */
-export function connectorCachePath(scopeKey: string = connectorCacheScopeKey()): string {
+export function connectorCachePath(scopeKey: string = connectorCacheScopeKey(), piDir: string = piUserDir()): string {
 	const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
-	return join(piUserDir(), "connector-cache", `${digest}.json`);
+	return join(piDir, "connector-cache", `${digest}.json`);
 }
 
 /**
@@ -86,10 +86,12 @@ export function connectorCachePath(scopeKey: string = connectorCacheScopeKey()):
 export function readCachedConnectors(
 	scopeKey: string = connectorCacheScopeKey(),
 	now: number = Date.now(),
+	piDir: string = piUserDir(),
 ): ConnectorEntry[] | undefined {
+	const path = connectorCachePath(scopeKey, piDir);
 	let raw: string;
 	try {
-		raw = readFileSync(connectorCachePath(scopeKey), "utf8");
+		raw = readFileSync(path, "utf8");
 	} catch {
 		return undefined;
 	}
@@ -99,7 +101,7 @@ export function readCachedConnectors(
 	} catch (error) {
 		// A corrupt cache degrades to the no-cache path by contract, but silently
 		// doing so on every turn is how a bad file hides forever.
-		debug(`connector-cache: corrupt cache ${connectorCachePath(scopeKey)}:`, error instanceof Error ? error.message : String(error));
+		debug(`connector-cache: corrupt cache ${path}:`, error instanceof Error ? error.message : String(error));
 		return undefined;
 	}
 	if (parsed?.version !== CACHE_VERSION) return undefined;
@@ -124,9 +126,10 @@ export function writeCachedConnectors(
 	connectors: ConnectorEntry[],
 	scopeKey: string = connectorCacheScopeKey(),
 	now: number = Date.now(),
+	piDir: string = piUserDir(),
 ): boolean {
 	if (!Array.isArray(connectors)) return false;
-	const path = connectorCachePath(scopeKey);
+	const path = connectorCachePath(scopeKey, piDir);
 	try {
 		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 		writeFileSync(

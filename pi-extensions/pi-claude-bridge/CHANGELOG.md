@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.1.1
+
+- If the host switches profiles while a turn waits for Google Calendar, the connector cache stays in the original Pi directory and the Claude child can resume a conversation rebuilt in its original profile.
+
 ### 5.1.0
 
 - Pi integrations can keep the account default, turn off account connectors, or require only Google Calendar for one session. Each new Claude Code child uses the current scope. Requests marked `cacheRetention: "none"` do not load account connectors or change the session's scope.

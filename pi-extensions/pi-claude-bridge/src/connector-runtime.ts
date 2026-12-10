@@ -12,6 +12,7 @@ import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } f
 import { connectorServerName, listAccountConnectors, resolveClaudeOAuth, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
+import { piUserDir } from "./package-config.js";
 
 export type SessionConnectorScope = "account-default" | "none" | "required-google-calendar";
 type ScopedConnectors = Exclude<SessionConnectorScope, "account-default">;
@@ -73,14 +74,14 @@ export type ConnectorQueryScope = {
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
-	return accountDefaultScopeForEnvironment(enabled, connectorCredentialEnv(claudeConfigDir));
+	return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(claudeConfigDir));
 }
 
-function accountDefaultScopeForEnvironment(enabled: boolean, env: NodeJS.ProcessEnv): ConnectorQueryScope {
+function accountDefaultScopeForSource(enabled: boolean, source: ConnectorInventorySource): ConnectorQueryScope {
 	return {
 		enableCloudMcp: enabled,
 		nativeCloudDiscovery: enabled,
-		connectorServers: enabled ? snapshotForEnvironment(env) : {},
+		connectorServers: enabled ? snapshotForSource(source) : {},
 	};
 }
 
@@ -95,10 +96,10 @@ function requiredConnectorRefusal(enabled: boolean): "disabled" | "declarations"
 export function prepareConnectorInventory(
 	scope: SessionConnectorScope,
 	connectorsEnabled: () => boolean,
-	env: NodeJS.ProcessEnv,
+	source: ConnectorInventorySource,
 ): Promise<ConnectorInventoryRead> | undefined {
 	if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined) {
-		return loadConnectorServers(env);
+		return loadConnectorServers(source);
 	}
 	return undefined;
 }
@@ -106,12 +107,12 @@ export function prepareConnectorInventory(
 export function resolveConnectorQueryScope(
 	scope: SessionConnectorScope,
 	enabled: boolean,
-	env: NodeJS.ProcessEnv,
+	source: ConnectorInventorySource,
 	inventory?: ConnectorInventoryRead,
 ): ConnectorQueryScope {
 	switch (scope) {
 		case "account-default":
-			return accountDefaultScopeForEnvironment(enabled, env);
+			return accountDefaultScopeForSource(enabled, source);
 		case "none":
 			return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
 		case "required-google-calendar": {
@@ -145,8 +146,12 @@ export function readCredentialFile(path: string): string | undefined {
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
 export type ConnectorInventoryRead = CompleteInventory | { ok: false; cause: "credentials" | "inventory" };
+type PendingConnectorInventory = {
+	result: Promise<ConnectorInventoryRead>;
+	piDirs: Set<string>;
+};
 const connectorServerCache = new Map<string, CompleteInventory>();
-const connectorServerPending = new Map<string, Promise<ConnectorInventoryRead>>();
+const connectorServerPending = new Map<string, PendingConnectorInventory>();
 // Epoch ms of the last FAILED inventory attempt per scope, so a persistently
 // failing account cools down instead of issuing one HTTPS request per turn
 //  Missing credentials are exempt: that check is a local file read
@@ -184,16 +189,25 @@ export function connectorCredentialEnv(claudeConfigDir?: string, base: NodeJS.Pr
 	};
 }
 
+type ConnectorInventorySource = {
+	env: NodeJS.ProcessEnv;
+	piDir: string;
+};
+
+export function captureConnectorInventorySource(claudeConfigDir?: string, base?: NodeJS.ProcessEnv): ConnectorInventorySource {
+	return { env: connectorCredentialEnv(claudeConfigDir, base), piDir: piUserDir() };
+}
+
 // Account-default callers prime on registration and read a synchronous
 // snapshot. Only an explicit required-connector query waits for live results
 // and bypasses the background prime's cooldown.
 export function primeConnectorServers(claudeConfigDir?: string, overrides: PrimeConnectorOverrides = {}): void {
-	primeForEnvironment(connectorCredentialEnv(claudeConfigDir), overrides);
+	primeForSource(captureConnectorInventorySource(claudeConfigDir), overrides);
 }
 
-function primeForEnvironment(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOverrides = {}): void {
-	const key = connectorMemoryKey(env);
-	if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
+function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
+	const key = connectorMemoryKey(source.env);
+	if (joinPendingConnectorRead(key, source.piDir) || connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -201,14 +215,21 @@ function primeForEnvironment(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOv
 		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
-	void loadConnectorServers(env, overrides);
+	void loadConnectorServers(source, overrides);
 }
 
-function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorInventoryRead> {
-	const key = connectorMemoryKey(env);
-	const cacheKey = connectorCacheScopeKey(env);
+function joinPendingConnectorRead(key: string, piDir: string): Promise<ConnectorInventoryRead> | undefined {
 	const pending = connectorServerPending.get(key);
+	pending?.piDirs.add(piDir);
+	return pending?.result;
+}
+
+function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorInventoryRead> {
+	const key = connectorMemoryKey(env);
+	const pending = joinPendingConnectorRead(key, piDir);
 	if (pending) return pending;
+	const cacheKey = connectorCacheScopeKey(env);
+	const piDirs = new Set([piDir]);
 	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
 		const fail = (reason: string, error?: unknown): ConnectorInventoryRead => {
 			const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
@@ -234,9 +255,12 @@ function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorO
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
-			// Persist completed inventories, including an empty account.
-			if (writeCachedConnectors(inventory.connectors, cacheKey)) {
-				debug(`connectors: cached ${inventory.connectors.length} entries`);
+			// The credential scope shares a fetch across Pi directories, but each
+			// participating directory needs the completed snapshot for cold starts.
+			for (const dir of piDirs) {
+				if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
+					debug(`connectors: cached ${inventory.connectors.length} entries`);
+				}
 			}
 			return inventory;
 		} catch (error) {
@@ -245,25 +269,25 @@ function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorO
 			connectorServerPending.delete(key);
 		}
 	});
-	connectorServerPending.set(key, attempt);
+	connectorServerPending.set(key, { result: attempt, piDirs });
 	return attempt;
 }
 
 /** Synchronous snapshot for the query path; `{}` until priming resolves. */
 export function connectorServersSnapshot(claudeConfigDir?: string): Record<string, unknown> {
-	return snapshotForEnvironment(connectorCredentialEnv(claudeConfigDir));
+	return snapshotForSource(captureConnectorInventorySource(claudeConfigDir));
 }
 
-function snapshotForEnvironment(env: NodeJS.ProcessEnv): ConnectorServers {
-	const ready = connectorServerCache.get(connectorMemoryKey(env));
+function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
+	const ready = connectorServerCache.get(connectorMemoryKey(source.env));
 	if (ready) return connectorMcpServers(ready);
 	// Always start (or continue) the live fetch — the cache is a head start, not
 	// a replacement, and the refresh keeps the next process current.
-	primeForEnvironment(env);
+	primeForSource(source);
 	// Fall back to the previous run's inventory, read synchronously. This is the
 	// only thing that can populate turn 1 of a cold process, because priming
 	// cannot finish before the first query is built.
-	const cached = readCachedConnectors(connectorCacheScopeKey(env));
+	const cached = readCachedConnectors(connectorCacheScopeKey(source.env), undefined, source.piDir);
 	if (!cached) return {};
 	const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached });
 	if (Object.keys(servers).length === 0) return {};
