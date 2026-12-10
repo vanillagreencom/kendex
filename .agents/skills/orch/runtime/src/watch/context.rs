@@ -9,7 +9,8 @@
 //! its record names one.
 //!
 //! The judgements, each over a record the session owns: `--context
-//! TOKENS:WINDOW` handed to the account judge, so the watch judges the
+//! TOKENS:WINDOW` (with a third field for a Codex compaction limit) handed
+//! to the account judge, so the watch judges the
 //! context mark between turn ends as the hook judges it at one; `stale`,
 //! a record more than [`STALE_SECS`] old with a later Stop. For Copilot,
 //! the watch also requires a lead prompt between the reading and that
@@ -32,7 +33,7 @@ use serde_json::{Map, Value};
 
 use super::hosted::{self, Answer, Files};
 use super::lanes::Readers;
-use super::overseer::session_home;
+use super::overseer::{ContextRule, ContextSample, session_home};
 use crate::marker::CONTEXT_RECORD;
 use crate::state::Lane;
 
@@ -54,9 +55,9 @@ pub struct ContextRecord {
     /// The window the adapter named, where it named one.
     pub window: Option<u64>,
     pub model: Option<String>,
-    /// Where the window came from, where it is not the window the harness
-    /// itself reported as its capacity.
+    /// Where the window came from, where the adapter names the source.
     pub capacity_source: Option<String>,
+    pub codex: Option<Box<CodexContextMark>>,
     pub session_id: Option<String>,
     pub pane_key: Option<String>,
     /// The session's transcript as its own payload named it: the review
@@ -65,6 +66,14 @@ pub struct ContextRecord {
     /// Why a turn end took no reading, where it took none.
     pub gap: Option<String>,
     pub at: Option<String>,
+}
+
+/// The limits and mark recorded with a Codex rollout reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexContextMark {
+    pub compaction_limit: Option<u64>,
+    pub tokens: Option<u64>,
+    pub source: Option<String>,
 }
 
 impl ContextRecord {
@@ -95,16 +104,22 @@ impl ContextRecord {
             return Err("a reading carries tokens or a gap, never both or neither".to_owned());
         }
         let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
-        let window = match fields.get("window") {
-            Some(Value::Number(n)) => n.as_u64(),
-            None | Some(_) => None,
-        };
+        let count = |key: &str| fields.get(key).and_then(Value::as_u64);
+        let harness = text("harness");
+        let codex = (harness.as_deref() == Some("codex") && tokens.is_some()).then(|| {
+            Box::new(CodexContextMark {
+                compaction_limit: count("compaction_limit"),
+                tokens: count("context_mark_tokens"),
+                source: text("context_mark_source"),
+            })
+        });
         Ok(ContextRecord {
-            harness: text("harness"),
+            harness,
             tokens,
-            window,
+            window: count("window"),
             model: text("model"),
             capacity_source: text("capacity_source"),
+            codex,
             session_id: text("session_id"),
             pane_key: text(PANE_KEY_FIELD),
             transcript: text("transcript"),
@@ -155,6 +170,11 @@ impl ContextRecord {
             "gap": self.gap,
             "at": self.at,
         });
+        if let Some(codex) = &self.codex {
+            value["compaction_limit"] = codex.compaction_limit.into();
+            value["context_mark_tokens"] = codex.tokens.into();
+            value["context_mark_source"] = serde_json::json!(codex.source);
+        }
         if let Some(at_ms) = at_ms {
             value["at_ms"] = Value::from(at_ms);
         }
@@ -180,15 +200,23 @@ impl ContextRecord {
         agent_runtime::record::replace_atomically(path, value)
     }
 
-    /// The `TOKENS:WINDOW` word the marks judge (`overseer::judge_marks`)
-    /// takes: the tokens with the window where one is named; `None` for a
-    /// gap.
+    /// The reading the marks judge takes, including any Codex compaction
+    /// limit. The judge uses its current mark settings on the stored counts.
     pub fn context_arg(&self) -> Option<String> {
-        let tokens = self.tokens?;
-        Some(format!(
-            "{tokens}:{}",
-            self.window.map(|w| w.to_string()).unwrap_or_default()
-        ))
+        Some(
+            ContextSample {
+                tokens: self.tokens?,
+                window: self.window,
+                rule: if let Some(codex) = &self.codex {
+                    ContextRule::Codex {
+                        compaction_limit: codex.compaction_limit,
+                    }
+                } else {
+                    ContextRule::Standard
+                },
+            }
+            .argument(),
+        )
     }
 
     /// Whether the session has filled a known hard limit. A Claude window
@@ -569,6 +597,7 @@ mod tests {
             window,
             model: model.map(str::to_owned),
             capacity_source: None,
+            codex: None,
             session_id: None,
             pane_key: None,
             transcript: None,
