@@ -208,7 +208,10 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
 
 /// Register a built duty: the row's route, with its own mailbox program.
 pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
-    runner.register(Duty::Mail, Box::new(move |tick: &Tick| duty.run(tick)));
+    runner.register_with_reads(
+        Duty::Mail,
+        Box::new(move |tick, reads| duty.run_with_reads(tick, reads)),
+    );
 }
 
 /// The duty's body and its memory between runs.
@@ -671,10 +674,12 @@ fn pushed_holder_tip(
     lane: &Lane,
     recorded_ref: &str,
     intents: &[Intent],
-    remaining: impl Fn() -> Option<Duration>,
+    budget: (&super::hosted::PassReads, impl Fn() -> Option<Duration>),
 ) -> std::result::Result<Option<(String, String)>, String> {
+    let (reads, remaining) = budget;
     let reference = if let Some(host) = lane.mail_host() {
-        let rooted = super::hosted::publication_root(lane, intents, &remaining)?;
+        let rooted =
+            super::hosted::publication_root_with_reads(lane, intents, &remaining, Some(reads))?;
         let root = super::hosted::mail_root(&rooted)?;
         let attached = super::hosted::worktree_head_evidence_bounded(
             scripts, host, &lane.item, root, false, remaining,
@@ -793,8 +798,16 @@ impl MailDuty {
     /// one failure rule; a turn with no refusal ends the
     /// count.
     pub fn run(&mut self, tick: &Tick) -> Result<Produced> {
+        self.run_with_reads(tick, &super::hosted::PassReads::default())
+    }
+
+    fn run_with_reads(
+        &mut self,
+        tick: &Tick,
+        reads: &super::hosted::PassReads,
+    ) -> Result<Produced> {
         let full = self.full_due(tick);
-        let (mut produced, refused) = self.turn(tick)?;
+        let (mut produced, refused) = self.turn_with_reads(tick, reads)?;
         // A poll between full turns reads the overseer box alone: it judges
         // nothing of the lanes a standing failure is about.
         produced.unjudged = !full && refused.is_empty();
@@ -821,10 +834,18 @@ impl MailDuty {
     /// where either file's size moved; what it delivers, and each target it could
     /// not read. The fleet record alone fails the turn whole.
     pub fn turn(&mut self, tick: &Tick) -> Result<(Produced, Vec<Refused>)> {
+        self.turn_with_reads(tick, &super::hosted::PassReads::default())
+    }
+
+    fn turn_with_reads(
+        &mut self,
+        tick: &Tick,
+        reads: &super::hosted::PassReads,
+    ) -> Result<(Produced, Vec<Refused>)> {
         let full = self.full_due(tick);
         let mut turn = Turn::default();
         if full {
-            self.lanes_turn(tick, &mut turn)?;
+            self.lanes_turn(tick, &mut turn, reads)?;
         }
         let overseer = self.config.overseer_dir();
         let sizes = box_size(&self.config.overseer_box()).and_then(|inbound| {
@@ -996,7 +1017,12 @@ impl MailDuty {
     /// Every lane box: the local lanes batched, hosted lanes batched per
     /// host, a replaced box read whole once; a lane whose read refuses is
     /// named and left for the next turn.
-    fn lanes_turn(&self, tick: &Tick, turn: &mut Turn) -> Result<()> {
+    fn lanes_turn(
+        &self,
+        tick: &Tick,
+        turn: &mut Turn,
+        reads: &super::hosted::PassReads,
+    ) -> Result<()> {
         let fleet = fleet(&self.config.fleet, |intent| {
             intent.op == EffectOp::LaunchSession
                 && intent.outcome == Outcome::Confirmed
@@ -1008,7 +1034,8 @@ impl MailDuty {
         let mut hosted = Vec::new();
         let mut hosted_lanes = BTreeMap::new();
         let scripts = super::overseer::scripts_dir(&self.config.common_root);
-        let hosts = super::hosted::Hosts::read(
+        let hosts = super::hosted::Hosts::in_pass(
+            reads,
             &scripts,
             fleet
                 .lanes
@@ -1019,9 +1046,10 @@ impl MailDuty {
             let lane = observed;
             let rooted;
             let lane = if super::hosted::needs_mail_root(lane) {
-                match hosts.of(lane).and_then(|caps| {
-                    super::hosted::with_session_root(&scripts, lane, &fleet.intents, caps)
-                }) {
+                match hosts
+                    .of(lane)
+                    .and_then(|caps| reads.with_session_root(lane, &fleet.intents, caps))
+                {
                     Ok(resolved) => {
                         rooted = resolved;
                         rooted.as_ref()
@@ -1120,7 +1148,7 @@ impl MailDuty {
             let publication_retry = host.is_some_and(|host| {
                 let observed = hosted_lanes[lane.item.as_str()];
                 turn.route_publications(&lane.item, &mut drained.envelopes, |envelope| {
-                    self.answer_publication(tick, &scripts, &lane, &host, observed, envelope)
+                    self.answer_publication(tick, &scripts, &lane, &host, observed, envelope, reads)
                 })
             });
             self.lane_turn(
@@ -1144,6 +1172,7 @@ impl MailDuty {
 
     #[allow(
         clippy::disallowed_methods,
+        clippy::too_many_arguments,
         reason = "the publication ask's one deadline bounds the whole same-pass response"
     )]
     fn answer_publication(
@@ -1154,6 +1183,7 @@ impl MailDuty {
         host: &str,
         observed: &Lane,
         envelope: &Envelope,
+        reads: &super::hosted::PassReads,
     ) -> Result<bool> {
         let Some(request) = PublicationRequest::of(&drain.item, envelope) else {
             return Ok(false);
@@ -1216,7 +1246,7 @@ impl MailDuty {
                     holder,
                     reference,
                     intents,
-                    remaining,
+                    (reads, remaining),
                 )
             },
         );

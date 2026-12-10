@@ -56,6 +56,8 @@ use agent_runtime::stop::{self, Action, Kind, Session};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use super::Tick;
 use super::baseline::{Baseline, Change};
 use super::context::{self, Freshness, Owned, Times};
 use super::events::{Event, OverseerCase};
@@ -65,7 +67,7 @@ use super::lanes::{
 };
 use super::owner_alert::{self, Word};
 use super::wake;
-use super::{Body, Produced, Runner, Tick};
+use super::{Produced, ReadBody, Runner};
 use crate::ops::{accounts, wall};
 use agent_runtime::accounts::walk::{self, WalkRequest};
 use agent_runtime::accounts::wall::canon;
@@ -3930,7 +3932,7 @@ pub fn register(
         slot,
         own_pane: registered_watch_pane(),
     };
-    runner.register(crate::schedule::Duty::NativeObservation, body(ctx));
+    runner.register_with_reads(crate::schedule::Duty::NativeObservation, body(ctx));
 }
 
 /// What the native observation duty runs with: the fleet state it reads,
@@ -3990,8 +3992,8 @@ fn renew_ahead(settings: &Settings, time: ReadTime<'_>) -> Vec<String> {
     clippy::disallowed_methods,
     reason = "the observation duty's transfer request goes through `run_transfer` and its wall record through `ops::apply`"
 )]
-fn body<'a>(ctx: Observation) -> Body<'a> {
-    Box::new(move |tick: &Tick| {
+fn body<'a>(ctx: Observation) -> ReadBody<'a> {
+    Box::new(move |tick, reads| {
         // The host's account renewal schedule, owned by this duty so it runs
         // every pass whatever the fleet holds or the controller's verdict.
         let time = ReadTime {
@@ -4213,6 +4215,7 @@ fn body<'a>(ctx: Observation) -> Body<'a> {
                 ctx.own_pane
                     .as_ref()
                     .map(|(server, pane)| (server, pane.as_str())),
+                reads,
             );
             absorb(&mut produced, lanes);
         }

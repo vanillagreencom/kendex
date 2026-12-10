@@ -790,13 +790,16 @@ impl HostRead {
 fn ssh_claude_rows(
     lane: &Lane,
     pass: &Pass,
+    reads: &hosted::PassReads,
     caps: Capabilities,
     continuation_lane: &mut Option<Box<Lane>>,
     out: &mut Produced,
 ) -> Result<Reading<rows::Row>, String> {
-    let rooted = hosted::with_session_root(pass.scripts, lane, &pass.fleet.intents, caps);
+    let rooted = reads.with_session_root(lane, &pass.fleet.intents, caps);
     let answer = match rooted.as_deref() {
-        Ok(rooted) => hosted::confirmed_session_rows(pass.scripts, rooted, caps),
+        Ok(rooted) => {
+            hosted::session_rows_with_reads(pass.scripts, rooted, caps, true, Some(reads))
+        }
         Err(cause) => hosted::session_rows_unreadable(hosted::host_of(lane), &lane.item, cause),
     };
     let window = match answer {
@@ -1206,6 +1209,24 @@ pub(crate) fn judge(
     socket: Option<&Path>,
     account_room: Option<bool>,
 ) -> LaneState {
+    judge_with_capabilities(
+        settings,
+        fleet_path,
+        lane,
+        socket,
+        account_room,
+        |scripts| Hosts::read(scripts, [lane]).of(lane),
+    )
+}
+
+pub(super) fn judge_with_capabilities(
+    settings: &Settings,
+    fleet_path: &Path,
+    lane: &Lane,
+    socket: Option<&Path>,
+    account_room: Option<bool>,
+    capabilities: impl FnOnce(&Path) -> Result<Capabilities, String>,
+) -> LaneState {
     let saved = match crate::ops::lane::saved_tmux_reach(fleet_path, lane) {
         Ok(saved) => saved,
         Err(error) => {
@@ -1215,8 +1236,7 @@ pub(crate) fn judge(
         }
     };
     let scripts = super::overseer::scripts_dir(&settings.roots.project);
-    let hosts = Hosts::read(&scripts, [lane]);
-    let host = match hosts.of(lane) {
+    let host = match capabilities(&scripts) {
         Err(cause) => HostRead::failed(cause),
         Ok(caps) => HostRead::of(&scripts, lane, caps),
     };
@@ -1327,16 +1347,21 @@ pub fn watch_state_dir(claim_store: &Path) -> &Path {
 /// host whose capability line could not be read is the pass's failure once,
 /// and its lanes are left unjudged this pass.
 pub fn observe(pass: &Pass) -> Produced {
-    observe_with_runner(pass, None)
+    observe_with_runner(pass, None, &hosted::PassReads::default())
 }
 
-pub(super) fn observe_with_runner(pass: &Pass, runner: Option<(&TmuxEndpoint, &str)>) -> Produced {
+pub(super) fn observe_with_runner(
+    pass: &Pass,
+    runner: Option<(&TmuxEndpoint, &str)>,
+    reads: &hosted::PassReads,
+) -> Produced {
     let mut out = Produced::default();
     let cap = pass.settings.tail_lines as usize;
     // The hosts of the lanes this pass judges, the in-flight ones alone: a
     // parked, done or stopped record's host is not asked; `lane_long`'s parked
     // arm reads no line.
-    let hosts = Hosts::read(
+    let hosts = Hosts::in_pass(
+        reads,
         pass.scripts,
         pass.fleet.lanes.iter().filter(|l| l.status.in_flight()),
     );
@@ -1409,6 +1434,7 @@ pub(super) fn observe_with_runner(pass: &Pass, runner: Option<(&TmuxEndpoint, &s
                 host.rows = Some(ssh_claude_rows(
                     lane,
                     pass,
+                    reads,
                     caps,
                     &mut continuation_lane,
                     &mut out,

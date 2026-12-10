@@ -139,6 +139,7 @@ pub struct Tick<'a> {
 /// A duty's body, registered by its duty. It reads what it must and hands
 /// back what it found; the runner writes.
 pub type Body<'a> = Box<dyn FnMut(&Tick) -> Result<Produced> + Send + 'a>;
+type ReadBody<'a> = Box<dyn FnMut(&Tick, &hosted::PassReads) -> Result<Produced> + Send + 'a>;
 
 /// The runner's own flags: `--interval`, `--max-loops`, `--since`,
 /// `--repo` and `--fresh`.
@@ -182,7 +183,7 @@ pub struct Runner<'a> {
     flags: Flags,
     cadences: Cadences,
     mark_repeat: u32,
-    bodies: Vec<(Duty, Body<'a>)>,
+    bodies: Vec<(Duty, ReadBody<'a>)>,
     account_reset: Option<Body<'a>>,
     /// The placed program this runner runs as, followed against its
     /// install's sources; `None` follows nothing.
@@ -292,7 +293,11 @@ impl<'a> Runner<'a> {
     }
 
     /// Register `body` for `duty`, replacing one registered before.
-    pub fn register(&mut self, duty: Duty, body: Body<'a>) {
+    pub fn register(&mut self, duty: Duty, mut body: Body<'a>) {
+        self.register_with_reads(duty, Box::new(move |tick, _| body(tick)));
+    }
+
+    fn register_with_reads(&mut self, duty: Duty, body: ReadBody<'a>) {
         self.bodies.retain(|(d, _)| *d != duty);
         self.bodies.push((duty, body));
     }
@@ -444,7 +449,7 @@ impl<'a> Runner<'a> {
     fn serve(
         &self,
         held: Held,
-        bodies: Vec<(Duty, Body<'a>)>,
+        bodies: Vec<(Duty, ReadBody<'a>)>,
         mut account_reset: Option<Body<'a>>,
     ) -> Result<Ended> {
         // A resumed claim's log is the one its readers follow: a fresh
@@ -528,17 +533,28 @@ impl<'a> Runner<'a> {
             follow: follow.as_ref(),
         };
         loop {
+            let batches = Mutex::new(Batches([
+                Batch::Waiting(next_due(&mail)),
+                Batch::Waiting(next_due(&shared)),
+            ]));
             std::thread::scope(|s| {
                 if !mail_body.is_empty() {
                     let mail = &mut mail;
                     let mail_body = &mut mail_body;
                     let failure = &failure;
+                    let batches = &batches;
                     s.spawn(move || {
-                        let ended = thread.serve(mail, mail_body, None);
+                        let ended = thread.serve(mail, mail_body, None, batches, 0);
                         thread.ended(ended, failure);
                     });
                 }
-                let ended = thread.serve(&mut shared, &mut shared_body, account_reset.as_mut());
+                let ended = thread.serve(
+                    &mut shared,
+                    &mut shared_body,
+                    account_reset.as_mut(),
+                    &batches,
+                    1,
+                );
                 thread.ended(ended, &failure);
             });
             if let Some(error) = lock(&failure).take() {
@@ -571,6 +587,38 @@ impl<'a> Runner<'a> {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn next_due(schedule: &Schedule) -> Option<Instant> {
+    schedule.next_due().map(|(_, at)| at)
+}
+
+/// A pass covers duties already due when either thread opens it. A thread
+/// already serving its own batch is independent. A waiting peer already
+/// due takes the reservation for its next batch using the same cutoff, even
+/// if it starts late. Each thread replaces its slot with its next due time
+/// when it finishes. The reservation is consumed once, for that exact
+/// batch. Neither thread waits for the other to finish a batch.
+struct Batches([Batch; 2]);
+
+enum Batch {
+    Waiting(Option<Instant>),
+    Reserved(Instant, hosted::PassReads),
+    Running,
+}
+
+impl Batches {
+    fn begin(&mut self, thread: usize, now: Instant) -> (Instant, hosted::PassReads) {
+        if let Batch::Reserved(at, reads) = std::mem::replace(&mut self.0[thread], Batch::Running) {
+            return (at, reads);
+        }
+        let reads = hosted::PassReads::default();
+        let peer = &mut self.0[1 - thread];
+        if matches!(peer, Batch::Waiting(Some(at)) if *at <= now) {
+            *peer = Batch::Reserved(now, reads.clone());
+        }
+        (now, reads)
+    }
 }
 
 /// The runner's program followed against its install's sources, read on
@@ -713,8 +761,10 @@ impl Thread<'_, '_> {
     fn serve<'body>(
         &self,
         schedule: &mut Schedule,
-        bodies: &mut [(Duty, Body<'body>)],
+        bodies: &mut [(Duty, ReadBody<'body>)],
         mut account_reset: Option<&mut Body<'body>>,
+        batches: &Mutex<Batches>,
+        thread: usize,
     ) -> Result<()> {
         let mut reset_at = account_reset.as_ref().and_then(|_| {
             heartbeat::account_reset_at(&lock(self.store).baseline, epoch(self.clock))
@@ -736,7 +786,12 @@ impl Thread<'_, '_> {
                 return Ok(());
             }
             let now = self.clock.now();
-            let due = schedule.due_at(now);
+            let wall = epoch(self.clock);
+            let reset_due = reset_at.is_some_and(|at| at <= wall);
+            let started_batch = next_due(schedule).is_some_and(|at| at <= now) || reset_due;
+            let batch = started_batch.then(|| lock(batches).begin(thread, now));
+            let cutoff = batch.as_ref().map_or(now, |(cutoff, _)| *cutoff);
+            let due = schedule.due_at(cutoff);
             if let Some(follow) = self.follow
                 && follow.opens_pass(&due)
                 && follow.compare(self.store)?
@@ -745,27 +800,16 @@ impl Thread<'_, '_> {
             }
             // Check the wall clock at each stop-check slice. A regular
             // heartbeat due in the same pass already reads the accounts.
-            let reset_due = reset_at.is_some_and(|at| at <= epoch(self.clock))
-                && !due.contains(&Duty::Heartbeat);
+            let reset_due = reset_due && !due.contains(&Duty::Heartbeat);
             let passes = due
                 .into_iter()
                 .map(WatchStep::Duty)
                 .chain(reset_due.then_some(WatchStep::AccountReset));
             for step in passes {
+                let (_, reads) = batch.as_ref().expect("due duties have a pass");
                 let (duty, reset_only) = match step {
                     WatchStep::Duty(duty) => (duty, false),
                     WatchStep::AccountReset => (Duty::Heartbeat, true),
-                };
-                let body = if reset_only {
-                    account_reset
-                        .as_deref_mut()
-                        .expect("a registered reset body")
-                } else {
-                    &mut bodies
-                        .iter_mut()
-                        .find(|(d, _)| *d == duty)
-                        .expect("a schedule carries only registered duties")
-                        .1
                 };
                 let started = self.clock.now();
                 let started_wall = epoch(self.clock);
@@ -785,7 +829,18 @@ impl Thread<'_, '_> {
                 // A body that fails whole hands back nothing but its cause
                 // and earns no pass stamp; one that fails in part hands back
                 // its lines and rows with the cause, and its pass is stamped.
-                let (mut produced, stamped) = match body(&tick) {
+                let result = if reset_only {
+                    account_reset
+                        .as_deref_mut()
+                        .expect("a registered reset body")(&tick)
+                } else {
+                    let (_, body) = bodies
+                        .iter_mut()
+                        .find(|(d, _)| *d == duty)
+                        .expect("a schedule carries only registered duties");
+                    body(&tick, reads)
+                };
+                let (mut produced, stamped) = match result {
                     Ok(produced) => (produced, true),
                     Err(cause) => (
                         Produced {
@@ -839,6 +894,10 @@ impl Thread<'_, '_> {
                         schedule.wake(duty, at);
                     }
                 }
+            }
+            drop(batch);
+            if started_batch {
+                lock(batches).0[thread] = Batch::Waiting(next_due(schedule));
             }
             let now = self.clock.now();
             let wait = match schedule.next_due() {

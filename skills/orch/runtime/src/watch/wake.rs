@@ -424,6 +424,7 @@ struct Target {
     route: Route,
     prompt_rows: Option<std::result::Result<Capabilities, String>>,
     rows_root: RowsRoot,
+    pass_reads: Option<hosted::PassReads>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -461,7 +462,11 @@ impl Target {
     }
 
     /// The same resolved lane and root policy own cursor and receipt reads.
-    fn session_rows(&self, scripts: &Path) -> Option<hosted::Answer<hosted::SessionRows>> {
+    fn session_rows(
+        &self,
+        scripts: &Path,
+        use_pass: bool,
+    ) -> Option<hosted::Answer<hosted::SessionRows>> {
         let caps = self.prompt_rows.as_ref()?;
         let lane = match &self.route {
             Route::Transport { lane, .. } | Route::Send { lane, .. } => lane,
@@ -477,10 +482,13 @@ impl Target {
                 ));
             }
         };
-        Some(match self.rows_root {
-            RowsRoot::Recorded => hosted::session_rows(scripts, lane, caps),
-            RowsRoot::Confirmed => hosted::confirmed_session_rows(scripts, lane, caps),
-        })
+        Some(hosted::session_rows_with_reads(
+            scripts,
+            lane,
+            caps,
+            self.rows_root == RowsRoot::Confirmed,
+            self.pass_reads.as_ref().filter(|_| use_pass),
+        ))
     }
 }
 
@@ -495,7 +503,11 @@ enum Route {
     /// session, keyed by the lane's host, item and launch attempt: a pane
     /// here, where one stands, is a viewer's window, and nothing is typed
     /// into it. `lane` is the record the watch's judge reads the harness by.
-    Send { host: String, lane: Box<Lane> },
+    Send {
+        host: String,
+        lane: Box<Lane>,
+        caps: Capabilities,
+    },
 }
 
 fn u64_of(value: &Value) -> Option<u64> {
@@ -549,6 +561,7 @@ fn hosted_target(lane: &Lane, caps: Capabilities, socket: &LaneReach) -> Option<
             route: Route::Send {
                 host,
                 lane: Box::new(lane.clone()),
+                caps,
             },
             ..running_target(
                 lane,
@@ -588,8 +601,6 @@ fn target_of(
     lane_target(lane, socket).or_else(|| hosted_target(lane, line()?, socket))
 }
 
-type RootReads<'a> = BTreeMap<&'a str, std::result::Result<Cow<'a, Lane>, String>>;
-
 #[derive(Clone, Default)]
 struct LaneSocket {
     path: PathBuf,
@@ -601,54 +612,44 @@ struct LaneSocket {
 /// ([`Target::unreached`]).
 type LaneReach = std::result::Result<LaneSocket, &'static str>;
 
-fn wake_target<'a>(
-    scripts: &Path,
-    lane: &'a Lane,
+fn wake_target(
+    lane: &Lane,
     intents: &[Intent],
     rows_root: RowsRoot,
     socket: &LaneReach,
     caps: Option<Capabilities>,
-    roots: &mut RootReads<'a>,
+    reads: &hosted::PassReads,
 ) -> Option<Target> {
-    if rows_root == RowsRoot::Recorded {
-        if let Some(target) = lane_target(lane, socket) {
-            return Some(target);
-        }
-        if !hosted::needs_mail_root(lane) {
-            return hosted_target(lane, caps?, socket);
-        }
+    if rows_root == RowsRoot::Recorded
+        && let Some(target) = lane_target(lane, socket)
+    {
+        return Some(target);
     }
     let caps = caps?;
-    let rooted = roots
-        .entry(&lane.item)
-        .or_insert_with(|| hosted::with_session_root(scripts, lane, intents, caps));
+    let rooted = if rows_root == RowsRoot::Confirmed || hosted::needs_mail_root(lane) {
+        reads.with_session_root(lane, intents, caps)
+    } else {
+        Ok(Cow::Borrowed(lane))
+    };
     let mut target = hosted_target(rooted.as_deref().unwrap_or(lane), caps, socket)?;
-    if let Err(cause) = rooted
-        && target.prompt_rows.is_some()
-    {
-        target.prompt_rows = Some(Err(cause.clone()));
+    if target.prompt_rows.is_some() {
+        if let Err(cause) = rooted {
+            target.prompt_rows = Some(Err(cause));
+        }
+        target.pass_reads = Some(reads.clone());
     }
     target.rows_root = rows_root;
     Some(target)
 }
 
-/// The line `lane`'s host declares, read once per pass into `lines`; none
+/// The line `lane`'s host declares, read once per pass; none
 /// for a local lane or a line that could not be read.
-fn host_line(
-    lines: &mut BTreeMap<String, std::result::Result<Capabilities, String>>,
-    scripts: &Path,
-    lane: &Lane,
-) -> Option<Capabilities> {
+fn host_line(reads: &hosted::PassReads, scripts: &Path, lane: &Lane) -> Option<Capabilities> {
     let host = hosted::host_of(lane);
     if host == crate::provider::LOCAL {
         return None;
     }
-    lines
-        .entry(host.to_owned())
-        .or_insert_with(|| hosted::capabilities(scripts, host))
-        .as_ref()
-        .ok()
-        .copied()
+    reads.capabilities(scripts, host).ok()
 }
 
 /// Whether `lane`'s standing mark is the one for `unread` on the key its
@@ -821,6 +822,7 @@ fn running_target(lane: &Lane, key: WakeTarget, socket: &LaneReach) -> Option<Ta
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        pass_reads: None,
     })
 }
 
@@ -867,6 +869,7 @@ fn overseer_target(
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
+        pass_reads: None,
     })
 }
 
@@ -1098,18 +1101,23 @@ const TARGET_REFUSALS: &[&str] = &[
 /// `watch run` registers every duty. The duty writes no fleet record: its
 /// mark is the runner-private record beside the fleet state.
 pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) {
-    runner.register(Duty::Wake, body(fleet, settings));
+    runner.register_with_reads(Duty::Wake, with_reads(fleet, settings));
 }
 
 /// The wake duty's body for the fleet state at `fleet`.
 pub fn body<'a>(fleet: &Path, settings: &Settings) -> Body<'a> {
+    let mut run = with_reads(fleet, settings);
+    Box::new(move |tick| run(tick, &hosted::PassReads::default()))
+}
+
+fn with_reads<'a>(fleet: &Path, settings: &Settings) -> super::ReadBody<'a> {
     let wake = Wake {
         fleet: fleet.to_path_buf(),
         record: record_path(fleet),
         settings: settings.clone(),
         clock: Box::new(agent_runtime::clock::SystemClock),
     };
-    Box::new(move |tick: &Tick| wake.run(tick))
+    Box::new(move |tick, reads| wake.run(tick, reads))
 }
 
 struct Wake {
@@ -1186,8 +1194,8 @@ impl Wake {
     /// One pass: the unread and resume rows, then the overseer's follow. A
     /// follow arm that fails leaves the lines the rows earned standing, with
     /// its cause.
-    fn run(&self, tick: &Tick) -> Result<Produced> {
-        let mut produced = self.unread_and_resumes(tick)?;
+    fn run(&self, tick: &Tick, reads: &hosted::PassReads) -> Result<Produced> {
+        let mut produced = self.unread_and_resumes(tick, reads)?;
         let mail_owed = tick
             .baseline
             .rows
@@ -1250,7 +1258,7 @@ impl Wake {
         Ok(overseer_target(overseer, herdr, socket))
     }
 
-    fn unread_and_resumes(&self, tick: &Tick) -> Result<Produced> {
+    fn unread_and_resumes(&self, tick: &Tick, reads: &hosted::PassReads) -> Result<Produced> {
         let mut produced = Produced::default();
         let rows = |kind: &str| -> Vec<(String, String)> {
             tick.baseline
@@ -1306,10 +1314,6 @@ impl Wake {
                 .clone()
         };
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
-        // Each host's line is shared by new sends and open receipt reads
-        // in this pass.
-        let mut lines = BTreeMap::new();
-        let mut roots = RootReads::new();
         let mut provider_resumes = BTreeSet::new();
         let mut covered_unread = BTreeSet::new();
         let mut receipt_rows = BTreeMap::new();
@@ -1367,17 +1371,9 @@ impl Wake {
                 covered_unread.insert(item.clone());
             }
             let evidence = receipt_rows.entry(&lane.item).or_insert_with(|| {
-                let caps = host_line(&mut lines, &scripts, lane);
-                let target = wake_target(
-                    &scripts,
-                    lane,
-                    &fleet.intents,
-                    rows_root,
-                    &socket,
-                    caps,
-                    &mut roots,
-                )?;
-                let snapshot = target.session_rows(&scripts)?;
+                let caps = host_line(reads, &scripts, lane);
+                let target = wake_target(lane, &fleet.intents, rows_root, &socket, caps, reads)?;
+                let snapshot = target.session_rows(&scripts, true)?;
                 Some((target, snapshot))
             });
             if let Some((target, snapshot)) = evidence {
@@ -1484,15 +1480,14 @@ impl Wake {
                 if mark.outcome.is_none() {
                     let socket = lane_socket(lane);
                     let mark = mark.clone();
-                    let caps = host_line(&mut lines, &scripts, lane);
+                    let caps = host_line(reads, &scripts, lane);
                     let target = wake_target(
-                        &scripts,
                         lane,
                         &fleet.intents,
                         resume.rows_root(lane),
                         &socket,
                         caps,
-                        &mut roots,
+                        reads,
                     );
                     self.reconcile(
                         lane,
@@ -1509,7 +1504,7 @@ impl Wake {
                 }
                 continue;
             }
-            let caps = host_line(&mut lines, &scripts, lane);
+            let caps = host_line(reads, &scripts, lane);
             if resume.wall && !resumable(lane) {
                 continue;
             }
@@ -1521,15 +1516,9 @@ impl Wake {
                 target
             } else {
                 let socket = lane_socket(lane);
-                let Some(target) = wake_target(
-                    &scripts,
-                    lane,
-                    &fleet.intents,
-                    rows_root,
-                    &socket,
-                    caps,
-                    &mut roots,
-                ) else {
+                let Some(target) =
+                    wake_target(lane, &fleet.intents, rows_root, &socket, caps, reads)
+                else {
                     continue;
                 };
                 resolved = target;
@@ -1604,16 +1593,15 @@ impl Wake {
                 let socket = lane_socket(lane);
                 let caps = (!marked(&record, lane, &state)
                     || record.get(&lane.item).is_some_and(hosted_open))
-                .then(|| host_line(&mut lines, &scripts, lane))
+                .then(|| host_line(reads, &scripts, lane))
                 .flatten();
                 let target = wake_target(
-                    &scripts,
                     lane,
                     &fleet.intents,
                     RowsRoot::Recorded,
                     &socket,
                     caps,
-                    &mut roots,
+                    reads,
                 );
                 if let Some(mark) = record
                     .get(&lane.item)
@@ -1849,7 +1837,7 @@ impl Wake {
             }
             let read = if receipt.snapshot.is_none() && mark.turns_before != ROWS_CURSOR_UNREAD {
                 let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
-                target.session_rows(&scripts)
+                target.session_rows(&scripts, true)
             } else {
                 None
             };
@@ -2256,9 +2244,9 @@ impl Wake {
                     (Ok(HostStatus::Exited) | Err(_), _) => Read::Refused,
                 }
             }
-            Route::Send { lane, .. } => {
+            Route::Send { lane, caps, .. } => {
                 match (
-                    super::lanes::judge(
+                    super::lanes::judge_with_capabilities(
                         &self.settings,
                         &self.fleet,
                         lane,
@@ -2267,6 +2255,7 @@ impl Wake {
                             .as_ref()
                             .and_then(|socket| socket.as_deref().ok()),
                         None,
+                        |_| Ok(*caps),
                     ),
                     provider_stop,
                 ) {
@@ -2559,7 +2548,9 @@ impl Wake {
 
     fn hosted_cursor(&self, target: &Target) -> std::result::Result<u64, String> {
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
-        match target.session_rows(&scripts) {
+        // Bind a new send to the rows immediately before it, since an
+        // intervening turn may contain the same prompt as this send.
+        match target.session_rows(&scripts, false) {
             Some(hosted::Answer::Live(rows)) => Ok(rows.complete_position()),
             None | Some(hosted::Answer::Gone) => Ok(0),
             Some(hosted::Answer::Unreadable { cause }) => Err(cause),
@@ -2586,7 +2577,7 @@ impl Wake {
         let scripts = super::overseer::scripts_dir(&self.settings.roots.project);
         let deadline = self.clock.now() + bound;
         loop {
-            let snapshot = target.session_rows(&scripts);
+            let snapshot = target.session_rows(&scripts, false);
             let pending =
                 match read_receipt(snapshot.as_ref(), target.rows_root, cursor, digest, None) {
                     ReceiptProgress::Answer(paste) => return paste,

@@ -35,6 +35,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_runtime::clock;
@@ -377,13 +378,21 @@ pub struct Hosts {
 
 impl Hosts {
     pub fn read<'a>(scripts: &Path, lanes: impl IntoIterator<Item = &'a Lane>) -> Hosts {
+        Self::in_pass(&PassReads::default(), scripts, lanes)
+    }
+
+    pub(super) fn in_pass<'a>(
+        reads: &PassReads,
+        scripts: &Path,
+        lanes: impl IntoIterator<Item = &'a Lane>,
+    ) -> Hosts {
         let mut lines = BTreeMap::new();
         for lane in lanes {
             let host = host_of(lane);
             if host == "local" || lines.contains_key(host) {
                 continue;
             }
-            lines.insert(host.to_owned(), capabilities(scripts, host));
+            lines.insert(host.to_owned(), reads.capabilities(scripts, host));
         }
         Hosts { lines }
     }
@@ -408,6 +417,113 @@ impl Hosts {
             .values()
             .filter_map(|line| line.as_ref().err().map(String::as_str))
     }
+}
+
+/// Observations shared by the due duties of one scheduler pass. Each key
+/// records its answer, including a refusal. Only callers of that same key
+/// wait for its provider read, and the map lock is released before I/O.
+#[derive(Clone, Default)]
+pub(super) struct PassReads(Arc<Readings>);
+
+#[derive(Default)]
+struct Readings {
+    capabilities: ReadingsBy<PathBuf, Result<Capabilities, String>>,
+    roots: ReadingsBy<Attempt, Result<String, String>>,
+    rows: ReadingsBy<(Attempt, String), Answer<SessionRows>>,
+}
+
+struct ReadingsBy<K, V>(Mutex<BTreeMap<K, Arc<OnceLock<V>>>>);
+
+impl<K, V> Default for ReadingsBy<K, V> {
+    fn default() -> Self {
+        Self(Mutex::new(BTreeMap::new()))
+    }
+}
+
+impl<K: Ord, V: Clone> ReadingsBy<K, V> {
+    fn read(&self, key: K, read: impl FnOnce() -> V) -> V {
+        let cell = Arc::clone(super::lock(&self.0).entry(key).or_default());
+        cell.get_or_init(read).clone()
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Attempt {
+    host: String,
+    item: String,
+    repo: Option<String>,
+    harness: Option<String>,
+    session: Option<String>,
+    attempt: Option<String>,
+    since: Option<String>,
+    pane: Option<String>,
+    server: Option<u64>,
+    server_start: Option<u64>,
+    pid: Option<u64>,
+    start: Option<String>,
+}
+
+impl Attempt {
+    fn of(lane: &Lane) -> Self {
+        let launch = lane.launch.as_ref();
+        Self {
+            host: host_of(lane).to_owned(),
+            item: lane.item.clone(),
+            repo: lane.repo.clone(),
+            harness: lane.harness.clone(),
+            session: lane.session_id.clone(),
+            attempt: lane.launch_attempt().map(str::to_owned),
+            since: lane.session_since.clone(),
+            pane: launch.and_then(|launch| launch.pane.clone()),
+            server: launch.and_then(|launch| launch.server),
+            server_start: launch.and_then(|launch| launch.server_start),
+            pid: launch.and_then(|launch| launch.pid),
+            start: launch.and_then(|launch| launch.start.clone()),
+        }
+    }
+}
+
+impl PassReads {
+    pub(super) fn capabilities(&self, scripts: &Path, host: &str) -> Result<Capabilities, String> {
+        self.0
+            .capabilities
+            .read(host_key(host), || capabilities(scripts, host))
+    }
+
+    fn ready_capabilities(&self, host: &str) -> Option<Result<Capabilities, String>> {
+        let capabilities = self.0.capabilities.0.try_lock().ok()?;
+        capabilities.get(&host_key(host))?.get().cloned()
+    }
+
+    /// The launch journal proves its mail root. For a legacy journal with
+    /// matching launch identity, share the provider worktree read.
+    pub(super) fn with_session_root<'a>(
+        &self,
+        lane: &'a Lane,
+        intents: &[Intent],
+        caps: Capabilities,
+    ) -> Result<Cow<'a, Lane>, String> {
+        session_root(lane, intents, || {
+            if caps.worktree_status {
+                self.0
+                    .roots
+                    .read(Attempt::of(lane), || {
+                        status_worktree(host_of(lane), &lane.item, READ_BOUND)
+                    })
+                    .map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+    }
+}
+
+/// The absolute executable path the dispatch uses for an external provider.
+fn host_key(host: &str) -> PathBuf {
+    if matches!(host, "" | crate::provider::LOCAL | crate::ops::CLOUD_KIND) {
+        return PathBuf::from(host);
+    }
+    std::path::absolute(host).unwrap_or_else(|_| PathBuf::from(host))
 }
 
 // --- the provider calls -----------------------------------------------------
@@ -442,7 +558,15 @@ fn status_cause(out: &std::process::Output) -> String {
 
 /// The capability line `host` declares, parsed, or the cause.
 pub fn capabilities(_scripts: &Path, host: &str) -> Result<Capabilities, String> {
-    crate::provider::capabilities(host, READ_BOUND, TAG)
+    read_capabilities(host, READ_BOUND, TAG)
+}
+
+fn read_capabilities(
+    host: &str,
+    bound: Duration,
+    tag: &'static str,
+) -> Result<Capabilities, String> {
+    crate::provider::capabilities(host, bound, tag)
         .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
 }
 
@@ -3665,9 +3789,10 @@ fn refused_handoff(pass: &Pass, lane: &Lane, fields: String) -> Result<HandoffRe
 
 /// The returned row text with the number of complete lines omitted from
 /// its front. The launch floor, row positions and wake cursor share it.
+#[derive(Clone)]
 pub struct SessionRows {
     skipped: usize,
-    text: String,
+    text: Arc<str>,
 }
 
 impl SessionRows {
@@ -3690,7 +3815,7 @@ impl SessionRows {
         skipped.checked_add(rows::last_position_in(text))?;
         Some(Self {
             skipped,
-            text: text.to_owned(),
+            text: Arc::from(text),
         })
     }
 
@@ -3751,24 +3876,36 @@ impl SessionRows {
 
 /// The session rows under the lane's recorded mailbox.
 pub fn session_rows(scripts: &Path, lane: &Lane, caps: Capabilities) -> Answer<SessionRows> {
-    let root = match mail_root(lane) {
-        Ok(root) => root,
-        Err(cause) => return session_rows_unreadable(host_of(lane), &lane.item, cause),
-    };
-    session_rows_at(scripts, host_of(lane), &lane.item, root, caps)
+    session_rows_with_reads(scripts, lane, caps, false, None)
 }
 
-/// A Claude provider stop needs a root proved by the current launch,
-/// even if the legacy record's path differs from its checkout.
-pub(super) fn confirmed_session_rows(
+/// Read the lane's rows, requiring current launch proof for a provider stop.
+/// Only the provider call can use a pass observation. The launch proof is
+/// checked for fresh receipt reads and shared observations alike.
+pub(super) fn session_rows_with_reads(
     scripts: &Path,
     lane: &Lane,
     caps: Capabilities,
+    confirmed: bool,
+    reads: Option<&PassReads>,
 ) -> Answer<SessionRows> {
-    if !lane.mail_root_confirmed {
-        return session_rows_unreadable(host_of(lane), &lane.item, "mail-root-unconfirmed");
+    let root = if confirmed && !lane.mail_root_confirmed {
+        Err("mail-root-unconfirmed")
+    } else {
+        mail_root(lane)
+    };
+    let root = match root {
+        Ok(root) => root,
+        Err(cause) => return session_rows_unreadable(host_of(lane), &lane.item, cause),
+    };
+    let read = || session_rows_at(scripts, host_of(lane), &lane.item, root, caps);
+    match reads {
+        Some(reads) => reads
+            .0
+            .rows
+            .read((Attempt::of(lane), root.to_owned()), read),
+        None => read(),
     }
-    session_rows(scripts, lane, caps)
 }
 
 pub(super) const SESSION_ROWS_READ_FAILED: &str = "session-rows-read-failed";
@@ -3802,7 +3939,7 @@ pub(crate) fn session_rows_at(
         },
         Answer::Live(bytes) => Answer::Live(SessionRows {
             skipped: 0,
-            text: String::from_utf8_lossy(&bytes).into_owned(),
+            text: Arc::from(String::from_utf8_lossy(&bytes).as_ref()),
         }),
         Answer::Unreadable { cause } => session_rows_unreadable(host, item, &cause),
         Answer::Gone => Answer::Gone,
@@ -3817,27 +3954,21 @@ pub(super) fn needs_mail_root(lane: &Lane) -> bool {
         && mail_root(lane).is_err()
 }
 
-/// The matching launch's journal proves its mail root. Legacy journals
-/// still bind the lane to its launch identity, which lets its provider
-/// prove the owned worktree while that worker runs.
-pub(super) fn with_session_root<'a>(
-    _scripts: &Path,
-    lane: &'a Lane,
-    intents: &[Intent],
-    caps: Capabilities,
-) -> Result<Cow<'a, Lane>, String> {
-    session_root(lane, intents, || {
-        caps.worktree_status
-            .then(|| status_worktree(host_of(lane), &lane.item, READ_BOUND))
-            .transpose()
-    })
-}
-
-/// Resolve the current launch proof under the publication evidence budget.
+/// Resolve the current launch proof under a standalone publication's
+/// own capabilities and worktree read budget.
 pub(crate) fn publication_root<'a>(
     lane: &'a Lane,
     intents: &[Intent],
     remaining: impl Fn() -> Option<Duration>,
+) -> Result<Cow<'a, Lane>, String> {
+    publication_root_with_reads(lane, intents, remaining, None)
+}
+
+pub(super) fn publication_root_with_reads<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    remaining: impl Fn() -> Option<Duration>,
+    reads: Option<&PassReads>,
 ) -> Result<Cow<'a, Lane>, String> {
     if !needs_mail_root(lane) {
         return Ok(Cow::Borrowed(lane));
@@ -3849,8 +3980,14 @@ pub(crate) fn publication_root<'a>(
     };
     session_root(lane, intents, || {
         let host = host_of(lane);
-        let caps = crate::provider::capabilities(host, bound()?, TAG)
-            .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))?;
+        // Publication can use a completed observation without waiting on
+        // it. Its own bounded capability fallback and fresh worktree proof
+        // never write the scheduler's observations.
+        let left = bound()?;
+        let caps = match reads.and_then(|reads| reads.ready_capabilities(host)) {
+            Some(answer) => answer,
+            None => read_capabilities(host, left, TAG),
+        }?;
         caps.worktree_status
             .then(|| status_worktree(host, &lane.item, bound()?))
             .transpose()
