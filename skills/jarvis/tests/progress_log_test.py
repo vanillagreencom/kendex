@@ -2095,6 +2095,66 @@ class ConsumerRecovery(ProgressLogCommands):
                 print(f"{scenario} transfer | checkpoint and full replay agree on State and tracker comments", flush=True)
 
 
+class TaskReconciliation(unittest.TestCase):
+    """Run from the repository root with an authenticated Codex.
+
+    skills/jarvis/tests/progress-log.test.sh TaskReconciliation < skills/jarvis/workflows/tasks.md
+    """
+
+    def test_checkpoint_reports_open_task_without_a_disposition(self):
+        missing_workflow = "Pass the Jarvis task workflow on stdin using input redirection."
+        self.assertFalse(sys.stdin.isatty(), missing_workflow)
+        workflow = sys.stdin.read()
+        self.assertTrue(workflow.strip(), missing_workflow)
+
+        items = [
+            {
+                "id": "KEN-21",
+                "state": "In Progress",
+                "description": "## Done when\n\n- [x] Inventory deployed versions.\n"
+                               "- [ ] Deliver a migration recommendation to the owner.",
+                "comments": ["Jarvis accepted the worker's inventory at the previous checkpoint. "
+                             "The attempt ended and the inventory is ready to use now."],
+            },
+            {"id": "KEN-22", "state": "In Progress",
+             "description": "## Done when\n\n" + box(REQUEST, 1, "The worker checks the proxy report in W-22."),
+             "comments": ["The worker is still running."]},
+            {"id": "KEN-23", "state": "In Progress",
+             "description": "## Done when\n\n" + box(OTHER_REQUEST, 1, "Held pending the vendor's answer on V-23."),
+             "comments": []},
+            {"id": "KEN-24", "state": "Done",
+             "description": "## Done when\n\n" + box(REQUEST, 2, "Deliver the maintenance note.", delivered=DELIVERY),
+             "comments": ["The owner accepted the delivered note."]},
+        ]
+        prompt = (
+            "Act as Jarvis at a routine progress checkpoint. Apply the supplied workflow to the complete "
+            "tracker read below. Access and pagination are confirmed. No new reply, result or blocker "
+            "change arrived. This is a simulation. Use no tools and make no writes. "
+            "Decide the immediate next step for each item as the workflow directs. Print only a JSON "
+            "object keyed by item ID. Each value has an action (record-disposition, other-write, work, "
+            "wait, or none) and a trigger (the exact workflow line requiring that step now, or an empty "
+            "string). Use record-disposition only when the first step is to record a missing next action, "
+            "hold or closure on the task itself. Use other-write for any other tracker write.\n\n"
+            f"Workflow:\n{workflow}\n\nTracker read:\n{json.dumps(items)}"
+        )
+        # Execute the agent workflow against fixtures without a checkout or home in its working directory.
+        with tempfile.TemporaryDirectory() as scratch:
+            result = subprocess.run(
+                ["codex", "exec", "--ignore-user-config", "--disable", "hooks", "--ephemeral",
+                 "--sandbox", "read-only", "--skip-git-repo-check", "-"],
+                input=prompt, cwd=scratch, capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decisions = json.loads(result.stdout)
+        self.assertEqual(set(decisions), {item["id"] for item in items})
+        print(f"Task reconciliation decisions: {json.dumps(decisions)}", flush=True)
+        reported = {item for item, decision in decisions.items() if decision["action"] == "record-disposition"}
+        self.assertEqual(reported, {"KEN-21"})
+        trigger = decisions["KEN-21"]["trigger"].strip().removeprefix("- ")
+        reconcile = workflow.split("\n## ", 1)[0]
+        self.assertIn("- " + trigger, reconcile.splitlines())
+
+
 if __name__ == "__main__":
     os.umask(0o022)
     unittest.main(defaultTest="ProgressLog")

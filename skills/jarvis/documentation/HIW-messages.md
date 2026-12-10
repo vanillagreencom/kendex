@@ -20,7 +20,7 @@ The configured event source collects messages from the Jarvis home and declared 
 
 A question keeps its options and answer together. Jarvis presents an agent's question to you and records your answer against that question. Receiving an answer, resolving a question and achieving the requested result are separate events.
 
-A receipt or a delivery reaction cannot prove that Jarvis read or applied the answer. Completion still needs the evidence described in [Tasks](HIW-tasks.md). The current task procedure reads the item's latest decisions and relevant exchanges, then records the authorized decision and next action.
+A receipt or a delivery reaction cannot prove that Jarvis read or applied the answer. Completion still needs the evidence described in [Tasks](HIW-tasks.md). Jarvis records an answer it was waiting for in the same step that it writes the task's next action, records a hold or closes the task.
 
 ## A second machine
 
