@@ -175,20 +175,22 @@ async function singleShotSummary(ctx: ExtensionContext, request: SummarizeReques
 		timestamp: Date.now(),
 	};
 	const response = await retryAssistantCallCompat(
-		() => complete(
-			model,
-			{ messages: [message], systemPrompt: QOL_COMPACTION_SYSTEM_PROMPT },
-			{
+		() => {
+			const context = { messages: [message], systemPrompt: QOL_COMPACTION_SYSTEM_PROMPT };
+			const streamOptions = {
 				apiKey: auth.apiKey,
 				env: auth.env,
 				headers: auth.headers,
 				maxTokens: options.maxTokens,
 				signal: options.signal,
 				onPayload: gatewayPrivacyOnPayload(ctx),
-				cacheRetention: "none",
+				cacheRetention: "none" as const,
 				sessionId: ctx.sessionManager?.getSessionId?.(),
-			},
-		),
+			};
+			return typeof ctx.modelRegistry.complete === "function"
+				? ctx.modelRegistry.complete(model, context, streamOptions)
+				: complete(model, context, streamOptions);
+		},
 		options.signal,
 		{
 			onRetryScheduled: (attempt, maxAttempts, delayMs, errorMessage) => {
