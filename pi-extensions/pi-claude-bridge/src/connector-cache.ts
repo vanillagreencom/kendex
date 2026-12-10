@@ -81,10 +81,8 @@ export function connectorCachePath(scopeKey: string = connectorCacheScopeKey()):
 }
 
 /**
- * Synchronous by design. The query path has no await boundary to hang a read on
- * — `streamClaudeAgentSdk` returns its stream and claims the SDK query handle in
- * the same tick — which is the whole reason the in-memory prime loses the race.
- * A single small `readFileSync` is what makes turn 1 reachable at all.
+ * Account-default queries do not wait for the live prime. A single small
+ * `readFileSync` can supply declarations on their first turn.
  */
 export function readCachedConnectors(
 	scopeKey: string = connectorCacheScopeKey(),
@@ -128,7 +126,7 @@ export function writeCachedConnectors(
 	scopeKey: string = connectorCacheScopeKey(),
 	now: number = Date.now(),
 ): boolean {
-	if (!Array.isArray(connectors) || connectors.length === 0) return false;
+	if (!Array.isArray(connectors)) return false;
 	const path = connectorCachePath(scopeKey);
 	try {
 		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

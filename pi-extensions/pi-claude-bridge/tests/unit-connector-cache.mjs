@@ -85,10 +85,8 @@ test("cache validity rejects stale or malformed files and accepts a fresh file",
 	}
 });
 
-test("empty and malformed entry lists are not written or returned", () => {
+test("malformed entries are not returned", () => {
 	withStateDir(() => {
-		assert.equal(writeCachedConnectors([], "/scope/a"), false);
-		assert.equal(readCachedConnectors("/scope/a"), undefined);
 		writeCachedConnectors([{ nope: true }, SLACK], "/scope/b");
 		assert.deepEqual(readCachedConnectors("/scope/b"), [SLACK], "unnamed entries are dropped");
 	});

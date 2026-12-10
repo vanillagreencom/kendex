@@ -4,7 +4,8 @@
 
 ### 5.1.0
 
-- Pi integrations can keep the account default, turn off account connectors, or require only Google Calendar for one session. If the bridge cannot declare the required Calendar server, it reports an error rather than starting an unscoped query. Pi tools and the connector write policy stay unchanged.
+- Pi integrations can keep the account default, turn off account connectors, or require only Google Calendar for one session. Each new Claude Code child uses the current scope. Pi's one-shot summaries do not load account connectors or change the session's scope.
+- When required Calendar is not in memory, the bridge waits for the live inventory. It reports why it cannot start if declarations are disabled, inventory is unavailable, or Calendar is missing. A completed empty inventory replaces stale cached connectors. Pi tools and the connector write policy stay unchanged.
 
 ### 5.0.7
 

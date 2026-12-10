@@ -79,7 +79,7 @@
         {
           "key": "strictMcpConfig",
           "label": "Strict MCP config",
-          "description": "Use only MCP servers passed by the bridge. Always enforced with connectors off; configurable with connectors on when prompt appending is off.",
+          "description": "Use only MCP servers passed by the bridge. Always enforced with connectors off or a connector scope other than account-default. Configurable for account-default with connectors on and prompt appending off.",
           "type": "boolean",
           "default": true,
           "category": "Claude Code",

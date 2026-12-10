@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import * as piAi from "@earendil-works/pi-ai";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -8,9 +9,9 @@ import { PROVIDER_ID, messageContentToText } from "./convert.js";
 import { MODELS, modelDisplayName } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
-import { QueryContext, ctx, deleteQueryLane, drainPendingToolCalls, drainStrandedToolCalls, popContext, stackDepth, pushContext, failedTurnOutput, summarizeDroppedUserMessages, takeQueuedOrParkedResult, takeUnknownModelNotice, toolCallDrainCause, type DeferredUserMessage, type QueryRestartRequest } from "./query-state.js";
+import { QueryContext, ctx, deleteQueryLane, drainPendingToolCalls, drainStrandedToolCalls, stackDepth, pushContext, failedTurnOutput, summarizeDroppedUserMessages, takeQueuedOrParkedResult, takeUnknownModelNotice, toolCallDrainCause, type DeferredUserMessage, type QueryRestartRequest } from "./query-state.js";
 import { abortSdkQuery, closeSdkQuery, teardownQuery } from "./query-teardown.js";
-import { loadConfig, recordProjectTrust, registerExternalConfigResolver } from "./config.js";
+import { loadConfig, recordProjectTrust, registerExternalConfigResolver, type Config } from "./config.js";
 import { installSettingsCacheRefresh } from "./package-config.js";
 import { hasClaudeCredentials } from "./auth-presence.js";
 import { NATIVE_PROVIDER_UNSUPPORTED_MESSAGE, buildNativeProvider, supportsNativeProvider } from "./native-provider.js";
@@ -41,7 +42,7 @@ import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, m
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
-import { primeConnectorServers, RequiredConnectorUnavailable, sessionConnectorScope, setSessionConnectorScope } from "./connector-runtime.js";
+import { primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
@@ -58,12 +59,13 @@ import {
 	RetryEventBuffer,
 	safeRouterCall,
 	type ClaudeAccountRoute,
+	type ClaudeAccountRouterV1,
 } from "./account-router.js";
 import { BRIDGE_ACCOUNT_HOST } from "./account-host.js";
 import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingIdentityAttempt, deleteBillingIdentityLane } from "./billing-identity.js";
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
-import { buildClaudeQueryOptions, type BuiltClaudeQueryOptions } from "./query-options.js";
+import { buildClaudeQueryOptions } from "./query-options.js";
 import { sdkQueryFactory } from "./sdk-query.js";
 import { currentRequestLaneId, runInRequestLane } from "./request-lane.js";
 
@@ -652,8 +654,7 @@ export function onPiHistoryReplaced(event: string): void {
 }
 
 /**
- * Whether pi drives this request itself rather than a user turn: its compaction
- * and branch-summary one-shots, which it marks with `cacheRetention: "none"`.
+ * Pi marks its own one-shots (summaries and /bug) with `cacheRetention: "none"`.
  * Such a request carries no tools by design, and nothing about it is retained.
  */
 function isPiDrivenOneShot(options?: SimpleStreamOptions): boolean {
@@ -664,22 +665,19 @@ function isPiDrivenOneShot(options?: SimpleStreamOptions): boolean {
  *  Two cases: tool result delivery (active query) or fresh query. Exported for
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
 export function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
-	return runInRequestLane(options?.sessionId, () => streamClaudeAgentSdkInLane(model, context, options));
+	// /bug can carry the live Pi id, so a one-shot cannot own that lane.
+	const piOneShot = isPiDrivenOneShot(options);
+	const laneId = piOneShot ? `one-shot:${randomUUID()}` : options?.sessionId;
+	return runInRequestLane(laneId, () => streamClaudeAgentSdkInLane(model, context, options, piOneShot));
 }
 
-function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options: SimpleStreamOptions | undefined, piOneShot: boolean): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
 	// The lane this request runs in, for callbacks that fire OUTSIDE it: an
 	// AbortSignal listener runs in the aborter's async context, not ours.
 	const laneId = currentRequestLaneId();
-	// Pi's compaction and branch-summary one-shots carry a fresh sessionId per
-	// call and no session_shutdown ever prunes their lanes, so the hint maps onto
-	// lane lifetime: nothing about this request is retained once it settles.
-	const piOneShot = isPiDrivenOneShot(options);
-	const ephemeralLane = laneId !== undefined && piOneShot;
 	const releaseEphemeralLane = (): void => {
-		if (!ephemeralLane) return;
-		setSessionConnectorScope(laneId, "account-default");
+		if (!piOneShot || laneId === undefined) return;
 		deleteSharedSessionLane(laneId);
 		deleteQueryLane(laneId);
 		deleteBillingIdentityLane(laneId);
@@ -920,12 +918,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	}
 
 	// --- Fresh query ---
-	const connectorScope = sessionConnectorScope(laneId);
-	const failBeforeQuery = (failure: string | RequiredConnectorUnavailable): AssistantMessageEventStream => {
-		const output = failedTurnOutput(model, "error", typeof failure === "string" ? failure : failure.message);
+	const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
+	const failBeforeQuery = (failure: string | RequiredConnectorUnavailable, reason: "error" | "aborted" = "error"): AssistantMessageEventStream => {
+		const output = failedTurnOutput(model, reason, typeof failure === "string" ? failure : failure.message);
 		if (typeof failure !== "string") output.rawStopReason = failure.code;
 		queueMicrotask(() => {
-			stream.push({ type: "error", reason: "error", error: output });
+			stream.push({ type: "error", reason, error: output });
 			stream.end();
 			releaseEphemeralLane();
 		});
@@ -946,9 +944,108 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		try { applyProviderRegistration("pre-spawn"); } catch { /* best effort */ }
 		const message = "Claude account not connected — connect an account (or run `claude login`) and retry.";
 		debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-		return failBeforeQuery(connectorScope === "required-google-calendar" ? new RequiredConnectorUnavailable(message) : message);
+		return failBeforeQuery(scopeForChild() === "required-google-calendar" ? new RequiredConnectorUnavailable(message) : message);
 	}
 
+	const router = resolveClaudeAccountRouter();
+	const rotationOptions = options as BridgeStreamOptions | undefined;
+	const rotationState: RotationRequestState = rotationOptions?.[ROTATION_STATE_KEY] ?? {
+		excludedProfileIds: new Set<string>(),
+		attempts: 0,
+	};
+	let account: ClaudeAccountRoute | undefined;
+	if (router) {
+		try {
+			account = router.acquire({
+				modelId: model.id,
+				sessionId: options?.sessionId,
+				excludedProfileIds: [...rotationState.excludedProfileIds],
+				forceRerank: rotationState.attempts > 0,
+				reason: rotationState.attempts > 0 ? "automatic-failover" : undefined,
+			});
+			rotationState.attempts += 1;
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			const resetAtMs = Number((error as { resetAtMs?: unknown })?.resetAtMs);
+			const rateLimitType = (error as { rateLimitType?: unknown })?.rateLimitType;
+			const errorOutput = failedTurnOutput(model, "error", message);
+			if (Number.isFinite(resetAtMs)) {
+				Object.assign(errorOutput, { resetAtMs, rateLimitType });
+				emitRateLimitEvent({
+					model: model.id,
+					provider: model.provider,
+					rateLimitType: rateLimitType ?? "all_accounts",
+					reason: message,
+					resetAt: new Date(resetAtMs).toISOString(),
+					resetAtMs,
+					source: "claude-bridge",
+					status: "rejected",
+				});
+			}
+			queueMicrotask(() => {
+				stream.push({ type: "error", reason: "error", error: errorOutput });
+				stream.end();
+				releaseEphemeralLane();
+			});
+			return stream;
+		}
+	}
+
+	const bridgeConfig = loadConfig(cwd);
+	const connectorsEnabled = connectorsEnabledFor(bridgeConfig);
+	const accountScope = accountSessionScope(account);
+	const resolveConnectors = () => resolveConnectorQueryScope(scopeForChild, connectorsEnabled, accountScope.claudeConfigDir);
+	const launch = (connectorScope: ConnectorQueryScope) => startClaudeQuery({
+		model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
+		account, router, rotationState, bridgeConfig, accountScope, connectorScope, resolveConnectors,
+	});
+	const signal = options?.signal;
+	const onAbort = () => failBeforeQuery("Operation aborted", "aborted");
+	if (signal?.aborted && scopeForChild() === "required-google-calendar") return onAbort();
+	let selection: ReturnType<typeof resolveConnectors>;
+	try {
+		selection = resolveConnectors();
+	} catch (error) {
+		if (!(error instanceof RequiredConnectorUnavailable)) throw error;
+		return failBeforeQuery(error);
+	}
+	if (!(selection instanceof Promise)) return launch(selection);
+
+	// Only required Calendar can wait here. Do not claim a query context or
+	// touch the transcript until the lookup succeeds and the request is live.
+	signal?.addEventListener("abort", onAbort, { once: true });
+	void selection.then((scope) => {
+		if (signal?.aborted) return;
+		signal?.removeEventListener("abort", onAbort);
+		launch(scope);
+	}).catch((error) => {
+		if (!signal?.aborted) failBeforeQuery(error instanceof RequiredConnectorUnavailable ? error : String(error));
+	}).finally(() => signal?.removeEventListener("abort", onAbort));
+	return stream;
+}
+
+function startClaudeQuery({
+	model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
+	account, router, rotationState, bridgeConfig, accountScope, connectorScope, resolveConnectors,
+}: {
+	model: Model<any>;
+	context: Context;
+	options?: SimpleStreamOptions;
+	stream: AssistantMessageEventStream;
+	cwd: string;
+	lastMsgRole: Context["messages"][number]["role"] | undefined;
+	piOneShot: boolean;
+	releaseEphemeralLane: () => void;
+	recordBillingIdentity: ReturnType<typeof beginBillingIdentityAttempt>;
+	account?: ClaudeAccountRoute;
+	router: ClaudeAccountRouterV1 | undefined;
+	rotationState: RotationRequestState;
+	bridgeConfig: Config;
+	accountScope: ReturnType<typeof accountSessionScope>;
+	connectorScope: ConnectorQueryScope;
+	resolveConnectors: () => ConnectorQueryScope | Promise<ConnectorQueryScope>;
+}): AssistantMessageEventStream {
+	const laneId = currentRequestLaneId();
 	// 1. Determine reentrancy and push parent context if needed.
 	const isReentrant = ctx().activeQuery !== null;
 	if (isReentrant) pushContext();
@@ -981,63 +1078,6 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// one-shot joins it below once syncSharedSession has ruled.
 	ctx().detachedFromSharedSession = isReentrant;
 
-	// --- Account routing (optional) ---
-	// A companion router selects the subscription profile for this attempt.
-	// Rotation state rides the options object so a retry re-entry excludes the
-	// profiles that already failed this request.
-	const router = resolveClaudeAccountRouter();
-	const rotationOptions = options as BridgeStreamOptions | undefined;
-	const rotationState: RotationRequestState = rotationOptions?.[ROTATION_STATE_KEY] ?? {
-		excludedProfileIds: new Set<string>(),
-		attempts: 0,
-	};
-	let account: ClaudeAccountRoute | undefined;
-	if (router) {
-		try {
-			account = router.acquire({
-				modelId: model.id,
-				sessionId: options?.sessionId,
-				excludedProfileIds: [...rotationState.excludedProfileIds],
-				forceRerank: rotationState.attempts > 0,
-				reason: rotationState.attempts > 0 ? "automatic-failover" : undefined,
-			});
-			rotationState.attempts += 1;
-		} catch (error) {
-			// No profile is available (all cooling down / none configured). Fail
-			// the request before spawning anything, carrying the router's reset
-			// hint so pi-qol can schedule an auto-resume.
-			const message = error instanceof Error ? error.message : String(error);
-			const resetAtMs = Number((error as { resetAtMs?: unknown })?.resetAtMs);
-			const rateLimitType = (error as { rateLimitType?: unknown })?.rateLimitType;
-			if (ctx().turnOutput) {
-				ctx().turnOutput.stopReason = "error";
-				ctx().turnOutput.errorMessage = message;
-				if (Number.isFinite(resetAtMs)) {
-					Object.assign(ctx().turnOutput as AssistantMessage & Record<string, unknown>, { resetAtMs, rateLimitType });
-				}
-			}
-			if (Number.isFinite(resetAtMs)) {
-				emitRateLimitEvent({
-					model: model.id,
-					provider: model.provider,
-					rateLimitType: rateLimitType ?? "all_accounts",
-					reason: message,
-					resetAt: new Date(resetAtMs).toISOString(),
-					resetAtMs,
-					source: "claude-bridge",
-					status: "rejected",
-				});
-			}
-			const errorOutput = ctx().turnOutput!;
-			if (isReentrant) popContext();
-			queueMicrotask(() => {
-				stream.push({ type: "error", reason: "error", error: errorOutput });
-				stream.end();
-				releaseEphemeralLane();
-			});
-			return stream;
-		}
-	}
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
@@ -1073,32 +1113,21 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	// sync's REBUILD path is destructive (deleteSession + createSession + save),
 	// so a misconfigured executable must fail this query while the previous
 	// session file is still intact.
-	const bridgeConfig = loadConfig(cwd);
 	const providerSettings = bridgeConfig.provider ?? {};
 	const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
 	const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : undefined;
 
-	// Refuse missing required connectors before the rebuild can replace the
-	// Claude transcript, not only before the SDK child starts.
-	let built: BuiltClaudeQueryOptions;
-	try {
-		built = buildClaudeQueryOptions({
-			cwd,
-			queryModel,
-			account,
-			bridgeConfig,
-			systemPrompt: resolvedSystemPrompt,
-			reasoning: options?.reasoning,
-			connectorScope,
-			mcpServers: buildMcpServers(mcpTools, ctx()),
-			claudeExecutable,
-		});
-	} catch (error) {
-		if (!(error instanceof RequiredConnectorUnavailable)) throw error;
-		ctx().currentPiStream = null;
-		if (isReentrant) popContext();
-		return failBeforeQuery(error);
-	}
+	const built = buildClaudeQueryOptions({
+		cwd,
+		queryModel,
+		account,
+		bridgeConfig,
+		systemPrompt: resolvedSystemPrompt,
+		reasoning: options?.reasoning,
+		connectorScope,
+		mcpServers: buildMcpServers(mcpTools, ctx()),
+		claudeExecutable,
+	});
 
 	// Buffer protocol setup events until the first visible output so a failed
 	// pre-output attempt can retry without leaking duplicate setup frames.
@@ -1109,7 +1138,6 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		: undefined;
 	if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer as unknown as AssistantMessageEventStream;
 
-	const accountScope = accountSessionScope(account);
 	const cursorBeforeSync = getSharedSession()?.cursor ?? null;
 	// A REENTRANT (subagent) query never touches the module-level shared
 	// session: syncSharedSession's REBUILD path is destructive to the PARENT's
@@ -1153,7 +1181,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 	if (!promptText.trim() && !promptBlocks) {
 		diagDump("empty_prompt", {
 			contextLength: context.messages.length,
-			lastMsgRole: lastMsg?.role,
+			lastMsgRole,
 			isReentrant,
 			stackDepth: stackDepth(),
 			activeQueryExists: ctx().activeQuery !== null,
@@ -1383,7 +1411,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		stopConsumption();
 	});
 
-	const surfaceFailure = (failure: ClaudeAttemptFailure, aborted = false): void => {
+	const surfaceFailure = (failure: ClaudeAttemptFailure, aborted = false, rawStopReason?: string): void => {
 		attemptBuffer?.commit();
 		if (failure.rateLimitInfo) {
 			// Managed rate-limit that will NOT rotate — this is the single place its
@@ -1402,6 +1430,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 		if (abortCtx.turnOutput) {
 			abortCtx.turnOutput.stopReason = aborted ? "aborted" : "error";
 			abortCtx.turnOutput.errorMessage = failure.message;
+			if (rawStopReason) abortCtx.turnOutput.rawStopReason = rawStopReason;
 		}
 		abortCtx.currentPiStream?.push({ type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 		abortCtx.currentPiStream?.end();
@@ -1508,16 +1537,21 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 						break;
 					}
 
-					const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
-					// Runs carrying image blocks replay as blocks (wrapPromptStream) so
-					// the images survive; text-only runs stay plain strings.
-					const contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
-					abortCtx.activeQuery = contQuery;
-					streamIdleWatchdog?.refresh();
-
-					debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
-
+					let contQuery: typeof sdkQuery | undefined;
 					try {
+						const selection = resolveConnectors();
+						const scope = selection instanceof Promise
+							? await Promise.race([selection, consumptionStopped.then(() => undefined)])
+							: selection;
+						if (!scope || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
+						const scoped = built.withConnectorScope(scope);
+						const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+						// Replay image blocks as blocks rather than plain text.
+						contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
+						abortCtx.activeQuery = contQuery;
+						streamIdleWatchdog?.refresh();
+						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
+
 						const continuation = await consumeAttempt(contQuery);
 						// Superseded: the restart killed this attempt, so its end is not
 						// an outcome to record. The replacement carries this steer and
@@ -1546,6 +1580,12 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 						// restart's own doing, not an attempt failure to charge to the
 						// account or a reason to drop input the rebuild carries.
 						if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
+						if (contError instanceof RequiredConnectorUnavailable) {
+							surfaceFailure(contError, false, contError.code);
+							dropDeferredUserMessages("continuation-required-connector", steer);
+							markRebuildForThisQuery();
+							break;
+						}
 						debug(`provider: continuation query error:`, contError);
 						const continuationFailure: ClaudeAttemptFailure = {
 							kind: classifyClaudeFailure(contError),
@@ -1559,7 +1599,7 @@ function streamClaudeAgentSdkInLane(model: Model<any>, context: Context, options
 						}
 						break;
 					} finally {
-						contQuery.close();
+						contQuery?.close();
 					}
 				}
 			} finally {

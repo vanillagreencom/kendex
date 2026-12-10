@@ -9,7 +9,7 @@ import { extractAgentsAppend } from "./agents-md.js";
 import { spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { normalizeEffortLevel, type Config } from "./config.js";
 import { connectorQueryOptions, connectorWriteModeFor, connectorsEnabledFor, settingSourcesForQuery } from "./connectors.js";
-import { resolveConnectorQueryScope, type SessionConnectorScope } from "./connector-runtime.js";
+import { accountDefaultConnectorQueryScope, type ConnectorQueryScope } from "./connector-runtime.js";
 import { PROVIDER_ID } from "./convert.js";
 import { makeCliDebugOptions } from "./debug.js";
 import { buildPromptContextAppend } from "./prompt-context.js";
@@ -51,20 +51,25 @@ export interface BuildClaudeQueryOptionsInput {
 	systemPrompt?: string;
 	/** Pi reasoning level from the stream options, if any. */
 	reasoning?: string;
-	connectorScope?: SessionConnectorScope;
+	connectorScope?: ConnectorQueryScope;
 	mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
 	claudeExecutable?: string;
 }
 
-export interface BuiltClaudeQueryOptions {
-	queryOptions: NonNullable<Parameters<typeof query>[0]["options"]>;
+type QueryOptions = NonNullable<Parameters<typeof query>[0]["options"]>;
+type ScopedQueryOptions = {
+	queryOptions: QueryOptions;
+	enableCloudMcp: boolean;
+	strictMcpConfigEnabled: boolean;
+};
+
+export interface BuiltClaudeQueryOptions extends ScopedQueryOptions {
+	withConnectorScope: (scope: ConnectorQueryScope) => ScopedQueryOptions;
 	/** Whether pi's tools reached the child on the bridged custom-tools server. */
 	bridgedToolsPresent: boolean;
 	// Diagnostics-ish bits the caller's debug line reports.
-	enableCloudMcp: boolean;
 	appendSystemPrompt: boolean;
 	promptContextLabels: string[];
-	strictMcpConfigEnabled: boolean;
 	effort?: EffortLevel;
 }
 
@@ -84,10 +89,7 @@ function nativeCloudMcpOptions(enableCloudMcp: boolean, appendSystemPrompt: bool
 export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): BuiltClaudeQueryOptions {
 	const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, mcpServers, claudeExecutable } = input;
 	const providerSettings = bridgeConfig.provider ?? {};
-	const accountScope = accountSessionScope(account);
 	const connectorsEnabled = connectorsEnabledFor(bridgeConfig);
-	const { enableCloudMcp, nativeCloudDiscovery, connectorServers } = resolveConnectorQueryScope(
-		input.connectorScope ?? "account-default", connectorsEnabled, accountScope.claudeConfigDir);
 	// Connector WRITE control: read-only by default (writes denied); the one-shot
 	// approved-write executor sets CLAUDE_BRIDGE_CONNECTOR_WRITE=allow / config.
 	const connectorWriteMode = connectorWriteModeFor(bridgeConfig);
@@ -106,7 +108,6 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	const appendParts = [agentsAppend, skillsAppend, promptContextAppend.text].filter((part): part is string => Boolean(part));
 	const systemPromptAppend = appendParts.length > 0 ? appendParts.join("\n\n") : undefined;
 
-	const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
 	// Prefer the model's own thinkingLevelMap when present (pi-ai 0.72+ ships
 	// per-model overrides — e.g. opus-4-7 wants xhigh→xhigh, not xhigh→max).
 	// Fall back to our generic table for older pi-ai or unmapped levels.
@@ -136,40 +137,50 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	// Manual /compact in CC still works (we never invoke it).
 	const childEnv = {
 		...(account ? subscriberProfileEnv(account) : process.env),
-		ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0",
 		DISABLE_AUTO_COMPACT: "1",
 	};
-	const queryOptions: NonNullable<Parameters<typeof query>[0]["options"]> = {
+	const commonOptions: QueryOptions = {
 		cwd,
 		model: queryModel.id,
-		env: childEnv,
-		...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
 		permissionMode: "bypassPermissions",
 		includePartialMessages: true,
-		...(settings ? { settings } : {}),
 		systemPrompt: {
 			type: "preset", preset: "claude_code",
 			append: systemPromptAppend ? systemPromptAppend : undefined,
 		},
 		extraArgs,
-		...(strictMcpConfigEnabled ? { strictMcpConfig: true } : {}),
 		...(effort ? { effort } : {}),
 		...(settingSources ? { settingSources } : {}),
-		...(mcpServers || Object.keys(connectorServers).length > 0
-			? { mcpServers: { ...(mcpServers ?? {}), ...connectorServers } as NonNullable<Parameters<typeof query>[0]["options"]>["mcpServers"] }
-			: {}),
 		...(claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {}),
 		spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
 		...makeCliDebugOptions("provider"),
 	};
+	// Compose from an unscoped base. A replay must not keep stale declarations,
+	// discovery flags or hooks from the first child.
+	const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers }: ConnectorQueryScope): ScopedQueryOptions => {
+		const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
+		return {
+			enableCloudMcp,
+			strictMcpConfigEnabled,
+			queryOptions: {
+				...commonOptions,
+				env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
+				...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+				...(settings ? { settings } : {}),
+				...(strictMcpConfigEnabled ? { strictMcpConfig: true } : {}),
+				...(mcpServers || Object.keys(connectorServers).length > 0
+					? { mcpServers: { ...(mcpServers ?? {}), ...connectorServers } as QueryOptions["mcpServers"] }
+					: {}),
+			},
+		};
+	};
 
 	return {
-		queryOptions,
+		...withConnectorScope(input.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
+		withConnectorScope,
 		bridgedToolsPresent,
-		enableCloudMcp,
 		appendSystemPrompt,
 		promptContextLabels: promptContextAppend.labels,
-		strictMcpConfigEnabled,
 		...(effort ? { effort } : {}),
 	};
 }
