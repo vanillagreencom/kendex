@@ -123,11 +123,20 @@ class Slack:
             self.progress("api:" + label, True)
 
     def _request(self, req: urllib.request.Request, method: str, retries: int) -> Dict:
+        scopes = None
+
+        def read_response(resp):
+            nonlocal scopes
+            body = resp.read()
+            # The existing startup auth.test carries the token's grants.
+            # https://docs.slack.dev/authentication/installing-with-oauth/#appending-scopes
+            if method == "auth.test":
+                scopes = resp.headers.get("x-oauth-scopes")
+            return body
+
         for attempt in range(retries + 1):
             try:
-                body, scopes = self._open(
-                    req, method, lambda resp: (resp.read(), resp.headers.get("x-oauth-scopes"))
-                )
+                body = self._open(req, method, read_response)
                 break
             except urllib.error.HTTPError as err:
                 header = err.headers.get("Retry-After", "1")
@@ -151,9 +160,7 @@ class Slack:
                 held = f" with {self.scope}" if self.scope else ""
                 raise Refusal("slack-auth-failed", f"{error} fix=set a live {self.token_name}{held} and restart the relay")
             raise Refusal("slack-api-failed", f"{method} error={error}", error=error)
-        # Use the existing startup auth.test to read the token's grants.
-        # https://docs.slack.dev/authentication/installing-with-oauth/#appending-scopes
-        if method == "auth.test" and scopes is not None:
+        if scopes is not None:
             self.oauth_scopes = frozenset(scope.strip() for scope in scopes.split(","))
         return answer
 

@@ -1764,7 +1764,7 @@ sk_bin_reset
 
 # --- root post identity -------------------------------------------------------
 post_identity_rows() {
-  local named plain named_channel plain_channel ask owner outsider empty bad_icon before
+  local named plain named_channel plain_channel ask owner outsider empty bad_icon before first second lost lost_ts reply
   named="$(sk_new_root identity-named)" || return 1
   plain="$(sk_new_root identity-plain)" || return 1
   sk_bind "$named"
@@ -1793,11 +1793,12 @@ post_identity_rows() {
     --text "$(sk_text identity-answer 'Identity answer')" >/dev/null || return 1
   sk_poll "$named"
   [ "$RC" = 0 ] || return 1
-  sk_run -- post --root "$named" --text 'Identity from slack post'
+  mkdir -- "$named/subdirectory" || return 1
+  SK_RUN_FROM="$named/subdirectory" sk_run -- post --channel "$named_channel" --text 'Identity from slack post'
   [ "$RC" = 0 ] || return 1
 
   assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg outsider "$outsider" --arg empty "$empty" '
-    [.messages[$channel][] | select(.user == "UBOT")] as $posts
+    [.messages[$channel][] | select(.bot_id == "B01")] as $posts
     | [($posts | length), ([$posts[] | select(.username == "Named overseer"
       and .icon_emoji == ":robot_face:" and (has("icon_url") | not))] | length),
       (["Identity question?", "Identity notice", "Identity answer", "Identity from slack post"]
@@ -1808,20 +1809,23 @@ post_identity_rows() {
     [.messages[$channel][] | select(.user == "UBOT") | [has("username"), has("icon_emoji"), has("icon_url")]]')" \
     '[[false,false,false]]' "an unset root sends no identity fields while sharing the launch root's client"
   sk_run -- listen --status --root "$named"
-  assert_lacks "$OUT" "missing_scope=" "a root with the granted scope reports no missing grant"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+    "0|slack: slack-relay=$named|ok|" "status names the healthy root with the granted scope"
 
   printf '[env]\nSLACK_POST_ICON = "https://example.test/overseer.png"\n' \
     >"$plain/kendex.settings.toml" || return 1
-  sk_run -- post --root "$plain" --text 'Identity with an image'
+  SK_RUN_FROM="$named" sk_run -- post --root "$plain" --text 'Identity with an image'
   [ "$RC" = 0 ] || return 1
   assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$plain_channel" '
     .messages[$channel] | last | [.icon_url, has("username"), has("icon_emoji")]')" \
     '["https://example.test/overseer.png",false,false]' "an icon-only root sends an HTTPS image URL"
   before="$(calls_of chat.postMessage)" || return 1
-  for bad_icon in 'robot_face' 'http://example.test/icon.png' 'https:///icon.png' 'https://example.test:wrong/icon'; do
+  for bad_icon in 'robot_face' 'http://example.test/icon.png' 'https:///icon.png' 'https://example.test:wrong/icon' \
+                  'https://image-user:image-password@example.test/icon.png' 'https://@example.test/icon.png'; do
     sk_run "SLACK_POST_ICON=$bad_icon" -- post --root "$plain" --text 'Invalid identity'
     assert_eq "$RC" 2 "invalid icon $bad_icon is refused"
     assert_has "$ERR1" "setting-invalid=SLACK_POST_ICON" "the refusal identifies the invalid icon setting"
+    assert_lacks "$ERR" "$bad_icon" "a refusal omits the supplied icon value"
   done
   assert_eq "$(calls_of chat.postMessage)" "$before" "invalid icons never reach chat.postMessage"
 
@@ -1832,15 +1836,64 @@ post_identity_rows() {
   [ "$RC" = 0 ] || return 1
   assert_has "$(directives "$named")" "$named_channel:$owner" "missing customization permission does not block owner delivery"
   sk_run -- listen --status --root "$named" --root "$plain"
-  assert_eq "$(field "$(printf '%s\n' "$OUT" | sed -n '1p')" missing_scope)" \
-    chat:write.customize "status names the configured root's missing customization grant"
-  assert_eq "$(field "$(printf '%s\n' "$OUT" | sed -n '2p')" missing_scope)" \
-    "" "status does not flag an unconfigured root on the same token"
+  first="$(printf '%s\n' "$OUT" | sed -n '1p')"
+  second="$(printf '%s\n' "$OUT" | sed -n '2p')"
+  assert_eq "$RC|${first%% state=*}|$(field "$first" state)|$(field "$first" missing_scope)" \
+    "0|slack: slack-relay=$named|failing|chat:write.customize" "status names the configured root's missing grant"
+  assert_eq "${second%% state=*}|$(field "$second" state)|$(field "$second" missing_scope)" \
+    "slack: slack-relay=$plain|ok|" "status names the unconfigured root on the same token as healthy"
   sk_ctl /_test/oauth-scopes '{"scopes":null}' >/dev/null || return 1
   sk_poll "$named"
   [ "$RC" = 0 ] || return 1
   sk_run -- listen --status --root "$named"
-  assert_lacks "$OUT" "missing_scope=" "an unavailable scope header does not report a missing grant"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+    "0|slack: slack-relay=$named|ok|" "status names the healthy root when scope information is unavailable"
+
+  lost="$(sk_lm "$named" ask --item overseer --to owner --options yes,no --reserved \
+    --file "$(sk_text identity-lost 'Recover this customized ask?')")" || return 1
+  lost="${lost#id=}"
+  sk_ctl /_test/fault '{"method":"chat.postMessage","cut":"length"}' >/dev/null || return 1
+  sk_poll "$named"
+  assert_eq "$RC|$(jq -c .unknown "$named/tmp/slack/status.json")" \
+    "0|[\"$lost\"]" "a lost response leaves the customized ask unknown"
+  first="$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg id "$lost" '
+    .messages[$channel][] | select(.metadata.event_payload.id == $id)')" || return 1
+  lost_ts="$(jq -er .ts <<< "$first")" || return 1
+  assert_eq "$(jq -c '[.bot_id, has("user"), .username]' <<< "$first")" \
+    '["B01",false,"Named overseer"]' "Slack accepted the customized ask with a bot id and no user"
+  reply="$(sk_inject "$named_channel" U001 'Continue the original ask' "$lost_ts")" || return 1
+  sk_poll "$named"
+  assert_eq "$RC|$(jq -cs --arg id "$named_channel:$reply" '
+    [.[] | select(.delivery_id == $id) | [.kind, .re]]' "$(sk_box "$named")/to-lane.jsonl")" \
+    "0|[[\"answer\",\"$lost\"]]" "the owner's reply answers the original customized ask after readback"
+  assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg id "$lost" '
+    [.messages[$channel][] | select(.metadata.event_payload.id == $id) | .ts]')" \
+    "[\"$lost_ts\"]" "the recovered ask was posted once"
+
+  printf '[env]\nSLACK_POST_ICON = "http://example.test/invalid.png"\n' \
+    >"$plain/kendex.settings.toml" || return 1
+  sk_lm "$plain" notice --item overseer --to owner \
+    --file "$(sk_text identity-held 'Notice awaiting a repaired icon')" >/dev/null || return 1
+  before="$(calls_of chat.postMessage)" || return 1
+  sk_relay_start "$plain" SLACK_INBOUND=queue
+  sk_run -- listen --status --root "$plain"
+  first="${OUT#* fix=}"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|${first%% *}" \
+    "0|slack: slack-relay=$plain|failing|setting-invalid=SLACK_POST_ICON" "status names the root and its refused icon"
+  assert_has "$(cat "$SK_TMP/relay.err")" "setting-invalid=SLACK_POST_ICON" "the running listener diagnoses the invalid icon"
+  owner="$(sk_inject "$plain_channel" U001 'Deliver despite the invalid icon')" || return 1
+  sk_ctl /_test/state | jq --arg channel "$plain_channel" --arg ts "$owner" \
+    '.messages[$channel][] | select(.ts == $ts) | . + {channel: $channel}' >"$SK_TMP/event.json" || return 1
+  sk_run SLACK_INBOUND=queue -- deliver --root "$plain" <"$SK_TMP/event.json"
+  assert_eq "$RC|$(field "$OUT" path)|$(landed "$plain" "$plain_channel:$owner" 1)" \
+    '0|queue|Deliver despite the invalid icon' "the queue listener delivers while its icon is refused"
+  sk_relay_stop
+  assert_eq "$(calls_of chat.postMessage)" "$before" "the invalid icon blocks the pending notice before posting"
+  printf '[env]\nSLACK_POST_ICON = ":robot_face:"\n' >"$plain/kendex.settings.toml" || return 1
+  sk_poll "$plain" SLACK_INBOUND=queue
+  assert_eq "$RC|$(sk_ctl /_test/state | jq -c --arg channel "$plain_channel" '
+    [.messages[$channel][] | select(.text == "Notice awaiting a repaired icon") | .icon_emoji]')" \
+    '0|[":robot_face:"]' "restarting with a repaired icon posts the queued notice once"
 }
 post_identity_rows || bad "root post identity fixture completed" "$ERR"
 

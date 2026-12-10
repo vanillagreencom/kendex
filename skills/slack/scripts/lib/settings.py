@@ -203,7 +203,9 @@ def load_post_identity(root: Path) -> Dict[str, str]:
         url = urlsplit(icon)
         # urlsplit accepts a nonnumeric port until it is read.
         port = url.port
-        if url.scheme == "https" and url.hostname and port != 0 and not re.search(r"[\s\x00-\x1f\x7f\\]", icon):
+        # RFC 9110 § 4.2.4 forbids userinfo in HTTPS URLs sent to another party.
+        if (url.scheme == "https" and url.hostname and port != 0 and url.username is None
+                and not re.search(r"[\s\x00-\x1f\x7f\\]", icon)):
             secret_check(icon.encode(), "SLACK_POST_ICON")
             fields["icon_url"] = icon
             return fields

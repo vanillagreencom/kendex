@@ -82,7 +82,9 @@ listen    the relay: SLACK_INBOUND selects socket (the default) or queue
           failing too while the relay has been reconnecting past twice its
           longest wait; a missing or unreadable tmp/slack/binding.json
           reports state=failing cause=binding-missing|binding-unreadable,
-          whatever the connection, with fix=slack setup --take CHANNEL --root DIR
+          whatever the connection, with fix=slack setup --take CHANNEL --root DIR.
+          missing_scope=chat:write.customize names a root whose startup
+          scope header lacks the grant for its configured post identity
   --presentation-threads
           JSON binding evidence for Jarvis from one root's configured relay
 deliver   read one inner Slack message event from stdin: a JSON object with
@@ -156,6 +158,9 @@ slack setup or a restart.
 A relative file path starts at its root; ~ expands to the home directory.
 While its file is younger than its age bound, --status shows held-by=jarvis.
 A root naming no file has no hold. schemas/journal.md defines the Jarvis session hold and resume.
+SLACK_POST_NAME and SLACK_POST_ICON (both empty) are read per root at start
+and by direct text posts. They customize new channel and thread messages.
+See kendex.settings.toml.example for their values and Slack app installation.
 
 Stalled-worker diagnostic on stderr, exit 2:
   worker-stalled=STAGE age=SECONDS bound=SECONDS
@@ -295,7 +300,8 @@ def run(argv: List[str]) -> int:
             raise Refusal("usage", "post needs --text or --file")
         if args.update and args.file:
             raise Refusal("usage", "--update edits text and takes no --file")
-        root = roots_of([args.root] if args.root else [])[0]
+        launch_root = os.environ.pop("_KENDEX_SLACK_LAUNCH_ROOT", str(Path.cwd()))
+        root = roots_of([args.root or launch_root])[0]
         return verbs.post(root, args.channel, args.text, args.file, args.mention, args.thread, args.update)
     if args.verb == "deliver":
         root = roots_of([args.root])[0]

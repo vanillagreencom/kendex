@@ -596,6 +596,10 @@ class Handler(BaseHTTPRequestHandler):
         for field in ("username", "icon_emoji", "icon_url"):
             if field in params:
                 message[field] = params[field]
+        # Slack readback for a customized post is a bot_message without user.
+        if any(field in message for field in ("username", "icon_emoji", "icon_url")):
+            del message["user"]
+            message["subtype"] = "bot_message"
         fault = getattr(self, "post_fault", {})
         if fault.get("message_ts"):
             message["ts"] = fault["message_ts"]

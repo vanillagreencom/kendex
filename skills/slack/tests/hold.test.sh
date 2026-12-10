@@ -1052,10 +1052,13 @@ def reader(root):
     calls[root] += 1
     return Presence("", 600)
 class API:
+    post_scope_missing = False
+
     def get(self, method):
         assert method == "auth.test"
         return {"user_id": "UBOT"}
 relay.load_presence = reader
+relay.load_post_identity = lambda root: {}
 listener = relay.Relay(roots, Settings("", "", [], 1, 7, ""), API(), clock=lambda: 0)
 try:
     for root in listener.roots:
