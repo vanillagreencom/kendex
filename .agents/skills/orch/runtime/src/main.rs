@@ -371,8 +371,9 @@ enum Verb {
     Marks {
         #[command(flatten)]
         target: Target,
-        /// `TOKENS:WINDOW`, the window empty where no adapter named one;
-        /// left out, the account marks alone are judged.
+        /// `TOKENS:WINDOW`, or `TOKENS:WINDOW:COMPACTION_LIMIT` for Codex.
+        /// Leave unknown bounds empty. Required with --item. On a controller
+        /// target, omit this to skip the context mark.
         #[arg(long)]
         context: Option<String>,
         /// The controller's harness where its record names none.

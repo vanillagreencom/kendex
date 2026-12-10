@@ -230,8 +230,7 @@ pub const OVERSEER_MEMORY_PCT_KEY: &str = "ORCH_OVERSEER_MEMORY_PCT";
 /// The name of the control group on the harness process's path whose cap
 /// the memory mark judges; unset judges the group the process runs in.
 pub const OVERSEER_MEMORY_CGROUP_KEY: &str = "ORCH_OVERSEER_MEMORY_CGROUP";
-/// The share of the context window a reading is due strictly past, held
-/// to the judge's ceiling.
+/// The context window share the handoff judge uses, capped at its ceiling.
 pub const HANDOFF_CONTEXT_PCT_KEY: &str = "ORCH_HANDOFF_CONTEXT_PCT";
 /// The tokens used every context reading is due at, whatever its window.
 pub const HANDOFF_CONTEXT_TOKENS_KEY: &str = "ORCH_HANDOFF_CONTEXT_TOKENS";

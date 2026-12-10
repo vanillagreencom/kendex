@@ -2910,54 +2910,221 @@ fn a_pi_reading_takes_its_window_from_the_payload_or_its_own_record() {
     }
 }
 
-/// A Codex session no launch recorded overrides for takes its window from
-/// the compaction settings in its home's config.toml; a home with none
-/// leaves the window unread, and a config that cannot be read is reported
-/// and judged as compaction on.
+/// A managed Codex controller keeps the window in its rollout and judges
+/// it alongside the compaction limit its settings establish.
 #[test]
-fn a_hand_started_codex_reading_takes_its_window_from_its_home_config() {
-    let world = World::launched();
-    let home = world.root.join("codex-home");
-    fs::create_dir_all(&home).unwrap();
-    let config = home.join("config.toml");
-    let dir = home.display().to_string();
-    let env = [("CODEX_HOME", dir.as_str())];
-    let transcript = world.transcript(
-        "rollout.jsonl",
-        &[
-            json!({"type": "turn_context", "payload": {"model": "gpt-6"}}),
-            json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
-                "last_token_usage": {"total_tokens": 950}, "model_context_window": 1000}}}),
-        ],
-    );
-    let payload = json!({"session_id": "s1", "transcript_path": transcript}).to_string();
-    let keeps = "model_auto_compact_token_limit = 9223372036854775807\n\
-        model_auto_compact_token_limit_scope = \"body_after_prefix\"\n\
-        model_post_turn_compact_threshold_percent = 0\n";
-    let rows: &[(Option<&str>, i32, &str, Value)] = &[
-        (Some(keeps), 2, "lane-mail-check: context=950", json!(1000)),
-        (None, 0, "lane-mail-check: window-unread=gpt-6", json!(null)),
+fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
+    let rows = [
+        (
+            474_305,
+            475_000,
+            None,
+            "body_after_prefix",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            427_499,
+            475_000,
+            None,
+            "body_after_prefix",
+            false,
+            427_500,
+            "window-percent",
+            false,
+        ),
+        (
+            427_500,
+            475_000,
+            None,
+            "body_after_prefix",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            None,
+            "body_after_prefix",
+            true,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            409_999,
+            475_000,
+            Some((410_000, Some(410_000))),
+            "body_after_prefix",
+            false,
+            410_000,
+            "compaction-limit",
+            false,
+        ),
+        (
+            410_000,
+            475_000,
+            Some((410_000, Some(410_000))),
+            "body_after_prefix",
+            false,
+            410_000,
+            "compaction-limit",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            Some((450_000, Some(450_000))),
+            "body_after_prefix",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            650_000,
+            1_000_000,
+            Some((800_000, Some(800_000))),
+            "body_after_prefix",
+            false,
+            650_000,
+            "token-cap",
+            true,
+        ),
+        (
+            410_000,
+            475_000,
+            Some((410_000, Some(410_000))),
+            "total",
+            false,
+            410_000,
+            "compaction-limit",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            Some((427_500, Some(427_500))),
+            "total",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            Some((427_501, None)),
+            "total",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
     ];
-    for (body, code, first, window) in rows {
-        world.untold();
-        match body {
-            Some(body) => fs::write(&config, body).unwrap(),
-            None => {
-                let _ = fs::remove_file(&config);
-            }
+    let pane = "%3";
+    let session = "native-1";
+    for (tokens, window, limit, scope, unread, mark, source, reached) in rows {
+        let world = TurnWorld::new();
+        let account = world.root.join("accounts/codex-1");
+        let sessions = account.join("sessions/2026/12/10");
+        fs::create_dir_all(&sessions).unwrap();
+        let config = account.join("config.toml");
+        if let Some((configured, _)) = limit.filter(|_| scope != "total") {
+            fs::write(
+                &config,
+                format!(
+                    "model_auto_compact_token_limit = {configured}\n\
+                     model_auto_compact_token_limit_scope = \"{scope}\"\n\
+                     model_post_turn_compact_threshold_percent = 0\n"
+                ),
+            )
+            .unwrap();
         }
-        let out = world.turn_in(&world.lane, &world.hooks("codex"), &[], &payload, &env);
-        assert_eq!(out.code, *code, "{body:?}: {}", out.stderr);
-        assert_eq!(out.first(), *first, "{body:?}");
-        assert_eq!(world.record()["window"], *window, "{body:?}");
+        if unread {
+            fs::create_dir(&config).unwrap();
+        }
+        let transcript = sessions.join(format!("rollout-2026-12-10-{session}.jsonl"));
+        let context = json!({"type": "turn_context", "payload": {"model": "gpt-6"}});
+        let count = |tokens, window| {
+            json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"total_tokens": tokens}, "model_context_window": window
+            }}})
+        };
+        fs::write(
+            &transcript,
+            format!(
+                "{context}\n{}\n{}\n",
+                count(1_000, 258_400),
+                count(tokens, window)
+            ),
+        )
+        .unwrap();
+        let mut member = world.controller(pane, "codex", &account, session);
+        member["seat"] = json!("jarvis");
+        world.plant_fleet(member);
+        let mut env = world.on_pane(pane);
+        env.extend([
+            ("CODEX_HOME".to_owned(), account.display().to_string()),
+            (
+                "ORCH_HANDOFF_CONTEXT_TOKENS".to_owned(),
+                "650000".to_owned(),
+            ),
+            ("ORCH_HANDOFF_CONTEXT_PCT".to_owned(), "90".to_owned()),
+        ]);
+        if let Some((configured, _)) = limit.filter(|_| scope == "total") {
+            env.push((
+                "ORCH_COMPACTION_OVERRIDES".to_owned(),
+                json!({"harness": "codex", "settings": {
+                    "model_auto_compact_token_limit": configured.to_string(),
+                    "model_auto_compact_token_limit_scope": scope,
+                    "model_post_turn_compact_threshold_percent": "0",
+                }})
+                .to_string(),
+            ));
+        }
+        let payload = json!({"session_id": session, "transcript_path": transcript});
+        let out = world.turn(&world.checkout, "codex", &[], &payload.to_string(), &env);
+        let record = fs::read(world.checkout.join("tmp/lane-mail/overseer/context.json")).unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        let row = format!("{tokens}/{window} with {scope} limit {limit:?}, unread {unread}");
+        assert_eq!(record["tokens"], tokens, "{row}");
+        assert_eq!(record["window"], window, "{row}");
+        assert_eq!(record["used_pct"], tokens * 100 / window, "{row}");
+        assert!(
+            record["capacity_source"]
+                .as_str()
+                .is_some_and(|s| s.contains("token_count")),
+            "{row}: {record}"
+        );
+        assert_eq!(
+            record["compaction_limit"],
+            json!(limit.and_then(|(_, expected)| expected)),
+            "{row}"
+        );
+        assert_eq!(record["context_mark_tokens"], mark, "{row}");
+        assert_eq!(record["context_mark_source"], source, "{row}");
+        assert_eq!(
+            out.code,
+            if reached { 2 } else { 0 },
+            "{row}: {}",
+            out.stderr
+        );
+        assert_eq!(
+            out.stderr.contains("compaction-unread=codex"),
+            unread,
+            "{row}"
+        );
+        assert_eq!(
+            out.stderr.contains("jarvis-session succeed"),
+            reached,
+            "{row}"
+        );
     }
-    world.untold();
-    let _ = fs::remove_file(&config);
-    fs::create_dir(&config).unwrap();
-    let out = world.turn_in(&world.lane, &world.hooks("codex"), &[], &payload, &env);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(out.first(), "lane-mail-check: compaction-unread=codex");
-    assert_eq!(world.record()["window"], json!(null));
 }
 
 impl World {

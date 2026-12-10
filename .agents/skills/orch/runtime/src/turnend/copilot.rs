@@ -99,6 +99,7 @@ pub(super) fn usage_read(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Pa
         window: Some(capacity),
         model: None,
         capacity_source: Some(context::COPILOT_EXTENSION_SOURCE.to_owned()),
+        codex: None,
         session_id: (!payload.session.is_empty()).then(|| payload.session.clone()),
         pane_key: key,
         transcript: (!payload.transcript.is_empty()).then(|| payload.transcript.clone()),

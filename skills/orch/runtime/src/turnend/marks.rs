@@ -27,9 +27,11 @@ use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::marker::CONTEXT_RECORD;
 use crate::ops::store::handoff_standing;
 use crate::settings::{self, Flags, HANDOFF_AGENT_RESERVE_KEY, Settings};
-use crate::watch::context::ContextRecord;
+use crate::watch::context::{CodexContextMark, ContextRecord};
 use crate::watch::mail::overseer_dir;
-use crate::watch::overseer::{lane_marks, plain_window_mark, scripts_dir};
+use crate::watch::overseer::{
+    ContextRule, ContextSample, handoff_judgment, lane_marks, plain_window_mark, scripts_dir,
+};
 
 /// The most an unset attached-launch reserve keeps, and all it keeps on a
 /// reading with no window.
@@ -128,6 +130,8 @@ pub(super) struct Judge<'a> {
     /// The capacity source of the reading taken, where it names one; the
     /// handoff record's context carries it.
     source: Cell<Option<&'static str>>,
+    /// The compaction limit this Codex session's settings establish.
+    compaction_limit: Cell<Option<u64>>,
     /// Whether the reading found a flagged automatic compaction.
     compacted: Cell<bool>,
 }
@@ -186,12 +190,14 @@ fn lane_holds(turn: &mut Turn, judge: &Judge, lane: &Lane, vars: &Vars, payload:
                 Some("due") => {
                     let decision = marks["context_decision"].clone();
                     let cap = decision_cap(&decision);
+                    let codex_mark = decision["context_mark_tokens"].as_u64();
                     let instruction = judge.handoff_instruction(turn, decision)?;
                     let said = Said::Context {
                         tokens,
                         window,
                         cap,
                         mark: pct,
+                        codex_mark,
                         instruction,
                     };
                     return Err(turn.refuse(said, ""));
@@ -384,6 +390,7 @@ pub(super) fn session_record(turn: &mut Turn, lane: &Lane, vars: &Vars, payload:
         window: None,
         model: None,
         capacity_source: None,
+        codex: None,
         session_id: Some(payload.session.clone()),
         pane_key: role::pane_key(vars),
         transcript: nul(&payload.transcript),
@@ -462,6 +469,7 @@ fn mark_gate<'a>(
         mailbox,
         seat,
         source: Cell::new(None),
+        compaction_limit: Cell::new(None),
         compacted: Cell::new(false),
     };
     match standing["standing"].as_str() {
@@ -571,6 +579,7 @@ impl<'a> Judge<'a> {
             mailbox,
             seat,
             source: Cell::new(None),
+            compaction_limit: Cell::new(None),
             compacted: Cell::new(false),
         }
     }
@@ -596,6 +605,7 @@ impl<'a> Judge<'a> {
             mailbox,
             seat: Seat::Lane,
             source: Cell::new(None),
+            compaction_limit: Cell::new(None),
             compacted: Cell::new(false),
         }
     }
@@ -790,13 +800,9 @@ impl<'a> Judge<'a> {
         window: Option<u64>,
         reserve: Option<Reserve>,
     ) -> Flow<Value> {
-        let reading = format!(
-            "{tokens}:{}",
-            window
-                .filter(|w| *w > 0)
-                .map(|w| w.to_string())
-                .unwrap_or_default()
-        );
+        let reading = self
+            .context_sample(turn, tokens, window.filter(|w| *w > 0))
+            .argument();
         let pct = self.settings.marks.context_pct.get();
         let judged = pct.map_err(crate::error::Error::from).and_then(|pct| {
             let reserve = reserve.map(|reserve| reserve.tokens(window, pct));
@@ -812,6 +818,25 @@ impl<'a> Judge<'a> {
                 };
                 Err(self.refuse(turn, said, ""))
             }
+        }
+    }
+
+    pub(super) fn context_sample(
+        &self,
+        turn: &Turn,
+        tokens: u64,
+        window: Option<u64>,
+    ) -> ContextSample {
+        ContextSample {
+            tokens,
+            window,
+            rule: if turn.harness == Harness::Codex {
+                ContextRule::Codex {
+                    compaction_limit: self.compaction_limit.get(),
+                }
+            } else {
+                ContextRule::Standard
+            },
         }
     }
 
@@ -865,19 +890,28 @@ impl<'a> Judge<'a> {
                 usage
             }),
             Harness::Codex => {
+                let read = context::read_file(path, context::codex);
+                let window = match &read {
+                    Ok(Usage::Measured { window, .. }) => *window,
+                    _ => None,
+                };
                 let overrides = std::env::var("ORCH_COMPACTION_OVERRIDES").ok();
                 let config = model::harness_home(agent_runtime::harness::Harness::Codex, self.vars)
                     .join("config.toml");
-                let floor = match context::codex_compaction_floor(overrides.as_deref(), &config) {
-                    Ok(floor) => floor,
-                    Err(unread) => {
-                        let cause =
-                            format!("codex-config={}\n{}", unread.file.display(), unread.cause);
-                        turn.note(&Said::CompactionUnread("codex"), &cause);
-                        None
-                    }
-                };
-                context::read_file(path, |text| context::codex(text, floor))
+                let limit =
+                    match context::codex_compaction_floor(overrides.as_deref(), &config, window) {
+                        Ok(floor) => floor,
+                        Err(unread) => {
+                            let cause =
+                                format!("codex-config={}\n{}", unread.file.display(), unread.cause);
+                            turn.note(&Said::CompactionUnread("codex"), &cause);
+                            None
+                        }
+                    };
+                self.compaction_limit.set(limit);
+                self.source
+                    .set(window.map(|_| context::CODEX_WINDOW_SOURCE));
+                read
             }
             Harness::Pi | Harness::Copilot | Harness::Unlisted => {
                 let off = match context::pi_compaction_on(
@@ -930,11 +964,27 @@ impl<'a> Judge<'a> {
                 return Err(self.refuse(turn, said, &cause));
             }
         };
+        let compaction_limit = self.compaction_limit.get();
+        let codex = (turn.harness == Harness::Codex).then(|| {
+            let marks = &self.settings.marks;
+            let cap = marks.context_tokens.get().ok();
+            let pct = marks.context_pct.get().ok();
+            let sample = self.context_sample(turn, tokens, window);
+            let mark = cap
+                .zip(pct)
+                .and_then(|(cap, pct)| handoff_judgment(sample, cap, pct, None).codex_mark);
+            Box::new(CodexContextMark {
+                compaction_limit,
+                tokens: mark.map(|(tokens, _)| tokens),
+                source: mark.map(|(_, source)| source.to_owned()),
+            })
+        });
         let record = ContextRecord {
             tokens: Some(tokens),
             window,
             model: (!model.is_empty()).then(|| model.clone()),
             capacity_source: self.source.get().map(str::to_owned),
+            codex,
             ..self.own_record(turn)
         };
         if self.records()
@@ -962,6 +1012,7 @@ impl<'a> Judge<'a> {
             window: None,
             model: None,
             capacity_source: None,
+            codex: None,
             session_id: nul(&self.payload.session),
             pane_key: self.record_key(),
             transcript: nul(&self.payload.transcript),

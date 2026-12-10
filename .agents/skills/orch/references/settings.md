@@ -281,7 +281,7 @@ See [turnend/marks.rs](../runtime/src/turnend/marks.rs) for the reserve and [age
 
 | Key | What it changes |
 |---|---|
-| `ORCH_HANDOFF_CONTEXT_PCT` | The share of the context window strictly past which a context reading is due, held to the judge's ceiling: [oversee-events.md](oversee-events.md) § Hand off a lane before it runs out. |
+| `ORCH_HANDOFF_CONTEXT_PCT` | The context window share for the handoff mark, capped at 90 percent. [oversee-events.md § Hand off a lane before it runs out](oversee-events.md#hand-off-a-lane-before-it-runs-out). |
 | `ORCH_HANDOFF_CONTEXT_TOKENS` | Tokens used at which every context reading is due, whatever the window. |
 | `ORCH_HANDOFF_AGENT_RESERVE_TOKENS` | Tokens an attached launch keeps below the context mark for returns still to come: a whole number. |
 | `ORCH_HANDOFF_HEADROOM_PCT` | The account headroom a lane's turn end hands off at. |
