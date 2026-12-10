@@ -48,11 +48,10 @@ const CACHE_VERSION = 2;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * THE canonical credential-scope key: a trimmed CLAUDE_CONFIG_DIR, or the
- * `"<default>"` sentinel for the default account. The on-disk cache format has
- * an external reader (see the module header), and the in-memory prime cache in
- * connector-runtime.ts keys the same scopes — both MUST agree on this rule, so
- * there is exactly one implementation.
+ * The published disk key must stay compatible with external readers (see the
+ * module header). The in-memory key in connector-runtime.ts identifies which
+ * credentials a read probes, so it also includes HOME when CLAUDE_CONFIG_DIR
+ * is absent.
  */
 export function scopeKeyFor(claudeConfigDir?: string): string {
 	return claudeConfigDir?.trim() || "<default>";
@@ -81,10 +80,8 @@ export function connectorCachePath(scopeKey: string = connectorCacheScopeKey()):
 }
 
 /**
- * Synchronous by design. The query path has no await boundary to hang a read on
- * — `streamClaudeAgentSdk` returns its stream and claims the SDK query handle in
- * the same tick — which is the whole reason the in-memory prime loses the race.
- * A single small `readFileSync` is what makes turn 1 reachable at all.
+ * Account-default queries do not wait for the live prime. A single small
+ * `readFileSync` can supply declarations on their first turn.
  */
 export function readCachedConnectors(
 	scopeKey: string = connectorCacheScopeKey(),
@@ -128,7 +125,7 @@ export function writeCachedConnectors(
 	scopeKey: string = connectorCacheScopeKey(),
 	now: number = Date.now(),
 ): boolean {
-	if (!Array.isArray(connectors) || connectors.length === 0) return false;
+	if (!Array.isArray(connectors)) return false;
 	const path = connectorCachePath(scopeKey);
 	try {
 		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });

@@ -23648,28 +23648,28 @@ var require_utils = __commonJS({
       for (let i2 = left.length; i2 < parts.length; i2++) expanded.push(parts[i2]);
       return compressIPv6ZeroRun(expanded);
     }
-    function normalizeIPv6(host) {
-      const bracketed = host[0] === "[" && host[host.length - 1] === "]";
-      const hasBracket = host[0] === "[" || host[host.length - 1] === "]";
-      if (hasBracket && !bracketed) return { host, isIPV6: false, error: true };
-      let input2 = bracketed ? host.slice(1, -1) : host;
+    function normalizeIPv6(host2) {
+      const bracketed = host2[0] === "[" && host2[host2.length - 1] === "]";
+      const hasBracket = host2[0] === "[" || host2[host2.length - 1] === "]";
+      if (hasBracket && !bracketed) return { host: host2, isIPV6: false, error: true };
+      let input2 = bracketed ? host2.slice(1, -1) : host2;
       if (bracketed && isIPvFuture(input2)) {
         input2 = input2.toLowerCase();
         return { host: `[${input2}]`, escapedHost: input2, isIPV6: false, isIPVFuture: true };
       }
       if (findToken(input2, ":") < 2) {
-        return { host, isIPV6: false, error: bracketed };
+        return { host: host2, isIPV6: false, error: bracketed };
       }
       let zoneIdentifier = "";
       const zoneSeparator = input2.indexOf("%");
       if (zoneSeparator !== -1) {
         const separatorLength = input2.slice(zoneSeparator, zoneSeparator + 3).toLowerCase() === "%25" ? 3 : 1;
         zoneIdentifier = input2.slice(zoneSeparator + separatorLength);
-        if (!isZoneIdentifier(zoneIdentifier)) return { host, isIPV6: false, error: true };
+        if (!isZoneIdentifier(zoneIdentifier)) return { host: host2, isIPV6: false, error: true };
         input2 = input2.slice(0, zoneSeparator);
       }
       const address = normalizeIPv6Address(input2);
-      if (address === void 0) return { host, isIPV6: false, error: true };
+      if (address === void 0) return { host: host2, isIPV6: false, error: true };
       return {
         host: address + (zoneIdentifier ? "%" + zoneIdentifier : ""),
         escapedHost: address + (zoneIdentifier ? "%25" + zoneIdentifier : ""),
@@ -23792,10 +23792,10 @@ var require_utils = __commonJS({
     var HOST_DELIMS = { "@": "%40", "/": "%2F", "?": "%3F", "#": "%23", ":": "%3A" };
     var HOST_DELIM_RE = /[@/?#:]/g;
     var HOST_DELIM_NO_COLON_RE = /[@/?#]/g;
-    function reescapeHostDelimiters(host, isIP) {
+    function reescapeHostDelimiters(host2, isIP) {
       const re4 = isIP ? HOST_DELIM_NO_COLON_RE : HOST_DELIM_RE;
       re4.lastIndex = 0;
-      return host.replace(re4, (ch) => HOST_DELIMS[ch]);
+      return host2.replace(re4, (ch) => HOST_DELIMS[ch]);
     }
     function normalizePercentEncoding(input2, decodeUnreserved = false) {
       if (input2.indexOf("%") === -1) {
@@ -24011,20 +24011,20 @@ var require_utils = __commonJS({
         uriTokens.push("@");
       }
       if (component.host !== void 0) {
-        let host = component.host;
-        if (!isIPv4(host)) {
-          let ipV6res = normalizeIPv6(host);
+        let host2 = component.host;
+        if (!isIPv4(host2)) {
+          let ipV6res = normalizeIPv6(host2);
           if (ipV6res.isIPV6 !== true && ipV6res.isIPVFuture !== true) {
-            host = normalizePercentEncoding(host, true);
-            ipV6res = normalizeIPv6(host);
+            host2 = normalizePercentEncoding(host2, true);
+            ipV6res = normalizeIPv6(host2);
           }
           if (ipV6res.isIPV6 === true || ipV6res.isIPVFuture === true) {
-            host = `[${ipV6res.escapedHost}]`;
+            host2 = `[${ipV6res.escapedHost}]`;
           } else {
-            host = reescapeHostDelimiters(host, false);
+            host2 = reescapeHostDelimiters(host2, false);
           }
         }
-        uriTokens.push(host);
+        uriTokens.push(host2);
       }
       if (typeof component.port === "number" || typeof component.port === "string") {
         const port = String(component.port);
@@ -24483,12 +24483,12 @@ var require_fast_uri = __commonJS({
       }
       return false;
     }
-    function isIPLiteral(host) {
-      return host[0] === "[" && host[host.length - 1] === "]";
+    function isIPLiteral(host2) {
+      return host2[0] === "[" && host2[host2.length - 1] === "]";
     }
     function hasMalformedComponentPercentEncoding(matches) {
-      const host = matches[4];
-      return hasMalformedPercentEncoding(matches[3]) || host !== void 0 && !isIPLiteral(host) && hasMalformedPercentEncoding(host) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
+      const host2 = matches[4];
+      return hasMalformedPercentEncoding(matches[3]) || host2 !== void 0 && !isIPLiteral(host2) && hasMalformedPercentEncoding(host2) || hasMalformedPercentEncoding(matches[6]) || hasMalformedPercentEncoding(matches[7]) || hasMalformedPercentEncoding(matches[8]);
     }
     function canonicalizeHost(parsed, options, schemeHandler, isIP) {
       if (hasForbiddenDomainHost(parsed, options, schemeHandler, isIP)) {
@@ -24626,11 +24626,11 @@ var require_fast_uri = __commonJS({
           malformedHost = canonicalizeHost(parsed, options, schemeHandler, isIP);
         }
         if (uri.indexOf("%") !== -1 && parsed.host !== void 0 && !malformedIPLiteral) {
-          let host = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
+          let host2 = isIP ? parsed.host : normalizePercentEncoding(parsed.host, true);
           if (!isIP) {
-            host = normalizePercentEncoding(host.toLowerCase());
+            host2 = normalizePercentEncoding(host2.toLowerCase());
           }
-          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host, isIP) : host;
+          parsed.host = isIP || options.scheme !== "null" ? reescapeHostDelimiters(host2, isIP) : host2;
         }
         if (!schemeHandler || schemeHandler && !schemeHandler.skipNormalize) {
           if (parsed.path) {
@@ -34976,6 +34976,7 @@ var init_core_m9ncxr5j = __esm({
 });
 
 // src/index.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
 import * as piAi2 from "@earendil-works/pi-ai";
 
 // node_modules/zod/v3/helpers/util.js
@@ -44718,9 +44719,9 @@ var PROJECT_TRUST_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.project-trust")
 var trustRegistry;
 function projectTrustRegistry() {
   if (trustRegistry !== void 0) return trustRegistry;
-  const host = globalThis;
-  trustRegistry = host[PROJECT_TRUST_SYMBOL] ?? {};
-  host[PROJECT_TRUST_SYMBOL] = trustRegistry;
+  const host2 = globalThis;
+  trustRegistry = host2[PROJECT_TRUST_SYMBOL] ?? {};
+  host2[PROJECT_TRUST_SYMBOL] = trustRegistry;
   return trustRegistry;
 }
 function projectTrusted(ctx2) {
@@ -45207,10 +45208,10 @@ function resolveExternalConfigValue(key, cwd) {
   return { explicit: true, value, ...source ? { source: displayPath(source) } : {} };
 }
 function registerExternalConfigResolver() {
-  const host = globalThis;
-  const existing = asRecord(host[EXTERNAL_CONFIG_RESOLVER_SYMBOL]);
+  const host2 = globalThis;
+  const existing = asRecord(host2[EXTERNAL_CONFIG_RESOLVER_SYMBOL]);
   const registry2 = existing ?? {};
-  if (!existing) host[EXTERNAL_CONFIG_RESOLVER_SYMBOL] = registry2;
+  if (!existing) host2[EXTERNAL_CONFIG_RESOLVER_SYMBOL] = registry2;
   registry2[PACKAGE_ID] = (key, cwd) => resolveExternalConfigValue(key, cwd);
 }
 
@@ -45734,10 +45735,13 @@ function toolIsolationForQuery(connectorsEnabled, writeMode = "deny") {
 function connectorMcpServers(inventory) {
   if (!inventory.ok) return {};
   if (connectorDeclarationsDisabled()) return {};
+  return connectorMcpDeclarations(inventory.connectors);
+}
+function connectorMcpDeclarations(connectors) {
   const servers = {};
-  for (const entry of inventory.connectors) {
+  for (const entry of connectors) {
     if (entry.installState !== "connected") continue;
-    if (!entry.installedServerId) continue;
+    if (typeof entry.installedServerId !== "string" || !entry.installedServerId.trim()) continue;
     servers[connectorServerName(entry.name)] = {
       type: "claudeai-proxy",
       url: connectorProxyUrl(entry.installedServerId),
@@ -45979,11 +45983,11 @@ function extractAllToolResults(messages) {
 import { AsyncLocalStorage } from "node:async_hooks";
 var REQUEST_LANE_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.request-lane.v1");
 function requestLaneStorage() {
-  const host = globalThis;
-  let storage = host[REQUEST_LANE_SYMBOL];
+  const host2 = globalThis;
+  let storage = host2[REQUEST_LANE_SYMBOL];
   if (!storage) {
     storage = new AsyncLocalStorage();
-    host[REQUEST_LANE_SYMBOL] = storage;
+    host2[REQUEST_LANE_SYMBOL] = storage;
   }
   return storage;
 }
@@ -46529,14 +46533,14 @@ var QueryContext = class {
 };
 var QUERY_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.query-lanes.v1");
 function queryLaneStore() {
-  const host = globalThis;
-  let store = host[QUERY_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[QUERY_LANES_SYMBOL];
   if (!store) {
     store = {
       defaultLane: { current: new QueryContext(), stack: [] },
       sessionLanes: /* @__PURE__ */ new Map()
     };
-    host[QUERY_LANES_SYMBOL] = store;
+    host2[QUERY_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -46697,11 +46701,11 @@ function summarizeMissingToolNames(missing) {
 // src/bridge-state.ts
 var SHARED_SESSION_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.shared-session-lanes.v1");
 function sharedSessionLaneStore() {
-  const host = globalThis;
-  let store = host[SHARED_SESSION_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[SHARED_SESSION_LANES_SYMBOL];
   if (!store) {
     store = { defaultSession: null, sessions: /* @__PURE__ */ new Map() };
-    host[SHARED_SESSION_LANES_SYMBOL] = store;
+    host2[SHARED_SESSION_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -46730,11 +46734,11 @@ function clearSharedSessionLanes() {
 }
 var STARTED_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.started-lanes.v1");
 function startedLaneStore() {
-  const host = globalThis;
-  let store = host[STARTED_LANES_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[STARTED_LANES_SYMBOL];
   if (!store) {
     store = /* @__PURE__ */ new WeakMap();
-    host[STARTED_LANES_SYMBOL] = store;
+    host2[STARTED_LANES_SYMBOL] = store;
   }
   return store;
 }
@@ -47020,8 +47024,8 @@ function hasClaudeCredentials(env = process.env, platform = osPlatform()) {
 // src/native-provider.ts
 var NATIVE_PROVIDER_UNSUPPORTED_MESSAGE = "Claude bridge 4.x requires pi >= 0.86 (native provider API and the transcript prompt/tool helpers). Upgrade the host pi.";
 function supportsNativeProvider(piAi3) {
-  const host = piAi3;
-  return ["createProvider", "getCurrentTools", "getCurrentSystemPrompt"].every((name) => typeof host?.[name] === "function");
+  const host2 = piAi3;
+  return ["createProvider", "getCurrentTools", "getCurrentSystemPrompt"].every((name) => typeof host2?.[name] === "function");
 }
 function claudeAuthSourceLabel(env = process.env) {
   if (env.CLAUDE_CODE_OAUTH_TOKEN?.trim()) return "CLAUDE_CODE_OAUTH_TOKEN";
@@ -47150,7 +47154,7 @@ function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.no
   return connectors.length > 0 ? connectors : void 0;
 }
 function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), now = Date.now()) {
-  if (!Array.isArray(connectors) || connectors.length === 0) return false;
+  if (!Array.isArray(connectors)) return false;
   const path = connectorCachePath(scopeKey);
   try {
     mkdirSync2(dirname4(path), { recursive: true, mode: 448 });
@@ -47168,6 +47172,94 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
 
 // src/connector-runtime.ts
 import { readFileSync as nodeReadFileSync } from "node:fs";
+var SESSION_CONNECTOR_SCOPES = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
+var MAX_SCOPED_SESSIONS = 1024;
+var host = globalThis;
+var sessionScopes = host[SESSION_CONNECTOR_SCOPES] ??= /* @__PURE__ */ new Map();
+function setSessionConnectorScope(sessionId, scope) {
+  if (typeof sessionId !== "string") throw new TypeError("A connector scope needs a Pi session ID.");
+  switch (scope) {
+    case "account-default":
+      sessionScopes.delete(sessionId);
+      return;
+    case "none":
+    case "required-google-calendar":
+      if (sessionScopes.size >= MAX_SCOPED_SESSIONS && !sessionScopes.has(sessionId)) {
+        throw new Error("Cannot scope another Pi session: release an existing connector scope first.");
+      }
+      sessionScopes.set(sessionId, scope);
+      return;
+    default: {
+      const unexpected = scope;
+      throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+    }
+  }
+}
+function sessionConnectorScope(sessionId) {
+  return (sessionId === void 0 ? void 0 : sessionScopes.get(sessionId)) ?? "account-default";
+}
+var requiredConnectorMessages = {
+  disabled: "Account connectors are off. Enable them and retry.",
+  declarations: "Connector declarations are off. Turn them on and retry.",
+  authentication: "Claude is not connected. Sign in to Claude and retry.",
+  credentials: "The bridge could not read the connector list. Retry the turn.",
+  inventory: "The connector list is unavailable. Retry the turn.",
+  calendar: "Google Calendar is not available. Check its connection and retry."
+};
+var RequiredConnectorUnavailable = class extends Error {
+  code = "required_connector_unavailable";
+  constructor(cause) {
+    super(requiredConnectorMessages[cause]);
+    debug(`${this.code}: ${cause}`);
+  }
+};
+function accountDefaultConnectorQueryScope(enabled, claudeConfigDir) {
+  return accountDefaultScopeForEnvironment(enabled, connectorCredentialEnv(claudeConfigDir));
+}
+function accountDefaultScopeForEnvironment(enabled, env) {
+  return {
+    enableCloudMcp: enabled,
+    nativeCloudDiscovery: enabled,
+    connectorServers: enabled ? snapshotForEnvironment(env) : {}
+  };
+}
+function requiredConnectorRefusal(enabled) {
+  if (!enabled) return "disabled";
+  if (connectorDeclarationsDisabled()) return "declarations";
+  return void 0;
+}
+function prepareConnectorInventory(scope, connectorsEnabled, env) {
+  if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === void 0) {
+    return loadConnectorServers(env);
+  }
+  return void 0;
+}
+function resolveConnectorQueryScope(scope, enabled, env, inventory) {
+  switch (scope) {
+    case "account-default":
+      return accountDefaultScopeForEnvironment(enabled, env);
+    case "none":
+      return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
+    case "required-google-calendar": {
+      const refusal = requiredConnectorRefusal(enabled);
+      if (refusal !== void 0) throw new RequiredConnectorUnavailable(refusal);
+      if (inventory === void 0) throw new RequiredConnectorUnavailable("inventory");
+      if (inventory.ok === false) throw new RequiredConnectorUnavailable(inventory.cause);
+      const name = connectorServerName("Google Calendar");
+      const calendar = connectorMcpDeclarations(inventory.connectors)[name];
+      if (!calendar) throw new RequiredConnectorUnavailable("calendar");
+      return {
+        enableCloudMcp: true,
+        nativeCloudDiscovery: false,
+        connectorServers: { [name]: calendar }
+      };
+    }
+    default: {
+      const unexpected = scope;
+      throw new TypeError(`Unknown Pi session connector scope: ${unexpected}`);
+    }
+  }
+}
 function readCredentialFile(path) {
   try {
     return nodeReadFileSync(path, "utf8");
@@ -47176,71 +47268,85 @@ function readCredentialFile(path) {
   }
 }
 var connectorServerCache = /* @__PURE__ */ new Map();
-var connectorServerPending = /* @__PURE__ */ new Set();
+var connectorServerPending = /* @__PURE__ */ new Map();
 var connectorServerFailureAt = /* @__PURE__ */ new Map();
 var CONNECTOR_PRIME_TIMEOUT_MS = 1e4;
 var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
-function connectorScopeKey(claudeConfigDir = process.env.CLAUDE_CONFIG_DIR) {
-  return scopeKeyFor(claudeConfigDir);
+function connectorMemoryKey(env) {
+  return JSON.stringify([connectorCacheScopeKey(env), env.CLAUDE_CONFIG_DIR === void 0 ? env.HOME?.trim() : void 0]);
 }
-function connectorCredentialEnv(claudeConfigDir = process.env.CLAUDE_CONFIG_DIR) {
-  const env = { ...process.env };
-  if (claudeConfigDir?.trim()) env.CLAUDE_CONFIG_DIR = claudeConfigDir.trim();
-  else delete env.CLAUDE_CONFIG_DIR;
-  return env;
+function connectorCredentialEnv(claudeConfigDir, base = process.env) {
+  return {
+    CLAUDE_CONFIG_DIR: (claudeConfigDir ?? base.CLAUDE_CONFIG_DIR)?.trim() || void 0,
+    HOME: base.HOME
+  };
 }
 function primeConnectorServers(claudeConfigDir, overrides = {}) {
-  const key = connectorScopeKey(claudeConfigDir);
+  primeForEnvironment(connectorCredentialEnv(claudeConfigDir), overrides);
+}
+function primeForEnvironment(env, overrides = {}) {
+  const key = connectorMemoryKey(env);
   if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
   if (failedAt !== void 0 && now() - failedAt < cooldownMs) {
-    debug("connectors: prime cooling down after failure; declaring none until retry window opens");
+    debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
-  connectorServerPending.add(key);
-  void (async () => {
-    let failed = false;
+  void loadConnectorServers(env, overrides);
+}
+function loadConnectorServers(env, overrides = {}) {
+  const key = connectorMemoryKey(env);
+  const cacheKey = connectorCacheScopeKey(env);
+  const pending = connectorServerPending.get(key);
+  if (pending) return pending;
+  const attempt = Promise.resolve().then(async () => {
+    const fail = (reason, error62) => {
+      const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
+      if (error62 === void 0) debug(message);
+      else debug(message, error62);
+      connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
+      return { ok: false, cause: "inventory" };
+    };
     try {
-      const credentials = resolveClaudeOAuth(readCredentialFile, connectorCredentialEnv(claudeConfigDir));
+      const credentials = resolveClaudeOAuth(readCredentialFile, env);
       if (!credentials) {
-        debug("connectors: no OAuth credentials; declaring none (will retry)");
-        return;
+        debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+        return { ok: false, cause: "credentials" };
       }
       const inventory = await listAccountConnectors({
         credentials,
         // A hung inventory request must not outlive the deadline: the abort
-        // surfaces as `ok: false` and takes the cooldown path below.
+        // surfaces as `ok: false` and starts the background prime cooldown.
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
       });
       if (!inventory.ok) {
-        failed = true;
-        debug(`connectors: inventory failed (${inventory.reason}); declaring none (will retry after cooldown)`);
-        return;
+        return fail(`inventory failed (${inventory.reason})`);
       }
-      const servers = connectorMcpServers(inventory);
-      debug(() => `connectors: declaring ${Object.keys(servers).length} of ${inventory.connectors.length} installed ${Object.keys(servers).join(", ") || "none"}`);
-      connectorServerCache.set(key, servers);
+      connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
-      if (writeCachedConnectors(inventory.connectors, key)) {
+      if (writeCachedConnectors(inventory.connectors, cacheKey)) {
         debug(`connectors: cached ${inventory.connectors.length} entries`);
       }
+      return inventory;
     } catch (error62) {
-      failed = true;
-      debug("connectors: declaration lookup threw; declaring none (will retry after cooldown)", error62);
+      return fail("declaration lookup threw", error62);
     } finally {
-      if (failed) connectorServerFailureAt.set(key, now());
       connectorServerPending.delete(key);
     }
-  })();
+  });
+  connectorServerPending.set(key, attempt);
+  return attempt;
 }
 function connectorServersSnapshot(claudeConfigDir) {
-  const key = connectorScopeKey(claudeConfigDir);
-  const ready = connectorServerCache.get(key);
-  if (ready) return ready;
-  primeConnectorServers(claudeConfigDir);
-  const cached2 = readCachedConnectors(key);
+  return snapshotForEnvironment(connectorCredentialEnv(claudeConfigDir));
+}
+function snapshotForEnvironment(env) {
+  const ready = connectorServerCache.get(connectorMemoryKey(env));
+  if (ready) return connectorMcpServers(ready);
+  primeForEnvironment(env);
+  const cached2 = readCachedConnectors(connectorCacheScopeKey(env));
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -50594,8 +50700,8 @@ function formatAllowedRateLimitWarning(info) {
 var CLAUDE_ACCOUNT_ROUTER_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-account-router.v1");
 var CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.account-host.v1");
 function resolveClaudeAccountRouter() {
-  const host = globalThis;
-  const candidate = host[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+  const host2 = globalThis;
+  const candidate = host2[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
   return candidate?.version === 1 ? candidate : void 0;
 }
 function safeRouterCall(label, call) {
@@ -50881,11 +50987,11 @@ function restoreSharedSessionFromPi(ctx2) {
 }
 var SCHEDULED_PERSISTENCE_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.scheduled-persistence.v1");
 function scheduledPersistenceTimers() {
-  const host = globalThis;
-  let store = host[SCHEDULED_PERSISTENCE_SYMBOL];
+  const host2 = globalThis;
+  let store = host2[SCHEDULED_PERSISTENCE_SYMBOL];
   if (!store) {
     store = /* @__PURE__ */ new Map();
-    host[SCHEDULED_PERSISTENCE_SYMBOL] = store;
+    host2[SCHEDULED_PERSISTENCE_SYMBOL] = store;
   }
   return store;
 }
@@ -51825,11 +51931,11 @@ var CLAUDE_BILLING_IDENTITY_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claud
 var FIRST_PARTY = "firstParty";
 var BILLING_IDENTITY_LANES_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.billing-identity-lanes.v1");
 function sharedBillingIdentityLanes() {
-  const host = globalThis;
-  let lanes = host[BILLING_IDENTITY_LANES_SYMBOL];
+  const host2 = globalThis;
+  let lanes = host2[BILLING_IDENTITY_LANES_SYMBOL];
   if (!lanes) {
     lanes = /* @__PURE__ */ new Map();
-    host[BILLING_IDENTITY_LANES_SYMBOL] = lanes;
+    host2[BILLING_IDENTITY_LANES_SYMBOL] = lanes;
   }
   return lanes;
 }
@@ -51873,8 +51979,8 @@ function commandCwd(ctx2) {
   return typeof value === "string" && value.length > 0 ? value : process.cwd();
 }
 async function tryOpenExtensionManagerSettings(ctx2) {
-  const host = globalThis;
-  const openQuickSettings = host[/* @__PURE__ */ Symbol.for("kendex.pi.extension-manager.open-quick-settings")];
+  const host2 = globalThis;
+  const openQuickSettings = host2[/* @__PURE__ */ Symbol.for("kendex.pi.extension-manager.open-quick-settings")];
   if (typeof openQuickSettings !== "function") return false;
   try {
     await openQuickSettings(ctx2, "@vanillagreen/pi-claude-bridge");
@@ -52336,17 +52442,23 @@ function resolveConfiguredEffort(modelId, reasoningEffort, providerConfig) {
   }
   return normalizeEffortLevel(providerConfig?.forceEffort) ?? reasoningEffort;
 }
+function nativeCloudMcpOptions(enableCloudMcp, appendSystemPrompt, providerSettings) {
+  const strictMcpConfigEnabled = !enableCloudMcp || !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
+  const settings = !enableCloudMcp || providerSettings.fastMode ? {
+    ...!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {},
+    ...providerSettings.fastMode ? { fastMode: true } : {}
+  } : void 0;
+  return { strictMcpConfigEnabled, settings };
+}
 function buildClaudeQueryOptions(input2) {
-  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, resumeSessionId, mcpServers, claudeExecutable } = input2;
+  const { cwd, queryModel, account, bridgeConfig, systemPrompt, reasoning, mcpServers, claudeExecutable } = input2;
   const providerSettings = bridgeConfig.provider ?? {};
-  const accountScope = accountSessionScope(account);
-  const enableCloudMcp = connectorsEnabledFor(bridgeConfig);
+  const connectorsEnabled = connectorsEnabledFor(bridgeConfig);
   const connectorWriteMode = connectorWriteModeFor(bridgeConfig);
   const bridgedToolsPresent = Boolean(mcpServers?.[MCP_SERVER_NAME]);
-  const connectorServers = enableCloudMcp ? connectorServersSnapshot(accountScope.claudeConfigDir) : {};
   const appendSystemPrompt = providerSettings.appendSystemPrompt !== false;
   const settingSources = settingSourcesForQuery(
-    enableCloudMcp,
+    connectorsEnabled,
     appendSystemPrompt,
     providerSettings.settingSources
   );
@@ -52355,52 +52467,54 @@ function buildClaudeQueryOptions(input2) {
   const promptContextAppend = buildPromptContextAppend(systemPrompt, cwd, bridgeConfig.promptContext ?? {});
   const appendParts = [agentsAppend, skillsAppend, promptContextAppend.text].filter((part) => Boolean(part));
   const systemPromptAppend = appendParts.length > 0 ? appendParts.join("\n\n") : void 0;
-  const strictMcpConfigEnabled = !enableCloudMcp || !appendSystemPrompt && providerSettings.strictMcpConfig !== false;
   const requestedEffort = reasoning ? queryModel.thinkingLevelMap?.[reasoning] ?? REASONING_TO_EFFORT[reasoning] : void 0;
   const effort = resolveConfiguredEffort(queryModel.id, requestedEffort, providerSettings);
   const extraArgs = {};
   if (effort) extraArgs["thinking-display"] = "summarized";
   const childEnv = {
-    ...account ? subscriberProfileEnv(account) : process.env,
-    ENABLE_CLAUDEAI_MCP_SERVERS: enableCloudMcp ? "1" : "0",
+    ...input2.childEnv ?? (account ? subscriberProfileEnv(account) : process.env),
     DISABLE_AUTO_COMPACT: "1"
   };
-  const queryOptions = {
+  const commonOptions = {
     cwd,
     model: queryModel.id,
-    env: childEnv,
-    ...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
     permissionMode: "bypassPermissions",
     includePartialMessages: true,
-    // Filesystem settings.env overrides the inherited child environment.
-    // SDK settings maps to --settings, above user/project/local settings, so
-    // pin the connector switch there as well without dropping fastMode.
-    ...!enableCloudMcp || providerSettings.fastMode ? { settings: {
-      ...!enableCloudMcp ? { env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } } : {},
-      ...providerSettings.fastMode ? { fastMode: true } : {}
-    } } : {},
     systemPrompt: {
       type: "preset",
       preset: "claude_code",
       append: systemPromptAppend ? systemPromptAppend : void 0
     },
     extraArgs,
-    ...strictMcpConfigEnabled ? { strictMcpConfig: true } : {},
     ...effort ? { effort } : {},
     ...settingSources ? { settingSources } : {},
-    ...mcpServers || Object.keys(connectorServers).length > 0 ? { mcpServers: { ...mcpServers ?? {}, ...connectorServers } } : {},
-    ...resumeSessionId ? { resume: resumeSessionId } : {},
     ...claudeExecutable ? { pathToClaudeCodeExecutable: claudeExecutable } : {},
     spawnClaudeCodeProcess: spawnClaudeCodeWithDiagnostics,
     ...makeCliDebugOptions("provider")
   };
+  const withConnectorScope = ({ enableCloudMcp, nativeCloudDiscovery, connectorServers }) => {
+    const { strictMcpConfigEnabled, settings } = nativeCloudMcpOptions(nativeCloudDiscovery, appendSystemPrompt, providerSettings);
+    return {
+      enableCloudMcp,
+      strictMcpConfigEnabled,
+      queryOptions: {
+        ...commonOptions,
+        env: { ...childEnv, ENABLE_CLAUDEAI_MCP_SERVERS: nativeCloudDiscovery ? "1" : "0" },
+        ...connectorQueryOptions(enableCloudMcp, connectorWriteMode),
+        ...settings ? { settings } : {},
+        ...strictMcpConfigEnabled ? { strictMcpConfig: true } : {},
+        ...mcpServers || Object.keys(connectorServers).length > 0 ? { mcpServers: { ...mcpServers ?? {}, ...connectorServers } } : {}
+      }
+    };
+  };
   return {
-    queryOptions,
+    ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
+    // Only a fresh turn can enable connectors after settings sources were
+    // selected with connectors off.
+    ...connectorsEnabled ? { withConnectorScope } : {},
     bridgedToolsPresent,
-    enableCloudMcp,
     appendSystemPrompt,
     promptContextLabels: promptContextAppend.labels,
-    strictMcpConfigEnabled,
     ...effort ? { effort } : {}
   };
 }
@@ -52677,23 +52791,27 @@ function onPiHistoryReplaced(event) {
     markSessionForRebuild({ forceRotate: restarts });
   }
 }
-function isPiDrivenOneShot(options) {
-  return options?.cacheRetention === "none";
-}
 function streamClaudeAgentSdk(model, context, options) {
-  return runInRequestLane(options?.sessionId, () => streamClaudeAgentSdkInLane(model, context, options));
-}
-function streamClaudeAgentSdkInLane(model, context, options) {
-  const stream = newAssistantMessageEventStream();
-  const laneId = currentRequestLaneId();
-  const piOneShot = isPiDrivenOneShot(options);
-  const ephemeralLane = laneId !== void 0 && piOneShot;
+  const piOneShot = options?.cacheRetention === "none";
+  const laneId = piOneShot ? `one-shot:${randomUUID2()}` : options?.sessionId;
   const releaseEphemeralLane = () => {
-    if (!ephemeralLane) return;
+    if (!piOneShot || laneId === void 0) return;
     deleteSharedSessionLane(laneId);
     deleteQueryLane(laneId);
     deleteBillingIdentityLane(laneId);
   };
+  return runInRequestLane(laneId, () => {
+    try {
+      return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane);
+    } catch (error62) {
+      releaseEphemeralLane();
+      throw error62;
+    }
+  });
+}
+function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane) {
+  const stream = newAssistantMessageEventStream();
+  const laneId = currentRequestLaneId();
   const lastMsgRole = context.messages[context.messages.length - 1]?.role;
   const cwd = options?.cwd ?? process.cwd();
   debug(`provider: streamClaudeAgentSdk called, activeQuery=${!!ctx().activeQuery}, lastMsgRole=${lastMsgRole}, isReentrant=${ctx().activeQuery !== null}`);
@@ -52755,10 +52873,10 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       }
       queryCtx.markToolResultDelivered(id2);
       if (id2 && queryCtx.pendingToolCalls.has(id2)) {
-        const pending = queryCtx.pendingToolCalls.get(id2);
+        const pending2 = queryCtx.pendingToolCalls.get(id2);
         queryCtx.pendingToolCalls.delete(id2);
-        debug(`provider: resolving ${pending.toolName} [${id2}]${result.isError ? " (error)" : ""}`, describeBlocks(result.content));
-        pending.resolve(result);
+        debug(`provider: resolving ${pending2.toolName} [${id2}]${result.isError ? " (error)" : ""}`, describeBlocks(result.content));
+        pending2.resolve(result);
       } else if (id2) {
         queryCtx.pendingResults.set(id2, result);
         debug(`provider: queued result [${id2}] (${queryCtx.pendingResults.size} pending)`);
@@ -52774,9 +52892,9 @@ function streamClaudeAgentSdkInLane(model, context, options) {
         content: [{ type: "text", text: `Claude bridge internal error: ${unmatchedResultIds.length} tool result(s) did not match any registered tool_call id. The turn was stopped to avoid delivering tool output to the wrong call. Unmatched ids: ${unmatchedResultIds.slice(0, 8).join(", ")}${unmatchedResultIds.length > 8 ? ", ..." : ""}` }],
         isError: true
       };
-      for (const [pendingId, pending] of queryCtx.pendingToolCalls) {
+      for (const [pendingId, pending2] of queryCtx.pendingToolCalls) {
         if (!queryCtx.forwardedToolCallIds.has(pendingId)) queryCtx.deadToolCallIds.add(pendingId);
-        pending.resolve(errorResult);
+        pending2.resolve(errorResult);
       }
       queryCtx.pendingToolCalls.clear();
       reportToolResultMismatch(queryCtx, "unmatched tool result", cwd);
@@ -52832,6 +52950,17 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     });
     return stream;
   }
+  const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
+  const failBeforeQuery = (failure2, reason = "error") => {
+    const output2 = failedTurnOutput(model, reason, typeof failure2 === "string" ? failure2 : failure2.message);
+    if (typeof failure2 !== "string") output2.rawStopReason = failure2.code;
+    queueMicrotask(() => {
+      stream.push({ type: "error", reason, error: output2 });
+      stream.end();
+      releaseEphemeralLane();
+    });
+    return stream;
+  };
   const recordBillingIdentity = beginBillingIdentityAttempt();
   if (!hasClaudeCredentials() && !resolveClaudeAccountRouter()) {
     try {
@@ -52840,35 +52969,8 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     }
     const message = "Claude account not connected \u2014 connect an account (or run `claude login`) and retry.";
     debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
-    const errorOutput = failedTurnOutput(model, "error", message);
-    queueMicrotask(() => {
-      stream.push({ type: "error", reason: "error", error: errorOutput });
-      stream.end();
-      releaseEphemeralLane();
-    });
-    return stream;
+    return failBeforeQuery(scopeForChild() === "required-google-calendar" ? new RequiredConnectorUnavailable("authentication") : message);
   }
-  const isReentrant = ctx().activeQuery !== null;
-  if (isReentrant) pushContext();
-  debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
-  ctx().currentPiStream = stream;
-  ctx().pendingToolCalls.clear();
-  ctx().pendingResults.clear();
-  ctx().reapedResults.clear();
-  ctx().childSideCalls.clear();
-  ctx().forwardedToolCallIds.clear();
-  ctx().clearPiToolResultObligations();
-  ctx().deadToolCallIds.clear();
-  ctx().callbackGeneration = 0;
-  ctx().deferredUserMessages = [];
-  ctx().abortedQueryTeardown = null;
-  ctx().resetTurnState(model);
-  ctx().resetToolTracking();
-  ctx().latestCursor = 0;
-  ctx().committedOutput = false;
-  ctx().piHistoryReplaced = false;
-  ctx().reportedHistoryRestartDecline = false;
-  ctx().detachedFromSharedSession = isReentrant;
   const router = resolveClaudeAccountRouter();
   const rotationOptions = options;
   const rotationState = rotationOptions?.[ROTATION_STATE_KEY] ?? {
@@ -52890,14 +52992,9 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       const message = error62 instanceof Error ? error62.message : String(error62);
       const resetAtMs = Number(error62?.resetAtMs);
       const rateLimitType = error62?.rateLimitType;
-      if (ctx().turnOutput) {
-        ctx().turnOutput.stopReason = "error";
-        ctx().turnOutput.errorMessage = message;
-        if (Number.isFinite(resetAtMs)) {
-          Object.assign(ctx().turnOutput, { resetAtMs, rateLimitType });
-        }
-      }
+      const errorOutput = failedTurnOutput(model, "error", message);
       if (Number.isFinite(resetAtMs)) {
+        Object.assign(errorOutput, { resetAtMs, rateLimitType });
         emitRateLimitEvent({
           model: model.id,
           provider: model.provider,
@@ -52909,8 +53006,6 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           status: "rejected"
         });
       }
-      const errorOutput = ctx().turnOutput;
-      if (isReentrant) popContext();
       queueMicrotask(() => {
         stream.push({ type: "error", reason: "error", error: errorOutput });
         stream.end();
@@ -52919,6 +53014,102 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       return stream;
     }
   }
+  const accountScope = accountSessionScope(account);
+  const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
+  const credentialEnv = connectorCredentialEnv(accountScope.claudeConfigDir, childEnv);
+  const prepareConnectors = (config2) => prepareConnectorInventory(
+    scopeForChild(),
+    () => connectorsEnabledFor(config2 ?? loadConfig(cwd)),
+    credentialEnv
+  );
+  const resolveConnectors = (inventory, enabled) => resolveConnectorQueryScope(scopeForChild(), enabled, credentialEnv, inventory);
+  const launch = (bridgeConfig2, inventory) => {
+    let connectorScope;
+    try {
+      connectorScope = resolveConnectors(inventory, connectorsEnabledFor(bridgeConfig2));
+    } catch (error62) {
+      if (!(error62 instanceof RequiredConnectorUnavailable)) throw error62;
+      return failBeforeQuery(error62);
+    }
+    return startClaudeQuery({
+      model,
+      context,
+      options,
+      stream,
+      cwd,
+      lastMsgRole,
+      piOneShot,
+      releaseEphemeralLane,
+      recordBillingIdentity,
+      account,
+      router,
+      rotationState,
+      bridgeConfig: bridgeConfig2,
+      accountScope,
+      childEnv,
+      connectorScope,
+      prepareConnectors,
+      resolveReplayConnectors: (inventory2, allowedAtStart) => resolveConnectors(inventory2, allowedAtStart && connectorsEnabledFor(loadConfig(cwd)))
+    });
+  };
+  const signal = options?.signal;
+  const onAbort = () => failBeforeQuery("Operation aborted", "aborted");
+  if (signal?.aborted && scopeForChild() === "required-google-calendar") return onAbort();
+  const bridgeConfig = loadConfig(cwd);
+  const pending = prepareConnectors(bridgeConfig);
+  if (!pending) return launch(bridgeConfig);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  void pending.then((inventory) => {
+    if (signal?.aborted) return;
+    signal?.removeEventListener("abort", onAbort);
+    launch(loadConfig(cwd), inventory);
+  }).catch((error62) => {
+    if (!signal?.aborted) failBeforeQuery(String(error62));
+  }).finally(() => signal?.removeEventListener("abort", onAbort));
+  return stream;
+}
+function startClaudeQuery({
+  model,
+  context,
+  options,
+  stream,
+  cwd,
+  lastMsgRole,
+  piOneShot,
+  releaseEphemeralLane,
+  recordBillingIdentity,
+  account,
+  router,
+  rotationState,
+  bridgeConfig,
+  accountScope,
+  childEnv,
+  connectorScope,
+  prepareConnectors,
+  resolveReplayConnectors
+}) {
+  const laneId = currentRequestLaneId();
+  const isReentrant = ctx().activeQuery !== null;
+  if (isReentrant) pushContext();
+  debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
+  ctx().currentPiStream = stream;
+  ctx().pendingToolCalls.clear();
+  ctx().pendingResults.clear();
+  ctx().reapedResults.clear();
+  ctx().childSideCalls.clear();
+  ctx().forwardedToolCallIds.clear();
+  ctx().clearPiToolResultObligations();
+  ctx().deadToolCallIds.clear();
+  ctx().callbackGeneration = 0;
+  ctx().deferredUserMessages = [];
+  ctx().abortedQueryTeardown = null;
+  ctx().resetTurnState(model);
+  ctx().resetToolTracking();
+  ctx().latestCursor = 0;
+  ctx().committedOutput = false;
+  ctx().piHistoryReplaced = false;
+  ctx().reportedHistoryRestartDecline = false;
+  ctx().detachedFromSharedSession = isReentrant;
   const queryModel = account?.modelId && account.modelId !== model.id ? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) } : model;
   if (!MODELS.some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
     debug(`model-resolution: unknown=${queryModel.id}`);
@@ -52934,16 +53125,26 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       );
     }
   }
-  const attemptCtx = ctx();
-  const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
-  if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const { mcpTools, customToolNameToSdk, customToolNameToPi } = resolveMcpTools(context);
   const resolvedSystemPrompt = getCurrentSystemPrompt(context.messages ?? []) || void 0;
-  const bridgeConfig = loadConfig(cwd);
   const providerSettings = bridgeConfig.provider ?? {};
   const claudeExecutable = resolveClaudeExecutable(providerSettings.pathToClaudeCodeExecutable);
   const claudeExecutablePreflight = claudeExecutable ? preflightClaudeExecutable(claudeExecutable, cwd) : void 0;
-  const accountScope = accountSessionScope(account);
+  const built = buildClaudeQueryOptions({
+    cwd,
+    queryModel,
+    account,
+    childEnv,
+    bridgeConfig,
+    systemPrompt: resolvedSystemPrompt,
+    reasoning: options?.reasoning,
+    connectorScope,
+    mcpServers: buildMcpServers(mcpTools, ctx()),
+    claudeExecutable
+  });
+  const attemptCtx = ctx();
+  const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
+  if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
   const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
   const { sessionId: resumeSessionId, promptStart } = syncResult;
@@ -52959,7 +53160,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   if (!promptText.trim() && !promptBlocks) {
     diagDump("empty_prompt", {
       contextLength: context.messages.length,
-      lastMsgRole: lastMsg?.role,
+      lastMsgRole,
       isReentrant,
       stackDepth: stackDepth(),
       activeQueryExists: ctx().activeQuery !== null,
@@ -52975,19 +53176,8 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     promptText = "[continue]";
   }
   const prompt = promptBlocks ? wrapPromptStream(promptBlocks) : promptText;
-  const mcpServers = buildMcpServers(mcpTools, ctx());
-  const built = buildClaudeQueryOptions({
-    cwd,
-    queryModel,
-    account,
-    bridgeConfig,
-    systemPrompt: resolvedSystemPrompt,
-    reasoning: options?.reasoning,
-    resumeSessionId,
-    mcpServers,
-    claudeExecutable
-  });
   const { queryOptions } = built;
+  if (resumeSessionId) queryOptions.resume = resumeSessionId;
   if (!built.bridgedToolsPresent && !piOneShot) reportToolBridgeGap(context.messages.length);
   debug(
     "provider: fresh query",
@@ -53015,10 +53205,6 @@ function streamClaudeAgentSdkInLane(model, context, options) {
   const consumptionStopped = new Promise((resolve5) => {
     stopConsumption = () => resolve5({});
   });
-  const consumeAttempt = (child, failureBox) => Promise.race([
-    consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
-    consumptionStopped
-  ]);
   const persistSession = (next) => {
     if (isReentrant || foreignContext) return;
     const restartPending = abortCtx.restartRequest !== null;
@@ -53066,17 +53252,16 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     return true;
   };
   const streamIdleTimeoutMs = streamIdleTimeoutMsFromEnv();
-  const streamIdleWatchdog = streamIdleTimeoutMs > 0 ? createStreamIdleWatchdog({
+  const watchdogForChild = (child) => streamIdleTimeoutMs > 0 ? createStreamIdleWatchdog({
     getState: () => ({
-      activeQuery: abortCtx.activeQuery,
+      activeQuery: child,
       currentPiStream: abortCtx.currentPiStream,
       turnOutput: abortCtx.turnOutput,
       turnSawStreamEvent: abortCtx.turnSawStreamEvent,
       turnStarted: abortCtx.turnStarted
     }),
     onTimeout: ({ idleMs, timeoutMs }) => {
-      const activeQuery = abortCtx.activeQuery;
-      if (streamIdleTimedOut || wasAborted || options?.signal?.aborted || activeQuery === null) return;
+      if (streamIdleTimedOut || wasAborted || options?.signal?.aborted) return;
       streamIdleTimedOut = true;
       dropDeferredUserMessages("stream-idle-timeout");
       markRebuildForThisQuery({ forceRotate: true });
@@ -53084,7 +53269,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       debug("provider: stream idle timeout", `model=${queryModel.id}`, `timeout=${timeoutMs}`, `idle=${idleMs}`);
       const idleFailure = { kind: "network", message: errorMessage };
       if (requestRotation(idleFailure)) {
-        abortSdkQuery(activeQuery);
+        abortSdkQuery(child);
         stopConsumption();
         return;
       }
@@ -53113,15 +53298,27 @@ function streamClaudeAgentSdkInLane(model, context, options) {
       abortCtx.currentPiStream?.push({ type: "error", reason: "error", error: abortCtx.turnOutput });
       abortCtx.currentPiStream?.end();
       abortCtx.currentPiStream = null;
-      abortSdkQuery(activeQuery);
+      abortSdkQuery(child);
       stopConsumption();
     },
     timeoutMs: streamIdleTimeoutMs
   }) : null;
-  if (streamIdleWatchdog) {
-    activeStreamIdleWatchdogs.set(abortCtx, streamIdleWatchdog);
-    streamIdleWatchdog.refresh();
-  }
+  const consumeAttempt = async (child, failureBox) => {
+    const watchdog = watchdogForChild(child);
+    try {
+      if (watchdog) {
+        activeStreamIdleWatchdogs.set(abortCtx, watchdog);
+        watchdog.refresh();
+      }
+      return await Promise.race([
+        consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
+        consumptionStopped
+      ]);
+    } finally {
+      watchdog?.dispose();
+      activeStreamIdleWatchdogs.delete(abortCtx);
+    }
+  };
   const onAbort = () => runInRequestLane(laneId, () => {
     wasAborted = true;
     abortCtx.abortedQueryTeardown = teardownDone;
@@ -53139,7 +53336,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     if (abortCtx.activeQuery !== null) abortSdkQuery(abortCtx.activeQuery);
     stopConsumption();
   });
-  const surfaceFailure = (failure2, aborted2 = false) => {
+  const surfaceFailure = (failure2, aborted2 = false, rawStopReason) => {
     attemptBuffer?.commit();
     if (failure2.rateLimitInfo) {
       const info = failure2.rateLimitInfo;
@@ -53160,6 +53357,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     if (abortCtx.turnOutput) {
       abortCtx.turnOutput.stopReason = aborted2 ? "aborted" : "error";
       abortCtx.turnOutput.errorMessage = failure2.message;
+      if (rawStopReason) abortCtx.turnOutput.rawStopReason = rawStopReason;
     }
     abortCtx.currentPiStream?.push({ type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
     abortCtx.currentPiStream?.end();
@@ -53221,12 +53419,18 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           dropDeferredUserMessages("continuation-no-resume-id", steer);
           break;
         }
-        const contOptions = { ...queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
-        const contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
-        abortCtx.activeQuery = contQuery;
-        streamIdleWatchdog?.refresh();
-        debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
+        let contQuery;
         try {
+          const withConnectorScope = built.withConnectorScope;
+          const pending = withConnectorScope ? prepareConnectors() : void 0;
+          const inventory = pending ? await Promise.race([pending, consumptionStopped.then(() => void 0)]) : void 0;
+          if (pending && inventory === void 0 || abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
+          const scope = resolveReplayConnectors(inventory, withConnectorScope !== void 0);
+          const scoped = withConnectorScope ? withConnectorScope(scope) : built;
+          const contOptions = { ...scoped.queryOptions, resume: resumeId, ...makeCliDebugOptions("continuation") };
+          contQuery = sdkQueryFactory({ prompt: steer.blocks ? wrapPromptStream(steer.blocks) : steer.text, options: contOptions });
+          abortCtx.activeQuery = contQuery;
+          debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
           const continuation = await consumeAttempt(contQuery);
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
           if (continuation.failure) {
@@ -53244,6 +53448,12 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           }
         } catch (contError) {
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
+          if (contError instanceof RequiredConnectorUnavailable) {
+            surfaceFailure(contError, false, contError.code);
+            dropDeferredUserMessages("continuation-required-connector", steer);
+            markRebuildForThisQuery();
+            break;
+          }
           debug(`provider: continuation query error:`, contError);
           const continuationFailure = {
             kind: classifyClaudeFailure(contError),
@@ -53256,7 +53466,7 @@ function streamClaudeAgentSdkInLane(model, context, options) {
           }
           break;
         } finally {
-          contQuery.close();
+          contQuery?.close();
         }
       }
     } finally {
@@ -53288,8 +53498,6 @@ function streamClaudeAgentSdkInLane(model, context, options) {
     if (!wasAborted && !options?.signal?.aborted) persistSession(null);
     surfaceFailure(failure2, Boolean(options?.signal?.aborted));
   }).finally(() => {
-    streamIdleWatchdog?.dispose();
-    activeStreamIdleWatchdogs.delete(abortCtx);
     if (options?.signal) options.signal.removeEventListener("abort", onAbort);
     const cause = toolCallDrainCause({ wasAborted, signalAborted: options?.signal?.aborted, streamIdleTimedOut });
     teardownQuery(abortCtx, sdkQuery, cause, cwd, isReentrant);
@@ -53352,9 +53560,9 @@ function index_default(pi4) {
     return;
   }
   if (claimPrimaryInstance()) {
-    const host = globalThis;
-    host[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
-    host[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
+    const host2 = globalThis;
+    host2[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
+    host2[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
   }
   const clearSession = (event) => {
     const activeSession = getSharedSession();
@@ -53382,6 +53590,7 @@ function index_default(pi4) {
     deleteSharedSessionLane(sessionId);
     deleteQueryLane(sessionId);
     deleteBillingIdentityLane(sessionId);
+    setSessionConnectorScope(sessionId, "account-default");
   });
   pi4.on("message_end", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
     const message = event.message;
@@ -53488,6 +53697,7 @@ export {
   scheduleToolUseTurnEnd,
   scopeKeyFor,
   setConnectorCallAuditSink,
+  setSessionConnectorScope,
   settingSourcesForQuery,
   shouldRestorePersistedBridgeEntry,
   spawnClaudeCodeWithDiagnostics,

@@ -72,6 +72,14 @@ With connectors enabled, Claude Code loads user settings by default.
 
 With connectors off, the bridge pins `ENABLE_CLAUDEAI_MCP_SERVERS` to `0` in both the child environment and command-line settings. User settings cannot turn it back on. Strict MCP config also stays on, even if `strictMcpConfig` is false, so only MCP servers declared by the bridge load.
 
+An extension or embedding host can import `setSessionConnectorScope(piSessionId, scope)` from `@vanillagreen/pi-claude-bridge`. Pass the Pi session ID and set the scope before starting a turn.
+
+- `account-default` keeps the account's usual connector behavior and clears any override.
+- `none` starts the query without account connectors.
+- `required-google-calendar` starts the query with only the account's connected Google Calendar. Enable account connectors and leave explicit declarations on (`CLAUDE_BRIDGE_CONNECTOR_DECLARE=off` prevents this scope from starting). Before each child starts, the bridge reads the live inventory or joins a read in progress for that account. A live read has a 10-second deadline. The turn fails before starting the child if the inventory cannot be read or has no usable Calendar server. Hosts can identify a refusal by the assistant message's `rawStopReason`, `required_connector_unavailable`.
+
+Both scoped choices keep Pi's own bridged tools. They force strict MCP and turn off Claude Code's native cloud discovery. They do not change the connector write policy. Each new Claude Code child, including rebuilds and deferred steering messages, uses the current scope for its Pi session. Requests marked `cacheRetention: "none"`, such as Pi's `/bug` summary, do not load account connectors or change the session's scope. Pi session shutdown clears the scope. Embedding hosts that do not emit shutdown must clear it with `account-default`. The bridge refuses new overrides after 1,024 active registrations rather than silently restoring account discovery for an existing session.
+
 ## Setup
 
 The settings editor writes project values to `.pi/settings.json`. The default user file is `~/.pi/agent/settings.json`. `PI_CODING_AGENT_DIR` changes the user directory. Package values are stored under `kendex.extensionManager.config["@vanillagreen/pi-claude-bridge"]`.
@@ -86,7 +94,7 @@ Open `/extensions:settings`; settings appear under the **Pi Claude** tab, and `/
 
 Environment variables:
 
-- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a turn may stay silent before its first output; bare numbers are seconds, `ms`, `s` and `m` suffixes are accepted, `0` disables.
+- `CLAUDE_BRIDGE_STREAM_IDLE_TIMEOUT`: how long a Claude child may stay silent before its first output. The timer starts when the SDK launches the child, after any Calendar connector lookup. Bare numbers are seconds. Use `ms`, `s` or `m` to specify a unit, or `0` to turn off the timeout.
 - `CLAUDE_BRIDGE_DEBUG=1`: write the bridge log, the integrity diagnostics and per-query Claude Code CLI logs under the Pi agent directory; `CLAUDE_BRIDGE_DEBUG_PATH` and `CLAUDE_BRIDGE_DIAG_PATH` move the two log files. Nothing is written to disk without it.
 - `CLAUDE_BRIDGE_ISOLATED=1`: for embedding hosts that own every config directory; the bridge then reads nothing from the working directory or home. Details in [DEVELOPMENT.md](DEVELOPMENT.md).
 

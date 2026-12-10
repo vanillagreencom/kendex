@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-claude-bridge",
-  "version": "5.0.7",
+  "version": "5.1.0",
   "description": "Pi provider bridge that runs Claude Code through the Claude Agent SDK, with opt-in forwarding for Pi prompt context.",
   "type": "module",
   "keywords": [
@@ -79,7 +79,7 @@
         {
           "key": "strictMcpConfig",
           "label": "Strict MCP config",
-          "description": "Use only MCP servers passed by the bridge. Always enforced with connectors off; configurable with connectors on when prompt appending is off.",
+          "description": "Use only MCP servers passed by the bridge. Always enforced with connectors off or a connector scope other than account-default. Configurable for account-default with connectors on and prompt appending off.",
           "type": "boolean",
           "default": true,
           "category": "Claude Code",

@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.1.0
+
+- Pi integrations can keep the account default, turn off account connectors, or require only Google Calendar for one session. Each new Claude Code child uses the current scope. Requests marked `cacheRetention: "none"` do not load account connectors or change the session's scope.
+- Each child that requires Calendar waits for a live inventory read. The turn reports what to do if declarations are off, the connector list is unavailable, or Calendar is missing. A completed empty inventory replaces stale cached connectors. Pi tools and the connector write policy stay unchanged.
+
 ### 5.0.7
 
 - Update the bridge's HTTP dependencies to proxy-addr 2.0.8, hono 4.13.19 and ip-address 10.7.6, which fix GHSA-jqcg-44mw-7w3h (critical), five hono advisories and an ip-address advisory.

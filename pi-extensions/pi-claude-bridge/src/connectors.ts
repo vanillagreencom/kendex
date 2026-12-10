@@ -1,7 +1,7 @@
 import { type HookCallback, type query, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { normalizeConnectorWriteMode, type Config, type ConnectorWriteMode } from "./config.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
-import { connectorProxyUrl, connectorServerName, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorProxyUrl, connectorServerName, type ConnectorEntry, type ConnectorInventory } from "./connector-inventory.js";
 
 // Disable Claude Code built-ins in the provider path. Pi owns tool execution;
 // Claude reaches Pi tools through the bridged MCP server instead.
@@ -625,7 +625,7 @@ function denyAllOutput(toolName: string) {
 // Connector query-option fragment: tool isolation (allow/deny lists) plus the
 // runtime PreToolUse hooks — the fail-closed builtin allowlist always, and the
 // write-deny hook additionally while writes are denied. Spread into the SDK
-// query options; continuation queries inherit it via `{ ...queryOptions }`.
+// query options for each SDK child.
 // Exported so the wiring is unit-testable end to end.
 export function connectorQueryOptions(connectorsEnabled: boolean, writeMode: ConnectorWriteMode = "deny"): Partial<Pick<NonNullable<Parameters<typeof query>[0]["options"]>, "tools" | "allowedTools" | "disallowedTools" | "hooks">> {
 	const isolation = toolIsolationForQuery(connectorsEnabled, writeMode);
@@ -732,12 +732,18 @@ export function connectorMcpServers(inventory: ConnectorInventory): Record<strin
 	// attempts to force a genuine mid-handshake hang each failed fast for a
 	// different reason, so the worst case was never observed. An account with
 	// slow or numerous connectors therefore has an unquantified turn-1 delay,
-	// and this switch turns declarations off without giving up connectors.
+	// and this switch lets account-default sessions use native discovery instead.
 	if (connectorDeclarationsDisabled()) return {};
+	return connectorMcpDeclarations(inventory.connectors);
+}
+
+/** Convert inventory data after the caller has enabled explicit declarations. */
+export function connectorMcpDeclarations(connectors: readonly ConnectorEntry[]): Record<string, unknown> {
 	const servers: Record<string, unknown> = {};
-	for (const entry of inventory.connectors) {
+	for (const entry of connectors) {
 		if (entry.installState !== "connected") continue;
-		if (!entry.installedServerId) continue;
+		// The disk cache validates the connector name, not the installed ID.
+		if (typeof entry.installedServerId !== "string" || !entry.installedServerId.trim()) continue;
 		servers[connectorServerName(entry.name)] = {
 			type: "claudeai-proxy",
 			url: connectorProxyUrl(entry.installedServerId),
@@ -751,8 +757,9 @@ export function connectorMcpServers(inventory: ConnectorInventory): Record<strin
 
 /**
  * `CLAUDE_BRIDGE_CONNECTOR_DECLARE=off` (or `0`/`false`/`no`) disables explicit
- * connector declarations while leaving connectors themselves enabled. Without
- * declarations, connector loading races the turn-1 manifest.
+ * connector declarations. Account-default sessions can still use native
+ * discovery, which races the turn-1 manifest. Required Calendar cannot start
+ * without an explicit declaration.
  */
 export function connectorDeclarationsDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
 	const v = (env.CLAUDE_BRIDGE_CONNECTOR_DECLARE ?? "").trim().toLowerCase();
