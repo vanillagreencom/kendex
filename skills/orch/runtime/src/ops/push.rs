@@ -1353,6 +1353,8 @@ struct ConflictNeed<'a> {
     /// The candidate's pinned base; none takes the latest run's own.
     base: Option<&'a str>,
     admission: ConflictAdmission<'a>,
+    /// The exact candidate owes a check of these guarded conflict paths.
+    scoped_range: Option<&'a BTreeSet<String>>,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
@@ -1469,7 +1471,19 @@ fn conflict_validation<'a>(
             return Ok(Some(ConflictValidation::Unproved));
         };
         if let Some(declaration) = need.admission.head() {
-            declared &= declaration.admits_conflict(pass, proof::ConflictCoverage::Exact);
+            declared &= match need.scoped_range {
+                Some(paths) => {
+                    declaration.admits_conflict(pass, proof::ConflictCoverage::ScopedRange)
+                        && crate::validate::conflict_range_matches(
+                            worktree,
+                            head,
+                            required_base,
+                            run,
+                            paths,
+                        )
+                }
+                None => declaration.admits_conflict(pass, proof::ConflictCoverage::Exact),
+            };
         }
         // A narrowed run selected only what its resolution changed from its
         // source's passed tree, so it proves the candidate only while that
@@ -1487,6 +1501,7 @@ fn conflict_validation<'a>(
                         base: None,
                         admission: need.admission.source(),
                         citing: &citing,
+                        scoped_range: None,
                     },
                 )?;
         }
@@ -1505,18 +1520,24 @@ fn conflict_candidate<'a>(
     candidate: &str,
     base: &str,
     flags: &settings::Flags,
+    env: &Env,
 ) -> Result<ConflictValidation<'a>> {
     let settings = crate::validate::entry::resolve_at(worktree, flags)?;
     let declaration = proof::Declaration::of(&settings.validate);
+    let scope = crate::validate::conflict_range_scope(&settings, worktree, candidate, base, env)?;
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
         base: Some(base),
         admission: ConflictAdmission::Exact(&declaration),
         citing: &[],
+        scoped_range: scope.as_ref(),
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
         return Ok(exact);
+    }
+    if scope.is_some() {
+        return Ok(ConflictValidation::Owed);
     }
     let Some(previous) = marker.validated_head.as_deref() else {
         return Ok(ConflictValidation::Owed);
@@ -3232,7 +3253,7 @@ fn run_resolved(
             }
             let runs = files::runs(&worktree)?;
             let validation =
-                match conflict_candidate(&worktree, &runs, &marker, candidate, base, flags)? {
+                match conflict_candidate(&worktree, &runs, &marker, candidate, base, flags, env)? {
                     ConflictValidation::Owed => json!({"status": "owed"}),
                     ConflictValidation::Unproved => json!({"status": "unproved"}),
                     ConflictValidation::Passed(run) => json!({
@@ -3269,7 +3290,7 @@ fn run_resolved(
             }
             let runs = files::runs(&worktree)?;
             let ConflictValidation::Passed(run) =
-                conflict_candidate(&worktree, &runs, &marker, candidate, base, flags)?
+                conflict_candidate(&worktree, &runs, &marker, candidate, base, flags, env)?
             else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };

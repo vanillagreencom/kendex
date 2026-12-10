@@ -1466,8 +1466,12 @@ read_committed_unexport() {
 
 # Runs the command with COMMITTED_UNEXPORT out of the environment git and its
 # hooks inherit. The keys stay shell variables, which the GitHub helper reads.
+RESTACK_GIT_LOCALE=""
 without_committed_settings() (
   [[ ${#COMMITTED_UNEXPORT[@]} -eq 0 ]] || export -n "${COMMITTED_UNEXPORT[@]}"
+  if [[ -n "$RESTACK_GIT_LOCALE" ]]; then
+    export LC_ALL="$RESTACK_GIT_LOCALE"
+  fi
   "$@"
 )
 
@@ -4251,6 +4255,40 @@ guard_new_target_path() {
   return "$ACTIVE_WORK_EXIT"
 }
 
+# Restrict the locale used to classify Git conflict messages to the step.
+run_guarded_restack_step() {
+  local RESTACK_GIT_LOCALE=C
+  REBASE_OUTPUT=""
+  REBASE_STATUS=0
+  if [[ "$RESTACK_MODE" == replay ]]; then
+    if [[ "$ACTION" == continue ]]; then
+      if REBASE_OUTPUT="$(GIT_EDITOR=true without_committed_settings git -C "$WT_PATH" cherry-pick --continue 2>&1)"; then
+        :
+      else
+        REBASE_STATUS=$?
+      fi
+    else
+      if REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" cherry-pick --skip 2>&1)"; then
+        :
+      else
+        REBASE_STATUS=$?
+      fi
+    fi
+  elif [[ "$ACTION" == continue ]]; then
+    if REBASE_OUTPUT="$(GIT_EDITOR=true without_committed_settings git -C "$WT_PATH" rebase --continue 2>&1)"; then
+      :
+    else
+      REBASE_STATUS=$?
+    fi
+  else
+    if REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" rebase --skip 2>&1)"; then
+      :
+    else
+      REBASE_STATUS=$?
+    fi
+  fi
+}
+
 case "${1:-}" in
   restack)
     ACTION="${2:-}"
@@ -4336,40 +4374,22 @@ case "${1:-}" in
       worktree_message restack-settings-unread "$PROJECT_ROOT" "Error: could not read the main checkout's committed settings to keep them out of the commit hooks; the restack stays paused." >&2
       exit 1
     fi
-    REBASE_OUTPUT=""
-    REBASE_STATUS=0
-    if [[ "$RESTACK_MODE" == replay ]]; then
-      if [[ "$ACTION" == continue ]]; then
-        if REBASE_OUTPUT="$(GIT_EDITOR=true without_committed_settings git -C "$WT_PATH" cherry-pick --continue 2>&1)"; then
-          :
-        else
-          REBASE_STATUS=$?
-        fi
-      else
-        if REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" cherry-pick --skip 2>&1)"; then
-          :
-        else
-          REBASE_STATUS=$?
-        fi
-      fi
-    elif [[ "$ACTION" == continue ]]; then
-      if REBASE_OUTPUT="$(GIT_EDITOR=true without_committed_settings git -C "$WT_PATH" rebase --continue 2>&1)"; then
-        :
-      else
-        REBASE_STATUS=$?
-      fi
-    else
-      if REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" rebase --skip 2>&1)"; then
-        :
-      else
-        REBASE_STATUS=$?
-      fi
+    if ! RESTACK_CANDIDATE_IN_FLIGHT="$(take_pending_restack_candidate "$WT_PATH")"; then
+      worktree_message restack-candidate-retire-failed "$WT_PATH" "Could not retire the previous conflict receipt. The restack stays paused." >&2
+      exit 1
     fi
+    if [[ -n "$RESTACK_CANDIDATE_IN_FLIGHT" ]]; then
+      trap 'rm -f -- "$RESTACK_CANDIDATE_IN_FLIGHT"' EXIT
+    fi
+    run_guarded_restack_step
 
     if restack_engine_in_progress "$WT_PATH"; then
       if ! validate_pending_restack_state "$WT_PATH" "$ACTION"; then
         worktree_message restack-state-changed "$WT_PATH" "Error: Git changed the paused rebase outside the recorded restack boundary; refusing further control." >&2
         exit 1
+      fi
+      if [[ -n "$RESTACK_CANDIDATE_IN_FLIGHT" ]]; then
+        record_restack_candidate_pause "$WT_PATH" "$REBASE_OUTPUT" "$RESTACK_CANDIDATE_IN_FLIGHT"
       fi
       report_paused_restack "$WT_PATH" "$RESTACK_BRANCH" "$REBASE_OUTPUT"
       exit 1
@@ -4398,6 +4418,10 @@ case "${1:-}" in
       exit 1
     fi
 
+    RESTACK_CANDIDATE_HEAD=""
+    if [[ -n "$RESTACK_CANDIDATE_IN_FLIGHT" ]]; then
+      RESTACK_CANDIDATE_HEAD="$(git -C "$WT_PATH" rev-parse --verify HEAD)" || RESTACK_CANDIDATE_HEAD=""
+    fi
     if ! validate_pending_restack_remote "$WT_PATH"; then
       clear_restack_push_authorization "$WT_PATH"
       worktree_message restack-unauthorized "$WT_PATH" "No rewritten push was authorized." >&2
@@ -4409,6 +4433,9 @@ case "${1:-}" in
        ! finalize_pending_restack_authorization "$WT_PATH" "$RESTACK_REMOTE" "$RESTACK_BRANCH" "$RESTACK_LIVE_EXPECTED_OID"; then
       restore_unshadowed_worktree_setup "$WT_PATH"
       exit 1
+    fi
+    if [[ -n "$RESTACK_CANDIDATE_IN_FLIGHT" ]]; then
+      finish_restack_candidate "$WT_PATH" "$RESTACK_CANDIDATE_HEAD" "$RESTACK_BASE_OID" "$RESTACK_CANDIDATE_IN_FLIGHT"
     fi
     release_issue_claim_lock
     setup_app_worktree "$WT_PATH"
@@ -4631,6 +4658,10 @@ case "${1:-}" in
           # --replay ask for the rebase now.
           :
         else
+          if [[ "$RESTACK" == true ]] && ! clear_restack_candidate "$WT_PATH"; then
+            worktree_message restack-candidate-retire-failed "$WT_PATH" "Could not retire the previous conflict receipt before starting a new restack." >&2
+            exit 1
+          fi
           if [[ "$REPLAY" == true ]]; then
             # An ordered cherry-pick cannot represent merge commits. Refuse
             # before the replay detaches rather than stopping mid-sequence.
@@ -4678,7 +4709,7 @@ case "${1:-}" in
             REPLAY_OUTPUT=""
             if [[ "$(git -C "$WT_PATH" rev-list --count "$REUSE_BASE_OID..$REPLAY_ORIGINAL_HEAD")" -eq 0 ]]; then
               : # branch is behind the target base; the replayed result is the base itself
-            elif REPLAY_OUTPUT="$(without_committed_settings git -C "$WT_PATH" cherry-pick "$REUSE_BASE_OID..$REPLAY_ORIGINAL_HEAD" 2>&1)"; then
+            elif REPLAY_OUTPUT="$(without_committed_settings run_restack_git "$RESTACK" -C "$WT_PATH" cherry-pick "$REUSE_BASE_OID..$REPLAY_ORIGINAL_HEAD" 2>&1)"; then
               :
             else
               REPLAY_STATUS=$?
@@ -4706,6 +4737,7 @@ case "${1:-}" in
                 exit 1
               fi
               if [[ "$RESTACK" == true ]]; then
+                record_restack_candidate_pause "$WT_PATH" "$REPLAY_OUTPUT"
                 worktree_message replay-conflicts "$WT_PATH" "Error: Cherry-pick replay onto origin/$DEFAULT_BRANCH stopped on conflicts in $WT_PATH." >&2
                 echo "The replay is paused in the worktree so the conflicts can be resolved." >&2
                 report_restack_conflicts "$WT_PATH" "$CONFLICT_FILES"
@@ -4756,7 +4788,7 @@ case "${1:-}" in
               restore_unshadowed_worktree_setup "$WT_PATH"
               exit 1
             fi
-          elif REBASE_OUTPUT="$(without_committed_settings git -C "$WT_PATH" rebase "$REUSE_BASE_OID" 2>&1)"; then
+          elif REBASE_OUTPUT="$(without_committed_settings run_restack_git "$RESTACK" -C "$WT_PATH" rebase "$REUSE_BASE_OID" 2>&1)"; then
             if ! emit_restack_rebase_map "$WT_PATH" ||
                ! finalize_pending_restack_authorization "$WT_PATH" "$REUSE_REMOTE" "$CURRENT_BRANCH" "$REUSE_EXPECTED_OID"; then
               restore_unshadowed_worktree_setup "$WT_PATH"
@@ -4785,6 +4817,7 @@ case "${1:-}" in
               exit 1
             fi
             if [[ "$RESTACK" == true ]]; then
+              record_restack_candidate_pause "$WT_PATH" "$REBASE_OUTPUT"
               worktree_message rebase-conflicts "$WT_PATH" "Error: Rebase onto origin/$DEFAULT_BRANCH stopped on conflicts in $WT_PATH." >&2
               sed 's/^/  /' <<<"$REBASE_OUTPUT" >&2
               echo "The rebase is paused in the worktree so the conflicts can be resolved." >&2

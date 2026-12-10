@@ -5,6 +5,7 @@ pub mod files;
 pub mod run;
 
 use agent_runtime::record::{self, Locking};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::ErrorKind;
@@ -993,6 +994,197 @@ fn comparison(
     })
 }
 
+type ConflictEntries = BTreeMap<String, Vec<(String, String)>>;
+
+/// Conflict stages the guarded worktree operation captured before resolution.
+/// Each path has at least one real file entry to use when a resolution leaves
+/// the path deleted or restores its version from the pinned base.
+fn candidate_conflicts(
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    log: &mut String,
+) -> Option<ConflictEntries> {
+    let dir = git(
+        worktree,
+        "restack-git-dir",
+        &["rev-parse", "--absolute-git-dir"],
+        log,
+    )
+    .ok()??;
+    let text = fs::read_to_string(Path::new(&dir).join("kendex-restack-candidate")).ok()?;
+    let (binding, entries) = text.split_once('\n')?;
+    let (recorded_head, recorded_base) = binding.split_once(' ')?;
+    if recorded_head != head || recorded_base != base {
+        return None;
+    }
+    let mut paths = ConflictEntries::new();
+    for entry in entries.strip_suffix('\0')?.split('\0') {
+        let (fields, path) = entry.split_once('\t')?;
+        let (mode, rest) = fields.split_once(' ')?;
+        let (oid, stage) = rest.split_once(' ')?;
+        if !matches!(mode, "100644" | "100755" | "120000" | "160000")
+            || !full_object_id(oid)
+            || !matches!(stage, "1" | "2" | "3")
+            || path.starts_with('"')
+            || path.contains(['\n', '\r'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        paths
+            .entry(path.to_owned())
+            .or_default()
+            .push((mode.to_owned(), oid.to_owned()));
+    }
+    Some(paths)
+}
+
+/// The comparison differs from the candidate at exactly the recorded paths.
+/// Both the range command and the paths file therefore describe one range.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the conflict proof reads Git's NUL-delimited paths without lossy decoding"
+)]
+fn conflict_diff(
+    worktree: &Path,
+    comparison: &str,
+    head: &str,
+    log: &mut String,
+) -> Option<BTreeSet<String>> {
+    let out = host::run_tagged_in(
+        "validate",
+        "git",
+        Path::new("git"),
+        "restack-range-diff",
+        &[
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "--ignore-submodules=none",
+            "-z",
+            comparison,
+            head,
+            "--",
+        ],
+        at(worktree, &[]),
+        READ_TIMEOUT,
+    )
+    .ok()?;
+    if !out.status.success() {
+        log.push_str(&host::stderr_text(&out));
+        return None;
+    }
+    let diff = std::str::from_utf8(&out.stdout).ok()?;
+    Some(
+        diff.strip_suffix('\0')?
+            .split('\0')
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Construct an exact path comparison in the real object store for the
+/// worker, without changing the checked-out head, index, or files. Prefer
+/// the pinned base's entries and retain paths resolved to their base version
+/// by comparing those paths with an alternate stage from the pause.
+fn conflict_range_comparison(
+    scratch: &Scratch,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    entries: ConflictEntries,
+    log: &mut String,
+) -> Option<(String, Vec<String>)> {
+    let index = scratch.0.join("conflict-range-index");
+    let env = [
+        ("GIT_INDEX_FILE", index.as_os_str()),
+        ("GIT_LITERAL_PATHSPECS", OsStr::new("1")),
+        ("GIT_AUTHOR_NAME", OsStr::new("dev-validate-run")),
+        ("GIT_AUTHOR_EMAIL", OsStr::new("dev-validate-run@localhost")),
+        ("GIT_COMMITTER_NAME", OsStr::new("dev-validate-run")),
+        (
+            "GIT_COMMITTER_EMAIL",
+            OsStr::new("dev-validate-run@localhost"),
+        ),
+    ];
+    let run = |op, args: &[&str], log: &mut String| {
+        run_in(
+            "git",
+            Path::new("git"),
+            op,
+            args,
+            at(worktree, &env),
+            READ_TIMEOUT,
+            log,
+        )
+        .ok()?
+    };
+    run("restack-range-index", &["read-tree", head], log)?;
+    for (path, stages) in &entries {
+        let at = |commit, log: &mut String| {
+            run(
+                "restack-range-entry",
+                &["ls-tree", "--full-tree", "-z", commit, "--", path],
+                log,
+            )
+        };
+        let current = at(head, log)?;
+        let pinned = at(base, log)?;
+        if current != pinned {
+            run(
+                "restack-range-reset",
+                &["reset", "-q", base, "--", path],
+                log,
+            )?;
+            continue;
+        }
+        if let Some((mode, oid)) = stages.iter().find(|(mode, oid)| {
+            !current.starts_with(&format!(
+                "{mode} {} {oid}\t",
+                if mode == "160000" { "commit" } else { "blob" }
+            ))
+        }) {
+            run(
+                "restack-range-entry",
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("{mode},{oid},{path}"),
+                ],
+                log,
+            )?;
+        } else {
+            run(
+                "restack-range-remove",
+                &["update-index", "--force-remove", "--", path],
+                log,
+            )?;
+        }
+    }
+    let tree = run("restack-range-tree", &["write-tree"], log)?;
+    let comparison = run(
+        "restack-range-comparison",
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            base,
+            "-m",
+            "dev-validate-run: conflict range",
+        ],
+        log,
+    )?
+    .trim()
+    .to_owned();
+    let paths = conflict_diff(worktree, &comparison, head, log)?;
+    paths
+        .iter()
+        .eq(entries.keys())
+        .then(|| (comparison, paths.into_iter().collect()))
+}
+
 /// The selector's preview: its `selection=` and `expected-secs=` lines.
 #[derive(Debug, Clone, Default)]
 struct Preview {
@@ -1089,6 +1281,7 @@ enum CiAdmission {
     Admitted {
         event: String,
         preview_only: bool,
+        target_sha: String,
     },
     Fallback(CiFallback),
 }
@@ -1547,7 +1740,75 @@ fn ci_admission(
         }
         .to_owned(),
         preview_only,
+        target_sha,
     })
+}
+
+/// The existing range command can do just the worker check when the exact
+/// base requires CI in the queue and the branch's trusted policy takes it
+/// through that queue. The selector, where declared, keeps its own route.
+fn conflict_range_eligible(settings: &Settings, admission: &CiAdmission, base: &str) -> bool {
+    settings.validate.selection_cmd.is_none()
+        && settings.validate.range_cmd.is_some()
+        && matches!(admission, CiAdmission::Admitted { event, target_sha, .. }
+            if event == "merge_group" && target_sha == base)
+}
+
+/// Re-read the candidate receipt and live queue admission at publication.
+pub(crate) fn conflict_range_scope(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+) -> Result<Option<BTreeSet<String>>> {
+    if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
+        return Ok(None);
+    }
+    let mut log = String::new();
+    let Some(paths) = candidate_conflicts(worktree, head, base, &mut log) else {
+        return Ok(None);
+    };
+    let branch = classify(
+        settings,
+        &Scratch::new(env)?,
+        worktree,
+        Some(base),
+        head,
+        &mut log,
+    )?;
+    let admission = ci_admission(settings, worktree, &branch, false, &mut log)?;
+    Ok(conflict_range_eligible(settings, &admission, base).then(|| paths.into_keys().collect()))
+}
+
+pub(crate) fn conflict_range_matches(
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    run: &files::RunFile,
+    paths: &BTreeSet<String>,
+) -> bool {
+    let comparison = run.get("validate-base");
+    if !scoped_executed(run)
+        || !full_object_id(comparison)
+        || run.get("class-base") != comparison
+        || run.get("ci-event") != "merge_group"
+    {
+        return false;
+    }
+    let mut log = String::new();
+    let parent = git(
+        worktree,
+        "restack-range-parent",
+        &["rev-list", "--parents", "-n1", comparison],
+        &mut log,
+    )
+    .ok()
+    .flatten();
+    parent.is_some_and(|line| line.split_whitespace().eq([comparison, base]))
+        && conflict_diff(worktree, comparison, head, &mut log).as_ref() == Some(paths)
+        && fs::read_to_string(run.dir.join("paths"))
+            .is_ok_and(|text| text.lines().eq(paths.iter().map(String::as_str)))
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -1740,15 +2001,50 @@ fn settle(
         let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
             && !req.restack
             && settings.validate.selection_cmd.is_some();
-        match ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)? {
+        let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
+        match admission {
             CiAdmission::Admitted { .. }
                 if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
             {
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
+                if conflict_range_eligible(settings, &admission, &round_class_base)
+                    && let Some(head) = git(
+                        worktree,
+                        "rev-parse-conflict-head",
+                        &["rev-parse", "--verify", "HEAD^{commit}"],
+                        &mut log,
+                    )?
+                    && let Some(entries) =
+                        candidate_conflicts(worktree, head.trim(), &round_class_base, &mut log)
+                {
+                    let Some((comparison, paths)) = conflict_range_comparison(
+                        scratch,
+                        worktree,
+                        head.trim(),
+                        &round_class_base,
+                        entries,
+                        &mut log,
+                    ) else {
+                        return Err(files::unreadable(
+                            "restack-conflict-range",
+                            "could not construct the recorded conflict range",
+                        ));
+                    };
+                    mode = ValidateMode::Ci;
+                    ci_event = "merge_group".to_owned();
+                    base_sha.clone_from(&comparison);
+                    class_base.clone_from(&comparison);
+                    class.base = Some(comparison);
+                    class.paths = paths;
+                    class.paths_read = true;
+                    class.empty_diff = false;
+                    merge_group = Some(MergeGroupContext::from_class(&class));
+                }
             }
             CiAdmission::Admitted {
                 event,
                 preview_only: defer_selector,
+                ..
             } => {
                 preview_only |= defer_selector;
                 ci_event = event;
@@ -1888,7 +2184,10 @@ fn settle(
             scoped = true;
         }
     }
-    if scoped {
+    if mode == ValidateMode::Ci && ci_fallback == Some(CiFallback::SelectionUndeclared) {
+        scoped = true;
+        cmd = settings.validate.range_cmd.clone().unwrap_or_default();
+    } else if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
         if mode == ValidateMode::Ci && !req.restack {
             // Keep the comparison that the captured paths actually used.
@@ -2093,7 +2392,7 @@ fn resolve(
         expected_secs: preview.expected_secs,
         class_base: (!class_base.is_empty()).then_some(class_base),
         ci_fallback: ci_fallback
-            .filter(|_| mode != ValidateMode::Ci)
+            .filter(|cause| mode != ValidateMode::Ci || *cause == CiFallback::SelectionUndeclared)
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         class_fallback: class.fallback.clone(),

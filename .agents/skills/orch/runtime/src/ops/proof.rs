@@ -97,16 +97,18 @@ impl Declaration {
     }
 
     pub(super) fn admits_conflict(&self, proof: &Proof, coverage: ConflictCoverage) -> bool {
-        let command = if proof.mode == ValidateMode::Ci {
-            self.selector_cmd.as_deref().filter(|_| self.ci_declared)
-        } else {
+        let command = match (coverage, proof.mode) {
+            (ConflictCoverage::ScopedRange, _) => self.range_cmd.as_deref().filter(|_| {
+                is_conflict_range(proof) && self.ci_declared && self.selector_cmd.is_none()
+            }),
+            (_, ValidateMode::Ci) => self
+                .selector_cmd
+                .as_deref()
+                .filter(|_| self.ci_declared && !is_conflict_range(proof)),
             // A range fallback with declared CI can serve the exact worker
             // snapshot, which already has a bound head, tree and base.
-            let (need, reach) = match coverage {
-                ConflictCoverage::Exact => (Need::Round, Reach::Own),
-                ConflictCoverage::Restacked => (Need::Restack, Reach::Carried),
-            };
-            self.admitted(need, proof, reach)
+            (ConflictCoverage::Exact, _) => self.admitted(Need::Round, proof, Reach::Own),
+            (ConflictCoverage::Restacked, _) => self.admitted(Need::Restack, proof, Reach::Carried),
         };
         command == Some(proof.cmd.as_str()) && proof.finding_prefix == self.finding_prefix
     }
@@ -402,6 +404,13 @@ pub(super) fn docs_scope_reaches(proof: &Proof, candidate: &str) -> bool {
 pub(super) enum ConflictCoverage {
     Exact,
     Restacked,
+    ScopedRange,
+}
+
+fn is_conflict_range(proof: &Proof) -> bool {
+    proof.mode == ValidateMode::Ci
+        && proof.scoped
+        && proof.ci_fallback.as_deref() == Some("selection-undeclared")
 }
 
 pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
@@ -630,7 +639,7 @@ pub(super) fn read_with_bound_run(
             }
         }
     }
-    if let Some(row) = reader.pending(&r.tree) {
+    if let Some(row) = reader.pending(&r.tree, r.head.as_deref()) {
         return (answer(Verdict::Pending, vec![row], None), None);
     }
     (
@@ -770,7 +779,7 @@ impl Reader<'_> {
 
     /// A `ci` row at `tree` closed `pass`, CI pending on the published
     /// head, not voided by a later local row that did not pass.
-    fn pending(&self, tree: &str) -> Option<ProofRow> {
+    fn pending(&self, tree: &str, head: Option<&str>) -> Option<ProofRow> {
         self.stages
             .iter()
             .enumerate()
@@ -785,7 +794,15 @@ impl Reader<'_> {
                         .round
                         .is_none_or(|round| s.round_id.as_deref() == Some(round))
                     && s.proof.as_ref().is_some_and(|p| {
-                        p.mode == ValidateMode::Ci && p.tree == tree && !tree.is_empty()
+                        p.mode == ValidateMode::Ci
+                            && p.tree == tree
+                            && !tree.is_empty()
+                            && (!is_conflict_range(p)
+                                || (matches!(self.need, Need::Submit | Need::Restack)
+                                    && head == Some(p.head.as_str())
+                                    && self
+                                        .declaration
+                                        .admits_conflict(p, ConflictCoverage::ScopedRange)))
                     })
             })
             .filter_map(row_of)

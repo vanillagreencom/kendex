@@ -170,6 +170,12 @@ fn execute_reading_tree(
         .ok_or_else(|| fail("runner-unreadable", run_dir.display().to_string()))?;
     writeln!(log, "{line}").map_err(|e| fail("log", e.to_string()))?;
     let paths = run_dir.join("paths");
+    // This worker runs the range command with its usual environment. The
+    // run record stays CI-scoped because the queue owes full validation.
+    let conflict_range = scoped_ci(&start)
+        && field("ci-event") == "merge_group"
+        && field("ci-fallback") == "selection-undeclared"
+        && !field("restack-conflict-base").is_empty();
     // The launcher's line names the cap it set on the run's unit; the run's
     // own cgroup is read before the command so the kill count it ends with
     // is the command's alone.
@@ -279,19 +285,37 @@ fn execute_reading_tree(
         .env("DEV_VALIDATE_BASE", field("validate-base"))
         .env(
             "DEV_VALIDATE_SCOPED",
-            if field("scoped") == "true" {
+            if field("scoped") == "true" && !conflict_range {
                 "true"
             } else {
                 "false"
             },
         )
-        .env("DEV_VALIDATE_MODE", field("validate-mode"))
+        .env(
+            "DEV_VALIDATE_MODE",
+            if conflict_range {
+                "range"
+            } else {
+                field("validate-mode")
+            },
+        )
         .env("DEV_VALIDATE_PATHS", &paths)
         .env_remove("DEV_VALIDATE_EXCUSED")
         .envs(excused.map(|names| ("DEV_VALIDATE_EXCUSED", names)))
         .env_remove(MERGE_GROUP_CONTEXT_ENV)
-        .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
-        .envs(ci_env(field("ci-event"), field("ci-fallback")))
+        .envs(
+            merge_group_path
+                .filter(|_| !conflict_range)
+                .map(|path| (MERGE_GROUP_CONTEXT_ENV, path)),
+        )
+        .envs(ci_env(
+            if conflict_range {
+                ""
+            } else {
+                field("ci-event")
+            },
+            field("ci-fallback"),
+        ))
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(log)
