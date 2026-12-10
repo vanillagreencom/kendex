@@ -307,7 +307,8 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
 
     logged is the log's records before this one. The covered range keeps the
-    first record id the line names, or starts at the log's first record. It
+    line's first id if logged holds it. Otherwise it starts at the first
+    logged record, or at identity when logged is empty. The range
     ends at identity when every record after the line's last id is confirmed;
     otherwise at the last confirmed record before the first unconfirmed one,
     or none when no record is covered. The line keeps its session unless
@@ -324,7 +325,9 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
         covered_to = identity
     else:
         covered_to = after[unconfirmed - 1]["id"] if unconfirmed else (named[-1] if named else None)
-    first = named[0] if named else logged[0]["id"] if logged else identity
+    first = known[0] if known else identity
+    if named and named[0] in known:
+        first = named[0]
     session = checkpoint_session(held)
     if sessions and session not in sessions:
         session = sessions[0]

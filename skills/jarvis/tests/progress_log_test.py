@@ -1191,14 +1191,19 @@ class ProgressLog(ProgressLogCommands):
         read_back = (first, "none", "seen\n    Tracker next action: KEN-1 outcome=" + REQUEST + " ask=1")
         three = [state_set, (unread_id, "none", "seen"), (third, "set State wake=mail wait", "seen")]
         held = "Checkpoint: checked 2000-01-01; session control; log P-20000101T000000Z..P-20000101T000001Z\n"
-        moved = "Checkpoint: checked %s; session control; log P-20000101T000000Z..%s\n" % (STAMP, record)
+        kept = "Checkpoint: checked 2000-01-01; session control; log %s..%s\n" % (third, third)
+        moved = "Checkpoint: checked %s; session control; log %s..%s\n" % (STAMP, third, record)
         added = "Checkpoint: checked %s; log %s..%s\n" % (STAMP, first, record)
         hold = "- wake=mail: hold (record=%s)\n" % record
         through = "Checkpoint: checked 2000-01-01; session control; log %s..%s\n" % (first, unread_id)
         rows = (
-            ("set keeps first id", "- wake=mail: wait\n" + held, [state_set], "set", hold + moved),
-            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + held, [state_set], "next",
+            ("set keeps first id", "- wake=mail: wait\n" + kept, three, "set", hold + moved),
+            ("next action keeps first id", "- KEN-1: retry\n- wake=mail: wait\n" + kept, three, "next",
              "- wake=mail: wait\n" + moved),
+            ("set replaces stale first id in empty log", "- wake=mail: wait\n" + held, [], "set",
+             hold + "Checkpoint: checked %s; session control; log %s..%s\n" % (STAMP, record, record)),
+            ("set replaces stale first id in non-empty log", "- wake=mail: wait\n" + held, [state_set], "set",
+             hold + "Checkpoint: checked %s; session control; log %s..%s\n" % (STAMP, first, record)),
             ("set adds missing line", "- wake=mail: wait\n", [state_set], "set", hold + added),
             ("next action adds missing line", "- KEN-1: retry\n- wake=mail: wait\n", [state_set], "next",
              "- wake=mail: wait\n" + added),
@@ -1206,7 +1211,7 @@ class ProgressLog(ProgressLogCommands):
             ("none leaves line", "- wake=mail: wait\n" + held, [state_set], "none", "- wake=mail: wait\n" + held),
             ("none adds no line", "- wake=mail: wait\n", [state_set], "none", "- wake=mail: wait\n"),
             ("unread record stops range", "- wake=mail: wait\n" + held, [unread], "set",
-             hold + "Checkpoint: checked %s; session control; log P-20000101T000000Z..P-20000101T000001Z\n" % STAMP),
+             hold + "Checkpoint: checked %s; session control; log %s..P-20000101T000001Z\n" % (STAMP, first)),
             ("unread first record covers none", "- wake=mail: wait\n", [unread], "set",
              hold + "Checkpoint: checked %s; log none\n" % STAMP),
             ("unread mid-log record stops range", "- wake=mail: wait\n", three, "set",
