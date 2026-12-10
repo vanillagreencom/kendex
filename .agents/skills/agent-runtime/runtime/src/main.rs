@@ -508,9 +508,9 @@ enum ControllerOp {
         /// The canonical local id of a terminal on the selected Herdr core.
         #[arg(long, requires = "harness")]
         terminal: Option<String>,
-        /// Answer the harness identity the adoption would bind, through
-        /// its reads and refusals, writing no record and no label. Jarvis
-        /// Start reads it before it changes either session.
+        /// Report the harness identity adoption would bind without validating
+        /// the terminal's working folder. A Herdr adoption without `--cwd`
+        /// refuses if it cannot resolve a usable working folder.
         #[arg(long, requires = "adopt_target")]
         check: bool,
         #[command(flatten)]
