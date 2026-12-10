@@ -39,14 +39,6 @@ SLACK_INBOUND = "socket"
 # the event queued; retrying its channel:ts cannot append a second mailbox entry.
 SLACK_DELIVER_SECONDS = "20"
 
-# Slack Web API base URL.
-SLACK_API_URL = "https://slack.com/api"
-
-# Setup's channel-name prefix. Empty uses the local part of KENDEX_USER_EMAIL,
-# which also supplies the default owner address when SLACK_OWNERS is empty.
-KENDEX_USER_HANDLE = ""
-KENDEX_USER_EMAIL = ""
-
 # How often the relay reads each mailbox for questions, notices and reports
 # to post, in seconds. Owner messages do not wait for it: Slack sends each
 # one over Socket Mode as it is posted, or a hosted worker queues it.
