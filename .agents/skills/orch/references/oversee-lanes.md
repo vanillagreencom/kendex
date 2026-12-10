@@ -53,7 +53,9 @@ The close judges a park before it signals anything, and refuses one that fails a
 - the lane's head stands on the sandbox's `origin` and its common Git directory holds no stash. On `reason=unpushed`, tell the lane to push, then park again;
 - `tmp/park-status.json` under the lane's `mail_root` names that branch and head with an empty status and a time.
   - File reads cannot prove current cleanliness: the lane owns the status reading and its quiet wait after the notice.
-  - A hold park needs this pushed-head and clean-status proof too;
+  - A hold park needs this pushed-head and clean-status proof too.
+  - On `clean-status-unread` with `cause` starting with `missing`, or on `clean-status-invalid`, ask the lane to run [The lane's steps before a park](#the-lanes-steps-before-a-park). Park again after its notice.
+  - On `clean-status-unread` with a provider read failure, resolve the reported `cause` and retry.
 - for a queue park:
   - the pull request's head branch and commit match the lane;
   - GitHub holds the pull request in the merge queue, or has auto-merge armed with `mergeStateStatus=CLEAN`;
