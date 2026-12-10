@@ -109,9 +109,14 @@ impl Payload {
         let tool = either("tool_name", "toolName")?;
         let context_window = match field("context_window") {
             None => None,
-            Some(window) => Some(whole(window).ok_or_else(|| {
-                Invalid(format!("context_window {window} is not a whole number"))
-            })?),
+            Some(window) => {
+                let size = window.get("context_window_size").unwrap_or(window);
+                Some(whole(size).ok_or_else(|| {
+                    Invalid(format!(
+                        "context_window {window} must be a positive whole number or an object with a positive whole-number context_window_size"
+                    ))
+                })?)
+            }
         };
         let copilot_call = value.get("timestamp").is_some() || value.get("sessionId").is_some();
         let trigger = text_of("trigger")?;
@@ -419,3 +424,7 @@ fn prune_older(dir: &Path, now: SystemTime, causes: &mut Vec<String>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "payload_tests/tests.rs"]
+mod tests;
