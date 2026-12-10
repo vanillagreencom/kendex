@@ -1266,7 +1266,15 @@ fn continue_overseer(
         ));
     };
     if moving == Some("requested") {
-        transfer_settled(record, PROVIDER_MOVE_ROW, &pane_key, "", pass, out);
+        transfer_settled(
+            record,
+            PROVIDER_MOVE_ROW,
+            &pane_key,
+            "",
+            TransferSettlement::Recover,
+            pass,
+            out,
+        );
         resume(out);
         return;
     }
@@ -1531,11 +1539,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
         let wall: HerdrWall = serde_json::from_str(stored).ok()?;
         (wall.binding == *current).then_some(wall.kind)
     });
-    // A reserve uses the same case row but has no usage or auth wall binding.
-    let wall_prior = if wall_binding.is_some()
-        && wall_kind.is_none()
-        && wall_prior.is_some_and(|prior| !prior.starts_with("reserve:"))
-    {
+    let clear_bound_wall = |out: &mut Produced| {
         for row in [
             "overseer-walled",
             WALLED_AT_ROW,
@@ -1546,6 +1550,13 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
         ] {
             out.changes.push(clear(row, &key));
         }
+    };
+    // A reserve uses the same case row but has no usage or auth wall binding.
+    let wall_prior = if wall_binding.is_some()
+        && wall_kind.is_none()
+        && wall_prior.is_some_and(|prior| !prior.starts_with("reserve:"))
+    {
+        clear_bound_wall(out);
         None
     } else {
         wall_prior
@@ -1772,6 +1783,27 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
         };
     }
     let marks_now = marks_read.clone().and_then(Result::ok);
+    // Only the current observation can replace a wall kind. The fallback
+    // below can keep an earlier episode while its own account is unread.
+    let wall_prior = if let (Some(previous), Verdict::Walled { kind, .. }) = (wall_kind, &verdict)
+        && previous != *kind
+    {
+        if wall_prior == Some("requested") {
+            transfer_settled(
+                &record,
+                "overseer-walled",
+                &key,
+                "",
+                TransferSettlement::EndEpisode,
+                pass,
+                out,
+            );
+        }
+        clear_bound_wall(out);
+        None
+    } else {
+        wall_prior
+    };
     // A pending wall's episode ends through the walk or on one proof: its
     // own account read with room and its pane, judged with that room, idle
     // for the resume. A running turn holds the episode without ending it,
@@ -1843,7 +1875,15 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
             out.changes.push(clear("overseer-dead", &key));
             out.changes.push(clear(DEAD_ALERT_ROW, &key));
             if herdr.is_some() && wall_prior == Some("requested") {
-                transfer_settled(&record, "overseer-walled", &key, "", pass, out);
+                transfer_settled(
+                    &record,
+                    "overseer-walled",
+                    &key,
+                    "",
+                    TransferSettlement::EndEpisode,
+                    pass,
+                    out,
+                );
             }
             if resume {
                 resume_at_reset(&key, room.as_ref(), pass, out);
@@ -1932,7 +1972,15 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     match prior.as_str() {
         "reported" => return judged(verdict, Some(key)),
         "requested" => {
-            transfer_settled(&record, row, &key, prefix, pass, out);
+            transfer_settled(
+                &record,
+                row,
+                &key,
+                prefix,
+                TransferSettlement::Recover,
+                pass,
+                out,
+            );
             return judged(verdict, Some(key));
         }
         "announced" | PENDING => {
@@ -2423,6 +2471,12 @@ fn pass_next_due() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransferSettlement {
+    Recover,
+    EndEpisode,
+}
+
 /// The transfer a `requested` row asked for, read by its outcome: in
 /// flight, or confirmed, it holds, a confirmed transfer having moved the
 /// record; failed, it is said as `overseer-relaunch-failed` with the
@@ -2434,11 +2488,13 @@ fn pass_next_due() -> std::time::Instant {
 /// [`DEAD_ATTEMPTS`] times by its row. A recovery asked no more is
 /// `reported` and, for a dead or walled controller, the owner told once
 /// with the step as its cause, whatever pending notice the episode gave.
+/// An ending episode records the failed attempt and clears its request.
 fn transfer_settled(
     record: &Record,
     row: &str,
     key: &str,
     prefix: &str,
+    settlement: TransferSettlement,
     pass: &Pass,
     out: &mut Produced,
 ) {
@@ -2467,10 +2523,10 @@ fn transfer_settled(
     let step = observed("note")
         .or_else(|| observed("cause"))
         .unwrap_or_else(|| "failed".to_owned());
-    let retry = if row == "overseer-dead" {
-        attempt < DEAD_ATTEMPTS
-    } else {
-        left_unproved(intent, pass)
+    let retry = match settlement {
+        TransferSettlement::EndEpisode => false,
+        TransferSettlement::Recover if row == "overseer-dead" => attempt < DEAD_ATTEMPTS,
+        TransferSettlement::Recover => left_unproved(intent, pass),
     };
     context::note(
         if prefix.is_empty() {
@@ -2491,7 +2547,7 @@ fn transfer_settled(
     } else {
         out.changes.push(set(row, key, format!("{prefix}reported")));
         out.changes.push(clear(TRANSFER_ROW, key));
-        if prefix.is_empty() {
+        if prefix.is_empty() && settlement == TransferSettlement::Recover {
             no_successor(record, key, &format!("transfer failed: {step}"), pass, out);
         }
     }
@@ -3013,6 +3069,16 @@ fn walled_pending(
     pass: &Pass,
     out: &mut Produced,
 ) {
+    if matches!(record.host, RecordHost::Herdr(_))
+        && record.account.as_deref().is_none_or(str::is_empty)
+    {
+        let text = format!(
+            "overseer-walled-pending: the overseer in terminal {} needs a recorded account before the watch can move it. Add --account when you run agent-runtime controller adopt. See Pending walled case in the orch skill's references/overseer-session-events.md.\n",
+            record.predecessor_name()
+        );
+        notice(record, key, WALLED_STATE, &text, pass, out);
+        return;
+    }
     let account = record.account.as_deref().unwrap_or("unrecorded");
     let at_reset = match own {
         OwnRoom::Lifts(Some(at)) => format!(
@@ -3024,17 +3090,8 @@ fn walled_pending(
         }
         OwnRoom::Never => String::new(),
     };
-    let action = if matches!(record.host, RecordHost::Herdr(_))
-        && record.account.as_deref().is_none_or(str::is_empty)
-    {
-        "Record the account with agent-runtime controller adopt --account before the watch can move the overseer. See Pending walled case in the orch skill's references/overseer-session-events.md.".to_owned()
-    } else {
-        format!(
-            "The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md."
-        )
-    };
     let text = format!(
-        "overseer-walled-pending: the overseer in pane {} (window {}) is at a {} wall on account {account} and the watch found no successor for it: {found}. {action}\n",
+        "overseer-walled-pending: the overseer in pane {} (window {}) is at a {} wall on account {account} and the watch found no successor for it: {found}. The watch walks again on each pass and moves it to the first account with room{at_reset}; the remedy is under Pending walled case in the orch skill's references/overseer-session-events.md.\n",
         record.predecessor_name(),
         terminal_window(record),
         kind_word(kind)
