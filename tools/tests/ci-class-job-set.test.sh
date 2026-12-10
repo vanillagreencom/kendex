@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Tests for the CI ci class job set contract.
+# Inputs: crates/+([!/])/tests/*, skills/+([!/])/tests/*, hooks/tests/*, tools/tests/*,
+# skills/+([!/])/tests/*.md, skills/+([!/])/tests/*.markdown
+# Live checkout rows depend on the reads those tests introduce or remove.
 set -euo pipefail
 
 # A suite running from inside a git hook inherits GIT_DIR, GIT_COMMON_DIR,
@@ -14,6 +17,50 @@ TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$TEST_DIR/lib/ci-job-set-reads.sh"
 
 source "$TEST_DIR/lib/ci-job-set-case.sh"
+
+live_test_input_row() { # LABEL PATH DOCS_ONLY EXPECTED (kept|skipped)
+  local label="$1" path="$2" docs="$3" expected="$4" selected skips suite
+  # The parity call projects both events from this one real checkout read.
+  selected="$(SELECT_ARG=--event-parity SELECT_EVENT=merge_group selection micro "$docs" "$path")"
+  skips="$(field skipped_suites <<<"$selected")"
+  if ! jq -e 'type == "array" and length > 0' <<<"$skips" >/dev/null; then
+    bad "$label has a narrowed selection ($selected)"
+    return
+  fi
+  for suite in tools/tests/ci-class-job-set.test.sh tools/tests/ci-class-job-set-events.test.sh \
+    tools/tests/ci-class-job-set-queue.test.sh tools/tests/ci-skill-prose.test.sh; do
+    check "$label $expected $suite" "$expected" \
+      "$(jq -r --arg suite "$suite" 'if index($suite) == null then "kept" else "skipped" end' <<<"$skips")"
+  done
+  if [ "$expected" = kept ]; then
+    check "$label selects the tools shard" true \
+      "$(field shards <<<"$selected" | jq 'index("guards-tools") != null')"
+  fi
+}
+
+live_test_input_rows() { # LABEL or empty for all rows
+  local label path suffix docs expected
+  # Split the diff inputs so the reach scan does not count this table as a reader.
+  while IFS='|' read -r label path suffix docs expected; do
+    [ -z "$1" ] || [ "$1" = "$label" ] || continue
+    row_spawn live_test_input_row "$label" "$path.$suffix" "$docs" "$expected"
+  done <<'ROWS'
+publisher|crates/core/tests/quality/publisher|rs|false|kept
+jarvis-progress|skills/jarvis/tests/progress_log_test|py|false|kept
+hook-test|hooks/tests/block-argv-kill.test|sh|false|kept
+tools-test|tools/tests/ci-aggregate.test|sh|false|kept
+skill-test-markdown|skills/linear/tests/lib/fixtures/recorded/README|md|true|kept
+no-test-input|crates/core/src/author/import/tests/format|rs|false|skipped
+ROWS
+}
+if [ "${1-}" = --live-test-inputs ]; then
+  live_test_input_rows "${2-}"
+  [ "$ROW_NEXT" -gt 0 ] || { printf 'suite: unknown live test input row %s\n' "$2" >&2; exit 2; }
+  rows_join
+  [ "$FAIL" -eq 0 ]
+  exit
+fi
+if [ "$#" -eq 0 ]; then live_test_input_rows ''; fi
 
 skill_markdown_row() { # READER (folder|file)
   local reader="$1" world="$TMP/skill-markdown-$1" path=skills/demo/SKILL.md
@@ -220,7 +267,7 @@ standard|false|skills/orch/SKILL.md .agents/skills/orch/SKILL.md $LOCAL_TOML|$SH
 standard|false|.kendex-generated.json|$SHARD_CODE|*
 micro|false|skills/orch/scripts/resolve-base-branch|$SHARD_CODE|$ORCH_ALL +guards-scans +guards-tools +rest
 micro|false|skills/agent-runtime/runtime/src/lib.rs|$SHARD_CODE|$ORCH_ALL +rest
-micro|false|tools/tests/example.test.sh|$(lanes linux false true false)|+guards-scans -guards-tools -guards-tools-tail -guards-hooks -guards-hooks-tail $NO_SKILL
+micro|false|tools/tests/example.test.sh|$SHARD_CODE|+guards-scans +guards-tools -guards-tools-tail -guards-hooks -guards-hooks-tail $NO_SKILL
 micro|false|hooks/lane-mail-check|$SHARD_CODE|+guards-scans +guards-hooks +guards-hooks-tail +guards-tools-tail
 micro|false|skills/worktree/scripts/worktree|$SHARD_CODE|+worktree $ORCH_ALL +guards-tools
 micro|false|skills/jarvis/scripts/task|$SHARD_CODE|+jarvis -rest
