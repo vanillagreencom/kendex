@@ -1277,6 +1277,11 @@ mod herdr {
             return None;
         }
         bytes.truncate(length);
+        macos_exec_environment(&bytes)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn macos_exec_environment(bytes: &[u8]) -> Option<Vec<u8>> {
         let argc = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
         let words = bytes.get(4..)?;
         let path_end = words.iter().position(|b| *b == 0)?;
@@ -1606,6 +1611,25 @@ mod herdr {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn launchd_core_exec_environment_cannot_prove_its_config() {
+            let environment = b"HOME=/fixture\0XDG_CONFIG_HOME=/fixture/config\0";
+            for (argc, arguments, expected) in [
+                (2_i32, b"serve\0".as_slice(), Some(environment.to_vec())),
+                (
+                    3_i32,
+                    b"--hc-launchd\0/fixture/launch.sock\0".as_slice(),
+                    None,
+                ),
+            ] {
+                let mut bytes = argc.to_ne_bytes().to_vec();
+                bytes.extend_from_slice(b"/fixture/hc\0\0/fixture/hc\0");
+                bytes.extend_from_slice(arguments);
+                bytes.extend_from_slice(environment);
+                assert_eq!(macos_exec_environment(&bytes), expected);
+            }
+        }
 
         #[test]
         fn unavailable_send_only_proves_no_paste_for_the_known_pre_input_refusals() {
