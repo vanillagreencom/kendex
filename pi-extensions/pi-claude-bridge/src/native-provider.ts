@@ -122,11 +122,15 @@ export function buildNativeProvider(
 	});
 	const refreshModels = provider.refreshModels;
 	if (refreshModels) {
-		// Pi restores and publishes catalogs through createProvider. A failed
-		// probe must publish nothing and must not reach the picker's error map.
+		// Pi's store is keyed by provider ID. The registering session owns this
+		// catalog, so use Pi's generation check without reading or writing an overlay.
 		provider.refreshModels = async (context) => {
 			try {
-				await refreshModels(context);
+				await refreshModels({
+					...context,
+					stored: undefined,
+					publish: ({ update }) => context.publish({ update }),
+				});
 			} catch (error) {
 				if (error !== probeFailed) throw error;
 			}

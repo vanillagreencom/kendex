@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as piAi from "@earendil-works/pi-ai";
 import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { resolveGetModels } from "./pi-ai-compat.js";
@@ -22,10 +23,15 @@ export function buildModels(piAiModels: readonly BridgeModelMetadata[]) {
 const getModels = await resolveGetModels(piAi);
 export const MODELS = buildModels(getModels("anthropic"));
 
-export let currentBridgeModels: () => readonly BridgeModelMetadata[] = () => MODELS;
+// SDK callbacks and retry re-entry keep their provider catalog across lane changes.
+const requestCatalog = new AsyncLocalStorage<readonly BridgeModelMetadata[]>();
 
-export function setBridgeModelSource(source: () => readonly BridgeModelMetadata[]): void {
-	currentBridgeModels = source;
+export function withBridgeModels<T>(models: readonly BridgeModelMetadata[], run: () => T): T {
+	return requestCatalog.run(models, run);
+}
+
+export function currentBridgeModels(): readonly BridgeModelMetadata[] {
+	return requestCatalog.getStore() ?? MODELS;
 }
 
 export function modelDisplayName(modelId: string): string {
@@ -82,7 +88,7 @@ export function mergeBridgeModels(
 			const efforts = new Set(row.supportedEffortLevels);
 			const inherited = thinkingLevelMap as { off?: string | null } | undefined;
 			thinkingLevelMap = {
-				off: inherited?.off,
+				off: existing ? inherited?.off : null,
 				minimal: null,
 				low: efforts.has("low") ? "low" : null,
 				medium: efforts.has("medium") ? "medium" : null,
@@ -90,8 +96,14 @@ export function mergeBridgeModels(
 				xhigh: efforts.has("xhigh") ? "xhigh" : null,
 				max: efforts.has("max") ? "max" : null,
 			};
+		} else if (!existing && metadata.reasoning) {
+			const inherited = typeof thinkingLevelMap === "object" ? thinkingLevelMap : undefined;
+			thinkingLevelMap = { ...inherited, off: null };
 		}
-		catalog.set(id, { ...metadata, id, name: row.displayName, thinkingLevelMap });
+		catalog.set(id, {
+			...metadata, id, name: row.displayName, thinkingLevelMap,
+			reasoning: metadata.reasoning || Boolean(row.supportedEffortLevels?.length),
+		});
 	}
 	return buildModels([...catalog.values()]);
 }

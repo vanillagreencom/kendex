@@ -2,28 +2,59 @@
 // manager calls to read a profile's identity and usage figures under that
 // profile's credential scope. Extracted from index.ts (pure move).
 
-import { subscriberProfileEnv, type ClaudeAccountRoute, type ClaudeBridgeAccountHostV1 } from "./account-router.js";
+import { join } from "node:path";
+import { claudeDirForProfile, subscriberProfileEnv, type ClaudeAccountRoute, type ClaudeBridgeAccountHostV1 } from "./account-router.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable, spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
-import { loadConfig } from "./config.js";
+import { isolatedFromEnv, loadConfig } from "./config.js";
 import { CLAUDE_BRIDGE_TOOL_ISOLATION, connectorsEnabledFor, denyAllToolsHook, settingSourcesForQuery } from "./connectors.js";
 import { debug, makeCliDebugOptions } from "./debug.js";
 import { sdkQueryFactory } from "./sdk-query.js";
-import type { Query } from "@anthropic-ai/claude-agent-sdk";
+import { readSettingsFiles } from "./package-config.js";
+import type { Query, SettingSource } from "@anthropic-ai/claude-agent-sdk";
 
 // Finish inside Pi's model picker deadline even when the SDK never settles.
 const MODEL_PROBE_DEADLINE_MS = 3_000;
 
+// Claude Code's model configuration reference lists these picker inputs.
+// Loading a whole managed profile source would also apply its auth and endpoints.
+const MODEL_ENV_KEYS = [
+	"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL",
+	...["ANTHROPIC_CUSTOM_MODEL_OPTION", ...["FABLE", "OPUS", "SONNET", "HAIKU"].map((family) => `ANTHROPIC_DEFAULT_${family}_MODEL`)]
+		.flatMap((model) => ["", "_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].map((suffix) => model + suffix)),
+];
+
+function managedModelEnv(profile: ClaudeAccountRoute, cwd: string, sources: readonly SettingSource[]): NodeJS.ProcessEnv {
+	const env = subscriberProfileEnv(profile);
+	const paths = {
+		user: join(claudeDirForProfile(profile), "settings.json"),
+		project: join(cwd, ".claude", "settings.json"),
+		local: join(cwd, ".claude", "settings.local.json"),
+	};
+	for (const file of readSettingsFiles((["user", "project", "local"] as const)
+		.filter((source) => sources.includes(source)).map((source) => paths[source]))) {
+		if (file.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file.path}`);
+		const configured = file.settings.env;
+		if (!configured || typeof configured !== "object") continue;
+		const values = configured as Record<string, unknown>;
+		for (const key of MODEL_ENV_KEYS) {
+			if (typeof values[key] === "string") env[key] = values[key];
+		}
+	}
+	return env;
+}
+
 export async function probeClaudeModels(input: {
 	cwd: string;
 	projectTrusted: boolean;
-	env: NodeJS.ProcessEnv;
+	profile?: ClaudeAccountRoute;
 	signal: AbortSignal;
 }) {
 	input.signal.throwIfAborted();
 	const config = loadConfig(input.cwd);
 	const settings = config.provider ?? {};
-	const sources = settingSourcesForQuery(connectorsEnabledFor(config), settings.appendSystemPrompt !== false, settings.settingSources)
-		?? ["user", "project", "local"];
+	const sources = (settingSourcesForQuery(connectorsEnabledFor(config), settings.appendSystemPrompt !== false, settings.settingSources)
+		?? ["user", "project", "local"]).filter((source) => source === "user" || (input.projectTrusted && !isolatedFromEnv()));
+	const env = input.profile ? managedModelEnv(input.profile, input.cwd, sources) : process.env;
 	const executable = resolveClaudeExecutable(settings.pathToClaudeCodeExecutable);
 	if (executable) preflightClaudeExecutable(executable, input.cwd);
 	const controller = new AbortController();
@@ -42,9 +73,9 @@ export async function probeClaudeModels(input: {
 			options: {
 				cwd: input.cwd,
 				abortController: controller,
-				env: { ...input.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
+				env: { ...env, ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
 				persistSession: false,
-				settingSources: input.projectTrusted ? sources : sources.filter((source) => source === "user"),
+				settingSources: input.profile ? [] : sources,
 				// Flag settings apply before startup hooks and override user/project settings.env.
 				settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } },
 				strictMcpConfig: true,

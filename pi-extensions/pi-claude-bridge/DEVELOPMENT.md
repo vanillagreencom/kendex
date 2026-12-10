@@ -4,10 +4,10 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
 
 ## Invariants
 
-- On a network catalog refresh, each native provider uses its registration's workspace and live Pi Anthropic catalog. Session shutdown cancels that registration's in-flight probe. Pi keeps the previous catalog if discovery fails or reaches its three-second deadline. See `tests/unit-native-provider.mjs`.
+- Each native provider keeps its latest catalog in memory. A fresh registration starts from the bundled catalog. A network refresh uses the registration's workspace and live Pi Anthropic catalog. Session shutdown cancels its probe. Failed and offline refreshes keep the active catalog. See `tests/unit-native-provider.mjs`.
 - Claude Code chooses its safety fallback. Unknown model requests pass through with one notice per session. Pi restores saved selections before it calls the bridge. If a saved model is absent from Pi's list, Pi uses its initial model and shows a fallback message. The notice flag belongs to the query lane and is released with it. `tests/unit-models.mjs` checks fallback delegation. `tests/unit-account-rotation-stream.mjs` checks that the selected model reaches the SDK query options.
 - Request-owned state lives in a lane, never in a module-level binding.
-  - Pi calls one provider instance concurrently for parents, subagents and sibling conversations. Ordinary requests use the supplied Pi session ID as their lane key. The active query context, Pi stream, pushed-context stack, watchdog, billing identity and Claude session record resolve through that lane.
+  - Concurrent provider calls use the supplied Pi session ID as the lane key for ordinary requests. The active query context, Pi stream, pushed-context stack, watchdog, billing identity and Claude session record resolve through that lane. The calling provider supplies the model catalog for turns and retries.
   - For each request marked `cacheRetention: "none"`, `src/index.ts::streamClaudeAgentSdk` creates a separate lane and releases it on completion or startup failure. A marked request can carry the live Pi session ID without taking ownership of its lane.
   - A fresh request clears its lane's billing identity before credential validation, so a logged-out request cannot leave the previous email visible.
   - A billing probe also carries an attempt token, so an older probe cannot overwrite a newer result in the same lane.

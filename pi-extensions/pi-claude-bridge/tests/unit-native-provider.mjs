@@ -25,6 +25,8 @@ import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
 import { setExtensionApi } from "../src/bridge-state.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
+import { fakeSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { piContext } from "./lib/transcript.mjs";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
 // probes; production embedders and CI are linux, so pin the unconfigured-case
@@ -48,10 +50,10 @@ const MODELS = [
 // remove exactly one and nothing else.
 const supportedHost = () => ({ createProvider() {}, getCurrentTools() {}, getCurrentSystemPrompt() {} });
 
-function registeredSession(id, cwd) {
+function registeredSession(id, cwd, modelsStore) {
 	const handlers = new Map();
 	const notifications = [];
-	const models = piAi.createModels();
+	const models = piAi.createModels({ modelsStore });
 	activateBridge({
 		on: (event, handler) => handlers.set(event, [...(handlers.get(event) ?? []), handler]),
 		events: { on: () => () => {}, emit() {} },
@@ -63,7 +65,7 @@ function registeredSession(id, cwd) {
 		modelRegistry: models,
 		sessionManager: { getSessionId: () => id, getEntries: () => [], getCwd: () => cwd },
 		ui: { notify: (...args) => notifications.push(args) },
-		isProjectTrusted: () => false,
+		isProjectTrusted: () => true,
 	};
 	const emit = async (event, reason) => {
 		for (const handler of handlers.get(event)) await handler({ reason }, ctx);
@@ -89,6 +91,15 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 
 	const ambient = join(root, "ambient-login");
 	const managed = join(root, "managed-login");
+	mkdirSync(managed);
+	mkdirSync(join(parentCwd, ".claude"));
+	writeFileSync(join(managed, "settings.json"), JSON.stringify({
+		env: { ANTHROPIC_CUSTOM_MODEL_OPTION: "managed-model", ANTHROPIC_BASE_URL: "https://profile.invalid" },
+		apiKeyHelper: "inert-fixture",
+	}));
+	writeFileSync(join(parentCwd, ".claude", "settings.json"), JSON.stringify({
+		env: { ANTHROPIC_CUSTOM_MODEL_OPTION: "checkout-model" },
+	}));
 	const env = {
 		PI_CODING_AGENT_DIR: agent,
 		CLAUDE_BRIDGE_ISOLATED: "1",
@@ -96,6 +107,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 		CLAUDE_CODE_OAUTH_TOKEN: "ambient-token",
 		CLAUDE_CONFIG_DIR: ambient,
 		ANTHROPIC_BASE_URL: "https://ambient.invalid",
+		ANTHROPIC_CUSTOM_MODEL_OPTION: "ambient-model",
 		PATH: "",
 		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
 	};
@@ -114,7 +126,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 		writeFileSync(join(agent, "claude-bridge.json"), JSON.stringify({ provider }));
 		clearPackageConfigCache();
 	};
-	writeConfig({ pathToClaudeCodeExecutable: relative(process.cwd(), executable), settingSources: ["user"] });
+	writeConfig({ pathToClaudeCodeExecutable: relative(process.cwd(), executable), settingSources: ["user", "project", "local"] });
 
 	const route = { profileId: "managed", label: "Managed", configDir: managed };
 	const selections = [];
@@ -134,8 +146,16 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	};
 	t.after(() => { globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = previousRouter; });
 
-	const parent = registeredSession("parent", parentCwd);
-	const sibling = registeredSession("sibling", siblingCwd);
+	const staleModel = { ...MODELS[0], id: "stale-model", provider: "pi-claude", api: "claude-bridge" };
+	const stored = { checkedAt: Date.now(), models: [staleModel] };
+	let storedOverlay = stored;
+	const store = {
+		async read(id) { return id === "pi-claude" ? storedOverlay : undefined; },
+		async write(id, entry) { if (id === "pi-claude") storedOverlay = entry; },
+		async delete(id) { if (id === "pi-claude") storedOverlay = undefined; },
+	};
+	const parent = registeredSession("parent", parentCwd, store);
+	const sibling = registeredSession("sibling", siblingCwd, store);
 	t.after(async () => { await sibling.stop(); await parent.stop(); });
 	await parent.start();
 	assert.equal(parent.models.getProvider("pi-claude"), parent.provider);
@@ -148,10 +168,14 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	};
 	const siblingOnly = { ...liveFamily, id: "claude-fable-8-1" };
 	const newId = "claude-fable-7-2";
+	const newSonnet = "claude-sonnet-7-2";
+	const newHaiku = "claude-haiku-7-2";
 	const discoveredRows = [
 		{ value: "default", resolvedModel: newId, displayName: "Default" },
 		{ value: "fable", resolvedModel: newId, displayName: "New Fable", supportedEffortLevels: ["medium", "xhigh"] },
 		{ value: "claude-fable-7-3", displayName: "Other Fable" },
+		{ value: "sonnet", resolvedModel: newSonnet, displayName: "New Sonnet", supportedEffortLevels: ["low", "high"] },
+		{ value: "haiku", resolvedModel: newHaiku, displayName: "New Haiku", supportedEffortLevels: ["medium", "max"] },
 	];
 	let answer = Promise.withResolvers();
 	let started = Promise.withResolvers();
@@ -178,6 +202,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	}));
 	await parent.models.refresh({ allowNetwork: false });
 	assert.equal(probes, 0);
+	assert.equal(parent.models.getModel("pi-claude", staleModel.id), undefined);
 	setLiveCatalog(parent, [liveFamily, { ...bundledOverlap, contextWindow: 310_000 }]);
 	let pending = refresh(parent);
 	const options = await started.promise;
@@ -186,8 +211,10 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal(options.env.CLAUDE_CONFIG_DIR, managed);
 	assert.equal(options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
 	assert.equal(options.env.ANTHROPIC_BASE_URL, undefined);
+	assert.equal(options.env.ANTHROPIC_CUSTOM_MODEL_OPTION, "managed-model");
 	assert.deepEqual(selections, [["current", "default", "parent"]]);
-	assert.deepEqual(options.settingSources, ["user"]);
+	assert.deepEqual(options.settingSources, []);
+	assert.equal(options.settings.apiKeyHelper, undefined);
 	assert.equal(options.settings.disableAllHooks, true);
 	assert.equal(options.settings.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
 	assert.equal(options.strictMcpConfig, true);
@@ -205,7 +232,7 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 
 	const refreshed = parent.provider.getModels();
 	assert.deepEqual(new Set(refreshed.map(({ id }) => id)), new Set([
-		...BUNDLED_MODELS.map(({ id }) => id), liveFamily.id, newId, "claude-fable-7-3",
+		...BUNDLED_MODELS.map(({ id }) => id), liveFamily.id, newId, newSonnet, newHaiku, "claude-fable-7-3",
 	]));
 	assert.equal(refreshed.length, new Set(refreshed.map(({ id }) => id)).size);
 	assert.equal(parent.models.getModel("pi-claude", bundledOverlap.id).contextWindow, 310_000);
@@ -216,6 +243,8 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal(discovered.reasoning, true);
 	assert.deepEqual(discovered.input, ["text", "image"]);
 	assert.deepEqual(piAi.getSupportedThinkingLevels(discovered), ["medium", "xhigh"]);
+	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newSonnet)), ["low", "high"]);
+	assert.deepEqual(piAi.getSupportedThinkingLevels(parent.models.getModel("pi-claude", newHaiku)), ["medium", "max"]);
 	assert.deepEqual(parent.models.getModel("pi-claude", "claude-fable-7-3").thinkingLevelMap, liveFamily.thinkingLevelMap);
 	assert.equal(discovered.provider, "pi-claude");
 	assert.equal(discovered.api, "claude-bridge");
@@ -229,13 +258,16 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	assert.equal(siblingOptions.cwd, siblingCwd);
 	assert.equal(siblingOptions.pathToClaudeCodeExecutable, executable);
 	assert.equal(siblingOptions.env.CLAUDE_CONFIG_DIR, managed);
+	assert.equal(siblingOptions.env.ANTHROPIC_CUSTOM_MODEL_OPTION, "ambient-model");
 	assert.deepEqual(siblingOptions.settingSources, []);
 	assert.deepEqual(selections.slice(-2), [["current", "default", "sibling"], ["acquire", { modelId: "default" }]]);
 	answer.resolve([]);
 	assert.equal((await pending).errors.size, 0);
 	assert.equal(sibling.models.getModel("pi-claude", siblingOnly.id).contextWindow, 900_000);
 	assert.equal(sibling.models.getModel("pi-claude", liveFamily.id), undefined);
+	await parent.models.refresh({ allowNetwork: false });
 	assert.deepEqual(parent.provider.getModels(), refreshed);
+	assert.deepEqual(storedOverlay, stored);
 
 	routerAvailable = false;
 	const probesBeforeRefusal = probes;
@@ -285,13 +317,29 @@ it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe 
 	await closed.promise;
 	assert.deepEqual(parent.provider.getModels(), refreshed);
 	delete globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+	process.env.CLAUDE_BRIDGE_ISOLATED = "1";
+	writeConfig({ pathToClaudeCodeExecutable: relative(process.cwd(), executable), settingSources: ["user", "project", "local"] });
 	pending = refresh(parent);
 	const direct = await started.promise;
 	assert.equal(direct.env.CLAUDE_CONFIG_DIR, ambient);
 	assert.equal(direct.env.CLAUDE_CODE_OAUTH_TOKEN, env.CLAUDE_CODE_OAUTH_TOKEN);
 	assert.equal(direct.env.ANTHROPIC_BASE_URL, env.ANTHROPIC_BASE_URL);
+	assert.deepEqual(direct.settingSources, ["user"]);
 	answer.resolve(discoveredRows);
 	assert.equal((await pending).errors.size, 0);
+
+	let oneShotOptions;
+	__testSetSdkQueryFactory(({ options }) => {
+		oneShotOptions = options;
+		return fakeSdkQuery([{ type: "result", subtype: "success", result: "summary" }]);
+	});
+	const oneShot = parent.provider.streamSimple(discovered, piContext({
+		messages: [{ role: "user", content: "Summarize this", timestamp: 0 }],
+	}), { cwd: parentCwd, cacheRetention: "none", sessionId: "parent" });
+	const events = [];
+	for await (const event of oneShot) events.push(event);
+	assert.equal(events.at(-1)?.type, "done");
+	assert.equal(oneShotOptions.model, newId);
 	assert.deepEqual(parent.notifications, []);
 	assert.deepEqual(sibling.notifications, []);
 });
