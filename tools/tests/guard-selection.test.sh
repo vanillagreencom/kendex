@@ -397,7 +397,7 @@ for input in skills/github/scripts/lib/kendex-env.sh .agents/skills/github/scrip
 done
 fi
 
-# Keep the actual repository's dependency graph and workflow timing evidence.
+# Keep the repository's workflow timing evidence and isolate the tools roster.
 # The configured command below is a tiny failure/repair fixture: it proves
 # estimate consumption and admission, not the sampled suites' runtime.
 timing="$TMP/timing-checkout"
@@ -414,6 +414,15 @@ git -C "$timing" config maintenance.auto false
 timing_suite=harness-smoke.test
 timing_pair=orch-shard-partition.test
 timing_tests=tools/tests
+# A single-suite change needs a second roster entry to report a subset.
+# Live selector suites read tools/tests/* and would add untimed work here.
+for suite in "$timing/$timing_tests"/*.sh "$timing/$timing_tests"/*.test.mjs; do
+  [ -f "$suite" ] || continue
+  case "${suite##*/}" in
+    "$timing_suite.sh" | "$timing_pair.sh" | run-all.sh) ;;
+    *) rm -- "$suite" ;;
+  esac
+done
 timing_env=(env -i PATH="$TIMING_PATH" HOME="$TMP" LANG=C.UTF-8 LC_ALL=C TMPDIR="${TMPDIR:-$TMP}" AGENT_RUNTIME_CACHE="$TIMING_RUNTIME_CACHE" ORCH_STATE_DIR="$timing/tmp")
 timing_run() {
   RC=0
