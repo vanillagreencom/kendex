@@ -255,6 +255,7 @@ bind_origin_push() { # WT
   # for discovery so Git never applies a second rewrite to that destination.
   url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --push --all origin)" &&
     [[ -n "$url" && "$url" != *$'\n'* ]] &&
+    { [[ "${2:-}" != checkpoint ]] || checkpoint_url_is_public "$url"; } &&
     bind_push_endpoint "$wt" "$url"
 }
 
@@ -294,9 +295,76 @@ origin_push_refs() { # WT PATTERN...
 
 # Delete REF on origin under a lease on OID. The push wrapper selects the
 # push-purpose credential for the deletion. DELETE_OUTPUT holds Git's output.
-delete_origin_ref() { # WT REF OID
+delete_origin_ref() { # WT REF OID [BOUND]
+  if [[ "${4:-}" == bound ]]; then
+    # Pin pushInsteadOf as well: a push can choose a separate rewrite from
+    # the one Git used to read the ref.
+    DELETE_OUTPUT="$(origin_push_git "$1" -c "url.$ORIGIN_PUSH_URL.pushInsteadOf=$ORIGIN_PUSH_ENDPOINT" \
+      push --porcelain --no-follow-tags --recurse-submodules=no "--force-with-lease=$2:$3" \
+      -- "$ORIGIN_PUSH_ENDPOINT" ":$2" 2>&1)"
+    return
+  fi
   DELETE_OUTPUT="$(git_with_bounded_github_https_auth -C "$1" \
     push --no-follow-tags --recurse-submodules=no "--force-with-lease=$2:$3" origin ":$2" 2>&1)"
+}
+
+# Check before a URL reaches either alias's Git config argument.
+checkpoint_url_is_public() {
+  local LC_ALL=C
+  [[ "$1" =~ ^(https://|ssh://git@)[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+$ ||
+     "$1" =~ ^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+$ ]]
+}
+
+release_review_checkpoint() { # ITEM REPO REF TIP DESTINATION
+  local repo="$2" ref="$3" tip="$4" url="$5" wt="$CALLER_ROOT"
+  local lower="" fetch_url="" fetch_slug="" push_slug="" rows="" reason="" prefix=""
+  local LC_ALL=C
+  lower="$(tr '[:upper:]' '[:lower:]' <<<"$1")" || return 1
+  prefix="refs/heads/recovery/$lower-review-"
+  [[ "$ref" == "$prefix"?* && "${ref#"$prefix"}" =~ ^[A-Za-z0-9._-]+$ &&
+     "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+  if ! checkpoint_url_is_public "$url"; then
+    reason=destination-url-refused
+  elif ! declare -F kendex_github_run_bounded >/dev/null || ! read_committed_unexport ||
+       ! bind_origin_push "$wt" checkpoint 2>/dev/null ||
+       ! fetch_url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)"; then
+    printf '%s\n' 'checkpoint-unconfirmed origin-unbound'
+    return
+  elif [[ "$url" != "$ORIGIN_PUSH_URL" ]] || ! checkpoint_url_is_public "$fetch_url" ||
+       ! fetch_slug="$(git() { printf '%s\n' "$fetch_url"; }; kendex_github_origin_slug "$wt" 2>/dev/null)" ||
+       ! push_slug="$(git() { printf '%s\n' "$ORIGIN_PUSH_URL"; }; kendex_github_origin_slug "$wt" 2>/dev/null)" ||
+       ! fetch_slug="$(tr '[:upper:]' '[:lower:]' <<<"$fetch_slug")" ||
+       ! push_slug="$(tr '[:upper:]' '[:lower:]' <<<"$push_slug")" ||
+       [[ "$fetch_slug" != "$repo" || "$push_slug" != "$repo" ]]; then
+    printf '%s\n' 'checkpoint-unconfirmed origin-mismatch'
+    return
+  elif ! rows="$(origin_push_refs "$wt" "$ref" 2>/dev/null)"; then
+    printf '%s\n' 'checkpoint-unconfirmed ref-unread'
+    return
+  elif [[ -z "$rows" ]]; then
+    printf '%s\n' checkpoint-absent
+    return
+  elif [[ "$rows" != "$tip"$'\t'"$ref" ]]; then
+    if [[ "$rows" == 'ref: '* ]]; then
+      reason=symbolic-ref
+    else
+      reason=tip-changed
+    fi
+  elif LC_ALL=C delete_origin_ref "$wt" "$ref" "$tip" bound; then
+    # A lost or empty porcelain reply is not a confirmed deletion.
+    if [[ "$DELETE_OUTPUT" == *$'-\t:'"$ref"$'\t[deleted]'* ]]; then
+      printf '%s\n' checkpoint-deleted
+      return
+    fi
+    printf '%s\n' checkpoint-unconfirmed
+    return
+  elif push_ref_rejected "$DELETE_OUTPUT" "$ref"; then
+    reason=ref-rejected
+  else
+    printf '%s\n' checkpoint-unconfirmed
+    return
+  fi
+  printf 'checkpoint-kept %s\n' "$reason"
 }
 
 # Bound advisory transport so it can return the confirmed delivery receipt.
@@ -5646,6 +5714,13 @@ case "${1:-}" in
     validate_issue_id "$2" || exit 1
     trap release_scratch_remove EXIT
     release_item_branches "$2"
+    ;;
+
+  # Private transport used after orch verifies the merge and its recorded send.
+  _orch-checkpoint-transport)
+    [[ $# -eq 6 ]] || exit 1
+    validate_issue_id "$2" || exit 1
+    release_review_checkpoint "$2" "$3" "$4" "$5" "$6"
     ;;
 
   check)

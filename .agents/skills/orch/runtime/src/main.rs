@@ -3944,10 +3944,15 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                     .and_then(|id| id.split_once(':'))
                     .is_some_and(|(target, nonce)| target == item && !nonce.is_empty())
             });
-            let close =
-                orch_runtime::archive::CloseOutDelivery::new(env.now_secs, delivery, attempt);
+            let close = orch_runtime::archive::CloseOutDelivery::new(
+                env.now_secs,
+                delivery,
+                attempt,
+                settings.worktree_cli.clone(),
+            );
             if confine::confined() {
                 close.stamp_confined(
+                    &settings.roots.project,
                     &state::item_path(&settings.state_dir, &item),
                     &item,
                     locking,

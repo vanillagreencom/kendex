@@ -144,7 +144,7 @@ pub struct RoundCheckpoint {
 }
 
 impl RoundCheckpoint {
-    fn reference(&self, item: &str) -> String {
+    pub(crate) fn reference(&self, item: &str) -> String {
         format!(
             "refs/heads/recovery/{}-review-{}",
             item.to_ascii_lowercase(),
@@ -158,6 +158,188 @@ impl RoundCheckpoint {
             && self.reference(item) == send.reference
             && send.before.is_empty()
             && send.lease.as_deref() == Some("")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(crate) struct CheckpointSend {
+    pub reference: String,
+    pub head: String,
+    pub destination: String,
+    pub sent_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub(crate) enum CheckpointRelease {
+    Pending,
+    Deleted,
+    Absent,
+    Kept { cause: String },
+    Unconfirmed { cause: String },
+}
+
+impl CheckpointRelease {
+    pub(crate) fn unsettled(&self) -> bool {
+        matches!(self, Self::Pending | Self::Unconfirmed { .. })
+    }
+
+    pub(crate) fn unconfirmed(cause: impl Into<String>) -> Self {
+        Self::Unconfirmed {
+            cause: cause.into(),
+        }
+    }
+
+    pub(crate) fn kept(cause: impl Into<String>) -> Self {
+        Self::Kept {
+            cause: cause.into(),
+        }
+    }
+}
+
+fn checkpoint_attempts(doc: &Document) -> impl Iterator<Item = &Value> {
+    doc.get("push_attempt")
+        .into_iter()
+        .chain(
+            doc.get("push_attempt_history")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flat_map(|history| history.values()),
+        )
+        .filter(|attempt| attempt["mode"] == "checkpoint")
+}
+
+/// Scope destinations to the GitHub origin transport and keep URL credentials
+/// outside the receipt and the argument list of every child we start.
+fn credential_free_checkpoint_url(url: &str) -> bool {
+    let parts = if let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("ssh://git@"))
+    {
+        rest.split_once('/')
+    } else {
+        url.strip_prefix("git@")
+            .and_then(|rest| rest.split_once(':'))
+    };
+    parts.is_some_and(|(authority, path)| {
+        !authority.is_empty()
+            && !path.is_empty()
+            && authority
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-:".contains(&byte))
+            && path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
+    })
+}
+
+/// An unconfirmed push can have reached origin before its answer was lost.
+pub(crate) fn review_checkpoint_sends(
+    record: &Path,
+    doc: &Document,
+    item: &str,
+) -> impl Iterator<
+    Item = (
+        RoundCheckpoint,
+        std::result::Result<CheckpointSend, &'static str>,
+    ),
+> {
+    checkpoint_attempts(doc).filter_map(move |attempt| {
+        let round: RoundCheckpoint = serde_json::from_value(attempt["round"].clone()).ok()?;
+        if !valid_item(&round.id) || !publication_oid(&round.head) {
+            return None;
+        }
+        let send = match attempt["state"].as_str()? {
+            "confirmed" | "attempted" if attempt.get("send").is_some() => inline_send(attempt)
+                .and_then(|send| send.ok_or_else(|| unsettled("invalid-record"))),
+            "attempted" => match attempt_receipt(record, attempt) {
+                Ok(AttemptReceipt::Preparing { .. }) => return None,
+                Ok(AttemptReceipt::Sending(send)) => Ok(send),
+                Err(error) => Err(error),
+            },
+            "confirmed" => Err(unsettled("missing-receipt")),
+            _ => return None,
+        };
+        let result = send.map_err(|_| "send-unread").and_then(|send| {
+            if !round.matches(item, &send) {
+                return Err("send-identity-mismatch");
+            }
+            let [destination] = send.repositories.as_slice() else {
+                return Err("origin-unbound");
+            };
+            if !credential_free_checkpoint_url(destination) {
+                return Err("destination-url-refused");
+            }
+            Ok(CheckpointSend {
+                reference: send.reference,
+                head: send.head,
+                destination: destination.clone(),
+                sent_at: attempt["at"].as_u64().ok_or("send-time-unread")?,
+            })
+        });
+        Some((round, result))
+    })
+}
+
+impl CheckpointSend {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the close invokes the worktree package's bound transport after its journal stands"
+    )]
+    pub(crate) fn release(
+        &self,
+        project: &Path,
+        worktree_cli: &Path,
+        item: &str,
+        delivery: &state::BoxDelivery,
+    ) -> CheckpointRelease {
+        if !credential_free_checkpoint_url(&self.destination) {
+            return CheckpointRelease::kept("destination-url-refused");
+        }
+        let out = host::run_tagged_in(
+            "close",
+            "worktree",
+            worktree_cli,
+            "_orch-checkpoint-transport",
+            &[
+                "_orch-checkpoint-transport",
+                item,
+                &delivery.repo,
+                &self.reference,
+                &self.head,
+                &self.destination,
+            ],
+            Place {
+                cwd: Some(project),
+                env: settings::worktree_env(),
+            },
+            READ,
+        );
+        match out {
+            Ok(out) if out.status.success() => match host::stdout_text(&out).trim() {
+                "checkpoint-deleted" => CheckpointRelease::Deleted,
+                "checkpoint-unconfirmed" => CheckpointRelease::unconfirmed("delete-reply-unread"),
+                "checkpoint-absent" => CheckpointRelease::Absent,
+                "checkpoint-kept symbolic-ref" => CheckpointRelease::kept("symbolic-ref"),
+                "checkpoint-kept tip-changed" => CheckpointRelease::kept("tip-changed"),
+                "checkpoint-unconfirmed origin-mismatch" => {
+                    CheckpointRelease::unconfirmed("origin-mismatch")
+                }
+                "checkpoint-kept destination-url-refused" => {
+                    CheckpointRelease::kept("destination-url-refused")
+                }
+                "checkpoint-unconfirmed origin-unbound" => {
+                    CheckpointRelease::unconfirmed("origin-unbound")
+                }
+                "checkpoint-unconfirmed ref-unread" => CheckpointRelease::unconfirmed("ref-unread"),
+                "checkpoint-kept ref-rejected" => CheckpointRelease::kept("ref-rejected"),
+                _ => CheckpointRelease::unconfirmed("release-reply-unread"),
+            },
+            Ok(out) => CheckpointRelease::unconfirmed(format!("release-failed: {}", out.status)),
+            Err(error) => {
+                CheckpointRelease::unconfirmed(format!("release-failed: {}", error.key()))
+            }
+        }
     }
 }
 
@@ -1090,12 +1272,8 @@ pub(super) fn confirm_checkpoint(
     if round.head == base {
         return Ok(());
     }
-    let history = doc.get("push_attempt_history").and_then(Value::as_object);
-    let send = doc
-        .get("push_attempt")
-        .into_iter()
-        .chain(history.into_iter().flat_map(|history| history.values()))
-        .filter(|attempt| attempt["state"] == "confirmed" && attempt["mode"] == "checkpoint")
+    let send = checkpoint_attempts(doc)
+        .filter(|attempt| attempt["state"] == "confirmed")
         .filter_map(|attempt| {
             let recorded: RoundCheckpoint =
                 serde_json::from_value(attempt["round"].clone()).ok()?;
@@ -2548,11 +2726,20 @@ impl AttemptResult {
     }
 }
 
+fn inline_send(attempt: &Value) -> Result<Option<SendIdentity>> {
+    attempt
+        .get("send")
+        .map(|send| {
+            let send: SendIdentity =
+                serde_json::from_value(send.clone()).map_err(|_| unsettled("invalid-record"))?;
+            check_attempt_version(send.version, send.publisher)?;
+            Ok(send)
+        })
+        .transpose()
+}
+
 fn attempt_receipt(path: &Path, attempt: &Value) -> Result<AttemptReceipt> {
-    if let Some(send) = attempt.get("send") {
-        let send: SendIdentity =
-            serde_json::from_value(send.clone()).map_err(|_| unsettled("invalid-record"))?;
-        check_attempt_version(send.version, send.publisher)?;
+    if let Some(send) = inline_send(attempt)? {
         publisher_stopped(send.publisher)?;
         return Ok(AttemptReceipt::Sending(send));
     }

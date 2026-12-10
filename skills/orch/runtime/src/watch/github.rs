@@ -1225,8 +1225,12 @@ pub fn parse_close_out_delivery(value: &str) -> Result<state::BoxDelivery> {
     })
 }
 
-fn project_reader(project: &Path) -> Result<Gh<'static>> {
-    let credential = select_sign_in(project, &renewed_credential())?;
+fn project_reader(project: &Path, host: Option<&str>) -> Result<Gh<'static>> {
+    let host = host.map(|host| ("GH_HOST".to_owned(), OsString::from(host)));
+    let mut current = renewed_credential();
+    current.extend(host.iter().cloned());
+    let mut credential = select_sign_in(project, &current)?;
+    credential.extend(host);
     Ok(Gh::with_env(Path::new("gh"), credential)
         .tagged(TAG)
         .in_dir(project))
@@ -1241,7 +1245,7 @@ pub fn close_out_delivery(
     pulls: &[u64],
 ) -> Result<Value> {
     verify::validate_repo(repo)?;
-    let gh = project_reader(project)?;
+    let gh = project_reader(project, None)?;
     let mut found = Vec::new();
     for pr in pulls.iter().copied().collect::<BTreeSet<_>>() {
         let pull = pull_by_number(&gh, repo, pr)?;
@@ -1315,18 +1319,39 @@ pub(crate) fn recovered_merge_at(
     phase: Option<crate::ops::cycle::PhaseWindow>,
     delivery: &state::BoxDelivery,
 ) -> Result<Option<u64>> {
+    read_recovered_merge_at(project, lane, phase, delivery, false)
+}
+
+pub(crate) fn recovered_origin_merge_at(
+    project: &Path,
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+    delivery: &state::BoxDelivery,
+) -> Result<Option<u64>> {
+    read_recovered_merge_at(project, lane, phase, delivery, true)
+}
+
+fn read_recovered_merge_at(
+    project: &Path,
+    lane: &Lane,
+    phase: Option<crate::ops::cycle::PhaseWindow>,
+    delivery: &state::BoxDelivery,
+    require_origin: bool,
+) -> Result<Option<u64>> {
     let state::BoxDelivery { repo, pr } = delivery;
     verify::validate_repo(repo)?;
     let original = recovery_recorded(lane, phase);
     if !recovery_delivery_matches(lane, original.as_ref(), repo, *pr) {
         return Ok(None);
     }
-    let gh = project_reader(project)?;
+    let gh = project_reader(project, require_origin.then_some("github.com"))?;
     let pull = pull_by_number(&gh, repo, *pr)?;
     let (owner, _) = repo.split_once('/').expect("validated repo");
     if pull.number == *pr
         && pull.state == "closed"
         && (original.is_some() || lane_own(&pull, &lane.item, owner, None))
+        && (!require_origin
+            || matches!(&pull.head.repo, Nullable::Present(head) if head.full_name.eq_ignore_ascii_case(repo)))
     {
         Ok(merged_at(&pull, None))
     } else {

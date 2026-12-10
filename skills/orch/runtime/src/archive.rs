@@ -17,13 +17,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::Result;
 use agent_runtime::settings::value_refusal;
 
+use crate::ops::push::{self, CheckpointRelease, CheckpointSend};
 use crate::settings::ARCHIVE_ROOT_KEY;
 use crate::state;
+use crate::state::Record;
 use crate::watch::Paths;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,101 +450,483 @@ pub struct CloseOut {
 pub struct CloseOutDelivery {
     now: u64,
     stamp: state::CloseOutStamp,
+    worktree_cli: PathBuf,
+}
+
+struct ReleaseSite<'a> {
+    project: &'a Path,
+    path: &'a Path,
+    item: &'a str,
+    locking: Locking,
+}
+
+const CHECKPOINT_RELEASE: &str = "review_checkpoint_release";
+
+fn record_close_stamp(doc: &mut record::Document, stamp: &Value) {
+    for key in [
+        state::CLOSED_OUT_AT,
+        state::CLOSE_OUT_DELIVERY,
+        state::CLOSE_OUT_ATTEMPT,
+    ] {
+        record::set(doc, key, stamp[key].clone());
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CheckpointJournal {
+    delivery: state::BoxDelivery,
+    entries: Vec<CheckpointEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CheckpointEntry {
+    reference: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send: Option<CheckpointSend>,
+    #[serde(flatten)]
+    outcome: CheckpointRelease,
+}
+
+impl CheckpointJournal {
+    fn remember(&mut self, entry: CheckpointEntry) {
+        if let Some(prior) = self
+            .entries
+            .iter_mut()
+            .find(|row| row.reference == entry.reference && row.send == entry.send)
+        {
+            if prior.outcome != CheckpointRelease::Deleted
+                && (prior.outcome != CheckpointRelease::Absent
+                    || entry.outcome == CheckpointRelease::Deleted)
+            {
+                *prior = entry;
+            }
+        } else {
+            self.entries.push(entry);
+        }
+    }
+}
+
+fn checkpoint_journal(
+    path: &Path,
+    live: Option<&record::Document>,
+    retained: Option<&record::Document>,
+    expected: Option<&state::BoxDelivery>,
+) -> Result<Option<CheckpointJournal>> {
+    let mut journal: Option<CheckpointJournal> = None;
+    for doc in [retained, live].into_iter().flatten() {
+        let Some(previous) = record::field::<CheckpointJournal>(path, doc, CHECKPOINT_RELEASE)?
+            .filter(|prior| expected.is_none_or(|delivery| prior.delivery.same_pull(delivery)))
+        else {
+            continue;
+        };
+        if let Some(current) = journal
+            .as_mut()
+            .filter(|current| previous.delivery.same_pull(&current.delivery))
+        {
+            for entry in previous.entries {
+                current.remember(entry);
+            }
+            current.run = previous.run;
+        } else {
+            journal = Some(previous);
+        }
+    }
+    Ok(journal)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "checkpoint intent and results replace the record under its item lock"
+)]
+fn save_close_doc(path: &Path, doc: record::Document) -> Result<()> {
+    record::replace_atomically(path, &Value::Object(doc))?;
+    Ok(())
+}
+
+fn save_confined_stamp(path: &Path, mut doc: record::Document, stamp: &Value) -> Result<()> {
+    record_close_stamp(&mut doc, stamp);
+    if let Some(release) = stamp.get(CHECKPOINT_RELEASE) {
+        record::set(&mut doc, CHECKPOINT_RELEASE, release.clone());
+    } else {
+        record::delete(&mut doc, CHECKPOINT_RELEASE);
+    }
+    save_close_doc(path, doc)
+}
+
+fn store_checkpoint_journal(doc: &mut record::Document, journal: &CheckpointJournal) -> Result<()> {
+    record::set(doc, CHECKPOINT_RELEASE, serde_json::to_value(journal)?);
+    Ok(())
+}
+
+/// A checkout can close by hand without a fleet record. Its PR must still
+/// pass the GitHub reader's own-lane check for the item named by the close.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the checkpoint effect reads the fleet's bound PR before asking GitHub about the merge"
+)]
+fn checkpoint_merge(
+    project: &Path,
+    record: &Path,
+    item: &str,
+    delivery: &state::BoxDelivery,
+) -> Result<Option<u64>> {
+    let fleet = state::dir_of(record)
+        .map(record::fleet_path)
+        .map(|path| -> Result<_> {
+            state::load(&path)?
+                .map(|snapshot| state::FleetState::view(&path, &snapshot.doc))
+                .transpose()
+        })
+        .transpose()?
+        .flatten();
+    let lane = fleet
+        .as_ref()
+        .and_then(|fleet| fleet.lanes.iter().find(|lane| lane.item == item));
+    let standalone;
+    let lane = match lane {
+        Some(lane) => lane,
+        None => {
+            standalone = serde_json::from_value::<state::Lane>(serde_json::json!({
+                "item": item, "repo": delivery.repo, "status": "running"
+            }))?;
+            &standalone
+        }
+    };
+    let phase = fleet
+        .as_ref()
+        .and_then(|fleet| crate::ops::cycle::phase_window(lane, &fleet.fleet_log));
+    // The release transport binds only public GitHub origins.
+    crate::watch::github::recovered_origin_merge_at(project, lane, phase, delivery)
 }
 
 impl CloseOutDelivery {
-    pub fn new(now: u64, delivery: Option<state::BoxDelivery>, attempt: Option<String>) -> Self {
+    pub fn new(
+        now: u64,
+        delivery: Option<state::BoxDelivery>,
+        attempt: Option<String>,
+        worktree_cli: PathBuf,
+    ) -> Self {
         let mut stamp = state::CloseOutStamp::from(now);
         stamp.close_out_delivery = delivery;
         stamp.close_out_attempt = attempt;
-        Self { now, stamp }
+        Self {
+            now,
+            stamp,
+            worktree_cli,
+        }
     }
 
     fn missing_receipt(&self, item: &str) -> crate::Error {
         refused("close-out-receipt-missing", &[("item", item)])
     }
 
+    /// The named release owns the receipt flock across preparation and Git.
+    /// It takes the item lock only to prepare, settle and finish the close.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the receipt snapshot under the item lock decides whether this close-out needs to write"
+        reason = "the receipt flock excludes named replays without holding the item lock during Git"
     )]
-    fn needs_receipt_without_state(&self, receipt: &Path, item: &str) -> Result<bool> {
-        let Some(expected) = self.stamp.close_out_delivery.as_ref() else {
-            return Ok(false);
-        };
-        let prior = state::load(receipt)?
-            .map(|snapshot| serde_json::from_value::<state::CloseOutStamp>(snapshot.doc.into()))
-            .transpose()?;
-        if let Some(prior) = prior
-            && prior.close_out_attempt == self.stamp.close_out_attempt
-        {
-            if prior
-                .close_out_delivery
-                .is_some_and(|found| found.same_pull(expected))
-            {
-                return Ok(false);
-            }
-            return Err(self.missing_receipt(item));
-        }
-        if self.stamp.close_out_attempt.is_none() {
-            return Err(self.missing_receipt(item));
-        }
-        Ok(true)
+    fn complete_release<T, R>(
+        &self,
+        site: ReleaseSite<'_>,
+        delivery: &state::BoxDelivery,
+        prepare: impl FnOnce(&record::Document) -> Result<T>,
+        finish: impl FnOnce(T, &Path, record::Document, Value) -> Result<R>,
+    ) -> Result<R> {
+        record::locked(
+            &close_out_receipt(site.path),
+            Locking {
+                wait: site.locking.wait,
+                ..Locking::FLOCK
+            },
+            || self.release_held(site, delivery, prepare, finish),
+        )
     }
 
-    /// A confined lane can write its own completion under the item lock.
-    /// If its prior attempt removed the live file, write a verified receipt
-    /// at the same place an unconfined close would leave it.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the verified close-out writes only its existing state or receipt under the item lock"
+        reason = "the release reads the live state or its retained receipt under the item lock"
     )]
-    pub fn stamp_confined(&self, path: &Path, item: &str, locking: Locking) -> Result<()> {
-        records_locked(&[path.to_path_buf()], locking, |unlocked| {
-            if let Some((_, cause)) = unlocked.into_iter().next() {
-                return Err(cause);
-            }
-            let Some(snapshot) = state::load(path)? else {
-                let receipt = close_out_receipt(path);
-                if self.stamp.close_out_delivery.is_none() {
-                    return Err(self.missing_receipt(item));
-                }
-                if self.needs_receipt_without_state(&receipt, item)? {
-                    record::replace_atomically(&receipt, &serde_json::to_value(&self.stamp)?)?;
-                }
-                return Ok(());
-            };
-            let mut doc = snapshot.doc;
-            // Compare the bound pair first so replay keeps its timestamp.
-            if self.stamp.close_out_attempt.is_some()
-                && doc.get(state::CLOSE_OUT_ATTEMPT)
-                    == Some(&serde_json::to_value(&self.stamp.close_out_attempt)?)
-                && doc.get(state::CLOSE_OUT_DELIVERY)
-                    == Some(&serde_json::to_value(&self.stamp.close_out_delivery)?)
-                && doc
-                    .get(state::CLOSED_OUT_AT)
-                    .and_then(Value::as_str)
-                    .is_some()
+    fn release_held<T, R>(
+        &self,
+        site: ReleaseSite<'_>,
+        delivery: &state::BoxDelivery,
+        prepare: impl FnOnce(&record::Document) -> Result<T>,
+        finish: impl FnOnce(T, &Path, record::Document, Value) -> Result<R>,
+    ) -> Result<R> {
+        let ReleaseSite {
+            project,
+            path,
+            item,
+            locking,
+        } = site;
+        let receipt = close_out_receipt(path);
+        let run = agent_runtime::journal::Env::system()?.round_id();
+        let plan = record::locked(path, locking, || -> Result<_> {
+            let live = state::load(path)?.map(|snapshot| snapshot.doc);
+            let retained = state::load(&receipt)?.map(|snapshot| snapshot.doc);
+            let journal =
+                checkpoint_journal(path, live.as_ref(), retained.as_ref(), Some(delivery))?;
+            let target = if live.is_some() { path } else { &receipt };
+            let mut doc = live.or(retained).unwrap_or_default();
+            let previous = read_close_stamp(target, &doc)?;
+            let previous_named = previous
+                .as_ref()
+                .filter(|stamp| stamp.close_out_delivery.is_some());
+            let attempt = &self.stamp.close_out_attempt;
+            let same_stamp = previous_named.filter(|prior| {
+                prior
+                    .close_out_delivery
+                    .as_ref()
+                    .is_some_and(|found| found.same_pull(delivery))
+                    && (&prior.close_out_attempt == attempt
+                        || (target == receipt && attempt.is_none()))
+            });
+            if target == receipt
+                && same_stamp.is_none()
+                && (previous_named.is_some_and(|prior| &prior.close_out_attempt == attempt)
+                    || (attempt.is_none() && (previous_named.is_some() || journal.is_none())))
             {
-                return Ok(());
+                return Err(self.missing_receipt(item));
             }
-            let stamp = serde_json::to_value(&self.stamp)?;
-            for key in [
-                state::CLOSED_OUT_AT,
-                state::CLOSE_OUT_DELIVERY,
-                state::CLOSE_OUT_ATTEMPT,
-            ] {
-                record::set(&mut doc, key, stamp[key].clone());
+            let prepared = prepare(&doc)?;
+            let stamp = serde_json::to_value(same_stamp.unwrap_or(&self.stamp))?;
+            let mut journal = journal.unwrap_or_else(|| CheckpointJournal {
+                delivery: delivery.clone(),
+                entries: Vec::new(),
+                run: None,
+            });
+            if target == path {
+                for (round, send) in push::review_checkpoint_sends(path, &doc, item) {
+                    let reference = round.reference(item);
+                    let (send, outcome) = match send {
+                        Ok(send) => (Some(send), CheckpointRelease::Pending),
+                        Err(cause) => (None, CheckpointRelease::kept(cause)),
+                    };
+                    if !journal
+                        .entries
+                        .iter()
+                        .any(|entry| entry.reference == reference && entry.send == send)
+                    {
+                        journal.entries.push(CheckpointEntry {
+                            reference,
+                            send,
+                            outcome,
+                        });
+                    }
+                }
             }
-            record::replace_atomically(path, &Value::Object(doc))?;
+            let candidates: Vec<_> = journal
+                .entries
+                .iter_mut()
+                .filter_map(|entry| {
+                    let send = entry.send.as_ref()?;
+                    if same_stamp.is_some() && !entry.outcome.unsettled() {
+                        return None;
+                    }
+                    match entry.outcome {
+                        CheckpointRelease::Deleted | CheckpointRelease::Absent => None,
+                        CheckpointRelease::Pending
+                        | CheckpointRelease::Unconfirmed { .. }
+                        | CheckpointRelease::Kept { .. } => {
+                            entry.outcome = CheckpointRelease::Pending;
+                            Some(send.clone())
+                        }
+                    }
+                })
+                .collect();
+            // Pending work must not publish a new completion or erase an existing one.
+            journal.run = Some(run.clone());
+            store_checkpoint_journal(&mut doc, &journal)?;
+            save_close_doc(target, doc)?;
+            Ok((prepared, target, stamp, candidates))
+        })?;
+        let (prepared, target, mut stamp, candidates) = plan;
+        let merge = if candidates.is_empty() {
+            Ok(None)
+        } else {
+            checkpoint_merge(project, path, item, delivery)
+        };
+        let current = || -> Result<_> {
+            let superseded = || refused("checkpoint-release-superseded", &[("item", item)]);
+            if target != path && state::load(path)?.is_some() {
+                return Err(superseded());
+            }
+            let doc = state::load(target)?.ok_or_else(superseded)?.doc;
+            let journal = record::field::<CheckpointJournal>(target, &doc, CHECKPOINT_RELEASE)?
+                .filter(|journal| {
+                    journal.run.as_ref() == Some(&run) && journal.delivery.same_pull(delivery)
+                })
+                .ok_or_else(superseded)?;
+            Ok((doc, journal))
+        };
+        for send in candidates {
+            // Plain close or a newer replay can supersede the intent while the merge read runs.
+            record::locked(path, locking, || current().map(|_| ()))?;
+            let outcome = match &merge {
+                Ok(Some(at)) if send.sent_at <= *at => {
+                    send.release(project, &self.worktree_cli, item, delivery)
+                }
+                Ok(Some(_)) => CheckpointRelease::kept("send-after-merge"),
+                Ok(None) => CheckpointRelease::kept("merge-unproven"),
+                Err(error) => {
+                    CheckpointRelease::unconfirmed(format!("merge-unread: {}", error.key()))
+                }
+            };
+            record::locked(path, locking, || -> Result<()> {
+                let superseded = || refused("checkpoint-release-superseded", &[("item", item)]);
+                let (mut doc, mut journal) = match current() {
+                    Ok(current) => current,
+                    Err(error) => {
+                        if outcome == CheckpointRelease::Deleted {
+                            preserve_confirmed_delete(path, &receipt, delivery, &send)?;
+                        }
+                        return Err(error);
+                    }
+                };
+                let entry = journal
+                    .entries
+                    .iter_mut()
+                    .find(|entry| {
+                        entry.reference == send.reference
+                            && entry.send.as_ref() == Some(&send)
+                            && entry.outcome == CheckpointRelease::Pending
+                    })
+                    .ok_or_else(superseded)?;
+                entry.outcome = outcome;
+                store_checkpoint_journal(&mut doc, &journal)?;
+                save_close_doc(target, doc)
+            })?;
+        }
+        record::locked(path, locking, || {
+            let (doc, mut journal) = current()?;
+            journal.run = None;
+            if !journal.entries.is_empty() {
+                stamp[CHECKPOINT_RELEASE] = serde_json::to_value(journal)?;
+            }
+            finish(prepared, target, doc, stamp)
+        })
+    }
+
+    /// A confined lane can publish completion in its live record or receipt.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the confined close writes the standing item record under its lock"
+    )]
+    pub fn stamp_confined(
+        &self,
+        project: &Path,
+        path: &Path,
+        item: &str,
+        locking: Locking,
+    ) -> Result<()> {
+        if let Some(delivery) = &self.stamp.close_out_delivery {
+            return self.complete_release(
+                ReleaseSite {
+                    project,
+                    path,
+                    item,
+                    locking,
+                },
+                delivery,
+                |_| Ok(()),
+                |(), target, doc, stamp| save_confined_stamp(target, doc, &stamp),
+            );
+        }
+        record::locked(path, locking, || -> Result<()> {
+            let doc = state::load(path)?
+                .ok_or_else(|| self.missing_receipt(item))?
+                .doc;
+            if let Some(receipt) = self.archive_receipt(path, Some(&doc), None)? {
+                save_confined_stamp(path, doc, &receipt)?;
+            }
             Ok(())
         })
     }
+
+    fn archive_receipt(
+        &self,
+        path: &Path,
+        live: Option<&record::Document>,
+        retained: Option<&record::Document>,
+    ) -> Result<Option<Value>> {
+        let existing = live
+            .or(retained)
+            .map(|doc| read_close_stamp(path, doc))
+            .transpose()?
+            .flatten();
+        let mut journal = checkpoint_journal(path, live, retained, None)?;
+        if live.is_none()
+            && journal.as_ref().is_none_or(|journal| {
+                journal.run.is_none()
+                    && !journal
+                        .entries
+                        .iter()
+                        .any(|entry| entry.outcome == CheckpointRelease::Pending)
+            })
+        {
+            return Ok(None);
+        }
+        let mut stamp = serde_json::to_value(existing.as_ref().unwrap_or(&self.stamp))?;
+        if let Some(journal) = &mut journal {
+            journal.run = None;
+            for entry in &mut journal.entries {
+                if entry.outcome == CheckpointRelease::Pending {
+                    entry.outcome = CheckpointRelease::unconfirmed("release-interrupted");
+                }
+            }
+            stamp[CHECKPOINT_RELEASE] = serde_json::to_value(journal)?;
+        }
+        Ok(Some(stamp))
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "archive can move an in-flight release's matching send to the retained receipt"
+)]
+fn preserve_confirmed_delete(
+    path: &Path,
+    receipt: &Path,
+    delivery: &state::BoxDelivery,
+    send: &CheckpointSend,
+) -> Result<()> {
+    for target in [path, receipt] {
+        let Some(snapshot) = state::load(target)? else {
+            continue;
+        };
+        let mut doc = snapshot.doc;
+        if let Some(mut journal) =
+            record::field::<CheckpointJournal>(target, &doc, CHECKPOINT_RELEASE)?
+                .filter(|journal| journal.delivery.same_pull(delivery))
+            && let Some(entry) = journal.entries.iter_mut().find(|entry| {
+                entry.reference == send.reference && entry.send.as_ref() == Some(send)
+            })
+        {
+            entry.outcome = CheckpointRelease::Deleted;
+            store_checkpoint_journal(&mut doc, &journal)?;
+            return save_close_doc(target, doc);
+        }
+    }
+    Ok(())
+}
+
+fn read_close_stamp(path: &Path, doc: &record::Document) -> Result<Option<state::CloseOutStamp>> {
+    let Some(closed_out_at) = record::field(path, doc, state::CLOSED_OUT_AT)? else {
+        return Ok(None);
+    };
+    Ok(Some(state::CloseOutStamp {
+        closed_out_at,
+        close_out_delivery: record::field(path, doc, state::CLOSE_OUT_DELIVERY)?,
+        close_out_attempt: record::field(path, doc, state::CLOSE_OUT_ATTEMPT)?,
+    }))
 }
 
 impl From<u64> for CloseOutDelivery {
     fn from(now: u64) -> Self {
-        Self::new(now, None, None)
+        Self::new(now, None, None, PathBuf::new())
     }
 }
 
@@ -583,6 +968,42 @@ pub fn close_out(
         .as_ref()
         .map_or(state_dir, |paths| paths.dir.as_path());
     let record = state::item_path(state_dir, item);
+    if let Some(delivery) = &close.stamp.close_out_delivery {
+        if paths.is_none() {
+            return Err(close.missing_receipt(item));
+        }
+        return close.complete_release(
+            ReleaseSite {
+                project,
+                path: &record,
+                item,
+                locking,
+            },
+            delivery,
+            |doc| {
+                let prepared = prepare_close_out(
+                    root,
+                    project,
+                    state_dir,
+                    paths.as_ref(),
+                    item,
+                    extra,
+                    close.now,
+                )?;
+                let archived_state = prepared
+                    .archive
+                    .is_some()
+                    .then(|| state_before_release(doc.clone()));
+                Ok((prepared, archived_state))
+            },
+            |(prepared, archived_state), _, doc, stamp| {
+                if archived_state.is_some_and(|archived| archived != state_before_release(doc)) {
+                    return Err(refused("close-out-record-changed", &[("item", item)]));
+                }
+                prepared.finish(Some(stamp))
+            },
+        );
+    }
     let held = paths
         .as_ref()
         .map(|_| record)
@@ -746,25 +1167,34 @@ fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the receipt is written under the held item lock by the operation removing its state"
-)]
-fn close_out_held(
+fn state_before_release(mut doc: record::Document) -> record::Document {
+    record::delete(&mut doc, CHECKPOINT_RELEASE);
+    doc
+}
+
+struct PreparedCloseOut {
+    record: PathBuf,
+    targets: Vec<PathBuf>,
+    archive: Option<PathBuf>,
+}
+
+fn prepare_close_out(
     root: &ArchiveRoot,
     project: &Path,
     state_dir: &Path,
     paths: Option<&Paths>,
     item: &str,
     extra: &[PathBuf],
-    close: &CloseOutDelivery,
-) -> Result<CloseOut> {
+    now: u64,
+) -> Result<PreparedCloseOut> {
     let mut evidence = Vec::new();
     let mut targets = Vec::new();
     let record = state::item_path(state_dir, item);
     let receipt = close_out_receipt(&record);
     if let Some(paths) = paths {
-        for path in without_record_locks(lane_paths(paths, item)?, std::slice::from_ref(&record)) {
+        for path in
+            without_record_locks(lane_paths(paths, item)?, &[record.clone(), receipt.clone()])
+        {
             if path == receipt {
                 continue;
             }
@@ -775,11 +1205,6 @@ fn close_out_held(
         if std::fs::symlink_metadata(&mailbox).is_ok() {
             evidence.push(mailbox);
         }
-    }
-    let live = targets.contains(&record);
-    let write_receipt = live || close.needs_receipt_without_state(&receipt, item)?;
-    if write_receipt && paths.is_none() {
-        return Err(close.missing_receipt(item));
     }
     let mut standing = 0;
     for path in extra {
@@ -802,40 +1227,637 @@ fn close_out_held(
             root,
             project,
             state_dir,
-            &format!("close-{item}-{}", close.now),
+            &format!("close-{item}-{now}"),
             Some(&serde_json::json!({ "members": members })),
             &evidence,
         )?
     };
-    let state = targets.iter().position(|path| *path == record);
-    if let Some(index) = state {
-        targets.remove(index);
-    }
-    let removed = remove(&targets).and_then(|()| {
-        if write_receipt {
-            record::replace_atomically(&receipt, &serde_json::to_value(&close.stamp)?)?;
-        }
-        if state.is_some() {
-            // Keep the unlink last so a crash leaves either the state or its receipt.
-            remove(std::slice::from_ref(&record))?;
-            targets.push(record);
-        }
-        Ok(())
-    });
-    if let Err(e) = removed {
-        let kept = archive
-            .as_ref()
-            .map_or_else(|| "none".to_owned(), |a| a.display().to_string());
-        return Err(refused(
-            "remove-failed",
-            &[("kept", &kept), ("cause", &e.to_string())],
-        ));
-    }
-    targets.sort();
-    Ok(CloseOut {
+    Ok(PreparedCloseOut {
+        record,
+        targets,
         archive,
-        removed: targets,
     })
+}
+
+impl PreparedCloseOut {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the receipt is published under the item lock after local close effects"
+    )]
+    fn finish(self, stamp: Option<Value>) -> Result<CloseOut> {
+        let Self {
+            record,
+            mut targets,
+            archive,
+        } = self;
+        let state = targets.iter().position(|path| *path == record);
+        if let Some(index) = state {
+            targets.remove(index);
+        }
+        let removed = remove(&targets).and_then(|()| {
+            if let Some(stamp) = stamp {
+                record::replace_atomically(&close_out_receipt(&record), &stamp)?;
+            }
+            if state.is_some() {
+                // Keep the unlink last so a crash leaves either the state or its receipt.
+                remove(std::slice::from_ref(&record))?;
+                targets.push(record);
+            }
+            Ok(())
+        });
+        if let Err(e) = removed {
+            let kept = archive
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |a| a.display().to_string());
+            return Err(refused(
+                "remove-failed",
+                &[("kept", &kept), ("cause", &e.to_string())],
+            ));
+        }
+        targets.sort();
+        Ok(CloseOut {
+            archive,
+            removed: targets,
+        })
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "plain close reads the item and retained receipt under the lock for archive"
+)]
+fn close_out_held(
+    root: &ArchiveRoot,
+    project: &Path,
+    state_dir: &Path,
+    paths: Option<&Paths>,
+    item: &str,
+    extra: &[PathBuf],
+    close: &CloseOutDelivery,
+) -> Result<CloseOut> {
+    let record = state::item_path(state_dir, item);
+    let stamp = if paths.is_some() {
+        // A plain archive can keep the bytes of an unreadable record.
+        let live = state::load(&record).ok().flatten();
+        let prior = state::load(&close_out_receipt(&record))?;
+        let live = live.as_ref().map(|snapshot| &snapshot.doc);
+        let prior = prior.as_ref().map(|snapshot| &snapshot.doc);
+        let stamp = close.archive_receipt(&record, live, prior)?;
+        if live.is_none() && stamp.is_none() && stands(&record)? {
+            Some(serde_json::to_value(&close.stamp)?)
+        } else {
+            stamp
+        }
+    } else {
+        None
+    };
+    prepare_close_out(root, project, state_dir, paths, item, extra, close.now)?.finish(stamp)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the fixture writes disposable state and drives native Git transport"
+)]
+mod checkpoint_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+
+    use agent_runtime::record::{Locking, Wait};
+    use serde_json::{Value, json};
+
+    use super::{ArchiveRoot, CHECKPOINT_RELEASE, CloseOutDelivery, close_out, close_out_receipt};
+    use crate::state;
+
+    #[test]
+    fn checkpoint_close_and_recovery() {
+        const ROW: &str = "archive::checkpoint_tests::checkpoint_close_and_recovery";
+        const ITEM: &str = "KEN-1";
+        const ORIGIN: &str = "https://github.com/example/project.git";
+        const FIRST: &str = "refs/heads/recovery/ken-1-review-1-2";
+        const SECOND: &str = "refs/heads/recovery/ken-1-review-3-4";
+        const MOVED: &str = "refs/heads/recovery/ken-1-review-5-6";
+        const UNREAD: &str = "refs/heads/recovery/ken-1-review-7-8";
+        const LOST: &str = "refs/heads/recovery/ken-1-review-9-10";
+        const INTERRUPTED: &str = "refs/heads/recovery/ken-1-review-11-12";
+        const SSH_ORIGIN: &str = "git@github.com:Example/Project.git";
+        if std::env::var_os("CHECKPOINT_ARCHIVE_DURING_PUSH").is_some() {
+            let root = PathBuf::from(std::env::var_os("CHECKPOINT_FIXTURE").unwrap());
+            close_out(
+                &ArchiveRoot::Unplaced,
+                &root.join("project"),
+                &root.join("state"),
+                ITEM,
+                &[],
+                Locking {
+                    wait: Wait {
+                        limit: std::time::Duration::ZERO,
+                        ..Wait::DEFAULT
+                    },
+                    mkdir_mutex: true,
+                },
+                1_790_000_001,
+            )
+            .unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        if std::env::var_os("CHECKPOINT_CLOSE_FIXTURE").is_none() {
+            let tools = root.join("tools");
+            std::fs::create_dir(&tools).unwrap();
+            let native_path = std::env::var_os("PATH").unwrap();
+            let path = std::env::join_paths(
+                std::iter::once(tools.clone()).chain(std::env::split_paths(&native_path)),
+            )
+            .unwrap();
+            executable(
+                &tools.join("git"),
+                r#"#!/bin/bash
+    case "$*" in *fixture-password*) touch "$CHECKPOINT_FIXTURE/leaked"; exit 91 ;; esac
+    args=("$@")
+    native_git() { PATH="$CHECKPOINT_NATIVE_PATH" git "$@"; }
+    case "$*" in
+      *"push --porcelain"*)
+        if [[ "$*" == *https://github.com/example/project.git* ]]; then
+          [[ "$*" == *'!ORCH_GH_READ_TOKEN_FILE="$ORCH_GH_PUSH_TOKEN_FILE" gh auth git-credential'* ]] &&
+            [[ "$ORCH_GH_PUSH_TOKEN_FILE" == "$CHECKPOINT_FIXTURE/push-credential" ]] || exit 92
+        fi
+        ref=${args[${#args[@]}-1]#:}
+        record="$CHECKPOINT_FIXTURE/state/items/KEN-1/workflow-state-KEN-1.json"
+        [[ -f "$record" ]] || record="$CHECKPOINT_FIXTURE/state/items/KEN-1/close-out.json"
+        jq -e --arg ref "$ref" '
+          (.close_out_delivery | not) and (.review_checkpoint_release.delivery.pr == 7) and
+          (.review_checkpoint_release.entries | any(.reference == $ref and .status == "pending"))
+        ' "$record" >/dev/null || exit 93
+        if [[ -f "$CHECKPOINT_FIXTURE/archive-before-push" ]]; then
+          archives=("$CHECKPOINT_FIXTURE/archives/project/oversee/"*.tgz)
+          [[ ${#archives[@]} -eq 1 ]] && tar -tzf "${archives[0]}" >/dev/null || exit 93
+        fi
+        if [[ "$ref" == refs/heads/recovery/ken-1-review-5-6 && -f "$CHECKPOINT_FIXTURE/advance" ]]; then
+          tip="$(cat "$CHECKPOINT_FIXTURE/advance")" || exit 94
+          native_git -C "$CHECKPOINT_FIXTURE/origin.git" update-ref "$ref" "$tip" || exit 94
+          rm -- "${CHECKPOINT_FIXTURE:?}/advance" || exit 94
+        fi
+        if [[ "$ref" == refs/heads/recovery/ken-1-review-11-12 && -f "$CHECKPOINT_FIXTURE/abandon" ]]; then
+          CHECKPOINT_ARCHIVE_DURING_PUSH=1 "$CHECKPOINT_TEST_BINARY" --exact "$CHECKPOINT_TEST_ROW" >"$CHECKPOINT_FIXTURE/archiver.log" 2>&1 || exit 95
+          touch "$CHECKPOINT_FIXTURE/archived-during-push"
+          [[ -f "$CHECKPOINT_FIXTURE/return-reply" ]] || kill -TERM "$$"
+        fi
+        ;;
+    esac
+    case "$*" in
+      *"ls-remote --refs"*|*"push --porcelain"*)
+        if [[ "$*" == *"ls-remote --refs"* && "$*" == *refs/heads/recovery/ken-1-review-9-10 ]]; then
+          if [[ -f "$CHECKPOINT_FIXTURE/retained-stamp" ]]; then
+            stamp="$(cat "$CHECKPOINT_FIXTURE/retained-stamp")" || exit 98
+            jq -e --arg stamp "$stamp" '.close_out_delivery.pr == 7 and .closed_out_at == $stamp' \
+              "$CHECKPOINT_FIXTURE/state/items/KEN-1/close-out.json" >/dev/null || exit 98
+          fi
+          [[ ! -f "$CHECKPOINT_FIXTURE/ref-unread" ]] || exit 98
+        fi
+        for ((i = 0; i < ${#args[@]}; i++)); do
+          case "${args[i]}" in
+            url.https://github.com/example/project.git.*InsteadOf=*|url.https://github.com/example/project.git.insteadOf=*)
+              args[i]="url.$CHECKPOINT_FIXTURE/origin.git.${args[i]#url.https://github.com/example/project.git.}" ;;
+            url.git@github.com:Example/Project.git.*InsteadOf=*|url.git@github.com:Example/Project.git.insteadOf=*)
+              args[i]="url.$CHECKPOINT_FIXTURE/origin.git.${args[i]#url.git@github.com:Example/Project.git.}" ;;
+          esac
+        done
+        ;;
+    esac
+    if [[ "${ref:-}" == refs/heads/recovery/ken-1-review-9-10 && -f "$CHECKPOINT_FIXTURE/lose-reply" ]]; then
+      native_git "${args[@]}" >/dev/null 2>&1 || exit 96
+      kill -TERM "$$"
+    fi
+    PATH="$CHECKPOINT_NATIVE_PATH" exec git "${args[@]}"
+    "#,
+            );
+            executable(
+                &tools.join("gh"),
+                "#!/bin/sh\n[ \"$1\" = api ] && [ \"$GH_HOST\" = github.com ] || exit 91\ntouch \"$CHECKPOINT_FIXTURE/pull-read\"\ncat \"$CHECKPOINT_FIXTURE/pull.json\"\n",
+            );
+            let binary = std::env::current_exe().unwrap();
+            let output = std::process::Command::new(&binary)
+                .args(["--exact", ROW, "--nocapture"])
+                .env("CHECKPOINT_TEST_BINARY", &binary)
+                .env("CHECKPOINT_TEST_ROW", ROW)
+                .env("CHECKPOINT_CLOSE_FIXTURE", &root)
+                .env("PATH", path)
+                .env("CHECKPOINT_FIXTURE", &root)
+                .env("CHECKPOINT_NATIVE_PATH", native_path)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GH_HOST", "fixture.ghe.com")
+                .env("ORCH_GH_READ_TOKEN_FILE", root.join("read-credential"))
+                .env("ORCH_GH_PUSH_TOKEN_FILE", root.join("push-credential"))
+                .env("KENDEX_GITHUB_GIT_HTTPS_FALLBACK", "never")
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_COMMON_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let root = PathBuf::from(std::env::var_os("CHECKPOINT_CLOSE_FIXTURE").unwrap());
+        let project = root.join("project");
+        let bare = root.join("origin.git");
+        let state_dir = root.join("state");
+        let path = state::item_path(&state_dir, ITEM);
+        let receipt = close_out_receipt(&path);
+        let git = |repo: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&root, &["init", "-q", project.to_str().unwrap()]);
+        git(&root, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+        executable(
+            &bare.join("hooks/update"),
+            r#"#!/bin/sh
+    [ "$1" != refs/heads/recovery/ken-1-review-3-4 ] || [ ! -f "$CHECKPOINT_FIXTURE/refuse" ]
+    "#,
+        );
+        for repo in [&project, &bare] {
+            git(repo, &["config", "gc.auto", "0"]);
+            git(repo, &["config", "maintenance.auto", "false"]);
+        }
+        git(&project, &["config", "user.name", "Checkpoint fixture"]);
+        git(
+            &project,
+            &["config", "user.email", "checkpoint@example.test"],
+        );
+        git(&project, &["commit", "-qm", "first", "--allow-empty"]);
+        let first = git(&project, &["rev-parse", "HEAD"]);
+        git(&project, &["commit", "-qm", "second", "--allow-empty"]);
+        let second = git(&project, &["rev-parse", "HEAD"]);
+        assert_ne!(first, second);
+        git(&project, &["remote", "add", "origin", ORIGIN]);
+        git(
+            &project,
+            &[
+                "push",
+                "-q",
+                bare.to_str().unwrap(),
+                &format!("{first}:{FIRST}"),
+                &format!("{second}:{SECOND}"),
+                &format!("{first}:{MOVED}"),
+                &format!("{second}:{LOST}"),
+                &format!("{second}:{INTERRUPTED}"),
+                &format!("{second}:{UNREAD}"),
+            ],
+        );
+        let install = project.join(".agents/skills");
+        std::fs::create_dir_all(install.join("github/scripts")).unwrap();
+        let source = std::env::var_os("CHECKPOINT_WORKTREE_SOURCE").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worktree"),
+            PathBuf::from,
+        );
+        std::os::unix::fs::symlink(source.canonicalize().unwrap(), install.join("worktree"))
+            .unwrap();
+        executable(
+            &install.join("github/scripts/gh-auth-ladder"),
+            "#!/bin/sh\n[ \"$GH_HOST\" = github.com ]\n",
+        );
+        let worktree_cli = root.join("selected-worktree");
+        executable(
+            &worktree_cli,
+            "#!/bin/sh\n[ \"$PWD\" = \"$CHECKPOINT_FIXTURE/project\" ] || exit 97\ntouch \"$CHECKPOINT_FIXTURE/used-configured-command\"\nexec \"$CHECKPOINT_FIXTURE/project/.agents/skills/worktree/scripts/worktree\" \"$@\"\n",
+        );
+        let pull = |merged: bool| {
+            json!({
+                "number": 7, "state": "closed", "merged_at": merged.then_some("2026-12-08T17:40:00Z"),
+                "merge_commit_sha": null, "title": "Deliver checkpoints", "body": null,
+                "author_association": "MEMBER", "user": null,
+                "head": {"sha": second, "ref": "ken-1", "repo": {"full_name": "example/project", "owner": {"login": "example", "type": "Organization"}}},
+                "base": {"sha": second, "ref": "main"}
+            })
+        };
+        let attempt = |round, reference, head: &str, repository, status| {
+            json!({
+                "mode": "checkpoint", "state": status, "at": 1_790_000_000_u64, "round": {"id": round, "head": head},
+                "send": {"version": 1, "publisher": 1, "head": head, "ref": reference,
+                         "repositories": [repository], "observations": [], "lease": "", "before": ""}
+            })
+        };
+        let record = json!({
+            "push_attempt": attempt("3-4", SECOND, &second, ORIGIN, "attempted"),
+            "push_attempt_history": {
+                "first": attempt("1-2", FIRST, &first, ORIGIN, "confirmed"),
+                "moved": attempt("5-6", MOVED, &first, ORIGIN, "confirmed"),
+                "credential": attempt("7-8", UNREAD, &second, "https://fixture-user:fixture-password@github.com/example/project.git", "confirmed")
+            }
+        });
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let named = |repo: &str, pr, nonce: Option<&str>| {
+            CloseOutDelivery::new(
+                1_790_000_000,
+                Some(state::BoxDelivery {
+                    repo: repo.into(),
+                    pr,
+                }),
+                nonce.map(str::to_owned),
+                worktree_cli.clone(),
+            )
+        };
+        let delivery = |repo: &str, nonce: &str| named(repo, 7, Some(nonce));
+        let plain_archive = || {
+            close_out(
+                &ArchiveRoot::Unplaced,
+                &project,
+                &state_dir,
+                ITEM,
+                &[],
+                Locking::FLOCK,
+                1_790_000_001,
+            )
+            .unwrap();
+        };
+        let read =
+            |file: &Path| serde_json::from_slice::<Value>(&std::fs::read(file).unwrap()).unwrap();
+        let close = |repo: &str, nonce: &str| {
+            close_out(
+                &ArchiveRoot::Unplaced,
+                &project,
+                &state_dir,
+                ITEM,
+                &[],
+                Locking::FLOCK,
+                delivery(repo, nonce),
+            )
+            .unwrap();
+            assert!(!path.exists());
+            read(&receipt)
+        };
+        let ref_tip = |reference: &str| {
+            git(
+                &bare,
+                &["for-each-ref", "--format=%(objectname)", reference],
+            )
+        };
+        for (repo, merged, nonce) in [
+            ("example/project", false, "unmerged"),
+            ("example/other", true, "wrong"),
+        ] {
+            std::fs::write(root.join("pull.json"), pull(merged).to_string()).unwrap();
+            std::fs::write(&path, record.to_string()).unwrap();
+            close(repo, nonce);
+            assert_eq!(ref_tip(FIRST), first);
+            assert_eq!(ref_tip(SECOND), second);
+        }
+        let old_command = std::process::Command::new(&worktree_cli)
+            .current_dir(&project)
+            .args([
+                "release-checkpoint",
+                ITEM,
+                "example/project",
+                FIRST,
+                &first,
+                ORIGIN,
+            ])
+            .output()
+            .unwrap();
+        assert!(!old_command.status.success());
+        assert_eq!(ref_tip(FIRST), first);
+        std::fs::remove_file(root.join("used-configured-command")).unwrap();
+
+        let mut fork = pull(true);
+        fork["head"]["repo"]["full_name"] = json!("example/fork");
+        std::fs::write(root.join("pull.json"), fork.to_string()).unwrap();
+        std::fs::write(&path, record.to_string()).unwrap();
+        close("example/project", "fork");
+        assert_eq!(ref_tip(FIRST), first);
+        assert_eq!(ref_tip(SECOND), second);
+        let mut stale = pull(true);
+        stale["merged_at"] = json!("2026-09-01T00:00:00Z");
+        std::fs::write(root.join("pull.json"), stale.to_string()).unwrap();
+        std::fs::write(&path, record.to_string()).unwrap();
+        let stale_close = close("example/project", "stale");
+        assert!(
+            stale_close[CHECKPOINT_RELEASE]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["reference"] == FIRST && row["cause"] == "send-after-merge")
+        );
+        assert_eq!(ref_tip(FIRST), first);
+        std::fs::write(root.join("pull.json"), pull(true).to_string()).unwrap();
+        std::fs::remove_file(root.join("pull-read")).unwrap();
+        std::fs::write(&path, record.to_string()).unwrap();
+        let previous_receipt = read(&receipt);
+        let extra = root.join("worktree-tmp");
+        std::fs::create_dir(&extra).unwrap();
+        let refused = close_out(
+            &ArchiveRoot::Configured(extra.join("archives")),
+            &project,
+            &state_dir,
+            ITEM,
+            std::slice::from_ref(&extra),
+            Locking::FLOCK,
+            delivery("example/project", "archive-refusal"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(refused.key(), "archive-root-overlap");
+        assert!(!root.join("pull-read").exists());
+        assert_eq!(ref_tip(FIRST), first);
+        assert_eq!(ref_tip(SECOND), second);
+        assert_eq!(read(&path), record);
+        assert_eq!(read(&receipt), previous_receipt);
+
+        std::fs::write(root.join("refuse"), "").unwrap();
+        std::fs::write(&path, record.to_string()).unwrap();
+        std::fs::write(root.join("advance"), &second).unwrap();
+        delivery("example/project", "first")
+            .stamp_confined(&project, &path, ITEM, Locking::FLOCK)
+            .unwrap();
+        let first_close = read(&path);
+        assert_eq!(first_close["close_out_attempt"], "first");
+        assert!(root.join("used-configured-command").exists());
+        let outcome = |receipt: &Value, reference| {
+            receipt[CHECKPOINT_RELEASE]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["reference"] == reference)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(outcome(&first_close, FIRST)["status"], "deleted");
+        assert_eq!(outcome(&first_close, FIRST)["send"]["head"], first);
+        assert_eq!(outcome(&first_close, SECOND)["cause"], "ref-rejected");
+        assert_eq!(outcome(&first_close, MOVED)["cause"], "ref-rejected");
+        assert_eq!(
+            outcome(&first_close, UNREAD)["cause"],
+            "destination-url-refused"
+        );
+        assert_eq!(ref_tip(FIRST), "");
+        assert_eq!(ref_tip(SECOND), second);
+        assert_eq!(ref_tip(MOVED), second);
+        assert!(!root.join("leaked").exists());
+        plain_archive();
+        assert!(!path.exists());
+        assert_eq!(
+            read(&receipt)[CHECKPOINT_RELEASE],
+            first_close[CHECKPOINT_RELEASE]
+        );
+        assert_eq!(read(&receipt)["close_out_attempt"], "first");
+        let first_receipt = std::fs::read(&receipt).unwrap();
+        let different = named("example/project", 8, Some("first"));
+        for outcome in [
+            different.stamp_confined(&project, &path, ITEM, Locking::FLOCK),
+            close_out(
+                &ArchiveRoot::Unplaced,
+                &project,
+                &state_dir,
+                ITEM,
+                &[],
+                Locking::FLOCK,
+                different,
+            )
+            .map(|_| ()),
+        ] {
+            assert_eq!(outcome.unwrap_err().key(), "close-out-receipt-missing");
+            assert_eq!(std::fs::read(&receipt).unwrap(), first_receipt);
+        }
+        std::fs::remove_file(root.join("refuse")).unwrap();
+        // A replacement can have a new item record with no old push history.
+        std::fs::write(&path, "{}").unwrap();
+        let replacement = close("example/project", "replacement");
+        assert_eq!(outcome(&replacement, FIRST)["status"], "deleted");
+        assert_eq!(outcome(&replacement, SECOND)["status"], "deleted");
+        assert_eq!(outcome(&replacement, SECOND)["send"]["head"], second);
+        assert_eq!(ref_tip(SECOND), "");
+
+        // Native Git deletes through the separate push URL, then its caller loses the reply.
+        git(
+            &project,
+            &["remote", "set-url", "--push", "origin", SSH_ORIGIN],
+        );
+        std::fs::write(
+            &path,
+            json!({
+                "push_attempt": attempt("9-10", LOST, &second, SSH_ORIGIN, "confirmed")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(root.join("lose-reply"), "").unwrap();
+        std::fs::write(root.join("archive-before-push"), "").unwrap();
+        let archive = close_out(
+            &ArchiveRoot::Configured(root.join("archives")),
+            &project,
+            &state_dir,
+            ITEM,
+            &[],
+            Locking::FLOCK,
+            named("example/project", 7, None),
+        )
+        .unwrap()
+        .archive
+        .unwrap();
+        assert!(archive.is_file());
+        std::fs::remove_file(root.join("archive-before-push")).unwrap();
+        assert!(!path.exists());
+        let lost = read(&receipt);
+        assert_eq!(ref_tip(LOST), "");
+        assert_eq!(outcome(&lost, LOST)["status"], "unconfirmed");
+        assert!(lost.get("close_out_attempt").is_none());
+        std::fs::write(
+            root.join("retained-stamp"),
+            lost["closed_out_at"].as_str().unwrap(),
+        )
+        .unwrap();
+        let replay = || {
+            close_out(
+                &ArchiveRoot::Unplaced,
+                &project,
+                &state_dir,
+                ITEM,
+                &[],
+                Locking::FLOCK,
+                named("example/project", 7, None),
+            )
+            .unwrap();
+            read(&receipt)
+        };
+        std::fs::write(root.join("ref-unread"), "").unwrap();
+        let unread = replay();
+        assert_eq!(outcome(&unread, LOST)["status"], "unconfirmed");
+        assert_eq!(outcome(&unread, LOST)["cause"], "ref-unread");
+        std::fs::remove_file(root.join("ref-unread")).unwrap();
+        let reconciled = replay();
+        assert_eq!(outcome(&reconciled, LOST)["status"], "absent");
+        assert_eq!(outcome(&reconciled, FIRST)["status"], "deleted");
+        assert_eq!(reconciled["closed_out_at"], lost["closed_out_at"]);
+
+        // The overseer can archive while Git waits against either journal location.
+        std::fs::write(root.join("abandon"), "").unwrap();
+        std::fs::write(
+            &path,
+            json!({
+                "push_attempt": attempt("11-12", INTERRUPTED, &second, SSH_ORIGIN, "confirmed")
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let interrupted = delivery("example/project", "interrupted");
+        let locking = Locking {
+            mkdir_mutex: true,
+            ..Locking::FLOCK
+        };
+        for was_live in [true, false] {
+            assert_eq!(path.exists(), was_live);
+            let ended = interrupted.stamp_confined(&project, &path, ITEM, locking);
+            assert_eq!(ended.unwrap_err().key(), "checkpoint-release-superseded");
+            assert!(!path.exists());
+            assert!(
+                root.join("archived-during-push").exists(),
+                "{}",
+                std::fs::read_to_string(root.join("archiver.log")).unwrap()
+            );
+            std::fs::remove_file(root.join("archived-during-push")).unwrap();
+            let archived = read(&receipt);
+            assert_eq!(outcome(&archived, FIRST)["status"], "deleted");
+            assert_eq!(outcome(&archived, INTERRUPTED)["status"], "unconfirmed");
+            assert_eq!(
+                outcome(&archived, INTERRUPTED)["cause"],
+                "release-interrupted"
+            );
+            assert_eq!(ref_tip(INTERRUPTED), second);
+        }
+        // A confirmed delete after plain archive can strengthen its matching receipt.
+        std::fs::write(root.join("return-reply"), "").unwrap();
+        let ended = interrupted.stamp_confined(&project, &path, ITEM, locking);
+        assert_eq!(ended.unwrap_err().key(), "checkpoint-release-superseded");
+        assert!(root.join("archived-during-push").exists());
+        assert_eq!(outcome(&read(&receipt), INTERRUPTED)["status"], "deleted");
+        std::fs::remove_file(root.join("abandon")).unwrap();
+        let retried = close("example/project", "interrupted");
+        assert_eq!(outcome(&retried, INTERRUPTED)["status"], "deleted");
+        assert_eq!(ref_tip(INTERRUPTED), "");
+    }
+
+    fn executable(path: &Path, script: &str) {
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
 }
 
 #[cfg(test)]

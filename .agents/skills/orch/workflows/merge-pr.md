@@ -642,12 +642,13 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Read its path, the reply's `result.path`, with `orch-runtime state path --item [STATE_KEY]` from `[MAIN_REPO_ROOT]`.
    - Create `[MAIN_REPO_ROOT]/tmp/cycle-state/` if needed.
    - Copy the record once to `[MAIN_REPO_ROOT]/tmp/cycle-state/workflow-state-pr-[PR_NUMBER].json`, named by the merged PR whatever `[STATE_KEY]` is.
-   - If an earlier close-out removed the record, keep the saved copy for the cycle. Run the close-out below so the replacement records its own verified delivery. A repeat of the same attempt and delivery keeps the existing receipt.
+   - If an earlier close-out removed the record, keep the saved copy for the cycle. Run the close-out below so the replacement records its own verified delivery. A repeat of the same attempt and delivery keeps the completed receipt when all checkpoint results are settled.
    - Where neither reads as a JSON object, report the failure and keep the worktree.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
 
-   - The close-out removes only the item's records, so a hold on stopping or removing a hosted lane's host does not cover it.
+   - Verified merge close-out can delete the lane's recorded review checkpoints from origin. See [lane close outcomes](../references/lane-reach.md#what-the-close-does) for the recorded outcomes. A hold on stopping or removing a hosted lane's host does not cover this close-out.
+   - An `unconfirmed` receipt entry means the remote deletion result is unknown. Repeat the named merged close to check the recorded ref and retry only at its recorded tip.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
    - Where § 4 found an issue worktree, pass its `tmp/` as input to `--archive`. Otherwise omit the `--archive` pair. When an archive root is configured, the command writes the tarball there without path admission.
