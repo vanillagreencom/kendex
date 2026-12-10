@@ -3078,6 +3078,178 @@ fn receipt_answers(fleet: &Fleet) -> Value {
     })
 }
 
+#[test]
+fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
+    use agent_runtime::{journal::Env, record::Locking};
+    use orch_runtime::ops::wake::ProviderWake;
+
+    let fleet = Fleet::new();
+    let clock = FakeClock::new();
+    let root_read = "status --item KEN-1 --harness claude --worktree";
+    let row_read = |root: &Path| {
+        format!(
+            "cat --item KEN-1 {}/tmp/lane-mail/KEN-1/session-rows.jsonl",
+            root.display()
+        )
+    };
+    let next_root = fleet.root.join("next-root");
+    let receipt = format!(
+        "Resume the orch workflow for KEN-1 from where this session stopped: your last turn ended on a provider error. {}",
+        inbox_line()
+    );
+    let caps = VERB_LINE.trim_end().replace("park=none", "park=verb");
+    let (mut lane, log) = viewed_lane(
+        &fleet,
+        json!({
+            "capabilities": {"stdout": format!("{caps}\tworktree-status=verb\n")},
+            "list --json": {"stdout": "[]\n"},
+            "status --item KEN-1 --harness claude": {"stdout": "running\n"},
+            "capture --item KEN-1": {"stdout": AT_COMPOSER},
+            root_read: {"stdout": format!("running\n{}\n", fleet.cwd.display())},
+            row_read(&fleet.cwd): {"stdout": "{\"event\":\"Stop\"}\n"},
+            row_read(&next_root): {"stdout": prompt_row(&receipt)},
+        }),
+    );
+    let host = lane["host"].as_str().unwrap().to_owned();
+    lane["mail_root"] = Value::Null;
+    lane["repo"] = json!("o/r");
+    let launch = &lane["launch"];
+    let intent = json!({
+        "id": "launch-session:KEN-1:1-1", "op": "launch-session", "target": "KEN-1",
+        "created_at": lane["session_since"], "outcome": "confirmed", "phase": {
+            "phase": "window-opened", "pane": launch["pane"], "server": launch["server"],
+            "server_start": launch["server_start"], "socket": fleet.server.socket, "since_ms": 0,
+            "identity": {"pid": launch["pid"], "start": launch["start"]},
+        },
+    });
+    fleet.set_lanes(vec![
+        lane,
+        json!({"item": "KEN-2", "repo": "o/r", "host": host, "status": "stopped"}),
+    ]);
+    let mut snapshot = fleet.read_fleet();
+    snapshot["intents"] = json!([intent]);
+    fleet.write_fleet(&snapshot);
+
+    let mut record = WakeRecord::default();
+    record.set(
+        "KEN-1",
+        WakeMark {
+            target: WakeTarget::Provider {
+                provider: ProviderWake {
+                    host,
+                    item: "KEN-1".into(),
+                    attempt: None,
+                },
+            },
+            unread: String::new(),
+            turns_before: 0,
+            line_digest: agent_runtime::session::text_digest(&receipt),
+            at: 1,
+            outcome: Some(WakeOutcome::Unconfirmed {
+                cause: "turn-pending".into(),
+            }),
+            owner: None,
+            resume: Some("server_error|prior-session".into()),
+        },
+    );
+    std::fs::write(fleet.record_file(), serde_json::to_vec(&record).unwrap()).unwrap();
+
+    let interval = secs(20);
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Pass {
+        duty: Duty::Heartbeat,
+        at: clock.wall_secs() - interval.as_secs(),
+    });
+    baseline.store(&fleet.paths.baseline).unwrap();
+    let identity = me();
+    let fleet_path = fleet.fleet_file();
+    let mut runner = Runner::new(
+        fleet.paths.clone(),
+        &clock,
+        &fleet.settings,
+        Flags {
+            interval,
+            max_loops: 1,
+            ..flags()
+        },
+        identity.clone(),
+        recorded(),
+    )
+    .unwrap();
+    let env = Env {
+        now_secs: clock.wall_secs(),
+        now_nanos: 0,
+        nonce: 1,
+        owner: None,
+    };
+    watch::overseer::register(
+        &mut runner,
+        &fleet_path,
+        &fleet.settings,
+        &env,
+        Locking::FLOCK,
+        watch::overseer::Slot::new(),
+    );
+    watch::heartbeat::register(
+        &mut runner,
+        &fleet_path,
+        &fleet.settings,
+        interval,
+        1,
+        None,
+        Vec::new(),
+        watch::tracker::Shared::default(),
+        watch::verifying::Lines::default(),
+        &env,
+        Locking::FLOCK,
+        None,
+    );
+    watch::mail::register(&mut runner, &fleet_path, &fleet.settings).unwrap();
+    wake::register(&mut runner, &fleet_path, &fleet.settings);
+
+    let count = |log: &[String], verb: &str| {
+        log.iter()
+            .filter(|call| call.ends_with(&format!(" {verb}")))
+            .count()
+    };
+    let check_pass = |log: &[String], root: &Path| {
+        assert_eq!(count(log, "capabilities"), 1, "{log:?}");
+        assert_eq!(count(log, root_read), 1, "{log:?}");
+        assert_eq!(count(log, &row_read(root)), 1, "{log:?}");
+        assert_eq!(count(log, "list --json"), 1, "{log:?}");
+        assert_eq!(
+            count(log, "status --item KEN-1 --harness claude"),
+            1,
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|call| call.ends_with(" read-many")),
+            "{log:?}"
+        );
+    };
+    run_driven(runner, &clock, &fleet.paths, &identity, || {
+        clock.await_sleepers(2);
+        let first = calls(&log);
+        assert!(matches!(
+            fleet.mark("KEN-1").unwrap().outcome,
+            Some(WakeOutcome::Unconfirmed { .. })
+        ));
+        let replies = fleet.root.join("lane-host.json");
+        let mut answers: Value = serde_json::from_slice(&std::fs::read(&replies).unwrap()).unwrap();
+        answers[root_read]["stdout"] = json!(format!("running\n{}\n", next_root.display()));
+        std::fs::write(replies, serde_json::to_vec(&answers).unwrap()).unwrap();
+        clock.pass(interval);
+        let both = calls(&log);
+        assert!(matches!(
+            fleet.mark("KEN-1").unwrap().outcome,
+            Some(WakeOutcome::Delivered { turns_after: 1 })
+        ));
+        check_pass(&first, &fleet.cwd);
+        check_pass(&both[first.len()..], &next_root);
+    })
+    .unwrap();
+}
+
 fn short_hosted_body(fleet: &Fleet) -> watch::Body<'static> {
     let settings = settings_with(
         &fleet.root,

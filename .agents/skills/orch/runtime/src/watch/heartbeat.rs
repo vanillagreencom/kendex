@@ -88,7 +88,8 @@ pub struct Context {
 }
 
 pub fn body<'a>(ctx: Context) -> Body<'a> {
-    with_recovery(None, Arc::new(ctx))
+    let mut run = with_recovery(None, Arc::new(ctx));
+    Box::new(move |tick| run(tick, &super::hosted::PassReads::default()))
 }
 
 enum Pass {
@@ -96,14 +97,15 @@ enum Pass {
     AccountReset,
 }
 
-fn with_recovery<'a>(mut recovery: Option<String>, ctx: Arc<Context>) -> Body<'a> {
-    Box::new(move |tick| {
+fn with_recovery<'a>(mut recovery: Option<String>, ctx: Arc<Context>) -> super::ReadBody<'a> {
+    Box::new(move |tick, reads| {
         Ok(run(
             &ctx,
             tick,
             Pass::Heartbeat {
                 recovery: recovery.take(),
             },
+            reads,
         ))
     })
 }
@@ -145,12 +147,17 @@ pub fn register(
         nonce: env.nonce,
         owner: env.owner.clone(),
     });
-    runner.register(
+    runner.register_with_reads(
         crate::schedule::Duty::Heartbeat,
         with_recovery(recovery, Arc::clone(&ctx)),
     );
     runner.register_account_reset(Box::new(move |tick| {
-        Ok(run(&ctx, tick, Pass::AccountReset))
+        Ok(run(
+            &ctx,
+            tick,
+            Pass::AccountReset,
+            &super::hosted::PassReads::default(),
+        ))
     }));
 }
 
@@ -803,13 +810,13 @@ pub(super) fn admission_host<'a>(settings: &'a Settings, gh: &Path) -> Host<'a> 
         .judging(settings)
 }
 
-fn run(ctx: &Context, tick: &Tick, pass: Pass) -> Produced {
+fn run(ctx: &Context, tick: &Tick, pass: Pass, reads: &super::hosted::PassReads) -> Produced {
     let time = ReadTime {
         snapshot: tick.wall,
         clock: tick.clock,
     };
     let roster = accounts::roster_in_fleet(&ctx.settings, None, time, &ctx.path);
-    produce(ctx, tick, pass, time, roster)
+    produce(ctx, tick, pass, time, roster, reads)
 }
 
 fn produce(
@@ -818,6 +825,7 @@ fn produce(
     pass: Pass,
     time: ReadTime<'_>,
     roster: std::result::Result<Roster, String>,
+    pass_reads: &super::hosted::PassReads,
 ) -> Produced {
     let host = admission_host(&ctx.settings, &ctx.gh);
     let (owed, priorities, quota, open, github, (open_items, terminal), mut ranking_current) = {
@@ -894,7 +902,7 @@ fn produce(
         match &fleet {
             Ok(fleet) => {
                 let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
-                let listed = ended::listed(&scripts, fleet, &items);
+                let listed = ended::listed(&scripts, fleet, &items, pass_reads);
                 for cause in listed.failed {
                     fail(cause);
                 }
@@ -1513,6 +1521,7 @@ mod tests {
                     clock: &clock,
                 },
                 listing,
+                &crate::watch::hosted::PassReads::default(),
             );
             assert_eq!(produced.failed.is_some(), failed);
             if change.is_some() {
