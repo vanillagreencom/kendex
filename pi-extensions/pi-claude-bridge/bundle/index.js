@@ -46813,13 +46813,20 @@ function startedLaneStore() {
   }
   return store;
 }
-function recordStartedLane(sessionManager, sessionId) {
-  startedLaneStore().set(sessionManager, sessionId);
+function recordStartedLane(sessionManager, sessionId, release) {
+  const store = startedLaneStore();
+  const releases = store.releases ??= /* @__PURE__ */ new WeakMap();
+  releases.get(sessionManager)?.();
+  releases.set(sessionManager, release);
+  store.set(sessionManager, sessionId);
 }
 function takeStartedLane(sessionManager) {
   const store = startedLaneStore();
   const sessionId = store.get(sessionManager);
+  const release = store.releases?.get(sessionManager);
   store.delete(sessionManager);
+  store.releases?.delete(sessionManager);
+  release?.();
   return sessionId;
 }
 function markSessionForRebuild(opts = {}) {
@@ -53798,7 +53805,6 @@ function index_default(pi4) {
   pi4.on("session_start", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
     const { sessionManager } = ctx2;
     const sessionId = sessionManager.getSessionId();
-    recordStartedLane(sessionManager, sessionId);
     recordProjectTrust2(ctx2);
     closeCatalogSession();
     const lifetime = new AbortController();
@@ -53812,8 +53818,13 @@ function index_default(pi4) {
       releaseOwner: retainSessionOwner(sessionId, pi4, ctx2.ui)
     };
     liveRegistrations += 1;
+    recordStartedLane(sessionManager, sessionId, () => {
+      if (registration.session?.lifetime !== lifetime) return;
+      closeCatalogSession();
+      if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+    });
     registration.session.unregisterCleanup = piAi2.registerSessionResourceCleanup?.((disposedSessionId) => {
-      if (disposedSessionId !== sessionId) return;
+      if (disposedSessionId !== sessionId || registration.session?.lifetime !== lifetime) return;
       try {
         pi4.getFlag("claude-bridge-dispose-probe");
       } catch {
@@ -53829,10 +53840,10 @@ function index_default(pi4) {
     applyProviderRegistration(pi4, registration, `session_start:${event.reason}`);
   }));
   function disposeSession(sessionManager) {
-    const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
+    const startedLane = takeStartedLane(sessionManager);
+    const sessionId = startedLane ?? sessionManager.getSessionId();
     cancelScheduledSessionPersistence(sessionManager);
-    if (registration.session?.id === sessionId) closeCatalogSession();
-    if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+    if (startedLane === void 0 && liveRegistrations === 0) releaseProviderTokens("session teardown");
     if (hasLiveLaneOwner(sessionId)) return;
     deleteSharedSessionLane(sessionId);
     deleteQueryLane(sessionId);

@@ -1856,7 +1856,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_start", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
 		const { sessionManager } = ctx;
 		const sessionId = sessionManager.getSessionId();
-		recordStartedLane(sessionManager, sessionId);
 		recordProjectTrust(ctx);
 		closeCatalogSession();
 		const lifetime = new AbortController();
@@ -1870,11 +1869,16 @@ export default function (pi: ExtensionAPI) {
 			releaseOwner: retainSessionOwner(sessionId, pi, ctx.ui),
 		};
 		liveRegistrations += 1;
+		recordStartedLane(sessionManager, sessionId, () => {
+			if (registration.session?.lifetime !== lifetime) return;
+			closeCatalogSession();
+			if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+		});
 		// Pi invalidates the runner before AgentSession.dispose() broadcasts
 		// resource cleanup. Reading an unregistered flag only tests that runner's
 		// validity, so a live runner with the same transcript ID stays open.
 		registration.session.unregisterCleanup = piAi.registerSessionResourceCleanup?.((disposedSessionId) => {
-			if (disposedSessionId !== sessionId) return;
+			if (disposedSessionId !== sessionId || registration.session?.lifetime !== lifetime) return;
 			try {
 				pi.getFlag("claude-bridge-dispose-probe");
 			} catch {
@@ -1896,10 +1900,10 @@ export default function (pi: ExtensionAPI) {
 		applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
 	}));
 	function disposeSession(sessionManager: ExtensionContext["sessionManager"]): void {
-		const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
+		const startedLane = takeStartedLane(sessionManager);
+		const sessionId = startedLane ?? sessionManager.getSessionId();
 		cancelScheduledSessionPersistence(sessionManager);
-		if (registration.session?.id === sessionId) closeCatalogSession();
-		if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+		if (startedLane === undefined && liveRegistrations === 0) releaseProviderTokens("session teardown");
 		if (hasLiveLaneOwner(sessionId)) return;
 		deleteSharedSessionLane(sessionId);
 		deleteQueryLane(sessionId);
