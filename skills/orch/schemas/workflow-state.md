@@ -69,8 +69,8 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `validate_rounds` | object[] | `dev-return check`, `record-push` | One `{round_id, receipt, kind, mode, seconds, lanes?, selection?}` row per schema-valid dev receipt with validation time. |
 | `round_prunes` | object | `prune-round` | Round id to `{action, used_pct, mark_pct, bytes}` for the round's Cargo cleanup. |
 | `recovery_round_id`, `round_recovery` | string, object | `orch-runtime round recover` | The round a recovery minted for a stalled round, and `{from, to, reason}`. |
-| `summary_comment` | object | `accept-result` with `summary_file` | `{id, at, attachments?, attachment_rounds?}` for the posted summary. |
-| `pending_summary_attachments` | object | `accept-result` with `summary_file` | `{round, body, count}` for an unresolved tracker mutation. |
+| `summary_comment` | object | `accept-result` posting a Completion Summary or GitHub no-change comparison | `{id, at, attachments?, attachment_rounds?}` for the recorded comment. |
+| `pending_summary_attachments` | object | `accept-result` posting a Completion Summary | `{round, body, count}` for an unresolved attachment mutation on the Completion Summary. |
 | `verification` | object | `record-verification`, through `verify-head` and `verify-pr` | `{head, verdict, reason, source, at}` for a published head. |
 | `fixed_items`, `escalated_items`, `declined_items` | object[] | `record-disposition`, `state bucket`; `record-push` rewrites `commit` | The disposition buckets, each entry keyed by `location` and `description`. |
 | `pr_comment_review` | object | `record-comment-ledger`; `record-round` step `counted` with `counter: external` | The comment triage ledger. |
@@ -131,10 +131,11 @@ The members' rules, in the table's order:
 - `round_prunes`: `action` is `pruning` until the cleanup answers, then `pruned`, `failed` or `unknown`.
 - `round_prunes`: `below-mark`, `target-elsewhere` and `no-worktree` record a cleanup that did not run.
 - `recovery_round_id`, `round_recovery`: a repeated recovery of the same round gives the same answer.
-- `summary_comment`: the comment is created once and updated in place by its id.
+- `summary_comment`: the Completion Summary is created once and updated in place by its ID.
 - `summary_comment`: `attachments` is `{name, url, image}` per link the body carries, rendered on every update.
 - `summary_comment`: `attachment_rounds` holds the round IDs whose uploads the tracker confirmed. A repeated acceptance for a recorded round keeps its links.
-- `pending_summary_attachments`: Acceptance saves this before an attachment-bearing create or update. An update keeps the posted `summary_comment` and reads it by ID before another replacement. A create confirms its round when exactly one listed summary has the draft body plus the expected links. An unread or ambiguous result leaves the draft in place. If a complete list has no summary, the next create replaces the draft even when it carries no files. Confirmation records the posted comment and clears the draft in the same transition. The reply carries the posted comment only.
+- `pending_summary_attachments`: The Completion Summary path saves this before an attachment-bearing create or update. An update keeps the posted `summary_comment` and reads it by ID before another replacement. A create confirms its round when exactly one listed Completion Summary has the draft body plus the expected links. An unread or ambiguous result leaves the draft in place. If a complete list has no Completion Summary, the next create replaces the draft even when it carries no files. Confirmation records the posted comment and clears the draft in the same transition. The acceptance report exposes the posted comment as `summary_comment`.
+- A fix acceptance reports its round-keyed comment at `result.report.summary`. On retry, the round heading identifies the comment and its body and attachment links confirm the post. The stored `summary_comment` and `pending_summary_attachments` remain available to the Completion Summary path.
 - `verification`: `verdict` is `pass`, `fail` or `none`. `none` holds only where `reason` gives affirmative evidence of absence.
 - `verification`: a newer head's record replaces the older one.
 - `verification`: [submit-pr.md](../workflows/submit-pr.md) reads it before the merge step.
