@@ -30,6 +30,8 @@ Commands:
   release-branches ID
                    Delete the origin branches named for an ended item whose
                    work the default branch holds (release-branches --help)
+  release-checkpoint ID REPO REF TIP DESTINATION
+                   Release one review checkpoint recorded by orch
   check            Pre-create git state check of the MAIN checkout (JSON:
                    uncommitted, unpushed); takes no arguments. A default
                    branch only origin holds has nothing unpushed; one
@@ -1256,6 +1258,9 @@ if [[ -n "$_want_help" ]]; then
                   print_preserve_branch_help; exit 0 ;;
     release-branches)
                   print_release_branches_help; exit 0 ;;
+    release-checkpoint)
+                  printf '%s\n' 'Usage: worktree release-checkpoint <ID> <REPO> <REF> <TIP> <DESTINATION>'
+                  exit 0 ;;
     push)         print_push_help; exit 0 ;;
     fix-links)    print_fix_links_help; exit 0 ;;
     repair-links) print_repair_links_help; exit 0 ;;
