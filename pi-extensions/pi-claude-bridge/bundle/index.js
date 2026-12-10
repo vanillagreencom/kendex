@@ -53247,7 +53247,15 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       claudeDir,
       connectorScope,
       prepareConnectors,
-      resolveReplayConnectors: (inventory2, allowedAtStart) => resolveConnectors(inventory2, allowedAtStart && connectorsEnabledFor(loadConfig(cwd)))
+      resolveReplayConnectors: (inventory2, allowedAtStart) => {
+        const enabledNow = connectorsEnabledFor(loadConfig(cwd));
+        if (!allowedAtStart && enabledNow && scopeForChild() === "required-google-calendar") {
+          const refusal = new RequiredConnectorUnavailable("disabled");
+          refusal.message = "Account connectors were off when this turn started. Submit a fresh turn.";
+          throw refusal;
+        }
+        return resolveConnectors(inventory2, allowedAtStart && enabledNow);
+      }
     });
   };
   const signal = options?.signal;

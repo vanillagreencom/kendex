@@ -42,8 +42,8 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
   - Pi's registration is upsert-by-id and replaces the stored object, so `PRIMARY_INSTANCE_KEY` and `ACTIVE_STREAM_SIMPLE_KEY` in `src/index.ts` keep a reloaded child module from swapping in its own `streamSimple` closure.
   - A host below the peer floor gets `NATIVE_PROVIDER_UNSUPPORTED_MESSAGE` once instead of a wrong registration.
   - Both native entry points route through the Claude Code subprocess; there is no raw API path, which is what keeps billing on the subscription.
-- The stream-idle watchdog monitors only silence before the first output (`src/stream-idle-watchdog.ts::shouldMonitor`).
-  - The deadline starts at each SDK child launch, including queued-message replay, after any Calendar inventory read.
+- The stream-idle watchdog monitors silence while the bridge waits for the next output (`src/stream-idle-watchdog.ts::shouldMonitor`).
+  - It first arms at each SDK child launch, including queued-message replay, after any Calendar inventory read. It re-arms when Pi delivers tool results.
   - After output starts, long gaps are legitimate: a child-executed connector call blocks the SDK message flow while the Pi turn stays open, and extended thinking can be delta-sparse.
   - A child that dies mid-message throws from the generator and is surfaced that way.
   - Cancellation and the idle deadline stop the current child and release the request without waiting for its iterator to settle.

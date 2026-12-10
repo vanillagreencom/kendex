@@ -3,27 +3,46 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { createSession, getSessionPath, openSession } from "cc-session-io";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import claudeBridge, {
+import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { piContext } from "./lib/transcript.mjs";
+import { waitFor } from "./lib/wait-for.mjs";
+
+// The connector refusal kind is recorded in debug output at construction.
+const logDir = mkdtempSync(join(tmpdir(), "bridge-connector-debug-"));
+const logPath = join(logDir, "debug.log");
+const debugEnv = {
+	CLAUDE_BRIDGE_DEBUG: "1",
+	CLAUDE_BRIDGE_DEBUG_PATH: logPath,
+	CLAUDE_BRIDGE_DIAG_PATH: join(logDir, "diag.log"),
+};
+const previousDebugEnv = Object.fromEntries(Object.keys(debugEnv).map((key) => [key, process.env[key]]));
+after(() => rmSync(logDir, { recursive: true, force: true }));
+Object.assign(process.env, debugEnv);
+await import("../src/debug.ts");
+for (const [key, value] of Object.entries(previousDebugEnv)) {
+	if (value === undefined) delete process.env[key];
+	else process.env[key] = value;
+}
+
+const {
+	default: claudeBridge,
 	__testSetSdkQueryFactory,
 	connectorServersSnapshot,
 	onPiHistoryReplaced,
 	primeConnectorServers,
 	setSessionConnectorScope,
 	streamClaudeAgentSdk,
-} from "../src/index.ts";
-import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
-import { clearPackageConfigCache } from "../src/package-config.ts";
-import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
-import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
-import { deleteBillingIdentityLane } from "../src/billing-identity.ts";
-import { runInRequestLane } from "../src/request-lane.ts";
-import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
-import { piContext } from "./lib/transcript.mjs";
-import { waitFor } from "./lib/wait-for.mjs";
+} = await import("../src/index.ts");
+const { connectorCachePath, readCachedConnectors, writeCachedConnectors } = await import("../src/connector-cache.ts");
+const { clearPackageConfigCache } = await import("../src/package-config.ts");
+const { __testQueryLaneCount, ctx, deleteQueryLane } = await import("../src/query-state.ts");
+const { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } = await import("../src/bridge-state.ts");
+const { deleteBillingIdentityLane } = await import("../src/billing-identity.ts");
+const { runInRequestLane } = await import("../src/request-lane.ts");
 
 const model = {
 	id: "claude-haiku-4-5", api: "claude-bridge", provider: "pi-claude",
@@ -78,7 +97,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 	clearPackageConfigCache();
 	const setProvider = (settings) => {
 		writeFileSync(join(root, "claude-bridge.json"), JSON.stringify({
-			provider: { appendSystemPrompt: false, strictMcpConfig: false, fastMode: true, settingSources: ["user"], ...settings },
+			provider: { appendSystemPrompt: false, strictMcpConfig: false, fastMode: true, ...settings },
 		}));
 		clearPackageConfigCache();
 	};
@@ -202,7 +221,13 @@ test("required Calendar refuses an environment-only Claude login without connect
 	const id = "calendar-env-login";
 	assert.equal((await turn(id))?.type, "done");
 	setSessionConnectorScope(id, "required-google-calendar");
+	const logStart = readFileSync(logPath).length;
 	assertRequiredRefusal(await turn(id));
+	const refusalKinds = Array.from(
+		readFileSync(logPath).subarray(logStart).toString().matchAll(/\] required_connector_unavailable: (\w+)$/gm),
+		([, kind]) => kind,
+	);
+	assert.deepEqual(refusalKinds, ["credentials"]);
 	assert.equal(fetch.mock.callCount(), 0);
 	assert.equal(queries.length, 1);
 });
@@ -352,9 +377,10 @@ test("a fresh child uses the scope and permission at launch after a live read", 
 });
 
 async function deferredSteer(t, change) {
-	const enabling = change === "enable";
+	const requiresCalendarAfterEnable = change === "enable-required";
+	const enabling = change === "enable" || requiresCalendarAfterEnable;
 	const gate = change === "none" || change === "disable" ? gatedInventory(t) : undefined;
-	const { start, queries, setEnv, setProvider } = fixture(t, [gmail, calendar], gate?.live);
+	const { start, turn, queries, setEnv, setProvider } = fixture(t, [gmail, calendar], gate?.live);
 	const id = "steering";
 	if (enabling) setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: undefined });
 	if (gate) setSessionConnectorScope(id, "none");
@@ -383,6 +409,7 @@ async function deferredSteer(t, change) {
 		user("queued steer"),
 	]));
 	if (enabling) setProvider({ enableConnectors: true });
+	if (requiresCalendarAfterEnable) setSessionConnectorScope(id, "required-google-calendar");
 	held.release([{ type: "result", subtype: "success", result: "initial done" }]);
 	if (gate) {
 		await gate.entered;
@@ -391,9 +418,16 @@ async function deferredSteer(t, change) {
 		else setSessionConnectorScope(id, "none");
 		gate.release();
 	}
-	if (change === "disable") {
+	if (change === "disable" || requiresCalendarAfterEnable) {
 		assertRequiredRefusal(await replay);
 		assert.equal(queries.length, 1);
+		if (requiresCalendarAfterEnable) {
+			assert.equal(await waitFor(() => runInRequestLane(id, () => ctx().activeQuery === null)), true);
+			assert.equal((await turn(id))?.type, "done");
+			assert.equal(queries.length, 2);
+			assert.deepEqual(queries[1].settingSources, ["user"]);
+			assert.deepEqual(Object.keys(queries[1].mcpServers), ["custom-tools", calendarServer]);
+		}
 		return;
 	}
 	assert.equal((await replay)?.type, "done");
@@ -402,7 +436,7 @@ async function deferredSteer(t, change) {
 	assert.deepEqual(Object.keys(queries[1].mcpServers), ["custom-tools"]);
 	assert.equal(queries[1].mcpServers["custom-tools"], queries[0].mcpServers["custom-tools"]);
 	assert.equal(queries[1].env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
-	assert.deepEqual(queries[1].settingSources, ["user"]);
+	assert.deepEqual(queries[1].settingSources, enabling ? ["user", "project"] : ["user"]);
 	assert.equal(queries[1].settings.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
 	assert.equal(queries[1].strictMcpConfig, true);
 	assert.equal(queries[1].hooks, undefined);
@@ -414,6 +448,7 @@ test("a deferred steer starts with the current Pi connector scope", { timeout: 5
 		["scope changed while inventory was pending", "none"],
 		["connectors disabled while inventory was pending", "disable"],
 		["connectors enabled after a steer was queued", "enable"],
+		["required Calendar after a mid-turn opt-in", "enable-required"],
 	]) await t.test(label, (t) => deferredSteer(t, change));
 });
 
