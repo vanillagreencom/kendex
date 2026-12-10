@@ -1482,24 +1482,42 @@ fn group_snapshot(leader: &Identity) -> Reading<Vec<TableEntry>> {
     }
 }
 
+/// End the recorded group's members by identity. A job's stopper can run
+/// below the job in its own group, so parent links do not select targets.
+pub fn stop_group(leader: &Identity, grace: Duration) -> Result<Stop> {
+    stop_group_with(leader, grace, |entries| {
+        entries
+            .into_iter()
+            .filter(|entry| entry.row.pgrp == leader.pid)
+            .map(|entry| entry.id)
+            .collect()
+    })
+}
+
 /// End the recorded group's members and their descendants by the identities
 /// in the same table, even if they create another group or session. A
 /// process already orphaned outside the group at the first read has no
 /// remaining parent link to it and cannot be collected.
-pub fn stop_group(leader: &Identity, grace: Duration) -> Result<Stop> {
-    let read = || {
-        group_snapshot(leader).map(|entries| {
-            below_from(
-                &entries,
-                |entry| &entry.row,
-                |_, row| row.is_some_and(|row| row.pgrp == leader.pid),
-                &|_| true,
-            )
-            .into_iter()
-            .map(|(_, entry)| entry.id.clone())
-            .collect()
-        })
-    };
+pub(crate) fn stop_worker_tree(leader: &Identity, grace: Duration) -> Result<Stop> {
+    stop_group_with(leader, grace, |entries| {
+        below_from(
+            &entries,
+            |entry| &entry.row,
+            |_, row| row.is_some_and(|row| row.pgrp == leader.pid),
+            &|_| true,
+        )
+        .into_iter()
+        .map(|(_, entry)| entry.id.clone())
+        .collect()
+    })
+}
+
+fn stop_group_with(
+    leader: &Identity,
+    grace: Duration,
+    targets: impl Fn(Vec<TableEntry>) -> Vec<Identity>,
+) -> Result<Stop> {
+    let read = || group_snapshot(leader).map(&targets);
     group_stop(leader.pid, grace, read, stop_identities)
 }
 

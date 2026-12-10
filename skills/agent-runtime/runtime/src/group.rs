@@ -426,13 +426,9 @@ pub fn stop_worker(path: &Path, grace: Duration) -> Result<Value> {
     retire(path, stopped(path, grace)?)
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the session command's exact stop of the one group its record names"
-)]
 fn stopped(path: &Path, grace: Duration) -> Result<Stop> {
     match read(path)? {
-        Some(leader) => process::stop_group(&leader, grace),
+        Some(leader) => process::stop_worker_tree(&leader, grace),
         None => Ok(Stop::AlreadyGone),
     }
 }

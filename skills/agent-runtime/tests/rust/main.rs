@@ -5427,7 +5427,18 @@ impl Drop for GroupWorld {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_with_a_descendant_in_its_own_session(keep_descendant: bool) {
+enum RecordedStop {
+    Worker,
+    WorkerTimeout,
+    JobGroup,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "exercise the job stop against a group and descendant owned by this fixture"
+)]
+fn stop_with_a_descendant_in_its_own_session(case: RecordedStop) {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("lane-host-pid");
     let ready = dir.path().join("descendant");
@@ -5477,7 +5488,7 @@ wait"#,
     let mut stop = Command::new(binary());
     stop.args(["process", "stop", "--grace-secs", "1", "--file"])
         .arg(&world.record);
-    if keep_descendant {
+    if matches!(case, RecordedStop::WorkerTimeout) {
         // The signal command returns success without delivering to the leaf.
         // The stop must confirm the same identity even after its parent exits.
         write_executable(
@@ -5493,24 +5504,46 @@ wait"#,
             .unwrap(),
         );
     }
-    let out = stop.output().unwrap();
-    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(out.status.success(), "{reply}");
+    let result = if matches!(case, RecordedStop::JobGroup) {
+        let leader = agent_runtime::group::read(&world.record).unwrap().unwrap();
+        serde_json::to_value(
+            agent_runtime::process::stop_group(&leader, std::time::Duration::from_secs(1)).unwrap(),
+        )
+        .unwrap()
+    } else {
+        let out = stop.output().unwrap();
+        let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "{reply}");
+        reply["result"]["stop"].clone()
+    };
     assert_eq!(identity_reading(leader_pid)["reading"], "gone");
     assert_eq!(
         identity_reading(descendant)["reading"],
-        if keep_descendant { "live" } else { "gone" },
-        "detached descendant {descendant}, stop returned {reply}"
+        if matches!(case, RecordedStop::Worker) {
+            "gone"
+        } else {
+            "live"
+        },
+        "detached descendant {descendant}, stop returned {result}"
     );
-    assert_eq!(identity_reading(session)["reading"], "gone");
+    assert_eq!(
+        identity_reading(session)["reading"],
+        if matches!(case, RecordedStop::JobGroup) {
+            "live"
+        } else {
+            "gone"
+        }
+    );
     assert_eq!(identity_reading(bystander_pid), bystander_identity);
-    if keep_descendant {
+    if matches!(case, RecordedStop::WorkerTimeout) {
         assert_eq!(
-            reply["result"]["stop"],
+            result,
             serde_json::json!({"outcome": "timeout", "pid": descendant}),
         );
     } else {
-        assert_eq!(reply["result"]["stop"]["outcome"], "stopped", "{reply}");
+        assert_eq!(result["outcome"], "stopped", "{result}");
+    }
+    if matches!(case, RecordedStop::Worker) {
         world.session = None;
     }
 }
@@ -5518,13 +5551,19 @@ wait"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn recorded_stop_ends_a_descendant_in_its_own_session() {
-    stop_with_a_descendant_in_its_own_session(false);
+    stop_with_a_descendant_in_its_own_session(RecordedStop::Worker);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn recorded_stop_names_a_surviving_descendant_in_its_own_session() {
-    stop_with_a_descendant_in_its_own_session(true);
+    stop_with_a_descendant_in_its_own_session(RecordedStop::WorkerTimeout);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recorded_stop_of_a_job_leaves_a_descendant_in_its_own_group_running() {
+    stop_with_a_descendant_in_its_own_session(RecordedStop::JobGroup);
 }
 
 /// A non-leader with no terminal, as an SSH server runs a command inside the
@@ -5799,6 +5838,38 @@ fn a_lead_on_an_account_records_it_in_the_counted_folder_and_refuses_any_other()
     assert!(!outside.exists() && !ran.exists());
 }
 
+/// Holds the TERM handler's child even when retiring the worker removes
+/// its record. The marker names the identity the handler forked.
+#[cfg(target_os = "linux")]
+struct LateGroupMember(PathBuf);
+
+#[cfg(target_os = "linux")]
+impl LateGroupMember {
+    fn identity(&self) -> Option<agent_runtime::process::Identity> {
+        let marker = std::fs::read_to_string(&self.0).ok()?;
+        let (pid, start) = marker.trim_end().split_once(' ')?;
+        let start: u64 = start.parse().ok()?;
+        Some(agent_runtime::process::Identity {
+            pid: pid.parse().ok()?,
+            start: format!("ticks:{start}"),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LateGroupMember {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "clean up the fixture's exact forked identity after its worker record retires"
+    )]
+    fn drop(&mut self) {
+        if let Some(id) = self.identity() {
+            let _ =
+                agent_runtime::process::stop_identities(&[id], std::time::Duration::from_secs(1));
+        }
+    }
+}
+
 /// A worker led by its name lands in the folder the account picks count
 /// under the root the runtime resolves, here named only in the private env
 /// file so a caller's own default (`~/.local/state`) would miss it; the
@@ -5889,12 +5960,23 @@ fn a_worker_led_by_name_is_charged_under_the_root_the_private_env_file_names() {
     // A leader whose TERM handler forks a member into its group and exits:
     // the stop ends that member too, so one stop leaves the group gone and
     // its record removed.
+    let late = LateGroupMember(project.join("late-member"));
     let _forked = led(
         "t",
         &[
             "sh",
             "-c",
-            r#"trap 'sleep 300 >/dev/null 2>&1 & exit 0' TERM; : > trapped; while :; do sleep 1; done"#,
+            // The start is field 22, the 20th field after the command.
+            r#"trap '
+    sleep 300 >/dev/null 2>&1 &
+    child=$!
+    read -r stat < "/proc/$child/stat"
+    set -- ${stat##*) }
+    printf "%s %s\n" "$child" "${20}" > late-member
+    exit 0
+' TERM
+: > trapped
+while :; do sleep 1; done"#,
         ],
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -5903,13 +5985,17 @@ fn a_worker_led_by_name_is_charged_under_the_root_the_private_env_file_names() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     await_reading("t", "live");
-    let leader = agent_runtime::group::read(&record("t")).unwrap().unwrap();
     let stopped = reply(&["process", "stop", "--grace-secs", "5", "--worker", "t"]);
     assert_eq!(stopped["result"]["stop"]["outcome"], "stopped", "{stopped}");
     assert!(!record("t").exists());
+    let member = late
+        .identity()
+        .expect("TERM handler never recorded its child");
     assert_eq!(
-        agent_runtime::process::group_members(&leader),
-        agent_runtime::reading::Reading::Gone
+        agent_runtime::process::still_runs(&member),
+        agent_runtime::reading::Reading::Gone,
+        "late group member {} survived worker retirement",
+        member.pid,
     );
 }
 
