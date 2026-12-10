@@ -17335,10 +17335,10 @@ fn probe_script(harness: &Path) -> String {
 /// to the lane as the rest of the tree is.
 #[cfg(target_os = "linux")]
 struct Confined {
+    _display: Server,
     dir: tempfile::TempDir,
     server: Server,
     runner: Runner,
-    display: PathBuf,
     _bus: std::os::unix::net::UnixListener,
 }
 
@@ -17358,9 +17358,7 @@ impl Confined {
         std::fs::create_dir_all(&runtime).unwrap();
         plant_fleet_token(&runtime, FIXTURE_REPO);
         let bus = std::os::unix::net::UnixListener::bind(runtime.join("bus")).unwrap();
-        let display = runtime.join("wayland-1");
-        let out = tmux(&display, &["new-session", "-d", "-s", "display"]);
-        assert!(out.status.success(), "the display: {}", stderr(&out));
+        let display = Server::start_on_socket(runtime.join("wayland-1"), "display");
         let tools = root.join("tools");
         std::fs::create_dir_all(&tools).unwrap();
         write_executable(&tools.join("gh"), confined_gh(GH_REPO_VIEW));
@@ -17389,10 +17387,10 @@ impl Confined {
             assert!(out.status.success(), "{name}: {}", stderr(&out));
         }
         Confined {
+            _display: display,
             dir,
             server,
             runner,
-            display,
             _bus: bus,
         }
     }
@@ -17490,13 +17488,6 @@ impl Confined {
         plant_credential(&wt);
         link_private_file(state, &wt);
         wt
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Confined {
-    fn drop(&mut self) {
-        let _ = tmux(&self.display, &["kill-server"]);
     }
 }
 

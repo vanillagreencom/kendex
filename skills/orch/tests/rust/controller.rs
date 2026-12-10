@@ -2625,7 +2625,7 @@ fn the_successors_window_is_named_as_asked_and_takes_the_front_only_from_a_front
     };
     // The helper is the window last in front before the predecessor's, the
     // one tmux picks once the predecessor's front window closes.
-    let helper = server.open_window("helper", dir.path(), pane_shell());
+    let helper = server.open_shell_window("helper", dir.path());
     select(&helper);
     select(&predecessor);
     let successor = transferred_to_window(&runner, "jarvis");
@@ -2689,7 +2689,7 @@ fn a_stop_closes_the_kept_controller_window() {
     let server = Server::start(dir.path(), "fleet");
     let runner = suite_runner(&server, "stub-confirm");
     runner.init_fleet();
-    server.open_window("second", dir.path(), pane_shell());
+    server.open_shell_window("second", dir.path());
     let before = server.session_panes();
     started_controller(&runner);
     runner.op_fleet(&json!({"op": "stop-controller"}));
@@ -14245,7 +14245,7 @@ fn resume_started_controller(mode: ResumeHome) {
         set_config_dir(Some(&other.join(".claude")));
     }
     // Keep the session standing when its controller's only window closes.
-    server.open_window("shell", cwd, pane_shell());
+    server.open_shell_window("shell", cwd);
     let killed = tmux(&server.socket, &["kill-pane", "-t", pane]);
     assert!(killed.status.success(), "{}", stderr(&killed));
     let pid = u32::try_from(original["harness_pid"].as_u64().unwrap()).unwrap();
@@ -19392,11 +19392,6 @@ fn a_controller_launched_over_the_sessions_idle_shell_leaves_its_window_alone_un
         Row {
             name: "start, the record naming a pane on this server",
             plant: |server, runner| {
-                // No startup file runs: a login shell's profile runs
-                // programs in the pane's foreground group after its name
-                // reads `bash`, and the start's proof reads such a program
-                // as the predecessor standing.
-                let shell = format!("exec {} --noprofile --norc -i", pane_shell());
                 let out = tmux(
                     &server.socket,
                     &[
@@ -19407,7 +19402,6 @@ fn a_controller_launched_over_the_sessions_idle_shell_leaves_its_window_alone_un
                         "-P",
                         "-F",
                         "#{pane_id}",
-                        &shell,
                     ],
                 );
                 assert!(out.status.success(), "new-session: {}", stderr(&out));
@@ -19477,7 +19471,7 @@ fn a_start_beside_a_busy_shell_or_a_second_window_opens_its_own_window() {
                 });
             }
             None => {
-                server.open_window("second", dir.path(), pane_shell());
+                server.open_shell_window("second", dir.path());
             }
         }
         let before = server.session_panes();
