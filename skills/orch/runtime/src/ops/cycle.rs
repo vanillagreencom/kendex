@@ -951,10 +951,9 @@ fn class_of(read: std::result::Result<ci_proof::Measured, ci_proof::Refusal>) ->
 }
 
 /// When a direct push's commit reached the base branch, from GitHub's own
-/// record of the push: the push whose `after` is the commit, else the
-/// earliest push from the lane's launch on whose `after` contains it, read
-/// over the shortest period GitHub filters by that holds the launch, an
-/// hour of clock skew spared. `Err` is the cause word.
+/// record of the push. Read newest first and stop at the push whose `after`
+/// is the commit. If no exact push appears, keep the earliest containing
+/// push at or after launch. The time filter allows an hour of clock skew.
 #[allow(
     clippy::disallowed_methods,
     reason = "the cycle record's one run of the base-branch resolver through the one runner"
@@ -1009,25 +1008,44 @@ fn push_time(
         }
     }
     let gh = crate::watch::github::handle(gh);
-    let pushes: Vec<Value> = gh
-        .list("activity", &format!("repos/{repo}/activity?{query}"))
-        .map_err(|_| "activity-unread")?
-        .ok_or("activity-unread")?;
-    let mut rows: Vec<(String, String)> = pushes
-        .iter()
-        .filter_map(|p| {
-            Some((
-                p.get("timestamp")?.as_str()?.to_owned(),
-                p.get("after")?.as_str()?.to_owned(),
-            ))
-        })
-        .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some((at, _)) = rows.iter().find(|(_, after)| after == commit) {
-        return Ok(at.clone());
+    let path = format!("repos/{repo}/activity?{query}");
+    let mut page_path = path.clone();
+    let mut cursors = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    for _ in 0..crate::verify::MAX_PAGES {
+        let page = gh
+            .cursor_page::<Value>("activity", &page_path)
+            .map_err(|_| "activity-unread")?
+            .ok_or("activity-unread")?;
+        for push in &page.members {
+            if let (Some(at), Some(after)) = (push["timestamp"].as_str(), push["after"].as_str()) {
+                if after == commit {
+                    return Ok(at.to_owned());
+                }
+                rows.push((at.to_owned(), after.to_owned()));
+            }
+        }
+        let Some(next) = page.next else {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            return containing_push(&gh, repo, commit, launched.unwrap_or(0), &rows);
+        };
+        page_path = format!("{path}&after={next}");
+        if !cursors.insert(next) {
+            return Err("activity-unread");
+        }
     }
-    for (at, after) in &rows {
-        if epoch(&Value::from(at.as_str())).unwrap_or(i64::MIN) < launched.unwrap_or(0) {
+    Err("activity-unread")
+}
+
+fn containing_push(
+    gh: &crate::verify::Gh<'_>,
+    repo: &str,
+    commit: &str,
+    launched: i64,
+    rows: &[(String, String)],
+) -> std::result::Result<String, &'static str> {
+    for (at, after) in rows {
+        if epoch(&Value::from(at.as_str())).unwrap_or(i64::MIN) < launched {
             continue;
         }
         let compare: Option<Value> = gh

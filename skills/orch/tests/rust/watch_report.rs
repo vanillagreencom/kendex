@@ -5717,13 +5717,7 @@ fn saved_issue_repositories_survive_cross_repo_delivery_and_count_separately() {
     }
 }
 
-#[test]
-fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
-    if !isolated_row("a_direct_push_close_keeps_the_first_join_when_the_live_join_moves") {
-        return;
-    }
-    let fixture = JoinedPrWorld::new();
-    let root = fixture.world.path();
+fn direct_push_checkout(root: &Path) -> String {
     let git = |args: &[&str]| {
         let out = program("git")
             .args(args)
@@ -5734,6 +5728,8 @@ fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     git(&["init", "-q", "--initial-branch=main"]);
+    git(&["config", "gc.auto", "0"]);
+    git(&["config", "maintenance.auto", "false"]);
     git(&[
         "-c",
         "user.name=Fixture",
@@ -5755,14 +5751,113 @@ fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
         scripts.join("resolve-base-branch"),
     )
     .unwrap();
+    std::fs::rename(root.join("gh"), root.join("gh-base")).unwrap();
+    write_executable(
+        &root.join("gh"),
+        r#"#!/bin/sh
+here=${0%/*}
+case "${1-}:${2-}" in
+    api:repos/right/repo/activity\?*)
+        printf '%s\n' "$2" >> "$here/activity-reads"
+        case "$2" in
+            *'&page='*)
+                if [ -f "$here/numbered-activity.json" ]; then
+                    exec cat "$here/numbered-activity.json"
+                fi
+                ;;
+        esac
+        if [ "${3-}" = --include ]; then set -- "$1" "$2"; fi
+        ;;
+esac
+exec "$here/gh-base" "$@"
+"#,
+    );
+    commit
+}
+
+fn activity_reply(body: &Value, link: &str) -> Value {
+    json!({"text": format!("HTTP/1.1 200 OK\n{link}\r\n{body}")})
+}
+
+#[test]
+fn a_direct_push_close_follows_activity_cursor_and_stops_at_delivery() {
+    if !isolated_row("a_direct_push_close_follows_activity_cursor_and_stops_at_delivery") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let root = fixture.world.path();
+    let commit = direct_push_checkout(root);
+    let launched = clock::iso_utc(fixture.now - 8 * 86_400);
+    let mut fleet = fixture.world.fleet();
+    fleet["lanes"][0]["launched_at"] = json!(launched);
+    fixture.world.write_fleet(&fleet);
+
+    let item_path = state::item_path(root, "issue-42");
+    std::fs::create_dir_all(item_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        item_path,
+        json!({"closed_out_at": fixture.merged}).to_string(),
+    )
+    .unwrap();
+
+    let first = "repos/right/repo/activity?ref=refs%2Fheads%2Fmain&activity_type=push&per_page=100&time_period=month";
+    let second = format!("{first}&after=delivered-page");
+    let newer = clock::iso_utc(fixture.now - 3600);
+    let recent = json!(vec![
+        json!({"after": "newer-head", "timestamp": newer});
+        100
+    ]);
+    fixture.world.plant("numbered-activity.json", &recent);
+    fixture.world.plant("gh.json", &json!({
+        "repos/right/repo/issues/42": {"body": {
+            "number": 42, "state": "closed", "state_reason": "completed",
+            "user": null, "author_association": "OWNER"
+        }},
+        (first): activity_reply(&recent, &format!(
+            "Link: <https://api.github.com/{second}>; rel=\"next\"\r\n"
+        )),
+        (&second): activity_reply(&json!([{"after": commit, "timestamp": fixture.merged}]), &format!(
+            "Link: <https://api.github.com/{first}&after=older-page>; rel=\"next\"\r\n"
+        )),
+    }));
+
+    let closed = fixture.close_with(json!({
+        "op": "close-lane", "item": "issue-42", "require_merge": true,
+        "delivery": {"commit": {"commit": &commit[..12]}},
+    }));
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    assert_eq!(
+        fixture.saved_delivery()["merged_at"],
+        epoch(&fixture.merged)
+    );
+    let fleet = fixture.world.fleet();
+    assert_eq!(fleet["lanes"][0]["cycle"]["commit"], commit);
+    assert_eq!(
+        fleet["lanes"][0]["cycle"]["stamps"]["merged"],
+        fixture.merged
+    );
+    assert_eq!(
+        lines(&root.join("activity-reads")),
+        [first, second.as_str()]
+    );
+}
+
+#[test]
+fn a_direct_push_close_keeps_the_first_join_when_the_live_join_moves() {
+    if !isolated_row("a_direct_push_close_keeps_the_first_join_when_the_live_join_moves") {
+        return;
+    }
+    let fixture = JoinedPrWorld::new();
+    let root = fixture.world.path();
+    let commit = direct_push_checkout(root);
     fixture.world.plant("gh.json", &json!({
         "repos/right/repo/issues/42": {"body": {
             "number": 42, "state": "closed", "state_reason": "completed",
             "user": null, "author_association": "OWNER"
         }},
         (report_closed_page("right/repo", 1)): {"body": []},
-        "repos/right/repo/activity?ref=refs%2Fheads%2Fmain&activity_type=push&per_page=100&time_period=day&per_page=100&page=1":
-            {"body": [{"after": commit, "timestamp": fixture.merged}]},
+        "repos/right/repo/activity?ref=refs%2Fheads%2Fmain&activity_type=push&per_page=100&time_period=day":
+            activity_reply(&json!([{"after": commit, "timestamp": fixture.merged}]), "X-GitHub-Request-Id: fixture\r\n"),
     }));
     let closed = fixture.close_with(json!({
         "op": "close-lane", "item": "issue-42",
