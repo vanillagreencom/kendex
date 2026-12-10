@@ -607,8 +607,8 @@ pub struct TmuxEndpoint {
     pub start: u64,
     /// The server process's start as the one identity reader records it,
     /// read while the server answered, so a pid another process now holds
-    /// reads the server ended. An endpoint recorded without it is read by
-    /// its pid alone.
+    /// reads the server ended. Where no server answers its socket, an
+    /// endpoint recorded without it is read by its pid alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_start: Option<String>,
 }
