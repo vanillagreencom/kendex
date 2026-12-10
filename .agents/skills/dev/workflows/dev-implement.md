@@ -325,7 +325,7 @@ Always required. The summary carries the outcome only: what changed, each check 
 
 - On § 2.3's no-change route it holds the comparison: what was compared, against what, and the finding that no change is needed. The round writes no evidence file, and its Checks section holds one line, `none: no check ran (no-change route)`.
 - Write `tmp/completion-summary-[ISSUE_ID].md`, in a bundled round `tmp/completion-summary-[SUB_ISSUE_ID].md` for the current sub-issue. A single round's artifact carries it via `--summary-file` (§ 10).
-- A single round hands its summary and screenshot paths to [dev-start.md § Close The Round's Stages](../../orch/workflows/dev-start.md#close-the-rounds-stages). That step creates the item's one Linear Completion Summary and updates it on later rounds.
+- A single implementation round hands its summary and screenshot paths to [dev-start.md § Close The Round's Stages](../../orch/workflows/dev-start.md#close-the-rounds-stages). Follow that step for posting on subsequent rounds.
 - A bundled round's acceptance posts no summary, since its request names no `summary_file`. On Linear, post each sub-issue's summary once its commit stands and its evidence file is attached: `linear.sh comments create [SUB_ISSUE_ID] --body-file tmp/completion-summary-[SUB_ISSUE_ID].md`, with one `--attach` per screenshot § 8 captured for it. § 11 posts the parent's.
 - GitHub and ad-hoc rounds attach nothing. They return the summary to the orchestrator with the evidence file's sections appended after it.
 

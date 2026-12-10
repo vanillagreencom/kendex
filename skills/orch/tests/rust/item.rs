@@ -8812,7 +8812,7 @@ fn two_acceptances_of_one_item_post_one_summary_comment_the_second_an_update_by_
     assert_eq!(
         lines(&log),
         [
-            "comments list KEN-4687".to_owned(),
+            "comments list KEN-4687 --format=safe".to_owned(),
             format!("comments create KEN-4687 --body-file {}", summary.display()),
             "body ## Completion Summary".to_owned(),
         ]
@@ -8958,7 +8958,10 @@ fn an_acceptance_appends_screenshots_to_the_recorded_summary_comment() {
         assert_eq!(report["closed_now"], false);
         assert_eq!(report["summary"]["posted"], "updated");
         assert_eq!(report["summary"]["id"], "cmt-1");
-        assert_eq!(lines(&log)[log_start], "comments list KEN-4687");
+        assert_eq!(
+            lines(&log)[log_start],
+            "comments list KEN-4687 --format=safe"
+        );
         assert_eq!(lines(&log)[log_start + 1..], calls);
         if with_prior {
             assert_eq!(
@@ -9104,7 +9107,10 @@ fn an_acceptance_reconciles_an_unconfirmed_attachment_update_before_replacing_th
     let report = accepted_report(&out);
     assert_eq!(report["closed_now"], true);
     assert_eq!(report["summary"]["posted"], "failed");
-    assert_eq!(lines(&log)[start..], ["comments list KEN-4687"]);
+    assert_eq!(
+        lines(&log)[start..],
+        ["comments list KEN-4687 --format=safe"]
+    );
     assert_eq!(record_of(&path)["pending_summary_attachments"], pending);
 
     let list = json!([
@@ -9153,6 +9159,125 @@ fn an_acceptance_reconciles_an_unconfirmed_attachment_update_before_replacing_th
         record_of(&path)["summary_comment"]["attachments"],
         json!([record_a, record_b])
     );
+}
+
+/// A fix close posts and recovers its own screenshot-bearing comment even
+/// while the Completion Summary has an unresolved attachment draft.
+#[test]
+fn a_fix_acceptance_keeps_the_completion_summary_and_recovers_its_own_comment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(dir.path(), "workflow-state-KEN-4687.json", ITEM);
+    let log = dir.path().join("linear.log");
+    let completion = write(
+        dir.path(),
+        "completion.md",
+        "## Completion Summary\n\nOriginal implementation.\n",
+    );
+    let original_shot = write(dir.path(), "implementation.png", "PNG");
+    let first = accept_posting(
+        &path,
+        &log,
+        &completion,
+        &[&original_shot],
+        ROUND,
+        "implementation.json",
+        &[],
+    );
+    let (original_link, original_attachment) = fixture_link("implementation.png");
+    let first = accepted_report(&first);
+    assert_eq!(first["summary"]["id"], "cmt-1");
+    assert_eq!(
+        first["summary_comment"]["attachments"],
+        json!([original_attachment])
+    );
+
+    let draft = next_round(dir.path(), &path);
+    let draft_shot = write(dir.path(), "draft.png", "PNG");
+    let out = accept_posting(
+        &path,
+        &log,
+        &completion,
+        &[&draft_shot],
+        &draft,
+        "draft.json",
+        &[("LINEAR_STATUS", "5")],
+    );
+    assert_eq!(accepted_report(&out)["summary"]["posted"], "failed");
+    let before = record_of(&path);
+    assert_eq!(before["summary_comment"], first["summary_comment"]);
+    assert_eq!(before["pending_summary_attachments"]["round"], draft);
+
+    let original = listed(
+        "cmt-1",
+        &format!("## Completion Summary\n\nOriginal implementation.\n\n{original_link}"),
+        first["summary"]["at"].as_str().unwrap(),
+    );
+    let round = next_round(dir.path(), &path);
+    let heading = format!("## Fix Summary (round {round})");
+    let fix_body = format!("{heading}\n\nReview fixes.");
+    let fix = write(dir.path(), "fix.md", &fix_body);
+    let fix_shot = write(dir.path(), "fix.png", "PNG");
+    let applied_body = dir.path().join("applied-fix.md");
+    let start = lines(&log).len();
+    let out = accept_posting(
+        &path,
+        &log,
+        &fix,
+        &[&fix_shot],
+        &round,
+        "fix.json",
+        &[
+            ("LINEAR_COMMENTS", &json!([&original]).to_string()),
+            ("LINEAR_UNCONFIRMED_BODY", applied_body.to_str().unwrap()),
+        ],
+    );
+    let report = accepted_report(&out);
+    assert_eq!(report["closed_now"], true);
+    assert_eq!(report["summary"]["posted"], "failed");
+    assert_eq!(report["summary_comment"], before["summary_comment"]);
+    let during = record_of(&path);
+    let calls = lines(&log);
+    let [list, create, body] = &calls[start..] else {
+        panic!(
+            "expected a list and a single fix create: {:?}",
+            &calls[start..]
+        );
+    };
+    assert_eq!(list, "comments list KEN-4687 --format=safe");
+    assert!(create.starts_with("comments create KEN-4687 --body-file "));
+    assert!(create.ends_with(&format!(" --attach {}", fix_shot.display())));
+    assert_eq!(body, &format!("body {heading}"));
+    let remote_fix = fs::read_to_string(applied_body).unwrap();
+    let (fix_link, _) = fixture_link("fix.png");
+    assert_eq!(remote_fix, format!("{fix_body}\n\n{fix_link}\n"));
+
+    let stamp = "2026-11-01T10:00:00.000Z";
+    let live = json!([original, listed("cmt-fix", &remote_fix, stamp)]);
+    let out = accept_posting(
+        &path,
+        &log,
+        &fix,
+        &[&fix_shot],
+        &round,
+        "fix-retry.json",
+        &[("LINEAR_COMMENTS", &live.to_string())],
+    );
+    let report = accepted_report(&out);
+    assert_eq!(report["closed_now"], false);
+    assert_eq!(
+        report["summary"],
+        json!({"posted": "created", "id": "cmt-fix", "at": stamp})
+    );
+    assert_eq!(report["summary_comment"], before["summary_comment"]);
+    assert_eq!(
+        lines(&log)[calls.len()..],
+        ["comments list KEN-4687 --format=safe"]
+    );
+    let after = record_of(&path);
+    for key in ["summary_comment", "pending_summary_attachments"] {
+        assert_eq!(during[key], before[key], "{key}");
+        assert_eq!(after[key], before[key], "{key}");
+    }
 }
 
 /// A record written with an `origin` word names the comment the acceptance
@@ -9282,7 +9407,7 @@ fn an_acceptance_after_a_crash_inside_the_create_finds_the_comment_on_any_page_a
     assert_eq!(
         posts[3..],
         [
-            "comments list KEN-4687".to_owned(),
+            "comments list KEN-4687 --format=safe".to_owned(),
             format!("comments update cmt-1 --body-file {}", body.display()),
             "body ## Completion Summary".to_owned(),
             format!("link {link_a}"),
@@ -9363,7 +9488,10 @@ fn an_acceptance_replay_recovers_the_upload_round_after_an_unconfirmed_create() 
     let report = accepted_report(&out);
     assert_eq!(report["closed_now"], true);
     assert_eq!(report["summary"]["posted"], "failed");
-    assert_eq!(lines(&log)[start..], ["comments list KEN-4687"]);
+    assert_eq!(
+        lines(&log)[start..],
+        ["comments list KEN-4687 --format=safe"]
+    );
 
     let list = json!([listed("cmt-1", &applied, "2026-11-01T10:00:00Z"), decoy]);
     let out = accept_posting(
@@ -9430,7 +9558,7 @@ fn a_failed_comment_list_creates_no_summary_and_the_acceptance_stands() {
     let state = record_of(&path);
     assert_eq!(state["stages"][0]["outcome"], "pass");
     assert_eq!(state.get("summary_comment"), None);
-    assert_eq!(lines(&log), ["comments list KEN-4687"]);
+    assert_eq!(lines(&log), ["comments list KEN-4687 --format=safe"]);
     // A list that is not a list: the same, with its cause.
     let out = accept_posting(
         &path,

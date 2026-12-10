@@ -420,7 +420,7 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    ```
 
    - `outcome` is the table's word: `pass`, `pass-excused`, `handed-over`, `no-change` or `fail`. `pass-excused` needs an exception the round began with.
-   - `summary_file` holds the receipt's `summary`, written to that path with the harness file tool.
+   - `summary_file` holds the receipt's `summary`, written with the harness file tool. For a `fix` receipt, use `[WORKTREE_PATH]/tmp/fix-summary-[ISSUE_ID]-[DEV_ROUND_ID].md`. Start it with `## Fix Summary (round [DEV_ROUND_ID])` and a blank line, then the receipt's summary text. Replace a standalone opening `## Fix Summary` heading with the round heading.
    - `[SCREENSHOTS]` is the receipt's `screenshots` as the check echoed it, `[]` where it echoed none.
    - Omit `summary_file` and `attachments` for a bundled round. Its dev agent posts each sub-issue's summary under [dev-implement.md § 9.1](../../dev/workflows/dev-implement.md#91-completion-summary-file), and the parent's under [§ 11](../../dev/workflows/dev-implement.md#11-return-bundled).
    - A single Linear round in a static SSH or confined local lane omits both fields too. After the local round closes, request the summary through [Controller tracker writes](start-worktree.md#controller-tracker-writes). Include the closed round's receipt, summary path, attached evidence URL and every screenshot path in the receipt. A no-change round passes its comparison with no evidence attachment.
@@ -435,11 +435,12 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
      - `[ENVELOPE_ID]` is the id of the envelope in the lane's inbox that answers the lane's `lane-question` for this step, or of an owner's directive the overseer relayed to the lane. A launch ruling, a fleet-log row or a session id is never that id.
      - Only this workflow writes the field.
 
-   After the close, the runtime creates or updates the item's comment headed `## Completion Summary` through the tracker CLI where the request named the summary. For a single static SSH or confined local round, the controller reads existing summary comments and attachment receipts through Linear. It creates the summary when none exists. Before updating a comment, it verifies that its current Linear actor is the author. A different or unverified author holds the update. Return the existing comment and evidence links with the hold. On a retry the controller retains earlier links, attaches only screenshots still owed for this round, and returns the comment ID and attachment result. A posting failure leaves the local acceptance standing and the summary ask unresolved.
+   After the close, the runtime posts the summary through the tracker CLI where the request named the summary. The controller posts it for a single static SSH or confined local round, after reading the closed round's receipt and the live comments and attachment receipts through Linear.
 
-   - It uploads the round's screenshot paths on create or update and keeps earlier links when it replaces the body.
+   - **Fix receipts.** Create a separate comment with the round heading, evidence link and screenshots. For a controller write, prepare the comment body with the same round heading. On retry, read back the comment for that heading. Reuse it when the body and screenshot links confirm the post. Hold the summary ask if the read fails or the existing comment conflicts with the receipt. For a runtime post, read the fix comment receipt at `result.report.summary`. If present, `result.report.summary_comment` still identifies the Completion Summary.
+   - **Implementation receipts.** Create or update the item's `## Completion Summary` comment. Before the controller updates it, verify that the current Linear actor is the author. A different or unverified author holds the update. Return the existing comment and evidence links with the hold. Keep earlier links, attach only screenshots still owed for the round, and return the comment ID and attachment result. A posting failure leaves the local acceptance standing and the summary ask unresolved.
    - [Workflow state § Field Definitions](../schemas/workflow-state.md#field-definitions) describes recovery and how a repeat keeps existing links.
-   - A failed post, which the reply's `summary.posted` names, leaves the acceptance standing.
+   - A failed post, which `result.report.summary.posted` names, leaves the acceptance standing.
    - A repeated close closes nothing again and reports the recorded end and word; it takes no other authorization.
 
 ### Hosted approved no-change

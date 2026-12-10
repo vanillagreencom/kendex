@@ -1,30 +1,23 @@
 //! `accept` reads the live recovery ref for a checkpointed round, makes the
-//! round's close through `accept-result`, then posts the Completion Summary
-//! the request names through the tracker CLI through the one runner, the
-//! tracker duty's route, so the item carries one summary: the acceptance's
-//! own, with the round's screenshots attached. With no `summary_comment`
-//! recorded it lists the item's comments first: the newest headed
-//! `## Completion Summary` is the acceptance's own after a crash between
-//! its create and the record (no other writer posts one on an item that
-//! has an acceptance), so it is recorded and updated in place; where the
-//! list names none the acceptance creates the comment with one `--attach`
-//! per attachment the request names, and updates that one in place by its
-//! recorded id on every later acceptance. On Linear a
-//! comment's attachments are the `![name](url)` links the CLI appended
-//! under its body, which an update replaces whole, so the acceptance reads
-//! them back from the mutation answer (or the found comment's listed body),
-//! records them beside the id, and renders them under the summary in the
-//! body file of every update. The tracker CLI appends each new screenshot
-//! to that body. Before an attachment-bearing create or update, acceptance
-//! records the submitted body and round. A later acceptance reads the
-//! item's comments if that mutation has no confirmed result. The draft is
-//! recorded beside the posted `summary_comment` by repeating the acceptance
-//! request. A list
-//! or post that fails, or an id the store refused to record, is reported in
-//! the reply and the acceptance stands: the comment is advisory to
-//! `container-close`, never the close's condition. A failed list creates
-//! nothing: whether a comment exists is then not known, and the next
-//! acceptance asks again. An unchanged result (`no-change`) on an item
+//! round's close through `accept-result`, then uses the tracker duty's
+//! runner to post the requested summary.
+//!
+//! The Completion Summary path updates the comment by its recorded
+//! `summary_comment` id. With no record, it lists the item's comments and
+//! uses the newest `## Completion Summary` or creates one if none exists.
+//! A Linear update replaces the whole body, so this path reads back the
+//! attachment links and renders them on every update. Before sending an
+//! attachment-bearing mutation it records the submitted body and round as a
+//! draft. The next Completion Summary acceptance reconciles an unconfirmed
+//! mutation from the live comments before replacing the body.
+//!
+//! The fix path reports its round-keyed comment in `summary` and reuses
+//! it on retry when the listed body and links confirm the upload.
+//! `summary_comment` and the attachment draft still belong to the
+//! Completion Summary path. A list or post failure, or an id the store
+//! refused to record, is advisory to `container-close`. A failed list
+//! leaves comment existence unresolved and the next acceptance asks again.
+//! An unchanged result (`no-change`) on an item
 //! keyed `issue-N` completes through the GitHub issue instead, through the
 //! one GitHub module: the summary file, the comparison, is posted on the
 //! issue once, and the issue is then closed as completed; the post's and
@@ -59,24 +52,23 @@ use agent_runtime::journal::Env;
 /// How long one tracker call may take.
 const POST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The heading the item's one summary comment begins with: what the dev
+/// The heading the item's Completion Summary begins with: what the dev
 /// workflow writes (`dev-implement.md` § Completion Summary) and what
 /// `container-close` asks for where `has_summary` is false.
 const SUMMARY_HEADING: &str = "## Completion Summary";
+const FIX_SUMMARY_HEADING: &str = "## Fix Summary";
 
 /// How the acceptance's summary post ended, in the reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "posted", rename_all = "kebab-case")]
 pub enum SummaryPost {
-    /// The item's first summary comment, created where the item's comment
-    /// list named none, and recorded.
+    /// A created comment, possibly confirmed from the live list on retry.
     Created { id: String, at: String },
-    /// The item's comment, updated in place by its recorded id or by the
-    /// id the list found, the stamp recorded.
+    /// The Completion Summary, updated in place with its stamp recorded.
     Updated { id: String, at: String },
     /// The tracker CLI refused, could not run, or answered no list or no
-    /// comment id, or the update could not be prepared. An attempted upload
-    /// may still have a draft receipt to reconcile.
+    /// comment id, or the update could not be prepared. An attempted
+    /// Completion Summary upload may have a draft to reconcile.
     Failed { cause: String },
     /// The comment was posted and the store refused the id's record: the
     /// id is in this reply alone, and the next acceptance reads it back
@@ -143,6 +135,35 @@ pub fn accept(
     let Some(file) = &r.summary_file else {
         return Ok(AcceptReply::Conventional(applied));
     };
+    if r.outcome != StageOutcome::NoChange {
+        let body = match std::fs::read_to_string(file) {
+            Ok(body) => body,
+            Err(error) => {
+                accepted.summary = Some(SummaryPost::Failed {
+                    cause: format!("summary-read: {}: {error}", file.display()),
+                });
+                return Ok(AcceptReply::Conventional(applied));
+            }
+        };
+        let fix_heading = format!("{FIX_SUMMARY_HEADING} (round {})", r.round_id);
+        if let Some(body) = fix_summary_body(accepted.kind, &fix_heading, &body) {
+            let posted = state::item_of(path)
+                .ok_or_else(|| "the path names no item".to_owned())
+                .and_then(|item| {
+                    post_fix_summary(
+                        path,
+                        &settings.reads.tracker_cli,
+                        item,
+                        locking,
+                        &body,
+                        &r.attachments,
+                        &env.iso(),
+                    )
+                });
+            accepted.summary = Some(posted.unwrap_or_else(|cause| SummaryPost::Failed { cause }));
+            return Ok(AcceptReply::Conventional(applied));
+        }
+    }
     let recorded = accepted.summary_comment.as_deref().cloned();
     let pending = accepted.pending_summary_attachments.take();
     let posted = match state::item_of(path) {
@@ -1613,6 +1634,73 @@ impl Posted {
     }
 }
 
+fn fix_summary_body<'a>(
+    kind: StageKind,
+    heading: &str,
+    body: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let body = body.trim();
+    let first = body.lines().next();
+    // dev-return check records the typed stage as an advisory write. The
+    // workflow's round heading also identifies a fix when the stage stays Dev.
+    if first == Some(heading) {
+        return Some(std::borrow::Cow::Borrowed(body));
+    }
+    if first == Some(FIX_SUMMARY_HEADING) {
+        let text = body[FIX_SUMMARY_HEADING.len()..].trim_start();
+        return Some(std::borrow::Cow::Owned(format!("{heading}\n\n{text}")));
+    }
+    (kind == StageKind::Fix).then(|| std::borrow::Cow::Owned(format!("{heading}\n\n{body}")))
+}
+
+/// Each round creates its own comment. Serialize the read and create on the
+/// lane, then read back the round heading and uploaded links on a retry.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "serialize fix comment creation, with its own scratch body for the tracker CLI"
+)]
+fn post_fix_summary(
+    path: &Path,
+    cli: &Path,
+    item: &str,
+    locking: Locking,
+    body: &str,
+    attachments: &[PathBuf],
+    at: &str,
+) -> std::result::Result<SummaryPost, String> {
+    let heading = body.lines().next().expect("fix summary heading");
+    let lock = path.with_extension("fix-summary");
+    let post = || {
+        let mut live = list_comments(cli, item)?
+            .into_iter()
+            .filter(|comment| comment.body.lines().next() == Some(heading));
+        if let Some(comment) = live.next() {
+            if live.next().is_some()
+                || comment.id.is_empty()
+                || uploaded_to(&comment.body, body.trim_end(), attachments.len()).is_none()
+            {
+                return Err(format!("fix-summary-reconcile: {item}: {heading}"));
+            }
+            return Ok(SummaryPost::Created {
+                id: comment.id,
+                at: comment.created_at,
+            });
+        }
+        let operation = "fix-summary-create";
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| format!("{operation}: {}: {error}", parent.display()))?;
+        std::fs::write(file.path(), body)
+            .map_err(|error| format!("{operation}: {}: {error}", file.path().display()))?;
+        let file_path = file.path().display().to_string();
+        let args = ["comments", "create", item, "--body-file", &file_path];
+        post_with_attachments(cli, operation, &args, attachments, Sent::Created)
+            .map(|posted| posted.reply(at.to_owned()))
+    };
+    record::locked::<_, agent_runtime::Error>(&lock, locking, || Ok(post()))
+        .map_err(|error| format!("fix-summary-lock: {item}: {error}"))?
+}
+
 /// One post through the tracker CLI: an update by the recorded id with its
 /// recorded attachments, else by the id and links of the newest
 /// summary-headed comment the item's list names, else a create. Either
@@ -1787,7 +1875,7 @@ fn summary_of(cli: &Path, item: &str) -> std::result::Result<Option<SummaryComme
 
 fn list_comments(cli: &Path, item: &str) -> std::result::Result<Vec<ListedComment>, String> {
     let operation = "summary-list";
-    let out = call(cli, operation, &["comments", "list", item])?;
+    let out = call(cli, operation, &["comments", "list", item, "--format=safe"])?;
     serde_json::from_slice(&out).map_err(|e| format!("{operation}: answer: {e}"))
 }
 
@@ -1809,7 +1897,7 @@ fn reconcile_attachments(
         let live = summaries
             .find(|c| c.id == comment.id)
             .ok_or_else(|| format!("summary-reconcile: missing summary comment {}", comment.id))?;
-        if let Some(links) = uploaded_to(&live.body, pending) {
+        if let Some(links) = uploaded_to(&live.body, &pending.body, pending.count) {
             comment.attachments.extend(links);
             comment.attachment_rounds.push(pending.round.clone());
         } else {
@@ -1825,7 +1913,7 @@ fn reconcile_attachments(
         return Ok(None);
     }
     let mut matches = summaries.filter_map(|c| {
-        let links = uploaded_to(&c.body, pending)?;
+        let links = uploaded_to(&c.body, &pending.body, pending.count)?;
         Some(SummaryComment {
             id: c.id,
             at: c.created_at,
@@ -1854,9 +1942,9 @@ fn reconcile_attachments(
 /// The tracker CLI appends one whole-line link per upload to the submitted
 /// body. The read must match the submitted body once those links are removed
 /// before the round gets a receipt. A failed upload leaves no such suffix.
-fn uploaded_to(body: &str, pending: &PendingAttachments) -> Option<Vec<Attachment>> {
-    let (prefix, links) = attachment_suffix(body, Some(pending.count));
-    (prefix == pending.body && links.len() == pending.count).then_some(links)
+fn uploaded_to(body: &str, expected_body: &str, count: usize) -> Option<Vec<Attachment>> {
+    let (prefix, links) = attachment_suffix(body, Some(count));
+    (prefix == expected_body && links.len() == count).then_some(links)
 }
 
 /// The attachment links under a comment's body, as the CLI appended them
@@ -2847,6 +2935,36 @@ fn create_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fix_summary_uses_its_round_even_if_the_advisory_stage_write_failed() {
+        let heading = "## Fix Summary (round r1)";
+        let marked = format!("{heading}\n\nEvidence [report](https://example.test/report)");
+        for (kind, body) in [
+            (StageKind::Dev, marked.as_str()),
+            (
+                StageKind::Dev,
+                "## Fix Summary\n\nEvidence [report](https://example.test/report)",
+            ),
+            (
+                StageKind::Fix,
+                "Evidence [report](https://example.test/report)",
+            ),
+        ] {
+            assert_eq!(
+                fix_summary_body(kind, heading, body).as_deref(),
+                Some(marked.as_str())
+            );
+        }
+        assert!(
+            fix_summary_body(
+                StageKind::Implement,
+                heading,
+                "## Completion Summary\n\nImplemented."
+            )
+            .is_none()
+        );
+    }
 
     /// The links the CLI appends are read back whole and in order, bounded
     /// by the mutation's count where known; a body line that is not a link
