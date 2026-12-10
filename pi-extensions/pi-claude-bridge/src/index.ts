@@ -6,7 +6,7 @@ import { type McpSdkServerConfigWithInstance, type SDKUserMessage } from "@anthr
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { MODELS, currentBridgeModels, modelDisplayName, withBridgeModels } from "./models.js";
+import { MODELS, currentBridgeModels, modelDisplayName, withBridgeModels, type BridgeModelMetadata } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, ctx, deleteQueryLane, drainPendingToolCalls, drainStrandedToolCalls, stackDepth, pushContext, failedTurnOutput, summarizeDroppedUserMessages, takeQueuedOrParkedResult, takeUnknownModelNotice, toolCallDrainCause, type DeferredUserMessage, type QueryRestartRequest } from "./query-state.js";
@@ -40,7 +40,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, retainSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -142,7 +142,7 @@ const getCurrentSystemPrompt = (messages: Context["messages"]): string => _piAi.
 // as the "already registered" flag (guard === our streamSimple) and the routing
 // target for reentrant subagent calls; it closes (1).
 //
-// The last live registration releases both tokens on session_shutdown.
+// The last live registration releases both tokens on session teardown.
 // See applyProviderRegistration for the native (pi >=0.81) upsert flow.
 const PRIMARY_INSTANCE_KEY = Symbol.for("claude-bridge:primaryInstance");
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
@@ -533,14 +533,12 @@ interface ProviderRegistration {
 		projectTrusted: boolean;
 		modelRegistry?: WeakRef<ExtensionContext["modelRegistry"]>;
 		lifetime: AbortController;
+		releaseOwner: () => void;
+		unregisterCleanup?: () => void;
 	};
 }
 
 let liveRegistrations = 0;
-// An embedding host can dispose its runner without emitting session_shutdown.
-const registrationOwners = new FinalizationRegistry(() => {
-	if (--liveRegistrations === 0) releaseProviderTokens("session collected");
-});
 let notifiedNativeUnsupported = false;
 
 function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegistration, trigger: string): void {
@@ -573,12 +571,12 @@ function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegis
 			const api = owner.deref();
 			if (api) applyProviderRegistration(api, registration, "pre-spawn");
 		};
+		const readModels = () => registration.provider?.getModels() ?? MODELS;
 		registration.provider ??= buildNativeProvider(
 			_piAi,
 			MODELS,
 			((model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
-				withBridgeModels(registration.provider?.getModels() ?? MODELS,
-					() => streamClaudeAgentSdk(model, context, options, refreshAvailability))) as (...args: unknown[]) => unknown,
+				streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) as (...args: unknown[]) => unknown,
 			process.env,
 			// Availability includes a companion account pool: the router owns
 			// credentials the direct existence probes cannot see.
@@ -693,6 +691,7 @@ export function onPiHistoryReplaced(event: string): void {
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
 export function streamClaudeAgentSdk(
 	model: Model<any>, context: Context, options?: SimpleStreamOptions, refreshAvailability?: () => void,
+	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
 	// /bug can carry the live Pi id, so a one-shot cannot own that lane.
 	const piOneShot = options?.cacheRetention === "none";
@@ -705,7 +704,7 @@ export function streamClaudeAgentSdk(
 	};
 	return runInRequestLane(laneId, () => {
 		try {
-			return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability);
+			return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability, readModels);
 		} catch (error) {
 			releaseEphemeralLane();
 			throw error;
@@ -716,6 +715,7 @@ export function streamClaudeAgentSdk(
 function streamClaudeAgentSdkInLane(
 	model: Model<any>, context: Context, options: SimpleStreamOptions | undefined,
 	piOneShot: boolean, releaseEphemeralLane: () => void, refreshAvailability?: () => void,
+	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
 	// Abort listeners run in the aborter's async context, not the request's.
@@ -756,7 +756,7 @@ function streamClaudeAgentSdkInLane(
 			debug("provider: call arrived while an aborted query tears down; waiting for teardown");
 			void abortedTeardown
 				.then(async () => {
-					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability)) stream.push(event);
+					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
 					stream.end();
 				})
 				.catch((error) => {
@@ -1050,7 +1050,9 @@ function streamClaudeAgentSdkInLane(
 			if (!(error instanceof RequiredConnectorUnavailable)) throw error;
 			return failBeforeQuery(error);
 		}
-		return startClaudeQuery({
+		// Capture the catalog at child launch. Tool results use the running
+		// query's snapshot, which also carries into restart and retry callbacks.
+		return withBridgeModels(readModels?.() ?? currentBridgeModels(), () => startClaudeQuery({
 			model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, refreshAvailability, recordBillingIdentity,
 			account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors,
 			resolveReplayConnectors: (inventory, allowedAtStart) => {
@@ -1062,7 +1064,7 @@ function streamClaudeAgentSdkInLane(
 				}
 				return resolveConnectors(inventory, allowedAtStart && enabledNow);
 			},
-		});
+		}));
 	};
 	const signal = options?.signal;
 	const onAbort = () => failBeforeQuery("Operation aborted", "aborted");
@@ -1814,7 +1816,6 @@ function startClaudeQuery({
 // --- Extension registration ---
 
 export default function (pi: ExtensionAPI) {
-	setExtensionApi(pi);
 	// Disable non-essential Claude Code traffic (update checks, MCP registry, telemetry)
 	process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
 
@@ -1834,7 +1835,9 @@ export default function (pi: ExtensionAPI) {
 		const session = registration.session;
 		if (!session) return;
 		registration.session = undefined;
-		if (registrationOwners.unregister(session.lifetime)) liveRegistrations -= 1;
+		session.unregisterCleanup?.();
+		session.releaseOwner();
+		liveRegistrations -= 1;
 		session.lifetime.abort();
 	};
 	// Publish the reciprocal account-host service (a local /usage probe) for the
@@ -1849,22 +1852,11 @@ export default function (pi: ExtensionAPI) {
 		host[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
 	}
 
-	// Reset shared (Claude) conversation state on pi session lifecycle events.
-	// Registration tokens are managed separately by applyProviderRegistration
-	// (load / session_start / pre-spawn) and releaseProviderTokens (shutdown), so
-	// a mid-session credential flip is handled while token ownership is intact.
-	const clearSession = (event: string) => {
-		const activeSession = getSharedSession();
-		debug(`${event}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
-		setSharedSession(null);
-	};
-
 	installSettingsCacheRefresh(pi);
 	pi.on("session_start", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
-		const sessionId = ctx.sessionManager.getSessionId();
-		recordStartedLane(ctx.sessionManager, sessionId);
+		const { sessionManager } = ctx;
+		const sessionId = sessionManager.getSessionId();
 		recordProjectTrust(ctx);
-		setPiUI(ctx.ui);
 		closeCatalogSession();
 		const lifetime = new AbortController();
 		registration.session = {
@@ -1874,11 +1866,29 @@ export default function (pi: ExtensionAPI) {
 			projectTrusted: ctx.isProjectTrusted?.() === true,
 			modelRegistry: ctx.modelRegistry && new WeakRef(ctx.modelRegistry),
 			lifetime,
+			releaseOwner: retainSessionOwner(sessionId, pi, ctx.ui),
 		};
-		registrationOwners.register(ctx.sessionManager, undefined, lifetime);
 		liveRegistrations += 1;
+		recordStartedLane(sessionManager, sessionId, () => {
+			if (registration.session?.lifetime !== lifetime) return;
+			closeCatalogSession();
+			if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+		});
+		// Pi invalidates the runner before AgentSession.dispose() broadcasts
+		// resource cleanup. Reading an unregistered flag only tests that runner's
+		// validity, so a live runner with the same transcript ID stays open.
+		registration.session.unregisterCleanup = piAi.registerSessionResourceCleanup?.((disposedSessionId) => {
+			if (disposedSessionId !== sessionId || registration.session?.lifetime !== lifetime) return;
+			try {
+				pi.getFlag("claude-bridge-dispose-probe");
+			} catch {
+				disposeSession(sessionManager);
+			}
+		});
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			clearSession(`session_start:${event.reason}`);
+			const activeSession = getSharedSession();
+			debug(`session_start:${event.reason}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
+			setSharedSession(null);
 		}
 		// Note: "fork" intentionally omitted from restoration. createBranchedSession
 		// copies the parent's persisted bridge entries into the fork; restoring from
@@ -1889,19 +1899,18 @@ export default function (pi: ExtensionAPI) {
 		// session_start so login/logout since load is reflected without /reload.
 		applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
 	}));
-	pi.on("session_shutdown", (_event, ctx) => {
-		const sessionId = takeStartedLane(ctx.sessionManager) ?? ctx.sessionManager.getSessionId();
-		runInRequestLane(sessionId, () => {
-			cancelScheduledSessionPersistence(ctx.sessionManager);
-			clearSession("session_shutdown");
-			if (registration.session?.id === sessionId) closeCatalogSession();
-			if (liveRegistrations === 0) releaseProviderTokens("session_shutdown");
-		});
+	function disposeSession(sessionManager: ExtensionContext["sessionManager"]): void {
+		const startedLane = takeStartedLane(sessionManager);
+		const sessionId = startedLane ?? sessionManager.getSessionId();
+		cancelScheduledSessionPersistence(sessionManager);
+		if (startedLane === undefined && liveRegistrations === 0) releaseProviderTokens("session teardown");
+		if (hasLiveLaneOwner(sessionId)) return;
 		deleteSharedSessionLane(sessionId);
 		deleteQueryLane(sessionId);
 		deleteBillingIdentityLane(sessionId);
 		setSessionConnectorScope(sessionId, "account-default");
-	});
+	}
+	pi.on("session_shutdown", (_event, ctx) => disposeSession(ctx.sessionManager));
 	pi.on("model_select", ({ model }) => {
 		if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
 	});

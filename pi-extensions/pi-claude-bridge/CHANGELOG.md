@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.2.2
+
+- Pi Claude shows models pinned in a managed Claude Code profile, including models absent from Pi's catalog.
+- Closing a Pi SDK session releases the bridge's reference to it. Tool-result continuations skip the model catalog lookup.
+
 ### 5.2.1
 
 - If you enable account connectors during a turn, the bridge tells you why it refuses a queued follow-up that requires Google Calendar.

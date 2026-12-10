@@ -56,6 +56,9 @@ export interface SessionState {
 interface SharedSessionLaneStoreV1 {
 	defaultSession: SessionState | null;
 	sessions: Map<string, SessionState | null>;
+	// Independent runners can open the same transcript ID. Older copies of
+	// the bridge can initialize this store before owner counts are available.
+	liveOwners?: Map<string, number>;
 }
 
 const SHARED_SESSION_LANES_SYMBOL = Symbol.for("kendex.pi.claude-bridge.shared-session-lanes.v1");
@@ -111,9 +114,11 @@ export function clearSharedSessionLanes(): void {
 // must see the same entry.
 const STARTED_LANES_SYMBOL = Symbol.for("kendex.pi.claude-bridge.started-lanes.v1");
 
-function startedLaneStore(): WeakMap<object, string> {
+type StartedLaneStore = WeakMap<object, string> & { releases?: WeakMap<object, () => void> };
+
+function startedLaneStore(): StartedLaneStore {
 	const host = globalThis as Record<symbol, unknown>;
-	let store = host[STARTED_LANES_SYMBOL] as WeakMap<object, string> | undefined;
+	let store = host[STARTED_LANES_SYMBOL] as StartedLaneStore | undefined;
 	if (!store) {
 		store = new WeakMap<object, string>();
 		host[STARTED_LANES_SYMBOL] = store;
@@ -121,17 +126,24 @@ function startedLaneStore(): WeakMap<object, string> {
 	return store;
 }
 
-export function recordStartedLane(sessionManager: object, sessionId: string): void {
-	startedLaneStore().set(sessionManager, sessionId);
+export function recordStartedLane(sessionManager: object, sessionId: string, release: () => void): void {
+	const store = startedLaneStore();
+	const releases = store.releases ??= new WeakMap();
+	releases.get(sessionManager)?.();
+	releases.set(sessionManager, release);
+	store.set(sessionManager, sessionId);
 }
 
 /** The lane recorded at this manager's session_start, removed as it is read —
- *  one shutdown per start. Undefined when no start was recorded (the caller
- *  falls back to the manager's live id). */
+ *  one shutdown per start. Release the opening registration even when a
+ *  different module handles shutdown. Undefined when no start was recorded. */
 export function takeStartedLane(sessionManager: object): string | undefined {
 	const store = startedLaneStore();
 	const sessionId = store.get(sessionManager);
+	const release = store.releases?.get(sessionManager);
 	store.delete(sessionManager);
+	store.releases?.delete(sessionManager);
+	release?.();
 	return sessionId;
 }
 
@@ -149,8 +161,24 @@ export function setExtensionApi(next: ExtensionAPI | undefined): void {
 	extensionApi = next;
 }
 
-export function setPiUI(next: ExtensionUIContext | undefined): void {
-	piUI = next;
+export function hasLiveLaneOwner(sessionId: string): boolean {
+	return sharedSessionLaneStore().liveOwners?.has(sessionId) === true;
+}
+
+export function retainSessionOwner(sessionId: string, api: ExtensionAPI, ui: ExtensionUIContext): () => void {
+	const owners = sharedSessionLaneStore().liveOwners ??= new Map();
+	owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
+	extensionApi = api;
+	piUI = ui;
+	return () => {
+		const count = owners.get(sessionId)! - 1;
+		if (count === 0) owners.delete(sessionId);
+		else owners.set(sessionId, count);
+		// Late teardown writes must never be redirected to a different runner.
+		if (extensionApi !== api) return;
+		extensionApi = undefined;
+		piUI = undefined;
+	};
 }
 
 export function safeNotify(message: string, level: "info" | "warning" | "error" = "warning"): void {

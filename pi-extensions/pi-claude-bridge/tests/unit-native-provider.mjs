@@ -20,12 +20,16 @@ import {
 	supportsNativeProvider,
 } from "../src/native-provider.ts";
 import * as piAi from "@earendil-works/pi-ai";
+import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
-import { setExtensionApi } from "../src/bridge-state.ts";
+import { extensionApi, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
+import { CONNECTOR_CALL_CUSTOM_TYPE, flushConnectorCallAudit } from "../src/connector-audit.ts";
+import { QueryContext } from "../src/query-state.ts";
+import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
-import { fakeSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { piContext } from "./lib/transcript.mjs";
 
 // The darwin keychain fallback makes "no credentials" unobservable via env
@@ -49,6 +53,28 @@ const MODELS = [
 // A pi-ai namespace carrying every export the probe requires, so a row can
 // remove exactly one and nothing else.
 const supportedHost = () => ({ createProvider() {}, getCurrentTools() {}, getCurrentSystemPrompt() {} });
+
+function useTempSessionConfig(t, dir) {
+	t.mock.method(process, "cwd", () => dir);
+	const env = {
+		PI_CODING_AGENT_DIR: dir,
+		CLAUDE_CONFIG_DIR: dir,
+		CLAUDE_CODE_OAUTH_TOKEN: "offline-test",
+		CLAUDE_BRIDGE_ENABLE_CONNECTORS: "0",
+		CLAUDE_BRIDGE_ISOLATED: "0",
+		CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+	};
+	const previous = Object.fromEntries(Object.keys(env).map((key) => [key, process.env[key]]));
+	Object.assign(process.env, env);
+	clearPackageConfigCache();
+	t.after(() => {
+		for (const [key, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+		clearPackageConfigCache();
+	});
+}
 
 function registeredSession(id, cwd, modelsStore) {
 	const handlers = new Map();
@@ -77,6 +103,178 @@ function registeredSession(id, cwd, modelsStore) {
 		stop: () => emit("session_shutdown", "quit"),
 	};
 }
+
+it("shows the managed profile's user modelPicker entries missing from Pi", (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const managed = join(cwd, "managed");
+	mkdirSync(managed);
+	mkdirSync(join(cwd, ".claude"));
+	const picker = {
+		options: [{ model: "claude-sonnet-7-8", label: "Pinned Sonnet", behavesAs: "claude-sonnet-4-6" }],
+	};
+	const forbiddenSettings = { apiKeyHelper: "inert-fixture", env: { ANTHROPIC_BASE_URL: "https://profile.invalid" } };
+	writeFileSync(join(managed, "settings.json"), JSON.stringify({ modelPicker: picker, ...forbiddenSettings }));
+	const checkoutPicker = { options: [{ model: "claude-opus-8-9", label: "Checkout model" }] };
+	for (const file of ["settings.json", "settings.local.json"]) {
+		writeFileSync(join(cwd, ".claude", file), JSON.stringify({ modelPicker: checkoutPicker }));
+	}
+	const writeSources = (settingSources) => {
+		writeFileSync(join(cwd, "claude-bridge.json"), JSON.stringify({ provider: { settingSources } }));
+		clearPackageConfigCache();
+	};
+	writeSources(["user", "project", "local"]);
+
+	const profile = { profileId: "managed", label: "Managed", configDir: managed };
+	const previousRouter = globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+	globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = { version: 1, current: () => profile };
+	t.after(() => { globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = previousRouter; });
+	let probeOptions;
+	__testSetSdkQueryFactory(({ options }) => {
+		probeOptions = options;
+		return {
+			// ModelInfo rows are the SDK boundary. Derive them from the settings
+			// the actual probe sent so an omitted picker cannot pass this test.
+			supportedModels: async () => (options.settings.modelPicker?.options ?? [])
+				.map(({ model, label }) => ({ value: model, displayName: label })),
+			close() {},
+		};
+	});
+	t.after(() => __testSetSdkQueryFactory());
+	const session = registeredSession("pinned-models", cwd);
+	try {
+		await session.start();
+		assert.equal(session.models.getModel("pi-claude", picker.options[0].model), undefined);
+		assert.equal((await session.models.refresh()).errors.size, 0);
+		assert.equal(session.models.getModel("pi-claude", picker.options[0].model)?.name, picker.options[0].label);
+		assert.deepEqual(probeOptions.settings.modelPicker, picker);
+		assert.deepEqual(probeOptions.settingSources, []);
+		assert.equal(probeOptions.settings.apiKeyHelper, undefined);
+		assert.equal(probeOptions.env.ANTHROPIC_BASE_URL, undefined);
+		assert.equal(probeOptions.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+		assert.equal(session.models.getModel("pi-claude", checkoutPicker.options[0].model), undefined);
+
+		writeSources(["project", "local"]);
+		// A profile can point to the checkout's .claude directory. The
+		// admitted project file is still a project source in that case.
+		profile.configDir = join(cwd, ".claude");
+		assert.equal((await session.models.refresh()).errors.size, 0);
+		assert.equal(probeOptions.settings.modelPicker, undefined);
+		assert.equal(session.models.getModel("pi-claude", picker.options[0].model), undefined);
+		assert.equal(session.models.getModel("pi-claude", checkoutPicker.options[0].model), undefined);
+	} finally {
+		await session.stop();
+	}
+}));
+
+it("releases the bridge owner when the Pi SDK disposes its session", (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const open = async (sessionManager = SessionManager.inMemory(cwd)) => {
+		const settingsManager = SettingsManager.inMemory();
+		const resourceLoader = new DefaultResourceLoader({
+			cwd, agentDir: cwd, settingsManager, extensionFactories: [activateBridge],
+			noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+		});
+		await resourceLoader.reload();
+		const { session } = await createAgentSession({
+			cwd, agentDir: cwd, settingsManager, resourceLoader, sessionManager, noTools: true,
+		});
+		return session;
+	};
+	await t.test("preserves the live runner and lane for the same transcript ID", async () => {
+		const firstManager = SessionManager.inMemory(cwd);
+		const secondManager = SessionManager.inMemory(cwd, {}, [firstManager.getHeader()]);
+		const sessionId = firstManager.getSessionId();
+		assert.equal(secondManager.getSessionId(), sessionId);
+		const first = await open(firstManager);
+		const second = await open(secondManager);
+		try {
+			let secondApi;
+			const lane = { sessionId: "offline-child-session", cursor: 0, cwd };
+			try {
+				await first.bindExtensions({});
+				const firstApi = extensionApi;
+				await second.bindExtensions({});
+				secondApi = extensionApi;
+				assert.ok(secondApi, "the current SDK runner owns the bridge API");
+				assert.notEqual(secondApi, firstApi);
+				runInRequestLane(sessionId, () => setSharedSession(lane));
+			} finally {
+				first.dispose();
+			}
+			assert.equal(extensionApi, secondApi, "disposing one runner preserves the other runner's API");
+			assert.ok(globalThis[Symbol.for("claude-bridge:primaryInstance")]);
+			assert.equal(runInRequestLane(sessionId, getSharedSession), lane);
+		} finally {
+			second.dispose();
+		}
+		assert.equal(extensionApi, undefined);
+		assert.equal(runInRequestLane(sessionId, getSharedSession), null);
+		assert.equal(globalThis[Symbol.for("claude-bridge:primaryInstance")], undefined);
+		assert.equal(globalThis[Symbol.for("claude-bridge:activeStreamSimple")], undefined);
+	});
+	await t.test("drops a closing runner's late connector audit", async () => {
+		const survivor = await open();
+		const outgoing = await open();
+		try {
+			let audit;
+			try {
+				await survivor.bindExtensions({});
+				await outgoing.bindExtensions({});
+				const query = new QueryContext();
+				query.noteChildExecutedToolCall("toolu_dispose", "mcp__claude_ai_Gmail__list_messages");
+				assert.equal(query.childSideCalls.size, 1);
+				audit = Promise.resolve().then(() => flushConnectorCallAudit(query, "abort"));
+			} finally {
+				outgoing.dispose();
+			}
+			await audit;
+			assert.equal(survivor.sessionManager.getEntries().some((entry) => entry.customType === CONNECTOR_CALL_CUSTOM_TYPE), false);
+			assert.equal(extensionApi, undefined);
+		} finally {
+			survivor.dispose();
+		}
+	});
+}));
+
+it("does not read the provider catalog during a tool-result continuation", (t) => withTempConfigDir(async (cwd) => {
+	useTempSessionConfig(t, cwd);
+	const sessionId = "tool-continuation";
+	const session = registeredSession(sessionId, cwd);
+	const model = session.models.getModel("pi-claude", MODELS[0].id);
+	const catalogRead = t.mock.method(session.provider, "getModels");
+	const user = { role: "user", content: "Echo this", timestamp: 0 };
+	const tools = [{ name: "echo", description: "Echo", parameters: { type: "object", properties: {} } }];
+	const toolCallId = "bridge-echo";
+	const child = heldSdkQuery([
+		{ type: "system", subtype: "init", session_id: "offline-tool-continuation" },
+		{ type: "assistant", message: { content: [{ type: "tool_use", id: toolCallId, name: "mcp__custom-tools__echo", input: {} }] } },
+	]);
+	__testSetSdkQueryFactory(() => child.query);
+	t.after(() => __testSetSdkQueryFactory());
+	const abort = new AbortController();
+	try {
+		await session.start();
+		catalogRead.mock.resetCalls();
+		const options = { cwd, sessionId, signal: abort.signal };
+		const first = await session.provider.streamSimple(model, piContext({ tools, messages: [user] }), options).result();
+		assert.equal(first.stopReason, "toolUse");
+		assert.equal(first.content[0].id, toolCallId);
+		assert.equal(catalogRead.mock.callCount(), 1, "a fresh query reads the catalog");
+		catalogRead.mock.resetCalls();
+		const result = {
+			role: "toolResult", toolCallId, toolName: "echo", timestamp: 1, isError: false,
+			content: [{ type: "text", text: "Echo result" }],
+		};
+		const continued = session.provider.streamSimple(model, piContext({ tools, messages: [user, first, result] }), options);
+		child.release([{ type: "result", subtype: "success", result: "continued" }]);
+		assert.equal((await continued.result()).stopReason, "stop");
+		assert.equal(catalogRead.mock.callCount(), 0);
+	} finally {
+		abort.abort();
+		child.release();
+		await session.stop();
+	}
+}));
 
 it("refreshes the bridge catalog from Claude Code and Pi, retaining it on probe failure", async (t) => {
 	const root = mkdtempSync(join(tmpdir(), "claude-bridge-catalog-"));
