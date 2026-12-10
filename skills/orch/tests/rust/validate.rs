@@ -2766,12 +2766,22 @@ fn a_run_no_cgroup_of_its_own_holds_is_held_to_its_bound_by_its_executor() {
         let dir = started["run_dir"].as_str().unwrap();
         let stage = w.wait_marked(dir);
         assert_eq!(stage["outcome"], "pass", "{cause}");
-        let line = stage["job"]["line"].as_str().unwrap();
-        assert!(line.starts_with(opening), "{line}");
+        let job = &stage["job"];
+        let line = job["line"].as_str().unwrap();
+        let pid = job["pid"].as_u64().unwrap();
+        let start = job["start"].as_str().unwrap();
+        assert!(pid > 0 && !start.is_empty(), "{job}");
+        let identity = format!(" pid={pid} start={start}");
+        let opening_line = line
+            .strip_suffix(identity.as_str())
+            .unwrap_or_else(|| panic!("runner line is missing its recorded identity: {job}"));
+        assert!(opening_line.starts_with(opening), "{line}");
         assert!(!line.contains("memory"), "{line}");
         let log = run_file(dir, "log");
         let mut lines = log.lines();
-        assert_eq!(lines.next(), Some(line), "{log}");
+        // The executor can log the provisional runner line before the launcher records the child's identity.
+        let logged_line = lines.next().unwrap();
+        assert!(logged_line == opening_line || logged_line == line, "{log}");
         assert_eq!(
             lines.next(),
             Some("memory-held=reader bound=1073741824"),
