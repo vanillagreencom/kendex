@@ -30,7 +30,7 @@ use crate::settings::{self, Flags, HANDOFF_AGENT_RESERVE_KEY, Settings};
 use crate::watch::context::{CodexContextMark, ContextRecord};
 use crate::watch::mail::overseer_dir;
 use crate::watch::overseer::{
-    ContextRule, ContextSample, codex_mark, lane_marks, plain_window_mark, scripts_dir,
+    ContextRule, ContextSample, handoff_judgment, lane_marks, plain_window_mark, scripts_dir,
 };
 
 /// The most an unset attached-launch reserve keeps, and all it keeps on a
@@ -890,30 +890,28 @@ impl<'a> Judge<'a> {
                 usage
             }),
             Harness::Codex => {
+                let read = context::read_file(path, context::codex);
+                let window = match &read {
+                    Ok(Usage::Measured { window, .. }) => *window,
+                    _ => None,
+                };
                 let overrides = std::env::var("ORCH_COMPACTION_OVERRIDES").ok();
                 let config = model::harness_home(agent_runtime::harness::Harness::Codex, self.vars)
                     .join("config.toml");
-                let limit = match context::codex_compaction_floor(overrides.as_deref(), &config) {
-                    Ok(floor) => floor,
-                    Err(unread) => {
-                        let cause =
-                            format!("codex-config={}\n{}", unread.file.display(), unread.cause);
-                        turn.note(&Said::CompactionUnread("codex"), &cause);
-                        None
-                    }
-                };
-                self.compaction_limit.set(limit);
-                context::read_file(path, context::codex).inspect(|usage| {
-                    let named = matches!(
-                        usage,
-                        Usage::Measured {
-                            window: Some(_),
-                            ..
+                let limit =
+                    match context::codex_compaction_floor(overrides.as_deref(), &config, window) {
+                        Ok(floor) => floor,
+                        Err(unread) => {
+                            let cause =
+                                format!("codex-config={}\n{}", unread.file.display(), unread.cause);
+                            turn.note(&Said::CompactionUnread("codex"), &cause);
+                            None
                         }
-                    );
-                    self.source
-                        .set(named.then_some(context::CODEX_WINDOW_SOURCE));
-                })
+                    };
+                self.compaction_limit.set(limit);
+                self.source
+                    .set(window.map(|_| context::CODEX_WINDOW_SOURCE));
+                read
             }
             Harness::Pi | Harness::Copilot | Harness::Unlisted => {
                 let off = match context::pi_compaction_on(
@@ -971,9 +969,10 @@ impl<'a> Judge<'a> {
             let marks = &self.settings.marks;
             let cap = marks.context_tokens.get().ok();
             let pct = marks.context_pct.get().ok();
+            let sample = self.context_sample(turn, tokens, window);
             let mark = cap
                 .zip(pct)
-                .map(|(cap, pct)| codex_mark(window, compaction_limit, cap, pct, None));
+                .and_then(|(cap, pct)| handoff_judgment(sample, cap, pct, None).codex_mark);
             Box::new(CodexContextMark {
                 compaction_limit,
                 tokens: mark.map(|(tokens, _)| tokens),
