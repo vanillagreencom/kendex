@@ -109,10 +109,10 @@ While a lane carries joined items, a released name passes only where one joined 
 
 ## Lane directive
 
-A launch on the tmux surface takes these steps in order, locally or on a remote control host.
+A local tmux launch or a provider-hosted launch takes these steps in order. A hosted launch runs from the control checkout on either a tmux or Herdr controller.
 
 - [lane-directive.md § Launch gate](lane-directive.md#launch-gate) holds the per-provider rules of a Pi or Copilot launch and every refusal of the launch gate.
-- Every other surface launches as [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launch-surface) says, with no inventory or pick.
+- Harness-managed sessions take [oversee.md § 1](../workflows/oversee.md#1-resolve-the-launch-surface), with no inventory or pick.
 
 1. **Inventory.** Read the accounts a lane can launch on. On a hosted fleet the provider's reading of an account can disagree with this machine's.
 
@@ -218,7 +218,10 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 - An approved cloud pull request's landing lane follows the `land=` word of `orch-runtime host --host [HOST] capabilities`. `land=handoff` launches it on this host, naming no `host`; `land=lane` names `host` `[HOST]`.
 - Only `oversee` and `handoff` launch a hosted lane.
 - On a hosted fleet every item's work launches as a hosted lane through this directive ([SKILL.md](../SKILL.md) § The Cycle, Item work stays in lanes).
-- A session with no tmux surface reports the queue once and names that surface as the route.
+- A local lane still opens in tmux under a Herdr controller. The [tmux session rules](lane-directive.md#tmux-session) resolve its server.
+- On a provider declaring `pane=local`, use the recorded tmux window on the control host. On a provider declaring `pane=verb`, the provider starts the worker on its own terminal. A tmux launch host can open the provider's viewer in a fleet window. With `AGENT_RUNTIME_HOST=hc`, a `pane=verb` launch opens no such window. See [Launch on a provider](../schemas/lane-host.md#launch-on-a-provider) for the start and confirmation steps.
+- Use the provider selected by `ORCH_LANE_HOST` and its owner's runbook for deployment and operator access. For Fleet, use the Reach a worker section in [Hosted oversight](../docs/hosted-oversight.html) to identify the worker's backend before following the [Fleet runbook](https://github.com/vanillagreencom/fleet/blob/main/docs/runbook.md) for `fleet attach`.
+- Use [Recovery relaunch](lane-directive.md#recovery-relaunch) for a dead, walled or handed-off lane. A hosted recovery uses the recorded provider and its `create --relaunch` path, including when the controller has no lane viewer. A local recovery resolves the recorded tmux endpoint.
 
 **Filed review floor.** Launch an item with the filed floor from [directed-change.md § Escape](directed-change.md#escape) in its own local or hosted orch lane. Pass over Claude cloud. Wait if the shared-files read finds a holder of its paths or a tie to a lane carrying its blockers. Recheck those holds before every launch attempt.
 
