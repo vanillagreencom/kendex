@@ -40,7 +40,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, retainSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, retainSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -1852,29 +1852,6 @@ export default function (pi: ExtensionAPI) {
 		host[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
 	}
 
-	// Reset shared (Claude) conversation state on pi session lifecycle events.
-	// Registration tokens are managed separately by applyProviderRegistration
-	// (load / session_start / pre-spawn) and releaseProviderTokens (shutdown), so
-	// a mid-session credential flip is handled while token ownership is intact.
-	const clearSession = (event: string) => {
-		const activeSession = getSharedSession();
-		debug(`${event}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
-		setSharedSession(null);
-	};
-	const disposeSession = (sessionManager: ExtensionContext["sessionManager"]) => {
-		const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
-		runInRequestLane(sessionId, () => {
-			cancelScheduledSessionPersistence(sessionManager);
-			clearSession("session teardown");
-			if (registration.session?.id === sessionId) closeCatalogSession();
-			if (liveRegistrations === 0) releaseProviderTokens("session teardown");
-		});
-		deleteSharedSessionLane(sessionId);
-		deleteQueryLane(sessionId);
-		deleteBillingIdentityLane(sessionId);
-		setSessionConnectorScope(sessionId, "account-default");
-	};
-
 	installSettingsCacheRefresh(pi);
 	pi.on("session_start", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
 		const { sessionManager } = ctx;
@@ -1890,16 +1867,24 @@ export default function (pi: ExtensionAPI) {
 			projectTrusted: ctx.isProjectTrusted?.() === true,
 			modelRegistry: ctx.modelRegistry && new WeakRef(ctx.modelRegistry),
 			lifetime,
-			releaseOwner: retainSessionOwner(pi, ctx.ui),
+			releaseOwner: retainSessionOwner(sessionId, pi, ctx.ui),
 		};
 		liveRegistrations += 1;
-		// Pi's AgentSession.dispose() runs pi-ai resource cleanup directly.
-		// Read the hook off the namespace for hosts that only emit shutdown.
+		// Pi invalidates the runner before AgentSession.dispose() broadcasts
+		// resource cleanup. Reading an unregistered flag only tests that runner's
+		// validity, so a live runner with the same transcript ID stays open.
 		registration.session.unregisterCleanup = piAi.registerSessionResourceCleanup?.((disposedSessionId) => {
-			if (disposedSessionId === sessionId) disposeSession(sessionManager);
+			if (disposedSessionId !== sessionId) return;
+			try {
+				pi.getFlag("claude-bridge-dispose-probe");
+			} catch {
+				disposeSession(sessionManager);
+			}
 		});
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-			clearSession(`session_start:${event.reason}`);
+			const activeSession = getSharedSession();
+			debug(`session_start:${event.reason}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
+			setSharedSession(null);
 		}
 		// Note: "fork" intentionally omitted from restoration. createBranchedSession
 		// copies the parent's persisted bridge entries into the fork; restoring from
@@ -1910,6 +1895,17 @@ export default function (pi: ExtensionAPI) {
 		// session_start so login/logout since load is reflected without /reload.
 		applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
 	}));
+	function disposeSession(sessionManager: ExtensionContext["sessionManager"]): void {
+		const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
+		cancelScheduledSessionPersistence(sessionManager);
+		if (registration.session?.id === sessionId) closeCatalogSession();
+		if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+		if (hasLiveLaneOwner(sessionId)) return;
+		deleteSharedSessionLane(sessionId);
+		deleteQueryLane(sessionId);
+		deleteBillingIdentityLane(sessionId);
+		setSessionConnectorScope(sessionId, "account-default");
+	}
 	pi.on("session_shutdown", (_event, ctx) => disposeSession(ctx.sessionManager));
 	pi.on("model_select", ({ model }) => {
 		if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";

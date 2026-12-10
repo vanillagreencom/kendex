@@ -36,7 +36,7 @@ function managedModelSettings(profile: ClaudeAccountRoute, cwd: string, sources:
 		if (file.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file.path}`);
 		// Claude Code permits user modelPicker settings and ignores checkout ones.
 		// Preserve that boundary when translating a profile into SDK flag settings.
-		if (file.path === paths.user) modelPicker = file.settings.modelPicker as Settings["modelPicker"];
+		if (sources.includes("user") && file.path === paths.user) modelPicker = file.settings.modelPicker as Settings["modelPicker"];
 		const configured = file.settings.env;
 		if (!configured || typeof configured !== "object") continue;
 		const values = configured as Record<string, unknown>;

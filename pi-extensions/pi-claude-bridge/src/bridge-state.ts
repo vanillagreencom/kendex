@@ -56,6 +56,9 @@ export interface SessionState {
 interface SharedSessionLaneStoreV1 {
 	defaultSession: SessionState | null;
 	sessions: Map<string, SessionState | null>;
+	// Independent runners can open the same transcript ID. Older copies of
+	// the bridge can initialize this store before owner counts are available.
+	liveOwners?: Map<string, number>;
 }
 
 const SHARED_SESSION_LANES_SYMBOL = Symbol.for("kendex.pi.claude-bridge.shared-session-lanes.v1");
@@ -72,7 +75,6 @@ function sharedSessionLaneStore(): SharedSessionLaneStoreV1 {
 
 export let extensionApi: ExtensionAPI | undefined;
 export let piUI: ExtensionUIContext | undefined;
-const sessionOwners = new Map<ExtensionAPI, ExtensionUIContext>();
 
 export function getSharedSession(): SessionState | null {
 	const store = sharedSessionLaneStore();
@@ -150,16 +152,23 @@ export function setExtensionApi(next: ExtensionAPI | undefined): void {
 	extensionApi = next;
 }
 
-export function retainSessionOwner(api: ExtensionAPI, ui: ExtensionUIContext): () => void {
-	sessionOwners.set(api, ui);
+export function hasLiveLaneOwner(sessionId: string): boolean {
+	return sharedSessionLaneStore().liveOwners?.has(sessionId) === true;
+}
+
+export function retainSessionOwner(sessionId: string, api: ExtensionAPI, ui: ExtensionUIContext): () => void {
+	const owners = sharedSessionLaneStore().liveOwners ??= new Map();
+	owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
 	extensionApi = api;
 	piUI = ui;
 	return () => {
-		sessionOwners.delete(api);
+		const count = owners.get(sessionId)! - 1;
+		if (count === 0) owners.delete(sessionId);
+		else owners.set(sessionId, count);
+		// Late teardown writes must never be redirected to a different runner.
 		if (extensionApi !== api) return;
-		const remaining = [...sessionOwners].at(-1);
-		extensionApi = remaining?.[0];
-		piUI = remaining?.[1];
+		extensionApi = undefined;
+		piUI = undefined;
 	};
 }
 

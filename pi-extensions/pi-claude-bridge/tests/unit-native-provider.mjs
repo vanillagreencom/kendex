@@ -24,7 +24,10 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
-import { extensionApi, setExtensionApi } from "../src/bridge-state.ts";
+import { extensionApi, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
+import { CONNECTOR_CALL_CUSTOM_TYPE, flushConnectorCallAudit } from "../src/connector-audit.ts";
+import { QueryContext } from "../src/query-state.ts";
+import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
 import { fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { piContext } from "./lib/transcript.mjs";
@@ -151,9 +154,13 @@ it("shows the managed profile's user modelPicker entries missing from Pi", (t) =
 		assert.equal(session.models.getModel("pi-claude", checkoutPicker.options[0].model), undefined);
 
 		writeSources(["project", "local"]);
+		// A profile can point to the checkout's .claude directory. The
+		// admitted project file is still a project source in that case.
+		profile.configDir = join(cwd, ".claude");
 		assert.equal((await session.models.refresh()).errors.size, 0);
 		assert.equal(probeOptions.settings.modelPicker, undefined);
 		assert.equal(session.models.getModel("pi-claude", picker.options[0].model), undefined);
+		assert.equal(session.models.getModel("pi-claude", checkoutPicker.options[0].model), undefined);
 	} finally {
 		await session.stop();
 	}
@@ -161,7 +168,7 @@ it("shows the managed profile's user modelPicker entries missing from Pi", (t) =
 
 it("releases the bridge owner when the Pi SDK disposes its session", (t) => withTempConfigDir(async (cwd) => {
 	useTempSessionConfig(t, cwd);
-	const open = async () => {
+	const open = async (sessionManager = SessionManager.inMemory(cwd)) => {
 		const settingsManager = SettingsManager.inMemory();
 		const resourceLoader = new DefaultResourceLoader({
 			cwd, agentDir: cwd, settingsManager, extensionFactories: [activateBridge],
@@ -169,29 +176,64 @@ it("releases the bridge owner when the Pi SDK disposes its session", (t) => with
 		});
 		await resourceLoader.reload();
 		const { session } = await createAgentSession({
-			cwd, agentDir: cwd, settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(cwd), noTools: true,
+			cwd, agentDir: cwd, settingsManager, resourceLoader, sessionManager, noTools: true,
 		});
 		return session;
 	};
-	const parent = await open();
-	try {
-		await parent.bindExtensions({});
-		const parentApi = extensionApi;
-		assert.ok(parentApi, "the live SDK session owns the bridge API");
-		const sibling = await open();
+	await t.test("preserves the live runner and lane for the same transcript ID", async () => {
+		const firstManager = SessionManager.inMemory(cwd);
+		const secondManager = SessionManager.inMemory(cwd, {}, [firstManager.getHeader()]);
+		const sessionId = firstManager.getSessionId();
+		assert.equal(secondManager.getSessionId(), sessionId);
+		const first = await open(firstManager);
+		const second = await open(secondManager);
 		try {
-			await sibling.bindExtensions({});
-			assert.notEqual(extensionApi, parentApi);
+			let secondApi;
+			const lane = { sessionId: "offline-child-session", cursor: 0, cwd };
+			try {
+				await first.bindExtensions({});
+				const firstApi = extensionApi;
+				await second.bindExtensions({});
+				secondApi = extensionApi;
+				assert.ok(secondApi, "the current SDK runner owns the bridge API");
+				assert.notEqual(secondApi, firstApi);
+				runInRequestLane(sessionId, () => setSharedSession(lane));
+			} finally {
+				first.dispose();
+			}
+			assert.equal(extensionApi, secondApi, "disposing one runner preserves the other runner's API");
+			assert.ok(globalThis[Symbol.for("claude-bridge:primaryInstance")]);
+			assert.equal(runInRequestLane(sessionId, getSharedSession), lane);
 		} finally {
-			sibling.dispose();
+			second.dispose();
 		}
-		assert.equal(extensionApi, parentApi, "the surviving session owns the bridge API");
-	} finally {
-		parent.dispose();
-	}
-	assert.equal(extensionApi, undefined);
-	assert.equal(globalThis[Symbol.for("claude-bridge:primaryInstance")], undefined);
-	assert.equal(globalThis[Symbol.for("claude-bridge:activeStreamSimple")], undefined);
+		assert.equal(extensionApi, undefined);
+		assert.equal(runInRequestLane(sessionId, getSharedSession), null);
+		assert.equal(globalThis[Symbol.for("claude-bridge:primaryInstance")], undefined);
+		assert.equal(globalThis[Symbol.for("claude-bridge:activeStreamSimple")], undefined);
+	});
+	await t.test("drops a closing runner's late connector audit", async () => {
+		const survivor = await open();
+		const outgoing = await open();
+		try {
+			let audit;
+			try {
+				await survivor.bindExtensions({});
+				await outgoing.bindExtensions({});
+				const query = new QueryContext();
+				query.noteChildExecutedToolCall("toolu_dispose", "mcp__claude_ai_Gmail__list_messages");
+				assert.equal(query.childSideCalls.size, 1);
+				audit = Promise.resolve().then(() => flushConnectorCallAudit(query, "abort"));
+			} finally {
+				outgoing.dispose();
+			}
+			await audit;
+			assert.equal(survivor.sessionManager.getEntries().some((entry) => entry.customType === CONNECTOR_CALL_CUSTOM_TYPE), false);
+			assert.equal(extensionApi, undefined);
+		} finally {
+			survivor.dispose();
+		}
+	});
 }));
 
 it("does not read the provider catalog during a tool-result continuation", (t) => withTempConfigDir(async (cwd) => {

@@ -46782,7 +46782,6 @@ function sharedSessionLaneStore() {
 }
 var extensionApi;
 var piUI;
-var sessionOwners = /* @__PURE__ */ new Map();
 function getSharedSession() {
   const store = sharedSessionLaneStore();
   const sessionId = currentRequestLaneId();
@@ -46828,16 +46827,21 @@ function markSessionForRebuild(opts = {}) {
   if (!sharedSession) return;
   setSharedSession({ ...sharedSession, needsRebuild: true, ...opts.forceRotate ? { forceRotate: true } : {} });
 }
-function retainSessionOwner(api, ui2) {
-  sessionOwners.set(api, ui2);
+function hasLiveLaneOwner(sessionId) {
+  return sharedSessionLaneStore().liveOwners?.has(sessionId) === true;
+}
+function retainSessionOwner(sessionId, api, ui2) {
+  const owners = sharedSessionLaneStore().liveOwners ??= /* @__PURE__ */ new Map();
+  owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
   extensionApi = api;
   piUI = ui2;
   return () => {
-    sessionOwners.delete(api);
+    const count = owners.get(sessionId) - 1;
+    if (count === 0) owners.delete(sessionId);
+    else owners.set(sessionId, count);
     if (extensionApi !== api) return;
-    const remaining = [...sessionOwners].at(-1);
-    extensionApi = remaining?.[0];
-    piUI = remaining?.[1];
+    extensionApi = void 0;
+    piUI = void 0;
   };
 }
 function safeNotify(message, level = "warning") {
@@ -51977,7 +51981,7 @@ function managedModelSettings(profile, cwd, sources) {
   };
   for (const file2 of readSettingsFiles(["user", "project", "local"].filter((source) => sources.includes(source)).map((source) => paths[source]))) {
     if (file2.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file2.path}`);
-    if (file2.path === paths.user) modelPicker = file2.settings.modelPicker;
+    if (sources.includes("user") && file2.path === paths.user) modelPicker = file2.settings.modelPicker;
     const configured = file2.settings.env;
     if (!configured || typeof configured !== "object") continue;
     const values = configured;
@@ -53790,24 +53794,6 @@ function index_default(pi4) {
     host2[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
     host2[CLAUDE_BILLING_IDENTITY_SYMBOL] = BRIDGE_BILLING_IDENTITY;
   }
-  const clearSession = (event) => {
-    const activeSession = getSharedSession();
-    debug(`${event}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
-    setSharedSession(null);
-  };
-  const disposeSession = (sessionManager) => {
-    const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
-    runInRequestLane(sessionId, () => {
-      cancelScheduledSessionPersistence(sessionManager);
-      clearSession("session teardown");
-      if (registration.session?.id === sessionId) closeCatalogSession();
-      if (liveRegistrations === 0) releaseProviderTokens("session teardown");
-    });
-    deleteSharedSessionLane(sessionId);
-    deleteQueryLane(sessionId);
-    deleteBillingIdentityLane(sessionId);
-    setSessionConnectorScope(sessionId, "account-default");
-  };
   installSettingsCacheRefresh(pi4);
   pi4.on("session_start", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
     const { sessionManager } = ctx2;
@@ -53823,18 +53809,36 @@ function index_default(pi4) {
       projectTrusted: ctx2.isProjectTrusted?.() === true,
       modelRegistry: ctx2.modelRegistry && new WeakRef(ctx2.modelRegistry),
       lifetime,
-      releaseOwner: retainSessionOwner(pi4, ctx2.ui)
+      releaseOwner: retainSessionOwner(sessionId, pi4, ctx2.ui)
     };
     liveRegistrations += 1;
     registration.session.unregisterCleanup = piAi2.registerSessionResourceCleanup?.((disposedSessionId) => {
-      if (disposedSessionId === sessionId) disposeSession(sessionManager);
+      if (disposedSessionId !== sessionId) return;
+      try {
+        pi4.getFlag("claude-bridge-dispose-probe");
+      } catch {
+        disposeSession(sessionManager);
+      }
     });
     if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
-      clearSession(`session_start:${event.reason}`);
+      const activeSession = getSharedSession();
+      debug(`session_start:${event.reason}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
+      setSharedSession(null);
     }
     if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx2);
     applyProviderRegistration(pi4, registration, `session_start:${event.reason}`);
   }));
+  function disposeSession(sessionManager) {
+    const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
+    cancelScheduledSessionPersistence(sessionManager);
+    if (registration.session?.id === sessionId) closeCatalogSession();
+    if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+    if (hasLiveLaneOwner(sessionId)) return;
+    deleteSharedSessionLane(sessionId);
+    deleteQueryLane(sessionId);
+    deleteBillingIdentityLane(sessionId);
+    setSessionConnectorScope(sessionId, "account-default");
+  }
   pi4.on("session_shutdown", (_event, ctx2) => disposeSession(ctx2.sessionManager));
   pi4.on("model_select", ({ model }) => {
     if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
