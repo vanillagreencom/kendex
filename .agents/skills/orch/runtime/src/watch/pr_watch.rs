@@ -15,6 +15,7 @@
 //! Other reducer failures with empty stdout refuse the pass as
 //! `reducer-failed`.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::time::Duration;
@@ -49,6 +50,11 @@ pub struct Context {
     pub err: String,
 }
 
+pub(super) struct Reduction {
+    pub(super) context: Option<Context>,
+    pub(super) resume_prs: BTreeSet<String>,
+}
+
 /// A reducer line's repository prefix: `<repo>\t<line>`.
 fn prefixed(repo: &str, text: &str) -> String {
     text.lines()
@@ -56,18 +62,40 @@ fn prefixed(repo: &str, text: &str) -> String {
         .collect()
 }
 
-/// The key of one reducer line: `<pr>\t<kind>`,
-/// the head appended to a `refresh-ready` or `ci-failed` kind, since each
-/// head needs its own report; a line of fewer than three columns has none.
-fn key_of(line: &str) -> Option<String> {
-    let mut columns = line.split('\t');
-    let pr = columns.next()?;
-    let head = columns.next()?;
-    let kind = columns.next()?;
-    if matches!(kind, "refresh-ready" | "ci-failed") {
-        Some(format!("{pr}\t{kind}:{head}"))
-    } else {
-        Some(format!("{pr}\t{kind}"))
+/// The numbered findings emitted by the GitHub skill's `pr-watch.sh`.
+struct Finding<'a> {
+    pr: &'a str,
+    head: &'a str,
+    kind: &'a str,
+}
+
+impl<'a> Finding<'a> {
+    fn of(line: &'a str) -> Option<Self> {
+        let mut columns = line.split('\t');
+        Some(Self {
+            pr: columns.next()?,
+            head: columns.next()?,
+            kind: columns.next()?,
+        })
+    }
+
+    /// Each head needs its own `refresh-ready` or `ci-failed` report.
+    fn key(&self) -> String {
+        let Self { pr, head, kind } = self;
+        if matches!(*kind, "refresh-ready" | "ci-failed") {
+            format!("{pr}\t{kind}:{head}")
+        } else {
+            format!("{pr}\t{kind}")
+        }
+    }
+
+    fn releases_park(&self) -> bool {
+        // An error or a moved head needs another read. A refresh-ready
+        // finding takes the consumer refresh approval route.
+        matches!(
+            self.kind,
+            "threads-open" | "changes-requested" | "ci-failed" | "disarmed" | "awaiting-stale"
+        )
     }
 }
 
@@ -89,12 +117,13 @@ pub(super) fn pass(
     first_pass: bool,
     baseline: &Baseline,
     produced: &mut Produced,
-) -> crate::error::Result<Option<Context>> {
+) -> crate::error::Result<Reduction> {
     let mut rc_max = 0;
     let mut out_all = String::new();
     let mut err_all = String::new();
     let mut event_out = String::new();
     let mut event = false;
+    let mut resume_prs = BTreeSet::new();
     let mut pass_keys: Vec<(String, Vec<String>)> = Vec::new();
     for repo in repos {
         let prior: Vec<String> = baseline
@@ -135,7 +164,14 @@ pub(super) fn pass(
         let mut new_keys = Vec::new();
         let mut new_lines = String::new();
         for line in out.lines() {
-            let Some(key) = key_of(line) else { continue };
+            let Some(finding) = Finding::of(line) else {
+                continue;
+            };
+            // A standing finding is still current when no event is due.
+            if finding.releases_park() {
+                resume_prs.insert(format!("{repo}#{}", finding.pr));
+            }
+            let key = finding.key();
             if !prior.contains(&key) {
                 new_keys.push(key.clone());
                 new_lines.push_str(line);
@@ -263,7 +299,10 @@ pub(super) fn pass(
             value: keys.join("\n"),
         });
     }
-    Ok(context)
+    Ok(Reduction {
+        context,
+        resume_prs,
+    })
 }
 
 /// One reducer run for `repo`: `GH_REPO` names
@@ -312,6 +351,7 @@ mod tests {
     /// preempting kinds.
     #[test]
     fn a_reducer_line_keys_on_its_number_and_kind_with_the_head_where_it_matters() {
+        let key_of = |line| Finding::of(line).map(|finding| finding.key());
         assert_eq!(
             key_of("12\tabcdef01\tthreads-open\t2 unresolved"),
             Some("12\tthreads-open".to_owned())
