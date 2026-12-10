@@ -321,6 +321,35 @@ release_run() { # [ENV...] -> rc, stdout records, origin heads
     "$(git --git-dir="$RELEASE_ORIGIN" for-each-ref --format='%(refname:short)' refs/heads/ | paste -s -d , -)"
 }
 
+# A tag on the held tip would follow the deletion under push.followTags.
+release_world follow-tags
+git --git-dir="$RELEASE_ORIGIN" update-ref refs/heads/ken-r refs/heads/main
+git -C "$RELEASE_MAIN" -c tag.gpgSign=false tag -a local-release-tag -m 'local tag'
+git -C "$RELEASE_MAIN" config push.followTags true
+assert_eq "$(release_run)" \
+  "rc=0 out=worktree-branch-deleted: ken-r err= heads=main" \
+  "tag following does not prevent deletion of the held branch"
+assert_eq "$(git --git-dir="$RELEASE_ORIGIN" for-each-ref --format='%(refname)' refs/tags/)" "" \
+  "branch release leaves the annotated tag local"
+
+# Recursive push mode `only` would skip the parent repository's deletion.
+release_world recurse-submodules
+RELEASE_SUBMODULE="$(dirname "$RELEASE_ORIGIN")/submodule.git"
+git init -q --bare -b main "$RELEASE_SUBMODULE"
+fixture_quiet "$RELEASE_SUBMODULE"
+git -C "$RELEASE_MAIN" push -q "$RELEASE_SUBMODULE" main
+git -C "$RELEASE_MAIN" -c gc.auto=0 -c maintenance.auto=false -c protocol.file.allow=always \
+  submodule add -q "$RELEASE_SUBMODULE" submodule
+git -C "$RELEASE_MAIN" commit -qm 'register submodule'
+git -C "$RELEASE_MAIN" push -q --force origin main main:ken-r
+RELEASE_SUBMODULE_REFS="$(git --git-dir="$RELEASE_SUBMODULE" for-each-ref --format='%(objectname) %(refname)')"
+git -C "$RELEASE_MAIN" config push.recurseSubmodules only
+assert_eq "$(release_run)" \
+  "rc=0 out=worktree-branch-deleted: ken-r err= heads=main" \
+  "branch release deletes the parent ref with submodule-only push configured"
+assert_eq "$(git --git-dir="$RELEASE_SUBMODULE" for-each-ref --format='%(objectname) %(refname)')" \
+  "$RELEASE_SUBMODULE_REFS" "branch release leaves submodule refs untouched"
+
 # A keep-current merge driver the checkout configures resolves the trial
 # merge's conflict to main's own tree.
 release_world driver
