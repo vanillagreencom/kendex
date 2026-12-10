@@ -1294,6 +1294,115 @@ fn transfer_command(cwd: &Path) -> Command {
     command
 }
 
+#[test]
+fn controller_transfer_distinguishes_admission_refusal_from_unknown() {
+    use agent_runtime::controller::transition::{Request, transition};
+    use agent_runtime::journal::Env;
+    use agent_runtime::record::lock_path;
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let record = cwd.join("fleet.json");
+    let request = cwd.join("request.json");
+    let socket = cwd.join("tmux.sock");
+    let controller = json!({
+        "generation": 1, "runtime": "tmux", "harness": "copilot", "cwd": cwd,
+        "server": "42", "server_start": 9, "server_socket": socket, "pane": "%1",
+    });
+    let body = json!({
+        "expected": controller, "cause": "dead", "brief_file": cwd.join("brief.md"),
+        "successor": {"harness": "claude", "cwd": cwd, "handoff": cwd.join("handoff.md")},
+    });
+    std::fs::write(&request, body.to_string()).unwrap();
+    let mut fleet = serde_json::from_value(json!({"controller": controller})).unwrap();
+    let fresh = serde_json::to_string(&fleet).unwrap();
+    let transfer = Request::RequestTransfer(Box::new(serde_json::from_value(body).unwrap()));
+    transition(&record, &mut fleet, &transfer, &Env::system().unwrap()).unwrap();
+    let standing = serde_json::to_string(&fleet).unwrap();
+
+    // A directory at the lock path refuses the actual read-write open even
+    // when the test runner can bypass file permissions.
+    let lock = lock_path(&record);
+    let rows = [
+        (
+            "verify",
+            fresh.as_str(),
+            "0",
+            false,
+            "setting-invalid",
+            Some("refused"),
+        ),
+        (
+            "fresh lock",
+            fresh.as_str(),
+            "6",
+            true,
+            "io-failed",
+            Some("refused"),
+        ),
+        (
+            "standing lock",
+            standing.as_str(),
+            "6",
+            true,
+            "io-failed",
+            None,
+        ),
+        ("unread fleet", "{", "0", false, "json-invalid", None),
+    ];
+    for (case, fleet, verify, lock_blocked, key, admission) in rows {
+        std::fs::write(&record, fleet).unwrap();
+        if lock_blocked {
+            std::fs::create_dir(&lock).unwrap();
+        }
+        let output = transfer_command(&cwd)
+            .args(["controller", "transfer", "--effect-exit", "--record"])
+            .arg(&record)
+            .arg("--request")
+            .arg(&request)
+            .arg("--socket")
+            .arg(&socket)
+            .arg("--mail-program")
+            .arg(cwd.join("mail"))
+            .arg("--mail-root")
+            .arg(&cwd)
+            .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", verify)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{case}: {}",
+            isolation::stderr(&output)
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["ok"], false, "{case}: {reply}");
+        assert_eq!(reply["refusal"]["key"], key, "{case}: {reply}");
+        let fields: Vec<(String, String)> =
+            serde_json::from_value(reply["refusal"]["fields"].clone()).unwrap();
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+        };
+        assert_eq!(field("transfer_admission"), admission, "{case}: {reply}");
+        if lock_blocked {
+            assert_eq!(field("operation"), Some("open-lock"), "{case}: {reply}");
+            assert_eq!(field("path"), lock.to_str(), "{case}: {reply}");
+            std::fs::remove_dir(&lock).unwrap();
+        }
+        if case == "verify" {
+            assert_eq!(
+                field("key"),
+                Some("AGENT_RUNTIME_TMUX_VERIFY_SECS"),
+                "{reply}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), fleet, "{case}");
+    }
+}
+
 /// `inspect` on a record written at `path`, the reply's result.
 fn inspect(path: &std::path::Path, record: &serde_json::Value) -> serde_json::Value {
     std::fs::write(path, serde_json::to_vec(record).unwrap()).unwrap();

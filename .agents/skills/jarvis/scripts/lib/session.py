@@ -94,21 +94,9 @@ def transfer_failure(recorded, submission):
 
 
 def transfer_admission_refused(refusal):
-    key, fields = refusal.get("key"), refusal.get("fields")
-    if not key or fields is None:
-        return False
-    fields = dict(fields)
-    # controller::run tags dispatch errors after admission. With
-    # --effect-exit, hand_over can also refuse without the tag while
-    # computing job_bound or reading the settled intent and its fleet.
-    if "persisted_intent" in fields:
-        return False
-    if key == "setting-invalid":
-        return fields.get("key") not in (None, "AGENT_RUNTIME_TMUX_VERIFY_SECS")
-    return key not in {
-        "io-failed", "json-invalid", "record-missing", "record-shape", "record-stamped", "intent-unknown",
-        "unsupported-open-transfer", "lane-tmux-endpoint-invalid", "lane-tmux-endpoint-conflict",
-    }
+    fields = refusal.get("fields")
+    # Only controller::run can attest that a fresh transfer was refused.
+    return bool(refusal.get("key") and isinstance(fields, list) and ["transfer_admission", "refused"] in fields)
 
 
 # Reasons that name no cause by themselves: a refusal of one carries its
