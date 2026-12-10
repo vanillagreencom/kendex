@@ -10,6 +10,8 @@
 //! running one moves no other, each resumes from its own pass stamp after
 //! a restart, and the heartbeat is due every `max-loops × interval` seconds
 //! from the last heartbeat, never moved by an event.
+//! Between heartbeats the shared thread also reads accounts and checks
+//! the launch queue at the next reset the roster reported.
 //!
 //! A due duty that finds nothing emits no line, so the session it follows
 //! is not woken; the heartbeat is the only periodic line. A duty hands back
@@ -181,6 +183,7 @@ pub struct Runner<'a> {
     cadences: Cadences,
     mark_repeat: u32,
     bodies: Vec<(Duty, Body<'a>)>,
+    account_reset: Option<Body<'a>>,
     /// The placed program this runner runs as, followed against its
     /// install's sources; `None` follows nothing.
     program: Option<Program>,
@@ -270,6 +273,7 @@ impl<'a> Runner<'a> {
             cadences,
             mark_repeat: watch.mark_repeat,
             bodies: Vec::new(),
+            account_reset: None,
             program: None,
         };
         // The heartbeat's line with the fields the runner holds; its pass
@@ -293,6 +297,10 @@ impl<'a> Runner<'a> {
         self.bodies.push((duty, body));
     }
 
+    fn register_account_reset(&mut self, body: Body<'a>) {
+        self.account_reset = Some(body);
+    }
+
     pub fn cadences(&self) -> &Cadences {
         &self.cadences
     }
@@ -307,6 +315,7 @@ impl<'a> Runner<'a> {
     pub fn run(mut self) -> Result<Ended> {
         let held = self.claim()?;
         let bodies = std::mem::take(&mut self.bodies);
+        let account_reset = self.account_reset.take();
         let outcome = claim::record_flags(
             &self.paths,
             &self.identity,
@@ -317,7 +326,7 @@ impl<'a> Runner<'a> {
                 repos: self.flags.repos.clone(),
             },
         )
-        .and_then(|()| self.serve(held, bodies));
+        .and_then(|()| self.serve(held, bodies, account_reset));
         // The claim is released whatever ended the run, where it still
         // names this runner, so a stop leaves no record a successor must
         // read gone first and a moved claim is left to its holder.
@@ -432,7 +441,12 @@ impl<'a> Runner<'a> {
         clippy::disallowed_methods,
         reason = "the runner's start: the one instant the schedules count from, read off the injected clock"
     )]
-    fn serve(&self, held: Held, bodies: Vec<(Duty, Body<'a>)>) -> Result<Ended> {
+    fn serve(
+        &self,
+        held: Held,
+        bodies: Vec<(Duty, Body<'a>)>,
+        mut account_reset: Option<Body<'a>>,
+    ) -> Result<Ended> {
         // A resumed claim's log is the one its readers follow: a fresh
         // start's emptying was this process's first start's.
         let (opening, fresh) = match held {
@@ -520,11 +534,11 @@ impl<'a> Runner<'a> {
                     let mail_body = &mut mail_body;
                     let failure = &failure;
                     s.spawn(move || {
-                        let ended = thread.serve(mail, mail_body);
+                        let ended = thread.serve(mail, mail_body, None);
                         thread.ended(ended, failure);
                     });
                 }
-                let ended = thread.serve(&mut shared, &mut shared_body);
+                let ended = thread.serve(&mut shared, &mut shared_body, account_reset.as_mut());
                 thread.ended(ended, &failure);
             });
             if let Some(error) = lock(&failure).take() {
@@ -675,8 +689,16 @@ impl Thread<'_, '_> {
         clippy::disallowed_methods,
         reason = "the scheduler's own reads of the one injected clock: what is due, and the wait until the next due time or the next read of the stop request"
     )]
-    fn serve(&self, schedule: &mut Schedule, bodies: &mut [(Duty, Body)]) -> Result<()> {
-        let mut failures: BTreeMap<Duty, u64> = BTreeMap::new();
+    fn serve<'body>(
+        &self,
+        schedule: &mut Schedule,
+        bodies: &mut [(Duty, Body<'body>)],
+        mut account_reset: Option<&mut Body<'body>>,
+    ) -> Result<()> {
+        let mut reset_at = account_reset
+            .as_ref()
+            .and_then(|_| heartbeat::account_reset_at(&lock(self.store).baseline));
+        let mut failures: BTreeMap<(Duty, bool), u64> = BTreeMap::new();
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(());
@@ -700,9 +722,25 @@ impl Thread<'_, '_> {
             {
                 return Ok(());
             }
-            for duty in due {
-                let Some((_, body)) = bodies.iter_mut().find(|(d, _)| *d == duty) else {
-                    unreachable!("a schedule carries only registered duties")
+            // Check the wall clock at each stop-check slice. A regular
+            // heartbeat due in the same pass already reads the accounts.
+            let reset_due = reset_at.is_some_and(|at| at <= epoch(self.clock))
+                && !due.contains(&Duty::Heartbeat);
+            let passes = due
+                .into_iter()
+                .map(|duty| (duty, false))
+                .chain(reset_due.then_some((Duty::Heartbeat, true)));
+            for (duty, reset_only) in passes {
+                let body = if reset_only {
+                    account_reset
+                        .as_deref_mut()
+                        .expect("a registered reset body")
+                } else {
+                    &mut bodies
+                        .iter_mut()
+                        .find(|(d, _)| *d == duty)
+                        .expect("a schedule carries only registered duties")
+                        .1
                 };
                 let started = self.clock.now();
                 let started_wall = epoch(self.clock);
@@ -735,10 +773,10 @@ impl Thread<'_, '_> {
                 match produced.failed.take() {
                     None if produced.unjudged => {}
                     None => {
-                        failures.remove(&duty);
+                        failures.remove(&(duty, reset_only));
                     }
                     Some(cause) => {
-                        let count = failures.entry(duty).or_insert(0);
+                        let count = failures.entry((duty, reset_only)).or_insert(0);
                         *count += 1;
                         // The cause is said once, here, for the launcher's
                         // record of this run's stderr; the line carries the
@@ -764,11 +802,20 @@ impl Thread<'_, '_> {
                     Anchor::End => (ended, ended_wall),
                 };
                 let next_due = produced.next_due;
-                let stamp = stamped.then_some(Change::Pass { duty, at });
+                let stamp = (stamped && !reset_only).then_some(Change::Pass { duty, at });
                 commit(self.store, produced, stamp)?;
-                schedule.advance(duty, anchor);
-                if let Some(at) = next_due {
-                    schedule.wake(duty, at);
+                if duty == Duty::Heartbeat && account_reset.is_some() {
+                    reset_at = if stamped {
+                        heartbeat::account_reset_at(&lock(self.store).baseline)
+                    } else {
+                        None
+                    };
+                }
+                if !reset_only {
+                    schedule.advance(duty, anchor);
+                    if let Some(at) = next_due {
+                        schedule.wake(duty, at);
+                    }
                 }
             }
             let now = self.clock.now();
@@ -883,4 +930,132 @@ pub fn status(paths: &Paths) -> Result<Status> {
         events: events::line_count(&paths.log)?,
         log: paths.log.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{self, Flags as SettingsFlags};
+    use agent_runtime::clock::SystemClock;
+    use agent_runtime::process;
+    use agent_runtime::settings::Roots;
+
+    struct ResetClock {
+        start: Instant,
+        elapsed: Mutex<Duration>,
+    }
+
+    impl Clock for ResetClock {
+        fn now(&self) -> Instant {
+            self.start + *lock(&self.elapsed)
+        }
+
+        fn wall(&self) -> std::time::SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_000) + *lock(&self.elapsed)
+        }
+
+        fn sleep(&self, wait: Duration) {
+            let mut elapsed = lock(&self.elapsed);
+            *elapsed += wait;
+            assert!(
+                *elapsed <= Duration::from_secs(41),
+                "watch did not reach its second heartbeat"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the fixture starts an isolated watch with its own process identity and drives its clock"
+    )]
+    fn account_reset_runs_between_heartbeats_without_moving_other_duties() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = Paths::of(&root.join("fleet.json")).unwrap();
+        let settings = settings::load(
+            &Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &SettingsFlags {
+                state_dir: Some(root),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let clock = ResetClock {
+            start: SystemClock.now(),
+            elapsed: Mutex::new(Duration::ZERO),
+        };
+        let Reading::Live(identity) = process::identity(std::process::id()) else {
+            panic!("test process identity is unreadable");
+        };
+        let heartbeat_times = Mutex::new(Vec::new());
+        let reset_times = Mutex::new(Vec::new());
+        let tracker_times = Mutex::new(Vec::new());
+        let mut runner = Runner::new(
+            paths.clone(),
+            &clock,
+            &settings,
+            Flags {
+                interval: Duration::from_secs(10),
+                max_loops: 2,
+                since: None,
+                repos: Vec::new(),
+                fresh: false,
+            },
+            identity.clone(),
+            Recorded {
+                pane: "none".into(),
+                script: "orch-runtime".into(),
+                cwd: ".".into(),
+            },
+        )
+        .unwrap();
+        runner.register(
+            Duty::Tracker,
+            Box::new(|tick| {
+                lock(&tracker_times).push(tick.wall);
+                Ok(Produced::default())
+            }),
+        );
+        runner.register(
+            Duty::Heartbeat,
+            Box::new(|tick| {
+                let mut times = lock(&heartbeat_times);
+                times.push(tick.wall);
+                let mut produced = Produced::default();
+                if times.len() == 1 {
+                    produced.changes.push(Change::Set {
+                        kind: "account-reset".into(),
+                        identity: "fleet".into(),
+                        value: "1027".into(),
+                    });
+                } else {
+                    claim::request_stop(&paths, &identity).unwrap();
+                }
+                Ok(produced)
+            }),
+        );
+        runner.register_account_reset(Box::new(|tick| {
+            lock(&reset_times).push(tick.wall);
+            assert_eq!(tick.baseline.passes.get(&Duty::Heartbeat), Some(&1_020));
+            Ok(Produced {
+                changes: vec![Change::Clear {
+                    kind: "account-reset".into(),
+                    identity: "fleet".into(),
+                }],
+                ..Produced::default()
+            })
+        }));
+        runner.run().unwrap();
+        assert_eq!(*lock(&reset_times), vec![1_027]);
+        assert_eq!(*lock(&heartbeat_times), vec![1_020, 1_040]);
+        assert_eq!(
+            *lock(&tracker_times),
+            vec![1_000, 1_010, 1_020, 1_030, 1_040]
+        );
+    }
 }

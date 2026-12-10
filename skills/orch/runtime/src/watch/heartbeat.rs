@@ -9,8 +9,7 @@
 //! the standing tracker quota receipt; the reducer's attention; and one line
 //! naming the open unblocked items no lane holds. The tracker, GitHub and
 //! verification duties' slots supply its inventory. The queue verdicts
-//! use live admission reads. The body hands back `next_due: None`, so
-//! nothing it does moves its own due time.
+//! use live admission reads.
 //!
 //! Ahead of the line stand the `lane-ended` lines of the lanes whose
 //! harness ended while no read says their item ended (`watch::ended`), over
@@ -27,12 +26,11 @@
 //!
 //! The roster read also compares each account's status, verdict and
 //! binding reset with the reading the baseline holds under its `account`
-//! row: an `account` event ahead of the heartbeat line when one changed,
-//! the row advanced after the line is durable. This body is the one duty
-//! that reads the roster, so the comparison runs on the heartbeat's
-//! cadence. A roster that could not be read is the pass's partial failure
-//! and moves no row: the next readable pass compares against the last
-//! reading, never against nothing.
+//! row: an `account` event when one changed, with the row advanced after
+//! the line is durable. The earliest future binding reset schedules an
+//! extra roster and launch-queue read between regular heartbeats. A
+//! roster that could not be read is the pass's partial failure and keeps
+//! every account comparison row for the next readable pass.
 //!
 //! The roster is the listing under the machine's own retirement
 //! statement, so a retired account keeps its figures in the roster and a
@@ -44,6 +42,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::Error;
@@ -57,7 +56,7 @@ use crate::ops::{CLOUD_KIND, Clis, accounts, lane};
 use crate::settings::Settings;
 use crate::watch::tracker::{OpenHold, OwedItem, Shared, TerminalState, priority_rank};
 use crate::watch::verifying::Lines;
-use crate::watch::{Body, Change, Event, Produced, Runner, Tick, ended, github};
+use crate::watch::{Baseline, Body, Change, Event, Produced, Runner, Tick, ended, github};
 use agent_runtime::accounts::{Naming, PickAnswer, PickRequest, ReadTime, Roster, text_or_dash};
 use agent_runtime::harness::Harness;
 use agent_runtime::journal::Env;
@@ -89,11 +88,24 @@ pub struct Context {
 }
 
 pub fn body<'a>(ctx: Context) -> Body<'a> {
-    with_recovery(None, ctx)
+    with_recovery(None, Arc::new(ctx))
 }
 
-fn with_recovery<'a>(mut recovery: Option<String>, ctx: Context) -> Body<'a> {
-    Box::new(move |tick: &Tick| Ok(run(&ctx, tick, recovery.take())))
+enum Pass {
+    Heartbeat { recovery: Option<String> },
+    AccountReset,
+}
+
+fn with_recovery<'a>(mut recovery: Option<String>, ctx: Arc<Context>) -> Body<'a> {
+    Box::new(move |tick| {
+        Ok(run(
+            &ctx,
+            tick,
+            Pass::Heartbeat {
+                recovery: recovery.take(),
+            },
+        ))
+    })
 }
 
 /// Register the body on `runner`, replacing the runner's
@@ -119,24 +131,27 @@ pub fn register(
     locking: Locking,
     recovery: Option<String>,
 ) {
-    let body = |ctx| with_recovery(recovery, ctx);
+    let ctx = Arc::new(Context {
+        settings: settings.clone(),
+        path: path.to_path_buf(),
+        max_loops,
+        interval,
+        since,
+        repos,
+        gh: PathBuf::from("gh"),
+        shared,
+        verifying,
+        locking,
+        nonce: env.nonce,
+        owner: env.owner.clone(),
+    });
     runner.register(
         crate::schedule::Duty::Heartbeat,
-        body(Context {
-            settings: settings.clone(),
-            path: path.to_path_buf(),
-            max_loops,
-            interval,
-            since,
-            repos,
-            gh: PathBuf::from("gh"),
-            shared,
-            verifying,
-            locking,
-            nonce: env.nonce,
-            owner: env.owner.clone(),
-        }),
+        with_recovery(recovery, Arc::clone(&ctx)),
     );
+    runner.register_account_reset(Box::new(move |tick| {
+        Ok(run(&ctx, tick, Pass::AccountReset))
+    }));
 }
 
 /// A read that did not answer, said once on stderr for the launcher's
@@ -239,6 +254,36 @@ fn open_lines(
 
 /// The baseline row kind each account's reading is kept under.
 const ACCOUNT_ROW: &str = "account";
+const ACCOUNT_RESET_ROW: &str = "account-reset";
+
+pub(super) fn account_reset_at(baseline: &Baseline) -> Option<u64> {
+    baseline.get(ACCOUNT_RESET_ROW, "fleet")?.parse().ok()
+}
+
+fn schedule_account_reset(listing: Option<&Roster>, tick: &Tick) -> Option<Change> {
+    let recorded = account_reset_at(tick.baseline);
+    // An incomplete roster cannot cancel a known future reset.
+    let incomplete = listing.is_none_or(|listing| listing.provider_failure.is_some());
+    let next = listing
+        .into_iter()
+        .flat_map(|listing| &listing.rows)
+        .filter_map(|row| clock::epoch_secs(row.binding_resets_at.as_deref()?))
+        .chain(recorded.filter(|_| incomplete))
+        .filter(|&reset| reset > tick.wall)
+        .min();
+    match next {
+        Some(reset) if Some(reset) != recorded => Some(Change::Set {
+            kind: ACCOUNT_RESET_ROW.to_owned(),
+            identity: "fleet".to_owned(),
+            value: reset.to_string(),
+        }),
+        None if tick.baseline.get(ACCOUNT_RESET_ROW, "fleet").is_some() => Some(Change::Clear {
+            kind: ACCOUNT_RESET_ROW.to_owned(),
+            identity: "fleet".to_owned(),
+        }),
+        _ => None,
+    }
+}
 
 /// The account comparison over one listing: per
 /// record the `status|verdict|resets` reading beside the row's
@@ -705,7 +750,22 @@ pub(super) fn admission_host<'a>(settings: &'a Settings, gh: &Path) -> Host<'a> 
         .judging(settings)
 }
 
-fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
+fn run(ctx: &Context, tick: &Tick, pass: Pass) -> Produced {
+    let time = ReadTime {
+        snapshot: tick.wall,
+        clock: tick.clock,
+    };
+    let roster = accounts::roster_in_fleet(&ctx.settings, None, time, &ctx.path);
+    produce(ctx, tick, pass, time, roster)
+}
+
+fn produce(
+    ctx: &Context,
+    tick: &Tick,
+    pass: Pass,
+    time: ReadTime<'_>,
+    roster: std::result::Result<Roster, String>,
+) -> Produced {
     let host = admission_host(&ctx.settings, &ctx.gh);
     let (owed, priorities, quota, open, github, (open_items, terminal), mut ranking_current) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
@@ -729,15 +789,8 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
     );
     // The roster, the listing under the fleet's own host (the provider
     // `ORCH_LANE_HOST` names, else this machine), read once through the
-    // accounts judge: the account events ahead of the heartbeat line, then
-    // the roster lines under it; the owed verdicts of records on that same
-    // host reuse it. A roster that could not be read is the pass's partial
-    // failure with the `account-unread` fields, said by the runner.
-    let time = ReadTime {
-        snapshot: tick.wall,
-        clock: tick.clock,
-    };
-    let roster = accounts::roster_in_fleet(&ctx.settings, None, time, &ctx.path);
+    // accounts judge. Account events precede the rest of the output and
+    // the owed verdicts of records on that same host reuse the listing.
     let (mut events, mut changes, mut failed) = match &roster {
         Ok(listing) => {
             let (events, changes) = check_accounts(listing, tick);
@@ -752,6 +805,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             )),
         ),
     };
+    changes.extend(schedule_account_reset(roster.as_ref().ok(), tick));
     // The ended lanes, ahead of the heartbeat line as the account events
     // are. Each cause is said beside any other failure of the pass: a host
     // whose list did not read keeps its lanes' notice stops.
@@ -762,10 +816,6 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         }
         None => failed = Some(cause),
     };
-    let items = ended::Items {
-        open: open_items.as_ref(),
-        terminal: &terminal,
-    };
     let rank = |item: &str| priority_rank(priorities.as_ref().and_then(|p| p.get(item).copied()));
     let compare_owed = owed.as_ref().is_some_and(|items| {
         items
@@ -774,80 +824,96 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
             .is_some_and(|(first, last)| rank(&first.id) != rank(&last.id))
     });
     let mut fleet = read_fleet(&ctx.path, compare_owed);
-    match &fleet {
-        Ok(fleet) => {
-            let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
-            let listed = ended::listed(&scripts, fleet, &items);
-            for cause in listed.failed {
-                fail(cause);
+    let regular = matches!(pass, Pass::Heartbeat { .. });
+    if let Pass::Heartbeat { recovery } = pass {
+        let items = ended::Items {
+            open: open_items.as_ref(),
+            terminal: &terminal,
+        };
+        match &fleet {
+            Ok(fleet) => {
+                let scripts = crate::watch::overseer::scripts_dir(&ctx.settings.roots.project);
+                let listed = ended::listed(&scripts, fleet, &items);
+                for cause in listed.failed {
+                    fail(cause);
+                }
+                events.extend(ended::events(fleet, &items, &listed.stops, tick.baseline));
             }
-            events.extend(ended::events(fleet, &items, &listed.stops, tick.baseline));
+            Err(e) => {
+                fail(format!("ended-lanes-unread cause={e}"));
+            }
         }
-        Err(e) => {
-            fail(format!("ended-lanes-unread cause={e}"));
+        let mut lanes: Option<Lanes<'_>> = fleet.as_ref().ok().map(|fleet| {
+            fleet
+                .lanes
+                .iter()
+                .map(|lane| (lane.item.as_str(), (lane, lane.status.in_flight())))
+                .collect()
+        });
+        for event in &events {
+            if let Event::LaneEnded { item, .. } = event
+                && let Some((_, active)) = lanes
+                    .as_mut()
+                    .and_then(|lanes| lanes.get_mut(item.as_str()))
+            {
+                *active = false;
+            }
         }
-    }
-    let mut lanes: Option<Lanes<'_>> = fleet.as_ref().ok().map(|fleet| {
-        fleet
-            .lanes
-            .iter()
-            .map(|lane| (lane.item.as_str(), (lane, lane.status.in_flight())))
-            .collect()
-    });
-    for event in &events {
-        if let Event::LaneEnded { item, .. } = event
-            && let Some((_, active)) = lanes
-                .as_mut()
-                .and_then(|lanes| lanes.get_mut(item.as_str()))
-        {
-            *active = false;
+        events.push(Event::Heartbeat {
+            loops: ctx.max_loops,
+            interval: ctx.interval,
+            since: ctx.since.clone(),
+        });
+        let mut body = |line: String| events.push(Event::Body { line });
+        recovery.into_iter().for_each(&mut body);
+        let bot_fix = github
+            .as_ref()
+            .map(|g| g.bot_fix.clone())
+            .unwrap_or_default();
+        let mut idle = Vec::new();
+        if lanes.is_none() {
+            idle.push(LANES_UNREAD.to_owned());
         }
-    }
-    events.push(Event::Heartbeat {
-        loops: ctx.max_loops,
-        interval: ctx.interval,
-        since: ctx.since.clone(),
-    });
-    let mut body = |line: String| events.push(Event::Body { line });
-    recovery.into_iter().for_each(&mut body);
-    let bot_fix = github
-        .as_ref()
-        .map(|g| g.bot_fix.clone())
-        .unwrap_or_default();
-    let mut idle = Vec::new();
-    if lanes.is_none() {
-        idle.push(LANES_UNREAD.to_owned());
-    }
-    if ctx.repos.is_empty() {
-        body("open-prs empty".to_owned());
-    }
-    for repo in &ctx.repos {
-        for line in open_lines(
-            ctx,
-            repo,
-            &reads,
-            lanes.as_ref(),
-            &bot_fix,
-            tick.wall,
-            &mut idle,
-        ) {
-            body(line);
+        if ctx.repos.is_empty() {
+            body("open-prs empty".to_owned());
         }
-    }
-    changes.push(Change::Set {
-        kind: OPEN_ROW.to_owned(),
-        identity: "fleet".to_owned(),
-        value: serde_json::json!([tick.wall, idle]).to_string(),
-    });
-    match &roster {
-        Err(_) => body("account-roster unread".to_owned()),
-        Ok(listing) => {
-            body(format!("account-roster accounts={}", listing.rows.len()));
-            for line in listing.lines(&agent_runtime::accounts::today(tick.wall)) {
+        for repo in &ctx.repos {
+            for line in open_lines(
+                ctx,
+                repo,
+                &reads,
+                lanes.as_ref(),
+                &bot_fix,
+                tick.wall,
+                &mut idle,
+            ) {
                 body(line);
             }
         }
+        changes.push(Change::Set {
+            kind: OPEN_ROW.to_owned(),
+            identity: "fleet".to_owned(),
+            value: serde_json::json!([tick.wall, idle]).to_string(),
+        });
+        match &roster {
+            Err(_) => body("account-roster unread".to_owned()),
+            Ok(listing) => {
+                body(format!("account-roster accounts={}", listing.rows.len()));
+                for line in listing.lines(&agent_runtime::accounts::today(tick.wall)) {
+                    body(line);
+                }
+            }
+        }
+        for line in ctx
+            .verifying
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+        {
+            body(line.clone());
+        }
     }
+    let mut body = |line: String| events.push(Event::Body { line });
     let mut listings: BTreeMap<String, Option<Roster>> = BTreeMap::new();
     // A refused account setting left the roster unread above, with its
     // cause; the fleet's own host then names that unread entry.
@@ -859,14 +925,6 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         .and_then(|provider| provider.host)
         .unwrap_or_else(|| LOCAL.to_owned());
     listings.insert(roster_host, roster.ok());
-    for line in ctx
-        .verifying
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-    {
-        body(line.clone());
-    }
     let mut owed_verdicts: Vec<_> = owed
         .iter()
         .flatten()
@@ -878,7 +936,7 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         nonce: ctx.nonce,
         owner: ctx.owner.clone(),
     };
-    if let Ok(standing) = &fleet {
+    if regular && let Ok(standing) = &fleet {
         match narrow_published_holds(
             &ctx.path,
             standing,
@@ -1118,7 +1176,12 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
                 }
             }
         }
-        Err(_) => vec!["launch-queue unread".to_owned()],
+        Err(error) => {
+            if !regular {
+                fail(format!("launch-queue-unread cause={} {error}", error.key()));
+            }
+            vec!["launch-queue unread".to_owned()]
+        }
     };
     // No successful tracker read is distinct from an empty owed list.
     if owed.is_none() {
@@ -1138,47 +1201,48 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         body(line);
     }
     queue_lines.into_iter().for_each(&mut body);
-    if let Some(quota) = quota {
-        body(quota.line(tick.wall));
-    }
-    // `pr_watch_context`: the reducer's standing attention, as the GitHub
-    // duty's last pass left it.
-    if let Some(context) = github.as_ref().and_then(|g| g.pr_watch.as_ref()) {
-        body(format!("pr-watch rc={}", context.rc));
-        for line in context.out.lines().chain(context.err.lines()) {
-            body(line.to_owned());
+    if regular {
+        if let Some(quota) = quota {
+            body(quota.line(tick.wall));
         }
-    }
-    // The one capacity line, every open unblocked item no lane holds, from
-    // the tracker duty's inventory; `unread` until it has read one.
-    match open {
-        None => body("open-unblocked count=unread items=-".to_owned()),
-        Some(items) => body(format!(
-            "open-unblocked count={} items={}",
-            items.len(),
-            if items.is_empty() {
-                "-".to_owned()
-            } else {
-                items.join(",")
+        // `pr_watch_context`: the reducer's standing attention, as the GitHub
+        // duty's last pass left it.
+        if let Some(context) = github.as_ref().and_then(|g| g.pr_watch.as_ref()) {
+            body(format!("pr-watch rc={}", context.rc));
+            for line in context.out.lines().chain(context.err.lines()) {
+                body(line.to_owned());
             }
-        )),
-    }
-    // The notices whose send got no answer, sent once more here and never
-    // on every request: a mark the store refused is its line, a retry that
-    // could not run the pass's partial failure.
-    match crate::effects::send_unanswered_notices(
-        &ctx.path,
-        &ctx.settings,
-        &env,
-        ctx.locking,
-        tick.clock,
-    ) {
-        Ok(unmarked) => events.extend(unmarked.into_iter().map(|n| Event::NoticeUnmarked {
-            intent: n.intent,
-            cause: n.refusal,
-        })),
-        Err(e) => {
-            failed.get_or_insert(format!("notice-retry-failed cause={e}"));
+        }
+        // The one capacity line, every open unblocked item no lane holds,
+        // from the tracker duty's inventory; `unread` until it has read one.
+        match open {
+            None => body("open-unblocked count=unread items=-".to_owned()),
+            Some(items) => body(format!(
+                "open-unblocked count={} items={}",
+                items.len(),
+                if items.is_empty() {
+                    "-".to_owned()
+                } else {
+                    items.join(",")
+                }
+            )),
+        }
+        // The notices whose send got no answer, sent once more here and
+        // never on every request. A retry that could not run is a partial failure.
+        match crate::effects::send_unanswered_notices(
+            &ctx.path,
+            &ctx.settings,
+            &env,
+            ctx.locking,
+            tick.clock,
+        ) {
+            Ok(unmarked) => events.extend(unmarked.into_iter().map(|n| Event::NoticeUnmarked {
+                intent: n.intent,
+                cause: n.refusal,
+            })),
+            Err(e) => {
+                failed.get_or_insert(format!("notice-retry-failed cause={e}"));
+            }
         }
     }
     Produced {
@@ -1186,5 +1250,180 @@ fn run(ctx: &Context, tick: &Tick, recovery: Option<String>) -> Produced {
         changes,
         failed,
         ..Produced::default()
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the reset fixture writes its own fleet record and injects the observation time"
+)]
+mod tests {
+    use crate::schedule::Duty;
+    use crate::settings;
+    use agent_runtime::accounts::AccountRow;
+    use agent_runtime::clock::{Clock, SystemClock};
+    use agent_runtime::record;
+    use agent_runtime::settings::Roots;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn account_reset_compares_the_roster_and_checks_waiting_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = record::fleet_path(&dir);
+        let doc = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": []});
+        record::create_document(&path, doc.as_object().unwrap()).unwrap();
+        let settings = settings::load(
+            &Roots {
+                project: dir.clone(),
+                common: dir.clone(),
+            },
+            &[],
+            &settings::Flags {
+                state_dir: Some(dir),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let ctx = Context {
+            settings,
+            path,
+            max_loops: 25,
+            interval: Duration::from_secs(240),
+            since: None,
+            repos: Vec::new(),
+            gh: PathBuf::new(),
+            shared: Shared::default(),
+            verifying: Lines::default(),
+            locking: Locking::FLOCK,
+            nonce: 1,
+            owner: None,
+        };
+        let account_settings = ctx.settings.accounts.get().unwrap();
+        let account = |alias: &str, verdict: &str, reset: Option<&str>| {
+            AccountRow::parse(
+                &json!({
+                    "alias": alias,
+                    "harness": "codex",
+                    "config_dir": temp.path().join(alias),
+                    "measured_through": "local",
+                    "status": "ok",
+                    "verdict": verdict,
+                    "binding_resets_at": reset
+                }),
+                &account_settings,
+            )
+            .unwrap()
+        };
+        let initial = 1_800_000_000;
+        let cadence = ctx.interval.as_secs() * u64::from(ctx.max_loops);
+        let last_heartbeat = 2 * cadence;
+        let first_reset = initial + last_heartbeat + 10;
+        let second_reset = initial + last_heartbeat + 20;
+        let first = clock::iso_utc(first_reset);
+        let second = clock::iso_utc(second_reset);
+        let clock = SystemClock;
+        let now = clock.now();
+        let mut baseline = Baseline::default();
+        let listing = |verdict, reset| {
+            Ok(Roster {
+                rows: vec![
+                    account("b", "walled", Some(&second)),
+                    account("malformed", "walled", Some("unreadable")),
+                    account("a", verdict, reset),
+                ],
+                provider_failure: None,
+                notes: Vec::new(),
+            })
+        };
+        let passes = [
+            (0, listing("walled", Some(&first)), Some(first_reset), None),
+            (
+                cadence,
+                Err("fixture read failure".into()),
+                Some(first_reset),
+                None,
+            ),
+            (
+                last_heartbeat,
+                Ok(Roster {
+                    rows: vec![account("b", "walled", Some(&second))],
+                    provider_failure: Some("fixture provider read failure".into()),
+                    notes: Vec::new(),
+                }),
+                Some(first_reset),
+                None,
+            ),
+            (
+                last_heartbeat + 10,
+                listing("room", None),
+                Some(second_reset),
+                Some("headroom,reset"),
+            ),
+            (last_heartbeat + 20, listing("room", None), None, None),
+        ];
+        for (elapsed, listing, next, change) in passes {
+            let wall = initial + elapsed;
+            let tick = Tick {
+                duty: Duty::Heartbeat,
+                now: now + Duration::from_secs(elapsed),
+                wall,
+                baseline: &baseline,
+                clock: &clock,
+            };
+            let regular = elapsed <= last_heartbeat;
+            let pass = if regular {
+                Pass::Heartbeat { recovery: None }
+            } else {
+                Pass::AccountReset
+            };
+            let unread = listing.is_err();
+            let produced = produce(
+                &ctx,
+                &tick,
+                pass,
+                ReadTime {
+                    snapshot: wall,
+                    clock: &clock,
+                },
+                listing,
+            );
+            assert_eq!(produced.failed.is_some(), unread);
+            if change.is_some() {
+                assert!(matches!(
+                    produced.events.first(),
+                    Some(Event::Account { .. })
+                ));
+            }
+            assert_eq!(
+                produced
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        Event::Account { change, .. } => Some(change.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                change.into_iter().collect::<Vec<_>>()
+            );
+            assert!(produced.events.iter().any(|event| matches!(
+                event,
+                Event::Body { line } if line == "launch-queue KEN-Q verdict=queue-repo-unresolved"
+            )));
+            assert_eq!(
+                produced
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Heartbeat { .. })),
+                regular
+            );
+            for change in produced.changes {
+                baseline.apply(change);
+            }
+            assert_eq!(account_reset_at(&baseline), next);
+        }
     }
 }
