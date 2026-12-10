@@ -69,6 +69,7 @@ pub enum Dialog {
     FolderTrust,
     BypassConsent,
     AutoModeMigration,
+    AutocompactDefault,
     #[default]
     Other,
 }
@@ -82,6 +83,7 @@ impl Dialog {
             Dialog::FolderTrust => Some("folder-trust"),
             Dialog::BypassConsent => Some("bypass-consent"),
             Dialog::AutoModeMigration => Some("auto-mode-migration"),
+            Dialog::AutocompactDefault => Some("autocompact-default"),
             Dialog::Other => None,
         }
     }
@@ -133,6 +135,30 @@ fn claude_auto_mode_migration(slice: &str) -> bool {
         && body
             .lines()
             .any(|line| line.trim() == "Make auto mode your default permission mode?")
+}
+
+// Claude documents the prompt and its choices, but its hooks do not report
+// when this chooser holds input. The middle choice names the current model.
+// https://code.claude.com/docs/en/model-config#answer-the-one-time-400k-prompt
+fn claude_autocompact_default(slice: &str) -> bool {
+    let Some((body, footer)) = slice.trim_end().rsplit_once('\n') else {
+        return false;
+    };
+    if footer.trim() != "enter to confirm · esc to close" {
+        return false;
+    }
+    let mut rows = body.trim_end().lines().rev().map(str::trim);
+    let mut choices = rows
+        .by_ref()
+        .map(|row| row.strip_prefix('❯').unwrap_or(row).trim_start());
+    choices.next() == Some("Keep 1M")
+        && choices.next().is_some_and(|row| {
+            row.strip_prefix("Apply (")
+                .and_then(|row| row.strip_suffix(" only)"))
+                .is_some_and(|model| !model.trim().is_empty() && !model.contains(['(', ')']))
+        })
+        && choices.next() == Some("Apply (all models)")
+        && rows.any(|row| row == "Autocompact now defaults to 400k tokens")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1037,6 +1063,11 @@ fn judge_slice(
             dialog: Dialog::AutoModeMigration,
         };
     }
+    if harness == Harness::Claude && claude_autocompact_default(slice) {
+        return State::Asking {
+            dialog: Dialog::AutocompactDefault,
+        };
+    }
     if is_asking(slice, harness) {
         if slice.lines().any(|l| RATE_LIMIT_SWITCH.is_match(l))
             && slice.lines().any(|l| DIALOG_ROW.is_match(l))
@@ -1084,6 +1115,72 @@ fn judge_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_autocompact_default_requires_its_heading_and_choices() {
+        // Jarvis's tmux capture of Claude Code 2.1.341 on 2026-12-10.
+        // The leading blank rows are omitted.
+        let screen = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Autocompact now defaults to 400k tokens
+
+  Auto will now compact near 400k tokens instead of 1M. Quality should stay the same for most tasks at lower usage and
+  cost, especially on long sessions. You can change your model's compaction threshold at any time with /autocompact.
+
+  ❯ Apply (all models)
+    Apply (Fable 5.2 only)
+    Keep 1M
+
+  enter to confirm · esc to close";
+        let (without_dialog, _) = screen.split_once("\n  Autocompact now defaults").unwrap();
+        let expected = State::Asking {
+            dialog: Dialog::AutocompactDefault,
+        };
+        assert_eq!(
+            Dialog::AutocompactDefault.step(),
+            Some("autocompact-default")
+        );
+        for (input, harness, named) in [
+            (screen.to_owned(), Harness::Claude, true),
+            (
+                screen.replace("Fable 5.2", "Opus 5.5"),
+                Harness::Claude,
+                true,
+            ),
+            (without_dialog.to_owned(), Harness::Claude, false),
+            (
+                screen.replace(
+                    "Autocompact now defaults to 400k tokens",
+                    "Choose a setting",
+                ),
+                Harness::Claude,
+                false,
+            ),
+            (
+                screen.replace("Apply (all models)", "Use defaults"),
+                Harness::Claude,
+                false,
+            ),
+            (
+                screen.replace("Apply (Fable 5.2 only)", "Apply"),
+                Harness::Claude,
+                false,
+            ),
+            (screen.replace("Keep 1M", "Dismiss"), Harness::Claude, false),
+            (
+                screen.replace("esc to close", "esc to decline"),
+                Harness::Claude,
+                false,
+            ),
+            (format!("{screen}\n❯\u{a0}"), Harness::Claude, false),
+            (screen.to_owned(), Harness::Codex, false),
+        ] {
+            assert_eq!(
+                judge(&input, harness, &ProcessReading::HarnessUp, None) == expected,
+                named,
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn claude_auto_mode_migration_requires_its_decline_footer() {

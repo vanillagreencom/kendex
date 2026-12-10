@@ -17307,11 +17307,23 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
     // the stub's screen, the note, the step it names
     let rows = [
         ("stub-first-run", "successor-asking", Some("folder-trust")),
+        (
+            "stub-autocompact",
+            "successor-asking",
+            Some("autocompact-default"),
+        ),
         ("stub-unnamed-dialog", "successor-not-ready", None),
     ];
     for (screen, note, step) in rows {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
+        if screen == "stub-autocompact" {
+            let size = tmux(
+                &server.socket,
+                &["set-option", "-t", "fleet", "default-size", "120x50"],
+            );
+            assert!(size.status.success(), "{size:?}");
+        }
         let runner = suite_runner(&server, "stub-confirm");
         runner.init_fleet();
         let (scripts, bin, env, work) = walk_world(&runner, &[measured_account("bclaude", 5)]);
@@ -17356,6 +17368,30 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             "{held}"
         );
         let pane = held["phase"]["pane"].as_str().unwrap();
+        if screen == "stub-autocompact" {
+            let width = tmux(
+                &server.socket,
+                &["display-message", "-p", "-t", pane, "#{pane_width}"],
+            );
+            assert!(width.status.success(), "{width:?}");
+            assert_eq!(width.stdout, b"120\n");
+            // The successor is still waiting for cleanup, so the probe
+            // must be the first input the chooser received.
+            let probe = "CHOOSER_INPUT_PROBE";
+            let send = tmux(&server.socket, &["send-keys", "-t", pane, "-l", probe]);
+            assert!(send.status.success(), "{send:?}");
+            let input = work.join(".stub-autocompact-input");
+            let mut received = Vec::new();
+            wait_until("the chooser reads the probe", SETTLE, || {
+                received = std::fs::read(&input).unwrap();
+                received.ends_with(probe.as_bytes())
+            });
+            assert_eq!(
+                received,
+                probe.as_bytes(),
+                "the chooser received extra input"
+            );
+        }
         let (sibling, sibling_pid) = split_sleep_sibling(&server, pane);
         let intent = runner.reconcile_one()["intent"].clone();
         assert_eq!(intent["outcome"], "failed", "{screen}: {intent}");
