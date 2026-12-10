@@ -24,6 +24,7 @@ pub enum MarkKind {
     Headroom,
     Rate,
     Memory,
+    Dead,
 }
 
 impl MarkKind {
@@ -33,6 +34,7 @@ impl MarkKind {
             MarkKind::Headroom => "headroom",
             MarkKind::Rate => "rate",
             MarkKind::Memory => "memory",
+            MarkKind::Dead => "dead",
         }
     }
 
@@ -42,6 +44,7 @@ impl MarkKind {
             MarkKind::Headroom,
             MarkKind::Rate,
             MarkKind::Memory,
+            MarkKind::Dead,
         ]
         .into_iter()
         .find(|kind| kind.word() == word)
@@ -131,6 +134,37 @@ impl Caller {
             pick_model: self.mark_model(),
             keep: false,
         }
+    }
+
+    /// A dead session cannot vouch for its account. Require a launch
+    /// judgement with measured room on the recorded account itself. The
+    /// named overseer pick skips standing and owner exclusions so a live
+    /// mark can still read them; a fresh start must honor them.
+    pub(super) fn has_replacement_room(
+        &self,
+        harness: Harness,
+        pick: &mut dyn FnMut(&PickRequest) -> PickAnswer,
+        trigger: u32,
+        now: u64,
+    ) -> bool {
+        let Some(account) = &self.account else {
+            return false;
+        };
+        let answer = pick(&PickRequest {
+            model: self.mark_model(),
+            lane: Some(account.clone()),
+            for_overseer: true,
+            min_headroom_pct: Some(trigger),
+            projected: true,
+            opens_here: true,
+            binding_floor: matches!(harness, Harness::Codex | Harness::Copilot),
+            ..PickRequest::new(harness)
+        });
+        matches!(answer, PickAnswer::Lane(judged)
+            if judged.verdict == "room"
+                && judged.row.configured
+                && !judged.row.excluded
+                && judged.row.standing(&crate::accounts::today(now)) == crate::accounts::Standing::Open)
     }
 
     /// This session's own account through the judge's named form at the

@@ -744,6 +744,8 @@ impl Said {
                 agent_runtime::controller::views::MarkKind::Memory => format!(
                     "The orch runtime reads the memory of this overseer's harness process at {value} percent of its cgroup cap, at or past the ORCH_OVERSEER_MEMORY_PCT mark of {mark}. Succeed this session yourself before the cap ends it with no handoff.\n{instruction}"
                 ),
+                agent_runtime::controller::views::MarkKind::Dead =>
+                    "The dead-session mark applies only to successor requests for stopped sessions.".to_owned(),
                 }
             }
             Said::TranscriptUnowned(transcript) => format!(

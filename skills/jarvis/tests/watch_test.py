@@ -4117,6 +4117,8 @@ with open(sys.argv[1], "ab") as out:
     exit 0 ;;
   "controller successor")
     printf '%s\\n' 'successor' >> CALLS
+    while [ "$#" -gt 1 ] && [ "$1" != "--mark" ]; do shift; done
+    [ "$2" = "dead" ] || exit 9
     printf '%s\\n' SUCCESSOR
     exit 0 ;;
   "controller transfer")

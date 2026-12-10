@@ -74,11 +74,11 @@ pub fn source(caller: &Caller, harness: Harness) -> Source {
 /// account out of every pick. A context or memory mark keeps the caller's
 /// own account, unpicked, where it has room; a context mark walks the
 /// caller's own entry alone where the setting names no preference, since a
-/// context handoff replaces the session and not its harness or model. At
-/// every mark a walk with no room takes one account nothing measured (the
-/// walk's `keep_unmeasured`): the caller's own where the mark leaves it in,
-/// else one whose usage query was refused with a 429. Every succession
-/// walks the caller's own entry last.
+/// context handoff replaces the session and not its harness or model. A
+/// dead mark keeps the caller's account only after a fresh launch judgement
+/// of room. At every mark a walk with no room takes one eligible account
+/// nothing measured (the walk's `keep_unmeasured`). Every succession walks
+/// the caller's own entry last.
 fn walk_request(
     choosing: &Choosing,
     pick: &mut dyn FnMut(&PickRequest) -> PickAnswer,
@@ -87,31 +87,38 @@ fn walk_request(
     mark: MarkKind,
     now: u64,
 ) -> Result<WalkRequest> {
-    let (state, reached) = match mark {
-        MarkKind::Headroom | MarkKind::Rate => (None, None),
+    let request = match mark {
+        MarkKind::Headroom | MarkKind::Rate => recovery_walk(caller, harness, Leaving::Account),
         MarkKind::Context | MarkKind::Memory => {
             let wall_minutes = choosing.wall_minutes.get()?;
             let trigger = choosing.accounts.accounts.get()?.controller_headroom_pct;
             let (state, reached) =
                 caller.account_departure(harness, wall_minutes, trigger, pick, now);
-            (Some(state), reached)
+            if reached.is_some() {
+                return Ok(recovery_walk(caller, harness, Leaving::Account));
+            }
+            let mut entry = caller.walk_entry(harness);
+            entry.keep = state == AccountState::HasRoom;
+            departing(
+                caller,
+                harness,
+                Some(entry),
+                Vec::new(),
+                (mark == MarkKind::Context && !choosing.controller.preference_set)
+                    .then(String::new),
+            )
+        }
+        MarkKind::Dead => {
+            let trigger = choosing.accounts.accounts.get()?.controller_headroom_pct;
+            if !caller.has_replacement_room(harness, pick, trigger, now) {
+                return Ok(recovery_walk(caller, harness, Leaving::Account));
+            }
+            let mut entry = caller.walk_entry(harness);
+            entry.keep = true;
+            departing(caller, harness, Some(entry), Vec::new(), None)
         }
     };
-    let mark = reached.unwrap_or(mark);
-    let mut entry = caller.walk_entry(harness);
-    entry.keep = state == Some(AccountState::HasRoom)
-        && matches!(mark, MarkKind::Context | MarkKind::Memory);
-    Ok(match mark {
-        MarkKind::Headroom | MarkKind::Rate => recovery_walk(caller, harness, Leaving::Account),
-        MarkKind::Context => departing(
-            caller,
-            harness,
-            Some(entry),
-            Vec::new(),
-            (!choosing.controller.preference_set).then(String::new),
-        ),
-        MarkKind::Memory => departing(caller, harness, Some(entry), Vec::new(), None),
-    })
+    Ok(request)
 }
 
 /// What a succession leaves behind: the stopped session's account, at a
@@ -311,7 +318,17 @@ pub fn successor(
             keep_unmeasured: false,
         },
     };
-    let walked = (ground.walk)(&held(path, request, now)?)?;
+    let mut request = held(path, request, now)?;
+    // The caller's named unmeasured fallback relies on a live session to
+    // vouch for that account. A dead session leaves the ordinary ladder's
+    // fallback available for other accounts.
+    if mark == Some(MarkKind::Dead)
+        && let Some(entry) = &mut request.caller
+        && !entry.keep
+    {
+        entry.lane = None;
+    }
+    let walked = (ground.walk)(&request)?;
     let successor = opened(choosing, recorded.as_ref(), &walked, cwd, handoff)?;
     Ok(reply(Some(&walked), successor.as_ref(), recorded.as_ref()))
 }
@@ -899,6 +916,221 @@ mod tests {
             assert_eq!(entry.keep, keep, "{case}");
             assert!(request.keep_unmeasured, "{case}");
             assert_eq!(request.exclude, exclude, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_dead_mark_keeps_only_judged_room_on_the_recorded_account() {
+        use crate::accounts::{FleetFacts, Naming, pick};
+
+        let now = 1_800_000_000;
+        let world = tempfile::tempdir().unwrap();
+        let path = world.path().join("record.json");
+        let copilot = world.path().join("copilot");
+        let claude = world.path().join("claude");
+        std::fs::create_dir(&copilot).unwrap();
+        std::fs::create_dir(&claude).unwrap();
+        std::fs::write(
+            claude.join(".credentials.json"),
+            json!({"claudeAiOauth": {"accessToken": "test-token", "expiresAt": (now + 3_600) * 1_000}})
+                .to_string(),
+        )
+        .unwrap();
+        let launch = LaunchSettings {
+            permission: Setting::of("permission", Ok(Permission::Bypass)),
+            permission_stated: true,
+        };
+        let account_state = Setting::of("account-state", Ok(world.path().to_path_buf()));
+        let wall_minutes = Setting::of("wall-minutes", Ok(0));
+        let room = json!({
+            "status": "ok", "monthly_pct": 10, "headroom_pct": 90, "binding_bucket": "monthly",
+        });
+        let mut unreadable = room.clone();
+        unreadable["plan_ends"] = json!("unknown");
+        let mut paced = room.clone();
+        paced["monthly_pct"] = json!(90);
+        paced["headroom_pct"] = json!(10);
+        let unmeasured = json!({"status": "rate_limited", "refused_endpoint": "usage"});
+        for (case, usage, excluded, held, alternate, expected, scope) in [
+            (
+                "only account",
+                &room,
+                false,
+                false,
+                None,
+                Some(&copilot),
+                Value::Null,
+            ),
+            (
+                "paced recorded account",
+                &paced,
+                false,
+                false,
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "owner exclusion",
+                &room,
+                true,
+                false,
+                Some("ok"),
+                Some(&claude),
+                Value::Null,
+            ),
+            (
+                "unreadable account",
+                &unreadable,
+                false,
+                false,
+                Some("ok"),
+                Some(&claude),
+                Value::Null,
+            ),
+            (
+                "excluded without an alternate",
+                &room,
+                true,
+                false,
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "recent failed attempt",
+                &room,
+                false,
+                true,
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "no keep of the unmeasured recorded account",
+                &unmeasured,
+                false,
+                false,
+                None,
+                None,
+                Value::Null,
+            ),
+            (
+                "usage 429 alternate",
+                &unmeasured,
+                false,
+                false,
+                Some("rate_limited"),
+                Some(&claude),
+                json!("unmeasured"),
+            ),
+        ] {
+            // Native defaults need no external model classification. The
+            // one-account case has to reach the walk's caller entry.
+            let preference = if alternate.is_some() {
+                "copilot::high,claude::high"
+            } else {
+                "claude::high"
+            };
+            let controller = ControllerSettings {
+                question_tool: Setting::of("question-tool", Ok(QuestionToolSetting::Off)),
+                succession: Setting::of("succession", Ok(Succession::On)),
+                reset_wait_secs: Setting::of("reset-wait-secs", Ok(600)),
+                preference: preference.to_owned(),
+                preference_set: true,
+                account_tokens: Setting::of("account-tokens", Ok(Vec::new())),
+            };
+            let mut settings = account_settings();
+            if excluded {
+                settings.exclude.push("caller".to_owned());
+            }
+            let mut own = usage.clone();
+            own["alias"] = json!("caller");
+            own["config_dir"] = json!(copilot);
+            own["harness"] = json!("copilot");
+            own["verdict"] = json!("pick");
+            own["measured_through"] = json!("local");
+            let mut rows = vec![AccountRow::parse(&own, &settings).unwrap()];
+            if let Some(status) = alternate {
+                let raw = json!({
+                    "alias": "alternate", "config_dir": claude, "harness": "claude",
+                    "status": status, "verdict": "pick", "measured_through": "local",
+                    "weekly_pct": (status == "ok").then_some(10),
+                    "headroom_pct": (status == "ok").then_some(90), "binding_bucket": "weekly",
+                    "refused_endpoint": "usage",
+                    "detail": (status == "rate_limited").then_some("usage query refused with HTTP 429"),
+                });
+                rows.push(AccountRow::parse(&raw, &settings).unwrap());
+            }
+            let settings = Setting::of("accounts", Ok(settings));
+            let choosing = Choosing {
+                accounts: Env {
+                    accounts: &settings,
+                    account_state: &account_state,
+                    home: None,
+                    copilot_home: None,
+                    controller_preference: preference,
+                    account_tokens: &controller.account_tokens,
+                },
+                launch: &launch,
+                controller: &controller,
+                wall_minutes: &wall_minutes,
+            };
+            let unproved =
+                held.then(|| json!([{"account": copilot, "at": crate::clock::iso_utc(now - 1)}]));
+            let record = json!({"controller": {
+                "server": 1, "pane": "%3", "session_id": "old", "harness": "copilot",
+                "account": copilot, "permission": "bypass", "unproved": unproved,
+            }});
+            std::fs::write(&path, record.to_string()).unwrap();
+
+            let judge = |req: &PickRequest| {
+                pick(
+                    &rows,
+                    req,
+                    Naming::Judge,
+                    &FleetFacts::default(),
+                    &settings.get().unwrap(),
+                    &controller.account_tokens,
+                    now,
+                )
+            };
+            let result = successor(
+                &choosing,
+                &path,
+                Some("%3"),
+                Some(MarkKind::parse("dead").unwrap()),
+                world.path(),
+                None,
+                Ground {
+                    pick: &mut |req, _| judge(req),
+                    walk: &mut |req| {
+                        crate::accounts::walk::walk(
+                            &choosing.accounts,
+                            crate::accounts::walk::Ground {
+                                host: &mut |_, _, _| {
+                                    Ok(crate::accounts::walk::Hosted::Judge {
+                                        host: None,
+                                        launch: None,
+                                    })
+                                },
+                                pick: &mut |req, _| judge(req),
+                                controller_launch: Some(&launch),
+                            },
+                            req,
+                            now,
+                        )
+                    },
+                },
+                now,
+            )
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+            let pending = &result["successor"];
+            assert_eq!(pending.is_null(), expected.is_none(), "{case}: {result}");
+            assert_eq!(pending["account"], json!(expected), "{case}: {result}");
+            assert_eq!(pending["scope"], scope, "{case}: {result}");
+            assert!(pending["resume"].is_null(), "{case}: {result}");
+            assert_eq!(result["expected"]["pane"], "%3", "{case}: {result}");
         }
     }
 

@@ -863,6 +863,7 @@ class Session:
 
     def ready_successor(self, *args, recorded=None):
         words = list(args)
+        mark_index = words.index("--mark") + 1 if "--mark" in words else None
         while True:
             result, code, refusal, errors = self.runtime(*words)
             successor = (result or {}).get("successor")
@@ -879,10 +880,11 @@ class Session:
             self.env["AGENT_RUNTIME_ACCOUNT_EXCLUDE"] = ",".join([*filter(None, excluded), name])
             print("jarvis-session: successor-lane-excluded account=" + account
                   + " reason=harness-setup-pending fix=" + problem, file=sys.stderr)
-            # A context mark keeps its caller's account unpicked. An account
-            # that cannot finish setup must instead leave that seat.
-            if account == (recorded or {}).get("account") and "--mark" in words:
-                words[words.index("--mark") + 1] = "headroom"
+            # The dead mark judges the recorded account with this exclusion.
+            # Marks that keep the caller unpicked need a headroom walk instead.
+            if (account == (recorded or {}).get("account") and mark_index is not None
+                    and words[mark_index] != "dead"):
+                words[mark_index] = "headroom"
 
     def choose(self, args, recorded, resume_only=False):
         """The pending a start opens: the recorded launch resumed where the
@@ -1319,7 +1321,7 @@ class Session:
         socket = self.destination(recorded["harness"], seat)
         # The pane cannot take another turn, but the runtime still owns
         # retirement of the recorded foreground after proving the successor.
-        return self._hand_over(record, "headroom", socket, cause="dead", policy_binding=binding)
+        return self._hand_over(record, "dead", socket, cause="dead", policy_binding=binding)
 
     def session_facts(self, recorded):
         """`agent-runtime deliver`'s facts of the RECORDED controller's session."""
