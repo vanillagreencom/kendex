@@ -1341,7 +1341,7 @@ pub fn watch_state_dir(claim_store: &Path) -> &Path {
     claim_store.parent().unwrap_or(claim_store)
 }
 
-pub(crate) fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
+fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
     let mut paths = BTreeMap::<_, Vec<_>>::new();
     for lane in lanes {
         if lane.status != LaneStatus::Running {
