@@ -797,7 +797,9 @@ fn ssh_claude_rows(
 ) -> Result<Reading<rows::Row>, String> {
     let rooted = reads.with_session_root(lane, &pass.fleet.intents, caps);
     let answer = match rooted.as_deref() {
-        Ok(rooted) => reads.session_rows(pass.scripts, rooted, caps, true),
+        Ok(rooted) => {
+            hosted::session_rows_with_reads(pass.scripts, rooted, caps, true, Some(reads))
+        }
         Err(cause) => hosted::session_rows_unreadable(hosted::host_of(lane), &lane.item, cause),
     };
     let window = match answer {

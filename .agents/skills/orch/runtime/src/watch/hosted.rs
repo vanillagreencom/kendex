@@ -35,7 +35,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use agent_runtime::clock;
@@ -423,16 +423,18 @@ impl Hosts {
 /// records its answer, including a refusal. Only callers of that same key
 /// wait for its provider read, and the map lock is released before I/O.
 #[derive(Clone, Default)]
-pub(super) struct PassReads(Arc<Readings>);
+pub(crate) struct PassReads(Arc<Readings>);
 
 #[derive(Default)]
 struct Readings {
-    capabilities: ReadingsBy<String, Result<Capabilities, String>>,
+    capabilities: ReadingsBy<PathBuf, Result<Capabilities, String>>,
     roots: ReadingsBy<Attempt, Result<String, String>>,
     rows: ReadingsBy<(Attempt, String), Answer<SessionRows>>,
 }
 
-struct ReadingsBy<K, V>(Mutex<BTreeMap<K, Arc<OnceLock<V>>>>);
+type ReadingCell<V> = Arc<Mutex<Option<V>>>;
+
+struct ReadingsBy<K, V>(Mutex<BTreeMap<K, ReadingCell<V>>>);
 
 impl<K, V> Default for ReadingsBy<K, V> {
     fn default() -> Self {
@@ -441,9 +443,29 @@ impl<K, V> Default for ReadingsBy<K, V> {
 }
 
 impl<K: Ord, V: Clone> ReadingsBy<K, V> {
+    fn cell(&self, key: K) -> ReadingCell<V> {
+        Arc::clone(super::lock(&self.0).entry(key).or_default())
+    }
+
     fn read(&self, key: K, read: impl FnOnce() -> V) -> V {
-        let cell = Arc::clone(super::lock(&self.0).entry(key).or_default());
-        cell.get_or_init(read).clone()
+        super::lock(&self.cell(key))
+            .get_or_insert_with(read)
+            .clone()
+    }
+
+    /// A deadline-bound publication can use an existing answer or start
+    /// its own bounded read. It cannot wait on another reader's budget.
+    fn try_read(&self, key: K, read: impl FnOnce() -> Option<V>) -> Result<V, &'static str> {
+        let cell = self.cell(key);
+        let mut answer = match cell.try_lock() {
+            Ok(answer) => answer,
+            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(TryLockError::WouldBlock) => return Err("host-capabilities-in-progress"),
+        };
+        if answer.is_none() {
+            *answer = read();
+        }
+        answer.clone().ok_or("read-deadline-passed")
     }
 }
 
@@ -484,10 +506,27 @@ impl Attempt {
 }
 
 impl PassReads {
-    pub(super) fn capabilities(&self, scripts: &Path, host: &str) -> Result<Capabilities, String> {
+    pub(super) fn capabilities(&self, _scripts: &Path, host: &str) -> Result<Capabilities, String> {
+        self.capability_line(host)
+    }
+
+    pub(crate) fn capability_line(&self, host: &str) -> Result<Capabilities, String> {
         self.0
             .capabilities
-            .read(host.to_owned(), || capabilities(scripts, host))
+            .read(host_key(host), || read_capabilities(host, READ_BOUND, TAG))
+    }
+
+    fn capability_line_bounded(
+        &self,
+        host: &str,
+        remaining: impl FnOnce() -> Option<Duration>,
+    ) -> Result<Capabilities, String> {
+        self.0
+            .capabilities
+            .try_read(host_key(host), || {
+                remaining().map(|left| read_capabilities(host, left.min(READ_BOUND), TAG))
+            })
+            .map_err(str::to_owned)?
     }
 
     /// The launch journal proves its mail root. For a legacy journal with
@@ -511,25 +550,14 @@ impl PassReads {
             }
         })
     }
+}
 
-    pub(super) fn session_rows(
-        &self,
-        scripts: &Path,
-        lane: &Lane,
-        caps: Capabilities,
-        confirmed: bool,
-    ) -> Answer<SessionRows> {
-        if confirmed && !lane.mail_root_confirmed {
-            return session_rows_unreadable(host_of(lane), &lane.item, "mail-root-unconfirmed");
-        }
-        let root = match mail_root(lane) {
-            Ok(root) => root,
-            Err(cause) => return session_rows_unreadable(host_of(lane), &lane.item, cause),
-        };
-        self.0.rows.read((Attempt::of(lane), root.to_owned()), || {
-            session_rows_at(scripts, host_of(lane), &lane.item, root, caps)
-        })
+/// The absolute executable path the dispatch uses for an external provider.
+pub(crate) fn host_key(host: &str) -> PathBuf {
+    if matches!(host, "" | crate::provider::LOCAL | crate::ops::CLOUD_KIND) {
+        return PathBuf::from(host);
     }
+    std::path::absolute(host).unwrap_or_else(|_| PathBuf::from(host))
 }
 
 // --- the provider calls -----------------------------------------------------
@@ -564,7 +592,15 @@ fn status_cause(out: &std::process::Output) -> String {
 
 /// The capability line `host` declares, parsed, or the cause.
 pub fn capabilities(_scripts: &Path, host: &str) -> Result<Capabilities, String> {
-    crate::provider::capabilities(host, READ_BOUND, TAG)
+    read_capabilities(host, READ_BOUND, TAG)
+}
+
+pub(crate) fn read_capabilities(
+    host: &str,
+    bound: Duration,
+    tag: &'static str,
+) -> Result<Capabilities, String> {
+    crate::provider::capabilities(host, bound, tag)
         .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
 }
 
@@ -3874,24 +3910,36 @@ impl SessionRows {
 
 /// The session rows under the lane's recorded mailbox.
 pub fn session_rows(scripts: &Path, lane: &Lane, caps: Capabilities) -> Answer<SessionRows> {
-    let root = match mail_root(lane) {
-        Ok(root) => root,
-        Err(cause) => return session_rows_unreadable(host_of(lane), &lane.item, cause),
-    };
-    session_rows_at(scripts, host_of(lane), &lane.item, root, caps)
+    session_rows_with_reads(scripts, lane, caps, false, None)
 }
 
-/// A Claude provider stop needs a root proved by the current launch,
-/// even if the legacy record's path differs from its checkout.
-pub(super) fn confirmed_session_rows(
+/// Read the lane's rows, requiring current launch proof for a provider stop.
+/// Only the provider call can use a pass observation. The launch proof is
+/// checked for fresh receipt reads and shared observations alike.
+pub(super) fn session_rows_with_reads(
     scripts: &Path,
     lane: &Lane,
     caps: Capabilities,
+    confirmed: bool,
+    reads: Option<&PassReads>,
 ) -> Answer<SessionRows> {
-    if !lane.mail_root_confirmed {
-        return session_rows_unreadable(host_of(lane), &lane.item, "mail-root-unconfirmed");
+    let root = if confirmed && !lane.mail_root_confirmed {
+        Err("mail-root-unconfirmed")
+    } else {
+        mail_root(lane)
+    };
+    let root = match root {
+        Ok(root) => root,
+        Err(cause) => return session_rows_unreadable(host_of(lane), &lane.item, cause),
+    };
+    let read = || session_rows_at(scripts, host_of(lane), &lane.item, root, caps);
+    match reads {
+        Some(reads) => reads
+            .0
+            .rows
+            .read((Attempt::of(lane), root.to_owned()), read),
+        None => read(),
     }
-    session_rows(scripts, lane, caps)
 }
 
 pub(super) const SESSION_ROWS_READ_FAILED: &str = "session-rows-read-failed";
@@ -3940,13 +3988,21 @@ pub(super) fn needs_mail_root(lane: &Lane) -> bool {
         && mail_root(lane).is_err()
 }
 
-/// Resolve the current launch proof under the publication evidence budget.
-/// The publication request reads its own capabilities and worktree within
-/// its deadline, independent of any scheduled observation in progress.
+/// Resolve the current launch proof under a standalone publication's
+/// own capabilities and worktree read budget.
 pub(crate) fn publication_root<'a>(
     lane: &'a Lane,
     intents: &[Intent],
     remaining: impl Fn() -> Option<Duration>,
+) -> Result<Cow<'a, Lane>, String> {
+    publication_root_with_reads(lane, intents, remaining, None)
+}
+
+pub(super) fn publication_root_with_reads<'a>(
+    lane: &'a Lane,
+    intents: &[Intent],
+    remaining: impl Fn() -> Option<Duration>,
+    reads: Option<&PassReads>,
 ) -> Result<Cow<'a, Lane>, String> {
     if !needs_mail_root(lane) {
         return Ok(Cow::Borrowed(lane));
@@ -3958,8 +4014,10 @@ pub(crate) fn publication_root<'a>(
     };
     session_root(lane, intents, || {
         let host = host_of(lane);
-        let caps = crate::provider::capabilities(host, bound()?, TAG)
-            .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))?;
+        let caps = match reads {
+            Some(reads) => reads.capability_line_bounded(host, &remaining),
+            None => read_capabilities(host, bound()?, TAG),
+        }?;
         caps.worktree_status
             .then(|| status_worktree(host, &lane.item, bound()?))
             .transpose()

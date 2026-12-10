@@ -3,10 +3,10 @@
 //! from one clock and writing every event the controller session follows
 //! to one numbered log.
 //!
-//! Threads: the mail duty runs on its own thread and every other duty on
-//! one shared thread, each thread owning the due times of its duties, so a
-//! slow tracker read never delays a mail turn and a slow mail call never
-//! delays the shared duties. Each duty's due time is its own (`schedule`):
+//! Threads: lane mail runs on its own thread and most other duties on
+//! one shared thread. The owner mailbox polls on a third thread so a
+//! provider read shared by the first two cannot delay a local reply.
+//! Each duty's due time is its own (`schedule`):
 //! running one moves no other, each resumes from its own pass stamp after
 //! a restart, and the heartbeat is due every `max-loops × interval` seconds
 //! from the last heartbeat, never moved by an event.
@@ -37,7 +37,7 @@
 //!
 //! A runner placed from an orch install's sources follows them
 //! (`program`): at the start of each long pass it reads their key, and
-//! where it names another placed program the two threads end at their next
+//! where it names another placed program the duty threads end at their next
 //! duty boundary and the process replaces itself with that program in
 //! place, the same pid and start, so the claim still names it, the log and
 //! every reader's cursor stand, and the new program reads the claim as its
@@ -184,7 +184,8 @@ pub struct Runner<'a> {
     cadences: Cadences,
     mark_repeat: u32,
     bodies: Vec<(Duty, ReadBody<'a>)>,
-    account_reset: Option<Body<'a>>,
+    account_reset: Option<ReadBody<'a>>,
+    owner_mail: Option<ReadBody<'a>>,
     /// The placed program this runner runs as, followed against its
     /// install's sources; `None` follows nothing.
     program: Option<Program>,
@@ -275,6 +276,7 @@ impl<'a> Runner<'a> {
             mark_repeat: watch.mark_repeat,
             bodies: Vec::new(),
             account_reset: None,
+            owner_mail: None,
             program: None,
         };
         // The heartbeat's line with the fields the runner holds; its pass
@@ -302,7 +304,11 @@ impl<'a> Runner<'a> {
         self.bodies.push((duty, body));
     }
 
-    fn register_account_reset(&mut self, body: Body<'a>) {
+    fn register_owner_mail(&mut self, body: ReadBody<'a>) {
+        self.owner_mail = Some(body);
+    }
+
+    fn register_account_reset(&mut self, body: ReadBody<'a>) {
         self.account_reset = Some(body);
     }
 
@@ -321,6 +327,7 @@ impl<'a> Runner<'a> {
         let held = self.claim()?;
         let bodies = std::mem::take(&mut self.bodies);
         let account_reset = self.account_reset.take();
+        let owner_mail = self.owner_mail.take();
         let outcome = claim::record_flags(
             &self.paths,
             &self.identity,
@@ -331,7 +338,7 @@ impl<'a> Runner<'a> {
                 repos: self.flags.repos.clone(),
             },
         )
-        .and_then(|()| self.serve(held, bodies, account_reset));
+        .and_then(|()| self.serve(held, bodies, account_reset, owner_mail));
         // The claim is released whatever ended the run, where it still
         // names this runner, so a stop leaves no record a successor must
         // read gone first and a moved claim is left to its holder.
@@ -450,7 +457,8 @@ impl<'a> Runner<'a> {
         &self,
         held: Held,
         bodies: Vec<(Duty, ReadBody<'a>)>,
-        mut account_reset: Option<Body<'a>>,
+        mut account_reset: Option<ReadBody<'a>>,
+        owner_mail: Option<ReadBody<'a>>,
     ) -> Result<Ended> {
         // A resumed claim's log is the one its readers follow: a fresh
         // start's emptying was this process's first start's.
@@ -478,6 +486,12 @@ impl<'a> Runner<'a> {
             registered.iter().partition(|d| **d == Duty::Mail);
         let mut mail = Schedule::new(&self.cadences, now, &mail_duties);
         let mut shared = Schedule::new(&self.cadences, now, &shared_duties);
+        let mut owner_mail = owner_mail.map(|body| {
+            (
+                Schedule::new(&self.cadences, now, &[Duty::Mail]),
+                [(Duty::Mail, body)],
+            )
+        });
         for schedule in [&mut mail, &mut shared] {
             for duty in schedule.duties() {
                 let every = self.cadences.of(duty).every;
@@ -538,13 +552,21 @@ impl<'a> Runner<'a> {
                 Batch::Waiting(next_due(&shared)),
             ]));
             std::thread::scope(|s| {
+                if let Some((schedule, body)) = &mut owner_mail {
+                    let thread = &thread;
+                    let failure = &failure;
+                    s.spawn(move || {
+                        let ended = thread.serve(schedule, body, None, None);
+                        thread.ended(ended, failure);
+                    });
+                }
                 if !mail_body.is_empty() {
                     let mail = &mut mail;
                     let mail_body = &mut mail_body;
                     let failure = &failure;
                     let batches = &batches;
                     s.spawn(move || {
-                        let ended = thread.serve(mail, mail_body, None, batches, 0);
+                        let ended = thread.serve(mail, mail_body, None, Some((batches, 0)));
                         thread.ended(ended, failure);
                     });
                 }
@@ -552,8 +574,7 @@ impl<'a> Runner<'a> {
                     &mut shared,
                     &mut shared_body,
                     account_reset.as_mut(),
-                    &batches,
-                    1,
+                    Some((&batches, 1)),
                 );
                 thread.ended(ended, &failure);
             });
@@ -566,7 +587,7 @@ impl<'a> Runner<'a> {
             else {
                 break;
             };
-            // Both threads stand between duties, every line synced: the
+            // All threads stand between duties, every line synced: the
             // process becomes the placed program here, or says why not.
             let cause = program::replace(&binary);
             let _ = writeln!(
@@ -632,7 +653,7 @@ struct Follow<'p> {
     /// The cause the last unread key was said with on stderr.
     unread: Mutex<Option<String>>,
     /// The checkout's key and its placed program, found by the shared
-    /// thread, for the runner to replace itself with once both threads end.
+    /// thread, for the runner to replace itself with once all threads end.
     placed: Mutex<Option<(String, PathBuf)>>,
     /// The checkout key whose placed program failed to exec: not tried
     /// again, since its due duties would never run, until the key moves.
@@ -739,7 +760,7 @@ impl WatchStep {
 }
 
 impl Thread<'_, '_> {
-    /// Record how this thread's loop ended and stop the other.
+    /// Record how this thread's loop ended and stop the others.
     fn ended(&self, ended: Result<()>, failure: &Mutex<Option<Error>>) {
         if let Err(e) = ended {
             let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
@@ -762,14 +783,15 @@ impl Thread<'_, '_> {
         &self,
         schedule: &mut Schedule,
         bodies: &mut [(Duty, ReadBody<'body>)],
-        mut account_reset: Option<&mut Body<'body>>,
-        batches: &Mutex<Batches>,
-        thread: usize,
+        mut account_reset: Option<&mut ReadBody<'body>>,
+        shared_batch: Option<(&Mutex<Batches>, usize)>,
     ) -> Result<()> {
         let mut reset_at = account_reset.as_ref().and_then(|_| {
             heartbeat::account_reset_at(&lock(self.store).baseline, epoch(self.clock))
         });
         let mut failures = BTreeMap::<WatchStep, u64>::new();
+        // Owner mail uses no provider readings and writes no shared pass stamp.
+        let owner_reads = hosted::PassReads::default();
         loop {
             if self.stop.load(Ordering::SeqCst) {
                 return Ok(());
@@ -789,7 +811,9 @@ impl Thread<'_, '_> {
             let wall = epoch(self.clock);
             let reset_due = reset_at.is_some_and(|at| at <= wall);
             let started_batch = next_due(schedule).is_some_and(|at| at <= now) || reset_due;
-            let batch = started_batch.then(|| lock(batches).begin(thread, now));
+            let batch = shared_batch
+                .filter(|_| started_batch)
+                .map(|(batches, thread)| lock(batches).begin(thread, now));
             let cutoff = batch.as_ref().map_or(now, |(cutoff, _)| *cutoff);
             let due = schedule.due_at(cutoff);
             if let Some(follow) = self.follow
@@ -806,7 +830,7 @@ impl Thread<'_, '_> {
                 .map(WatchStep::Duty)
                 .chain(reset_due.then_some(WatchStep::AccountReset));
             for step in passes {
-                let (_, reads) = batch.as_ref().expect("due duties have a pass");
+                let reads = batch.as_ref().map_or(&owner_reads, |(_, reads)| reads);
                 let (duty, reset_only) = match step {
                     WatchStep::Duty(duty) => (duty, false),
                     WatchStep::AccountReset => (Duty::Heartbeat, true),
@@ -832,7 +856,7 @@ impl Thread<'_, '_> {
                 let result = if reset_only {
                     account_reset
                         .as_deref_mut()
-                        .expect("a registered reset body")(&tick)
+                        .expect("a registered reset body")(&tick, reads)
                 } else {
                     let (_, body) = bodies
                         .iter_mut()
@@ -879,7 +903,8 @@ impl Thread<'_, '_> {
                     Anchor::End => (ended, ended_wall),
                 };
                 let next_due = produced.next_due;
-                let stamp = (stamped && !reset_only).then_some(Change::Pass { duty, at });
+                let stamp = (stamped && !reset_only && shared_batch.is_some())
+                    .then_some(Change::Pass { duty, at });
                 commit(self.store, produced, stamp)?;
                 if duty == Duty::Heartbeat && account_reset.is_some() {
                     reset_at = if stamped {
@@ -896,7 +921,7 @@ impl Thread<'_, '_> {
                 }
             }
             drop(batch);
-            if started_batch {
+            if let Some((batches, thread)) = shared_batch.filter(|_| started_batch) {
                 lock(batches).0[thread] = Batch::Waiting(next_due(schedule));
             }
             let now = self.clock.now();

@@ -482,18 +482,13 @@ impl Target {
                 ));
             }
         };
-        if let Some(reads) = self.pass_reads.as_ref().filter(|_| use_pass) {
-            return Some(reads.session_rows(
-                scripts,
-                lane,
-                caps,
-                self.rows_root == RowsRoot::Confirmed,
-            ));
-        }
-        Some(match self.rows_root {
-            RowsRoot::Recorded => hosted::session_rows(scripts, lane, caps),
-            RowsRoot::Confirmed => hosted::confirmed_session_rows(scripts, lane, caps),
-        })
+        Some(hosted::session_rows_with_reads(
+            scripts,
+            lane,
+            caps,
+            self.rows_root == RowsRoot::Confirmed,
+            self.pass_reads.as_ref().filter(|_| use_pass),
+        ))
     }
 }
 
