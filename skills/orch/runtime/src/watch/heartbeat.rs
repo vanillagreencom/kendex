@@ -562,6 +562,7 @@ fn recovery_account(
     host: &Host,
     record: Option<&Lane>,
     time: ReadTime<'_>,
+    reads: &super::hosted::PassReads,
 ) -> Option<crate::error::Result<()>> {
     let record = record.filter(|r| {
         matches!(r.status, LaneStatus::Stopped | LaneStatus::Parked)
@@ -590,6 +591,7 @@ fn recovery_account(
         Some(&record.item),
         host,
         time,
+        Some(reads),
     ))
 }
 
@@ -1109,7 +1111,8 @@ fn produce(
                                 && !replaces;
                             let mut verdict = judge(candidate);
                             if matches!(verdict, Ok(lane::LaunchPlace::Worker)) {
-                                let account = recovery_account(ctx, &host, record, time);
+                                let account =
+                                    recovery_account(ctx, &host, record, time, pass_reads);
                                 let can_spend = match account {
                                     Some(Err(error)) => {
                                         verdict = Err(error);
@@ -1163,7 +1166,9 @@ fn produce(
                             {
                                 continue;
                             }
-                            if let Some(account) = recovery_account(ctx, &host, record, time) {
+                            if let Some(account) =
+                                recovery_account(ctx, &host, record, time, pass_reads)
+                            {
                                 match account {
                                     Ok(()) => *verdict = "verdict=queue".to_owned(),
                                     Err(error) => {
