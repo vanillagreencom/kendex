@@ -1379,15 +1379,25 @@ class Assignment:
         admitted = (self.seat.admission(self.registration, self.process) if self.seat.access_only
                     else contextlib.nullcontext())
         with admitted:
+            previous_group = self.seat.access_only and metadata(self.process) is not None
+            if previous_group:
+                result = self.process_result("group")
+                if result.get("reading") == "live":
+                    raise Refusal("group-live")
+                if result.get("reading") != "gone":
+                    raise Refusal("group-unread", result.get("cause"))
             if metadata(self.seat_view) is None:
                 self.stage_seat()
             elif self.seat.access_only:
-                # agent-runtime replaces the file whole, so a group of an
-                # earlier launch still holding the view never reads it absent.
                 self.copy_sign_in(self.seat.path, self.seat_view)
-        entry = metadata(self.seat_view)
-        if not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
-            raise Refusal("worker-seat-untrusted", "seat-view")
+            entry = metadata(self.seat_view)
+            if entry is None or not stat.S_ISDIR(entry.st_mode) or entry.st_uid != self.uid:
+                raise Refusal("worker-seat-untrusted", "seat-view")
+            if previous_group:
+                # Until agent-runtime records the next group, renewal must
+                # see a pending launch instead of the previous group's stop.
+                self.process.unlink()
+                os.fsync(self.root_fd)
         return view_mount(self.seat_view, VIEW_SEAT, (entry.st_dev, entry.st_ino),
                           writable=not self.seat.access_only)
 

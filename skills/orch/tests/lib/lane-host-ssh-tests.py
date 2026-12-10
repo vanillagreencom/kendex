@@ -5,8 +5,9 @@ close, and list, which reads the inventory every verb reads first.
 """
 import json
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import errno
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -360,6 +361,88 @@ exit 2
                     with self.assertRaises(raised):
                         operation(assignment, phase)
                 self.assertEqual((registration.exists(), assignment.process.exists()), (kept, process_kept))
+
+    def test_a_claude_relaunch_retires_the_old_group_record_before_renewal_can_read_it(self):
+        class Staging(Exception):
+            pass
+
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        for group, stage_fails, refusal in (
+            ({"reading": "gone"}, False, None),
+            ({"reading": "gone"}, True, None),
+            ({"reading": "live"}, False, {"key": "group-live", "cause": None}),
+            ({"reading": "unreadable", "cause": "stat-unread"}, False,
+             {"key": "group-unread", "cause": "stat-unread"}),
+        ):
+            with self.subTest(group=group, stage_fails=stage_fails), ExitStack() as stack:
+                base = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=scratch)))
+                seat_dir, root = base / "provider/claude/seat", base / "root"
+                seat_dir.mkdir(parents=True)
+                root.mkdir()
+                args = SimpleNamespace(seat_dir=seat_dir, seat_harness="claude", uid=os.getuid(), root=root)
+                seat = self.entry["WorkerSeat"](args, "provider")
+                seat.check = mock.Mock()
+                assignment_type = self.entry["Assignment"]
+                assignment = assignment_type.__new__(assignment_type)
+                assignment.root, assignment.root_fd = root, os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                stack.callback(os.close, assignment.root_fd)
+                assignment.seat, assignment.uid = seat, os.getuid()
+                assignment.registration = "test-1.g1"
+                assignment.process = root / "test-1.g1.process"
+                assignment.seat_view = root / "test-1.g1.seat"
+                assignment.seat_view.mkdir()
+                old_record = "previous group record"
+                assignment.process.write_text(old_record)
+                with seat.admission(assignment.registration, assignment.process):
+                    pass
+                registration = seat_dir / ".fenced-assignments" / assignment.registration
+                credentials_lock = seat_dir / ".lanes-refresh.lock"
+                admit = seat.admission
+
+                @contextmanager
+                def read_at_unlock(name, process):
+                    with admit(name, process):
+                        yield
+                    with credentials_lock.open("rb") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        recorded = Path(json.loads(registration.read_text())["process"])
+                        self.assertEqual(recorded, assignment.process)
+                        self.assertFalse(recorded.exists())
+
+                seat.admission = read_at_unlock
+
+                def check_locked():
+                    with credentials_lock.open("rb") as lock:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(assignment.process.read_text(), old_record)
+
+                def read_group(_verb):
+                    check_locked()
+                    return group
+
+                def stage(_source, _target):
+                    check_locked()
+                    if stage_fails:
+                        raise Staging
+
+                assignment.process_result = mock.Mock(side_effect=read_group)
+                assignment.copy_sign_in = mock.Mock(side_effect=stage)
+                if refusal is not None:
+                    with self.assertRaises(self.entry["Refusal"]) as error:
+                        assignment.seat_mount()
+                    self.assertEqual(error.exception.reply(), refusal)
+                    assignment.copy_sign_in.assert_not_called()
+                elif stage_fails:
+                    with self.assertRaises(Staging):
+                        assignment.seat_mount()
+                else:
+                    assignment.seat_mount()
+                assignment.process_result.assert_called_once_with("group")
+                self.assertEqual(json.loads(registration.read_text())["process"], str(assignment.process))
+                if refusal is not None or stage_fails:
+                    self.assertEqual(assignment.process.read_text(), old_record)
 
     def test_final_gate_frame_distinguishes_a_refusal_from_successful_exec_eof(self):
         for frame in (b"", b'{"protocol":"worker-view-refusal-v1","refusal":{"key":"io-failed","cause":"errno-2"}}\n'):

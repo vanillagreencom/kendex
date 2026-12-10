@@ -1346,12 +1346,10 @@ mod fenced_tests {
                 row.name
             );
             for &(name, _) in row.plants {
-                assert_eq!(
-                    refused.cause.contains(name),
-                    row.named.contains(&name),
-                    "{}: {name} in {:?}",
-                    row.name,
-                    refused.cause
+                assert!(
+                    refused.cause.contains(name) == row.named.contains(&name),
+                    "{}: assignment {name}",
+                    row.name
                 );
             }
         }
