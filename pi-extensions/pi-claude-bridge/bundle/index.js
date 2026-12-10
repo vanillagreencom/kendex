@@ -47125,14 +47125,15 @@ function connectorCacheScopeKey(env = process.env) {
 function connectorCacheScopeDigest(scopeKey) {
   return createHash("sha256").update(scopeKey).digest("hex");
 }
-function connectorCachePath(scopeKey = connectorCacheScopeKey()) {
+function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserDir()) {
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
-  return join5(piUserDir(), "connector-cache", `${digest}.json`);
+  return join5(piDir, "connector-cache", `${digest}.json`);
 }
-function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now()) {
+function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
+  const path = connectorCachePath(scopeKey, piDir);
   let raw;
   try {
-    raw = readFileSync3(connectorCachePath(scopeKey), "utf8");
+    raw = readFileSync3(path, "utf8");
   } catch {
     return void 0;
   }
@@ -47140,7 +47141,7 @@ function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.no
   try {
     parsed = JSON.parse(raw);
   } catch (error62) {
-    debug(`connector-cache: corrupt cache ${connectorCachePath(scopeKey)}:`, error62 instanceof Error ? error62.message : String(error62));
+    debug(`connector-cache: corrupt cache ${path}:`, error62 instanceof Error ? error62.message : String(error62));
     return void 0;
   }
   if (parsed?.version !== CACHE_VERSION) return void 0;
@@ -47153,9 +47154,9 @@ function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.no
   );
   return connectors.length > 0 ? connectors : void 0;
 }
-function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), now = Date.now()) {
+function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
   if (!Array.isArray(connectors)) return false;
-  const path = connectorCachePath(scopeKey);
+  const path = connectorCachePath(scopeKey, piDir);
   try {
     mkdirSync2(dirname4(path), { recursive: true, mode: 448 });
     writeFileSync(
@@ -47214,13 +47215,13 @@ var RequiredConnectorUnavailable = class extends Error {
   }
 };
 function accountDefaultConnectorQueryScope(enabled, claudeConfigDir) {
-  return accountDefaultScopeForEnvironment(enabled, connectorCredentialEnv(claudeConfigDir));
+  return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(claudeConfigDir));
 }
-function accountDefaultScopeForEnvironment(enabled, env) {
+function accountDefaultScopeForSource(enabled, source) {
   return {
     enableCloudMcp: enabled,
     nativeCloudDiscovery: enabled,
-    connectorServers: enabled ? snapshotForEnvironment(env) : {}
+    connectorServers: enabled ? snapshotForSource(source) : {}
   };
 }
 function requiredConnectorRefusal(enabled) {
@@ -47228,16 +47229,16 @@ function requiredConnectorRefusal(enabled) {
   if (connectorDeclarationsDisabled()) return "declarations";
   return void 0;
 }
-function prepareConnectorInventory(scope, connectorsEnabled, env) {
+function prepareConnectorInventory(scope, connectorsEnabled, source) {
   if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === void 0) {
-    return loadConnectorServers(env);
+    return loadConnectorServers(source);
   }
   return void 0;
 }
-function resolveConnectorQueryScope(scope, enabled, env, inventory) {
+function resolveConnectorQueryScope(scope, enabled, source, inventory) {
   switch (scope) {
     case "account-default":
-      return accountDefaultScopeForEnvironment(enabled, env);
+      return accountDefaultScopeForSource(enabled, source);
     case "none":
       return { enableCloudMcp: false, nativeCloudDiscovery: false, connectorServers: {} };
     case "required-google-calendar": {
@@ -47281,11 +47282,14 @@ function connectorCredentialEnv(claudeConfigDir, base = process.env) {
     HOME: base.HOME
   };
 }
-function primeConnectorServers(claudeConfigDir, overrides = {}) {
-  primeForEnvironment(connectorCredentialEnv(claudeConfigDir), overrides);
+function captureConnectorInventorySource(claudeConfigDir, base) {
+  return { env: connectorCredentialEnv(claudeConfigDir, base), piDir: piUserDir() };
 }
-function primeForEnvironment(env, overrides = {}) {
-  const key = connectorMemoryKey(env);
+function primeConnectorServers(claudeConfigDir, overrides = {}) {
+  primeForSource(captureConnectorInventorySource(claudeConfigDir), overrides);
+}
+function primeForSource(source, overrides = {}) {
+  const key = connectorMemoryKey(source.env);
   if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
@@ -47294,9 +47298,9 @@ function primeForEnvironment(env, overrides = {}) {
     debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
-  void loadConnectorServers(env, overrides);
+  void loadConnectorServers(source, overrides);
 }
-function loadConnectorServers(env, overrides = {}) {
+function loadConnectorServers({ env, piDir }, overrides = {}) {
   const key = connectorMemoryKey(env);
   const cacheKey = connectorCacheScopeKey(env);
   const pending = connectorServerPending.get(key);
@@ -47326,7 +47330,7 @@ function loadConnectorServers(env, overrides = {}) {
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
-      if (writeCachedConnectors(inventory.connectors, cacheKey)) {
+      if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, piDir)) {
         debug(`connectors: cached ${inventory.connectors.length} entries`);
       }
       return inventory;
@@ -47340,13 +47344,13 @@ function loadConnectorServers(env, overrides = {}) {
   return attempt;
 }
 function connectorServersSnapshot(claudeConfigDir) {
-  return snapshotForEnvironment(connectorCredentialEnv(claudeConfigDir));
+  return snapshotForSource(captureConnectorInventorySource(claudeConfigDir));
 }
-function snapshotForEnvironment(env) {
-  const ready = connectorServerCache.get(connectorMemoryKey(env));
+function snapshotForSource(source) {
+  const ready = connectorServerCache.get(connectorMemoryKey(source.env));
   if (ready) return connectorMcpServers(ready);
-  primeForEnvironment(env);
-  const cached2 = readCachedConnectors(connectorCacheScopeKey(env));
+  primeForSource(source);
+  const cached2 = readCachedConnectors(connectorCacheScopeKey(source.env), void 0, source.piDir);
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -51137,14 +51141,13 @@ function debugSessionPaths(label, cwd, jsonlPath, claudeDir) {
   if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS \u2014 symlink-resolved path is what CC SDK uses)`);
   debug(`${label}: jsonlPath=${jsonlPath}`);
   debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
-  debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeDir ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
+  debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeDir}`);
 }
-function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account) {
+function syncSharedSession(messages, cwd, customToolNameToSdk, modelId, account, claudeDir = getClaudeDir(account?.claudeConfigDir)) {
   const sharedSession = getSharedSession();
   const priorMessages = messages.slice(0, trailingUserRunStart(messages));
   const accountProfileId = account?.accountProfileId;
   const scopeConfigDir = account?.claudeConfigDir;
-  const claudeDir = scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
   const sameAccount = Boolean(
     sharedSession && sharedSession.accountProfileId === accountProfileId && sharedSession.claudeConfigDir === scopeConfigDir
   );
@@ -53016,13 +53019,14 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   }
   const accountScope = accountSessionScope(account);
   const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
-  const credentialEnv = connectorCredentialEnv(accountScope.claudeConfigDir, childEnv);
+  const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
+  const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
   const prepareConnectors = (config2) => prepareConnectorInventory(
     scopeForChild(),
     () => connectorsEnabledFor(config2 ?? loadConfig(cwd)),
-    credentialEnv
+    inventorySource
   );
-  const resolveConnectors = (inventory, enabled) => resolveConnectorQueryScope(scopeForChild(), enabled, credentialEnv, inventory);
+  const resolveConnectors = (inventory, enabled) => resolveConnectorQueryScope(scopeForChild(), enabled, inventorySource, inventory);
   const launch = (bridgeConfig2, inventory) => {
     let connectorScope;
     try {
@@ -53047,6 +53051,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       bridgeConfig: bridgeConfig2,
       accountScope,
       childEnv,
+      claudeDir,
       connectorScope,
       prepareConnectors,
       resolveReplayConnectors: (inventory2, allowedAtStart) => resolveConnectors(inventory2, allowedAtStart && connectorsEnabledFor(loadConfig(cwd)))
@@ -53084,6 +53089,7 @@ function startClaudeQuery({
   bridgeConfig,
   accountScope,
   childEnv,
+  claudeDir,
   connectorScope,
   prepareConnectors,
   resolveReplayConnectors
@@ -53146,7 +53152,7 @@ function startClaudeQuery({
   const attemptBuffer = account ? new RetryEventBuffer(stream, () => attemptCtx.markOutputCommitted()) : void 0;
   if (attemptBuffer) attemptCtx.currentPiStream = attemptBuffer;
   const cursorBeforeSync = getSharedSession()?.cursor ?? null;
-  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
+  const syncResult = isReentrant ? { sessionId: null, promptStart: context.messages.length - 1 } : syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
   const { sessionId: resumeSessionId, promptStart } = syncResult;
   const foreignContext = syncResult.foreignContext === true;
   if (foreignContext) ctx().detachedFromSharedSession = true;

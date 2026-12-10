@@ -1,5 +1,5 @@
 import { type AssistantMessage, type Context } from "@earendil-works/pi-ai";
-import { createSession, deleteSession, openSession, repairToolPairing } from "cc-session-io";
+import { createSession, deleteSession, getClaudeDir, openSession, repairToolPairing } from "cc-session-io";
 import { createHash } from "crypto";
 import { realpathSync, statSync } from "fs";
 import { resolve as pathResolve } from "path";
@@ -500,7 +500,7 @@ function safeRealpath(p: string): string {
 // Diagnostic snapshot of where a session file was just written. Catches the
 // class of bugs where pi writes to ~/.claude/projects/<X> but CC SDK reads
 // from ~/.claude/projects/<Y> (symlinks, CLAUDE_CONFIG_DIR, hash mismatch).
-function debugSessionPaths(label: string, cwd: string, jsonlPath: string, claudeDir: string | undefined): void {
+function debugSessionPaths(label: string, cwd: string, jsonlPath: string, claudeDir: string): void {
 	const realCwd = safeRealpath(cwd);
 	let fileSize: number | null = null;
 	let fileExists = false;
@@ -513,7 +513,7 @@ function debugSessionPaths(label: string, cwd: string, jsonlPath: string, claude
 	if (realCwd !== cwd) debug(`${label}: realpath(cwd)=${realCwd} (DIFFERS — symlink-resolved path is what CC SDK uses)`);
 	debug(`${label}: jsonlPath=${jsonlPath}`);
 	debug(`${label}: fileExists=${fileExists}${fileSize != null ? ` size=${fileSize}` : ""}`);
-	debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeDir ?? "(unset)"} HOME=${process.env.HOME ?? "(unset)"}`);
+	debug(`${label}: selected.CLAUDE_CONFIG_DIR=${claudeDir}`);
 }
 
 // Two semantic paths:
@@ -556,16 +556,13 @@ export function syncSharedSession(
 	customToolNameToSdk?: Map<string, string>,
 	modelId?: string,
 	account?: AccountSessionScope,
+	claudeDir: string = getClaudeDir(account?.claudeConfigDir),
 ): SyncResult {
 	const sharedSession = getSharedSession();
 	// Everything before the pending user run, which a rebuild imports.
 	const priorMessages = messages.slice(0, trailingUserRunStart(messages));
 	const accountProfileId = account?.accountProfileId;
 	const scopeConfigDir = account?.claudeConfigDir; // resolved dir for managed, undefined for legacy
-	// What cc-session-io reads/writes. Managed requests always carry a resolved
-	// dir (accountSessionScope) so this never falls back to the process env the
-	// child does not see; legacy keeps the env rule unchanged.
-	const claudeDir = scopeConfigDir ?? process.env.CLAUDE_CONFIG_DIR;
 	const sameAccount = Boolean(
 		sharedSession &&
 		sharedSession.accountProfileId === accountProfileId &&

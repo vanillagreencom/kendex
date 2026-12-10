@@ -42,8 +42,9 @@ import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, m
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
-import { connectorCredentialEnv, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
+import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
+import { getClaudeDir } from "cc-session-io";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
@@ -994,15 +995,16 @@ function streamClaudeAgentSdkInLane(
 	}
 
 	const accountScope = accountSessionScope(account);
-	// A steer resumes the same account. Probe the credentials selected for
-	// these children, even if the host changes its environment during a read.
+	// Deferred children use the credentials and storage selected here even if
+	// the host changes profiles while an inventory read is pending.
 	const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
-	const credentialEnv = connectorCredentialEnv(accountScope.claudeConfigDir, childEnv);
+	const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
+	const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
-		scopeForChild(), () => connectorsEnabledFor(config ?? loadConfig(cwd)), credentialEnv,
+		scopeForChild(), () => connectorsEnabledFor(config ?? loadConfig(cwd)), inventorySource,
 	);
 	const resolveConnectors = (inventory: ConnectorInventoryRead | undefined, enabled: boolean) =>
-		resolveConnectorQueryScope(scopeForChild(), enabled, credentialEnv, inventory);
+		resolveConnectorQueryScope(scopeForChild(), enabled, inventorySource, inventory);
 	const launch = (bridgeConfig: Config, inventory?: ConnectorInventoryRead) => {
 		let connectorScope: ConnectorQueryScope;
 		try {
@@ -1013,7 +1015,7 @@ function streamClaudeAgentSdkInLane(
 		}
 		return startClaudeQuery({
 			model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
-			account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors,
+			account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors,
 			resolveReplayConnectors: (inventory, allowedAtStart) =>
 				resolveConnectors(inventory, allowedAtStart && connectorsEnabledFor(loadConfig(cwd))),
 		});
@@ -1040,7 +1042,7 @@ function streamClaudeAgentSdkInLane(
 
 function startClaudeQuery({
 	model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
-	account, router, rotationState, bridgeConfig, accountScope, childEnv, connectorScope, prepareConnectors, resolveReplayConnectors,
+	account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors, resolveReplayConnectors,
 }: {
 	model: Model<any>;
 	context: Context;
@@ -1057,6 +1059,7 @@ function startClaudeQuery({
 	bridgeConfig: Config;
 	accountScope: ReturnType<typeof accountSessionScope>;
 	childEnv: NodeJS.ProcessEnv;
+	claudeDir: string;
 	connectorScope: ConnectorQueryScope;
 	prepareConnectors: () => Promise<ConnectorInventoryRead> | undefined;
 	resolveReplayConnectors: (inventory: ConnectorInventoryRead | undefined, allowedAtStart: boolean) => ConnectorQueryScope;
@@ -1164,7 +1167,7 @@ function startClaudeQuery({
 	// trailing message; the child session id lives in the QueryContext only).
 	const syncResult = isReentrant
 		? { sessionId: null, promptStart: context.messages.length - 1 }
-		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope);
+		: syncSharedSession(context.messages, cwd, customToolNameToSdk, queryModel.id, accountScope, claudeDir);
 	const { sessionId: resumeSessionId, promptStart } = syncResult;
 	// A FOREIGN-conversation query (conversation-fingerprint mismatch against
 	// the shared record — a subagent-shaped request arriving while the parent

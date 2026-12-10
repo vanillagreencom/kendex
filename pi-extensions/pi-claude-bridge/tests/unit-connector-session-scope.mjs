@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createSession, openSession } from "cc-session-io";
+import { createSession, getSessionPath, openSession } from "cc-session-io";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import claudeBridge, {
@@ -255,6 +255,54 @@ function gatedInventory(t) {
 		release: () => inventory.resolve(Response.json({ results: [gmail, calendar] })),
 	};
 }
+
+test("a Calendar wait keeps the scheduled Claude transcript directory", { timeout: 5000 }, async (t) => {
+	const gate = gatedInventory(t);
+	const { root, queries, turn, setEnv } = fixture(t, undefined, gate.live);
+	const other = join(root, "other-profile");
+	mkdirSync(other);
+	const id = "scheduled-transcript";
+	setSessionConnectorScope(id, "required-google-calendar");
+	const result = turn(id, [
+		user("history to rebuild"),
+		{ role: "assistant", content: [{ type: "text", text: "prior reply" }], timestamp: Date.now() },
+		user("next prompt"),
+	]);
+	await gate.entered;
+	assert.deepEqual(queries, []);
+	setEnv({ CLAUDE_CONFIG_DIR: other });
+	gate.release();
+	assert.equal((await result)?.type, "done");
+	const options = queries[0];
+	assert.equal(options.env.CLAUDE_CONFIG_DIR, root);
+	assert.ok(options.resume);
+	const imported = openSession({ sessionId: options.resume, projectPath: root, claudeDir: options.env.CLAUDE_CONFIG_DIR });
+	assert.match(readFileSync(imported.jsonlPath, "utf8"), /history to rebuild/);
+	assert.equal(existsSync(getSessionPath(options.resume, root, other)), false);
+});
+
+test("a Calendar wait keeps the scheduled default Pi connector cache directory", { timeout: 5000 }, async (t) => {
+	const gate = gatedInventory(t);
+	const { root, queries, turn, setEnv } = fixture(t, undefined, gate.live);
+	const other = join(root, "other-home");
+	mkdirSync(other);
+	mkdirSync(join(root, ".claude"));
+	writeFileSync(join(root, ".claude", ".credentials.json"), readFileSync(join(root, ".credentials.json")));
+	setEnv({ CLAUDE_CONFIG_DIR: undefined, PI_CODING_AGENT_DIR: undefined });
+	const scheduledPath = connectorCachePath();
+	const id = "scheduled-default-cache";
+	setSessionConnectorScope(id, "required-google-calendar");
+	const result = turn(id);
+	await gate.entered;
+	assert.deepEqual(queries, []);
+	setEnv({ HOME: other });
+	const otherPath = connectorCachePath();
+	gate.release();
+	assert.equal((await result)?.type, "done");
+	assert.equal(queries[0].env.HOME, root);
+	assert.deepEqual(JSON.parse(readFileSync(scheduledPath, "utf8")).connectors, [gmail, calendar]);
+	assert.equal(existsSync(otherPath), false);
+});
 
 test("a fresh child uses the scope and permission at launch after a live read", { timeout: 5000 }, async (t) => {
 	for (const [label, change, spawns] of [
