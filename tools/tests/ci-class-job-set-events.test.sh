@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Tests for CI event selection and platform parity.
+# Inputs: crates/+([!/])/tests/*, skills/+([!/])/tests/*, hooks/tests/*, tools/tests/*,
+# skills/+([!/])/tests/*.md, skills/+([!/])/tests/*.markdown
+# Live checkout rows depend on the reads those tests introduce or remove.
 set -euo pipefail
 
 # A suite running from inside a git hook inherits GIT_DIR, GIT_COMMON_DIR,

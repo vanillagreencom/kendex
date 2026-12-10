@@ -540,11 +540,13 @@ INPUTS_NOTE_AWK='
 '
 
 # Whether a note ITEM covers a repository PATH, mapped_suites' one reading
-# of an item: as a case pattern, or as a directory holding it, one spelled
-# with a trailing slash or a directory of the checkout.
+# of an item: as a Bash pattern, including extended globs, or as a directory
+# holding it, one spelled with a trailing slash or a directory of the checkout.
 note_covers() { # ITEM PATH
-  # shellcheck disable=SC2254 # the item is a case pattern
-  case "$2" in $1) return 0 ;; esac
+  # Extended globs let a declaration match one package component without
+  # also matching a tests/ directory nested elsewhere in the package.
+  # shellcheck disable=SC2053 # the item is a pattern
+  [[ $2 == $1 ]] && return 0
   case "$1" in
     */) case "$2" in "$1"*) return 0 ;; esac ;;
     *[*?[]*) ;;
@@ -2691,6 +2693,7 @@ reach_join() { # ROLE PATH [changed]
 #     code and `# Inputs:` items seed the same reader reach; an item covers a
 #     path as note_covers reads it, a directory item everything under it.
 #     Input notes name indirect reads that the text scan cannot resolve.
+#     Docs-only skill Markdown keeps notes whose pattern ends in .md or .markdown.
 # With DEV_VALIDATE_SCOPED=true, only the changed production file seeds
 # production needles. Readers under tests/ still extend the reach, so a
 # suite can cover the file through its test helpers. Other production

@@ -5,7 +5,10 @@
 # skill-tests.yml runs the candidates `tools/ci-job-set --suite-list` keeps.
 # Inputs: tools/guard, tools/ci-job-set, tools/lib/*, tools/rust-reads,
 # tools/macos-test-contracts, tools/macos-test-contracts.json,
-# .github/workflows/skill-tests.yml, skills/orch/runtime/Cargo.toml
+# .github/workflows/skill-tests.yml, skills/orch/runtime/Cargo.toml,
+# crates/+([!/])/tests/*, skills/+([!/])/tests/*, hooks/tests/*, tools/tests/*,
+# skills/+([!/])/tests/*.md, skills/+([!/])/tests/*.markdown
+# Live checkout rows depend on the reads those tests introduce or remove.
 set -euo pipefail
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE
 
