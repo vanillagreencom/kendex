@@ -136,7 +136,7 @@ fn accept(
         round_id: round.into(),
         run_dir: run_dir.map(str::to_owned),
         outcome,
-        end: end.map(|from_artifact| EndSource {
+        end: end.map(|from_artifact| EndSource::Artifact {
             from_artifact: from_artifact.to_path_buf(),
         }),
         authorization: None,
@@ -4997,6 +4997,9 @@ mod dev_artifacts {
                 "Compare the two.\n\nIf no change is needed, record the comparison on the item\nand make no commit, test or pull request.\n",
             ),
         );
+        // The static provider marker alone leaves a mirror on the usual
+        // route when there is no approved checklist.
+        fs::write(w.wt.join(".git/lane-host-item"), "KEN-9").unwrap();
         let head = w.head();
         let out = w.no_change("KEN-9", "implement", "not-run", PERMIT, &[]);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -5157,6 +5160,835 @@ mod dev_artifacts {
                 .collect();
             assert!(receipts.is_empty(), "{want}: {receipts:?}");
         }
+    }
+
+    #[test]
+    fn hosted_approved_no_change_requires_fleet_proof_and_reconciles_a_lost_close_reply() {
+        const KEY: &str = "KEN-9";
+        let controller = World::new();
+        let mut hosted = World::new();
+        hosted.state = hosted.wt.join("tmp");
+        let body = format!("**Location**: `app.txt`\n\n{PERMIT}\n");
+        const BRANCH: &str = "ken-9";
+        hosted.linear_item(KEY, Some("Use the synced description for tracker state."));
+        let marker = hosted.wt.join(".git/lane-host-item");
+        fs::write(&marker, KEY).unwrap();
+        let scope = hosted
+            .wt
+            .join(format!("tmp/approved-triage-scope-{KEY}.json"));
+        fs::write(
+            &scope,
+            json!({"uuid": "uuid-KEN-9", "body": body}).to_string(),
+        )
+        .unwrap();
+        let written = hosted.no_change(KEY, "implement", "not-run", PERMIT, &[]);
+        assert!(written.status.success(), "{}", stderr(&written));
+
+        let host_path = support::item_record(&hosted.state, KEY);
+        git(&hosted.wt, &["branch", "-m", BRANCH]);
+        let mut open = object(&host_path);
+        open.insert("dev_round_attempt".to_owned(), json!("attempt-1"));
+        fs::write(&host_path, Value::Object(open.clone()).to_string()).unwrap();
+        let controller_path = support::item_record(&controller.state, KEY);
+        let accepts = |mode: Value, round: &str| {
+            json!({"op":"accept-result","round_id":round,"outcome":"no-change",
+                   "end":{"hosted_no_change": mode}})
+        };
+        let worker_on_attempt = |attempt: &str, request: &Value| {
+            let request = write(&hosted.root, "accept-request.json", &request.to_string());
+            hosted
+                .tracked()
+                .args(["op", "--item", KEY, "--request"])
+                .arg(request)
+                .env("KENDEX_LANE_ATTEMPT", attempt)
+                .output()
+                .unwrap()
+        };
+        let worker_op = |request: &Value| worker_on_attempt("attempt-1", request);
+        let raw = worker_op(&json!({"op":"accept-result","round_id":"r1","outcome":"no-change"}));
+        refused(&raw, "hosted-no-change-controller-required");
+        fs::remove_file(&marker).unwrap();
+        refused(
+            &worker_op(&json!({"op":"accept-result","round_id":"r1","outcome":"no-change"})),
+            "hosted-no-change-controller-required",
+        );
+        fs::write(&marker, KEY).unwrap();
+        let fabricated = worker_op(&accepts(
+            json!({"mode": "inspect-local", "worktree": hosted.wt,
+            "controller_approved": true}),
+            "r1",
+        ));
+        assert!(!fabricated.status.success());
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        let receipt_path = hosted.wt.join("tmp/dev-return-KEN-9-r1.json");
+        let mut receipt = Value::Object(object(&receipt_path));
+        receipt["summary"] = json!("The comparison found the two equal.");
+        receipt["branch"] = json!(BRANCH);
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        // Removing the candidate file cannot turn an unread fleet approval
+        // into a controller-approved result.
+        fs::remove_file(scope).unwrap();
+        let ordinary =
+            worker_op(&json!({"op":"accept-result","round_id":"r1","outcome":"no-change"}));
+        assert_eq!(result(&ordinary)["report"]["outcome"], "no-change");
+        fs::write(&host_path, Value::Object(open.clone()).to_string()).unwrap();
+
+        let ssh = controller.root.join("ssh");
+        support::write_executable(
+            &ssh,
+            r#"#!/bin/bash
+while [[ "$1" != -- ]]; do shift; done
+shift 2
+exec bash -c "$1"
+"#,
+        );
+        let hosted_scripts = hosted.wt.join(".agents/skills");
+        for package in ["orch", "worktree"] {
+            let dir = hosted_scripts.join(package);
+            fs::remove_file(&dir).unwrap();
+            fs::create_dir_all(dir.join("scripts")).unwrap();
+        }
+        support::write_executable(
+            &hosted_scripts.join("worktree/scripts/worktree"),
+            r#"#!/bin/bash
+test "$1" = path || exit 1
+pwd -P
+"#,
+        );
+        // Drop one reply after the actual hosted runtime commits it.
+        support::write_executable(
+            &hosted_scripts.join("orch/scripts/orch-runtime"),
+            r#"#!/bin/bash
+set -euo pipefail
+request=$(cat)
+printf '%s\n' 'settings-skipped: fixture notice' >&2
+reply=$(printf '%s' "$request" | "$HOST_BINARY" --no-private-env "$@") || {
+    status=$?
+    printf '%s\n' "$reply"
+    exit "$status"
+}
+if [[ -f "$LOSE_REPLY" ]] && jq -e '.end.hosted_no_change.mode == "close-local"' <<< "$request" >/dev/null; then
+    rm -- "$LOSE_REPLY"
+    exit 255
+fi
+if [[ -f "${BAD_READBACK:-}" ]] && jq -e '.result.report.state == "inspected" and .result.report.end != null' <<< "$reply" >/dev/null; then
+    case "$(< "$BAD_READBACK")" in
+        end) jq '.result.report.end += 1' <<< "$reply" ;;
+        proof) jq '.result.report.proof.round_id = "other-round"' <<< "$reply" ;;
+        *) exit 2 ;;
+    esac
+    exit
+fi
+printf '%s\n' "$reply"
+"#,
+        );
+        let inventory = write(&controller.root, "inventory.json", &json!([{
+            "repo": "o/r", "item": KEY, "target": "fixture", "clone": hosted.wt, "account": "/fixture",
+        }]).to_string());
+        let provider = scripts().join("lane-host-ssh");
+        let fleet =
+            orch_runtime::state::item_path(&controller.state, orch_runtime::state::FLEET_KEY);
+        let launch_intent = |id: &str| {
+            json!({
+                "id": id, "op": "launch-session", "target": KEY,
+                "created_at": "2026-12-04T00:00:00Z", "outcome": "confirmed"
+            })
+        };
+        let mut state = json!({"lanes": [{
+            "item": KEY, "tracker": "linear", "status": "running", "repo": "o/r",
+            "host": provider, "mail_root": hosted.wt, "mail_root_confirmed": true,
+            "launch_attempt": "attempt-1", "session_since": "2026-12-04T00:00:00Z"
+        }], "intents": [launch_intent("attempt-1")]});
+        fs::write(&fleet, state.to_string()).unwrap();
+
+        let tracker = controller.root.join("linear");
+        support::write_executable(
+            &tracker,
+            r#"#!/bin/bash
+set -euo pipefail
+if [[ "$1" == issues && "$2" == get && "$3" == KEN-9 ]]; then
+    if [[ "${4:-}" == --approved-triage-file ]]; then
+        if [[ -f "$REFUSE_APPROVED" ]]; then
+            printf '%s\n' '{"error":"approved-triage-binding-unverified"}' >&2
+            exit 1
+        fi
+        jq -e '.uuid == "uuid-KEN-9" and .ask == "ask-1" and .answer == "answer-1"' "$5" >/dev/null
+    fi
+    printf '%s\n' '{"uuid":"uuid-KEN-9","description":"If no change is needed, record the comparison on the item and make no commit, test or pull request."}'
+elif [[ "$1 $2" == 'comments bulk-list' ]]; then
+    [[ "$3" == KEN-9 && "$4" == --format=safe ]]
+    jq '{ "KEN-9": . }' "$TRACKER_COMMENT"
+elif [[ "$1 $2" == 'comments create' ]]; then
+    [[ "$6" == --no-attribution && "$7" == --id ]]
+    reply=$("$COMMENTS" "${@:1:5}")
+    reply=$(jq --arg id "$8" '.data.comment.id = $id' <<< "$reply")
+    jq --argjson reply "$reply" '. + [$reply.data.comment + {created_at: "2026-12-04T00:00:00Z", bot_actor_id: "verifier", user_id: ""}]' \
+        "$TRACKER_COMMENT" > "$TRACKER_COMMENT.next"
+    mv -- "$TRACKER_COMMENT.next" "$TRACKER_COMMENT"
+    printf '%s\n' "$reply"
+elif [[ "$1 $2 $3" == 'issues complete KEN-9' ]]; then
+    [[ "$4" == --approved-triage-file && "$6" == --done-when-met && "$7" == 1 && "$8" == --evidence-file ]]
+    jq -e '.uuid == "uuid-KEN-9" and .verification.actor == "verifier"' "$5" >/dev/null
+    id=$(jq -er '[.[] | select(.bot_actor_id == "verifier")][0].id' "$TRACKER_COMMENT")
+    grep -Fx "1: Comparison met the box (Completion Summary $id)" "$9" >/dev/null
+    printf '%s\n' 'complete KEN-9' >> "$LINEAR_LOG"
+    printf '%s\n' '{"success":true,"identifier":"KEN-9","action":"completed","state":"Done"}'
+else
+    exec "$COMMENTS" "$@"
+fi
+"#,
+        );
+        let transport_loss = controller.root.join("lose-reply");
+        let bad_readback = controller.root.join("bad-readback");
+        let refuse_approved = controller.root.join("refuse-approved");
+        let log = controller.root.join("tracker.log");
+        let comment_path = write(
+            &controller.root,
+            "posted-comment.json",
+            &json!([{
+                "id": "worker-summary",
+                "created_at": "2026-12-04T01:00:00Z",
+                "user_id": "worker",
+                "bot_actor_id": null,
+                "body": "## Completion Summary\n\nThe comparison found the two equal.\n\n![capture](https://example.test/capture.png)"
+            }, {
+                "id": "worker-exact-body",
+                "created_at": "2026-12-04T02:00:00Z",
+                "user_id": "worker",
+                "bot_actor_id": null,
+                "body": "## Completion Summary\n\nThe comparison found the two equal."
+            }]).to_string(),
+        );
+        let baseline = hosted.head();
+        let default_tip = write(&controller.root, "default-tip", &baseline);
+        let published_tip = controller.root.join("published-tip");
+        let default_ancestor = controller.root.join("default-ancestor");
+        support::write_executable(
+            &controller.root.join("gh"),
+            r#"#!/bin/bash
+set -euo pipefail
+[[ "$1" == api ]]
+case "$2" in
+repos/o/r) printf '%s\n' '{"default_branch":"main"}' ;;
+repos/o/r/branches/main) jq -n --arg sha "$(< "$DEFAULT_TIP")" '{commit:{sha:$sha}}' ;;
+repos/o/r/compare/*)
+    if [[ -f "$DEFAULT_ANCESTOR" && "$2" == "repos/o/r/compare/$(< "$DEFAULT_ANCESTOR")...$(< "$DEFAULT_TIP")" ]]; then
+        printf '%s\n' '{"status":"ahead"}'
+    else
+        printf '%s\n' '{"status":"diverged"}'
+    fi
+    ;;
+repos/o/r/branches/ken-9)
+    if [[ -f "$PUBLISHED_TIP" ]]; then
+        jq -n --arg sha "$(< "$PUBLISHED_TIP")" '{commit:{sha:$sha}}'
+    else
+        printf '%s\n' 'gh: Not Found (HTTP 404)' >&2
+        exit 1
+    fi
+    ;;
+*) exit 2 ;;
+esac
+"#,
+        );
+        let control = |request: Value| {
+            let request = write(
+                &controller.root,
+                "accept-request.json",
+                &request.to_string(),
+            );
+            controller
+                .command()
+                .args(["op", "--item", KEY, "--request"])
+                .arg(request)
+                .env("PATH", support::tool_path(&[&controller.root]))
+                .env("OVERSEE_WATCH_TRACKER", &tracker)
+                .env("LANE_HOST_SSH_INVENTORY", &inventory)
+                .env("HOST_BINARY", support::binary())
+                .env("LOSE_REPLY", &transport_loss)
+                .env("BAD_READBACK", &bad_readback)
+                .env("REFUSE_APPROVED", &refuse_approved)
+                .env("DEFAULT_TIP", &default_tip)
+                .env("PUBLISHED_TIP", &published_tip)
+                .env("DEFAULT_ANCESTOR", &default_ancestor)
+                .env("COMMENTS", fixtures().join("linear-comments/linear.sh"))
+                .env("LINEAR_LOG", &log)
+                .env("TRACKER_COMMENT", &comment_path)
+                .output()
+                .unwrap()
+        };
+        let verify = accepts(json!({"mode": "verify"}), "r1");
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-authority-unread",
+        );
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        assert!(!controller_path.exists());
+        let complete = |commit: &str| {
+            accepts(
+                json!({
+                    "mode": "complete", "commit": commit, "evidence": {"1": "Comparison met the box"}
+                }),
+                "r1",
+            )
+        };
+        let inspect_local = accepts(json!({"mode":"inspect-local", "worktree": hosted.wt}), "r1");
+        let initial = result(&worker_op(&inspect_local));
+        let candidate = write(
+            &controller.root,
+            "candidate.json",
+            &initial["report"]["proof"].to_string(),
+        );
+        let hosted_call = program("bash")
+            .args(["-c", "exec \"$@\" < \"$CANDIDATE\"", "host-call"])
+            .arg(&provider)
+            .args([
+                "no-change-round",
+                "close",
+                "--item",
+                KEY,
+                "--repo",
+                "o/r",
+                "--worktree",
+            ])
+            .arg(&hosted.wt)
+            .args(["--round-id", "r1"])
+            .env("PATH", support::tool_path(&[&controller.root]))
+            .env("LANE_HOST_SSH_INVENTORY", &inventory)
+            .env("HOST_BINARY", support::binary())
+            .env("LOSE_REPLY", &transport_loss)
+            .env("CANDIDATE", candidate)
+            .output()
+            .unwrap();
+        assert_eq!(result(&hosted_call)["report"]["state"], "closed");
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-confirmation-required",
+        );
+        refused(
+            &worker_op(&complete(&baseline)),
+            "hosted-no-change-lane-unread",
+        );
+        assert!(
+            !log.exists(),
+            "the provisional stage triggered a tracker call"
+        );
+        fs::write(&host_path, Value::Object(open.clone()).to_string()).unwrap();
+
+        state["triage_decisions"][KEY] = json!({
+            "phase": "verified", "uuid": "wrong-uuid", "launch": {
+                "kind": "approved", "body": body, "ask": "ask-1", "answer": "answer-1",
+                "repo": "o/r", "number": 8,
+                "verification": {"actor": "verifier", "kind": "bot", "digest": "a".repeat(64)}
+            }
+        });
+        fs::write(&fleet, state.to_string()).unwrap();
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-delegation-unread",
+        );
+        let bind = accepts(json!({"mode":"bind"}), "r1");
+        refused(&control(bind.clone()), "hosted-no-change-identity-mismatch");
+        state["triage_decisions"][KEY]["uuid"] = json!("uuid-KEN-9");
+        fs::write(&fleet, state.to_string()).unwrap();
+        let wrong_round = control(accepts(json!({"mode":"bind"}), "foreign-round"));
+        refused(&wrong_round, "hosted-no-change-provider-refused");
+        assert!(
+            reply(&wrong_round)["refusal"]["fields"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| {
+                    field[0] == "cause"
+                        && field[1].as_str().is_some_and(|cause| {
+                            cause.starts_with("hosted-no-change-round-mismatch")
+                        })
+                })
+        );
+        // A no-landing close records Stopped while retaining the launch
+        // identity and mail root when its sandbox stays on the host.
+        let mut stopped = state.clone();
+        stopped["lanes"][0]["status"] = json!("stopped");
+        fs::write(&fleet, stopped.to_string()).unwrap();
+        refused(&control(bind.clone()), "hosted-no-change-launch-inactive");
+        assert_eq!(Value::Object(object(&fleet)), stopped);
+        fs::write(&fleet, state.to_string()).unwrap();
+        let bound = result(&control(bind.clone()));
+        assert_eq!(bound["report"]["delegation"]["commit"], baseline);
+        state = Value::Object(object(&fleet));
+        state["triage_decisions"][KEY]["uuid"] = json!("wrong-uuid");
+        fs::write(&fleet, state.to_string()).unwrap();
+        refused(&control(bind.clone()), "hosted-no-change-identity-mismatch");
+        state = Value::Object(object(&fleet));
+        state["triage_decisions"][KEY]["uuid"] = json!("uuid-KEN-9");
+        fs::write(&fleet, state.to_string()).unwrap();
+        fs::write(&refuse_approved, "").unwrap();
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-authority-unread",
+        );
+        fs::remove_file(&refuse_approved).unwrap();
+        state["triage_decisions"][KEY]["launch"]["body"] =
+            json!("The approved scope needs a patch.");
+        fs::write(&fleet, state.to_string()).unwrap();
+        refused(&control(verify.clone()), "no-change-unpermitted");
+        state["triage_decisions"][KEY]["launch"]["body"] = json!(body);
+        fs::write(&fleet, state.to_string()).unwrap();
+
+        hosted.commit("app.txt");
+        let moved = hosted.head();
+        let mut rebased = open.clone();
+        rebased.insert("pre_delegate_sha".to_owned(), json!(moved));
+        fs::write(&host_path, Value::Object(rebased).to_string()).unwrap();
+        let mut moved_receipt = receipt.clone();
+        moved_receipt["commit"] = json!(moved);
+        fs::write(&receipt_path, moved_receipt.to_string()).unwrap();
+        assert_eq!(
+            result(&worker_op(&inspect_local))["report"]["proof"]["commit"],
+            moved
+        );
+        assert_eq!(result(&control(bind.clone())), bound);
+        refused(
+            &control(verify.clone()),
+            "hosted-no-change-delegation-mismatch",
+        );
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        git(&hosted.wt, &["reset", "--hard", &baseline]);
+        fs::write(&host_path, Value::Object(open).to_string()).unwrap();
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+
+        let verified = result(&control(verify));
+        assert_eq!(verified["report"]["state"], "verified");
+        assert_eq!(verified["report"]["proof"]["commit"], hosted.head());
+        let request = accepts(
+            json!({"mode":"accept", "proof": verified["report"]["proof"]}),
+            "r1",
+        );
+        let mut wrong_head = request.clone();
+        wrong_head["end"]["hosted_no_change"]["proof"]["commit"] = json!("0".repeat(40));
+        refused(&control(wrong_head), "hosted-no-change-proof-changed");
+        let mut replacement = receipt.clone();
+        replacement["summary"] = json!("A different comparison.");
+        fs::write(&receipt_path, replacement.to_string()).unwrap();
+        let close_local = accepts(
+            json!({
+                "mode": "close-local", "worktree": hosted.wt, "proof": verified["report"]["proof"],
+            }),
+            "r1",
+        );
+        refused(&worker_op(&close_local), "hosted-no-change-proof-changed");
+        assert!(object(&host_path)["stages"][0]["end"].is_null());
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+        assert!(!controller_path.exists());
+        fs::write(&transport_loss, "").unwrap();
+        refused(&control(request.clone()), "hosted-no-change-unconfirmed");
+        let closed = object(&host_path);
+        assert_eq!(closed["stages"][0]["outcome"], "no-change");
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-confirmation-required",
+        );
+        assert!(!controller_path.exists());
+
+        let current_launch = Value::Object(object(&fleet));
+        let mut changed_owner = current_launch.clone();
+        changed_owner["lanes"][0]["repo"] = json!("o/other");
+        fs::write(&fleet, changed_owner.to_string()).unwrap();
+        refused(&control(request.clone()), "hosted-no-change-owner-changed");
+
+        let mut changed_scope = current_launch.clone();
+        changed_scope["triage_decisions"][KEY]["launch"]["verification"]["digest"] =
+            json!("b".repeat(64));
+        fs::write(&fleet, changed_scope.to_string()).unwrap();
+        refused(&control(request.clone()), "hosted-no-change-scope-changed");
+        refused(&control(bind.clone()), "hosted-no-change-scope-changed");
+        fs::write(&fleet, current_launch.to_string()).unwrap();
+
+        let mut changed_proof = receipt.clone();
+        changed_proof["summary"] = json!("Different evidence after the lost close.");
+        fs::write(&receipt_path, changed_proof.to_string()).unwrap();
+        refused(
+            &control(accepts(json!({"mode":"verify"}), "r1")),
+            "hosted-no-change-proof-changed",
+        );
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+
+        fs::remove_file(&receipt_path).unwrap();
+        refused(
+            &control(request.clone()),
+            "hosted-no-change-provider-refused",
+        );
+        fs::write(&receipt_path, receipt.to_string()).unwrap();
+
+        // A new directory at the same location can have the same content,
+        // owner marker, round and HEAD. It is still a different sandbox.
+        let retained = hosted.root.join("retained-worktree");
+        fs::rename(&hosted.wt, &retained).unwrap();
+        let copied = program("cp")
+            .arg("-pR")
+            .arg(&retained)
+            .arg(&hosted.wt)
+            .output()
+            .unwrap();
+        assert!(copied.status.success(), "{}", stderr(&copied));
+        refused(
+            &control(request.clone()),
+            "hosted-no-change-sandbox-changed",
+        );
+        assert_eq!(Value::Object(object(&fleet)), current_launch);
+        fs::remove_dir_all(&hosted.wt).unwrap();
+        fs::rename(retained, &hosted.wt).unwrap();
+
+        assert_eq!(result(&control(bind.clone())), bound);
+        let accepted = result(&control(request.clone()));
+        let completion = &accepted["report"]["completion"];
+        assert_eq!(accepted["report"]["state"], "accepted");
+        assert_eq!(
+            accepted["report"]["summary"]["posted"], "created",
+            "{accepted}"
+        );
+        assert_eq!(completion["end"], closed["stages"][0]["end"]);
+        assert_eq!(completion["commit"], hosted.head());
+        let summary_id = accepted["report"]["summary"]["id"].as_str().unwrap();
+        assert_ne!(summary_id, "worker-summary");
+        assert_ne!(summary_id, "worker-exact-body");
+        assert_eq!(
+            object(&fleet)["lanes"][0]["hosted_no_change"]["confirmed"]["summary_id"],
+            summary_id
+        );
+        let repeated = result(&control(request.clone()));
+        assert_eq!(repeated, accepted);
+        let comments = fs::read_to_string(&comment_path).unwrap();
+        let mut listed: Value = serde_json::from_str(&comments).unwrap();
+        let posted = listed
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|comment| comment["id"] == summary_id)
+            .unwrap();
+        assert_eq!(posted["bot_actor_id"], "verifier");
+        assert_eq!(
+            posted["body"].as_str().unwrap().trim_end(),
+            "## Completion Summary\n\nThe comparison found the two equal."
+        );
+        posted["bot_actor_id"] = Value::Null;
+        posted["user_id"] = json!("worker");
+        fs::write(&comment_path, listed.to_string()).unwrap();
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-summary-unconfirmed",
+        );
+        fs::write(&comment_path, &comments).unwrap();
+
+        // Recover a live controller post whose reply never reached the
+        // stored confirmation. Its reserved ID survived the interruption.
+        let mut confirming = Value::Object(object(&fleet));
+        confirming["lanes"][0]["hosted_no_change"]["confirmed"]["summary"] = Value::Null;
+        fs::write(&fleet, confirming.to_string()).unwrap();
+        let recovered = result(&control(request));
+        assert_eq!(recovered, accepted);
+        assert_eq!(fs::read_to_string(&comment_path).unwrap(), comments);
+        refused(
+            &control(complete(&"0".repeat(40))),
+            "hosted-no-change-confirmation-required",
+        );
+        let current_launch = Value::Object(object(&fleet));
+        let mut stopped = current_launch.clone();
+        stopped["lanes"][0]["status"] = json!("stopped");
+        fs::write(&fleet, stopped.to_string()).unwrap();
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-launch-inactive",
+        );
+        assert!(!fs::read_to_string(&log).unwrap().contains("complete KEN-9"));
+        let mut relaunched = current_launch.clone();
+        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
+        relaunched["intents"]
+            .as_array_mut()
+            .unwrap()
+            .push(launch_intent("attempt-2"));
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(&control(complete(&baseline)), "hosted-no-change-relaunch");
+        fs::write(&fleet, current_launch.to_string()).unwrap();
+        let mut changed_end = Value::Object(closed.clone());
+        changed_end["stages"][0]["end"] = json!(completion["end"].as_u64().unwrap() + 1);
+        fs::write(&host_path, changed_end.to_string()).unwrap();
+        refused(
+            &control(complete(&baseline)),
+            "hosted-no-change-proof-changed",
+        );
+        fs::write(&host_path, Value::Object(closed.clone()).to_string()).unwrap();
+        let complete_reply = result(&control(complete(&baseline)));
+        assert_eq!(complete_reply["report"]["state"], "completed");
+        assert_eq!(complete_reply["report"]["completion"], *completion);
+        assert_eq!(complete_reply["report"]["tracker"]["state"], "Done");
+        assert!(!controller_path.exists());
+        assert_eq!(object(&host_path), closed);
+        let tracker_calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(tracker_calls.matches("comments create ").count(), 1);
+        assert!(!tracker_calls.contains("comments update "));
+        assert_eq!(tracker_calls.matches("complete KEN-9").count(), 1);
+
+        let checkpoint = result(&worker_op(&json!({
+            "op": "begin-round", "kind": "dev", "checkpoint_base": baseline,
+        })));
+        refused(
+            &control(accepts(
+                json!({"mode":"bind"}),
+                checkpoint["report"]["round_id"].as_str().unwrap(),
+            )),
+            "hosted-no-change-provider-refused",
+        );
+        let mark_delegated = json!({"op":"record-round","step":"delegated","round":"dev"});
+        assert!(worker_op(&mark_delegated).status.success());
+
+        let next = result(&worker_op(&json!({"op": "begin-round", "kind": "dev"})));
+        let next_round = next["report"]["round_id"].as_str().unwrap();
+        let next_bind = accepts(json!({"mode":"bind"}), next_round);
+        result(&control(next_bind.clone()));
+        let before_delegate = Value::Object(object(&fleet));
+        let mut successor = before_delegate.clone();
+        successor["lanes"][0]["launch_attempt"] = json!("attempt-2");
+        let mut retained = launch_intent("attempt-2");
+        retained["kept_mail_root"] = json!(hosted.wt);
+        successor["intents"].as_array_mut().unwrap().push(retained);
+        fs::write(&fleet, successor.to_string()).unwrap();
+        refused(&control(next_bind), "hosted-no-change-relaunch");
+        fs::write(&fleet, before_delegate.to_string()).unwrap();
+        assert!(worker_op(&mark_delegated).status.success());
+        // A global delegation timestamp can equal the replacement's start.
+        // Force it ahead so the fixture cannot pass by crossing a second.
+        let mut delegated = Value::Object(object(&host_path));
+        delegated["dev_delegated_at"] = json!(u64::MAX);
+        fs::write(&host_path, delegated.to_string()).unwrap();
+        let recovered = hosted
+            .tracked()
+            .args(["round", "recover", "--worktree"])
+            .arg(&hosted.wt)
+            .args([
+                "--issue",
+                KEY,
+                "--round-id",
+                next_round,
+                "--directive-unconfirmed",
+            ])
+            .env("KENDEX_LANE_ATTEMPT", "attempt-1")
+            .output()
+            .unwrap();
+        let recovered = result(&recovered);
+        assert_eq!(recovered["state"], "redelegate");
+        let replacement_round = recovered["round_id"].as_str().unwrap();
+        assert!(!object(&host_path).contains_key("dev_delegated_at"));
+        fs::write(hosted.wt.join("app.txt"), "Interrupted local edit\n").unwrap();
+        refused(
+            &control(accepts(json!({"mode":"bind"}), replacement_round)),
+            "hosted-no-change-provider-refused",
+        );
+        git(&hosted.wt, &["restore", "--", "app.txt"]);
+        let replacement_bound =
+            result(&control(accepts(json!({"mode":"bind"}), replacement_round)));
+        assert_eq!(
+            replacement_bound["report"]["delegation"]["round_id"],
+            replacement_round
+        );
+        assert_eq!(
+            replacement_bound["report"]["delegation"]["commit"],
+            baseline
+        );
+        assert!(worker_op(&mark_delegated).status.success());
+        let mut replacement_receipt = receipt;
+        replacement_receipt["round_id"] = json!(replacement_round);
+        fs::write(
+            hosted
+                .wt
+                .join(format!("tmp/dev-return-{KEY}-{replacement_round}.json")),
+            replacement_receipt.to_string(),
+        )
+        .unwrap();
+        let ready = result(&control(accepts(
+            json!({"mode":"verify"}),
+            replacement_round,
+        )));
+        assert_eq!(ready["report"]["state"], "verified");
+        let standing = Value::Object(object(&host_path));
+        // A hosted account can present the previous token again. The fleet
+        // still owns the newer delegation and remembers the retired token.
+        let mut stale = Value::Object(closed);
+        stale["stages"][0]["end"] = Value::Null;
+        stale["stages"][0]["outcome"] = Value::Null;
+        stale["stages"][0]["start"] = json!(u64::MAX);
+        fs::write(&host_path, stale.to_string()).unwrap();
+        refused(&control(bind), "hosted-no-change-delegation-stale");
+        assert_eq!(
+            object(&fleet)["lanes"][0]["hosted_no_change"]["delegation"]["round_id"],
+            replacement_round
+        );
+        fs::write(&host_path, standing.to_string()).unwrap();
+
+        // Rebase the retained checkout before the first binding on a new
+        // attempt. An undelegated token minted by the predecessor stays
+        // ineligible even when the controller has never seen it.
+        let begin = json!({"op":"begin-round","kind":"dev"});
+        let old = result(&worker_op(&begin));
+        let old_round = old["report"]["round_id"].as_str().unwrap();
+        git(&hosted.wt, &["switch", "--quiet", "main"]);
+        hosted.commit("app.txt");
+        git(&hosted.wt, &["switch", "--quiet", BRANCH]);
+        git(&hosted.wt, &["rebase", "main"]);
+        let rebased = hosted.head();
+        assert_ne!(rebased, baseline);
+        let old_host = Value::Object(object(&host_path));
+        assert_eq!(old_host["dev_round_attempt"], "attempt-1");
+        assert_eq!(old_host["pre_delegate_sha"], baseline);
+        assert!(
+            !hosted
+                .wt
+                .join(format!("tmp/dev-return-{KEY}-{old_round}.json"))
+                .exists()
+        );
+
+        let mut relaunched = Value::Object(object(&fleet));
+        relaunched["lanes"][0]["launch_attempt"] = json!("attempt-2");
+        let mut retained = launch_intent("attempt-2");
+        retained["kept_mail_root"] = json!(hosted.wt);
+        relaunched["intents"].as_array_mut().unwrap().push(retained);
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        refused(
+            &control(accepts(json!({"mode":"verify"}), replacement_round)),
+            "hosted-no-change-relaunch",
+        );
+        relaunched["lanes"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("hosted_no_change");
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+        let old_bind = accepts(json!({"mode":"bind"}), old_round);
+        // The old token cannot bind after its checkout rebases. The retained
+        // workflow starts a whole new delegation from the current base.
+        refused(
+            &control(old_bind.clone()),
+            "hosted-no-change-provider-refused",
+        );
+        assert_eq!(Value::Object(object(&host_path)), old_host);
+        assert_eq!(Value::Object(object(&fleet)), relaunched);
+
+        let mut failed = relaunched.clone();
+        failed["lanes"][0]["mail_root_confirmed"] = json!(false);
+        failed["intents"].as_array_mut().unwrap().pop();
+        failed["intents"]
+            .as_array_mut()
+            .unwrap()
+            .push(launch_intent("attempt-2"));
+        fs::write(&fleet, failed.to_string()).unwrap();
+        refused(&control(old_bind.clone()), "hosted-no-change-root-unread");
+        failed["intents"][1]["outcome"] = json!("failed");
+        fs::write(&fleet, failed.to_string()).unwrap();
+        refused(&control(old_bind), "hosted-no-change-launch-unread");
+        fs::write(&fleet, relaunched.to_string()).unwrap();
+
+        let bind_round = |round: &str| accepts(json!({"mode":"bind"}), round);
+        let accept_round = |round: &str, commit: &str| {
+            let mut current_receipt = replacement_receipt.clone();
+            current_receipt["round_id"] = json!(round);
+            current_receipt["commit"] = json!(commit);
+            fs::write(
+                hosted.wt.join(format!("tmp/dev-return-{KEY}-{round}.json")),
+                current_receipt.to_string(),
+            )
+            .unwrap();
+            let proof = result(&control(accepts(json!({"mode":"verify"}), round)));
+            accepts(
+                json!({"mode":"accept","proof":proof["report"]["proof"]}),
+                round,
+            )
+        };
+        result(&worker_on_attempt(
+            "attempt-2",
+            &json!({"op":"record-round","step":"base","worktree":hosted.wt}),
+        ));
+        let fresh = result(&worker_on_attempt("attempt-2", &begin));
+        let fresh_round = fresh["report"]["round_id"].as_str().unwrap();
+        assert_eq!(object(&host_path)["dev_round_attempt"], "attempt-2");
+        refused(
+            &control(bind_round(fresh_round)),
+            "hosted-no-change-head-unpublished",
+        );
+        assert_eq!(Value::Object(object(&fleet)), relaunched);
+
+        git(&hosted.wt, &["switch", "--quiet", "main"]);
+        hosted.commit("default-advanced.txt");
+        fs::write(&default_tip, hosted.head()).unwrap();
+        fs::write(&default_ancestor, &rebased).unwrap();
+        git(&hosted.wt, &["switch", "--quiet", BRANCH]);
+        let fresh_bound = result(&control(bind_round(fresh_round)));
+        assert_eq!(fresh_bound["report"]["delegation"]["commit"], rebased);
+        let fresh_request = accept_round(fresh_round, &rebased);
+        fs::write(&transport_loss, "").unwrap();
+        refused(
+            &control(fresh_request.clone()),
+            "hosted-no-change-unconfirmed",
+        );
+        assert_eq!(
+            object(&host_path)["stages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["outcome"],
+            "no-change"
+        );
+
+        // A successor must mint and settle again even when the stage closed
+        // before the prior provider's response went missing.
+        let mut successor = Value::Object(object(&fleet));
+        successor["lanes"][0]["launch_attempt"] = json!("attempt-3");
+        successor["intents"]
+            .as_array_mut()
+            .unwrap()
+            .push(launch_intent("attempt-3"));
+        fs::write(&fleet, successor.to_string()).unwrap();
+        refused(&control(fresh_request), "hosted-no-change-relaunch");
+        hosted.commit("lane-only.txt");
+        let successor_head = hosted.head();
+        result(&worker_on_attempt(
+            "attempt-3",
+            &json!({"op":"record-round","step":"base","worktree":hosted.wt}),
+        ));
+        let next = result(&worker_on_attempt("attempt-3", &begin));
+        let next_round = next["report"]["round_id"].as_str().unwrap();
+        // The default and item branch diverge after the rebase. A published
+        // branch still pointing at the prior head proves nothing for this tip.
+        fs::write(&published_tip, &rebased).unwrap();
+        refused(
+            &control(bind_round(next_round)),
+            "hosted-no-change-head-unpublished",
+        );
+        assert_eq!(Value::Object(object(&fleet)), successor);
+        fs::write(&published_tip, &successor_head).unwrap();
+        let next_bound = result(&control(bind_round(next_round)));
+        assert_eq!(
+            next_bound["report"]["delegation"]["launch_attempt"],
+            "attempt-3"
+        );
+        let next_request = accept_round(next_round, &successor_head);
+        let before_close = fs::read(&host_path).unwrap();
+        let before_close_fleet = fs::read(&fleet).unwrap();
+        for corruption in ["end", "proof"] {
+            fs::write(&host_path, &before_close).unwrap();
+            fs::write(&fleet, &before_close_fleet).unwrap();
+            fs::write(&bad_readback, corruption).unwrap();
+            refused(
+                &control(next_request.clone()),
+                "hosted-no-change-close-unconfirmed",
+            );
+            assert!(object(&fleet)["lanes"][0]["hosted_no_change"]["confirmed"].is_null());
+            assert_eq!(fs::read_to_string(&log).unwrap(), tracker_calls);
+        }
+        fs::remove_file(&bad_readback).unwrap();
+        let settled = result(&control(next_request));
+        assert_eq!(settled["report"]["completion"]["round_id"], next_round);
+        assert_eq!(settled["report"]["completion"]["commit"], successor_head);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("comments create ").count(), 1);
+        assert_eq!(calls.matches("complete KEN-9").count(), 1);
     }
 
     /// An unchanged result on a GitHub issue completes through the issue:
@@ -6089,9 +6921,13 @@ mod dev_artifacts {
 /// An operation patches only the keys it writes.
 #[test]
 fn begin_round_mints_supersedes_and_opens_in_one_write() {
+    if !support::isolated_row("begin_round_mints_supersedes_and_opens_in_one_write") {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = item_file(dir.path());
-    let before = object(&path);
+    let mut before = object(&path);
+    assert!(before.shift_remove("dev_delegated_at").is_some());
     let applied = apply(&path, &begin(RoundKind::Dev), &env(), LOCK).unwrap();
     let Report::BeginRound(begun) = &applied.report else {
         panic!("{:?}", applied.report)
@@ -6099,7 +6935,11 @@ fn begin_round_mints_supersedes_and_opens_in_one_write() {
     assert_eq!(begun.round_id, "1769700000123456789-4242");
     assert_eq!(begun.superseded, vec![Some(ROUND.to_owned())]);
     let after = object(&path);
-    assert_eq!(keys(&after), keys(&before), "top-level key sequence");
+    assert_eq!(
+        keys(&after),
+        keys(&before),
+        "key order after clearing dev_delegated_at"
+    );
     for (key, value) in &before {
         if key != "dev_round_id" && key != "stages" {
             assert_eq!(&after[key], value, "{key}");

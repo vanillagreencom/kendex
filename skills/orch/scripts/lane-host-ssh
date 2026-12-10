@@ -799,7 +799,8 @@ fi
 printf other''', row["clone"], item).stdout
     if owner == b"owned":
         return
-    if not owner and verb == "close" or owner == b"other" and not worktree_exists(row, item):
+    if not owner and verb == "close" or (verb in ABSENT_ANSWERS and owner == b"other"
+                                          and not worktree_exists(row, item)):
         lifecycle_output(row, (ABSENT_ANSWERS[verb].format(item) + "\n").encode())
         raise SystemExit(0)
     notice(verb + "-unowned", item=item)
@@ -827,6 +828,31 @@ def worktree_exists(row, item):
         return present == b"true\n"
     notice("worktree-exists-invalid", item=item, fix="run worktree exists ITEM in the clone on the host and repair what it reports")
     raise SystemExit(1)
+
+
+def no_change_round(row, args):
+    """Inspect or conditionally close the hosted record without deciding approval."""
+    if row["repo"] != args.repo:
+        notice("repo-mismatch", item=args.item, repo=args.repo)
+        raise SystemExit(1)
+    path = owned_worktree(row, args.item, args.verb)
+    if path != args.worktree:
+        notice("no-change-worktree-mismatch", item=args.item, path=path)
+        raise SystemExit(1)
+    hosted = {"mode": args.action + "-local", "worktree": path}
+    if args.action == "close":
+        hosted["proof"] = json.load(sys.stdin)
+    request = {"op": "accept-result", "round_id": args.round_id, "outcome": "no-change",
+               "end": {"hosted_no_change": hosted}}
+    answer = remote(row, '''cd -- "$2" || exit 1
+ORCH_STATE_DIR="$2/tmp" exec "$1$4" op --item "$3" --request /dev/stdin''',
+                    row["clone"], path, args.item, ORCH_RUNTIME,
+                    data=json.dumps(request).encode(), accept=None)
+    if answer.returncode:
+        if answer.returncode == 1:
+            sys.stdout.buffer.write(answer.stdout)
+        raise SystemExit(answer.returncode if answer.returncode > 0 else 255)
+    lifecycle_output(row, answer.stdout)
 
 
 def create_flags(row, item, reuse_requested):
@@ -2144,6 +2170,10 @@ capabilities prints the static ssh host kind's one capability line
         stopping.add_argument("--harness", required=True, choices=("claude", "codex", "pi", "copilot"))
         if verb == "status":
             stopping.add_argument("--worktree", action="store_true")
+    no_change = sub.add_parser("no-change-round", help="Inspect or close an exact hosted dev stage")
+    no_change.add_argument("action", choices=("read-open", "inspect", "close"))
+    for field in ("item", "repo", "worktree", "round-id"):
+        no_change.add_argument("--" + field, required=True)
     unit = sub.add_parser("validate")
     for field in ("item", "run-id"):
         unit.add_argument("--" + field, required=True)
@@ -2169,7 +2199,7 @@ capabilities prints the static ssh host kind's one capability line
     # Exit 2 is the protocol's absent verb, and lane-mail reports the status
     # in host-peer-call's exit= field, so a setup failure of this present
     # verb exits 1.
-    inventory_error = 1 if args.verb in ("peer-append", "validate") else 2
+    inventory_error = 1 if args.verb in ("peer-append", "validate", "no-change-round") else 2
     inventory = os.environ.get("LANE_HOST_SSH_INVENTORY", "")
     if not inventory:
         notice("inventory-required", variable="LANE_HOST_SSH_INVENTORY")
@@ -2230,7 +2260,7 @@ capabilities prints the static ssh host kind's one capability line
         env_file = source / ".env.local"
         data = env_file.read_bytes() if env_file.exists() else b""
         settings = project_hosted_settings(data, env_file, token)
-    if args.verb in ("create", "status", "stop", "close"):
+    if args.verb in ("create", "status", "stop", "close", "no-change-round"):
         with ownership_lock(row) as locked:
             if args.verb == "create":
                 create(locked, args, settings, token, auth)
@@ -2261,6 +2291,8 @@ def dispatch(row, args):
         stop(row, args.item)
     elif args.verb == "status":
         status(row, args.item, prove_worktree=args.worktree)
+    elif args.verb == "no-change-round":
+        no_change_round(row, args)
     elif args.verb == "close":
         path = owned_worktree(row, args.item, "close")
         # Validation runs lead their own groups and survive a harness restart.

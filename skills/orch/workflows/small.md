@@ -16,7 +16,7 @@ The admission that launched the run reads the tier once, and the tier floors the
 
 Set `[TIER]` to `small` and run [start-worktree.md § 1](start-worktree.md#1-open-the-session), including on a handoff resume.
 
-Where that § 1's step 3 stamped a handoff record, continue from the first entry of the record's `remaining` list instead of § 2-5.
+For a stamped handoff, use the decision in [start-worktree.md § 1](start-worktree.md#1-open-the-session) step 3. When it calls for fresh implementation on a retained hosted launch, enter § 2 here and run the full dev-start delegation before reading the new round's receipt. Follow the shared merge close-out or saved continuation for the other stamped routes.
 
 ## 2. Implement
 

@@ -64,6 +64,7 @@ The Owner column names the writer. An `op` request is `orch-runtime op --item [I
 | `first_panel`, `rereview_panel`, `verification_panel` | object | `record-panel` with `panel: first`, `rereview` or `verification` | `{agents, reason, external, external_skip?, domain_reasons?}`: distinct reviewers and a non-empty reason. |
 | `submit_cycles` | number | `state increment` from [submit-pr.md](../workflows/submit-pr.md) | Re-submit loops run. |
 | `dev_round_id`, `review_round_id`, `ci_round_id` | string | `begin-round` with `kind: dev`, `review` or `ci` | The round token, minted before each delegation and carried in it. |
+| `dev_round_attempt` | string | `begin-round` with `kind: dev` | The launch attempt from `KENDEX_LANE_ATTEMPT` when the command minted `dev_round_id`. Absent when the launch supplied no attempt. |
 | `stages` | object[] | `begin-round`, `record-round`, `record-route`, `record-validation-admission`, `accept-result`, `reconcile-round`, `validate stop`, `record-push`, `orch-runtime validate start`, `dev-return check` | One entry per round or validation run ([§ Stages](#stages)). |
 | `validate_rounds` | object[] | `dev-return check`, `record-push` | One `{round_id, receipt, kind, mode, seconds, lanes?, selection?}` row per schema-valid dev receipt with validation time. |
 | `round_prunes` | object | `prune-round` | Round id to `{action, used_pct, mark_pct, bytes}` for the round's Cargo cleanup. |

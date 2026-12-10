@@ -29,21 +29,30 @@
 //! one GitHub module: the summary file, the comparison, is posted on the
 //! issue once, and the issue is then closed as completed; the post's and
 //! the close's outcomes are in the reply and the acceptance stands.
-use agent_runtime::record::Locking;
+use agent_runtime::record::{self, Locking};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_runtime::host;
+use agent_runtime::intent::{EffectOp, Intent};
+use agent_runtime::protocol::Outcome;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::item::{AcceptResult, ResultAccepted};
+use super::artifact::{self, HostedNoChangeProof, HostedRoundRead, Identity};
+use super::boxes::ApprovedChecklist;
+use super::item::{AcceptResult, EndSource, ResultAccepted};
 use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
-use crate::state::{self, Attachment, PendingAttachments, StageOutcome, SummaryComment};
+use crate::state::{
+    self, Attachment, Kind, Lane, LaneStatus, PendingAttachments, StageKind, StageOutcome,
+    SummaryComment,
+};
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
+use crate::watch::hosted::{self, NoChangeRound};
 use crate::watch::tracker::{WORKFLOW_ROLES, WorkflowRoles, dropped, finished};
 use agent_runtime::journal::Env;
 
@@ -89,7 +98,17 @@ pub fn accept(
     settings: &Settings,
     env: &Env,
     locking: Locking,
-) -> Result<Applied> {
+) -> Result<AcceptReply> {
+    if let Some(EndSource::Hosted { hosted_no_change }) = &r.end {
+        return hosted_no_change_acceptance(path, r, hosted_no_change, settings, env, locking)
+            .map(AcceptReply::Hosted);
+    }
+    if r.outcome == StageOutcome::NoChange
+        && r.run_dir.is_none()
+        && let Some(item) = state::item_of(path).filter(|item| artifact::linear_id(item))
+    {
+        hold_hosted_no_change(path, settings, item)?;
+    }
     let issue = completed_issue(path, r, settings)?;
     let mut applied = super::apply_request(
         path,
@@ -115,14 +134,14 @@ pub fn accept(
         },
     )?;
     let Report::AcceptResult(accepted) = &mut applied.report else {
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     };
     if let Some(issue) = &issue {
         end_issue(path, r, issue, accepted, env, locking);
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     }
     let Some(file) = &r.summary_file else {
-        return Ok(applied);
+        return Ok(AcceptReply::Conventional(applied));
     };
     let recorded = accepted.summary_comment.as_deref().cloned();
     let pending = accepted.pending_summary_attachments.take();
@@ -143,7 +162,1157 @@ pub fn accept(
         Ok(posted) => record_comment(path, r, accepted, posted, env, locking),
     };
     accepted.summary = Some(summary);
-    Ok(applied)
+    Ok(AcceptReply::Conventional(applied))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum AcceptReply {
+    Conventional(Applied),
+    Hosted(HostedApplied),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HostedApplied {
+    pub kind: Kind,
+    pub report: HostedNoChangeReport,
+}
+
+/// The hosted record owner reads and changes its local stage. Only the
+/// controller's route reads the fleet decision and records acceptance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum HostedNoChangeRequest {
+    Bind,
+    Verify,
+    Accept {
+        proof: HostedNoChangeProof,
+    },
+    Complete {
+        commit: String,
+        evidence: BTreeMap<String, String>,
+    },
+    ReadOpenLocal {
+        worktree: PathBuf,
+    },
+    InspectLocal {
+        worktree: PathBuf,
+    },
+    CloseLocal {
+        worktree: PathBuf,
+        proof: HostedNoChangeProof,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "kebab-case")]
+pub enum HostedNoChangeReport {
+    RoundRead {
+        delegation: HostedRoundRead,
+    },
+    Bound {
+        delegation: HostedRoundRead,
+    },
+    Verified {
+        proof: HostedNoChangeProof,
+        body: String,
+    },
+    Inspected {
+        proof: HostedNoChangeProof,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u64>,
+    },
+    Closed {
+        proof: HostedNoChangeProof,
+        stage: Box<ResultAccepted>,
+    },
+    Accepted {
+        completion: HostedCompletion,
+        summary: SummaryPost,
+    },
+    Completed {
+        completion: HostedCompletion,
+        tracker: Value,
+    },
+}
+
+/// The controller's confirmation of the stage the provider closed, returned
+/// to the controller's tracker completion workflow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedCompletion {
+    issue: String,
+    round_id: String,
+    host: String,
+    worktree: String,
+    commit: String,
+    start: u64,
+    end: u64,
+}
+
+const HOSTED_NO_CHANGE: &str = "hosted_no_change";
+
+/// The route the controller's fleet record owns for this launch attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostedOwner {
+    host: String,
+    worktree: String,
+    repo: String,
+    launch_attempt: String,
+}
+
+impl HostedOwner {
+    fn read(lane: &Lane, intents: &[Intent]) -> Result<Self> {
+        let missing = |field| hosted_refused("hosted-no-change-owner-unread", field);
+        let host = hosted::host_of(lane);
+        if host == "local" {
+            return Err(missing("host"));
+        }
+        if lane.status != LaneStatus::Running {
+            return Err(hosted_refused(
+                "hosted-no-change-launch-inactive",
+                &lane.item,
+            ));
+        }
+        let launch_attempt = lane
+            .launch_attempt()
+            .filter(|attempt| !attempt.is_empty())
+            .ok_or_else(|| missing("launch_attempt"))?;
+        intents
+            .iter()
+            .find(|intent| intent.id == launch_attempt)
+            .filter(|intent| {
+                intent.outcome == Outcome::Confirmed
+                    && lane.session_since.as_deref() == Some(&intent.created_at)
+            })
+            .ok_or_else(|| hosted_refused("hosted-no-change-launch-unread", launch_attempt))?;
+        if !lane.mail_root_confirmed {
+            return Err(hosted_refused(
+                "hosted-no-change-root-unread",
+                launch_attempt,
+            ));
+        }
+        Ok(Self {
+            host: host.to_owned(),
+            worktree: hosted::mail_root(lane)
+                .map_err(|cause| hosted_refused("hosted-no-change-root-unread", cause))?
+                .to_owned(),
+            repo: lane
+                .repo
+                .clone()
+                .filter(|repo| !repo.is_empty())
+                .ok_or_else(|| missing("repo"))?,
+            launch_attempt: launch_attempt.to_owned(),
+        })
+    }
+}
+
+/// Controller-owned observation of the initial HEAD and, once confirmed,
+/// the host's close. The approval remains in the separate fleet decision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostedBinding {
+    owner: HostedOwner,
+    delegation: HostedRoundRead,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval: Option<ApprovalRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    closing: Option<HostedNoChangeProof>,
+    confirmed: Option<HostedConfirmation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_rounds: Vec<String>,
+}
+
+/// Identifies the existing approval even when a new answer approves the same body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ApprovalRef {
+    uuid: String,
+    ask: String,
+    answer: String,
+    repo: String,
+    number: u64,
+    verification: ApprovalVerification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ApprovalVerification {
+    actor: String,
+    kind: CommentAuthorKind,
+    digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CommentAuthorKind {
+    Bot,
+    User,
+}
+
+impl ApprovalRef {
+    fn read(approved: &ApprovedChecklist) -> Result<Self> {
+        Ok(serde_json::from_value(serde_json::to_value(approved)?)?)
+    }
+}
+
+impl HostedBinding {
+    fn require_approval(&self, approved: &ApprovalRef) -> Result<()> {
+        if self.approval.as_ref() != Some(approved) {
+            return Err(hosted_refused(
+                "hosted-no-change-scope-changed",
+                &self.delegation.round_id,
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct HostedConfirmation {
+    proof: HostedNoChangeProof,
+    end: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_id: Option<String>,
+    summary: Option<SummaryPost>,
+}
+
+impl HostedConfirmation {
+    fn completion(&self, owner: &HostedOwner) -> HostedCompletion {
+        HostedCompletion {
+            issue: self.proof.issue.clone(),
+            round_id: self.proof.round_id.clone(),
+            host: owner.host.clone(),
+            worktree: owner.worktree.clone(),
+            commit: self.proof.commit.clone(),
+            start: self.proof.start,
+            end: self.end,
+        }
+    }
+}
+
+fn hosted_refused(key: &'static str, cause: impl ToString) -> crate::error::Error {
+    agent_runtime::Error::refused(key, &[("cause", &cause.to_string())]).into()
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "use the item's recorded checkout to route a conventional Linear no-change request"
+)]
+fn hold_hosted_no_change(path: &Path, settings: &Settings, item: &str) -> Result<()> {
+    let approved = super::boxes::approved_checklist(settings, item)
+        .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?;
+    if approved.is_some()
+        && crate::send::lane_record(settings, item)?
+            .is_some_and(|lane| hosted::host_of(&lane) != "local")
+    {
+        return Err(hosted_refused("hosted-no-change-controller-required", item));
+    }
+    if let Some(snapshot) = state::load(path)?
+        && let Some(worktree) = snapshot
+            .doc
+            .get("worktree")
+            .and_then(Value::as_str)
+            .map(Path::new)
+        && artifact::triage_scope(worktree, item)?.is_some()
+        && (approved.is_none() || artifact::hosted_checkout(worktree, item)?)
+    {
+        return Err(hosted_refused("hosted-no-change-controller-required", item));
+    }
+    Ok(())
+}
+
+fn hosted_no_change_acceptance(
+    path: &Path,
+    r: &AcceptResult,
+    source: &HostedNoChangeRequest,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+) -> Result<HostedApplied> {
+    let item = state::item_of(path)
+        .filter(|item| artifact::linear_id(item))
+        .ok_or_else(|| hosted_refused("hosted-no-change-item-invalid", path.display()))?;
+    artifact::token(&r.round_id)?;
+    if path != state::item_path(&settings.state_dir, item) {
+        return Err(hosted_refused(
+            "hosted-no-change-state-mismatch",
+            path.display(),
+        ));
+    }
+    if r.outcome != StageOutcome::NoChange
+        || r.run_dir.is_some()
+        || r.authorization.is_some()
+        || r.summary_file.is_some()
+        || r.summary_comment.is_some()
+        || !r.attachments.is_empty()
+    {
+        return Err(hosted_refused("hosted-no-change-request-invalid", item));
+    }
+    let context = HostedAcceptance {
+        path,
+        item,
+        r,
+        settings,
+        env,
+        locking,
+    };
+    match source {
+        HostedNoChangeRequest::Bind => context.bind(),
+        HostedNoChangeRequest::Verify => context.controller(None),
+        HostedNoChangeRequest::Accept { proof } => context.controller(Some(proof)),
+        HostedNoChangeRequest::Complete { commit, evidence } => context.complete(commit, evidence),
+        HostedNoChangeRequest::ReadOpenLocal { worktree } => {
+            context.local(worktree, NoChangeRound::ReadOpen)
+        }
+        HostedNoChangeRequest::InspectLocal { worktree } => {
+            context.local(worktree, NoChangeRound::Inspect)
+        }
+        HostedNoChangeRequest::CloseLocal { worktree, proof } => {
+            context.local(worktree, NoChangeRound::Close(proof))
+        }
+    }
+}
+
+struct HostedAcceptance<'a> {
+    path: &'a Path,
+    item: &'a str,
+    r: &'a AcceptResult,
+    settings: &'a Settings,
+    env: &'a Env,
+    locking: Locking,
+}
+
+fn hosted_report(report: HostedNoChangeReport) -> HostedApplied {
+    HostedApplied {
+        kind: Kind::Item,
+        report,
+    }
+}
+
+impl HostedAcceptance<'_> {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read the hosted item's own workflow state for an inspection"
+    )]
+    fn local(&self, worktree: &Path, action: NoChangeRound<'_>) -> Result<HostedApplied> {
+        // The provider checks checkout ownership under its own lock before
+        // dispatching this operation with ORCH_STATE_DIR=<worktree>/tmp.
+        if self.path != state::item_path(&worktree.join("tmp"), self.item) {
+            return Err(hosted_refused("hosted-no-change-owner-mismatch", self.item));
+        }
+        let id = Identity {
+            worktree: worktree.to_owned(),
+            issue: self.item.to_owned(),
+            round_id: self.r.round_id.clone(),
+        };
+        let current = || {
+            state::load(self.path)?
+                .ok_or_else(|| hosted_refused("hosted-no-change-state-missing", self.item))
+        };
+        let expected = match action {
+            NoChangeRound::ReadOpen => {
+                let delegation = artifact::hosted_open_round(self.path, &current()?.doc, &id)?;
+                return Ok(hosted_report(HostedNoChangeReport::RoundRead {
+                    delegation,
+                }));
+            }
+            NoChangeRound::Inspect => {
+                let (proof, end) =
+                    artifact::hosted_no_change_proof(self.path, &current()?.doc, &id)?;
+                return Ok(hosted_report(HostedNoChangeReport::Inspected {
+                    proof,
+                    end,
+                }));
+            }
+            NoChangeRound::Close(expected) => expected,
+        };
+        let close = AcceptResult {
+            end: None,
+            ..self.r.clone()
+        };
+        let applied = super::apply_request(
+            self.path,
+            &Request::AcceptResult(close.clone()),
+            self.env,
+            self.locking,
+            None,
+            &|| {},
+            |doc| {
+                let (proof, _) = artifact::hosted_no_change_proof(self.path, doc, &id)?;
+                if &proof != expected {
+                    return Err(hosted_refused(
+                        "hosted-no-change-proof-changed",
+                        &id.round_id,
+                    ));
+                }
+                let stage = super::item::accept_result(self.path, doc, &close, self.env, None)?;
+                Ok(Report::AcceptResult(stage))
+            },
+        )?;
+        let Report::AcceptResult(stage) = applied.report else {
+            unreachable!("the hosted stage transition returns its close report");
+        };
+        Ok(hosted_report(HostedNoChangeReport::Closed {
+            proof: expected.clone(),
+            stage: Box::new(stage),
+        }))
+    }
+
+    fn approval(&self) -> Result<ApprovedChecklist> {
+        super::boxes::approved_checklist(self.settings, self.item)
+            .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?
+            .ok_or_else(|| {
+                hosted_refused(
+                    "hosted-no-change-authority-unread",
+                    "fleet approval missing",
+                )
+            })
+    }
+
+    fn approved_identity(&self, approved: &ApprovedChecklist) -> Result<()> {
+        let live = artifact::no_change_item(self.settings, self.item, None)?;
+        if live.uuid.as_deref() != Some(&approved.uuid) {
+            return Err(hosted_refused(
+                "hosted-no-change-identity-mismatch",
+                "approved Triage UUID changed",
+            ));
+        }
+        // The existing adapter verifies the mirror link and body digest.
+        approved
+            .description(self.settings, self.item)
+            .map_err(|cause| hosted_refused("hosted-no-change-authority-unread", cause))?;
+        Ok(())
+    }
+
+    fn fleet_path(&self) -> PathBuf {
+        state::item_path(&self.settings.state_dir, state::FLEET_KEY)
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "read the acceptance binding and its owning launch intent from one controller snapshot"
+    )]
+    fn owner_and_binding(&self) -> Result<(HostedOwner, Option<HostedBinding>)> {
+        let path = self.fleet_path();
+        let missing_lane = || hosted_refused("hosted-no-change-lane-unread", self.item);
+        let snapshot = state::load(&path)?.ok_or_else(missing_lane)?;
+        let fleet = self.fleet(&path, &snapshot.doc)?;
+        let lane = fleet
+            .lanes
+            .iter()
+            .find(|lane| lane.item == self.item)
+            .ok_or_else(missing_lane)?;
+        let owner = HostedOwner::read(lane, &fleet.intents)?;
+        let binding = record::field::<HostedBinding>(&path, &lane.extra, HOSTED_NO_CHANGE)?;
+        Ok((owner, binding))
+    }
+
+    fn fleet(&self, path: &Path, doc: &record::Document) -> Result<state::FleetState> {
+        state::FleetState::view_matching(path, doc, |intent| {
+            intent.op == EffectOp::LaunchSession && intent.target == self.item
+        })
+    }
+
+    fn require_owner(&self, expected: &HostedOwner, current: &HostedOwner) -> Result<()> {
+        if expected.launch_attempt != current.launch_attempt {
+            return Err(hosted_refused(
+                "hosted-no-change-relaunch",
+                &self.r.round_id,
+            ));
+        }
+        if current != expected {
+            return Err(hosted_refused("hosted-no-change-owner-changed", self.item));
+        }
+        Ok(())
+    }
+
+    fn require_attempt(&self, owner: &HostedOwner, round: &HostedRoundRead) -> Result<()> {
+        if round.launch_attempt.as_deref() != Some(owner.launch_attempt.as_str()) {
+            return Err(hosted_refused("hosted-no-change-relaunch", &round.round_id));
+        }
+        Ok(())
+    }
+
+    fn require_binding(&self, owner: &HostedOwner, binding: &HostedBinding) -> Result<()> {
+        self.require_owner(&binding.owner, owner)?;
+        self.require_attempt(owner, &binding.delegation)
+    }
+
+    /// The static provider creates the ASCII-lowercased item branch
+    /// (`worktree issue_branch_name`). Use the controller's item key.
+    fn lane_branch(&self) -> String {
+        self.item.to_ascii_lowercase()
+    }
+
+    fn prove_remote_head(&self, owner: &HostedOwner, commit: &str) -> Result<()> {
+        let gh = crate::watch::github::handle(Path::new("gh"));
+        let repo = format!("repos/{}", owner.repo);
+        let unread = |cause| hosted_refused("hosted-no-change-remote-unread", cause);
+        let read = |suffix: &str| {
+            gh.object::<Value>("hosted-no-change", &format!("{repo}{suffix}"))
+                .map_err(|error| unread(error.to_string()))
+        };
+        // Pin the default branch with Get a repository and Get a branch:
+        // https://docs.github.com/en/rest/repos/repos#get-a-repository
+        // https://docs.github.com/en/rest/branches/branches#get-a-branch
+        let repository = read("")?.ok_or_else(|| unread(repo.clone()))?;
+        let default = repository["default_branch"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| unread("default_branch absent".to_owned()))?;
+        let branch_tip = |branch: &str| {
+            read(&format!("/branches/{}", crate::verify::segment(branch)))?
+                .map(|value| {
+                    value["commit"]["sha"]
+                        .as_str()
+                        .filter(|sha| artifact::sha(sha))
+                        .map(str::to_owned)
+                        .ok_or_else(|| unread(format!("branch={branch} commit.sha absent")))
+                })
+                .transpose()
+        };
+        let tip = branch_tip(default)?.ok_or_else(|| unread(format!("branch={default} absent")))?;
+        if tip == commit {
+            return Ok(());
+        }
+        // Compare two commits orders base..head. A head ahead of the
+        // proposed base proves the default tip contains the delegated commit.
+        // https://docs.github.com/en/rest/commits/commits#compare-two-commits
+        if let Some(comparison) = read(&format!("/compare/{commit}...{tip}"))? {
+            match comparison["status"].as_str() {
+                Some("ahead" | "identical") => return Ok(()),
+                Some("behind" | "diverged") => {}
+                _ => return Err(unread("compare status absent or unknown".to_owned())),
+            }
+        }
+        if branch_tip(&self.lane_branch())?.as_deref() == Some(commit) {
+            return Ok(());
+        }
+        Err(hosted_refused("hosted-no-change-head-unpublished", commit))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the controller's hosted delegation and confirmation update the existing fleet lane under revision check"
+    )]
+    fn store_binding(
+        &self,
+        owner: &HostedOwner,
+        update: impl Fn(Option<HostedBinding>) -> Result<HostedBinding>,
+    ) -> Result<HostedBinding> {
+        let path = self.fleet_path();
+        let attempt = || {
+            agent_runtime::journal::commit(&path, self.locking, &|| {}, |doc| {
+                let fleet = self.fleet(&path, doc)?;
+                let (index, lane) = fleet
+                    .lanes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, lane)| lane.item == self.item)
+                    .ok_or_else(|| hosted_refused("hosted-no-change-lane-unread", self.item))?;
+                let current = HostedOwner::read(lane, &fleet.intents)?;
+                self.require_owner(owner, &current)?;
+                let row = super::lane_doc_mut(&path, doc, index)?;
+                let previous = record::field::<HostedBinding>(&path, row, HOSTED_NO_CHANGE)?;
+                let binding = update(previous)?;
+                record::set(row, HOSTED_NO_CHANGE, serde_json::to_value(&binding)?);
+                Ok(binding)
+            })
+        };
+        record::reread(attempt, crate::error::Error::key)
+    }
+
+    fn provider(
+        &self,
+        owner: &HostedOwner,
+        action: NoChangeRound<'_>,
+    ) -> Result<HostedNoChangeReport> {
+        hosted::no_change_round(
+            &owner.host,
+            &owner.repo,
+            self.item,
+            &owner.worktree,
+            &self.r.round_id,
+            action,
+        )
+    }
+
+    fn inspect_delegation(
+        &self,
+        owner: &HostedOwner,
+        binding: &HostedBinding,
+        approved: &ApprovedChecklist,
+    ) -> Result<(HostedNoChangeProof, Option<u64>)> {
+        let round = &self.r.round_id;
+        self.require_binding(owner, binding)?;
+        binding.require_approval(&ApprovalRef::read(approved)?)?;
+        let (proof, end) = self.read_stage(owner)?;
+        if !proof.matches_delegation(&binding.delegation) {
+            return Err(hosted_refused(
+                "hosted-no-change-delegation-mismatch",
+                round,
+            ));
+        }
+        if proof.branch != self.lane_branch() {
+            return Err(hosted_refused(
+                "hosted-no-change-branch-mismatch",
+                &proof.branch,
+            ));
+        }
+        if proof.sandbox != binding.delegation.sandbox {
+            let key = if proof.sandbox.is_none() {
+                "hosted-no-change-retention-unread"
+            } else {
+                "hosted-no-change-sandbox-changed"
+            };
+            return Err(hosted_refused(key, round));
+        }
+        if binding
+            .closing
+            .as_ref()
+            .is_some_and(|expected| *expected != proof)
+            || binding
+                .confirmed
+                .as_ref()
+                .is_some_and(|known| known.proof != proof || Some(known.end) != end)
+        {
+            return Err(hosted_refused("hosted-no-change-proof-changed", round));
+        }
+        self.approved_identity(approved)?;
+        artifact::quote_no_change(self.item, &approved.body, &proof.clause)?;
+        Ok((proof, end))
+    }
+
+    fn read_stage(&self, owner: &HostedOwner) -> Result<(HostedNoChangeProof, Option<u64>)> {
+        match self.provider(owner, NoChangeRound::Inspect)? {
+            HostedNoChangeReport::Inspected { proof, end } => Ok((proof, end)),
+            _ => Err(hosted_refused(
+                "hosted-no-change-inspection-unconfirmed",
+                &self.r.round_id,
+            )),
+        }
+    }
+
+    fn bind(&self) -> Result<HostedApplied> {
+        let (owner, binding) = self.owner_and_binding()?;
+        let approved = self.approval()?;
+        let approval = ApprovalRef::read(&approved)?;
+        self.approved_identity(&approved)?;
+        if let Some(binding) = binding
+            .as_ref()
+            .filter(|binding| binding.delegation.round_id == self.r.round_id)
+        {
+            self.require_binding(&owner, binding)?;
+            binding.require_approval(&approval)?;
+            return Ok(hosted_report(HostedNoChangeReport::Bound {
+                delegation: binding.delegation.clone(),
+            }));
+        }
+        if binding
+            .as_ref()
+            .is_some_and(|previous| previous.retired_rounds.contains(&self.r.round_id))
+        {
+            return Err(hosted_refused(
+                "hosted-no-change-delegation-stale",
+                &self.r.round_id,
+            ));
+        }
+        if !approval.repo.eq_ignore_ascii_case(&owner.repo) {
+            return Err(hosted_refused(
+                "hosted-no-change-identity-mismatch",
+                &owner.repo,
+            ));
+        }
+        let HostedNoChangeReport::RoundRead { delegation } =
+            self.provider(&owner, NoChangeRound::ReadOpen)?
+        else {
+            return Err(hosted_refused(
+                "hosted-no-change-delegation-unread",
+                &self.r.round_id,
+            ));
+        };
+        if delegation.issue != self.item
+            || delegation.round_id != self.r.round_id
+            || !artifact::sha(&delegation.commit)
+            || delegation.sandbox.is_none()
+        {
+            return Err(hosted_refused(
+                "hosted-no-change-identity-mismatch",
+                &self.r.round_id,
+            ));
+        }
+        self.require_attempt(&owner, &delegation)?;
+        self.prove_remote_head(&owner, &delegation.commit)?;
+        if ApprovalRef::read(&self.approval()?)? != approval {
+            return Err(hosted_refused(
+                "hosted-no-change-scope-changed",
+                &self.r.round_id,
+            ));
+        }
+        let binding = self.store_binding(&owner, |previous| {
+            if let Some(previous) = previous
+                .as_ref()
+                .filter(|record| record.delegation.round_id == self.r.round_id)
+            {
+                if previous.owner != owner || previous.delegation != delegation {
+                    return Err(hosted_refused(
+                        "hosted-no-change-delegation-changed",
+                        &self.r.round_id,
+                    ));
+                }
+                previous.require_approval(&approval)?;
+                return Ok(previous.clone());
+            }
+            if previous != binding {
+                return Err(hosted_refused(
+                    "hosted-no-change-delegation-changed",
+                    &self.r.round_id,
+                ));
+            }
+            let mut retired_rounds = Vec::new();
+            if let Some(previous) = previous {
+                if previous.owner.launch_attempt == owner.launch_attempt
+                    && delegation.start < previous.delegation.start
+                {
+                    return Err(hosted_refused(
+                        "hosted-no-change-delegation-stale",
+                        &self.r.round_id,
+                    ));
+                }
+                retired_rounds = previous.retired_rounds;
+                retired_rounds.push(previous.delegation.round_id);
+            }
+            Ok(HostedBinding {
+                owner: owner.clone(),
+                delegation: delegation.clone(),
+                approval: Some(approval.clone()),
+                closing: None,
+                confirmed: None,
+                retired_rounds,
+            })
+        })?;
+        Ok(hosted_report(HostedNoChangeReport::Bound {
+            delegation: binding.delegation,
+        }))
+    }
+
+    fn controller(&self, expected: Option<&HostedNoChangeProof>) -> Result<HostedApplied> {
+        let round = &self.r.round_id;
+        let (owner, binding) = self.owner_and_binding()?;
+        let approved = self.approval()?;
+        let binding = binding
+            .filter(|binding| binding.delegation.round_id == *round)
+            .ok_or_else(|| hosted_refused("hosted-no-change-delegation-unread", round))?;
+        let (proof, end) = self.inspect_delegation(&owner, &binding, &approved)?;
+        let Some(expected) = expected else {
+            return Ok(hosted_report(HostedNoChangeReport::Verified {
+                proof,
+                body: approved.body,
+            }));
+        };
+        if expected != &proof {
+            return Err(hosted_refused("hosted-no-change-proof-changed", round));
+        }
+        self.update_bound(&binding, |binding| {
+            if binding.closing.get_or_insert_with(|| proof.clone()) != &proof {
+                return Err(hosted_refused("hosted-no-change-proof-changed", round));
+            }
+            Ok(())
+        })?;
+        // After a lost reply, the read of the closed stage is the receipt.
+        // A fresh compare-and-close must be followed by that same read.
+        let end = match end {
+            Some(end) => end,
+            None => {
+                let reported_end = self.close_stage(&owner, &proof)?;
+                let (readback, end) = self.read_stage(&owner)?;
+                if readback != proof || end != Some(reported_end) {
+                    return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+                }
+                reported_end
+            }
+        };
+        if end < proof.start {
+            return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+        }
+        let approval = ApprovalRef::read(&self.approval()?)?;
+        binding.require_approval(&approval)?;
+        let confirmed = self.save_confirmation(&binding, &proof, end, None)?;
+        let completion = confirmed.completion(&owner);
+        let summary = match &confirmed.summary {
+            Some(summary) => {
+                self.require_summary(&approval.verification, &proof.summary, summary)?;
+                summary.clone()
+            }
+            None => {
+                let posted = self.post_summary(&binding, &approval.verification, &confirmed);
+                if matches!(
+                    posted,
+                    SummaryPost::Created { .. } | SummaryPost::Updated { .. }
+                ) {
+                    self.save_confirmation(&binding, &proof, end, Some(&posted))?;
+                }
+                posted
+            }
+        };
+        Ok(hosted_report(HostedNoChangeReport::Accepted {
+            completion,
+            summary,
+        }))
+    }
+
+    fn close_stage(&self, owner: &HostedOwner, proof: &HostedNoChangeProof) -> Result<u64> {
+        let round = &self.r.round_id;
+        let HostedNoChangeReport::Closed {
+            proof: closed,
+            stage,
+        } = self.provider(owner, NoChangeRound::Close(proof))?
+        else {
+            return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+        };
+        if &closed != proof
+            || stage.round_id != *round
+            || stage.start != proof.start
+            || stage.outcome != Some(StageOutcome::NoChange)
+            || !matches!(stage.kind, StageKind::Dev | StageKind::Implement)
+            || stage.run_dir.is_some()
+            || stage.authorization.is_some()
+        {
+            return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
+        }
+        Ok(stage.end)
+    }
+
+    fn update_bound(
+        &self,
+        expected: &HostedBinding,
+        update: impl Fn(&mut HostedBinding) -> Result<()>,
+    ) -> Result<HostedBinding> {
+        self.store_binding(&expected.owner, |previous| {
+            let mut binding = previous
+                .filter(|binding| {
+                    binding.owner == expected.owner
+                        && binding.delegation == expected.delegation
+                        && binding.approval == expected.approval
+                })
+                .ok_or_else(|| {
+                    hosted_refused("hosted-no-change-delegation-changed", &self.r.round_id)
+                })?;
+            update(&mut binding)?;
+            Ok(binding)
+        })
+    }
+
+    fn save_confirmation(
+        &self,
+        expected: &HostedBinding,
+        proof: &HostedNoChangeProof,
+        end: u64,
+        summary: Option<&SummaryPost>,
+    ) -> Result<HostedConfirmation> {
+        let current = self.update_bound(expected, |binding| {
+            if binding.closing.as_ref() != Some(proof) {
+                return Err(hosted_refused(
+                    "hosted-no-change-proof-changed",
+                    &self.r.round_id,
+                ));
+            }
+            let confirmation = binding.confirmed.get_or_insert_with(|| HostedConfirmation {
+                proof: proof.clone(),
+                end,
+                summary_id: None,
+                summary: None,
+            });
+            if confirmation.proof != *proof || confirmation.end != end {
+                return Err(hosted_refused(
+                    "hosted-no-change-confirmation-changed",
+                    &self.r.round_id,
+                ));
+            }
+            if let Some(summary) = summary {
+                if confirmation
+                    .summary
+                    .as_ref()
+                    .is_some_and(|current| current != summary)
+                {
+                    return Err(hosted_refused(
+                        "hosted-no-change-summary-changed",
+                        &self.r.round_id,
+                    ));
+                }
+                confirmation.summary = Some(summary.clone());
+            }
+            Ok(())
+        })?;
+        Ok(current.confirmed.expect("stored confirmation"))
+    }
+
+    fn complete(&self, commit: &str, evidence: &BTreeMap<String, String>) -> Result<HostedApplied> {
+        let (owner, binding) = self.owner_and_binding()?;
+        let binding = binding
+            .filter(|binding| binding.delegation.round_id == self.r.round_id)
+            .ok_or_else(|| {
+                hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
+            })?;
+        self.require_binding(&owner, &binding)?;
+        let confirmed = binding
+            .confirmed
+            .as_ref()
+            .filter(|confirmed| confirmed.proof.commit == commit)
+            .ok_or_else(|| {
+                hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
+            })?;
+        let approved = self.approval()?;
+        self.inspect_delegation(&owner, &binding, &approved)?;
+        let summary = confirmed.summary.as_ref().ok_or_else(|| {
+            hosted_refused("hosted-no-change-summary-unconfirmed", &self.r.round_id)
+        })?;
+        let summarized = self.require_summary(
+            &ApprovalRef::read(&approved)?.verification,
+            &confirmed.proof.summary,
+            summary,
+        )?;
+        let approved = self.approval()?;
+        binding.require_approval(&ApprovalRef::read(&approved)?)?;
+        if self.owner_and_binding()? != (owner.clone(), Some(binding.clone())) {
+            return Err(hosted_refused(
+                "hosted-no-change-confirmation-changed",
+                &self.r.round_id,
+            ));
+        }
+        let tracker = self
+            .complete_tracker(&approved, evidence, &summarized)
+            .map_err(|cause| hosted_refused("hosted-no-change-tracker-unconfirmed", cause))?;
+        Ok(hosted_report(HostedNoChangeReport::Completed {
+            completion: confirmed.completion(&owner),
+            tracker,
+        }))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the controller writes its own private Linear inputs for the confirmed result"
+    )]
+    fn complete_tracker(
+        &self,
+        approved: &ApprovedChecklist,
+        evidence: &BTreeMap<String, String>,
+        summary_id: &str,
+    ) -> std::result::Result<Value, String> {
+        let scratch = tempfile::TempDir::new_in(&self.settings.state_dir)
+            .map_err(|error| error.to_string())?;
+        let approval = scratch.path().join("approval.json");
+        let payload = serde_json::to_vec(approved).map_err(|error| error.to_string())?;
+        std::fs::write(&approval, payload).map_err(|error| error.to_string())?;
+        let approval = approval.display().to_string();
+        let mut args = vec![
+            "issues",
+            "complete",
+            self.item,
+            "--approved-triage-file",
+            &approval,
+        ];
+        let boxes;
+        let file;
+        if !evidence.is_empty() {
+            if evidence.iter().any(|(number, text)| {
+                number.parse::<u64>().ok().is_none_or(|number_value| {
+                    number_value == 0 || number_value.to_string() != *number
+                }) || text.trim().is_empty()
+                    || text.contains(['\n', '\r'])
+            }) {
+                return Err("invalid numbered evidence".to_owned());
+            }
+            let path = scratch.path().join("evidence");
+            let lines: String = evidence
+                .iter()
+                .map(|(number, text)| {
+                    format!("{number}: {text} (Completion Summary {summary_id})\n")
+                })
+                .collect();
+            std::fs::write(&path, lines).map_err(|error| error.to_string())?;
+            boxes = evidence
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(",");
+            file = path.display().to_string();
+            args.extend(["--done-when-met", &boxes, "--evidence-file", &file]);
+        }
+        let out = mutate_tracker(&self.settings.reads.tracker_cli, &args)?;
+        if !out.status.success() {
+            return Err(host::stderr_text(&out));
+        }
+        let reply: Value =
+            serde_json::from_slice(&out.stdout).map_err(|error| error.to_string())?;
+        if reply["success"] != true
+            || reply["identifier"] != self.item
+            || reply["action"] != "completed"
+            || reply["state"].as_str().is_none_or(str::is_empty)
+        {
+            return Err("tracker completion reply did not identify the item and state".to_owned());
+        }
+        Ok(reply)
+    }
+
+    fn summary_comments(&self) -> std::result::Result<Vec<ListedComment>, String> {
+        // The ordinary list lacks bot actor identity. Reuse the same
+        // paginated safe read that verifies approved Triage comments.
+        let operation = "hosted-summary-list";
+        let out = call(
+            &self.settings.reads.tracker_cli,
+            operation,
+            &["comments", "bulk-list", self.item, "--format=safe"],
+        )?;
+        let mut comments: BTreeMap<String, Vec<ListedComment>> =
+            serde_json::from_slice(&out).map_err(|error| format!("{operation}: {error}"))?;
+        comments
+            .remove(self.item)
+            .ok_or_else(|| format!("{operation}: no comment list for {}", self.item))
+    }
+
+    fn require_summary(
+        &self,
+        author: &ApprovalVerification,
+        comparison: &str,
+        summary: &SummaryPost,
+    ) -> Result<String> {
+        let unread = |cause| hosted_refused("hosted-no-change-summary-unconfirmed", cause);
+        let id = summary
+            .id()
+            .ok_or_else(|| unread(self.r.round_id.clone()))?;
+        let body = hosted_summary_body(comparison);
+        if self
+            .summary_comments()
+            .map_err(unread)?
+            .iter()
+            .any(|comment| comment.id == id && comment.is_hosted_summary(author, &body))
+        {
+            Ok(id.to_owned())
+        } else {
+            Err(unread(id.to_owned()))
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "reserve one UUID in the confirmed round before Linear creates the comment"
+    )]
+    fn reserve_summary_id(&self, expected: &HostedBinding) -> Result<String> {
+        let fresh = agent_runtime::session::fresh_session_id()?;
+        let binding = self.update_bound(expected, |binding| {
+            let confirmed = binding.confirmed.as_mut().ok_or_else(|| {
+                hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
+            })?;
+            if confirmed.summary_id.is_none() {
+                confirmed.summary_id = Some(
+                    confirmed
+                        .summary
+                        .as_ref()
+                        .and_then(SummaryPost::id)
+                        .unwrap_or(&fresh)
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        })?;
+        Ok(binding
+            .confirmed
+            .and_then(|saved| saved.summary_id)
+            .expect("reserved summary id"))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the controller writes the summary in its own temporary directory for posting"
+    )]
+    fn post_summary(
+        &self,
+        binding: &HostedBinding,
+        author: &ApprovalVerification,
+        confirmed: &HostedConfirmation,
+    ) -> SummaryPost {
+        let post = || {
+            let body = hosted_summary_body(&confirmed.proof.summary);
+            let matches = |comment: &ListedComment| comment.is_hosted_summary(author, &body);
+            let live = self.summary_comments()?;
+            if let Some(comment) = live
+                .iter()
+                .filter(|comment| {
+                    confirmed
+                        .summary_id
+                        .as_ref()
+                        .is_none_or(|id| *id == comment.id)
+                        && matches(comment)
+                })
+                .max_by(|a, b| a.created_at.cmp(&b.created_at))
+            {
+                return Ok(SummaryPost::Created {
+                    id: comment.id.clone(),
+                    at: comment.created_at.clone(),
+                });
+            }
+            let id = self
+                .reserve_summary_id(binding)
+                .map_err(|error| error.to_string())?;
+            if live.iter().any(|comment| comment.id == id) {
+                return Err(format!("hosted-summary-readback: {id}"));
+            }
+            let dir = tempfile::TempDir::new_in(&self.settings.state_dir)
+                .map_err(|error| error.to_string())?;
+            let file = dir.path().join("summary.md");
+            std::fs::write(&file, body.as_bytes()).map_err(|error| error.to_string())?;
+            let file = file.display().to_string();
+            // Linear CommentCreateInput.id accepts a caller-supplied UUID v4.
+            // https://studio.apollographql.com/public/Linear-API/variant/current/schema/reference/inputs/CommentCreateInput
+            // A lost response or concurrent retry reads the same entity.
+            let posted = mutate(
+                &self.settings.reads.tracker_cli,
+                "hosted-summary-create",
+                &[
+                    "comments",
+                    "create",
+                    self.item,
+                    "--body-file",
+                    &file,
+                    "--no-attribution",
+                    "--id",
+                    &id,
+                ],
+            );
+            let live = self
+                .summary_comments()?
+                .into_iter()
+                .find(|comment| comment.id == id && matches(comment))
+                .ok_or_else(|| {
+                    posted
+                        .err()
+                        .unwrap_or_else(|| format!("hosted-summary-readback: {id}"))
+                })?;
+            Ok(SummaryPost::Created {
+                id: live.id,
+                at: live.created_at,
+            })
+        };
+        match post() {
+            Ok(summary) => summary,
+            Err(cause) => SummaryPost::Failed { cause },
+        }
+    }
+}
+
+fn hosted_summary_body(comparison: &str) -> std::borrow::Cow<'_, str> {
+    if comparison.lines().next() == Some(SUMMARY_HEADING) {
+        std::borrow::Cow::Borrowed(comparison)
+    } else {
+        std::borrow::Cow::Owned(format!("{SUMMARY_HEADING}\n\n{comparison}"))
+    }
+}
+
+impl SummaryPost {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Created { id, .. } | Self::Updated { id, .. } => Some(id),
+            Self::Failed { .. } | Self::Unrecorded { .. } => None,
+        }
+    }
 }
 
 /// Record the comment `posted` earned as the item's `summary_comment`, by
@@ -802,11 +1971,27 @@ struct ListedComment {
     body: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    bot_actor_id: Nullable<String>,
 }
 
 impl ListedComment {
     fn is_summary(&self) -> bool {
         !self.id.is_empty() && self.body.trim_start().starts_with(SUMMARY_HEADING)
+    }
+
+    fn is_hosted_summary(&self, author: &ApprovalVerification, body: &str) -> bool {
+        let same_author = match (&author.kind, &self.bot_actor_id) {
+            (CommentAuthorKind::Bot, Nullable::Present(id)) => *id == author.actor,
+            (CommentAuthorKind::User, Nullable::Null) => self.user_id == author.actor,
+            _ => false,
+        };
+        same_author
+            && !self.id.is_empty()
+            && !self.created_at.is_empty()
+            && self.body.trim_end() == body.trim_end()
     }
 }
 
@@ -1529,7 +2714,7 @@ fn read_tracker(
 /// whole: its stderr is the caller's to keep, and a quota line on it holds.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the container close's one tracker mutation through the one runner"
+    reason = "controller completions use the one tracker mutation runner"
 )]
 fn mutate_tracker(cli: &Path, args: &[&str]) -> std::result::Result<std::process::Output, String> {
     host::run_tagged(

@@ -25,6 +25,7 @@ Set `[TIER]` to `standard` unless the caller supplied it.
 
    - `none` → step 4.
    - For a stamped record on the [merge close-out route](start.md#0-resume-from-a-handoff), take that continuation directly.
+   - If a retained relaunch would resume implementation delegation, receipt acceptance or no-change settlement for a hosted approved Linear mirror, take step 6's existing-state branch and tier write, then start at § 2 step 1. The full dev-start workflow mints and delegates the current launch's round and reads its new receipt.
    - Any other stamped record replaces the rest of this file. Take step 6's existing-state branch and its tier write, then continue from the first entry of the record's `remaining` list.
    - A workflow that runs this § 1, such as [small.md](small.md) § 1, names its own continuation.
 
@@ -115,14 +116,22 @@ At the standard tier, read the result of a completed small-tier round:
 
    **Linear only**:
 
-   For an approved Triage item in a static SSH or confined local lane, report the held item and comparison to the overseer and stop before step 1. Leave the Linear item open for the controller's approved no-change route.
+   For a hosted mirror with an approved launch checklist, the fleet controller completes the item from its own [hosted acceptance](dev-start.md#hosted-approved-no-change). Number the boxes the comparison meets against the approved checklist. Run `orch-runtime op --item [ISSUE_ID] --request [FILE]` on the controller with this request:
+
+   ```json
+   {"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"complete","commit":"[CONFIRMED_HEAD]","evidence":{"1":"[COMPARISON FINDING]"}}}}
+   ```
+
+   Use `"evidence": {}` for an item with no boxes. Before calling Linear, the controller checks its recorded confirmation and live readback for the exact attempt, round and HEAD. The evidence cites the recorded summary comment. Read the tracker outcome from `.result.report.tracker`. The hosted lane ends after the controller replies with that outcome or the refusal. Use the steps below for conventional completion.
+
+   For an approved Triage item in a confined local lane, report the held item and comparison to the overseer and stop before step 1. Leave the Linear item open for the controller's approved no-change route.
 
    1. Read the item's Done-when boxes under [start.md § Approved Triage checklist](start.md#approved-triage-checklist), or with the ordinary `linear.sh issues get [ISSUE_ID]` when it has no approval.
    2. Write `[WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md` with the harness file tool: one `N: [TEXT]` line per box the comparison meets, where `[TEXT]` names the Completion Summary comment and its finding.
    3. Complete the item. A static SSH or confined local lane requests completion through [Controller tracker writes](#controller-tracker-writes), with the comparison, box numbers and evidence path. An unconfined local lane runs the command below.
 
       ```bash
-      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file [WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md
+      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file "[WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md"
       ```
 
       An item with no Done-when boxes omits both evidence flags. A mirror take-over still passes its approved file so the current checklist remains the acceptance authority.

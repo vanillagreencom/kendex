@@ -84,7 +84,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    - An earlier preflight, the caller's or the start's, does not replace it.
    - For a bundle, this read gives the pending sub-issues and the parent's title.
 
-2. **Base.** Record the checkout's HEAD as the round's base, `pre_delegate_sha`:
+2. **Base.** Record the checkout's HEAD as the round's base, `pre_delegate_sha`. On a hosted relaunch, record the HEAD of the launched checkout, including any rebase:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"base","worktree":"[WORKTREE_PATH]"}'
@@ -124,7 +124,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json
    ```
 
-6. **Delegation time.** Record it after the prune ([Round Closure](../references/skill-rules.md#round-closure) step 4):
+6. **Delegation time.** For a `dev-implement` delegation, take [Bind the implementation round](#bind-the-implementation-round) first. Record the time after any prune ([Round Closure](../references/skill-rules.md#round-closure) step 4):
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"delegated","round":"dev"}'
@@ -158,6 +158,14 @@ Run the steps below for every delegation: once for a single issue, once per grou
     ```bash
     .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-agents","step":"child-open","agent_type":"[AGENT_TYPE]","agent_id":"[AGENT_OR_TASK_ID]","runtime_agent_type":"[RUNTIME_AGENT_TYPE]","agent_type_fallback":[FALLBACK_REASON_JSON_OR_NULL]}'
     ```
+
+### Bind the implementation round
+
+For a single hosted approved Linear mirror whose implementation round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Wait for the fleet controller to confirm the binding before recording the delegation time. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
+
+If the controller reports `hosted-no-change-relaunch` for a round from a prior attempt, restart § 2 at Preflight on the current confirmed launch. Follow through delegation and acceptance using the new round's receipt. If the current launch or its worktree is unconfirmed, report the refusal and wait for confirmation before proceeding.
+
+On a fresh round of a confirmed retained launch or a same-attempt replacement from [Stalled round](../references/skill-rules.md#stalled-round), continue with patch work if the controller reports `hosted-no-change-head-unpublished` or a provider refusal with cause `no-change-moved` or `no-change-dirty`. Use the recorded base and tell the implementer the unbound round cannot end with no change. Hold on other refusals.
 
 ### Single issue
 
@@ -325,11 +333,7 @@ A round that meets the [Stalled round](../references/skill-rules.md#stalled-roun
    1. Write `[WORKTREE_PATH]/tmp/orch-op-[ISSUE_ID].json` with the harness file tool as `{"op": "reconcile-round", "round_id": "[DEV_ROUND_ID]"}`.
    2. Run it with the `op --request` command of [Close The Round's Stages](#close-the-rounds-stages).
 2. Run the recovery per [Stalled round](../references/skill-rules.md#stalled-round).
-3. On a `redelegate` line, the printed round id is already `dev_round_id`. Apply the cleanup condition to that round's prune with § 2 step 5's request file, then take the rest of the `redelegate` steps:
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/prune-round-[ISSUE_ID].json
-   ```
+3. On a `redelegate` line, the printed round id is already `dev_round_id`. Follow the [redelegation steps](../references/skill-rules.md#stalled-round), using § 2 step 5's request file for any prune.
 
 ### Acceptance table
 
@@ -370,7 +374,8 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For an approved Triage item in a [static SSH or confined local lane](start-worktree.md#controller-tracker-writes), report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
+  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). On `hosted-no-change-relaunch`, follow [Bind the implementation round](#bind-the-implementation-round) to restart delegation. The lane ends on a confirmed tracker outcome or another refusal.
+  - For an approved Triage item in a confined local lane, report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
 - **`no-change`, fail.**
@@ -436,6 +441,20 @@ The runtime is the one writer of a stage's end ([workflow-state.md](../schemas/w
    - [Workflow state § Field Definitions](../schemas/workflow-state.md#field-definitions) describes recovery and how a repeat keeps existing links.
    - A failed post, which the reply's `summary.posted` names, leaves the acceptance standing.
    - A repeated close closes nothing again and reports the recorded end and word; it takes no other authorization.
+
+### Hosted approved no-change
+
+On the fleet controller, write this request to scratch and run `orch-runtime op --item [ISSUE_ID] --request [FILE]` from the controller checkout:
+
+```json
+{"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"bind"}}}
+```
+
+1. On a `bind` ask, require `.result.report.state == "bound"` and reply with that result or the keyed refusal. The controller binds the current confirmed launch, a fresh undelegated round and its clean HEAD before delegation. It reads GitHub independently to establish that HEAD is an ancestor of the default branch tip or equals the published item branch tip.
+2. On a `settle` ask, use `mode: "verify"`. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the end and the summary supplies the comparison it requires.
+3. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The controller checks the current approval and bound HEAD, records the proof and asks the hosted record owner to close. The controller reads back the exact closed stage before recording confirmation. The shared host account can invoke the stage transition. Only the controller's confirmation authorizes tracker completion.
+4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. On the same launch, retry the same request after an unconfirmed host reply or a failed summary post. A matching closed stage keeps its original end. After a relaunch, require a fresh round on the current attempt even when the prior attempt's stage closed before the reply was lost.
+5. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane with the tracker outcome or refusal.
 
 ### The exception file
 

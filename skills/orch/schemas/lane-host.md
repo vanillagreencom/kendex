@@ -81,6 +81,13 @@ The runtime reads a status of `128` or more, or no answer within its bound, as a
 
 Each verb, its arguments, and its answer:
 
+- `no-change-round read-open|inspect|close --item ID --repo OWNER/REPO --worktree PATH --round-id ID`.
+  - The actions check the provider's item and worktree ownership. On exit `0`, the reply is `{"protocol":"orch-runtime-v1","ok":true,"result":{"kind":"item","report":REPORT}}`. The provider conveys observations. The fleet controller owns the binding and confirmation.
+  - For `read-open`, `REPORT` is `{"state":"round-read","delegation":{"issue":ID,"round_id":ROUND,"launch_attempt":ATTEMPT,"commit":SHA,"start":START,"sandbox":SANDBOX}}`. It reads the named open implementation round before delegation and its clean checkout HEAD. When present, `launch_attempt` is the attempt recorded at minting.
+  - For `inspect`, `REPORT` is `{"state":"inspected","proof":PROOF}` with `"end":END` when the stage closed provisionally. `PROOF` is `{"issue":ID,"round_id":ROUND,"launch_attempt":ATTEMPT,"commit":SHA,"branch":BRANCH,"start":START,"sandbox":SANDBOX,"clause":TEXT,"summary":TEXT}`. It matches the implementation stage, a bare no-change receipt, checkout HEAD and a clean tree. When present, `launch_attempt` is the attempt recorded at minting.
+  - `SANDBOX` is `{"root":FILE_ID,"git":FILE_ID}` for the checkout directory and its `.git` entry. `FILE_ID` carries `device`, `inode` and `created` as `{"secs_since_epoch":SECONDS,"nanos_since_epoch":NANOSECONDS}`. The controller checks the observation against the current launch's binding.
+  - For `close`, stdin is the same `PROOF` object. The hosted record owner checks it again in the stage transition. `REPORT` is `{"state":"closed","proof":PROOF,"stage":{"round_id":ROUND,"kind":KIND,"start":START,"end":END,"outcome":"no-change","closed_now":BOOLEAN}}`. `KIND` is `dev` or `implement`. `START` and `END` are epoch seconds. A repeat returns the original stage start, end and outcome, with `closed_now: false`.
+  - A runtime refusal on exit `1` retains its structured `orch-runtime-v1` refusal reply. A missing or invalid close reply leaves the result unconfirmed. Retry the same round on the launch that owns the binding so the owner can read the recorded result. A retained relaunch holds hosted approved completion with `hosted-no-change-relaunch`.
 - `capabilities`, no arguments.
   - The host kind's capability line on stdout, exit `0`.
   - It reads no host state.
@@ -254,6 +261,7 @@ A provider that judges a Pi lane's session rows on the host runs `agent-runtime 
   - A Copilot lane on a `pane=verb` host is first sent `C-c` and `/exit` through `send`.
   - A Copilot lane on a `pane=local` host gets them in its window after the close transition, then is asked `stop` and `status`.
 - The account listing asks `accounts`.
+- The fleet controller asks `no-change-round read-open` before binding an approved mirror's implementation round, `inspect` when verifying its receipt and `close` after matching that proof to the delegation and fleet approval.
 - The executor of an admitted start that `validate entry --host` sent to the host asks `capabilities` at the start, then `validate`, one call at a time, until the host's run ends.
 
 ## Call bound
