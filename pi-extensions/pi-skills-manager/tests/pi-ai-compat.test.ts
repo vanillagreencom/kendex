@@ -1,16 +1,17 @@
-import { expect, mock, test } from "bun:test";
-
-mock.module("@earendil-works/pi-ai", () => ({}));
-mock.module("@earendil-works/pi-ai/compat", () => ({
-	completeSimple: async (_model: unknown, _context: unknown, options: unknown) => ({
-		content: [{ type: "text", text: "generated" }], options,
-	}),
-}));
-const { completeSimple } = await import("../extensions/skills-manager/pi-ai-compat.ts");
+import { expect, test } from "bun:test";
+import { completeSimple } from "../extensions/skills-manager/pi-ai-compat.ts";
 
 for (const row of [
 	{
-		name: "compat entrypoint fallback", model: {}, context: {}, options: { reasoning: "high" }, deps: undefined,
+		name: "compat entrypoint fallback", model: {}, context: {}, options: { reasoning: "high" },
+		deps: {
+			root: {},
+			loadCompat: async () => ({
+				completeSimple: async (_model: unknown, _context: unknown, options: unknown) => ({
+					content: [{ type: "text", text: "generated" }], options,
+				}),
+			}),
+		},
 		expected: { content: [{ type: "text", text: "generated" }], options: { reasoning: "high" } },
 	},
 	{
