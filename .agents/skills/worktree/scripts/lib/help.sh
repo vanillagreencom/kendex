@@ -1109,8 +1109,7 @@ Output, one stdout record per branch named for the item:
 <cause> is unmerged, recovery, symbolic, unread or delete-failed.
 For unread, <detail> names the failed read (is-ancestor, merge-tree or
 base-tree) or is deadline when the 60-second budget ran out.
-For delete-failed, <detail> gives the failure status and Git's rejection for
-the named ref, or missing-delete-verdict if Git did not confirm deletion.
+For delete-failed, <detail> gives Git's exit status and first output line.
 
 Exit 0 once the release has reported each deletion or keep, including
 branches left unjudged and kept as unread deadline.
