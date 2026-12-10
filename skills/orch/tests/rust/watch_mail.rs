@@ -390,11 +390,18 @@ fn a_note_is_announced_past_the_handoff_line_and_stays_unread_until_the_handler_
     let identity = me();
     let runner = w.runner(&clock);
     let ended = run_driven(runner, &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
+        let log = w.log();
+        let directive = "EVENT directive-unread KEN-1 d-1 age=400";
+        assert!(log[3..].iter().any(|line| line == directive));
+        let owner: Vec<&str> = log[3..]
+            .iter()
+            .map(String::as_str)
+            .filter(|line| *line != directive)
+            .collect();
         assert_eq!(
-            w.log()[3..],
+            owner,
             [
-                "EVENT directive-unread KEN-1 d-1 age=400",
                 "EVENT owner-note n-1",
                 "  Hold KEN-7 for the owner.",
                 "EVENT data-note x-1 source=mail-watch",
@@ -451,7 +458,7 @@ fn every_line_of_a_peer_choice_stays_in_the_watch_payload() {
     );
     let clock = FakeClock::new();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &me(), || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(
@@ -506,7 +513,7 @@ fn a_crash_between_the_announcement_and_its_row_reprints_the_note_once() {
     for round in [2, 3] {
         let identity = me();
         let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-            clock.await_sleepers(2);
+            clock.await_sleepers(3);
         });
         assert!(ended.is_ok(), "round {round}: {ended:?}");
         assert_eq!(
@@ -721,9 +728,8 @@ fn an_owner_notice_lands_once_and_both_senders_read_its_repeats_as_sent() {
 /// answers and one that never starts each refuse the batched read by its
 /// typed cause with no lane drained, the last two apart; one that prints
 /// the first lane whole and exits on the second answers for the first
-/// alone. Through the duty on the runner the nonzero exit is
-/// `watch-step-failed step=mail` once, the next refused turn under the
-/// runner's repeat rule (`watch_core`'s row), with no row written.
+/// alone. Through the runner, each mail route reports the nonzero exit
+/// once and keeps its count under the repeat rule. Neither writes a row.
 #[test]
 fn a_refused_read_stops_the_turn_with_its_cause_and_reads_no_box_as_empty() {
     let w = world(&hold(), 20);
@@ -842,11 +848,12 @@ fn a_refused_read_stops_the_turn_with_its_cause_and_reads_no_box_as_empty() {
     w.plant(ITEM, "to-overseer.jsonl", &notice("n-1", ITEM, "Rebased."));
     let clock = FakeClock::new();
     let identity = me();
+    let failed = ["EVENT watch-step-failed step=mail count=1"; 2];
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
-        assert_eq!(w.log(), ["EVENT watch-step-failed step=mail count=1"]);
+        clock.await_sleepers(3);
+        assert_eq!(w.log(), failed);
         clock.pass(secs(20));
-        assert_eq!(w.log(), ["EVENT watch-step-failed step=mail count=1"]);
+        assert_eq!(w.log(), failed);
     });
     assert!(ended.is_ok(), "{ended:?}");
     assert_eq!(w.baseline().rows, Vec::new(), "no box read, no row moved");
@@ -1100,7 +1107,7 @@ fn a_due_owner_ask_is_closed_with_its_recommendation_and_announced_from_the_box(
     let clock = FakeClock::new();
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
     });
     assert!(ended.is_ok(), "{ended:?}");
     let log = w.log();
@@ -1173,7 +1180,7 @@ fn the_mail_duty_leaves_due_asks_that_need_a_tracker_read_open() {
         );
         let clock = FakeClock::new();
         let ended = run_driven(w.runner(&clock), &clock, &w.paths, &me(), || {
-            clock.await_sleepers(2);
+            clock.await_sleepers(3);
         });
         assert!(ended.is_ok(), "{ended:?}");
         let pending = w.lane_mail(&[
@@ -1394,7 +1401,7 @@ fn one_refused_lane_among_three_delivers_the_other_two_and_is_read_again_next_tu
     // gone, the next full turn reads the lane.
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         assert_eq!(
             w.log(),
             [
@@ -1439,7 +1446,7 @@ fn a_standing_refused_lane_is_said_on_the_mark_repeat_rule_across_polls() {
     let clock = FakeClock::new();
     let identity = me();
     let ended = run_driven(w.runner(&clock), &clock, &w.paths, &identity, || {
-        clock.await_sleepers(2);
+        clock.await_sleepers(3);
         for _ in 0..60 {
             clock.pass(secs(1));
         }

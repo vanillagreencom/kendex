@@ -1,6 +1,6 @@
 //! The mail duty: on its
-//! own thread and due time, every lane mailbox read in one batched call,
-//! then the overseer's own box, each envelope rendered to its
+//! own lane thread and owner mailbox poll, each with its own due time.
+//! Lane mailboxes are read in batches. Each envelope is rendered to its
 //! `EVENT` line with its payload under it, and the duty's own memory of
 //! each box moved only after the runner has the lines on disk.
 //!
@@ -207,10 +207,16 @@ pub fn register(runner: &mut Runner<'_>, fleet: &Path, settings: &Settings) -> R
 }
 
 /// Register a built duty: the row's route, with its own mailbox program.
-pub fn register_duty(runner: &mut Runner<'_>, mut duty: MailDuty) {
+pub fn register_duty(runner: &mut Runner<'_>, duty: MailDuty) {
+    let mut owner = MailDuty::new(duty.mailbox.clone(), duty.config.clone());
+    runner.register_owner_mail(Box::new(move |tick, _| Ok(owner.poll_owner(tick))));
     runner.register_with_reads(
         Duty::Mail,
-        Box::new(move |tick, reads| duty.run_with_reads(tick, reads)),
+        Box::new(move |tick, reads| {
+            let mut turn = Turn::default();
+            duty.lanes_turn(tick, &mut turn, reads)?;
+            Ok(turn.produced(Some(tick.now + duty.config.interval), true))
+        }),
     );
 }
 
@@ -243,6 +249,24 @@ struct Turn {
 }
 
 impl Turn {
+    fn produced(self, next_due: Option<Instant>, full: bool) -> Produced {
+        let failed = (!self.refused.is_empty()).then(|| {
+            self.refused
+                .iter()
+                .map(|r| format!("  item={} {}", r.target, r.cause))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        Produced {
+            events: self.events,
+            changes: self.changes,
+            next_due,
+            // An early poll judges only a changed owner box.
+            unjudged: !full && failed.is_none(),
+            failed,
+        }
+    }
+
     /// Set a row where its value differs from the baseline's.
     fn set(&mut self, baseline: &Baseline, kind: &str, identity: &str, value: String) {
         if baseline.get(kind, identity) != Some(value.as_str()) {
@@ -674,10 +698,12 @@ fn pushed_holder_tip(
     lane: &Lane,
     recorded_ref: &str,
     intents: &[Intent],
-    remaining: impl Fn() -> Option<Duration>,
+    budget: (&super::hosted::PassReads, impl Fn() -> Option<Duration>),
 ) -> std::result::Result<Option<(String, String)>, String> {
+    let (reads, remaining) = budget;
     let reference = if let Some(host) = lane.mail_host() {
-        let rooted = super::hosted::publication_root(lane, intents, &remaining)?;
+        let rooted =
+            super::hosted::publication_root_with_reads(lane, intents, &remaining, Some(reads))?;
         let root = super::hosted::mail_root(&rooted)?;
         let attached = super::hosted::worktree_head_evidence_bounded(
             scripts, host, &lane.item, root, false, remaining,
@@ -796,27 +822,9 @@ impl MailDuty {
     /// one failure rule; a turn with no refusal ends the
     /// count.
     pub fn run(&mut self, tick: &Tick) -> Result<Produced> {
-        self.run_with_reads(tick, &super::hosted::PassReads::default())
-    }
-
-    fn run_with_reads(
-        &mut self,
-        tick: &Tick,
-        reads: &super::hosted::PassReads,
-    ) -> Result<Produced> {
         let full = self.full_due(tick);
-        let (mut produced, refused) = self.turn_with_reads(tick, reads)?;
-        // A poll between full turns reads the overseer box alone: it judges
-        // nothing of the lanes a standing failure is about.
-        produced.unjudged = !full && refused.is_empty();
-        if !refused.is_empty() {
-            let causes: Vec<String> = refused
-                .iter()
-                .map(|r| format!("  item={} {}", r.target, r.cause))
-                .collect();
-            produced.failed = Some(causes.join("\n"));
-        }
-        Ok(produced)
+        let turn = self.read_turn(tick)?;
+        Ok(turn.produced(self.next_poll(tick), full))
     }
 
     /// Whether this run is a full turn: the first, or an interval past the
@@ -832,19 +840,40 @@ impl MailDuty {
     /// where either file's size moved; what it delivers, and each target it could
     /// not read. The fleet record alone fails the turn whole.
     pub fn turn(&mut self, tick: &Tick) -> Result<(Produced, Vec<Refused>)> {
-        self.turn_with_reads(tick, &super::hosted::PassReads::default())
+        let turn = self.read_turn(tick)?;
+        Ok((
+            Produced {
+                events: turn.events,
+                changes: turn.changes,
+                next_due: self.next_poll(tick),
+                ..Produced::default()
+            },
+            turn.refused,
+        ))
     }
 
-    fn turn_with_reads(
-        &mut self,
-        tick: &Tick,
-        reads: &super::hosted::PassReads,
-    ) -> Result<(Produced, Vec<Refused>)> {
+    fn read_turn(&mut self, tick: &Tick) -> Result<Turn> {
         let full = self.full_due(tick);
         let mut turn = Turn::default();
         if full {
-            self.lanes_turn(tick, &mut turn, reads)?;
+            self.lanes_turn(tick, &mut turn, &super::hosted::PassReads::default())?;
         }
+        self.owner_turn(tick, &mut turn, full);
+        Ok(turn)
+    }
+
+    fn next_poll(&self, tick: &Tick) -> Option<Instant> {
+        (!self.config.interval.is_zero()).then_some(tick.now + POLL)
+    }
+
+    fn poll_owner(&mut self, tick: &Tick) -> Produced {
+        let full = self.full_due(tick);
+        let mut turn = Turn::default();
+        self.owner_turn(tick, &mut turn, full);
+        turn.produced(self.next_poll(tick), full)
+    }
+
+    fn owner_turn(&mut self, tick: &Tick, turn: &mut Turn, full: bool) {
         let overseer = self.config.overseer_dir();
         let sizes = box_size(&self.config.overseer_box()).and_then(|inbound| {
             box_size(&overseer.join("to-overseer.jsonl")).map(|outbound| [inbound, outbound])
@@ -854,9 +883,9 @@ impl MailDuty {
             Ok(sizes) => {
                 if full || self.box_sizes != Some(sizes) {
                     if full {
-                        self.resolve_due_asks(&mut turn);
+                        self.resolve_due_asks(turn);
                     }
-                    self.overseer_turn(tick.baseline, tick.wall, &mut turn);
+                    self.overseer_turn(tick.baseline, tick.wall, turn);
                     // Taken before the read, so a note landing during it
                     // moves the size again and the next poll reads it; a
                     // refused read waits for the next full turn.
@@ -867,16 +896,6 @@ impl MailDuty {
         if full {
             self.last_full = Some(tick.now);
         }
-        Ok((
-            Produced {
-                events: turn.events,
-                changes: turn.changes,
-                next_due: (!self.config.interval.is_zero()).then_some(tick.now + POLL),
-                failed: None,
-                unjudged: false,
-            },
-            turn.refused,
-        ))
     }
 
     /// The local lanes in as few batched reads as the refusals allow: the
@@ -1146,7 +1165,7 @@ impl MailDuty {
             let publication_retry = host.is_some_and(|host| {
                 let observed = hosted_lanes[lane.item.as_str()];
                 turn.route_publications(&lane.item, &mut drained.envelopes, |envelope| {
-                    self.answer_publication(tick, &scripts, &lane, &host, observed, envelope)
+                    self.answer_publication(tick, &scripts, &lane, &host, observed, envelope, reads)
                 })
             });
             self.lane_turn(
@@ -1170,6 +1189,7 @@ impl MailDuty {
 
     #[allow(
         clippy::disallowed_methods,
+        clippy::too_many_arguments,
         reason = "the publication ask's one deadline bounds the whole same-pass response"
     )]
     fn answer_publication(
@@ -1180,6 +1200,7 @@ impl MailDuty {
         host: &str,
         observed: &Lane,
         envelope: &Envelope,
+        reads: &super::hosted::PassReads,
     ) -> Result<bool> {
         let Some(request) = PublicationRequest::of(&drain.item, envelope) else {
             return Ok(false);
@@ -1242,7 +1263,7 @@ impl MailDuty {
                     holder,
                     reference,
                     intents,
-                    remaining,
+                    (reads, remaining),
                 )
             },
         );

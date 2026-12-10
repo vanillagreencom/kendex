@@ -3083,7 +3083,10 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
     use agent_runtime::{journal::Env, record::Locking};
     use orch_runtime::ops::wake::ProviderWake;
 
-    let fleet = Fleet::new();
+    if !isolated_row("scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass") {
+        return;
+    }
+    let mut fleet = Fleet::new();
     let clock = FakeClock::new();
     let root_read = "status --item KEN-1 --harness claude --worktree";
     let row_read = |root: &Path| {
@@ -3097,11 +3100,16 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         "Resume the orch workflow for KEN-1 from where this session stopped: your last turn ended on a provider error. {}",
         inbox_line()
     );
-    let caps = VERB_LINE.trim_end().replace("park=none", "park=verb");
+    let caps = VERB_LINE
+        .trim_end()
+        .replace("park=none", "park=verb")
+        .replace("accounts=none", "accounts=verb");
     let (mut lane, log) = viewed_lane(
         &fleet,
         json!({
             "capabilities": {"stdout": format!("{caps}\tworktree-status=verb\n")},
+            "accounts": {"stdout": ""},
+            "list": {"stdout": ""},
             "list --json": {"stdout": "[]\n"},
             "status --item KEN-1 --harness claude": {"stdout": "running\n"},
             "capture --item KEN-1": {"stdout": AT_COMPOSER},
@@ -3111,6 +3119,49 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         }),
     );
     let host = lane["host"].as_str().unwrap().to_owned();
+    let account_state = fleet.root.join("account-state");
+    fleet.settings = settings_with(
+        &fleet.root,
+        agent_runtime(),
+        &[
+            ("ORCH_LANE_HOST", &host),
+            (
+                "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
+                account_state.to_str().unwrap(),
+            ),
+        ],
+    );
+
+    // Hold the actual provider worktree read. The owner note lands after
+    // it starts, while both lane mail and observation need that answer.
+    let provider = fleet.root.join("fixture-provider");
+    let ready = fleet.root.join("worktree-ready");
+    let release = fleet.root.join("worktree-release");
+    std::fs::rename(&host, &provider).unwrap();
+    write_executable(
+        Path::new(&host),
+        format!(
+            "#!/bin/bash\nif [[ \"$*\" == '{root_read}' && ! -f '{release}' ]]; then\n  touch '{ready}'\n  for ((i=0; i<500; i++)); do [[ -f '{release}' ]] && break; sleep 0.02; done\nfi\nexec '{provider}' \"$@\"\n",
+            ready = ready.display(),
+            release = release.display(),
+            provider = provider.display(),
+        ),
+    );
+    let owner_box = fleet.root.join("tmp/lane-mail/overseer/to-lane.jsonl");
+    std::fs::create_dir_all(owner_box.parent().unwrap()).unwrap();
+    let write_note = || {
+        std::fs::write(
+            &owner_box,
+            format!(
+                "{}\n",
+                json!({
+                    "id": "owner-during-read", "from": "owner", "kind": "directive",
+                    "at": "2026-01-29T15:20:00Z", "text": "Continue while the provider is busy."
+                })
+            ),
+        )
+        .unwrap();
+    };
     lane["mail_root"] = Value::Null;
     lane["repo"] = json!("o/r");
     let launch = &lane["launch"];
@@ -3228,8 +3279,36 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         );
     };
     run_driven(runner, &clock, &fleet.paths, &identity, || {
-        clock.await_sleepers(2);
+        await_ready(&ready);
+        write_note();
+        clock.release(secs(1));
+        let deadline = Instant::now() + secs(4);
+        let owner_committed = loop {
+            let announced = std::fs::read_to_string(&fleet.paths.log)
+                .unwrap_or_default()
+                .contains("EVENT owner-note owner-during-read");
+            let row = Baseline::load(&fleet.paths.baseline).unwrap();
+            if announced && row.get("lane-mail", "overseer") == Some("1 owner-during-read") {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            clock.release(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        std::fs::write(&release, "").unwrap();
+        assert!(owner_committed, "owner mail was held behind the provider read");
+        clock.await_sleepers(3);
         let first = calls(&log);
+        assert_eq!(count(&first, "accounts"), 1, "{first:?}");
+        let observed = Baseline::load(&fleet.paths.baseline).unwrap();
+        assert!(
+            observed
+                .get("ssh-session-rows-floor", "KEN-1")
+                .is_some_and(|row| row.starts_with("1|")),
+            "native observation did not take its launch floor from the hosted Stop row: {observed:?}"
+        );
         assert!(matches!(
             fleet.mark("KEN-1").unwrap().outcome,
             Some(WakeOutcome::Unconfirmed { .. })
@@ -3438,6 +3517,14 @@ fn a_hosted_wake_without_prompt_evidence_is_final_without_a_rows_read() {
         assert_eq!(
             calls(&log).iter().filter(|c| c.contains(" cat ")).count(),
             judge_reads
+        );
+        assert_eq!(
+            calls(&log)
+                .iter()
+                .filter(|call| call.ends_with(" capabilities"))
+                .count(),
+            1,
+            "{harness} files={files}"
         );
         assert_eq!(sent(&fleet).len(), 1);
         let asked = calls(&log);
