@@ -43,7 +43,7 @@ import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, m
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getRequestOwner, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordRequestOwner, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
-import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
+import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, refreshConnectorCredentials, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
 import { getClaudeDir } from "cc-session-io";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
@@ -1039,7 +1039,8 @@ function streamClaudeAgentSdkInLane(
 	const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
 	const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
-		scopeForChild(), () => connectorsEnabledFor(config ?? loadConfig(cwd)), inventorySource,
+		scopeForChild(), () => connectorsEnabledFor(config ??= loadConfig(cwd)), inventorySource,
+		() => refreshConnectorCredentials(cwd, { ...childEnv, ...inventorySource.env }, config?.provider?.pathToClaudeCodeExecutable),
 	);
 	const resolveConnectors = (inventory: ConnectorInventoryRead | undefined, enabled: boolean) =>
 		resolveConnectorQueryScope(scopeForChild(), enabled, inventorySource, inventory);
@@ -1447,7 +1448,7 @@ function startClaudeQuery({
 		: null;
 	// The lane stays claimed between children, but only an SDK child can go
 	// idle. Calendar inventory has its own deadline and shares request cancellation.
-	const consumeAttempt = async (child: typeof sdkQuery, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => {
+	const consumeAttempt = async (child: typeof sdkQuery, scope: ConnectorQueryScope, failureBox?: { failure?: ClaudeAttemptFailure }): Promise<ConsumeQueryResult> => {
 		const watchdog = watchdogForChild(child);
 		try {
 			if (watchdog) {
@@ -1455,7 +1456,7 @@ function startClaudeQuery({
 				watchdog.refresh();
 			}
 			return await Promise.race([
-				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox),
+				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox, scope.requiredServer),
 				consumptionStopped,
 			]);
 		} finally {
@@ -1525,7 +1526,7 @@ function startClaudeQuery({
 	// query CAN end in that window (abort, child process death throwing out of
 	// the generator). Live-ctx handlers there mutated the subagent's turn state
 	// and stream and skipped the parent's own teardown entirely.
-	consumeAttempt(sdkQuery, attemptFailure)
+	consumeAttempt(sdkQuery, connectorScope, attemptFailure)
 		.then(async ({ capturedSessionId, failure }) => {
 			debug(`provider: consumeQuery completed, stopReason=${abortCtx.turnOutput?.stopReason}, failure=${failure?.kind ?? "none"}, aborted=${wasAborted}`);
 			if (abortCtx.restartRequest) {
@@ -1626,7 +1627,7 @@ function startClaudeQuery({
 						abortCtx.activeQuery = contQuery;
 						debug(`provider: continuation query, model=${queryModel.id}, resume=${resumeId.slice(0, 8)}, account=${account?.label ?? "legacy"}, prompt ${describePrompt(steer.text, steer.blocks)}`);
 
-						const continuation = await consumeAttempt(contQuery);
+						const continuation = await consumeAttempt(contQuery, scope);
 						// Superseded: the restart killed this attempt, so its end is not
 						// an outcome to record. The replacement carries this steer and
 						// the remaining ones as its live prompt.
@@ -1702,6 +1703,11 @@ function startClaudeQuery({
 			}
 			if (suppressDuplicateError || retryRequested) {
 				debug("provider: suppressing duplicate query error after terminal handling");
+				return;
+			}
+			if (error instanceof RequiredConnectorUnavailable) {
+				markRebuildForThisQuery();
+				surfaceFailure(error, false, error.code);
 				return;
 			}
 			// Prefer the failure metadata consumeQuery held before the throw: a

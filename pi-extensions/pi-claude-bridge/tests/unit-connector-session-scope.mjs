@@ -38,6 +38,24 @@ const gmail = { name: "Gmail", installState: "connected", installedServerId: "fi
 const calendarServer = "claude.ai Google Calendar";
 const gmailServer = "claude.ai Gmail";
 
+function answerWithConnectorStatus(text, sessionId, status) {
+	const query = answerSdkQuery(text, sessionId);
+	return {
+		...query,
+		async *[Symbol.asyncIterator]() {
+			for await (const message of query) {
+				yield message.type === "system" ? {
+					...message,
+					mcp_servers: [
+						{ name: gmailServer, status: "connected" },
+						...(status ? [{ name: calendarServer, status }] : []),
+					],
+				} : message;
+			}
+		},
+	};
+}
+
 function fixture(t, inventory, live = () => inventory ? Response.json({ results: inventory }) : new Response(null, { status: 503 })) {
 	const root = mkdtempSync(join(tmpdir(), "bridge-connector-scope-"));
 	const env = {
@@ -92,7 +110,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 	const queries = [];
 	__testSetSdkQueryFactory(({ options }) => {
 		queries.push(options);
-		return answerSdkQuery("fixture reply", options.resume ?? randomUUID());
+		return answerWithConnectorStatus("fixture reply", options.resume ?? randomUUID(), options.mcpServers?.[calendarServer] ? "connected" : undefined);
 	});
 	const start = (id, messages = [user("fixture prompt")], options = {}) => {
 		sessions.add(id);
@@ -112,10 +130,10 @@ async function terminal(stream) {
 	return last;
 }
 
-function assertRequiredRefusal(result) {
+function assertRequiredRefusal(result, reason = "required_connector_unavailable") {
 	assert.deepEqual(
 		{ type: result?.type, reason: result?.error?.rawStopReason },
-		{ type: "error", reason: "required_connector_unavailable" },
+		{ type: "error", reason },
 	);
 }
 
@@ -192,6 +210,80 @@ test("required Calendar fails before the SDK when its declaration is unavailable
 			const result = await turn(id);
 			assertRequiredRefusal(result);
 			assert.deepEqual(queries, []);
+		});
+	}
+});
+
+test("required Calendar renews a rejected Claude token before resolving the inventory", { timeout: 5000 }, async (t) => {
+	for (const { name, renew, status, expected, auth } of [
+		{ name: "renewal joins a background inventory read", renew: true, status: 200, expected: "done" },
+		{ name: "the credential owner cannot renew the token", renew: false, status: 401, expected: "error", auth: true },
+		{ name: "the renewed login has no Calendar", renew: true, status: 200, expected: "error" },
+		{ name: "the renewed token is also rejected", renew: true, status: 401, expected: "error", auth: true },
+	]) {
+		await t.test(name, async (t) => {
+			const entered = Promise.withResolvers();
+			const rejected = Promise.withResolvers();
+			const { root, turn, fetch, setEnv } = fixture(t, [calendar], (_url, { headers }) => {
+				if (headers.Authorization === "Bearer offline-fixture") {
+					entered.resolve();
+					return rejected.promise;
+				}
+				assert.equal(headers.Authorization, "Bearer renewed-fixture");
+				return status === 401 ? new Response(null, { status }) : Response.json({ results: expected === "done" ? [calendar] : [gmail] });
+			});
+			const requests = [];
+			__testSetSdkQueryFactory(({ prompt, options }) => {
+				requests.push({ prompt, options });
+				if (prompt === "/usage") {
+					return {
+						...answerSdkQuery("usage", randomUUID()),
+						async *[Symbol.asyncIterator]() {
+							yield { type: "result", subtype: "success" };
+							if (renew) writeFileSync(join(options.env.CLAUDE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+						},
+					};
+				}
+				return answerWithConnectorStatus("fixture calendar read", randomUUID(), "connected");
+			});
+			t.after(() => rejected.resolve(new Response(null, { status: 401 })));
+			primeConnectorServers(root);
+			await entered.promise;
+			const id = "expired-calendar";
+			setSessionConnectorScope(id, "required-google-calendar");
+			const result = turn(id);
+			const other = join(root, "different-profile");
+			mkdirSync(other);
+			setEnv({ CLAUDE_CONFIG_DIR: other });
+			rejected.resolve(new Response(null, { status: 401 }));
+			const outcome = await result;
+			if (expected === "done") assert.equal(outcome?.type, "done");
+			else assertRequiredRefusal(outcome, auth ? "required_connector_authentication_failed" : undefined);
+			assert.deepEqual(requests.map(({ prompt }) => prompt), expected === "done" ? ["/usage", "fixture prompt"] : ["/usage"]);
+			assert.equal(requests[0].options.env.CLAUDE_CONFIG_DIR, root);
+			assert.equal(requests[0].options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
+			assert.equal(requests[0].options.persistSession, false);
+			assert.equal(fetch.mock.callCount(), renew ? 2 : 1);
+			if (expected === "done") assert.ok(requests[1].options.mcpServers[calendarServer]);
+		});
+	}
+});
+
+test("required Calendar fails when the SDK cannot attach the declared server", async (t) => {
+	for (const status of ["needs-auth", "failed", undefined]) {
+		await t.test(status ?? "missing status", async (t) => {
+			const { turn } = fixture(t, [calendar]);
+			const declarations = [];
+			__testSetSdkQueryFactory(({ options }) => {
+				declarations.push(options.mcpServers[calendarServer]);
+				return answerWithConnectorStatus("[]", randomUUID(), status);
+			});
+			const id = "unattached-calendar";
+			setSessionConnectorScope(id, "required-google-calendar");
+			assertRequiredRefusal(await turn(id));
+			assert.equal(declarations[0]?.id, calendar.installedServerId);
+			setSessionConnectorScope(id, "account-default");
+			assert.equal((await turn(id))?.type, "done");
 		});
 	}
 });

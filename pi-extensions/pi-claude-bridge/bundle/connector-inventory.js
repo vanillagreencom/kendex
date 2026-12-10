@@ -92,7 +92,8 @@ ${reason}`, credentials.accessToken) });
     return fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
   }
   if (!response.ok) {
-    return fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+    const failure = fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+    return { ...failure, httpStatus: response.status };
   }
   let parsed;
   try {

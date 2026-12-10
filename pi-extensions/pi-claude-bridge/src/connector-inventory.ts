@@ -64,7 +64,7 @@ export type ConnectorEntry = {
 // without depending on strictNullChecks-era narrowing.
 export type ConnectorInventory =
 	| { ok: true; complete: true; connectors: ConnectorEntry[]; reason?: undefined }
-	| { ok: false; complete: false; connectors?: undefined; reason: string };
+	| { ok: false; complete: false; connectors?: undefined; reason: string; httpStatus?: number };
 
 // SCOPING IS BY TOKEN, NOT BY ORG. Verified live: the org UUID in the path is
 // ignored — an all-zero UUID and the literal string "not-a-uuid" both returned
@@ -244,7 +244,7 @@ export async function listAccountConnectors(deps: ListConnectorsDeps): Promise<C
 	// fetch/proxy layer is free to put the request headers — and therefore the
 	// bearer token — into the message it throws, and that message would otherwise
 	// land in a reason string that callers log.
-	const fail = (key: string, value: string | number, reason: string): ConnectorInventory =>
+	const fail = (key: string, value: string | number, reason: string): Extract<ConnectorInventory, { ok: false }> =>
 		({ ok: false, complete: false, reason: redactSecret(`${key}=${JSON.stringify(value)}\n${reason}`, credentials.accessToken) });
 
 	let response: Response;
@@ -271,7 +271,8 @@ export async function listAccountConnectors(deps: ListConnectorsDeps): Promise<C
 	}
 
 	if (!response.ok) {
-		return fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+		const failure = fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+		return { ...failure, httpStatus: response.status };
 	}
 
 	let parsed: Json;

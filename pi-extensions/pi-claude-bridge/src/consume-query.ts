@@ -17,6 +17,7 @@ import {
 import { ensureTurnStarted, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, updateTurnOutputModel } from "./assistant-stream.js";
 import { getExtensionApi, safeNotify } from "./bridge-state.js";
 import { type Config } from "./config.js";
+import { RequiredConnectorUnavailable } from "./connector-runtime.js";
 import { debug } from "./debug.js";
 import { modelDisplayName } from "./models.js";
 import { type QueryContext } from "./query-state.js";
@@ -97,8 +98,10 @@ export async function consumeQuery(
 	// the mirror the catch re-classifies from the thrown error, misses
 	// rateLimitInfo, and double-counts the router cooldown.
 	attemptFailureBox?: { failure?: ClaudeAttemptFailure },
+	requiredServer?: string,
 ): Promise<ConsumeQueryResult> {
 	let capturedSessionId: string | undefined;
+	let requiredServerConnected = false;
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
 	let accountInfoProbe: Promise<AccountInfo> | undefined;
@@ -166,6 +169,9 @@ export async function consumeQuery(
 				// managed attempt holds a terminal failure signal, that text is still
 				// error metadata, not assistant output.
 				if (account && failure) break;
+				if (message.subtype === "success" && requiredServer && !requiredServerConnected) {
+					throw new RequiredConnectorUnavailable("calendar");
+				}
 				if (!queryCtx.turnSawStreamEvent && message.subtype === "success") {
 					if (!streamLive) break;
 					const text = message.result || "";
@@ -210,6 +216,13 @@ export async function consumeQuery(
 				}
 				break;
 			case "system":
+				if (requiredServer && message.subtype === "init") {
+					// The SDK emits this after the first-turn connection wait for
+					// explicitly supplied servers. Require a connected Calendar
+					// before this turn can deliver a result.
+					requiredServerConnected = message.mcp_servers?.some(({ name, status }) => name === requiredServer && status === "connected") ?? false;
+					if (!requiredServerConnected) throw new RequiredConnectorUnavailable("calendar");
+				}
 				if (!streamLive) break;
 				if ((message as any).subtype === "init" && (message as any).session_id) {
 					capturedSessionId = (message as any).session_id;
