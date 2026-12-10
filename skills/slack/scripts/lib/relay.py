@@ -1510,9 +1510,15 @@ class RootRelay:
                 # when its own presentation owns the Slack thread.
                 recorded = reference.get("presentation") or {}
                 if envelope["owner_followup"] == "issue":
-                    if at >= horizon:
-                        question = self.presentation_question(reference) if recorded.get("route") else None
-                        yield events.with_body(envelope), "owner-followup", {"question": question}
+                    if at < horizon:
+                        continue
+                    question = None
+                    if recorded.get("route"):
+                        pending = ref not in state.carried and at_epoch(str(reference["at"])) >= horizon
+                        if ref not in state.by_envelope and ref not in closed and (pending or ref in state.unknown):
+                            continue
+                        question = self.presentation_question(reference)
+                    yield events.with_body(envelope), "owner-followup", {"question": question}
                 elif reference.get("kind") != "ask" or not recorded.get("presenter", "").startswith("jarvis-"):
                     if self.state.post_thread(str(ref)) is not None and at >= horizon:
                         yield events.with_body(envelope), "owner-followup", {}

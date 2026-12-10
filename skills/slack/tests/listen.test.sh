@@ -1283,6 +1283,21 @@ sk_poll "$ISSUE_ROOT"
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$REBOUND_URL\")) | .ts")|$(asks "$ISSUE_CH" "$DELEGATED_URL")" \
   "0|1|0|$REPLACEMENT_TS|0" "restart neither repeats an uncertain edit nor replies with a duplicate issue link"
 
+# An issue can arrive while its presentation is still eligible to retry.
+PENDING="jarvis-$(printf '%064d' 10)"
+declare_issue_presentation "$PENDING" 'Keep the queued plan?' || exit 1
+PENDING_URL=https://linear.app/fixture/issue/BRAD-10
+confirm_delegated_issue "$PENDING" 11 "$PENDING_URL" || exit 1
+sk_ctl /_test/fault '{"method":"chat.postMessage","error":"service_unavailable","times":1}' >/dev/null || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+assert_eq "${ERR1%%=*}|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "slack: slack-api-failed|0|1" "the transient presentation refusal leaves the issue link waiting"
+sk_poll "$ISSUE_ROOT"
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(asks "$ISSUE_CH" "$PENDING_URL")" \
+  "0|1|2|1" "the retried presentation receives its issue link in place"
+
 # The ask closed through the mailbox before the relay could present it.
 UNMAPPED="jarvis-$(printf '%064d' 5)"
 declare_issue_presentation "$UNMAPPED" 'Keep the unposted plan?' || exit 1
