@@ -1233,6 +1233,23 @@ pub(crate) fn recovery_recorded(
     find(None).or_else(|| find(lane.repo.as_deref()))
 }
 
+fn recovery_delivery_matches(
+    lane: &Lane,
+    recorded: Option<&(String, u64)>,
+    repo: &str,
+    pr: u64,
+) -> bool {
+    let matches_recorded =
+        recorded.is_none_or(|(own, number)| *number == pr && own.eq_ignore_ascii_case(repo));
+    let requires_lane_repo = recorded.is_none() || lane.tracker.as_deref() == Some("github");
+    matches_recorded
+        && (!requires_lane_repo
+            || lane
+                .repo
+                .as_deref()
+                .is_some_and(|own| own.eq_ignore_ascii_case(repo)))
+}
+
 /// Authenticate the selected PR through the project's GitHub reader. A
 /// recorded delivery binds its identity. A directive or handoff can supply
 /// an unrecorded delivery only when the lane owns that PR in its own repo.
@@ -1245,15 +1262,7 @@ pub(crate) fn recovered_merge_at(
     let state::BoxDelivery { repo, pr } = delivery;
     verify::validate_repo(repo)?;
     let original = recovery_recorded(lane, phase);
-    let in_lane_repo = lane
-        .repo
-        .as_deref()
-        .is_some_and(|own| own.eq_ignore_ascii_case(repo));
-    if original
-        .as_ref()
-        .is_some_and(|(own, n)| *n != *pr || !own.eq_ignore_ascii_case(repo))
-        || ((original.is_none() || lane.tracker.as_deref() == Some("github")) && !in_lane_repo)
-    {
+    if !recovery_delivery_matches(lane, original.as_ref(), repo, *pr) {
         return Ok(None);
     }
     let gh = project_reader(project)?;
@@ -1874,11 +1883,7 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
                 .zip(recovery.as_ref())
                 .is_some_and(|(at, window)| window.contains(&at));
             if recover_close_out
-                && bound_recovery
-                    .as_ref()
-                    .is_some_and(|(bound_repo, bound_pr)| {
-                        pr != *bound_pr || !bound_repo.eq_ignore_ascii_case(repo)
-                    })
+                && !recovery_delivery_matches(lane, bound_recovery.as_ref(), repo, pr)
             {
                 return None;
             }

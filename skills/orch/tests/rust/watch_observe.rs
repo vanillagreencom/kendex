@@ -8760,7 +8760,8 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
     assert_eq!(closes(&fleet, "issue-1"), 0);
 
-    // A merge at the current attempt's timestamp can still finish it.
+    // A merge at the current attempt's timestamp takes precedence over Recovery.
+    lane["phase_since"] = json!(MERGED_CLOSE_SESSION);
     lane["session_since"] = json!(MERGED_CLOSE_AT);
     fleet.set_lanes(vec![lane]);
     driver.baseline.apply(Change::Clear {
@@ -8772,6 +8773,12 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
         ["EVENT merged 7 issue-1 o/r"]
     );
     assert!(read_close_merges(&fleet, &mut driver, world.gh()).is_empty());
+    let earlier = clock::epoch_secs("2026-09-20T11:19:00Z").unwrap();
+    driver.baseline.apply(Change::Set {
+        kind: "merged".into(),
+        identity: "issue-1".into(),
+        value: format!("{} o/r#8@{earlier}", dated_close_merge("o/r#7")),
+    });
     let observed = driver.pass(&fleet.read());
     assert_eq!(observed.failed, None);
     let closed = fleet.read();
@@ -8779,15 +8786,20 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
     assert_eq!(closed.lanes[0].extra["cycle"]["pr"], 7);
     assert_eq!(closes(&fleet, "issue-1"), 1);
 
-    for (phase, status) in [
-        (Some(MERGED_CLOSE_SESSION), state::LaneStatus::Done),
-        (None, state::LaneStatus::Stopped),
+    for (competing_repo, bound, status) in [
+        (Some("o/r"), true, state::LaneStatus::Done),
+        (Some("o/other"), false, state::LaneStatus::Done),
+        (None, false, state::LaneStatus::Stopped),
     ] {
-        hosted_exit_after_an_earlier_merge(phase, status);
+        hosted_exit_after_an_earlier_merge(competing_repo, bound, status);
     }
 }
 
-fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::LaneStatus) {
+fn hosted_exit_after_an_earlier_merge(
+    competing_repo: Option<&str>,
+    bound: bool,
+    expected: state::LaneStatus,
+) {
     const COMPETING_MERGE: &str = "2026-09-20T11:25:00Z";
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
@@ -8801,9 +8813,11 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
     lane["launched_at"] = json!(MERGED_CLOSE_SESSION);
     lane["session_since"] = json!("2026-09-20T11:30:00Z");
     let mut answers = merged_close_answers();
-    if let Some(phase) = phase {
-        lane["phase_since"] = json!(phase);
+    if competing_repo.is_some() {
+        lane["phase_since"] = json!(MERGED_CLOSE_SESSION);
         lane["launch_attempt"] = json!(close_out_attempt(item));
+    }
+    if bound {
         // A queue park preserves this binding without a dependency PR.
         lane["pending_pr"] = json!({"pr": 7, "repo": "o/r", "head": "h2"});
         let mut competitor = answers["repos/o/r/pulls/7"]["body"].clone();
@@ -8827,23 +8841,28 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
     driver.scripts = world.scripts.clone();
     let mut events = read_close_merges(&fleet, &mut driver, world.gh());
     let delivery = dated_close_merge("o/r#7");
-    if phase.is_some() {
-        events.sort_unstable();
-        assert_eq!(
-            events,
-            ["EVENT merged 7 issue-1 o/r", "EVENT merged 8 issue-1 o/r"]
-        );
+    if let Some(repo) = competing_repo {
         let competing_epoch = clock::epoch_secs(COMPETING_MERGE).unwrap();
-        let indexed = driver.baseline.get("merged", item).unwrap();
-        let mut rows: Vec<_> = indexed.split_whitespace().collect();
-        rows.sort_unstable();
-        assert_eq!(
-            rows,
-            [
-                delivery.as_str(),
-                format!("o/r#8@{competing_epoch}").as_str()
-            ]
-        );
+        let competing = format!("{repo}#8@{competing_epoch}");
+        if bound {
+            events.sort_unstable();
+            assert_eq!(
+                events,
+                ["EVENT merged 7 issue-1 o/r", "EVENT merged 8 issue-1 o/r"]
+            );
+            let indexed = driver.baseline.get("merged", item).unwrap();
+            let mut rows: Vec<_> = indexed.split_whitespace().collect();
+            rows.sort_unstable();
+            assert_eq!(rows, [delivery.as_str(), competing.as_str()]);
+        } else {
+            assert_eq!(events, ["EVENT merged 7 issue-1 o/r"]);
+            // A GitHub pass can leave merges from other watched repositories.
+            driver.baseline.apply(Change::Set {
+                kind: "merged".into(),
+                identity: item.into(),
+                value: format!("{delivery} {competing}"),
+            });
+        }
     } else {
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(driver.baseline.get("merged", item), None);
@@ -8858,7 +8877,7 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
     let exited = driver.pass(&fleet.read());
     assert_eq!(exited.failed, None, "{:?}", lines(&exited));
     assert!(event_lines(&exited).contains(&"EVENT lane-exited gh-1".to_owned()));
-    if phase.is_some() {
+    if competing_repo.is_some() {
         assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Running);
         assert_eq!(closes(&fleet, item), 0);
         let state_dir = host.clone_of(item).join("tmp");
@@ -8869,9 +8888,9 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
         assert_eq!(recovered.failed, None, "{:?}", lines(&recovered));
     }
     let closed = fleet.read();
-    assert_eq!(closed.lanes[0].status, expected);
+    assert_eq!(closed.lanes[0].status, expected, "{competing_repo:?}");
     assert_eq!(closes(&fleet, item), 1);
-    if phase.is_some() {
+    if competing_repo.is_some() {
         assert_eq!(closed.lanes[0].extra["cycle"]["pr"], 7);
     } else {
         assert!(host.clone_of(item).is_dir());
