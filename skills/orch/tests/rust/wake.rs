@@ -4812,15 +4812,13 @@ struct HerdrQuota {
     alerts: std::cell::RefCell<Vec<String>>,
 }
 
+const QUOTA_BANNER: &str = "You've hit your session limit · resets 6pm (UTC)";
+
 impl HerdrQuota {
     /// The fixture for the row `name`, or `None` where this process does
     /// not run it: no `hc` on the path, or the parent of its isolated run.
     fn start(name: &str, working: bool) -> Option<HerdrQuota> {
-        Self::with_banner(
-            name,
-            working,
-            "You've hit your session limit · resets 6pm (UTC)",
-        )
+        Self::with_banner(name, working, QUOTA_BANNER)
     }
 
     fn with_banner(name: &str, working: bool, banner: &str) -> Option<HerdrQuota> {
@@ -4886,10 +4884,30 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         write_executable(
             &program,
             format!(
-                "#!/bin/bash\nmkdir -p {parent}\nprintf '%s\\n' {header} > {transcript}\nstty -echo\nprintf '%s\\n' {banner} '❯\u{a0}' '  ? for shortcuts'\nwhile IFS= read -r line; do printf '%s\\n' \"$line\" >> {input}; {after_input}; done\n",
+                r#"#!/bin/bash
+mkdir -p {parent}
+printf '%s\n' {header} > {transcript}
+stty -echo
+printf '%s\n' {banner} '❯ ' '  ? for shortcuts'
+while IFS= read -r line; do
+    case "$line" in
+        'fixture login completed')
+            printf '\033[2J\033[H%s\n%s\n' '❯ work after login' '✻ Working… (esc to interrupt)'
+            ;;
+        'fixture turn hit quota')
+            printf '\033[2J\033[H%s\n%s\n%s\n' {quota_banner} '❯ ' '  ? for shortcuts'
+            ;;
+        *)
+            printf '%s\n' "$line" >> {input}
+            {after_input}
+            ;;
+    esac
+done
+"#,
                 parent = quote(transcript.parent().unwrap()),
                 header = shell_quote(&header.to_string()),
                 banner = shell_quote(banner),
+                quota_banner = shell_quote(QUOTA_BANNER),
                 transcript = quote(&transcript),
                 input = quote(&input),
             ),
@@ -5092,6 +5110,30 @@ os.execv({runtime:?}, [{runtime:?}] + args)
         baseline
             .get(wake::RESUME_KIND, OVERSEER_TARGET)
             .map(str::to_owned)
+    }
+
+    fn set_screen(&self, command: &str, expected: &str) {
+        self.core
+            .json(&["send", "--force", "--json", &self.address, command]);
+        let deadline = Instant::now() + secs(8);
+        loop {
+            let out = self
+                .core
+                .command("hc")
+                .args(["read", &self.address])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", stderr(&out));
+            let screen = String::from_utf8_lossy(&out.stdout);
+            if screen.contains(expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {expected:?} in {screen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The room the record binds now on `account`.
@@ -5721,7 +5763,75 @@ fn herdr_reset_settles_a_requested_transfer_before_resuming() {
     assert!(pass.changes.iter().any(|change| matches!(change, Change::Set { kind, identity, value } if kind == "overseer-walled" && identity == &key && value == "reported")), "{pass:?}");
     assert!(quota.resume_row(&baseline).is_some());
     assert_eq!(baseline.get("overseer-walled", &key), None);
+    assert_eq!(baseline.get("overseer-transfer", &key), None);
     assert_eq!(quota.walks.get(), 0);
+    assert!(
+        quota.alerts.borrow().is_empty(),
+        "{:?}",
+        quota.alerts.borrow()
+    );
+}
+
+#[test]
+fn herdr_usage_reset_succeeds_after_sign_in_recovers_on_the_same_binding() {
+    use agent_runtime::observe::WallKind;
+    use orch_runtime::watch::overseer::Verdict;
+
+    let Some(quota) = HerdrQuota::with_banner(
+        "herdr_usage_reset_succeeds_after_sign_in_recovers_on_the_same_binding",
+        false,
+        "■ Login expired. Please run /login",
+    ) else {
+        return;
+    };
+    let controller = quota.adopt(&quota.first);
+    let mut baseline = Baseline::default();
+    let now = quota.wall_to_pending(&mut baseline, 100);
+    assert!(matches!(
+        quota.verdict(),
+        Verdict::Walled {
+            kind: WallKind::Auth,
+            ..
+        }
+    ));
+    let key = quota.key();
+    let first_wall = baseline.get("overseer-walled-at", &key).unwrap().to_owned();
+
+    quota.set_screen("fixture login completed", "esc to interrupt");
+    quota.pass(&mut baseline, Account::Room, now);
+    assert_eq!(quota.verdict(), Verdict::Live);
+    assert_eq!(baseline.get("overseer-walled", &key), Some("pending"));
+    assert_eq!(quota.resume_row(&baseline), None);
+
+    quota.set_screen("fixture turn hit quota", QUOTA_BANNER);
+    let first_usage_pass = now + 1;
+    let passes = u64::from(quota.fleet.settings.watch.get().unwrap().dead_passes);
+    let now = first_usage_pass + passes + 1;
+    for at in first_usage_pass..now {
+        quota.pass(&mut baseline, Account::Spent, at);
+    }
+    assert!(matches!(
+        quota.verdict(),
+        Verdict::Walled {
+            kind: WallKind::Usage,
+            ..
+        }
+    ));
+    let second_wall = baseline.get("overseer-walled-at", &key).unwrap().to_owned();
+    assert_eq!(quota.fleet.read_fleet()["controller"], controller);
+    assert_eq!(quota.resume_row(&baseline), None);
+
+    quota.pass(&mut baseline, Account::Room, now);
+    assert!(
+        quota.resume_row(&baseline).is_some(),
+        "the usage reset must request a resume"
+    );
+    assert_ne!(second_wall, first_wall);
+    assert_eq!(quota.walks.get(), 2);
+    assert_eq!(baseline.get("overseer-walled", &key), None);
+    let mut body = quota.fleet.body();
+    run_once(&mut body, &baseline, &FakeClock::new()).unwrap();
+    assert_eq!(quota.inputs().len(), 1);
 }
 
 #[test]
@@ -5743,5 +5853,11 @@ fn an_accountless_herdr_auth_wall_tells_the_owner_to_record_the_account() {
     quota.wall_to_pending(&mut baseline, 100);
     assert_eq!(quota.walks.get(), 0);
     let alerts = quota.alerts.borrow();
-    assert!(alerts.iter().any(|text| text.contains("account-unrecorded") && text.contains("Record the account with agent-runtime controller adopt --account before the watch can move the overseer.")), "{alerts:?}");
+    assert_eq!(
+        alerts.as_slice(),
+        [format!(
+            "overseer-walled-pending: the overseer in terminal {} needs a recorded account before the watch can move it. Add --account when you run agent-runtime controller adopt. See Pending walled case in the orch skill's references/overseer-session-events.md.\n",
+            quota.key()
+        )]
+    );
 }

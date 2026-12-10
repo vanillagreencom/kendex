@@ -153,9 +153,8 @@ enum Verb {
         /// The native transcript lookup captured with a wake receipt.
         #[arg(long, requires = "controller_binding")]
         controller_lookup: Option<String>,
-        /// The account whose reading with room the caller's resume row
-        /// binds: a usage banner is judged past, and the delivery refuses
-        /// once the record names another account.
+        /// Account that regained capacity after its usage limit reset.
+        /// Delivery can pass the old banner while the controller still uses this account.
         #[arg(long, requires = "controller_record")]
         controller_room_account: Option<String>,
         /// The text to type or match, from a file.

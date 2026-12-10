@@ -44,9 +44,9 @@
 //! session and account that reading read room on ([`Room`]); only a target
 //! that still holds all three carries that account, so a row bound to
 //! another is typed nothing, and every delivery to that target, mail and
-//! follow included, is typed past the banner under it. A standing resume
-//! mark is confirmed from the session file before its screen is read, so
-//! a retained banner or the resumed turn's work never hides the turn.
+//! follow included, is typed past the banner under it. Herdr controller
+//! digest confirmation reads the session file without capturing the screen.
+//! Tmux confirmation still captures the screen before reading the file.
 //!
 //! Hosted: a running lane whose host's line reads `launch=ssh`,
 //! `pane=local`, `status=verb` runs its harness on that host under the ssh
@@ -2018,10 +2018,9 @@ impl Wake {
             }
             None | Some(WakeOutcome::Unconfirmed { .. }) => {}
         }
-        // The paste may have gone in: the file alone says whether the turn
-        // arrived, and nothing is typed again for this mark. The screen is
-        // read only past a confirmation that matched nothing: a retained
-        // banner or the resumed turn's own work never hides the turn.
+        // A matching turn settles the mark before the separate idle check.
+        // Tmux confirmation needs a screen capture. Herdr controller digest
+        // confirmation needs only the live binding and its transcript.
         let confirmation = if matches!(target.route, Route::Pane) {
             if let Some(cause) = target.unreached() {
                 unreached(produced, &name, cause);

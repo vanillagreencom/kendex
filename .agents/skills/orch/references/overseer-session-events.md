@@ -39,11 +39,12 @@ A walled case is pending when its walk chooses no successor, or leaves a provide
 - The watch walks again on each pass. Once the walk chooses an account with room, the watch requests the transfer.
 - When the account judgement reads the overseer's own account with room, whatever mark it answers, and the pane, read with that room, stands idle, the watch asks the wake to resume the overseer there, once for the wall. The wake types the resume past the usage banner, as it does for a lane at a passed wall.
 
-The resume ends the case on the pass that asks it. The wake confirms the resume from the overseer's own transcript before it reads the screen, whatever banner stays on screen. A later wall on the same account is a new episode.
+The resume ends the case on the pass that asks it. The wake checks the transcript for the resume before it makes a separate idle check. Tmux confirmation still requires a screen capture. A later wall on the same account is a new episode.
 
-A Herdr controller needs a recorded account before the watch can walk it. If the watch reports `account-unrecorded`, record the account with `agent-runtime controller adopt --account` as described under Controller start and adoption in [the oversee workflow](../workflows/oversee.md).
+A Herdr controller needs a recorded account before the watch can walk it. If the pending notice asks for the account, record it with `agent-runtime controller adopt --account` as described under Controller start and adoption in [the oversee workflow](../workflows/oversee.md).
 
 - The watch binds a wall to the adopted controller, its generation, the native transcript lookup and the recorded account. A reset resume requires the full binding and a reading of room on that account.
+- A newly observed wall of a different kind starts its own episode. The watch settles any transfer requested for the earlier wall before it records the new one.
 - A usage wall already announced can ask for a resume before its first walk when the account reads room and the composer stands idle. Any transfer already requested settles first.
 - The wake types and confirms the resume only under its original binding. Re-adoption that changes the binding clears the old request. A delivery after the account changed refuses `hc-room-account-moved`.
 - Digest-only confirmation reads the original transcript after proving the live binding. It can confirm an exact turn when screen capture fails.
@@ -75,7 +76,7 @@ The line announces a recovery; the duty's next run submits its request. An admit
 
 Replace the overseer by hand ([oversee.md § Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption)):
 
-- after `retry=exhausted`, which the `overseer-no-successor` notice reports;
+- when the `overseer-no-successor` notice reports an exhausted transfer. A live Herdr controller can end its wall with the failed transfer recorded and no replacement notice.
 - wherever the watch requests no recovery: under `AGENT_RUNTIME_CONTROLLER_SUCCESSION=off`, or for a dead record that supplies no successor.
 
 While a pass reads the controller exited or walled, or a controller intent stands open, the native-observation duty judges no lane. The other duties keep their schedule, so the watch still reads lane mail and owner asks.
