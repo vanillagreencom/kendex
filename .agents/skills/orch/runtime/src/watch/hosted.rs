@@ -1977,7 +1977,7 @@ pub enum Closed {
 /// two passes keeps its sandbox; a stopped record's owed park is that park
 /// again, its wait alone, as an operator asks it: the verb takes the judged
 /// head from the record; a finished lane's delivery is the merge the GitHub
-/// duty read for this launch.
+/// duty read for this session.
 fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
     let mut request = serde_json::json!({"op": "close-lane", "item": lane.item});
     if reason == "held-terminal" {
@@ -1995,7 +1995,8 @@ fn close_request(pass: &Pass, lane: &Lane, reason: &str) -> Value {
         request["mode"] = serde_json::json!({ "park": wait });
     }
     if reason == "finished"
-        && let FinishedMerge::Eligible { repo, pr } = finished_merge(pass.baseline, lane)
+        && let FinishedMerge::Eligible { repo, pr } =
+            finished_merge(pass.baseline, lane, &pass.fleet.fleet_log)
     {
         request["delivery"] = serde_json::json!({"pr": {"pr": pr, "repo": repo}});
         request["require_merge"] = Value::Bool(true);
@@ -3997,6 +3998,7 @@ fn named_work_left(
 /// reads no exit and keeps the slot. Failed and deferred closes and
 /// unreadable prerequisites, including an undated merge for a dated
 /// attempt, keep `close-pending` while the notification remains reported.
+/// A merge from an earlier session of the same phase requires Recovery.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after
@@ -4026,7 +4028,7 @@ pub fn close_finished(
     };
     let held = held_full_close(pass, lane);
     let merge = if held.is_none() {
-        finished_merge(pass.baseline, lane)
+        finished_merge(pass.baseline, lane, &pass.fleet.fleet_log)
     } else {
         FinishedMerge::None
     };
@@ -4089,7 +4091,10 @@ pub fn close_finished(
             }
         }
         "finished"
-    } else if row == "lane-exited" && hosts.of(lane).ok()?.status == Status::Verb {
+    } else if matches!(merge, FinishedMerge::None)
+        && row == "lane-exited"
+        && hosts.of(lane).ok()?.status == Status::Verb
+    {
         KEEP_REASON
     } else {
         if pass.baseline.get(CLOSE_PENDING_ROW, &name).is_some() {
@@ -4121,7 +4126,7 @@ pub fn close_finished(
 pub fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
     if held_full_close(pass, lane).is_none()
         && !matches!(
-            finished_merge(pass.baseline, lane),
+            finished_merge(pass.baseline, lane, &pass.fleet.fleet_log),
             FinishedMerge::Eligible { .. }
         )
     {

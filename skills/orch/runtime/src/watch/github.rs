@@ -43,9 +43,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::ops::cycle::{PhaseWindow, phase_window};
 use crate::ops::store::{self, LanePendingPr, Write as StoreWrite};
 use crate::settings::Settings;
-use crate::state::{self, Lane, LaneStatus};
+use crate::state::{self, FleetState, Lane, LaneStatus};
 use crate::verify::wire::{
     Issue, IssueText, Job, Nullable, Optional, Pull, RunStatus, RunsPage, WorkflowRun,
     WorkflowsPage,
@@ -178,6 +179,7 @@ pub struct Inputs<'a> {
     pub repos: &'a [String],
     pub settings: &'a Settings,
     pub lanes: &'a [Lane],
+    pub fleet_log: &'a [Value],
     /// The tracker's terminal state of each lane item it answered for on
     /// its last pass, which the parked-merged hand consults.
     pub terminal: &'a BTreeMap<String, TerminalState>,
@@ -1496,19 +1498,18 @@ pub fn register(
     Ok(())
 }
 
-/// The lanes and alert verdicts from one fleet snapshot.
+/// Read the GitHub inventories and alert verdicts from one fleet snapshot.
 #[allow(
     clippy::disallowed_methods,
     reason = "one fleet snapshot supplies the GitHub inventories and alert verdicts. A lane's pending pull request is written through the guarded store transition"
 )]
-fn load_fleet(path: &Path) -> Result<(Vec<Lane>, Vec<Value>)> {
+fn load_fleet(path: &Path) -> Result<FleetState> {
     let snapshot = state::load(path)?.ok_or_else(|| {
         Error::Runtime(agent_runtime::Error::RecordMissing {
             path: path.to_path_buf(),
         })
     })?;
-    let fleet = snapshot.into_fleet_matching(path, |_| false)?;
-    Ok((fleet.lanes, fleet.alert_verdicts))
+    snapshot.into_fleet_matching(path, |_| false)
 }
 
 /// The pass: the reads, under a sign-in this pass may renew once. A sign-in
@@ -1599,7 +1600,7 @@ fn sign_in_text(words: &str) -> String {
 }
 
 fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
-    let (lanes, verdicts) = load_fleet(&ctx.fleet)?;
+    let fleet = load_fleet(&ctx.fleet)?;
     let (terminal, verifying) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let verifying = latest
@@ -1613,7 +1614,8 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     let inputs = Inputs {
         repos: &ctx.repos,
         settings: &ctx.settings,
-        lanes: &lanes,
+        lanes: &fleet.lanes,
+        fleet_log: &fleet.fleet_log,
         terminal: &terminal,
         verifying: &verifying,
         since: ctx.since,
@@ -1634,7 +1636,7 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     )?;
     read.inventory.pr_watch = context;
     if !resume_prs.is_empty() {
-        for entry in merge_items(&lanes) {
+        for entry in merge_items(&fleet.lanes) {
             if entry
                 .parked_key
                 .is_some_and(|key| resume_prs.contains(&key))
@@ -1657,8 +1659,8 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     read.inventory.bot_fix = security::pass(
         &gh,
         &ctx.settings,
-        &repositories(&ctx.repos, &lanes, &ctx.settings),
-        &verdicts,
+        &repositories(&ctx.repos, &fleet.lanes, &ctx.settings),
+        &fleet.alert_verdicts,
         tick.baseline,
         &mut read.produced,
     )?;
@@ -1788,23 +1790,29 @@ pub(crate) fn recent_close_out_merge(
 
 pub(super) enum FinishedMerge<'a> {
     Eligible { repo: &'a str, pr: u64 },
+    EarlierSession,
     Undated,
     None,
 }
 
-/// A retained relaunch advances the session time and keeps the phase start.
-/// A launch over a completed record starts a new phase. Legacy records
-/// without that boundary can only establish the current session's start.
-fn lane_merge_floor(lane: &Lane) -> Result<Option<u64>> {
+fn session_start(lane: &Lane) -> Option<&str> {
+    lane.session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+}
+
+/// A retained relaunch can keep a phase bounded by a previous full close.
+/// A prior landing alone needs attempt proof, so use the current session
+/// when the phase cannot establish a delivery by timestamp alone.
+fn lane_merge_floor(lane: &Lane, fleet_log: &[Value]) -> Result<Option<u64>> {
     let unread = || refused("merge-launch-unread", &[("item", &lane.item)]);
-    let stamp = match lane.extra.get(state::PHASE_SINCE) {
-        Some(phase) => Some(phase.as_str().ok_or_else(unread)?),
-        None => lane
-            .session_since
-            .as_deref()
-            .or(lane.launched_at.as_deref()),
-    };
-    stamp
+    let phase = phase_window(lane, fleet_log);
+    if lane.extra.contains_key(state::PHASE_SINCE)
+        || matches!(phase, Some(PhaseWindow::AfterClose(_)))
+    {
+        return phase.map(PhaseWindow::since).map(Some).ok_or_else(unread);
+    }
+    session_start(lane)
         .map(|stamp| clock::epoch_secs(stamp).ok_or_else(unread))
         .transpose()
 }
@@ -1813,7 +1821,11 @@ fn lane_merge_floor(lane: &Lane) -> Result<Option<u64>> {
 /// incomplete row can qualify once the GitHub duty refreshes it. The latest
 /// eligible hosted merge is the delivery even when GitHub returns it out
 /// of order.
-pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> FinishedMerge<'a> {
+pub(super) fn finished_merge<'a>(
+    baseline: &'a Baseline,
+    lane: &Lane,
+    fleet_log: &[Value],
+) -> FinishedMerge<'a> {
     let Some(row) = baseline.get(MERGED_ROW, &lane.item) else {
         return FinishedMerge::None;
     };
@@ -1824,9 +1836,10 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
         return FinishedMerge::Undated;
     }
     let hosted = super::hosted::host_of(lane) != "local";
-    let Ok(floor) = lane_merge_floor(lane) else {
+    let Ok(floor) = lane_merge_floor(lane, fleet_log) else {
         return FinishedMerge::None;
     };
+    let session = session_start(lane).and_then(clock::epoch_secs);
     let mut undated = false;
     let latest = merge_row(row)
         .filter_map(|(key, at)| {
@@ -1841,11 +1854,15 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
                     return None;
                 }
             }
-            Some((repo, pr, at))
+            let earlier_session = at.zip(session).is_some_and(|(at, start)| at < start);
+            Some((repo, pr, at, earlier_session))
         })
-        .max_by_key(|(_, _, at)| if hosted { *at } else { None });
+        .max_by_key(|(_, _, at, earlier_session)| {
+            (!earlier_session, if hosted { *at } else { None })
+        });
     match latest {
-        Some((repo, pr, _)) => FinishedMerge::Eligible { repo, pr },
+        Some((_, _, _, true)) => FinishedMerge::EarlierSession,
+        Some((repo, pr, _, false)) => FinishedMerge::Eligible { repo, pr },
         None if undated => FinishedMerge::Undated,
         None => FinishedMerge::None,
     }
@@ -2380,7 +2397,7 @@ fn merged(
                 });
             }
         }
-        let floor = match lane_merge_floor(entry.lane) {
+        let floor = match lane_merge_floor(entry.lane, inputs.fleet_log) {
             Ok(floor) => floor,
             Err(cause) => {
                 note_merge_failure(produced, &cause);
@@ -4053,7 +4070,7 @@ mod tests {
                 value: value.to_owned(),
             });
             assert!(matches!(
-                (finished_merge(&baseline, &lane), incomplete),
+                (finished_merge(&baseline, &lane, &[]), incomplete),
                 (FinishedMerge::Undated, true)
                     | (
                         FinishedMerge::Eligible {

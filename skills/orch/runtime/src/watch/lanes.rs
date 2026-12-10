@@ -2045,9 +2045,14 @@ fn observe_one(
             // merged lane whose work is live, whose merge is undated or
             // whose read fails is resumed and moved like an unmerged one.
             let owed = get(wake::RESUME_KIND).is_some() || get(PROVIDER_ROW).is_some();
-            let merge = super::github::finished_merge(pass.baseline, obs.lane);
+            let merge =
+                super::github::finished_merge(pass.baseline, obs.lane, &pass.fleet.fleet_log);
             let left = (continuation.is_some() || owed)
-                && matches!(merge, super::github::FinishedMerge::Eligible { .. })
+                && matches!(
+                    merge,
+                    super::github::FinishedMerge::Eligible { .. }
+                        | super::github::FinishedMerge::EarlierSession
+                )
                 && hosts.of(obs.lane).ok().is_some_and(|caps| {
                     matches!(hosted::work_left(obs.lane, pass, &caps), Some(Answer::Gone))
                 });
@@ -2066,7 +2071,11 @@ fn observe_one(
             }
             queue_restack(obs.lane, pass, &wakes, out);
             let continued = left && owed;
-            let has_merge = !matches!(merge, super::github::FinishedMerge::None);
+            let has_merge = matches!(
+                merge,
+                super::github::FinishedMerge::Eligible { .. }
+                    | super::github::FinishedMerge::Undated
+            );
             let already_reported = reported && !continued;
             // GitHub can first see the merge after this idle line. Mark
             // the close check separately from the report so only pending
@@ -2386,7 +2395,7 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
     if pass.route.relaunch != WallRelaunch::Auto
         || hosted::host_of(obs.lane) != "local"
         || !matches!(
-            super::github::finished_merge(pass.baseline, obs.lane),
+            super::github::finished_merge(pass.baseline, obs.lane, &pass.fleet.fleet_log),
             super::github::FinishedMerge::None
         )
     {
