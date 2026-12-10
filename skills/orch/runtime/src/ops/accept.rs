@@ -47,7 +47,8 @@ use super::{Applied, Report, Request, apply};
 use crate::error::Result;
 use crate::settings::Settings;
 use crate::state::{
-    self, Attachment, Kind, Lane, PendingAttachments, StageKind, StageOutcome, SummaryComment,
+    self, Attachment, Kind, Lane, LaneStatus, PendingAttachments, StageKind, StageOutcome,
+    SummaryComment,
 };
 use crate::verify::wire::{Issue as WireIssue, IssueComment, Nullable};
 use crate::verify::{Answer as GhAnswer, Gh};
@@ -266,6 +267,12 @@ impl HostedOwner {
         if host == "local" {
             return Err(missing("host"));
         }
+        if lane.status != LaneStatus::Running {
+            return Err(hosted_refused(
+                "hosted-no-change-launch-inactive",
+                &lane.item,
+            ));
+        }
         let launch_attempt = lane
             .launch_attempt()
             .filter(|attempt| !attempt.is_empty())
@@ -328,8 +335,15 @@ struct ApprovalRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ApprovalVerification {
     actor: String,
-    kind: String,
+    kind: CommentAuthorKind,
     digest: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CommentAuthorKind {
+    Bot,
+    User,
 }
 
 impl ApprovalRef {
@@ -354,6 +368,8 @@ impl HostedBinding {
 struct HostedConfirmation {
     proof: HostedNoChangeProof,
     end: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_id: Option<String>,
     summary: Option<SummaryPost>,
 }
 
@@ -476,7 +492,9 @@ impl HostedAcceptance<'_> {
         reason = "read the hosted item's own workflow state for an inspection"
     )]
     fn local(&self, worktree: &Path, action: NoChangeRound<'_>) -> Result<HostedApplied> {
-        if !artifact::hosted_checkout(worktree, self.item)? {
+        // The provider checks checkout ownership under its own lock before
+        // dispatching this operation with ORCH_STATE_DIR=<worktree>/tmp.
+        if self.path != state::item_path(&worktree.join("tmp"), self.item) {
             return Err(hosted_refused("hosted-no-change-owner-mismatch", self.item));
         }
         let id = Identity {
@@ -914,14 +932,17 @@ impl HostedAcceptance<'_> {
         if end < proof.start {
             return Err(hosted_refused("hosted-no-change-close-unconfirmed", round));
         }
-        let approval = self.approval()?;
-        binding.require_approval(&ApprovalRef::read(&approval)?)?;
+        let approval = ApprovalRef::read(&self.approval()?)?;
+        binding.require_approval(&approval)?;
         let confirmed = self.save_confirmation(&binding, &proof, end, None)?;
         let completion = confirmed.completion(&owner);
-        let summary = match confirmed.summary {
-            Some(summary) => summary,
+        let summary = match &confirmed.summary {
+            Some(summary) => {
+                self.require_summary(&approval.verification, &proof.summary, summary)?;
+                summary.clone()
+            }
             None => {
-                let posted = self.post_summary(&proof.summary);
+                let posted = self.post_summary(&binding, &approval.verification, &confirmed);
                 if matches!(
                     posted,
                     SummaryPost::Created { .. } | SummaryPost::Updated { .. }
@@ -996,6 +1017,7 @@ impl HostedAcceptance<'_> {
             let confirmation = binding.confirmed.get_or_insert_with(|| HostedConfirmation {
                 proof: proof.clone(),
                 end,
+                summary_id: None,
                 summary: None,
             });
             if confirmation.proof != *proof || confirmation.end != end {
@@ -1037,17 +1059,16 @@ impl HostedAcceptance<'_> {
             .ok_or_else(|| {
                 hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
             })?;
-        let summary_id = match &confirmed.summary {
-            Some(SummaryPost::Created { id, .. } | SummaryPost::Updated { id, .. }) => id,
-            _ => {
-                return Err(hosted_refused(
-                    "hosted-no-change-summary-unconfirmed",
-                    &self.r.round_id,
-                ));
-            }
-        };
         let approved = self.approval()?;
         self.inspect_delegation(&owner, &binding, &approved)?;
+        let summary = confirmed.summary.as_ref().ok_or_else(|| {
+            hosted_refused("hosted-no-change-summary-unconfirmed", &self.r.round_id)
+        })?;
+        let summarized = self.require_summary(
+            &ApprovalRef::read(&approved)?.verification,
+            &confirmed.proof.summary,
+            summary,
+        )?;
         let approved = self.approval()?;
         binding.require_approval(&ApprovalRef::read(&approved)?)?;
         if self.owner_and_binding()? != (owner.clone(), Some(binding.clone())) {
@@ -1057,7 +1078,7 @@ impl HostedAcceptance<'_> {
             ));
         }
         let tracker = self
-            .complete_tracker(&approved, evidence, summary_id)
+            .complete_tracker(&approved, evidence, &summarized)
             .map_err(|cause| hosted_refused("hosted-no-change-tracker-unconfirmed", cause))?;
         Ok(hosted_report(HostedNoChangeReport::Completed {
             completion: confirmed.completion(&owner),
@@ -1131,34 +1152,165 @@ impl HostedAcceptance<'_> {
         Ok(reply)
     }
 
+    fn summary_comments(&self) -> std::result::Result<Vec<ListedComment>, String> {
+        // The ordinary list lacks bot actor identity. Reuse the same
+        // paginated safe read that verifies approved Triage comments.
+        let operation = "hosted-summary-list";
+        let out = call(
+            &self.settings.reads.tracker_cli,
+            operation,
+            &["comments", "bulk-list", self.item, "--format=safe"],
+        )?;
+        let mut comments: BTreeMap<String, Vec<ListedComment>> =
+            serde_json::from_slice(&out).map_err(|error| format!("{operation}: {error}"))?;
+        comments
+            .remove(self.item)
+            .ok_or_else(|| format!("{operation}: no comment list for {}", self.item))
+    }
+
+    fn require_summary(
+        &self,
+        author: &ApprovalVerification,
+        comparison: &str,
+        summary: &SummaryPost,
+    ) -> Result<String> {
+        let unread = |cause| hosted_refused("hosted-no-change-summary-unconfirmed", cause);
+        let id = summary
+            .id()
+            .ok_or_else(|| unread(self.r.round_id.clone()))?;
+        let body = hosted_summary_body(comparison);
+        if self
+            .summary_comments()
+            .map_err(unread)?
+            .iter()
+            .any(|comment| comment.id == id && comment.is_hosted_summary(author, &body))
+        {
+            Ok(id.to_owned())
+        } else {
+            Err(unread(id.to_owned()))
+        }
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "reserve one UUID in the confirmed round before Linear creates the comment"
+    )]
+    fn reserve_summary_id(&self, expected: &HostedBinding) -> Result<String> {
+        let fresh = agent_runtime::session::fresh_session_id()?;
+        let binding = self.update_bound(expected, |binding| {
+            let confirmed = binding.confirmed.as_mut().ok_or_else(|| {
+                hosted_refused("hosted-no-change-confirmation-required", &self.r.round_id)
+            })?;
+            if confirmed.summary_id.is_none() {
+                confirmed.summary_id = Some(
+                    confirmed
+                        .summary
+                        .as_ref()
+                        .and_then(SummaryPost::id)
+                        .unwrap_or(&fresh)
+                        .to_owned(),
+                );
+            }
+            Ok(())
+        })?;
+        Ok(binding
+            .confirmed
+            .and_then(|saved| saved.summary_id)
+            .expect("reserved summary id"))
+    }
+
     #[allow(
         clippy::disallowed_methods,
         reason = "the controller writes the summary in its own temporary directory for posting"
     )]
-    fn post_summary(&self, summary: &str) -> SummaryPost {
+    fn post_summary(
+        &self,
+        binding: &HostedBinding,
+        author: &ApprovalVerification,
+        confirmed: &HostedConfirmation,
+    ) -> SummaryPost {
         let post = || {
+            let body = hosted_summary_body(&confirmed.proof.summary);
+            let matches = |comment: &ListedComment| comment.is_hosted_summary(author, &body);
+            let live = self.summary_comments()?;
+            if let Some(comment) = live
+                .iter()
+                .filter(|comment| {
+                    confirmed
+                        .summary_id
+                        .as_ref()
+                        .is_none_or(|id| *id == comment.id)
+                        && matches(comment)
+                })
+                .max_by(|a, b| a.created_at.cmp(&b.created_at))
+            {
+                return Ok(SummaryPost::Created {
+                    id: comment.id.clone(),
+                    at: comment.created_at.clone(),
+                });
+            }
+            let id = self
+                .reserve_summary_id(binding)
+                .map_err(|error| error.to_string())?;
+            if live.iter().any(|comment| comment.id == id) {
+                return Err(format!("hosted-summary-readback: {id}"));
+            }
             let dir = tempfile::TempDir::new_in(&self.settings.state_dir)
                 .map_err(|error| error.to_string())?;
             let file = dir.path().join("summary.md");
-            let body = if summary.lines().next() == Some(SUMMARY_HEADING) {
-                std::borrow::Cow::Borrowed(summary)
-            } else {
-                std::borrow::Cow::Owned(format!("{SUMMARY_HEADING}\n\n{summary}"))
-            };
             std::fs::write(&file, body.as_bytes()).map_err(|error| error.to_string())?;
-            post(
+            let file = file.display().to_string();
+            // Linear CommentCreateInput.id accepts a caller-supplied UUID v4.
+            // https://studio.apollographql.com/public/Linear-API/variant/current/schema/reference/inputs/CommentCreateInput
+            // A lost response or concurrent retry reads the same entity.
+            let posted = mutate(
                 &self.settings.reads.tracker_cli,
-                self.item,
-                None,
-                None,
-                &file,
-                self.r,
-                |_, _| Ok(()),
-            )
+                "hosted-summary-create",
+                &[
+                    "comments",
+                    "create",
+                    self.item,
+                    "--body-file",
+                    &file,
+                    "--no-attribution",
+                    "--id",
+                    &id,
+                ],
+            );
+            let live = self
+                .summary_comments()?
+                .into_iter()
+                .find(|comment| comment.id == id && matches(comment))
+                .ok_or_else(|| {
+                    posted
+                        .err()
+                        .unwrap_or_else(|| format!("hosted-summary-readback: {id}"))
+                })?;
+            Ok(SummaryPost::Created {
+                id: live.id,
+                at: live.created_at,
+            })
         };
         match post() {
-            Ok(posted) => posted.reply(self.env.iso()),
+            Ok(summary) => summary,
             Err(cause) => SummaryPost::Failed { cause },
+        }
+    }
+}
+
+fn hosted_summary_body(comparison: &str) -> std::borrow::Cow<'_, str> {
+    if comparison.lines().next() == Some(SUMMARY_HEADING) {
+        std::borrow::Cow::Borrowed(comparison)
+    } else {
+        std::borrow::Cow::Owned(format!("{SUMMARY_HEADING}\n\n{comparison}"))
+    }
+}
+
+impl SummaryPost {
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Created { id, .. } | Self::Updated { id, .. } => Some(id),
+            Self::Failed { .. } | Self::Unrecorded { .. } => None,
         }
     }
 }
@@ -1819,11 +1971,27 @@ struct ListedComment {
     body: String,
     #[serde(default)]
     created_at: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    bot_actor_id: Nullable<String>,
 }
 
 impl ListedComment {
     fn is_summary(&self) -> bool {
         !self.id.is_empty() && self.body.trim_start().starts_with(SUMMARY_HEADING)
+    }
+
+    fn is_hosted_summary(&self, author: &ApprovalVerification, body: &str) -> bool {
+        let same_author = match (&author.kind, &self.bot_actor_id) {
+            (CommentAuthorKind::Bot, Nullable::Present(id)) => *id == author.actor,
+            (CommentAuthorKind::User, Nullable::Null) => self.user_id == author.actor,
+            _ => false,
+        };
+        same_author
+            && !self.id.is_empty()
+            && !self.created_at.is_empty()
+            && self.body.trim_end() == body.trim_end()
     }
 }
 

@@ -25,7 +25,7 @@ Set `[TIER]` to `standard` unless the caller supplied it.
 
    - `none` → step 4.
    - For a stamped record on the [merge close-out route](start.md#0-resume-from-a-handoff), take that continuation directly.
-   - If a retained relaunch would resume an open implementation round for a hosted approved Linear mirror, take the hold in [dev-start.md § 2](dev-start.md#2-delegate) before following the saved step.
+   - If a retained relaunch would resume implementation delegation, receipt acceptance or no-change settlement for a hosted approved Linear mirror, take step 6's existing-state branch and tier write, then start at § 2 step 1. The full dev-start workflow mints and delegates the current launch's round and reads its new receipt.
    - Any other stamped record replaces the rest of this file. Take step 6's existing-state branch and its tier write, then continue from the first entry of the record's `remaining` list.
    - A workflow that runs this § 1, such as [small.md](small.md) § 1, names its own continuation.
 
@@ -131,7 +131,7 @@ At the standard tier, read the result of a completed small-tier round:
    3. Complete the item. A static SSH or confined local lane requests completion through [Controller tracker writes](#controller-tracker-writes), with the comparison, box numbers and evidence path. An unconfined local lane runs the command below.
 
       ```bash
-      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file [EVIDENCE_FILE]
+      .agents/skills/linear/scripts/linear.sh issues complete [ISSUE_ID] --done-when-met [N,...] --evidence-file "[WORKTREE_PATH]/tmp/no-change-evidence-[ISSUE_ID].md"
       ```
 
       An item with no Done-when boxes omits both evidence flags. A mirror take-over still passes its approved file so the current checklist remains the acceptance authority.

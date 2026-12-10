@@ -163,9 +163,9 @@ Run the steps below for every delegation: once for a single issue, once per grou
 
 For a single hosted approved Linear mirror whose implementation round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Wait for the fleet controller to confirm the binding before recording the delegation time. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
 
-If the controller reports `hosted-no-change-relaunch` for a round from a prior attempt, use this workflow's Base, Standing round and Mint the round steps on the current confirmed launch. Ask with the new token. If the current launch or its worktree is unconfirmed, report the refusal and wait for confirmation before minting its round.
+If the controller reports `hosted-no-change-relaunch` for a round from a prior attempt, restart § 2 at Preflight on the current confirmed launch. Follow through delegation and acceptance using the new round's receipt. If the current launch or its worktree is unconfirmed, report the refusal and wait for confirmation before proceeding.
 
-On a same-attempt replacement from [Stalled round](../references/skill-rules.md#stalled-round), a bind refusal with provider cause `no-change-moved` or `no-change-dirty` permits patch work with the recorded base. Tell the implementer the unbound round cannot end with no change.
+On a fresh round of a confirmed retained launch or a same-attempt replacement from [Stalled round](../references/skill-rules.md#stalled-round), continue with patch work if the controller reports `hosted-no-change-head-unpublished` or a provider refusal with cause `no-change-moved` or `no-change-dirty`. Use the recorded base and tell the implementer the unbound round cannot end with no change. Hold on other refusals.
 
 ### Single issue
 
@@ -374,7 +374,7 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). On `hosted-no-change-relaunch`, follow [Bind the implementation round](#bind-the-implementation-round) to mint a fresh round. The lane ends on a confirmed tracker outcome or another refusal.
+  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). On `hosted-no-change-relaunch`, follow [Bind the implementation round](#bind-the-implementation-round) to restart delegation. The lane ends on a confirmed tracker outcome or another refusal.
   - For an approved Triage item in a confined local lane, report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.

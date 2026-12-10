@@ -1780,8 +1780,11 @@ pub(super) fn triage_scope(worktree: &Path, issue: &str) -> Result<Option<PathBu
     }
 }
 
-/// The static provider's clone marker routes the worker to the controller.
-/// It is a local routing hint and confers no authority.
+/// The worker needs a local hint when writing its receipt. The documented
+/// provider interface (`no-change-round` in lane-host.md) checks ownership
+/// under the provider lock, using controller inventory and SSH access that
+/// the worker's receipt writer lacks. Read the clone marker for routing.
+/// The fleet approval remains the authority for settlement.
 pub(super) fn hosted_checkout(worktree: &Path, issue: &str) -> Result<bool> {
     let common = git(worktree, &["rev-parse", "--git-common-dir"])?;
     let marker = worktree.join(common).join("lane-host-item");
