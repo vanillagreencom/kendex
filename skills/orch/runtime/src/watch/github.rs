@@ -845,8 +845,7 @@ struct MergeItem<'a> {
     /// A record carrying a dependency: its own repository and any
     /// recorded pull request number.
     own: Option<(String, Option<u64>)>,
-    /// A relaunch starts a new attempt on the same branch. Earlier merges
-    /// on that branch cannot deliver it.
+    /// The current session's lower bound when binding a replacement pull.
     resumed_at: Option<u64>,
 }
 
@@ -1793,10 +1792,27 @@ pub(super) enum FinishedMerge<'a> {
     None,
 }
 
-/// A hosted lane can see a baseline written before this attempt, while its
-/// first launch time persists across attempts. An undated or incomplete
-/// row can qualify once the GitHub duty refreshes it. The latest eligible hosted
-/// merge is the delivery, even when the GitHub reads return it out of order.
+/// A retained relaunch advances the session time and keeps the phase start.
+/// A launch over a completed record starts a new phase. Legacy records
+/// without that boundary can only establish the current session's start.
+fn lane_merge_floor(lane: &Lane) -> Result<Option<u64>> {
+    let unread = || refused("merge-launch-unread", &[("item", &lane.item)]);
+    let stamp = match lane.extra.get(state::PHASE_SINCE) {
+        Some(phase) => Some(phase.as_str().ok_or_else(unread)?),
+        None => lane
+            .session_since
+            .as_deref()
+            .or(lane.launched_at.as_deref()),
+    };
+    stamp
+        .map(|stamp| clock::epoch_secs(stamp).ok_or_else(unread))
+        .transpose()
+}
+
+/// A lane can see a baseline written before its launch. An undated or
+/// incomplete row can qualify once the GitHub duty refreshes it. The latest
+/// eligible hosted merge is the delivery even when GitHub returns it out
+/// of order.
 pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> FinishedMerge<'a> {
     let Some(row) = baseline.get(MERGED_ROW, &lane.item) else {
         return FinishedMerge::None;
@@ -1808,18 +1824,8 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
         return FinishedMerge::Undated;
     }
     let hosted = super::hosted::host_of(lane) != "local";
-    let floor = if hosted
-        && let Some(stamp) = lane
-            .session_since
-            .as_deref()
-            .or(lane.launched_at.as_deref())
-    {
-        let Some(at) = clock::epoch_secs(stamp) else {
-            return FinishedMerge::None;
-        };
-        Some(at)
-    } else {
-        None
+    let Ok(floor) = lane_merge_floor(lane) else {
+        return FinishedMerge::None;
     };
     let mut undated = false;
     let latest = merge_row(row)
@@ -2374,6 +2380,14 @@ fn merged(
                 });
             }
         }
+        let floor = match lane_merge_floor(entry.lane) {
+            Ok(floor) => floor,
+            Err(cause) => {
+                note_merge_failure(produced, &cause);
+                inventory.merge_unread.insert(entry.item.clone());
+                continue;
+            }
+        };
         let reads = MergeReads::Indexed {
             closed,
             open,
@@ -2389,7 +2403,7 @@ fn merged(
             entry,
             repos,
             MergeQuery {
-                since: inputs.since,
+                since: inputs.since.max(floor),
                 ..MergeQuery::default()
             },
             reads,
@@ -2431,14 +2445,14 @@ fn merged(
             parked_merged(entry, parked_key, produced, inventory);
         }
         // A failed prefix cannot clear earlier proof from that repository.
-        for token in prior.split_whitespace() {
-            let key = token.split_once('@').map_or(token, |(key, _)| key);
+        for (key, at) in merge_row(prior) {
             if key
                 .rsplit_once('#')
                 .is_some_and(|(repo, _)| unread.contains(repo))
+                && floor.is_none_or(|floor| at.is_none_or(|at| at >= floor))
                 && !keys.iter().any(|known| known == key)
             {
-                dated.push(token.to_owned());
+                dated.push(at.map_or_else(|| key.to_owned(), |at| format!("{key}@{at}")));
             }
         }
         if !unread.is_empty() {
