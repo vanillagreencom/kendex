@@ -132,13 +132,29 @@ if [[ -n $open ]]; then
   exit 0
 fi
 
-body="> **Story:** npm has Pi $latest, and the pi-update audit last read Pi $marker. The audit checks every release in between against the kendex Pi extensions, fixes what breaks and records the verdict.
+# gh files the issue under whatever credential it holds, and an issue under a
+# maintainer's account is not AUTHOR's, so every later run would open another.
+# No GitHub setting ties gh to the workflow token, so the script holds it.
+# GitHub provides GITHUB_ACTIONS and the run URL components in every Actions run
+# (https://docs.github.com/en/actions/reference/workflows-and-actions/variables).
+[[ ${GITHUB_ACTIONS:-} == true ]] || refuse create outside-actions
+run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
-> **Why this matters:** A Pi release that breaks an extension reaches users before anyone checks it.
+body="> **Story:** A new version of the coding assistant is available. Check whether the release changes affect the add-ons. Fix any problems the check finds and record the result.
+
+> **Why this matters:** A compatibility check can catch problems before users encounter them in their work.
 
 ## Done when
 
 - [ ] The pi-update skill (\`.agents/skills/pi-update/SKILL.md\`) has audited npm's \`latest\` of \`$PACKAGE\`, and \`pi-extensions/pi-update.state.json\` records the run.
+
+## Filing record
+
+**Reached by**: The [weekly compatibility check run]($run_url) found version $latest of \`$PACKAGE\` after the last audited version, $marker.
+
+**Owner**: The owner asked for a weekly compatibility check in [KEN-5568](https://linear.app/vanillagreen/issue/KEN-5568).
+
+**Supersession**: none found; searched: open issues for Pi compatibility checks filed by this workflow for \`$PACKAGE\` above $marker.
 
 ## Context
 
@@ -146,12 +162,6 @@ body="> **Story:** npm has Pi $latest, and the pi-update audit last read Pi $mar
 
 The weekly \`pi-update-check\` workflow opened this item. The audit covers releases through npm's \`latest\` at the moment it starts. Until the state file records an audit run through this item's release, the workflow opens no second item. After that, a newer release on npm gets a new item even if this one is still open: a release published after the audit starts is outside its run, and the first check after the state file records the run asks for it. The pi-update skill makes this item priority High (2)."
 
-# gh files the issue under whatever credential it holds, and an issue under a
-# maintainer's account is not AUTHOR's, so every later run would open another.
-# No GitHub setting ties gh to the workflow token, so the script holds it.
-# GitHub sets GITHUB_ACTIONS to `true` in every Actions run
-# (https://docs.github.com/en/actions/reference/workflows-and-actions/variables).
-[[ ${GITHUB_ACTIONS:-} == true ]] || refuse create outside-actions
 if ! url=$(gh issue create --title "$TITLE_PREFIX$latest" --label harness --body "$body"); then
   refuse create failed
 fi

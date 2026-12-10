@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Surface: tools/pi-update-check. Inputs: that script.
+# Surface: tools/pi-update-check.
+# Inputs: tools/pi-update-check skills/linear/scripts/lib/issue-validation.sh
 # npm and gh are fixtures on PATH; the marker, jq and the comparison are real.
 # Each row runs the script in its own copy of a tree that holds only the
 # script and the marker, and reads its outcome line, the job summary and the
@@ -27,6 +28,14 @@ trap 'rm -rf -- "${TMP_ROOT:?}"' EXIT
 
 command -v jq >/dev/null 2>&1 || { echo 'pi-update-check.test: jq is required: tools/pi-update-check reads with it' >&2; exit 1; }
 
+# Use the standalone Linear validation helpers. The optional orch launch
+# reader is covered by skills/linear/tests/issues-create-launch-read.test.sh.
+validation_lib=skills/linear/scripts/lib/issue-validation.sh
+mkdir -p "$TMP_ROOT/${validation_lib%/*}"
+cp -- "$ROOT/$validation_lib" "$TMP_ROOT/$validation_lib"
+# shellcheck source=../../skills/linear/scripts/lib/issue-validation.sh
+source "$TMP_ROOT/$validation_lib"
+
 PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
@@ -52,16 +61,19 @@ fi
 [[ $1 == issue && $2 == create ]] || exit 80
 shift 2
 title=""
+body=""
 while (($#)); do
   case "$1" in
     --title) title="$2"; shift 2 ;;
-    --label | --body) shift 2 ;;
+    --body) body="$2"; shift 2 ;;
+    --label) shift 2 ;;
     *) exit 80 ;;
   esac
 done
 [[ -n $title ]] || exit 80
 [[ ! -f $WORLD/create-fails ]] || exit 1
 printf '%s\n' "$title" >>"$WORLD/created"
+printf '%s' "$body" >"$WORLD/created-body"
 printf 'https://github.com/fixture/repo/issues/%s\n' "$(wc -l <"$WORLD/created" | tr -d ' ')"
 GH
 chmod +x "$TMP_ROOT/bin/npm" "$TMP_ROOT/bin/gh"
@@ -108,6 +120,7 @@ world() { # CLEARED MARKER LATEST ISSUES CREATE — a fresh tree, its path in DI
 run_in() {
   RC=0
   (cd -- "$1/tree" && WORLD="$1" GITHUB_STEP_SUMMARY="$1/summary" GITHUB_ACTIONS="$ACTIONS" \
+    GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=fixture/repo GITHUB_RUN_ID=12345 \
     PATH="$TMP_ROOT/bin:$ROOT/tools/tests/lib/sealed-bin:$PATH" \
     tools/pi-update-check) >"$1/stdout" 2>"$1/stderr" || RC=$?
   OUT="$(cat -- "$1/stdout")"
@@ -166,10 +179,39 @@ while IFS='|' read -r label cleared marker latest issues create rc outcome opene
   fi
 done <<<"$ROWS"
 
+# A hold advances the last audited release while leaving the last cleared release behind.
+world 1.5.2 1.6.0 1.6.1 none ok
+run_in "$DIR"
+body=$(cat -- "$DIR/created-body")
+# Triage reads these two blocks as the plain-language opening of the filed issue.
+expected_opening='> **Story:** A new version of the coding assistant is available. Check whether the release changes affect the add-ons. Fix any problems the check finds and record the result.
+
+> **Why this matters:** A compatibility check can catch problems before users encounter them in their work.'
+if ! refusal=$(require_issue_opening "$body" 2>&1); then
+  bad 'the issue body passes the opening check' "$refusal"
+elif [[ $body != "$expected_opening"$'\n\n## '* ]]; then
+  bad 'the issue body passes the opening check' "opening=${body%%$'\n\n## '*}"
+else
+  ok 'the issue body passes the opening check'
+fi
+
+reach=$(issue_marked_value "$body" 'Reached by')
+owner=$(issue_marked_value "$body" 'Owner')
+supersession=$(issue_marked_value "$body" 'Supersession')
+if ! refusal=$(LINEAR_REQUIRE_REACH=1 require_issue_reach "$body" 2 0 2>&1); then
+  bad 'the issue body records its filing provenance' "$refusal"
+elif [[ $reach != *'https://github.com/fixture/repo/actions/runs/12345)'* ||
+        $reach != *"found version 1.6.1 of \`@earendil-works/pi-coding-agent\`"* ||
+        $reach != *'last audited version, 1.6.0.' ||
+        $owner != *'KEN-5568'* ||
+        $supersession != *"\`@earendil-works/pi-coding-agent\` above 1.6.0." ]]; then
+  bad 'the issue body records its filing provenance' "reached-by=$reach owner=$owner supersession=$supersession"
+else
+  ok 'the issue body records its filing provenance'
+fi
+
 # The issue a run opens is the open item the next run finds: at most one at a
 # time.
-world 1.6.0 1.6.0 1.6.1 none ok
-run_in "$DIR"
 title="$(cat -- "$DIR/created")"
 world 1.6.0 1.6.0 1.7.0 none ok
 jq -cn --arg title "$title" --argjson user "$BOT" '[[{number: 301, title: $title, user: $user}]]' >"$DIR/issues.json"
