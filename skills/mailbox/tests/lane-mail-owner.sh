@@ -1060,6 +1060,36 @@ assert_eq "$RC=$ERR=$(wc -l < "$BOX/to-lane.jsonl" | tr -d ' ')" "2=lane-mail: r
 lm resolve --item overseer --id "$ASK" --text "$(text a 'keep it')"
 assert_eq "$RC=$ERR" "2=lane-mail: resolved-already=$ASK id=$ANSWER" "later text for a resolved ask is refused too"
 
+# A replacement awaiting issue projection is still open when the asker closes its predecessor.
+for replacement_case in inferred delivered explicit closed; do
+  new_repo "resolve_replacement_$replacement_case"
+  printf '[env]\nLINEAR_OWNER_ASK_TEAM="FIXTURE"\n' >"$LANE/kendex.settings.toml"
+  owner_ask 'Use the original setting?' yes,no yes
+  PRIOR="$ASK"
+  lm ask --item overseer --to owner --options yes,no --recommend yes --effect none \
+    --replaces "$PRIOR" --file "$(text successor 'Use the revised setting?')"
+  NEXT="${OUT#id=}"
+  assert_eq "$RC|${OUT%%=*}" "0|id" "$replacement_case: the successor is recorded"
+  resolve_options=()
+  expected="$NEXT"
+  case "$replacement_case" in
+    delivered) resolve_options=(--delivery-id slack:C1:1.1); expected=absent ;;
+    explicit)
+      owner_ask 'Use the alternate setting?' yes,no yes
+      resolve_options=(--replaced-by "$ASK")
+      expected="$ASK" ;;
+    closed)
+      lm resolve --item overseer --id "$NEXT"
+      assert_eq "$RC" 0 "the successor was closed"
+      expected=absent ;;
+  esac
+  lm resolve --item overseer --id "$PRIOR" --text "$(text replacement-close 'Use the revised setting.')" \
+    "${resolve_options[@]+"${resolve_options[@]}"}"
+  replaced_by="$(jq -r --arg id "$PRIOR" 'select(.kind == "resolution" and .re == $id)
+    | if has("replaced_by") then .replaced_by else "absent" end' "$BOX/to-lane.jsonl")"
+  assert_eq "$RC|$replaced_by" "0|$expected" "$replacement_case: the close records its replacement"
+done
+
 new_repo resolve_text
 owner_ask 'Cut the scanner?' cut,keep cut 120
 lm resolve --item overseer --id "$ASK" --text "$(text a 'keep it')" --delivery-id slack:C1:1.1
