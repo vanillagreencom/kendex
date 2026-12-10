@@ -56,6 +56,7 @@ pub mod pi_ext;
 pub mod privilege;
 pub mod process;
 pub mod quality;
+pub mod refresh_runtime;
 pub mod registry;
 pub mod release_digests;
 pub mod remote;

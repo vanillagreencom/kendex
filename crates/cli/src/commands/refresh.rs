@@ -3,6 +3,7 @@ use kendex_core::decision::{Approved, Consent, Effect, PiChange, PiSettle};
 use kendex_core::engine::{EngineReport, PlanOptions, plan_apply};
 use kendex_core::env::Env;
 use kendex_core::lock::{load as load_lock, lock_path};
+use kendex_core::refresh_runtime::RefreshBuilds;
 
 use super::advisory::Listing;
 use super::attention::{Attention, print_attention};
@@ -781,7 +782,7 @@ fn write_scope(
         true => consent.effects,
         false => Vec::new(),
     };
-    let write = match apply_report_accounted(env, &after, start.before()) {
+    let write = match apply_refresh(env, &after, start.before()) {
         Ok(wrote) => {
             let written = after.plan.ops.iter().cloned().map(Effect::Op);
             let done = start.done(Some(settled.into_iter().chain(written).collect()));
@@ -832,7 +833,7 @@ fn write_unsettled(
         true => consent.effects.clone(),
         false => Vec::new(),
     };
-    match apply_report_accounted(env, &report, start.before()) {
+    match apply_refresh(env, &report, start.before()) {
         Ok(wrote) => {
             let done = start.done((!consent.is_empty()).then_some(consent.effects));
             Ok(asked_over(
@@ -842,6 +843,24 @@ fn write_unsettled(
         }
         Err(error) => start.stopped_short(report, None, Stop::Failed(error)),
     }
+}
+
+fn apply_refresh(
+    env: &Env,
+    report: &EngineReport,
+    before: Option<&Before>,
+) -> Result<super::engine_common::Wrote, Box<dyn std::error::Error>> {
+    let builds = RefreshBuilds::capture(env, &report.plan);
+    let wrote = apply_report_accounted(env, report, before)?;
+    for notice in builds.prepare(env) {
+        ui::report::warning(&format!(
+            "{} still needs setup ({}): {}",
+            notice.package,
+            notice.setup.display(),
+            notice.reason
+        ));
+    }
+    Ok(wrote)
 }
 
 /// A written scope, with what its question listed.

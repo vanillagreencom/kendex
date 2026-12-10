@@ -1,0 +1,1 @@
+- `kendex refresh` prepares the official orch and agent-runtime builds when their sources change in your home, so the next runtime call can start without waiting for a build. Refresh reports when setup still needs attention.

@@ -148,6 +148,31 @@ impl Hardened {
         hardened
     }
 
+    /// Run the official home skill's builder outside the invoking project.
+    pub(crate) fn runtime_setup(program: &Path, home: &Path) -> Result<Hardened> {
+        let mut setup =
+            Self::package_script(program, Vec::new(), home, ScriptEnvironment::Installed)?;
+        let host_home = dirs::home_dir().and_then(|path| crate::paths::canonical(&path).ok());
+        if host_home.as_deref() != Some(home) {
+            // A debug sandbox or portable home must not prepare the live
+            // installation's cache or read its registered projects.
+            setup.command.env("KENDEX_REAL_HOME", home);
+            for key in [
+                "AGENT_RUNTIME_CACHE",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "CARGO_HOME",
+                "RUSTUP_HOME",
+            ] {
+                setup.command.env_remove(key);
+            }
+        }
+        setup.command.env("HOME", home);
+        Ok(setup)
+    }
+
     /// The freedesktop tools that make a `.desktop` file the handler for a
     /// URL scheme: `update-desktop-database` over the directory the file
     /// was written to, then `xdg-mime default` naming it. Linux only; the

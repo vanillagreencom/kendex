@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 use kendex_core::attest::{Document, State};
 
+#[path = "remote_e2e/runtime_refresh.rs"]
+mod runtime_refresh;
+
 fn kendex(home: &Path, cwd: &Path, args: &[&str]) -> Output {
     run(launch(home, cwd, args))
 }
