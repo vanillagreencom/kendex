@@ -3,6 +3,8 @@
 - Run for an incoming request, reply, worker result or blocker change, and during Start, the existing progress checkpoint and succession.
 - Run before launching work or waiting.
 - Use the current tracker as the work store under [Homes](../references/long-session.md#homes); the handoff indexes work and does not replace discovery.
+- Give each open task item exactly one disposition. Record a next action with its actor or a hold naming what it waits for under [Retain the next action](#5-retain-the-next-action), or close the item through [Check the outcome](#4-check-the-outcome).
+- When an open item has none of these, make recording its disposition your next action for that item during reconciliation.
 
 ## 1. Read the scope
 
@@ -56,7 +58,7 @@
 1. Read the item's latest comments, linked decisions and relevant exchanges, including tracker-only decisions with no mailbox ask.
    - Apply the authorized current decision under [Authority](../references/decisions.md#authority).
    - Preserve superseded decisions as history.
-   - Resolve a linked answered ask through [Answer an ask](../references/agent-reach.md#answer-an-ask) in the same step that records the answer and resulting next action on the item.
+   - When an awaited answer arrives, record the answer and apply [Reconcile tasks](#reconcile-tasks) to record the item's disposition in the same step. Resolve any linked ask through [Answer an ask](../references/agent-reach.md#answer-an-ask) in that step.
    - When recording an owner's ruling, rewrite the item's story, title and open Done-when boxes to reflect what remains, and lift or rewrite each hold the ruling ends.
    - An unresolved answer application remains work even when delivery succeeded.
 2. Before launching anything, inspect existing attempts and available results for this request and outcome.
@@ -76,7 +78,8 @@
 
 1. Compare available evidence with the item's acceptance check under [Acceptance](../references/verification.md#acceptance).
    - A worker's success, delivered message, merged dependency or answered ask proves only that event. None independently closes an unmet outcome.
-   - Use the existing acceptance and tracker completion owners for state changes; this procedure adds no completion disposition.
+   - When you accept a worker result, apply [Reconcile tasks](#reconcile-tasks) to record the item's disposition in the same step.
+   - Use the existing acceptance and tracker completion owners for state changes.
 2. For terminal or archived items found during adoption, read their completion evidence, later decisions and any native closure history.
    - Retain each unmet outcome on a current item before removing its recovery reference.
    - Reopen the original through the tracker's supported route when authorized, or link an authorized surviving item that retains the original request and every unmet criterion.
@@ -86,8 +89,8 @@
 ## 5. Retain the next action
 
 1. Before settling an owner thread, follow [Bind the request](#2-bind-the-request).
-2. Keep the next action, actor, what it waits for, and evidence or an explicit unknown on the outcome's line.
-   - Record a decision, an instruction, a hold, an attempt reference, a check verdict or a receipt as a comment on the item. Never keep current state in a comment.
+2. While an outcome stays open, keep its current [disposition](#reconcile-tasks) and its evidence or an explicit unknown on the outcome's line.
+   - Record a decision, an instruction, a hold change, an attempt reference, a check verdict or a receipt as a comment on the item. Never keep current state in a comment.
    - A line for a result owed to the user closes on its delivery to the user, never on the finished work.
    - Exclude the work's next action from the handoff's State.
    - Apply [State retention](../references/long-session.md#state-retention) to the handoff.
@@ -97,7 +100,7 @@
    - Update only changed facts; write no periodic timestamp comment to keep work open.
 3. When setting aside Linear work, use `progress-log --operation TEXT --result TEXT --decision TEXT --next-action TEXT --source REF --ask N --item ID`.
    - REF is the request's id and N the outcome's place in it. A later message that revises the outcome keeps the original REF and N.
-   - For `--next-action`, pass one line of text with the next action, actor, wait condition and evidence or an explicit unknown. Leave the checkbox and request/ask prefix to `progress-log`.
+   - For `--next-action`, pass the outcome's line as plain text. Leave the checkbox and request/ask prefix to `progress-log`.
    - Each write replaces the line and its indented lines.
    - Add `--delivered REF` with the delivery's message id once the result reaches the user.
    - Add `--state-key KEY` when the local entry uses a different key.
