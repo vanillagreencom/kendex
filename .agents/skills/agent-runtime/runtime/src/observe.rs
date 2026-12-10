@@ -22,6 +22,8 @@ use crate::harness::Harness;
 use crate::process::{self, Identity, Row};
 use crate::reading::{Reading, Unreadable};
 
+pub(crate) const AUTO_MODE_MIGRATION_OPEN: &str = "auto-mode-migration-open";
+
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "state")]
@@ -112,9 +114,16 @@ fn dialog(slice: &str) -> Dialog {
         .map_or(Dialog::Other, |(_, dialog)| *dialog)
 }
 
-/// Claude's one-time default permission mode question keeps the existing
-/// setting when declined. Its recorded footer identifies Escape as the
-/// decline key.
+/// Claude's documented `SessionStart` reports session startup, without
+/// input focus. The `Notification` matchers (including `permission_prompt`)
+/// identify notifications, with no type for this migration question or
+/// proof that it would receive a key. See https://code.claude.com/docs/en/hooks.
+/// `skipAutoPermissionPrompt` skips the introduction on entering auto mode
+/// and `skipDangerousModePermissionPrompt` skips bypass confirmation. See
+/// https://code.claude.com/docs/en/settings-reference#skipautopermissionprompt.
+/// Changing `permissions.defaultMode` sets a different preference. The
+/// migration question instead keeps the existing preference when declined.
+/// Its recorded footer identifies Escape as the decline key.
 /// https://code.claude.com/docs/en/permission-modes#which-mode-a-session-starts-in
 fn claude_auto_mode_migration(slice: &str) -> bool {
     let Some((body, footer)) = slice.trim_end().rsplit_once('\n') else {

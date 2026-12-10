@@ -5,6 +5,7 @@
 //! this handle's own read.
 
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,8 +49,8 @@ pub enum Polled {
     Ready { identity: Recorded<Identity> },
     /// The pane is gone: the exec'd harness exited.
     Gone,
-    /// The bound passed or the pre-brief wait reached a modal it can decline.
-    /// Carry the recorded identity and screen tail with the reading.
+    /// The bound passed. Carry the recorded identity and screen tail with
+    /// the last reading.
     Pending {
         identity: Option<Recorded<Identity>>,
         reading: ProcessReading,
@@ -61,15 +62,17 @@ pub enum Polled {
     Unobservable { cause: &'static str },
 }
 
-enum ScreenPoll {
-    Ready,
-    Hold,
-    Retry,
+struct ScreenCheck<'a> {
+    accept: &'a dyn Fn(&State) -> bool,
+    stop_at_migration: bool,
 }
 
-impl ScreenPoll {
-    fn accepting(accepted: bool) -> Self {
-        if accepted { Self::Ready } else { Self::Retry }
+impl<'a> ScreenCheck<'a> {
+    fn accepting(accept: &'a dyn Fn(&State) -> bool) -> Self {
+        Self {
+            accept,
+            stop_at_migration: false,
+        }
     }
 }
 
@@ -948,34 +951,36 @@ impl Operation<'_> {
         accept: &dyn Fn(&State) -> bool,
     ) -> Result<Polled> {
         let deadline = self.verify_deadline()?;
+        Ok(self
+            .await_state_until(
+                terminal,
+                harness,
+                owns,
+                recorded,
+                ScreenCheck::accepting(accept),
+                deadline,
+            )?
+            .continue_value()
+            .expect("a plain screen wait does not stop at a migration"))
+    }
+
+    pub(crate) fn await_brief_screen(
+        &mut self,
+        terminal: &Runner,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: &Identity,
+        stop_at_migration: bool,
+    ) -> Result<ControlFlow<Recorded<Identity>, Polled>> {
+        let deadline = self.verify_deadline()?;
         self.await_state_until(
             terminal,
             harness,
             owns,
-            recorded,
-            &|state| ScreenPoll::accepting(accept(state)),
-            deadline,
-        )
-    }
-
-    pub(crate) fn await_claude_paste_screen(
-        &mut self,
-        terminal: &Runner,
-        owns: &dyn Fn(&str) -> bool,
-        recorded: &Identity,
-    ) -> Result<Polled> {
-        let deadline = self.verify_deadline()?;
-        self.await_state_until(
-            terminal,
-            Harness::Claude,
-            owns,
             Some(recorded),
-            &|state| {
-                if state.auto_mode_migration() {
-                    ScreenPoll::Hold
-                } else {
-                    ScreenPoll::accepting(*state == State::Idle)
-                }
+            ScreenCheck {
+                accept: &crate::effects::prepare::idle,
+                stop_at_migration,
             },
             deadline,
         )
@@ -1030,24 +1035,23 @@ impl Operation<'_> {
         harness: Harness,
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
-        inspect: &dyn Fn(&State) -> ScreenPoll,
+        check: ScreenCheck<'_>,
         deadline: Instant,
-    ) -> Result<Polled> {
+    ) -> Result<ControlFlow<Recorded<Identity>, Polled>> {
         loop {
-            let mut stop = false;
             let polled = match self.read_runner_screen(terminal, harness, owns, recorded)? {
-                Reading::Gone => return Ok(Polled::Gone),
+                Reading::Gone => return Ok(ControlFlow::Continue(Polled::Gone)),
                 Reading::Live((Foreground { reading, harness }, state, screen)) => {
                     let harness = match harness {
-                        Some(identity) => {
-                            match inspect(&state) {
-                                ScreenPoll::Ready => return Ok(Polled::Ready { identity }),
-                                ScreenPoll::Hold => stop = true,
-                                ScreenPoll::Retry => {}
-                            }
-                            Some(identity)
+                        Some(identity)
+                            if check.stop_at_migration && state.auto_mode_migration() =>
+                        {
+                            return Ok(ControlFlow::Break(identity));
                         }
-                        None => None,
+                        Some(identity) if (check.accept)(&state) => {
+                            return Ok(ControlFlow::Continue(Polled::Ready { identity }));
+                        }
+                        harness => harness,
                     };
                     Polled::Pending {
                         identity: harness,
@@ -1058,8 +1062,8 @@ impl Operation<'_> {
                 }
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
             };
-            if stop || self.now() >= deadline {
-                return Ok(polled);
+            if self.now() >= deadline {
+                return Ok(ControlFlow::Continue(polled));
             }
             self.sleep(POLL);
         }
@@ -1080,14 +1084,17 @@ impl Operation<'_> {
         deadline: Instant,
     ) -> Result<Polled> {
         if let Some(holds) = holds {
-            return self.await_state_until(
-                terminal,
-                harness,
-                owns,
-                recorded,
-                &|state| ScreenPoll::accepting(!holds(state)),
-                deadline,
-            );
+            return Ok(self
+                .await_state_until(
+                    terminal,
+                    harness,
+                    owns,
+                    recorded,
+                    ScreenCheck::accepting(&|state| !holds(state)),
+                    deadline,
+                )?
+                .continue_value()
+                .expect("a held screen wait does not stop at a migration"));
         }
         loop {
             let at_bound = self.now() >= deadline;
@@ -1285,6 +1292,14 @@ impl Operation<'_> {
             );
             let screen = (observed_limit.is_some() || now >= next_look || at_bound)
                 .then(|| terminal.capture());
+            let migration_open = answer_wait.is_some()
+                && harness == Harness::Claude
+                && screen.as_ref().is_some_and(|read| {
+                    read.as_ref().is_ok_and(|screen| {
+                        observe::judge(screen, harness, &ProcessReading::HarnessUp, None)
+                            .auto_mode_migration()
+                    })
+                });
             if answer_wait.is_some()
                 && let Some((kind, _)) = screen
                     .as_ref()
@@ -1346,9 +1361,11 @@ impl Operation<'_> {
                     }
                 }
                 if !at_bound {
-                    return Ok(TurnConfirm::Pending {
-                        observation: json!({"brief_wait": pending}),
-                    });
+                    let mut observation = json!({"brief_wait": pending});
+                    if migration_open {
+                        observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
+                    }
+                    return Ok(TurnConfirm::Pending { observation });
                 }
             } else if now >= next_look || at_bound {
                 let retry_due = now >= next_look;
@@ -1377,6 +1394,9 @@ impl Operation<'_> {
                 } else if refused {
                     observation["cause"] = json!("submit-refused");
                     observation["presses"] = json!(presses);
+                }
+                if migration_open {
+                    observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
                 }
                 if let Some(error) = submit_error {
                     observation["submit_error"] = error;

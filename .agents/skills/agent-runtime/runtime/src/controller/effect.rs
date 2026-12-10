@@ -18,6 +18,7 @@
 //! retirement, before the first signal, and every terminal outcome after
 //! that consumes them with the runner's.
 
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -508,7 +509,7 @@ fn startup_refusal(
         } => {
             let mut observation = pending_observation(reading, state);
             if state.auto_mode_migration() {
-                observation["cause"] = json!("auto-mode-migration-open");
+                observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
             }
             observation["screen_tail"] = json!(screen_tail);
             if let (Some(fields), Value::Object(session)) = (
@@ -1614,6 +1615,24 @@ fn succeed(
     let (turns_before, session) =
         match deliver_brief(&mut operation, &successor, &pane, &opened, held)? {
             Ok(delivered) => delivered,
+            Err(undelivered)
+                if undelivered.migration_open()
+                    && mode == Mode::Transfer
+                    && let Predecessor::Absent { by } = &predecessor =>
+            {
+                let abort = abort_with_observation(&undelivered.note, undelivered.observation);
+                record_transfer_abort(&mut operation, abort)?;
+                return finish_transfer_abort(
+                    operation,
+                    run,
+                    &overseer,
+                    &opened,
+                    Some(runner_id),
+                    Some(&successor.target),
+                    Some(*by),
+                    false,
+                );
+            }
             Err(undelivered) => {
                 return waiting.unready(
                     operation,
@@ -2093,6 +2112,20 @@ fn complete_transfer(
             operation.record_identity(gated, &identity)?;
             match deliver_brief(&mut operation, successor, pane, gated, Path::new(brief))? {
                 Ok(delivered) => delivered,
+                Err(undelivered) if undelivered.migration_open() && answer_wait.is_some() => {
+                    let abort = abort_with_observation(&undelivered.note, undelivered.observation);
+                    record_transfer_abort(&mut operation, abort)?;
+                    return finish_transfer_abort(
+                        operation,
+                        run,
+                        retired.overseer,
+                        gated,
+                        Some(identity.identity()),
+                        Some(&successor.target),
+                        Some(by),
+                        false,
+                    );
+                }
                 Err(undelivered) => {
                     return Ok(unconfirmed_after_retirement(
                         operation,
@@ -2406,18 +2439,12 @@ fn ready_to_paste(
     noted: &mut Map<String, Value>,
 ) -> Result<PasteGate> {
     let owns = |name: &str| successor.target.owns(name);
-    let transfer = (successor.harness == Harness::Claude)
-        .then(|| operation.transfer())
-        .flatten();
-    let declined_for = transfer
-        .as_ref()
-        .and_then(|transfer| transfer.auto_mode_decline.as_ref());
-    let can_decline = transfer.is_some() && declined_for.is_none();
+    let declined_for = reserved_decline_foreground(operation);
     let identity = match operation.await_held(
         pane,
         successor.harness,
         &owns,
-        runner.or(declined_for),
+        runner.or(declined_for.as_ref()),
         None,
         deadline,
     )? {
@@ -2445,7 +2472,7 @@ fn ready_to_paste(
     };
     let runner = identity.identity();
     match started {
-        Ok(session_id) if declined_for.is_none() => {
+        Ok(session_id) => {
             if let Some(id) = session_id {
                 opened.session_id = Some(id);
                 operation.record_phase(Phase::WindowOpened {
@@ -2489,65 +2516,61 @@ fn ready_to_paste(
         Err(fallback) => {
             noted.insert("fallback".to_owned(), json!(fallback.word()));
         }
-        Ok(_) => {}
     }
-    let polled = if can_decline {
-        operation.await_claude_paste_screen(pane, &owns, runner)?
-    } else {
-        operation.await_runner_state(pane, successor.harness, &owns, Some(runner), &idle)?
-    };
-    match polled {
-        Polled::Pending {
-            identity: Some(identity),
-            state,
-            reading,
-            screen_tail,
-        } if can_decline && state.auto_mode_migration() => {
-            match successor.read_back(identity.identity().pid) {
-                AccountRead::Named => {
-                    wait_after_auto_mode_decline(operation, successor, pane, &identity, noted)
-                }
-                AccountRead::Other(observation) => Ok(PasteGate::WrongAccount {
-                    identity,
-                    observation,
-                }),
-                AccountRead::Unread { cause } => {
-                    noted.insert("account_read".to_owned(), json!(cause));
-                    Ok(PasteGate::Pane(Polled::Pending {
-                        identity: Some(identity),
-                        state,
-                        reading,
-                        screen_tail,
-                    }))
-                }
-            }
-        }
-        polled => Ok(checked_paste_gate(successor, polled, noted)),
-    }
+    await_paste_gate(operation, successor, pane, runner, noted)
 }
 
-fn wait_after_auto_mode_decline(
+/// The idle wait used before binding and at the paste boundary. A transfer
+/// can reserve one decline, and waits for the same composer after it.
+fn await_paste_gate(
     operation: &mut Operation,
     successor: &Successor,
     pane: &Runner,
-    identity: &Recorded<Identity>,
+    runner: &Identity,
     noted: &mut Map<String, Value>,
 ) -> Result<PasteGate> {
     let owns = |name: &str| successor.target.owns(name);
-    let account_matches = |pid| matches!(successor.read_back(pid), AccountRead::Named);
-    if let Some(error) =
-        operation.decline_auto_mode_migration(pane, &owns, identity.identity(), &account_matches)?
-    {
-        noted.insert("auto_mode_decline".to_owned(), json!(error.key()));
+    let mut stop_at_migration = successor.harness == Harness::Claude
+        && operation
+            .transfer()
+            .is_some_and(|transfer| transfer.auto_mode_decline.is_none());
+    loop {
+        let identity = match operation.await_brief_screen(
+            pane,
+            successor.harness,
+            &owns,
+            runner,
+            stop_at_migration,
+        )? {
+            ControlFlow::Continue(polled) => {
+                return Ok(checked_paste_gate(successor, polled, noted));
+            }
+            ControlFlow::Break(identity) => identity,
+        };
+        stop_at_migration = false;
+        match successor.read_back(identity.identity().pid) {
+            AccountRead::Named => {
+                let account_matches = |pid| matches!(successor.read_back(pid), AccountRead::Named);
+                if let Some(error) = operation.decline_auto_mode_migration(
+                    pane,
+                    &owns,
+                    identity.identity(),
+                    &account_matches,
+                )? {
+                    noted.insert("auto_mode_decline".to_owned(), json!(error.key()));
+                }
+            }
+            AccountRead::Other(observation) => {
+                return Ok(PasteGate::WrongAccount {
+                    identity,
+                    observation,
+                });
+            }
+            AccountRead::Unread { cause } => {
+                noted.insert("account_read".to_owned(), json!(cause));
+            }
+        }
     }
-    let polled = operation.await_runner_state(
-        pane,
-        Harness::Claude,
-        &owns,
-        Some(identity.identity()),
-        &idle,
-    )?;
-    Ok(checked_paste_gate(successor, polled, noted))
 }
 
 fn checked_paste_gate(
@@ -2648,6 +2671,12 @@ struct Undelivered {
     observation: Value,
 }
 
+impl Undelivered {
+    fn migration_open(&self) -> bool {
+        self.observation["cause"] == observe::AUTO_MODE_MIGRATION_OPEN
+    }
+}
+
 fn undelivered(note: &str, session_id: Option<String>, observation: Value) -> Undelivered {
     Undelivered {
         note: note.to_owned(),
@@ -2736,6 +2765,7 @@ fn deliver_brief(
         Err(e) => return Ok(Err(undelivered(e.key(), bound_id(), json!({})))),
     };
     let text = text.trim_end();
+    let check_screen = successor.harness == Harness::Claude && operation.transfer().is_some();
     let delivered = operation.deliver_runner(
         pane,
         opened.identity.as_ref(),
@@ -2746,7 +2776,38 @@ fn deliver_brief(
             session: bound.clone(),
             lines: text.lines().count() as u64,
         },
+        |operation| {
+            if !check_screen {
+                return Ok(Ok(()));
+            }
+            let Some(runner) = opened.identity.as_ref() else {
+                return Ok(Err(undelivered(
+                    "successor-identity-missing",
+                    bound_id(),
+                    json!({}),
+                )));
+            };
+            let mut noted = Map::new();
+            let abort = match await_paste_gate(operation, successor, pane, runner, &mut noted)? {
+                PasteGate::Pane(Polled::Ready { .. }) => return Ok(Ok(())),
+                PasteGate::Pane(polled) => {
+                    startup_refusal(operation, successor, opened, &polled, &noted)
+                }
+                PasteGate::WrongAccount { observation, .. } => {
+                    startup_evidence("successor-wrong-account", observation, &noted)
+                }
+            };
+            Ok(Err(undelivered(
+                &abort.note,
+                bound_id(),
+                abort_fields(&abort),
+            )))
+        },
     )?;
+    let delivered = match delivered {
+        Ok(delivered) => delivered,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
     let stopped = match delivered {
         crate::effects::Delivery::Pasted => None,
         crate::effects::Delivery::Unsent(e) => Some(("brief-unsent", e.key())),
@@ -4434,6 +4495,12 @@ fn transfer_foreground(
                             "successor-wrong-account",
                             "successor-wrong-account",
                         )),
+                        (_, state) if state.auto_mode_migration() => {
+                            TransferDecision::Abort(TransferAbort::new(
+                                "successor-not-ready",
+                                observe::AUTO_MODE_MIGRATION_OPEN,
+                            ))
+                        }
                         (_, State::Asking { .. } | State::RateLimitSwitch) => {
                             TransferDecision::unread("successor-dialog-open")
                         }
@@ -4543,6 +4610,8 @@ fn finish_transfer_abort(
         .abort
         .clone()
         .expect("abort is saved before cleanup");
+    let reserved = transfer.auto_mode_decline.clone();
+    let runner = runner.or(reserved.as_ref());
     let wire = held_runner_wire(&operation, opened, runner);
     if !moved
         && matches!(

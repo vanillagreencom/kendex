@@ -745,18 +745,66 @@ fn a_claude_transfer_declines_auto_mode_once_before_the_recorded_brief() {
         ("clear", false, "confirmed", 4),
         ("sticky", false, "failed", 3),
         ("sticky", true, "failed", 3),
+        ("late", false, "confirmed", 4),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let mut runner = suite_runner(&server, "stub-confirm");
         runner.verify = Some(3);
         runner.init_fleet();
-        let root = runner.state_dir();
+        let root = runner.state_dir().to_path_buf();
+        let root = root.as_path();
         std::fs::write(
             root.join(".stub-auto-mode-migration"),
             format!("{migration}\n"),
         )
         .unwrap();
+        let hold = root.join("migration-hold.fifo");
+        let mark = root.join("migration-hold.mark");
+        let show = root.join(".stub-auto-mode-show");
+        if !replay && matches!(migration, "sticky" | "late") {
+            mkfifo(&hold);
+            if migration == "late" {
+                mkfifo(&show);
+            }
+            let tools = root.join("migration-tools");
+            std::fs::create_dir(&tools).unwrap();
+            let shim = r#"#!/bin/bash
+for arg in "$@"; do
+  if [ "$MIGRATION" = sticky ] && [ "$arg" = Escape ]; then
+    exec "$HOLD_TMUX" "$@"
+  fi
+  if [ "$MIGRATION" = late ] && [ "$arg" = load-buffer ]; then
+    if [ -f "$TMUX_HOLD_MARK.launch" ]; then
+      exec "$HOLD_TMUX" "$@"
+    fi
+    : > "$TMUX_HOLD_MARK.launch"
+  fi
+done
+exec "$TMUX_REAL" "$@"
+"#;
+            write_executable(&tools.join("tmux"), shim);
+            runner.tools = Some(tools);
+            runner.env.extend([
+                ("MIGRATION".to_owned(), migration.to_owned()),
+                ("TMUX_REAL".to_owned(), which_tmux()),
+                (
+                    "HOLD_TMUX".to_owned(),
+                    fixtures().join("tmux-hold/tmux").display().to_string(),
+                ),
+                ("TMUX_HOLD_FIFO".to_owned(), hold.display().to_string()),
+                ("TMUX_HOLD_MARK".to_owned(), mark.display().to_string()),
+                (
+                    "TMUX_HOLD_VERB".to_owned(),
+                    if migration == "late" {
+                        "load-buffer"
+                    } else {
+                        "send-keys"
+                    }
+                    .to_owned(),
+                ),
+            ]);
+        }
         let brief = root.join("handoff.md");
         std::fs::write(&brief, "HANDOFF\n").unwrap();
         let predecessor = Owned::sleep();
@@ -794,6 +842,64 @@ fn a_claude_transfer_declines_auto_mode_once_before_the_recorded_brief() {
             let mut request = transfer_request(&server, root);
             request["brief_file"] = json!(brief);
             runner.transfer_started(&request);
+            if matches!(migration, "sticky" | "late") {
+                wait_until("transfer reaches its held tmux command", SETTLE, || {
+                    mark.exists()
+                });
+                let current = runner.fleet();
+                let intent = &current["intents"][0];
+                assert_eq!(intent["phase"]["phase"], "window-opened", "{intent}");
+                let pane = intent["phase"]["pane"].as_str().unwrap();
+                if migration == "late" {
+                    // The original screen passed and the bound brief reached buffer loading.
+                    release_hold(&show, SETTLE, || current.to_string());
+                    wait_until("Claude draws the late question", SETTLE, || {
+                        let read = tmux(&server.socket, &["capture-pane", "-p", "-t", pane]);
+                        String::from_utf8_lossy(&read.stdout).contains("esc to decline")
+                    });
+                } else {
+                    let successor = await_named(&server, pane, "claude");
+                    let transfer = intent["obligations"]["standing"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|obligation| obligation["kind"] == "tmux-transfer")
+                        .unwrap();
+                    assert_eq!(transfer["progress"]["auto_mode_decline"], json!(successor));
+                    assert!(!root.join(".stub-auto-mode-keys").exists());
+                    // Generic lane-key automation must never choose the highlighted Yes.
+                    let mut key = program(agent_runtime());
+                    runner.apply_env(&mut key);
+                    let answer = key
+                        .args(["deliver", "--harness", "claude", "--program"])
+                        .arg(&runner.stub)
+                        .arg("--socket")
+                        .arg(&server.socket)
+                        .args([
+                            "--server-pid",
+                            &server.pid.to_string(),
+                            "--server-start",
+                            &server.start.to_string(),
+                            "--pane",
+                            pane,
+                        ])
+                        .arg("--cwd")
+                        .arg(root)
+                        .args(["--key", "Enter"])
+                        .output()
+                        .unwrap();
+                    let response = reply(&answer);
+                    assert_eq!(response["refusal"]["key"], "deliver-refused", "{response}");
+                    assert!(
+                        response["refusal"]["fields"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(["dialog", "auto-mode-migration"])),
+                        "{response}"
+                    );
+                }
+                release_hold(&hold, SETTLE, || current.to_string());
+            }
             runner.wait_intent_settled("request-transfer:", SETTLE)
         };
         assert_eq!(
@@ -817,7 +923,7 @@ fn a_claude_transfer_declines_auto_mode_once_before_the_recorded_brief() {
             "{migration}: {fleet}"
         );
         assert_eq!(fleet["controller"]["generation"], generation, "{migration}");
-        if migration == "clear" {
+        if expected_outcome == "confirmed" {
             let session_id = fleet["controller"]["session_id"].as_str().unwrap();
             let file = project_dir(root, root).join(format!("{session_id}.jsonl"));
             assert_eq!(file_turns(&file), ["HANDOFF"]);

@@ -52,6 +52,11 @@ if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
 fi
 if [ -f .stub-auto-mode-migration ]; then
   IFS= read -r migration < .stub-auto-mode-migration
+  if [ "$migration" = late ]; then
+    draw_composer
+    IFS= read -r _ < .stub-auto-mode-show || exit 1
+    printf '\033[2J\033[H'
+  fi
   mode=$(stty -g) || exit 1
   stty -echo -icanon min 1 time 0 || exit 1
   printf '%s\n' \
@@ -62,7 +67,7 @@ if [ -f .stub-auto-mode-migration ]; then
   while IFS= read -r -n 1 key; do
     if [ "$key" = $'\033' ]; then
       printf '%s\n' Escape >> .stub-auto-mode-keys
-      [ "$migration" != clear ] || break
+      [ "$migration" = sticky ] || break
     else
       printf '%s\n' other >> .stub-auto-mode-keys
     fi
