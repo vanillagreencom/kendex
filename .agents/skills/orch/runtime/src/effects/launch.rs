@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
-use crate::ops::lane::{TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
+use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
@@ -937,8 +937,9 @@ const CREATE_STDERR_ELIDED: &str = "create_stderr_elided";
 /// The launch observation's members only the launcher establishes: the
 /// confinement of the pane, the stderr of the provider's create and why a
 /// local Copilot lane's model list was not read.
-const LAUNCHER_READINGS: [&str; 4] = [
+const LAUNCHER_READINGS: [&str; 5] = [
     "confinement",
+    PRIVATE_SETTINGS_BINDS,
     CREATE_STDERR,
     CREATE_STDERR_ELIDED,
     COPILOT_MODEL_LIST_UNAVAILABLE,

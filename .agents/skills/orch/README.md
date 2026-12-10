@@ -80,7 +80,7 @@ A sandboxed lane that works a Linear item needs `LINEAR_WORKER_APP_TOKEN`, the w
 
 First launches and wall relaunches bind a read-only stand-in over the main checkout's private env file. They cover any private file the lane checkout selects and any file it holds at the main checkout's relative filename. The stand-in keeps the main file's other settings and removes the overseer's Linear credentials. The Linear helper reads the workers' `LINEAR_APP_TOKEN` through a covered path in the lane checkout. If neither lane path exists, a Linear launch with a main file refuses `lane-settings-unlinked`. If the lane has a file and the main checkout has none, launch refuses `lane-settings-unread` and names the lane file. If the workers' token cannot be supplied, a Linear launch refuses `linear-worker-credential-missing`, `linear-worker-credential-unreadable` or `linear-worker-credential-invalid`.
 
-The stand-in covers the file only while it stays in place. Replacing the file on the host detaches the bind in running sandboxed lanes until they relaunch.
+The stand-in covers the file only while it stays in place. Replacing the file on the host detaches the bind in running sandboxed lanes until they relaunch. The watch names those lanes in a [`lane-settings-lapse` event](references/oversee-events.md#lane-settings-lapse).
 
 For Linear issues, add project-management and linear, and add the started states `In Review` and `Verifying` in the team settings. Second-opinion and review-gate are optional.
 

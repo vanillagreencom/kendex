@@ -447,6 +447,11 @@ pub enum Event {
         lane: String,
         cause: String,
     },
+    LaneSettingsLapse {
+        path: PathBuf,
+        unread: bool,
+        lanes: Vec<String>,
+    },
     /// One line of a pane tail or a banner window under a lane or overseer
     /// line: the text itself, unindented; one variant per physical line.
     Tail(String),
@@ -856,6 +861,14 @@ impl Event {
             Event::LaneUnreadable { lane, cause } => {
                 format!("EVENT lane-unreadable {lane} cause={cause}")
             }
+            Event::LaneSettingsLapse {
+                path,
+                unread,
+                lanes,
+            } => format!(
+                "EVENT lane-settings-lapse {}",
+                serde_json::json!({"path": path, "status": if *unread { "unread" } else { "replaced" }, "lanes": lanes})
+            ),
             Event::Tail(line) => line.clone(),
             // The mail duty's render arms.
             Event::Payload { line } => format!("  {line}"),

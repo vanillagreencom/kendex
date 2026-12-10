@@ -5,6 +5,7 @@
 //! launch record names the answer, the seats and the token's handing.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
+use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, SettingsBind};
 use crate::settings::Settings;
 use crate::state::Lane;
 
@@ -207,7 +209,7 @@ pub(super) struct Granted {
 /// running lane, which then reads the new file whole.
 pub(super) struct LaneSettings {
     /// The common checkout's private file and any distinct lane file.
-    destinations: Vec<PathBuf>,
+    destinations: Vec<SettingsBind>,
     stand_in: PathBuf,
     text: Vec<u8>,
     /// The checked worktree-relative name the confined Linear helper opens.
@@ -225,7 +227,7 @@ impl LaneSettings {
     }
 
     fn mounts(&self) -> impl Iterator<Item = SeatMount> + '_ {
-        self.destinations.iter().map(|destination| SeatMount {
+        self.destinations.iter().map(|(destination, _)| SeatMount {
             source: self.stand_in.clone(),
             destination: destination.clone(),
             writable: false,
@@ -345,7 +347,7 @@ fn lane_settings(
             ],
         )
     };
-    let Some(private) = common_target else {
+    let Some((private, identity)) = common_target else {
         if let Some(lane_entry) = lane_target
             .is_some()
             .then_some(&lane_file)
@@ -394,9 +396,9 @@ fn lane_settings(
             ],
         ));
     }
-    let mut destinations = vec![private.clone()];
+    let mut destinations = vec![(private.clone(), identity)];
     for target in [lane_target, common_lane_target].into_iter().flatten() {
-        if !destinations.contains(&target) {
+        if !destinations.iter().any(|(path, _)| path == &target.0) {
             destinations.push(target);
         }
     }
@@ -422,7 +424,7 @@ fn lane_settings(
 
 /// Resolve an existing bind target without opening its contents. A dangling
 /// link and a non-regular file cannot take a private file's stand-in.
-fn private_file_target(path: &Path) -> Result<Option<PathBuf>> {
+fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
     use std::io::ErrorKind::NotFound;
 
     let target = match std::fs::canonicalize(path) {
@@ -438,7 +440,7 @@ fn private_file_target(path: &Path) -> Result<Option<PathBuf>> {
     if !meta.is_file() {
         return Err(settings_unread(path, "not-file"));
     }
-    Ok(Some(target))
+    Ok(Some((target, [meta.dev(), meta.ino()])))
 }
 
 fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
@@ -2074,6 +2076,9 @@ impl Granted {
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
+        if let Some(settings) = &self.lane_settings {
+            record[PRIVATE_SETTINGS_BINDS] = json!(settings.destinations);
+        }
         record
     }
 
@@ -3274,7 +3279,7 @@ exec bash {} auth-check 2>&1
             let stand_in = stand_in.expect("the main checkout has a private file");
             stand_in.write().unwrap();
             let linear_env = stand_in.linear_env();
-            (mounts, stand_in.stand_in, linear_env)
+            (mounts, stand_in.stand_in, linear_env, stand_in.destinations)
         };
 
         enum LaneFile {
@@ -3319,7 +3324,7 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, bound, linear_env) = launch(cwd, item);
+                let (mounts, bound, linear_env, binds) = launch(cwd, item);
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
@@ -3431,6 +3436,29 @@ exec bash {} auth-check 2>&1
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
                 assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
+                if waits {
+                    let lane = serde_json::from_value(json!({
+                        "item": item, "status": "running", (PRIVATE_SETTINGS_BINDS): binds,
+                    }))
+                    .unwrap();
+                    let pass = || crate::watch::lanes::settings_lapses(std::slice::from_ref(&lane));
+                    assert!(pass().is_empty());
+                    let replacement = root.join("new-private");
+                    std::fs::write(&replacement, "OTHER=1\n").unwrap();
+                    std::fs::rename(&replacement, &private).unwrap();
+                    let replaced = pass();
+                    std::fs::remove_file(&private).unwrap();
+                    for (got, unread) in [(replaced, false), (pass(), true)] {
+                        assert_eq!(
+                            got,
+                            vec![crate::watch::Event::LaneSettingsLapse {
+                                path: private.clone(),
+                                unread,
+                                lanes: vec![item.to_owned()],
+                            }]
+                        );
+                    }
+                }
             }
             if !matches!(file, LaneFile::Absent) {
                 std::fs::remove_file(&lane_file).unwrap();

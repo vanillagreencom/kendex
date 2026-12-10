@@ -3478,6 +3478,10 @@ impl LaneOutcome {
     }
 }
 
+pub(crate) const PRIVATE_SETTINGS_BINDS: &str = "private_settings_binds";
+/// The canonical bind destination and its [device, inode] at launch.
+pub(crate) type SettingsBind = (PathBuf, [u64; 2]);
+
 /// The launch arms of `record-outcome` on the lane at `index`, judged
 /// current by the caller. `confirmed` runs the lane with the identity and
 /// session the effect read, `failed` stops it and drops a pane with no
@@ -3550,6 +3554,15 @@ pub(super) fn record_launch_outcome(
                 record::set(lane, "mail_root_confirmed", true);
             }
             record::set(lane, "status", LaneStatus::Running.word());
+            let binds = r
+                .observation
+                .as_ref()
+                .and_then(|o| o.get(PRIVATE_SETTINGS_BINDS));
+            if let Some(binds) = binds {
+                record::set(lane, PRIVATE_SETTINGS_BINDS, binds.clone());
+            } else {
+                record::delete(lane, PRIVATE_SETTINGS_BINDS);
+            }
             sandbox_ended(lane);
             record::delete(lane, state::RESTART_CLOSED);
             record::set(lane, "running_at", at);
