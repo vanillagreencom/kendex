@@ -1,4 +1,5 @@
 """Succession over agent-runtime's controller record, with real tmux or a private Herdr core and the fixture harness."""
+from contextlib import contextmanager
 import errno
 import hashlib
 import importlib.util
@@ -9,9 +10,12 @@ import runpy
 import shlex
 import shutil
 import signal
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -436,24 +440,30 @@ class SuccessionContract(SessionContract):
         self.assertEqual([row["account"] for row in self.started()], [str(self.account)] * 2)
         self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
-    def hand_started_harness(self, name, session_id):
+    def hand_started_harness(self, name, session_id, *, cwd=None):
         """The fixture harness a person started by hand on the home's
         account: the terminal, its caller's environment, and its launch row."""
         launched = len(self.started())
-        hand = self.hand_started(name, ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
-                                        "claude", "--session-id", session_id])
+        argv = ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
+                "claude", "--session-id", session_id]
+        if cwd is not None:
+            argv = ["/bin/sh", "-c", 'cd "$1" && shift && exec "$@"', "fixture-cwd", str(cwd), *argv]
+        hand = self.hand_started(name, argv)
         deadline = time.monotonic() + 30
         while len(self.started()) == launched and time.monotonic() < deadline:
             time.sleep(0.1)
         self.assertGreater(len(self.started()), launched, "the hand-started harness never ran\n" + self.diagnostics())
         return hand, self.started()[-1]
 
-    def adopt(self, hand, pid):
+    def adopt(self, hand, pid, *, withhold_cwd=False):
         argv = [str(session_test.SCRIPT), "start", "--home", str(self.home), "--harness", "claude",
                 "--account", str(self.account), self.ADOPT_FLAG, hand.terminal, "--adopt-pid", str(pid)]
-        result = subprocess.run(argv, env=hand.env, capture_output=True, text=True, timeout=300)
+        result = self.run_adoption(argv, hand, withhold_cwd)
         self.stderr = result.stderr
         return session_test.validate(result.stdout, result.returncode, "start", adopt=True), result.returncode
+
+    def run_adoption(self, argv, hand, withhold_cwd):
+        return subprocess.run(argv, env=hand.env, capture_output=True, text=True, timeout=300)
 
     def test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server(self):
         # A session a person runs by hand becomes the home's controller: its
@@ -470,7 +480,7 @@ class SuccessionContract(SessionContract):
                 settings.write_text(base + setting)
                 try:
                     hand, adopted = self.hand_started_harness("owner-" + permission, "adopted-" + permission)
-                    answer, _ = self.adopt(hand, adopted["pid"])
+                    answer, _ = self.adopt(hand, adopted["pid"], withhold_cwd=True)
                     self.assertEqual(answer["state"], "running", self.stderr + json.dumps(answer) + self.diagnostics())
                     deadline = time.monotonic() + 120
                     while time.monotonic() < deadline:
@@ -497,6 +507,9 @@ class SuccessionContract(SessionContract):
                     self.call("stop")
                     self.settled()
 
+    def refusal_candidate(self, case):
+        return self.hand_started_harness("owner-" + case, "adopted-" + case)
+
     def test_an_adoption_refuses_before_it_changes_either_session(self):
         # The failure it stops: an adoption that binds, stops or replaces a
         # session the person did not name. Each refusal leaves the home's
@@ -508,11 +521,12 @@ class SuccessionContract(SessionContract):
             with self.subTest(case=case):
                 if case == "occupied":
                     self.running()
-                hand, adopted = self.hand_started_harness("owner-" + case, "adopted-" + case)
+                hand, adopted = self.refusal_candidate(case)
                 if case == "finished":
                     self.finish(hand, adopted["pid"])
                 records = [path.read_text() if path.exists() else None for path in (self.fleet, self.record)]
-                answer, code = self.adopt(hand, held.pid if case == "not-pid" else adopted["pid"])
+                answer, code = self.adopt(hand, held.pid if case == "not-pid" else adopted["pid"],
+                                          withhold_cwd=case == "not-pid")
                 self.assertEqual((answer["state"], answer["reason"], code),
                                  ("blocked", "name-conflict" if case == "occupied" else "selection-conflict", 1),
                                  self.stderr)
@@ -530,6 +544,108 @@ class SuccessionContract(SessionContract):
 
 @herdr_row_class
 class HerdrSuccessionContract(HerdrWorld, SuccessionContract):
+    @contextmanager
+    def without_foreground_cwd(self, terminal):
+        # Relay the real private core's JSON-RPC replies, omitting just the
+        # cwd of the named terminal's foreground (Herdr 0.1.21 terminal.get).
+        upstream = self.core.env["HC_SOCKET"]
+
+        class Relay(socketserver.StreamRequestHandler):
+            timeout = 10
+
+            def handle(self):
+                with socket.socket(socket.AF_UNIX) as core:
+                    core.settimeout(self.timeout)
+                    core.connect(upstream)
+                    with core.makefile("rb") as replies:
+                        for request in self.rfile:
+                            core.sendall(request)
+                            reply = replies.readline()
+                            call = json.loads(request)
+                            if call["method"] == "terminal.get" and call["params"]["terminal"] == terminal:
+                                result = json.loads(reply)
+                                if result.get("result", {}).get("address") == terminal:
+                                    self.server.observed = True
+                                    foreground = result["result"].get("foreground")
+                                    if foreground is not None:
+                                        foreground.pop("cwd", None)
+                                        reply = json.dumps(result).encode() + b"\n"
+                            self.wfile.write(reply)
+
+        path = self.core.sockets / "no-cwd.sock"
+        with socketserver.UnixStreamServer(str(path), Relay) as server:
+            server.observed = False
+            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+            thread.start()
+            try:
+                yield str(path)
+            finally:
+                server.shutdown()
+                thread.join()
+                path.unlink()
+        self.assertTrue(server.observed, "no matching terminal detail passed through the cwd fixture")
+
+    def run_adoption(self, argv, hand, withhold_cwd):
+        if not withhold_cwd:
+            return super().run_adoption(argv, hand, withhold_cwd)
+        # Run Jarvis's CLI in the usual child process. Only its selection
+        # reads use the relay. Live adoption uses the original core socket.
+        driver = """
+import runpy, sys
+from unittest.mock import patch
+
+source, socket, *args = sys.argv[1:]
+sys.argv = [source, *args]
+session = runpy.run_path(source)
+run = session['Session'].run
+
+def without_cwd(self, argv, **kwargs):
+    if argv[1:3] == ['controller', 'adopt'] and '--check' in argv:
+        kwargs['env'] = dict(kwargs['env'], HC_SOCKET=socket)
+    return run(self, argv, **kwargs)
+
+with patch.object(session['Session'], 'run', without_cwd):
+    sys.exit(session['main']())
+"""
+        with self.without_foreground_cwd(hand.terminal) as relay:
+            source = session_test.SKILLS / "jarvis/scripts/lib/session.py"
+            return subprocess.run([sys.executable, "-c", driver, str(source), relay, *argv[1:]],
+                                  env=dict(hand.env, JARVIS_BASH=hand.env["JARVIS_TEST_BASH"]),
+                                  capture_output=True, text=True, timeout=300)
+
+    def hand_started_without_cwd(self, name, session_id):
+        # A removed cwd also makes the Linux /proc lookup unusable. The
+        # native fixture keeps running with that cwd after writing its row.
+        cwd = self.root / "unlinked-cwd"
+        cwd.mkdir()
+        for fixture_name in (".fixture.json", ".fixture-harness.py"):
+            (cwd / fixture_name).symlink_to(self.home / fixture_name)
+        hand, adopted = self.hand_started_harness(name, session_id, cwd=cwd)
+        for path in cwd.iterdir():
+            path.unlink()
+        cwd.rmdir()
+        return hand, adopted
+
+    def refusal_candidate(self, case):
+        if case == "not-pid":
+            return self.hand_started_without_cwd("owner-not-pid", "adopted-not-pid")
+        return super().refusal_candidate(case)
+
+    def test_live_adoption_refuses_when_the_foreground_cwd_is_unreadable(self):
+        hand, _ = self.hand_started_without_cwd("missing-cwd", "missing-cwd")
+        self.fleet.parent.mkdir(parents=True, exist_ok=True)
+        empty = b'{"intents":[]}'
+        self.fleet.write_bytes(empty)
+        with self.without_foreground_cwd(hand.terminal) as relay:
+            argv = [str(session_test.SKILLS / "agent-runtime/scripts/agent-runtime"), "controller", "adopt",
+                    "--record", str(self.fleet), "--terminal", hand.terminal, "--harness", "claude"]
+            result = subprocess.run(argv, cwd=self.home, env=dict(self.env, HC_SOCKET=relay),
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["refusal"]["key"], "hc-cwd-unreadable")
+        self.assertEqual(self.fleet.read_bytes(), empty)
+        self.assertIsNone(self.core.detail(hand.terminal).get("labels", {}).get("kendex.launch"))
+
     def on_host(self, settings):
         self.HOST_SETTINGS = settings
         self.write_settings()

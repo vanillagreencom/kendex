@@ -2949,16 +2949,23 @@ pub fn adopt_controller(
     )
 }
 
-/// The harness identity [`adopt_controller`] would bind for `r`, through
-/// its reads and refusals, with no label and no record written. Jarvis
-/// Start reads it to refuse an adoption whose named process is not that
-/// harness before it changes either session.
+/// The harness identity [`adopt_controller`] would bind for `r`, with no
+/// label and no record written. Jarvis Start uses it to judge the requested
+/// PID before a Herdr adoption needs the terminal's working folder.
 pub fn check_adoption(
     path: &Path,
     r: &AdoptController,
     settings: &EngineSettings,
 ) -> Result<Identity> {
-    let plan = adoption_plan(path, r, adopt_target(r)?, Unnamed::Launched, None, settings)?;
+    let plan = adoption_plan(
+        path,
+        r,
+        adopt_target(r)?,
+        Unnamed::Launched,
+        None,
+        settings,
+        AdoptionMode::Check,
+    )?;
     Ok(plan.read.identity)
 }
 
@@ -2989,6 +2996,11 @@ enum AdoptHost {
     Caller(host::HerdrController),
 }
 
+enum AdoptionMode {
+    Check,
+    Apply,
+}
+
 /// Both direct and caller-derived adoption run the same guarded store path.
 fn adopt_on(
     path: &Path,
@@ -2999,7 +3011,15 @@ fn adopt_on(
     settings: &EngineSettings,
     locking: Locking,
 ) -> Result<ControllerAdopted> {
-    let plan = adoption_plan(path, r, host, unnamed, registered, settings)?;
+    let plan = adoption_plan(
+        path,
+        r,
+        host,
+        unnamed,
+        registered,
+        settings,
+        AdoptionMode::Apply,
+    )?;
     if let AdoptionHostRead::Herdr(binding) = &plan.read.host {
         binding.label_for_adoption()?;
     }
@@ -3039,6 +3059,7 @@ fn adoption_plan(
     unnamed: Unnamed,
     registered: Option<Kept>,
     settings: &EngineSettings,
+    mode: AdoptionMode,
 ) -> Result<AdoptionPlan> {
     crate::journal::journal_kind(path, "adopt-controller")?;
     let fleet = fleet_view(path)?;
@@ -3076,7 +3097,7 @@ fn adoption_plan(
             let (binding, reported_cwd) = terminal.controller_candidate(|pid| {
                 selected_foreground(settings, harness, terminal.address.as_str(), pid)
             })?;
-            if r.cwd.is_none() {
+            if r.cwd.is_none() && matches!(mode, AdoptionMode::Apply) {
                 let cwd = std::fs::read_link(format!("/proc/{}/cwd", binding.foreground.pid))
                     .ok()
                     .or(reported_cwd)
