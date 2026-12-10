@@ -48,15 +48,25 @@ pub enum State {
     Unjudged { cause: String },
 }
 
-/// The first-run question an asking screen holds: the step a person takes
-/// in the account before a launch onto it can come up unattended. Each
-/// named question is a drawing recorded from the harness ([`DIALOGS`]);
-/// any other dialog is `other`, which names no step.
+impl State {
+    pub(crate) fn auto_mode_migration(&self) -> bool {
+        matches!(
+            self,
+            Self::Asking {
+                dialog: Dialog::AutoModeMigration
+            }
+        )
+    }
+}
+
+/// The first-run question an asking screen holds, named by its recorded
+/// harness drawing. An unrecognized dialog is `other` and names no step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Dialog {
     FolderTrust,
     BypassConsent,
+    AutoModeMigration,
     #[default]
     Other,
 }
@@ -69,6 +79,7 @@ impl Dialog {
         match self {
             Dialog::FolderTrust => Some("folder-trust"),
             Dialog::BypassConsent => Some("bypass-consent"),
+            Dialog::AutoModeMigration => Some("auto-mode-migration"),
             Dialog::Other => None,
         }
     }
@@ -99,6 +110,20 @@ fn dialog(slice: &str) -> Dialog {
         .iter()
         .find(|(line, _)| slice.contains(line))
         .map_or(Dialog::Other, |(_, dialog)| *dialog)
+}
+
+/// Claude's one-time default permission mode question keeps the existing
+/// setting when declined. Its recorded footer identifies Escape as the
+/// decline key.
+/// https://code.claude.com/docs/en/permission-modes#which-mode-a-session-starts-in
+fn claude_auto_mode_migration(slice: &str) -> bool {
+    let Some((body, footer)) = slice.trim_end().rsplit_once('\n') else {
+        return false;
+    };
+    footer.trim() == "Not answered yet · ↑/↓ to choose · esc to decline"
+        && body
+            .lines()
+            .any(|line| line.trim() == "Make auto mode your default permission mode?")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -998,6 +1023,11 @@ fn judge_slice(
     {
         return State::Walled { kind, banner };
     }
+    if harness == Harness::Claude && claude_auto_mode_migration(slice) {
+        return State::Asking {
+            dialog: Dialog::AutoModeMigration,
+        };
+    }
     if is_asking(slice, harness) {
         if slice.lines().any(|l| RATE_LIMIT_SWITCH.is_match(l))
             && slice.lines().any(|l| DIALOG_ROW.is_match(l))
@@ -1045,6 +1075,51 @@ fn judge_slice(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_auto_mode_migration_requires_its_decline_footer() {
+        // Memsira's saved handover screen, with right padding removed.
+        let screen =
+            "▎ As we enter the new year, take a moment to review your privacy settings in Claude.
+▎ You can update them anytime.
+▎ https://claude.ai/settings/data-privacy-controls
+  1 more notice hidden (ctrl+o to expand)
+─────────────────────────────────────────────────────────────────────────────────────
+  Make auto mode your default permission mode?
+  Auto mode lets Claude handle permission prompts automatically. Claude checks each
+  tool call for risky actions and prompt injection before executing, runs the ones
+  it assesses as lower-risk, and blocks the rest.
+  ❯ Yes, set auto mode as my default permission mode
+    No, keep bypass permissions
+  Not answered yet · ↑/↓ to choose · esc to decline";
+        let (banner, modal) = screen.split_at(screen.find("  Make auto mode").unwrap());
+        let (without_footer, _) = modal.rsplit_once('\n').unwrap();
+        let migration = serde_json::json!({"state": "asking", "dialog": "auto-mode-migration"});
+        let unjudged = serde_json::json!({"state": "unjudged", "cause": "no-marker"});
+        let idle = serde_json::json!({"state": "idle"});
+        let composer_drawn = format!("{screen}\n❯\u{a0}\n");
+        for (name, input, harness, expected) in [
+            ("saved screen", screen, Harness::Claude, &migration),
+            ("modal alone", modal, Harness::Claude, &migration),
+            ("banner alone", banner, Harness::Claude, &unjudged),
+            (
+                "no decline footer",
+                without_footer,
+                Harness::Claude,
+                &unjudged,
+            ),
+            (
+                "composer below old dialog",
+                &composer_drawn,
+                Harness::Claude,
+                &idle,
+            ),
+            ("other harness", screen, Harness::Codex, &unjudged),
+        ] {
+            let actual = judge(input, harness, &ProcessReading::HarnessUp, None);
+            assert_eq!(&serde_json::to_value(actual).unwrap(), expected, "{name}");
+        }
+    }
 
     // Excerpts of 200-column captures from tmux 3.8 (capture-pane -p -N)
     // and Herdr Core 0.1.22 (hc read --lines 0). The same installed version

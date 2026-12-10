@@ -18,8 +18,13 @@ fi
 # It launches no model and reaches no account; it stands in for a harness on
 # a private server until its stdin closes, which a kill-server or a window
 # kill does.
-printf '\xe2\x9d\xaf\xc2\xa0\n'
-printf '  ? for shortcuts\n'
+draw_composer() {
+  printf '\xe2\x9d\xaf\xc2\xa0\n'
+  printf '  ? for shortcuts\n'
+}
+if [ ! -f .stub-auto-mode-migration ]; then
+  draw_composer
+fi
 session="stub-$$"
 fixed=
 resume=
@@ -44,6 +49,27 @@ if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
   else
     printf '{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"%s","cwd":"%s"}\n' "$session" "$cwd" > "$rows"
   fi
+fi
+if [ -f .stub-auto-mode-migration ]; then
+  IFS= read -r migration < .stub-auto-mode-migration
+  mode=$(stty -g) || exit 1
+  stty -echo -icanon min 1 time 0 || exit 1
+  printf '%s\n' \
+    '  Make auto mode your default permission mode?' \
+    '  ❯ Yes, set auto mode as my default permission mode' \
+    '    No, keep bypass permissions' \
+    '  Not answered yet · ↑/↓ to choose · esc to decline'
+  while IFS= read -r -n 1 key; do
+    if [ "$key" = $'\033' ]; then
+      printf '%s\n' Escape >> .stub-auto-mode-keys
+      [ "$migration" != clear ] || break
+    else
+      printf '%s\n' other >> .stub-auto-mode-keys
+    fi
+  done
+  stty "$mode" || exit 1
+  printf '\033[2J\033[H'
+  draw_composer
 fi
 while IFS= read -r line; do
   [ -n "$rows" ] || continue

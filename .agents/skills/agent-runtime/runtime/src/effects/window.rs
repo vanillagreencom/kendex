@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use super::host::{Foreground, Observed, Recorded, Runner, SessionFloor, unanswering};
 use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::intent::{
     HerdrAttempt, HerdrOpened, HerdrOpening, Obligation, OpenedPane, Opening, OpeningMeta, Phase,
     Role, TerminalHost, TmuxOpening,
@@ -48,9 +48,8 @@ pub enum Polled {
     Ready { identity: Recorded<Identity> },
     /// The pane is gone: the exec'd harness exited.
     Gone,
-    /// The bound passed; the last reading is carried for the record, with the
-    /// recorded harness identity where the reading named one and the tail of
-    /// the screen judged ([`observe::screen_tail`]).
+    /// The bound passed or the pre-brief wait reached a modal it can decline.
+    /// Carry the recorded identity and screen tail with the reading.
     Pending {
         identity: Option<Recorded<Identity>>,
         reading: ProcessReading,
@@ -60,6 +59,18 @@ pub enum Polled {
     /// The bound passed with the pane unreadable: the host did not answer
     /// for it, so nothing about it is settled.
     Unobservable { cause: &'static str },
+}
+
+enum ScreenPoll {
+    Ready,
+    Hold,
+    Retry,
+}
+
+impl ScreenPoll {
+    fn accepting(accepted: bool) -> Self {
+        if accepted { Self::Ready } else { Self::Retry }
+    }
 }
 
 /// How the wait for the delivered turn ended. An unconfirmed turn carries
@@ -96,7 +107,7 @@ fn retry_brief_submit(
 ) {
     // Charge the attempt if the host cannot confirm its send.
     *presses += 1;
-    if let Err(e) = terminal.press_enter(identity) {
+    if let Err(e) = terminal.press_key(identity, host::ControllerKey::Enter) {
         *submit_error = Some(json!(crate::protocol::Refusal::from(&e)));
     }
 }
@@ -937,7 +948,80 @@ impl Operation<'_> {
         accept: &dyn Fn(&State) -> bool,
     ) -> Result<Polled> {
         let deadline = self.verify_deadline()?;
-        self.await_state_until(terminal, harness, owns, recorded, accept, deadline)
+        self.await_state_until(
+            terminal,
+            harness,
+            owns,
+            recorded,
+            &|state| ScreenPoll::accepting(accept(state)),
+            deadline,
+        )
+    }
+
+    pub(crate) fn await_claude_paste_screen(
+        &mut self,
+        terminal: &Runner,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: &Identity,
+    ) -> Result<Polled> {
+        let deadline = self.verify_deadline()?;
+        self.await_state_until(
+            terminal,
+            Harness::Claude,
+            owns,
+            Some(recorded),
+            &|state| {
+                if state.auto_mode_migration() {
+                    ScreenPoll::Hold
+                } else {
+                    ScreenPoll::accepting(*state == State::Idle)
+                }
+            },
+            deadline,
+        )
+    }
+
+    /// Reserve this transfer's only Escape, then re-read the same foreground,
+    /// its dialog and its account. An interrupted or unanswered send keeps
+    /// the reservation so a reconcile can only observe what followed it.
+    pub(crate) fn decline_auto_mode_migration(
+        &mut self,
+        terminal: &Runner,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: &Identity,
+        account_matches: &dyn Fn(u32) -> bool,
+    ) -> Result<Option<Error>> {
+        let mut transfer = self
+            .transfer()
+            .ok_or_else(|| Error::refused("auto-mode-decline-needs-transfer", &[]))?;
+        if transfer.auto_mode_decline.is_some() {
+            return Ok(None);
+        }
+        transfer.auto_mode_decline = Some(recorded.clone());
+        self.record_transfer(transfer)?;
+        match self.read_runner_screen(terminal, Harness::Claude, owns, Some(recorded))? {
+            Reading::Live((
+                Foreground {
+                    harness: Some(identity),
+                    ..
+                },
+                state,
+                _,
+            )) if state.auto_mode_migration() => {
+                let current = identity.identity();
+                if !account_matches(current.pid) {
+                    return Ok(Some(Error::refused(
+                        "auto-mode-decline-account-unproved",
+                        &[],
+                    )));
+                }
+                Ok(terminal
+                    .press_key(Some(current), host::ControllerKey::Escape)
+                    .err())
+            }
+            Reading::Unreadable { cause } => Ok(Some(Error::refused(cause, &[]))),
+            Reading::Live(_) | Reading::Gone => Ok(None),
+        }
     }
 
     fn await_state_until(
@@ -946,24 +1030,35 @@ impl Operation<'_> {
         harness: Harness,
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
-        accept: &dyn Fn(&State) -> bool,
+        inspect: &dyn Fn(&State) -> ScreenPoll,
         deadline: Instant,
     ) -> Result<Polled> {
         loop {
+            let mut stop = false;
             let polled = match self.read_runner_screen(terminal, harness, owns, recorded)? {
                 Reading::Gone => return Ok(Polled::Gone),
-                Reading::Live((Foreground { reading, harness }, state, screen)) => match harness {
-                    Some(identity) if accept(&state) => return Ok(Polled::Ready { identity }),
-                    harness => Polled::Pending {
+                Reading::Live((Foreground { reading, harness }, state, screen)) => {
+                    let harness = match harness {
+                        Some(identity) => {
+                            match inspect(&state) {
+                                ScreenPoll::Ready => return Ok(Polled::Ready { identity }),
+                                ScreenPoll::Hold => stop = true,
+                                ScreenPoll::Retry => {}
+                            }
+                            Some(identity)
+                        }
+                        None => None,
+                    };
+                    Polled::Pending {
                         identity: harness,
                         reading,
                         state,
                         screen_tail: observe::screen_tail(&screen),
-                    },
-                },
+                    }
+                }
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
             };
-            if self.now() >= deadline {
+            if stop || self.now() >= deadline {
                 return Ok(polled);
             }
             self.sleep(POLL);
@@ -990,7 +1085,7 @@ impl Operation<'_> {
                 harness,
                 owns,
                 recorded,
-                &|state| !holds(state),
+                &|state| ScreenPoll::accepting(!holds(state)),
                 deadline,
             );
         }

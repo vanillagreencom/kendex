@@ -47,7 +47,7 @@ disallowed-methods = [
     { path = "agent_runtime::host::HerdrTerminal::send", reason = "agent-runtime delivers input only after checking the terminal and exact process" },
     { path = "agent_runtime::host::HerdrTerminal::press", reason = "agent-runtime delivers keys only after checking the terminal and exact process" },
     { path = "agent_runtime::host::HerdrTerminal::send_attempt", reason = "agent-runtime alone owns a mixed opening's guarded delivery" },
-    { path = "agent_runtime::host::HerdrTerminal::enter_attempt", reason = "agent-runtime alone advances a mixed opening's guarded input" },
+    { path = "agent_runtime::host::HerdrTerminal::press_attempt", reason = "agent-runtime alone advances a mixed opening's guarded input" },
     { path = "agent_runtime::host::HerdrTerminal::stop", reason = "agent-runtime retires only the recorded terminal's original process" },
     { path = "agent_runtime::host::HerdrController::live", reason = "agent-runtime owns controller observation on the recorded core" },
     # processes

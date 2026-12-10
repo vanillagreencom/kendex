@@ -57,13 +57,24 @@ impl Runner {
         }
     }
 
-    pub(super) fn press_enter(&self, identity: Option<&Identity>) -> Result<()> {
+    pub(super) fn press_key(
+        &self,
+        identity: Option<&Identity>,
+        key: host::ControllerKey,
+    ) -> Result<()> {
         match self {
-            Self::Tmux(pane) => host::send_key(pane, "Enter"),
-            Self::Herdr(herdr) => herdr.terminal.enter_attempt(
+            Self::Tmux(pane) => host::send_key(
+                pane,
+                match key {
+                    host::ControllerKey::Enter => "Enter",
+                    host::ControllerKey::Escape => "Escape",
+                },
+            ),
+            Self::Herdr(herdr) => herdr.terminal.press_attempt(
                 &herdr.original,
                 identity.ok_or_else(|| Error::refused("hc-foreground-not-standing", &[]))?,
                 &herdr.attempt,
+                key,
             ),
         }
     }

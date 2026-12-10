@@ -740,6 +740,106 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
 }
 
 #[test]
+fn a_claude_transfer_declines_auto_mode_once_before_the_recorded_brief() {
+    for (migration, replay, expected_outcome, generation) in [
+        ("clear", false, "confirmed", 4),
+        ("sticky", false, "failed", 3),
+        ("sticky", true, "failed", 3),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = suite_runner(&server, "stub-confirm");
+        runner.verify = Some(3);
+        runner.init_fleet();
+        let root = runner.state_dir();
+        std::fs::write(
+            root.join(".stub-auto-mode-migration"),
+            format!("{migration}\n"),
+        )
+        .unwrap();
+        let brief = root.join("handoff.md");
+        std::fs::write(&brief, "HANDOFF\n").unwrap();
+        let predecessor = Owned::sleep();
+        plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+        let intent = if replay {
+            let pane = server.open_stub("successor", "stub-confirm", root, root);
+            let identity = await_named(&server, &pane, "claude");
+            wait_until("Claude draws the migration footer", SETTLE, || {
+                let captured = tmux(&server.socket, &["capture-pane", "-p", "-t", &pane]);
+                String::from_utf8_lossy(&captured.stdout).contains("esc to decline")
+            });
+            let opened = phase("window-opened", &server, &pane, now_ms(), Some(&brief));
+            let mut intent = transfer_intent(Some(opened), None);
+            intent["cause"] = json!("live");
+            let standing = intent["obligations"]["standing"].as_array_mut().unwrap();
+            let marker = standing
+                .iter_mut()
+                .find(|row| row["kind"] == "tmux-transfer")
+                .unwrap();
+            marker["progress"]["auto_mode_decline"] = json!(identity);
+            standing.push(json!({
+                "kind": "process", "role": "runner", "pid": identity.pid, "start": identity.start,
+            }));
+            let mut fleet = runner.fleet();
+            fleet["intents"] = json!([intent]);
+            runner.write_fleet(&fleet);
+            // Start at the crash boundary after the reserved key reached Claude.
+            let pressed = tmux(&server.socket, &["send-keys", "-t", &pane, "Escape"]);
+            assert!(pressed.status.success(), "{}", stderr(&pressed));
+            wait_until("Claude receives the first Escape", SETTLE, || {
+                root.join(".stub-auto-mode-keys").is_file()
+            });
+            runner.reconcile_one()["intent"].clone()
+        } else {
+            let mut request = transfer_request(&server, root);
+            request["brief_file"] = json!(brief);
+            runner.transfer_started(&request);
+            runner.wait_intent_settled("request-transfer:", SETTLE)
+        };
+        assert_eq!(
+            intent["outcome"], expected_outcome,
+            "{migration} replay={replay}: {intent}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(".stub-auto-mode-keys")).unwrap(),
+            "Escape\n",
+            "{migration}: exactly one decline before the composer"
+        );
+        let fleet = runner.fleet();
+        assert_eq!(
+            fleet["intents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|intent| intent["op"] == "request-transfer")
+                .count(),
+            1,
+            "{migration}: {fleet}"
+        );
+        assert_eq!(fleet["controller"]["generation"], generation, "{migration}");
+        if migration == "clear" {
+            let session_id = fleet["controller"]["session_id"].as_str().unwrap();
+            let file = project_dir(root, root).join(format!("{session_id}.jsonl"));
+            assert_eq!(file_turns(&file), ["HANDOFF"]);
+            let transcript = std::fs::read_to_string(file).unwrap();
+            assert!(transcript.lines().any(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["type"] == "assistant" && row["message"]["content"][0]["text"] == "Ready."
+            }));
+            assert!(!live(predecessor.pid()));
+        } else {
+            assert!(runner.stub_turns(root, root).is_empty());
+            assert_eq!(intent["observation"]["cause"], "auto-mode-migration-open");
+            assert_eq!(
+                intent["observation"]["state"]["dialog"],
+                "auto-mode-migration"
+            );
+            assert!(live(predecessor.pid()));
+        }
+    }
+}
+
+#[test]
 fn a_live_transfer_with_a_delivered_brief_and_no_answer_keeps_the_predecessor() {
     use std::time::SystemTime;
 

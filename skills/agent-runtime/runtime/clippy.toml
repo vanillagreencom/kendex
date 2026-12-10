@@ -28,7 +28,7 @@ disallowed-methods = [
     { path = "agent_runtime::effects::close_idle_shell", reason = "the session's idle shell is closed only by the controller's publication, once its runner is published and its pane kept" },
     { path = "agent_runtime::host::HerdrCore::run_controller_guarded", reason = "a controller terminal is opened only through its journalled operation" },
     { path = "agent_runtime::host::HerdrTerminal::send_attempt", reason = "the opening operation owns its one guarded delivery" },
-    { path = "agent_runtime::host::HerdrTerminal::enter_attempt", reason = "only the opening operation advances its own guarded input" },
+    { path = "agent_runtime::host::HerdrTerminal::press_attempt", reason = "only the opening operation advances its own guarded input" },
     # processes
     { path = "agent_runtime::process::stop_tree", reason = "a process is signalled only through the operation handle's token, `signalled` written first, or the session command's exact stop" },
     { path = "agent_runtime::process::stop_identities", reason = "a process is signalled only through the operation handle's token, `signalled` written first, or the session command's exact stop" },
