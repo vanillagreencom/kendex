@@ -214,9 +214,9 @@ For a worker's `idle-after-return` or a recovery event such as a stop, exit, win
 
 ### `watch-step-failed`
 
-`EVENT watch-step-failed step=[DUTY] count=[N]`: the named duty failed, whole or in part, `N` times in a row. The line prints on the first failure and on every `ORCH_OVERSEER_MARK_REPEAT`th after. The duty runs again at its next cadence, and the other duties go on.
+`EVENT watch-step-failed step=[STEP] count=[N]` means the named duty or account reset pass failed, in whole or in part, `N` times in a row. The line prints on the first failure and on every `ORCH_OVERSEER_MARK_REPEAT`th after. A duty runs again at its next cadence. For `step=account-reset`, the roster read or a launch check failed. Handle the rows the pass could judge. The next heartbeat or outstanding reset reads the roster and checks launches again.
 
-1. Read the cause in `oversee-watch.err` beside the fleet state, under the same `watch-step-failed step=[DUTY] count=[N]` words.
+1. Read the cause in `oversee-watch.err` beside the fleet state, under the same `watch-step-failed step=[STEP] count=[N]` words.
 2. Correct what the cause names. Correct a malformed fleet record against [workflow-state.md § Oversee state](../schemas/workflow-state.md#oversee-state).
 
 A lane whose mail, clone or state read fails draws no other line; this one names it. The hosted words under it:
@@ -894,6 +894,10 @@ A refused `write`:
 - `report-unjudged cause=summary-stale ask=[ID]`: the summary cites a closed owner ask. Summarize again against `lane-mail pending --item overseer --to owner`, and run the same `write`.
 - Any other refusal names its cause on its first stderr line. Fix it and run the report again. Where it stands, tell the owner the report is blocked and why.
 
+### `account-reset`
+
+`EVENT account-reset at=[UTC]` heads the launch checks from an account read between heartbeats. Handle any [`account`](#account) events immediately above it. Apply [heartbeat step 4](#heartbeat) to the following `owed` and `launch-queue` rows. Run live selection for work that can start.
+
 ### `heartbeat`
 
 `EVENT heartbeat loops=[N] interval=[N]s since=[UTC|none]`, then its body. The `account` and `lane-ended` lines just above it are this pass's: handle them first. Take the body's lines in order.
@@ -916,14 +920,14 @@ Before judging launch holds, run [§ Reconcile answered owner asks](#reconcile-a
 3. Read the account and verification lines.
    - The `account-roster` lines are the fleet's capacity as the account judge reads it. Route them per § `account`. `account-roster unread` means the watch read no account, never that none has room.
    - If the heartbeat carries `verifying [ITEM] box=[N] ... status=waiting ...` lines, run [verify.md](../workflows/verify.md) once with those box lines. Its evidence steps decide which boxes can be exercised early.
-4. Each `owed [ITEM] state=[STATE] priority=[N] lane=[LANE] verdict=[VERDICT]` line is an item the tracker holds as owed work. It has no running or preparing record. Parked records appear here, not in the queue checks. The heartbeat interleaves `owed` and `launch-queue` rows by tracker priority, Urgent first and unset last. At equal priority, owed rows keep item ID order and queued rows keep queue order. Choose ties under [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work).
+4. Each `owed [ITEM] state=[STATE] priority=[N] lane=[LANE] verdict=[VERDICT]` line is an item the tracker holds as owed work. It has no running or preparing record. Parked records appear here, not in the queue checks. The watch interleaves `owed` and `launch-queue` rows by tracker priority, Urgent first and unset last. At equal priority, owed rows keep item ID order and queued rows keep queue order. Choose ties under [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work).
    - `launch-order advisory cause=ranking-evidence-not-current` marks order the watch cannot judge from current evidence. The watch issues no priority deferrals on that evidence. Choose from the live tracker under [oversee.md § 2](../workflows/oversee.md#2-select-work).
    - `verdict=outranked by=[ITEM]` on either row means that individually eligible candidates of strictly higher priority could use all free ordinary worker places. It names one at the highest priority. A held or unread candidate, a park that has not released, a walled resume, a join or a resume replacing its own charged reservation or standing sandbox does not count toward those places. Reconsider after each launch or refusal: a launch can take a file another higher row needs.
    - A `backlog` or `todo` line names only an item the holds of [oversee.md § 2](../workflows/oversee.md#2-select-work) step 1 leave startable.
    - An `in-progress` or `in-review` item held by the `blocked` label has no owed line. For other started items, the `verdict=queue` gate below judges what holds launch.
    - `verdict=queue`: gate and order the item under [oversee.md § 2](../workflows/oversee.md#2-select-work). This verdict does not release a park. For a parked item, confirm the resume is due before using [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch). Tell the owner of a failed launch or relaunch, with the reason it cannot run, in the chat and in the next report's summary.
    - `verdict=merged [DELIVERY]`: the record carries the cycle of that merge while the tracker still holds the item open. Where the merge finished the item, complete it in the tracker. Where the item went back to work after it, queue it as for `queue`.
-   - `verdict=dated harness=[H] until=[UTC]`: the recorded recovery account is walled, or the chooser finds no room for that harness and model. Launch and queue nothing. When first judged so, name the item with its `until=` in the chat and in that summary. Each heartbeat judges it again.
+   - `verdict=dated harness=[H] until=[UTC]`: the recorded recovery account is walled, or the chooser finds no room for that harness and model. Launch and queue nothing. When first judged so, name the item with its `until=` in the chat and in that summary. The watch checks again on the next heartbeat or account reset.
    - `verdict=unjudged harness=[H]`: the account or launch check could not admit the work. An unread check names its cause on stderr. The next heartbeat judges it again.
    - `verdict=launch-blocked blockers=[ITEMS]` names the launch blockers on an item or its ancestors. A stopped or parked resume with this verdict does not compete for a place.
    - When the lane cap has room or a stopped item replaces its own charged reservation or standing sandbox, `launch-queue [ITEM] verdict=[VERDICT]` gives this pass's read-only launch check for a queued item with no running, preparing or parked record.
