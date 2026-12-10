@@ -416,30 +416,6 @@ impl ContextSample {
     }
 }
 
-/// A Codex reading is due at its first whole-token mark. The window share
-/// rounds up so a fractional token never lowers the configured percentage.
-pub(crate) fn codex_mark(
-    window: Option<u64>,
-    compaction_limit: Option<u64>,
-    cap: u64,
-    pct: u32,
-    reserve: Option<u64>,
-) -> (u64, &'static str) {
-    let (mark, source) = [
-        (window_mark(window, pct, true), "window-percent"),
-        (compaction_limit, "compaction-limit"),
-    ]
-    .into_iter()
-    .fold(
-        (cap, "token-cap"),
-        |(mark, source), (candidate, by)| match candidate {
-            Some(candidate) if candidate < mark => (candidate, by),
-            _ => (mark, source),
-        },
-    );
-    (mark.saturating_sub(reserve.unwrap_or(0)), source)
-}
-
 /// A reading's window mark with no reserve: `pct` percent of the window,
 /// rounded down, `pct` held to [`CONTEXT_PCT_CEILING`].
 pub(crate) fn plain_window_mark(window: Option<u64>, pct: u32) -> Option<u64> {
@@ -458,15 +434,48 @@ fn window_mark(window: Option<u64>, pct: u32, round_up: bool) -> Option<u64> {
     Some(mark as u64)
 }
 
-/// Judge the recorded counts against the cap, window share and a known
-/// Codex compaction limit. An attached-launch reserve lowers each mark.
-/// Below the marks a reading with no window stays unmeasured.
-fn handoff_judgment(
+pub(crate) struct ContextJudgment {
     sample: ContextSample,
     cap: u64,
     pct: u32,
     reserve: Option<u64>,
-) -> (Option<bool>, Value) {
+    cap_mark: u64,
+    window_mark: Option<i128>,
+    pub(crate) codex_mark: Option<(u64, &'static str)>,
+    due: Option<bool>,
+}
+
+impl ContextJudgment {
+    fn decision(&self) -> Value {
+        let mut decision = json!({
+            "tokens": self.sample.tokens,
+            "window": self.sample.window.filter(|w| *w > 0),
+            "cap": self.cap,
+            "mark_pct": self.pct,
+            "cap_mark": self.cap_mark,
+            "window_mark": self.window_mark,
+            "reserve_applied": self.reserve.is_some(),
+            "reserve_tokens": self.reserve.unwrap_or(0),
+        });
+        if let (ContextRule::Codex { compaction_limit }, Some((mark, source))) =
+            (self.sample.rule, self.codex_mark)
+        {
+            decision["compaction_limit"] = json!(compaction_limit);
+            decision["context_mark_tokens"] = json!(mark);
+            decision["context_mark_source"] = json!(source);
+        }
+        decision
+    }
+}
+
+/// Below the marks a reading with no window stays unmeasured. Codex and
+/// reserved readings are due at the first whole token at or past the share.
+pub(crate) fn handoff_judgment(
+    sample: ContextSample,
+    cap: u64,
+    pct: u32,
+    reserve: Option<u64>,
+) -> ContextJudgment {
     let ContextSample {
         tokens,
         window,
@@ -480,31 +489,51 @@ fn handoff_judgment(
         .then(|| window_mark(window, pct, inclusive))
         .flatten()
         .map(|mark| i128::from(mark) - i128::from(reserved));
-    let mut decision = json!({
-        "tokens": tokens,
-        "window": window.filter(|w| *w > 0),
-        "cap": cap,
-        "mark_pct": pct.min(CONTEXT_PCT_CEILING),
-        "cap_mark": cap_mark,
-        "window_mark": window_mark,
-        "reserve_applied": reserve.is_some(),
-        "reserve_tokens": reserved,
-    });
-    if let ContextRule::Codex { compaction_limit } = rule {
-        let (mark, source) = codex_mark(window, compaction_limit, cap, pct, reserve);
-        decision["compaction_limit"] = json!(compaction_limit);
-        decision["context_mark_tokens"] = json!(mark);
-        decision["context_mark_source"] = json!(source);
-        let due = (tokens >= mark)
+    let codex_mark = match rule {
+        ContextRule::Standard => None,
+        ContextRule::Codex { .. } if reserve.is_some() && cap_mark == 0 => Some((0, "token-cap")),
+        ContextRule::Codex { compaction_limit } => {
+            let (mark, source) = [
+                (window_mark, "window-percent"),
+                (
+                    compaction_limit.map(|limit| i128::from(limit) - i128::from(reserved)),
+                    "compaction-limit",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(mark, source)| mark.map(|mark| (mark, source)))
+            .fold(
+                (i128::from(cap_mark), "token-cap"),
+                |earliest, candidate| {
+                    if candidate.0 < earliest.0 {
+                        candidate
+                    } else {
+                        earliest
+                    }
+                },
+            );
+            Some((mark.max(0) as u64, source))
+        }
+    };
+    let due = match codex_mark {
+        Some((mark, _)) => (tokens >= mark)
             .then_some(true)
-            .or(window_mark.map(|_| false));
-        return (due, decision);
+            .or(window_mark.map(|_| false)),
+        None => (tokens >= cap_mark).then_some(true).or_else(|| {
+            let tokens = i128::from(tokens);
+            window_mark.map(|mark| tokens > mark || inclusive && tokens == mark)
+        }),
+    };
+    ContextJudgment {
+        sample,
+        cap,
+        pct: pct.min(CONTEXT_PCT_CEILING),
+        reserve,
+        cap_mark,
+        window_mark,
+        codex_mark,
+        due,
     }
-    let due = (tokens >= cap_mark).then_some(true).or_else(|| {
-        let tokens = i128::from(tokens);
-        window_mark.map(|mark| tokens > mark || inclusive && tokens == mark)
-    });
-    (due, decision)
 }
 
 /// The `marks` verb's lane form: a lane's context reading under the one
@@ -525,13 +554,13 @@ pub fn lane_marks(
     let pct = settings.marks.context_pct.get()?;
     let cap = settings.marks.context_tokens.get()?;
     let judged = |reserve: Option<u64>| {
-        let (due, decision) = handoff_judgment(sample, cap, pct, reserve);
-        let context = match due {
+        let judged = handoff_judgment(sample, cap, pct, reserve);
+        let context = match judged.due {
             Some(true) => "due",
             Some(false) => "room",
             None => "unmeasured",
         };
-        json!({"context": context, "context_decision": decision})
+        json!({"context": context, "context_decision": judged.decision()})
     };
     let mut reply = judged(None);
     reply["tokens"] = json!(sample.tokens);
@@ -585,8 +614,8 @@ pub struct MarksAsk<'a> {
     pub fleet_path: &'a Path,
     pub host: &'a crate::ops::Host<'a>,
     pub caller: &'a Caller,
-    /// `TOKENS:WINDOW`, the reading the native turn end took; none judges the
-    /// account marks alone.
+    /// The native turn end's reading in the [`ContextSample`] format.
+    /// An omitted reading leaves the context mark unjudged.
     pub context: Option<&'a str>,
     /// The cap of the level the judge picks on the caller's harness
     /// process's path, read only where the memory mark is set.
@@ -635,8 +664,8 @@ fn judge_marks_with_clock(
         None => (ContextRead::Unjudged, None),
         Some(sample) => {
             let ContextSample { tokens, window, .. } = sample;
-            let (due, decision) = handoff_judgment(sample, context_cap, context_pct, None);
-            let read = match due {
+            let judged = handoff_judgment(sample, context_cap, context_pct, None);
+            let read = match judged.due {
                 Some(true) => ContextRead::Due { tokens, window },
                 Some(false) => ContextRead::Room {
                     tokens,
@@ -644,7 +673,7 @@ fn judge_marks_with_clock(
                 },
                 None => ContextRead::Unmeasured,
             };
-            (read, Some(decision))
+            (read, Some(judged.decision()))
         }
     };
     // A due reading answers before the account is read: the mark that
@@ -4642,7 +4671,7 @@ exit 1
             pct,
             reserve,
         )
-        .0
+        .due
     }
 
     /// Room is never read past the token cap, at the window share itself,
@@ -4694,7 +4723,7 @@ exit 1
         assert_eq!(handoff_due(499_999, None, cap, 90, reserve), None);
         assert_eq!(handoff_due(500_000, None, cap, 90, reserve), Some(true));
         let sample = parse_context("67964:131072").unwrap();
-        let (_, decision) = handoff_judgment(sample, cap, 90, Some(50_000));
+        let decision = handoff_judgment(sample, cap, 90, Some(50_000)).decision();
         assert_eq!(decision["cap_mark"], json!(600_000));
         assert_eq!(decision["window_mark"], json!(67_965));
         assert_eq!(decision["reserve_applied"], json!(true));
@@ -4719,15 +4748,48 @@ exit 1
             )
             .unwrap();
             let sample = parse_context(&record.context_arg().unwrap()).unwrap();
-            let (judged, decision) = handoff_judgment(sample, 650_000, 90, None);
-            assert_eq!(judged, Some(due), "{record:?}");
+            let judged = handoff_judgment(sample, 650_000, 90, None);
+            let decision = judged.decision();
+            assert_eq!(judged.due, Some(due), "{record:?}");
             assert_eq!(decision["context_mark_tokens"], mark, "{record:?}");
             assert_eq!(decision["context_mark_source"], source, "{record:?}");
         }
-        let (_, decision) =
-            handoff_judgment(parse_context("900:1001:").unwrap(), 650_000, 90, None);
+        let decision =
+            handoff_judgment(parse_context("900:1001:").unwrap(), 650_000, 90, None).decision();
         assert_eq!(decision["window_mark"], 901);
         assert_eq!(decision["context_mark_tokens"], 901);
+
+        let exhausted = handoff_judgment(
+            parse_context("350000:475000:").unwrap(),
+            650_000,
+            90,
+            Some(650_000),
+        );
+        let decision = exhausted.decision();
+        assert_eq!(exhausted.due, Some(true));
+        assert_eq!(decision["window_mark"], Value::Null);
+        assert_eq!(decision["context_mark_tokens"], 0);
+        assert_eq!(decision["context_mark_source"], "token-cap");
+
+        for (compaction, full) in [
+            (json!({}), true),
+            (json!({"compaction_limit": null}), false),
+            (json!({"compaction_limit": 410_000}), false),
+            (json!({"compaction_limit": 475_000}), true),
+        ] {
+            let mut row = json!({"harness": "codex", "tokens": 475_000, "window": 475_000});
+            row.as_object_mut()
+                .unwrap()
+                .extend(compaction.as_object().unwrap().clone());
+            let record = context::ContextRecord::parse(&row.to_string()).unwrap();
+            assert_eq!(record.window_full(Harness::Codex), Some(full), "{row}");
+            let sample = parse_context(&record.context_arg().unwrap()).unwrap();
+            assert_eq!(
+                handoff_judgment(sample, 650_000, 90, None).due,
+                Some(true),
+                "{row}"
+            );
+        }
     }
 
     /// The schedule over the load's account settings: a retirement

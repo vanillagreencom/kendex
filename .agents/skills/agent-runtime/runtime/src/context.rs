@@ -733,12 +733,11 @@ fn session_named(at: &SessionAt) -> Result<Named, RecordUnread> {
 /// command carries none and unset for a session no launch started), over
 /// its home's `config`, as Codex layers its session flags over the user
 /// config. `Some` only where those settings name a whole-number
-/// `model_auto_compact_token_limit` under the `body_after_prefix` scope with
-/// a post-turn threshold of 0 and turn background compaction off in a
-/// spelling this reader classifies, or leave it unnamed:
-/// under the `total` scope Codex caps the limit at 90% of the window, a
-/// post-turn threshold compacts at that share of it, and background
-/// compaction starts by default at 65% (openai/codex rust-v0.172.0,
+/// `model_auto_compact_token_limit` with a supported scope, a post-turn
+/// threshold of 0 and background compaction off. Under `total` the limit
+/// must fit within 90% of the usable rollout window to resolve Codex's
+/// clamp. A post-turn threshold compacts at that share of the window.
+/// Background compaction starts by default at 65% (openai/codex rust-v0.172.0,
 /// `core/src/session/context_window.rs`,
 /// `protocol/src/openai_models.rs` `auto_compact_token_limit`,
 /// `core/src/session/async_compaction.rs` and `core/src/config/mod.rs`
@@ -757,6 +756,7 @@ fn session_named(at: &SessionAt) -> Result<Named, RecordUnread> {
 pub fn codex_compaction_floor(
     overrides: Option<&str>,
     config: &Path,
+    window: Option<u64>,
 ) -> Result<Option<u64>, SettingsUnread> {
     let text = crate::trust::config_text(config, Harness::Codex)
         .map_err(|e| SettingsUnread {
@@ -817,14 +817,26 @@ pub fn codex_compaction_floor(
             return Ok(None);
         }
     }
-    if setting("model_auto_compact_token_limit_scope").as_deref() != Some("body_after_prefix")
-        || setting("model_post_turn_compact_threshold_percent").as_deref() != Some("0")
-    {
+    if setting("model_post_turn_compact_threshold_percent").as_deref() != Some("0") {
         return Ok(None);
     }
-    Ok(setting("model_auto_compact_token_limit")
+    let limit = setting("model_auto_compact_token_limit")
         .filter(|limit| !limit.is_empty() && limit.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|limit| limit.parse::<u64>().ok()))
+        .and_then(|limit| limit.parse::<i64>().ok())
+        .and_then(|limit| u64::try_from(limit).ok());
+    Ok(
+        match setting("model_auto_compact_token_limit_scope").as_deref() {
+            Some("body_after_prefix") => limit,
+            // Codex v0.175.0 clamps the configured total to 90% of the raw
+            // window. The usable window is at most that raw size, so a limit
+            // within 90% of the usable window survives the clamp unchanged.
+            // https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/protocol/src/openai_models.rs#L533-L554
+            Some("total") => window
+                .filter(|&w| w > 0)
+                .and_then(|w| limit.filter(|&limit| u128::from(limit) <= u128::from(w) * 9 / 10)),
+            _ => None,
+        },
+    )
 }
 
 /// Pi's usage fields: input, output and both cache counts, the sum Pi's
@@ -1603,7 +1615,7 @@ mod tests {
                 std::fs::write(&config, body).unwrap();
             }
             assert_eq!(
-                codex_compaction_floor(overrides.as_deref(), &config),
+                codex_compaction_floor(overrides.as_deref(), &config, Some(475_000)),
                 Ok(want),
                 "{row}"
             );
@@ -1611,7 +1623,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config.toml");
         std::fs::create_dir(&config).unwrap();
-        let unread = codex_compaction_floor(Some(&off), &config).unwrap_err();
+        let unread = codex_compaction_floor(Some(&off), &config, None).unwrap_err();
         assert_eq!(unread.file, config);
     }
 

@@ -2919,6 +2919,7 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
             474_305,
             475_000,
             None,
+            "body_after_prefix",
             false,
             427_500,
             "window-percent",
@@ -2928,6 +2929,7 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
             427_499,
             475_000,
             None,
+            "body_after_prefix",
             false,
             427_500,
             "window-percent",
@@ -2937,6 +2939,7 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
             427_500,
             475_000,
             None,
+            "body_after_prefix",
             false,
             427_500,
             "window-percent",
@@ -2946,6 +2949,7 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
             427_500,
             475_000,
             None,
+            "body_after_prefix",
             true,
             427_500,
             "window-percent",
@@ -2954,7 +2958,8 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
         (
             409_999,
             475_000,
-            Some(410_000),
+            Some((410_000, Some(410_000))),
+            "body_after_prefix",
             false,
             410_000,
             "compaction-limit",
@@ -2963,7 +2968,8 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
         (
             410_000,
             475_000,
-            Some(410_000),
+            Some((410_000, Some(410_000))),
+            "body_after_prefix",
             false,
             410_000,
             "compaction-limit",
@@ -2972,7 +2978,8 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
         (
             427_500,
             475_000,
-            Some(450_000),
+            Some((450_000, Some(450_000))),
+            "body_after_prefix",
             false,
             427_500,
             "window-percent",
@@ -2981,27 +2988,58 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
         (
             650_000,
             1_000_000,
-            Some(800_000),
+            Some((800_000, Some(800_000))),
+            "body_after_prefix",
             false,
             650_000,
             "token-cap",
             true,
         ),
+        (
+            410_000,
+            475_000,
+            Some((410_000, Some(410_000))),
+            "total",
+            false,
+            410_000,
+            "compaction-limit",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            Some((427_500, Some(427_500))),
+            "total",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
+        (
+            427_500,
+            475_000,
+            Some((427_501, None)),
+            "total",
+            false,
+            427_500,
+            "window-percent",
+            true,
+        ),
     ];
     let pane = "%3";
     let session = "native-1";
-    for (tokens, window, limit, unread, mark, source, reached) in rows {
+    for (tokens, window, limit, scope, unread, mark, source, reached) in rows {
         let world = TurnWorld::new();
         let account = world.root.join("accounts/codex-1");
         let sessions = account.join("sessions/2026/12/10");
         fs::create_dir_all(&sessions).unwrap();
         let config = account.join("config.toml");
-        if let Some(limit) = limit {
+        if let Some((configured, _)) = limit.filter(|_| scope != "total") {
             fs::write(
                 &config,
                 format!(
-                    "model_auto_compact_token_limit = {limit}\n\
-                     model_auto_compact_token_limit_scope = \"body_after_prefix\"\n\
+                    "model_auto_compact_token_limit = {configured}\n\
+                     model_auto_compact_token_limit_scope = \"{scope}\"\n\
                      model_post_turn_compact_threshold_percent = 0\n"
                 ),
             )
@@ -3038,11 +3076,22 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
             ),
             ("ORCH_HANDOFF_CONTEXT_PCT".to_owned(), "90".to_owned()),
         ]);
+        if let Some((configured, _)) = limit.filter(|_| scope == "total") {
+            env.push((
+                "ORCH_COMPACTION_OVERRIDES".to_owned(),
+                json!({"harness": "codex", "settings": {
+                    "model_auto_compact_token_limit": configured.to_string(),
+                    "model_auto_compact_token_limit_scope": scope,
+                    "model_post_turn_compact_threshold_percent": "0",
+                }})
+                .to_string(),
+            ));
+        }
         let payload = json!({"session_id": session, "transcript_path": transcript});
         let out = world.turn(&world.checkout, "codex", &[], &payload.to_string(), &env);
         let record = fs::read(world.checkout.join("tmp/lane-mail/overseer/context.json")).unwrap();
         let record: Value = serde_json::from_slice(&record).unwrap();
-        let row = format!("{tokens}/{window} with limit {limit:?}, unread {unread}");
+        let row = format!("{tokens}/{window} with {scope} limit {limit:?}, unread {unread}");
         assert_eq!(record["tokens"], tokens, "{row}");
         assert_eq!(record["window"], window, "{row}");
         assert_eq!(record["used_pct"], tokens * 100 / window, "{row}");
@@ -3052,7 +3101,11 @@ fn a_codex_controller_hands_over_at_the_earliest_context_mark() {
                 .is_some_and(|s| s.contains("token_count")),
             "{row}: {record}"
         );
-        assert_eq!(record["compaction_limit"], json!(limit), "{row}");
+        assert_eq!(
+            record["compaction_limit"],
+            json!(limit.and_then(|(_, expected)| expected)),
+            "{row}"
+        );
         assert_eq!(record["context_mark_tokens"], mark, "{row}");
         assert_eq!(record["context_mark_source"], source, "{row}");
         assert_eq!(

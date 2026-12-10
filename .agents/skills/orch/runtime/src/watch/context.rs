@@ -16,7 +16,7 @@
 //! the watch also requires a lead prompt between the reading and that
 //! Stop; `unmeasured`, a record carrying
 //! a gap instead of a reading, said to the overseer once and to the owner
-//! on the next pass; and `wedged`, a reading that fills the window with no
+//! on the next pass; and `wedged`, a reading that fills a verified limit with no
 //! Stop row after it, which the observation duty reads as the session gone
 //! (`source=context`). A reading the judge cannot take is noted on stderr
 //! and settles nothing.
@@ -106,7 +106,18 @@ impl ContextRecord {
         let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
         let count = |key: &str| fields.get(key).and_then(Value::as_u64);
         let harness = text("harness");
-        let codex = (harness.as_deref() == Some("codex") && tokens.is_some()).then(|| {
+        let capacity_source = text("capacity_source");
+        let codex = (harness.as_deref() == Some("codex")
+            && tokens.is_some()
+            && (capacity_source.is_some()
+                || [
+                    "compaction_limit",
+                    "context_mark_tokens",
+                    "context_mark_source",
+                ]
+                .iter()
+                .any(|&key| fields.contains_key(key))))
+        .then(|| {
             Box::new(CodexContextMark {
                 compaction_limit: count("compaction_limit"),
                 tokens: count("context_mark_tokens"),
@@ -118,7 +129,7 @@ impl ContextRecord {
             tokens,
             window: count("window"),
             model: text("model"),
-            capacity_source: text("capacity_source"),
+            capacity_source,
             codex,
             session_id: text("session_id"),
             pane_key: text(PANE_KEY_FIELD),
@@ -207,9 +218,12 @@ impl ContextRecord {
             ContextSample {
                 tokens: self.tokens?,
                 window: self.window,
-                rule: if let Some(codex) = &self.codex {
+                rule: if self.harness.as_deref() == Some("codex") {
                     ContextRule::Codex {
-                        compaction_limit: codex.compaction_limit,
+                        compaction_limit: self
+                            .codex
+                            .as_ref()
+                            .and_then(|codex| codex.compaction_limit),
                     }
                 } else {
                     ContextRule::Standard
@@ -223,6 +237,8 @@ impl ContextRecord {
     /// sourced from the session's declaration is its hard limit. An older
     /// or unsourced Claude record can carry the auto-compact point, so use
     /// the model fallback where possible. Copilot can compact at its window.
+    /// Codex records without compaction fields predate rollout windows
+    /// being recorded independently of verified compaction settings.
     /// `None` if a reading is absent.
     pub fn window_full(&self, harness: Harness) -> Option<bool> {
         let window = self.window.filter(|w| *w > 0);
@@ -238,7 +254,12 @@ impl ContextRecord {
                 .as_deref()
                 .and_then(|model| harness.context_capacity(model))
                 .or(window),
-            Harness::Codex | Harness::Pi => window,
+            Harness::Codex => window.filter(|&window| {
+                self.codex
+                    .as_ref()
+                    .is_none_or(|codex| codex.compaction_limit.is_some_and(|limit| limit >= window))
+            }),
+            Harness::Pi => window,
         };
         let tokens = self.tokens?;
         Some(limit.is_some_and(|limit| tokens >= limit))

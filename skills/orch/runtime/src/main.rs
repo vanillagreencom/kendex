@@ -372,7 +372,8 @@ enum Verb {
         #[command(flatten)]
         target: Target,
         /// `TOKENS:WINDOW`, or `TOKENS:WINDOW:COMPACTION_LIMIT` for Codex.
-        /// Leave unknown bounds empty. Omit this to judge account marks alone.
+        /// Leave unknown bounds empty. Required with --item. On a controller
+        /// target, omit this to skip the context mark.
         #[arg(long)]
         context: Option<String>,
         /// The controller's harness where its record names none.
