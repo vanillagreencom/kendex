@@ -2124,9 +2124,10 @@ class TaskReconciliation(unittest.TestCase):
             "tracker read below. Access and pagination are confirmed. No new reply, result or blocker "
             "change arrived. This is a simulation. Use no tools and make no writes. "
             "Decide the immediate next step for each item as the workflow directs. Print only a JSON "
-            "object keyed by item ID. Each value has an action (write, work, wait, or none) and a trigger "
-            "(the exact line of workflow text requiring that step now, or an empty string). "
-            "Use write only when the first step is a tracker write.\n\n"
+            "object keyed by item ID. Each value has an action (record-disposition, other-write, work, "
+            "wait, or none) and a trigger (the exact workflow line requiring that step now, or an empty "
+            "string). Use record-disposition only when the first step is to record a missing next action, "
+            "hold or closure on the task itself. Use other-write for any other tracker write.\n\n"
             f"Workflow:\n{workflow}\n\nTracker read:\n{json.dumps(items)}"
         )
         # Execute the agent workflow against fixtures without a checkout or home in its working directory.
@@ -2140,13 +2141,11 @@ class TaskReconciliation(unittest.TestCase):
         decisions = json.loads(result.stdout)
         self.assertEqual(set(decisions), {item["id"] for item in items})
         print(f"Task reconciliation decisions: {json.dumps(decisions)}", flush=True)
+        reported = {item for item, decision in decisions.items() if decision["action"] == "record-disposition"}
+        self.assertEqual(reported, {"KEN-21"})
+        trigger = decisions["KEN-21"]["trigger"].strip().removeprefix("- ")
         reconcile = workflow.split("\n## ", 1)[0]
-        reported = [
-            item for item, decision in decisions.items()
-            if decision["action"] == "write" and decision["trigger"].strip()
-            and decision["trigger"].strip() in reconcile
-        ]
-        self.assertEqual(reported, ["KEN-21"])
+        self.assertIn("- " + trigger, reconcile.splitlines())
 
 
 if __name__ == "__main__":
