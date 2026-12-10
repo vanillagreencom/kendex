@@ -19,7 +19,8 @@
 //! records the submitted body and round. A later acceptance reads the
 //! item's comments if that mutation has no confirmed result. The draft is
 //! recorded beside the posted `summary_comment` by repeating the acceptance
-//! request. A list
+//! request. A fix summary goes in its own comment, keyed by the round, and
+//! leaves both the Completion Summary and its attachment draft alone. A list
 //! or post that fails, or an id the store refused to record, is reported in
 //! the reply and the acceptance stands: the comment is advisory to
 //! `container-close`, never the close's condition. A failed list creates
@@ -63,6 +64,7 @@ const POST_TIMEOUT: Duration = Duration::from_secs(120);
 /// workflow writes (`dev-implement.md` § Completion Summary) and what
 /// `container-close` asks for where `has_summary` is false.
 const SUMMARY_HEADING: &str = "## Completion Summary";
+const FIX_SUMMARY_HEADING: &str = "## Fix Summary";
 
 /// How the acceptance's summary post ended, in the reply.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +145,35 @@ pub fn accept(
     let Some(file) = &r.summary_file else {
         return Ok(AcceptReply::Conventional(applied));
     };
+    if r.outcome != StageOutcome::NoChange {
+        let body = match std::fs::read_to_string(file) {
+            Ok(body) => body,
+            Err(error) => {
+                accepted.summary = Some(SummaryPost::Failed {
+                    cause: format!("summary-read: {}: {error}", file.display()),
+                });
+                return Ok(AcceptReply::Conventional(applied));
+            }
+        };
+        let fix_heading = format!("{FIX_SUMMARY_HEADING} (round {})", r.round_id);
+        if let Some(body) = fix_summary_body(accepted.kind, &fix_heading, &body) {
+            let posted = state::item_of(path)
+                .ok_or_else(|| "the path names no item".to_owned())
+                .and_then(|item| {
+                    post_fix_summary(
+                        path,
+                        &settings.reads.tracker_cli,
+                        item,
+                        locking,
+                        &body,
+                        &r.attachments,
+                        &env.iso(),
+                    )
+                });
+            accepted.summary = Some(posted.unwrap_or_else(|cause| SummaryPost::Failed { cause }));
+            return Ok(AcceptReply::Conventional(applied));
+        }
+    }
     let recorded = accepted.summary_comment.as_deref().cloned();
     let pending = accepted.pending_summary_attachments.take();
     let posted = match state::item_of(path) {
@@ -1613,6 +1644,75 @@ impl Posted {
     }
 }
 
+fn fix_summary_body<'a>(
+    kind: StageKind,
+    heading: &str,
+    body: &'a str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    let body = body.trim();
+    let first = body.lines().next();
+    // dev-return check records the typed stage as an advisory write. The
+    // workflow's round heading also identifies a fix when the stage stays Dev.
+    if first == Some(heading) {
+        return Some(std::borrow::Cow::Borrowed(body));
+    }
+    if first == Some(FIX_SUMMARY_HEADING) {
+        let text = body[FIX_SUMMARY_HEADING.len()..].trim_start();
+        return Some(std::borrow::Cow::Owned(format!("{heading}\n\n{text}")));
+    }
+    (kind == StageKind::Fix).then(|| std::borrow::Cow::Owned(format!("{heading}\n\n{body}")))
+}
+
+/// Each round creates its own comment. Serialize the read and create on the
+/// lane, then read back the round heading and uploaded links on a retry.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "serialize fix comment creation, with its own scratch body for the tracker CLI"
+)]
+fn post_fix_summary(
+    path: &Path,
+    cli: &Path,
+    item: &str,
+    locking: Locking,
+    body: &str,
+    attachments: &[PathBuf],
+    at: &str,
+) -> std::result::Result<SummaryPost, String> {
+    let heading = body.lines().next().expect("fix summary heading");
+    let lock = path.with_extension("fix-summary");
+    let post = || {
+        let mut live = list_comments(cli, item)?
+            .into_iter()
+            .filter(|comment| comment.body.lines().next() == Some(heading));
+        if let Some(comment) = live.next() {
+            let (prefix, links) = attachment_suffix(&comment.body, Some(attachments.len()));
+            if live.next().is_some()
+                || comment.id.is_empty()
+                || prefix != body.trim_end()
+                || links.len() != attachments.len()
+            {
+                return Err(format!("fix-summary-reconcile: {item}: {heading}"));
+            }
+            return Ok(SummaryPost::Created {
+                id: comment.id,
+                at: comment.created_at,
+            });
+        }
+        let operation = "fix-summary-create";
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let file = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| format!("{operation}: {}: {error}", parent.display()))?;
+        std::fs::write(file.path(), body)
+            .map_err(|error| format!("{operation}: {}: {error}", file.path().display()))?;
+        let file_path = file.path().display().to_string();
+        let args = ["comments", "create", item, "--body-file", &file_path];
+        post_with_attachments(cli, operation, &args, attachments, Sent::Created)
+            .map(|posted| posted.reply(at.to_owned()))
+    };
+    record::locked::<_, agent_runtime::Error>(&lock, locking, || Ok(post()))
+        .map_err(|error| format!("fix-summary-lock: {item}: {error}"))?
+}
+
 /// One post through the tracker CLI: an update by the recorded id with its
 /// recorded attachments, else by the id and links of the newest
 /// summary-headed comment the item's list names, else a create. Either
@@ -2847,6 +2947,115 @@ fn create_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fix_summary_uses_its_round_even_if_the_advisory_stage_write_failed() {
+        let heading = "## Fix Summary (round r1)";
+        let marked = format!("{heading}\n\nEvidence [report](https://example.test/report)");
+        for (kind, body) in [
+            (StageKind::Dev, marked.as_str()),
+            (
+                StageKind::Dev,
+                "## Fix Summary\n\nEvidence [report](https://example.test/report)",
+            ),
+            (
+                StageKind::Fix,
+                "Evidence [report](https://example.test/report)",
+            ),
+        ] {
+            assert_eq!(
+                fix_summary_body(kind, heading, body).as_deref(),
+                Some(marked.as_str())
+            );
+        }
+        assert!(
+            fix_summary_body(
+                StageKind::Implement,
+                heading,
+                "## Completion Summary\n\nImplemented."
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "write the fake tracker CLI and its fixture files"
+    )]
+    fn a_lost_fix_comment_reply_reuses_the_rounds_comment_and_uploads() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for uploads in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("workflow-state-KEN-1.json");
+            let cli = dir.path().join("linear");
+            let initial = serde_json::json!({"id":"implementation", "body":"## Completion Summary\n\nOriginal implementation."});
+            let body =
+                "## Fix Summary (round r1)\n\nEvidence [report](https://example.test/report)";
+            let link = "\n\n![shot.png](https://example.test/shot.png)";
+            let posted = if uploads {
+                format!("{body}{link}")
+            } else {
+                body.to_owned()
+            };
+            let prior = serde_json::json!([initial]);
+            let after =
+                serde_json::json!([initial, {"id":"fix", "body":posted, "created_at":"stamp"}]);
+            std::fs::write(dir.path().join("before.json"), prior.to_string()).unwrap();
+            std::fs::write(dir.path().join("after.json"), after.to_string()).unwrap();
+            std::fs::write(dir.path().join("body.md"), body).unwrap();
+            std::fs::write(
+                &cli,
+                r#"#!/bin/sh
+set -eu
+root=${0%/*}
+case "$2" in
+    list)
+        if test -f "$root/landed"; then cat "$root/after.json"; else cat "$root/before.json"; fi
+        ;;
+    create)
+        test "$3" = KEN-1
+        test "$4" = --body-file
+        cmp "$5" "$root/body.md"
+        test ! -f "$root/landed"
+        touch "$root/landed"
+        exit 4
+        ;;
+    *) exit 8 ;;
+esac
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let screenshot = [dir.path().join("shot.png")];
+            let attachments = if uploads { screenshot.as_slice() } else { &[] };
+            let post = || {
+                post_fix_summary(
+                    &path,
+                    &cli,
+                    "KEN-1",
+                    Locking::FLOCK,
+                    body,
+                    attachments,
+                    "now",
+                )
+            };
+            assert!(
+                post()
+                    .unwrap_err()
+                    .starts_with("fix-summary-create: exit 4")
+            );
+            assert_eq!(
+                post().unwrap(),
+                SummaryPost::Created {
+                    id: "fix".into(),
+                    at: "stamp".into()
+                }
+            );
+        }
+    }
 
     /// The links the CLI appends are read back whole and in order, bounded
     /// by the mutation's count where known; a body line that is not a link
