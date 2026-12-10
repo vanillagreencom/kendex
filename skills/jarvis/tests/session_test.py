@@ -2093,6 +2093,7 @@ class PolicyRecoveryContract(unittest.TestCase):
             module = runpy.run_path(str(SCRIPT.parent / "lib/session.py"))
         Session, Refusal = module["Session"], module["Refusal"]
         rows = (
+            ("single-account", None, ["handoff", "walk", "transfer"]),
             ("roomless", "handover-failed", ["handoff", "walk", "walk", "walk", "transfer"]),
             ("admission-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
             ("terminal-failure", "handover-failed",
@@ -2109,7 +2110,8 @@ class PolicyRecoveryContract(unittest.TestCase):
                 handoff = root / "state/handoff.md"
                 handoff.parent.mkdir()
                 handoff.write_text("# Handoff\n")
-                controller = {"harness": "copilot", "account": str(root / "caller"), "generation": 1,
+                account = root / ".copilot"
+                controller = {"harness": "copilot", "account": str(account), "generation": 1,
                               "pane": "%1", "session_id": "caller", "server": "2", "server_start": 3,
                               "harness_pid": 4, "harness_start": "5", "cwd": str(root),
                               "server_socket": str(root / "tmux.sock")}
@@ -2120,6 +2122,32 @@ class PolicyRecoveryContract(unittest.TestCase):
                 repaired = False
                 effects, submissions = [], []
 
+                if row == "single-account":
+                    # Exercise the real successor judge, with a fresh cached
+                    # figure in the format its account listing writes.
+                    account.mkdir()
+                    config = account / "config.json"
+                    config.write_text(json.dumps({"copilot_tokens": "fixture-token"}))
+                    now = int(time.time())
+                    os.utime(config, (now - 60, now - 60))
+                    path = os.fsencode(account)
+                    crc = subprocess.run(["cksum"], input=path, capture_output=True, check=True).stdout.split()[0].decode()
+                    usage = root / "usage" / f"copilot-{crc}-{len(path)}.json"
+                    usage.parent.mkdir()
+                    usage.write_text(json.dumps({
+                        "harness": "copilot", "config_dir": str(account), "fetched_at": now,
+                        "sample_claims": 1, "prior": None,
+                        "usage": {"quota_snapshots": {"premium_interactions": {"entitlement": 100, "remaining": 90}},
+                                  "quota_reset_date_utc": time.strftime("%Y-%m-%d", time.gmtime(now + 86400))},
+                    }))
+                    (root / "fleet.json").write_text(json.dumps({"controller": dict(controller, runtime="tmux")}))
+                    selection_env = {
+                        "HOME": str(root), "PATH": os.environ["PATH"], "AGENT_RUNTIME_CACHE": AGENT_RUNTIME_CACHE,
+                        "AGENT_RUNTIME_ACCOUNT_DIRS": str(account), "AGENT_RUNTIME_ACCOUNT_STATE_DIR": str(root),
+                        **{f"XDG_{kind.upper()}_HOME": str(root / kind) for kind in ("config", "data", "state", "cache")},
+                    }
+                    successor["account"] = str(account)
+
                 def publish(selected):
                     status.update(recorded=dict(controller, **selected, generation=2, pane="%2",
                                                 session_id="successor"), open_intents=[])
@@ -2128,7 +2156,7 @@ class PolicyRecoveryContract(unittest.TestCase):
                     refusal = {"key": key, "fields": fields, "text": text}
                     return subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "refusal": refusal}), "")
 
-                def run(argv, **_):
+                def run(argv, *, env=None, **_):
                     if argv[0] == "tmux":
                         return subprocess.CompletedProcess(argv, 0, "jarvis\t@1\t" + status["recorded"]["pane"], "")
                     self.assertEqual(Path(argv[0]).name, "agent-runtime")
@@ -2144,6 +2172,14 @@ class PolicyRecoveryContract(unittest.TestCase):
                         handoff.write_text("Start here: fixture generation=1\n\n" + body)
                         result = {"generation": 1}
                     elif command == ("controller", "successor"):
+                        if row == "single-account":
+                            effects.append("walk")
+                            return subprocess.run(argv, cwd=root, env=selection_env | {
+                                key: env[key] for key in ("AGENT_RUNTIME_CONTROLLER_PREFERENCE",) if key in env
+                            }, capture_output=True, text=True, timeout=30)
+                        if env.get("AGENT_RUNTIME_CONTROLLER_PREFERENCE") == "":
+                            result = {"walk": {"chosen": None}, "successor": None}
+                            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
                         effects.append("walk")
                         selected = successor
                         if row == "roomless" and not repaired:
@@ -2156,6 +2192,9 @@ class PolicyRecoveryContract(unittest.TestCase):
                         request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
                         self.assertEqual(request["expected"]["generation"], 1)
                         submissions.append(request["successor"]["account"])
+                        if row == "single-account":
+                            self.assertEqual(request["cause"], "dead")
+                            self.assertIsNone(request["successor"].get("resume"))
                         if row == "admission-refused" and not repaired:
                             return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"],
                                                                       ["value", "0"]])
@@ -2207,6 +2246,12 @@ class PolicyRecoveryContract(unittest.TestCase):
                 instance.write(instance.fresh(None, None))
                 with patch.dict(Session.succeed.__globals__, {"environment": lambda *args, **kwargs: {}}), \
                         patch.object(Session, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
+                    if row == "single-account":
+                        answer, code = instance.succeed(policy_failed=binding)
+                        self.assertEqual((answer["state"], answer["account"], code), ("running", str(account), 0))
+                        self.assertEqual(submissions, [str(account)])
+                        self.assertEqual(effects, expected_effects)
+                        continue
                     with self.assertRaises(Refusal) as failed:
                         instance.succeed(policy_failed=binding)
                     self.assertEqual(failed.exception.reason, first_refusal)

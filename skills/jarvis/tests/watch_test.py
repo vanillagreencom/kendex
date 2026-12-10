@@ -4094,7 +4094,7 @@ with open(sys.argv[1], "ab") as out:
                 calls = self.root / ("policy-runtime-" + str(generation))
                 transfer = self.root / ("policy-transfer-" + str(generation))
                 expected = {key: binding[key] for key in ("pane", "server", "generation", "server_start")}
-                successor = {"ok": True, "result": {"expected": expected,
+                successor = {"ok": True, "result": {"expected": expected, "walk": {"chosen": {"kept": True}},
                              "successor": {"account": str(account), "harness": "copilot"}}}
                 stub = """case "$1 $2" in
   "deliver --no-paste")
