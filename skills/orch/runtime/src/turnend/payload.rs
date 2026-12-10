@@ -107,7 +107,7 @@ impl Payload {
         let transcript = either("transcript_path", "transcriptPath")?;
         let session = either("session_id", "sessionId")?;
         let tool = either("tool_name", "toolName")?;
-        let context_window = match value.get("context_window") {
+        let context_window = match field("context_window") {
             None => None,
             Some(window) => {
                 let size = window.get("context_window_size").unwrap_or(window);
