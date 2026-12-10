@@ -212,6 +212,12 @@ Below, a field in brackets is a value, and every other word prints as shown. To 
 
 For a worker's `idle-after-return` or a recovery event such as a stop, exit, window loss or usage wall, resolve the lane to its fleet item key before applying the event's route. For a `verify-*` key, follow [verify.md § Reading lanes](../workflows/verify.md#reading-lanes) before the worker continuation steps. Read the result on the original item, using the item and box in the key and the lane record's `repo` for the GitHub form. Use that workflow's result or unread handling.
 
+### `job-ended`
+
+`EVENT job-ended [JSON]` records a detached job's completion after it writes its exit receipt. The object carries `name`, `unit` (`null` when the launch record supplies no readable unit), `exit` and `run_dir`.
+
+If the overseer started the job for an open lane ask, match the unit or the job name and run directory to that ask. Read the run files and reply to the ask.
+
 ### `watch-step-failed`
 
 `EVENT watch-step-failed step=[STEP] count=[N]` means the named duty or account reset pass failed, in whole or in part, `N` times in a row. The line prints on the first failure and on every `ORCH_OVERSEER_MARK_REPEAT`th after. A duty runs again at its next cadence. For `step=account-reset`, the roster read or a launch check failed. Handle the rows the pass could judge. The next heartbeat or outstanding reset reads the roster and checks launches again.

@@ -1,10 +1,12 @@
-//! A launched job's end, told to its owner. `launch-job` starts the
+//! A launched job's end, told to its owner or to the watch. `launch-job` starts the
 //! caller's command under [`VERB`], which runs it with its output in the
 //! run's log, writes its exit code, and only then, where the launch named an
 //! owner, sends the owner's lane one directive naming the end through the
 //! lane notice sender. The exit file is written before the send, so a
 //! notice the mailbox refuses or never answers loses no result; the log's
-//! last line says how the send went. If the review workflow stops a job at
+//! last line says how the send went. An overseer job bound to the watch
+//! appends its result to the watch log after the exit file is published.
+//! If the review workflow stops a job at
 //! its deadline, the stopping command publishes the result once the runner
 //! confirms the whole job stopped.
 
@@ -13,7 +15,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use agent_runtime::effects::Reach;
+use agent_runtime::effects::{JobHandle, Reach, SidecarRead, job};
 use agent_runtime::journal::Env;
 use agent_runtime::record::Locking;
 use serde::Serialize;
@@ -21,6 +23,7 @@ use serde::Serialize;
 use crate::error::{Error, Result};
 use crate::send::{self, NoticeSend};
 use crate::settings::Settings;
+use crate::watch::{Event, EventLog};
 
 /// The hidden verb `launch-job` starts the caller's command under.
 pub const VERB: &str = "run-job";
@@ -36,14 +39,13 @@ pub fn file(run: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The argv `launch-job` starts: this program's [`VERB`] over the run, and
-/// with an owner the state directory and the mailbox `settings` reach,
-/// named on the command line since the job inherits a directory that may
-/// stand in another checkout.
+/// the mailbox or watch destination as resolved by the launcher.
 pub fn argv(
     exe: &Path,
     name: &str,
     run: &Path,
     owner: Option<(&str, &Settings)>,
+    watch_log: Option<&Path>,
     command: &[String],
 ) -> Vec<String> {
     let mut words = vec![exe.display().to_string()];
@@ -64,6 +66,9 @@ pub fn argv(
         words.extend(agent_runtime::controller::run::reach_words(
             &crate::effects::fleet_mailbox(settings),
         ));
+    }
+    if let Some(path) = watch_log {
+        words.extend(["--watch-log".to_owned(), path.display().to_string()]);
     }
     words.push("--".to_owned());
     words.extend(command.iter().cloned());
@@ -93,6 +98,7 @@ pub fn run(
     run: &Path,
     command: &[String],
     owner: Option<&str>,
+    watch_log: Option<&Path>,
     reach: impl FnOnce() -> Result<(Settings, Reach, Env)>,
     locking: Locking,
 ) -> Result<Ended> {
@@ -112,6 +118,9 @@ pub fn run(
     let exit = execute(program, args, &log);
     let exit_path = publish_exit(run, JobExit::Command(exit))?;
     let Some(item) = owner else {
+        if let Some(path) = watch_log {
+            publish_event(path, name, run, exit)?;
+        }
         return Ok(Ended { exit, notice: None });
     };
     let notice = match reach() {
@@ -134,6 +143,26 @@ pub fn run(
         exit,
         notice: Some(notice),
     })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the job's own launch record for its unit without asking the host manager"
+)]
+fn publish_event(path: &Path, name: &str, run: &Path, exit: i32) -> Result<()> {
+    let unit = match job::read_handle(&file(run, "runner")) {
+        SidecarRead::Present(JobHandle::Unit { unit }) => Some(unit),
+        SidecarRead::Present(JobHandle::Group(_) | JobHandle::Pgid(_))
+        | SidecarRead::Absent
+        | SidecarRead::Failed { .. }
+        | SidecarRead::Unreadable { .. } => None,
+    };
+    EventLog::open(path)?.append(&[Event::JobEnded {
+        name: name.to_owned(),
+        unit,
+        exit,
+        run_dir: run.parent().unwrap_or(run).to_owned(),
+    }])
 }
 
 /// Close a process-owned review at the deadline selected by the review

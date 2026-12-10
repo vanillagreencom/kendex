@@ -7638,6 +7638,102 @@ fn a_launched_unit_is_started_or_possibly_started_and_never_refused_while_the_ma
     assert_eq!(reply(&out)["result"]["launch"], "unanswered");
 }
 
+#[test]
+fn an_overseers_detached_job_publishes_its_unit_and_exit_to_the_fleet_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    git_checkout(&root);
+    for args in [
+        &["config", "gc.auto", "0"][..],
+        &["config", "maintenance.auto", "false"][..],
+        &["commit", "-q", "--allow-empty", "-m", "base"][..],
+        &["worktree", "add", "-q", "--detach", "lane", "HEAD"][..],
+    ] {
+        let git = program("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git {args:?}: {}", stderr(&git));
+    }
+    let linked = root.join("lane");
+    let bin = root.join("bin");
+    let default_state = root.join("tmp");
+    for directory in [&bin, &default_state, &root.join("other-state")] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    std::fs::write(
+        default_state.join("oversee-watch.log"),
+        "EVENT handoff KEN-1\n",
+    )
+    .unwrap();
+    for fake in ["systemd-run", "systemctl", "loginctl"] {
+        write_executable(
+            &bin.join(fake),
+            std::fs::read_to_string(fixtures().join("cutover-fakes").join(fake)).unwrap(),
+        );
+    }
+    let path = tool_path(&[bin.as_path()]);
+    for (checkout, name, flags, exit, next_line, publishes) in [
+        (&root, "home-default", &[][..], 3, "2", true),
+        (&linked, "lane-default", &[][..], 3, "3", false),
+        (
+            &linked,
+            "home-explicit",
+            &["--state-dir", "other-state"][..],
+            0,
+            "1",
+            true,
+        ),
+    ] {
+        let run_dir = checkout.join("home run");
+        std::fs::create_dir_all(&run_dir).unwrap();
+        let run = format!("home run/{name}");
+        let exit_arg = exit.to_string();
+        let args = [
+            "launch-job",
+            "--name",
+            name,
+            "--run",
+            &run,
+            "--",
+            "/bin/sh",
+            "-c",
+            "exit \"$1\"",
+            "sh",
+            &exit_arg,
+        ];
+        let out = job_verb(checkout, Some(Path::new(&path)), &[flags, &args].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        let started = &reply(&out)["result"];
+        assert_eq!(started["runner"], "systemd");
+        let unit = started["unit"].as_str().unwrap();
+        let pid = lines_of(&bin.join("units").join(unit))[0].parse().unwrap();
+        wait_until("the detached job ended", secs(10), || !live(pid));
+        assert_eq!(lines_of(&checkout.join(format!("{run}.exit"))), [exit_arg]);
+        let read = ["watch", "log", "--fleet", "--since", next_line];
+        let out = job_verb(checkout, None, &[flags, &read].concat());
+        assert!(out.status.success(), "{}", stderr(&out));
+        let response = reply(&out);
+        let lines = response["result"]["lines"].as_array().unwrap();
+        if !publishes {
+            assert!(lines.is_empty(), "{lines:?}");
+            continue;
+        }
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["n"], next_line.parse::<u64>().unwrap());
+        let payload = lines[0]["line"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("EVENT job-ended ")
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(payload).unwrap(),
+            json!({"name": name, "unit": unit, "exit": exit, "run_dir": run_dir})
+        );
+    }
+}
+
 /// A launch that starts nothing is refused `job-launch-failed` at exit 1:
 /// a host with neither `systemd-run` nor `setsid`, whose record the
 /// launcher closes as nothing started, and a record that cannot be written.
@@ -7808,6 +7904,8 @@ fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_o
     let root = dir.path().join("work");
     std::fs::create_dir_all(root.join("home")).unwrap();
     let mail = real_mail(&root);
+    let out = job_verb(&root, None, &["state", "init", "--fleet"]);
+    assert!(out.status.success(), "{}", stderr(&out));
     let inbox = root.join("tmp/lane-mail/KEN-1/to-lane.jsonl");
     let command = ["--", "sh", "-c", "echo hi; exit 3"];
     let unowned = [
@@ -7835,6 +7933,7 @@ fn a_job_launched_for_its_owner_appends_one_end_notice_to_the_owners_inbox_and_o
     assert_eq!(ran("free"), ["hi"]);
     assert_eq!(lines_of(&root.join("free.exit")), ["3"]);
     assert!(lines_of(&inbox).is_empty(), "no owner, no notice");
+    assert!(!root.join("tmp/oversee-watch.log").exists());
     let owned = [
         &[
             "launch-job",

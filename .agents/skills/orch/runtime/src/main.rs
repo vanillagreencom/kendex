@@ -194,10 +194,12 @@ enum Verb {
     /// `PATH.runner` written whole before the start. The job writes the
     /// runner line and the command's output to `PATH.log` and its exit code
     /// to `PATH.exit`; with `--owner`, it then sends that lane a `job-end`
-    /// directive and writes how the send went as the log's last line. Exit 0
-    /// started, 75 possibly started (keep the record and start nothing
-    /// again), 1 `job-launch-failed` with nothing started. Reads settings
-    /// only with `--owner`.
+    /// directive and writes how the send went as the log's last line.
+    /// An unconfined launch without an owner reports the exit to the watch
+    /// from the main checkout when its log stands, or when `--state-dir`
+    /// names the watch directory. Exit 0 started, 75 possibly started
+    /// (keep the record and start nothing again), 1 `job-launch-failed`
+    /// with nothing started.
     LaunchJob {
         /// The job's name, which names its unit.
         #[arg(long)]
@@ -222,6 +224,8 @@ enum Verb {
         run: PathBuf,
         #[arg(long)]
         owner: Option<String>,
+        #[arg(long, conflicts_with = "owner")]
+        watch_log: Option<PathBuf>,
         #[command(flatten)]
         reach: WatchReach,
         #[arg(last = true, required = true)]
@@ -1618,6 +1622,37 @@ fn resolve_settings(flags: &Flags) -> Result<Settings> {
     Ok(settings)
 }
 
+/// A plain waiter can launch outside any fleet. A confined lane has no
+/// write to its fleet's watch log, and an owned job uses the lane's mailbox.
+fn job_watch_log(flags: &Flags) -> Result<Option<PathBuf>> {
+    if confine::confined() {
+        return Ok(None);
+    }
+    let settings = match load_settings(flags) {
+        Ok(settings) => settings,
+        Err(e) if flags.state_dir.is_none() => {
+            let _ = writeln!(std::io::stderr(), "job-watch-unavailable: {e}");
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if flags.state_dir.is_none() {
+        if settings.roots.project != settings.roots.common {
+            return Ok(None);
+        }
+        let log = settings.state_dir.join(watch::claim::LOG_FILE);
+        if !log
+            .try_exists()
+            .map_err(|e| agent_runtime::Error::io("job-watch-log", &log, e))?
+        {
+            return Ok(None);
+        }
+    }
+    settings.tell_skipped();
+    let fleet = record::fleet_path(&settings.state_dir);
+    Ok(Some(watch::Paths::of(&fleet)?.log))
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "a worktree that is no directory is the owner's own `not-directory` refusal, never the settings root resolver's; the read only picks the settings root"
@@ -2148,11 +2183,17 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                 .as_ref()
                 .map(|_| resolve_settings(&flags))
                 .transpose()?;
+            let watch_log = if owner.is_none() {
+                job_watch_log(&flags)?
+            } else {
+                None
+            };
             let job = orch_runtime::job_end::argv(
                 &exe,
                 &name,
                 &run,
                 owner.as_deref().zip(settings.as_ref()),
+                watch_log.as_deref(),
                 &argv,
             );
             let job: Vec<&str> = job.iter().map(String::as_str).collect();
@@ -2169,6 +2210,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             name,
             run,
             owner,
+            watch_log,
             reach,
             argv,
         } => serde_json::to_value(orch_runtime::job_end::run(
@@ -2176,6 +2218,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             &run,
             &argv,
             owner.as_deref(),
+            watch_log.as_deref(),
             || Ok((resolve_settings(&flags)?, reach.mailbox()?, Env::system()?)),
             locking,
         )?)?,
