@@ -3043,19 +3043,7 @@ lm_guard_close() { # FILE
       late="$(lm_late_answer "$ANSWER_LINE")" || return 2
     fi
     accepted=""
-  else
-    prior="$accepted"
-  fi
-  if [ -n "$prior" ]; then
-    printf '%s\n' "$prior" >"$WORK_DIR/resolve.answer" || return 3
-    line="$(jq -c --slurpfile source "$WORK_DIR/resolve.answer" '
-      $source[0] as $answer |
-      . + {answer_id: $answer.id}
-      | if $answer.delivery_id != null and ($answer.answer_source == "resolve" or .delivery_id == null)
-        then .delivery_id = $answer.delivery_id else . end
-      | if $answer.answer_source == "resolve" and $answer.by != null then .by = $answer.by else . end' <<<"$line")" || return 2
-  fi
-  if [ "$ASK_TO" = owner ] && [ -z "$DELIVERY_ID$REPLACED_BY" ]; then
+  elif [ "$ASK_TO" = owner ] && [ "$BY" != default ] && [ -z "$DELIVERY_ID$REPLACED_BY" ]; then
     # Use the ask snapshot from before the inbound lock. A successor's close
     # shares this lock, and taking the outbound lock here would reverse their order.
     successor="$(jq -rRn --arg re "$MSGID" --rawfile asks "$WORK_DIR/ask.jsonl" "$MAILBOX_CLASS_JQ"'
@@ -3066,6 +3054,18 @@ lm_guard_close() { # FILE
     if [ -n "$successor" ]; then
       line="$(jq -c --arg successor "$successor" '. + {replaced_by: $successor}' <<<"$line")" || return 2
     fi
+  fi
+  prior="${prior:-$accepted}"
+  if [ -n "$prior" ]; then
+    printf '%s\n' "$prior" >"$WORK_DIR/resolve.answer" || return 3
+    line="$(jq -c --slurpfile source "$WORK_DIR/resolve.answer" '
+      $source[0] as $answer |
+      . + {answer_id: $answer.id}
+      | if $answer.delivery_id != null and ($answer.answer_source == "resolve" or .delivery_id == null)
+        then .delivery_id = $answer.delivery_id else . end
+      | if $answer.answer_source == "resolve" and $answer.by != null then .by = $answer.by
+        elif .by == "default" then .by = ($answer.by // "text")
+        else . end' <<<"$line")" || return 2
   fi
   printf '%s\n' "$line" >"$WORK_DIR/resolved.new" || return 3
   if [ -n "$accepted" ]; then

@@ -1061,7 +1061,7 @@ lm resolve --item overseer --id "$ASK" --text "$(text a 'keep it')"
 assert_eq "$RC=$ERR" "2=lane-mail: resolved-already=$ASK id=$ANSWER" "later text for a resolved ask is refused too"
 
 # A replacement awaiting issue projection is still open when the asker closes its predecessor.
-for replacement_case in inferred delivered explicit closed; do
+for replacement_case in inferred delivered explicit closed answer-id prior-answer default answered-default recovered-default legacy-default; do
   new_repo "resolve_replacement_$replacement_case"
   printf '[env]\nLINEAR_OWNER_ASK_TEAM="FIXTURE"\n' >"$LANE/kendex.settings.toml"
   owner_ask 'Use the original setting?' yes,no yes
@@ -1070,24 +1070,56 @@ for replacement_case in inferred delivered explicit closed; do
     --replaces "$PRIOR" --file "$(text successor 'Use the revised setting?')"
   NEXT="${OUT#id=}"
   assert_eq "$RC|${OUT%%=*}" "0|id" "$replacement_case: the successor is recorded"
-  resolve_options=()
+  resolve_options=(--text "$(text replacement-close 'Use the revised setting.')")
   expected="$NEXT"
+  expected_by=text
+  expected_answer='Use the revised setting.'
   case "$replacement_case" in
-    delivered) resolve_options=(--delivery-id slack:C1:1.1); expected=absent ;;
+    delivered) resolve_options+=(--delivery-id slack:C1:1.1); expected=absent ;;
     explicit)
       owner_ask 'Use the alternate setting?' yes,no yes
-      resolve_options=(--replaced-by "$ASK")
+      resolve_options+=(--replaced-by "$ASK")
       expected="$ASK" ;;
     closed)
       lm resolve --item overseer --id "$NEXT"
       assert_eq "$RC" 0 "the successor was closed"
       expected=absent ;;
+    answer-id | prior-answer | answered-default)
+      lm send --item overseer --re "$PRIOR" --delivery-id slack:C1:1.1 --file "$(text choice no)"
+      assert_eq "$RC" 0 "$replacement_case: the owner chose against the recommendation"
+      expected=absent
+      expected_answer=no
+      case "$replacement_case" in
+        answer-id)
+          resolve_options=(--answer-id "$(field "$BOX/to-lane.jsonl" '.id')")
+          expected_by=explicit ;;
+        prior-answer) resolve_options=(); expected_by=explicit ;;
+        answered-default) resolve_options=(--default) ;;
+      esac ;;
+    default | recovered-default | legacy-default)
+      resolve_options=(--default --unanswered)
+      if [ "$replacement_case" != default ]; then
+        lm resolve --item overseer --id "$PRIOR" --default
+        assert_eq "$RC" 0 "the interrupted close produced a default answer"
+        answer_filter='select(.kind == "answer")'
+        if [ "$replacement_case" = legacy-default ]; then
+          answer_filter+=' | del(.answer_source, .closes)'
+          resolve_options=(--default)
+        fi
+        jq -c "$answer_filter" "$BOX/to-lane.jsonl" >"$TMP_ROOT/recovered-answer.jsonl"
+        cat -- "$TMP_ROOT/recovered-answer.jsonl" >"$BOX/to-lane.jsonl"
+      fi
+      expected=absent
+      expected_by=default
+      expected_answer=yes ;;
   esac
-  lm resolve --item overseer --id "$PRIOR" --text "$(text replacement-close 'Use the revised setting.')" \
-    "${resolve_options[@]+"${resolve_options[@]}"}"
-  replaced_by="$(jq -r --arg id "$PRIOR" 'select(.kind == "resolution" and .re == $id)
-    | if has("replaced_by") then .replaced_by else "absent" end' "$BOX/to-lane.jsonl")"
-  assert_eq "$RC|$replaced_by" "0|$expected" "$replacement_case: the close records its replacement"
+  lm resolve --item overseer --id "$PRIOR" "${resolve_options[@]+"${resolve_options[@]}"}"
+  close="$(jq -rs --arg id "$PRIOR" '
+    (.[] | select(.kind == "resolution" and .re == $id)) as $close
+    | [.[] | select(.kind == "answer" and .re == $id)] as $answers
+    | [(if $close | has("replaced_by") then $close.replaced_by else "absent" end),
+       $close.by, ($answers | length), ($answers[] | select(.id == $close.answer_id) | .text)] | join("|")' "$BOX/to-lane.jsonl")"
+  assert_eq "$RC|$close" "0|$expected|$expected_by|1|$expected_answer" "$replacement_case: the close records its cause and answer"
 done
 
 new_repo resolve_text

@@ -3197,6 +3197,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
             ("default", "The deadline passed. The recommended answer was used."),
             ("withdrawal", "The asker withdrew this question. No answer is needed."),
             ("answer", "This ask is complete."),
+            ("answered-default", "This ask is complete."),
         )
         for cause, expected in rows:
             with self.subTest(cause=cause):
@@ -3209,9 +3210,9 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 resolution = [LANE_MAIL, "resolve", "--item", "overseer", "--id", ask]
                 if cause == "default":
                     resolution += ["--default"]
-                elif cause == "answer":
-                    answer = self.mail(origin, "send", "Yes.", "--re", ask, "--sender", "owner")
-                    resolution += ["--answer-id", answer]
+                elif cause in ("answer", "answered-default"):
+                    answer = self.mail(origin, "send", "no", "--re", ask, "--sender", "owner")
+                    resolution += ["--answer-id", answer] if cause == "answer" else ["--default"]
                 self.command(resolution, origin).check_returncode()
                 result, receipt = self.run_cli("deliver")
                 self.assertEqual(result.returncode, 0, result.stderr)
