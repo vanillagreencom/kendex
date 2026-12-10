@@ -30,12 +30,14 @@ Session entries use durable session, wake or ask ids.
 A write whose home it confirms in the same call, a State set or remove or a
 --next-action line read back on its item, also sets State's one Checkpoint
 line, adding it at the end of State when missing: the record's time, the
-covered log range with its first id kept, and `session ID` when the entry
-the record sets names a session the line does not. The range ends at the
-record id when every record after the line's last id confirmed its home in its
-own write; otherwise at the last such record before the first that did not.
-When that record directly follows the line's last id, the line keeps its
-range, or reads `log none` when it names no id.
+covered log range, and `session ID` when the entry the record sets names a
+session the line does not. The range keeps the line's first id if the live
+log holds it. Otherwise it starts at the log's first record, or at the new
+record when the log is empty. It checks records after the line's last id if
+the live log holds that id, or from the start of the log otherwise. The range
+ends at the new record when every checked record confirmed its home in its
+own write. At the first unconfirmed record, the range stops at the preceding
+live record or reads `log none` if there is none.
 More than one Checkpoint line refuses checkpoint-ambiguous. A
 --state-change none record reads no State and leaves the line as it is.
 A --result line that opens with `Tracker next action: `, the line the

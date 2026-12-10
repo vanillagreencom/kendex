@@ -306,11 +306,9 @@ def checkpoint_index(lines):
 def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
 
-    logged is the log's records before this one. The covered range keeps the
-    first record id the line names, or starts at the log's first record. It
-    ends at identity when every record after the line's last id is confirmed;
-    otherwise at the last confirmed record before the first unconfirmed one,
-    or none when no record is covered. The line keeps its session unless
+    logged holds the records before this write. Only live ids carry prior
+    coverage forward. The first unconfirmed record stops coverage.
+    The line keeps its session unless
     sessions, the identities of the entry this record set, are given and it
     names none of them. A missing line is added at the end of State.
     """
@@ -318,13 +316,16 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     held = lines[index] if index is not None else ""
     named = re.findall(_RECORD_ID, held)
     known = [record["id"] for record in logged]
-    after = logged[known.index(named[-1]) + 1:] if named and named[-1] in known else logged
+    last_covered = named[-1] if named and named[-1] in known else None
+    after = logged[known.index(last_covered) + 1:] if last_covered else logged
     unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
     if unconfirmed is None:
         covered_to = identity
     else:
-        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else (named[-1] if named else None)
-    first = named[0] if named else logged[0]["id"] if logged else identity
+        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
+    first = known[0] if known else identity
+    if named and named[0] in known:
+        first = named[0]
     session = checkpoint_session(held)
     if sessions and session not in sessions:
         session = sessions[0]

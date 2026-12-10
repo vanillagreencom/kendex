@@ -175,9 +175,9 @@ Write and replay records by these rules:
   - An id is `P-` and the UTC time as `YYYYMMDDTHHMMSSZ`, with `-2`, `-3` added for later records in the same second.
   - The State checkpoint's log range uses these ids.
 - A write that confirms its home in the same call also sets the State checkpoint under the same file lock and write: a State `set` or `remove`, or a `--next-action` line read back on its item.
-  - It sets the record's time and keeps the first id the line names. A line that names no id starts at the log's first record.
-  - It ends the covered range at the record id when every record after the line's last id confirmed its home in its own write.
-  - Otherwise the range ends at the last such record before the first unconfirmed one. When the unconfirmed record directly follows the line's last id, the line keeps its range, or reads `log none` when it names no id.
+  - It sets the record's time and keeps the line's first id if the live log holds it. Otherwise the range starts at the log's first record, or at the new record when the log is empty.
+  - It checks records after the line's last id if the live log holds that id, or from the start of the log otherwise. If every checked record confirmed its home in its own write, the range ends at the new record.
+  - At the first unconfirmed record, the range stops at the preceding live record or reads `log none` if there is none.
   - It names `session ID` when the entry the record sets carries a session identity the line does not name. Otherwise it keeps the line's session.
   - A State with no `Checkpoint:` line gets one at its end.
   - A `--state-change none` record reads no State and leaves the line as it is, since its write reads no home such as a memory note or a mailbox. Its record stays outside the covered range until the session confirms its home and advances the range.
