@@ -3403,7 +3403,7 @@ with open(sys.argv[1], "ab") as out:
         class Inline:
             def submit(self, work, *args):
                 future = Future()
-                if work.__name__ == "wall" or work.__name__ in ("succeed", "recover_provider") and succeeding:
+                if work.__name__ == "wall" or work.__name__ in ("succeed", "recover_provider", "session") and succeeding:
                     future.set_result(work(*args))
                 return future
         for offset in range(3):
@@ -3980,6 +3980,12 @@ with open(sys.argv[1], "ab") as out:
         panes.mkdir()
         self.executable("tmux", '#!/bin/sh\n[ "$1 $2 $3" = "-S /sock capture-pane" ] || exit 9\n'
                                 'for pane; do :; done\nexec cat ' + shlex.quote(str(panes)) + '/"$pane"\n')
+        # The synthetic panes in this recovery table have no unread-wake
+        # target. Keep wake failures from counting as provider refusals.
+        orch = self.executable("provider-orch", '#!/bin/sh\nif [ "$1 $2" = "watch wake" ]; then\n'
+                               '  printf \'%s\\n\' \'{"ok":true,"result":{"events":[]}}\'\n'
+                               '  exit 0\nfi\nexec ' +
+                               shlex.quote(str(self.packages / "orch/scripts/orch-runtime")) + ' "$@"\n')
         for harness, ends in (("claude", True), ("codex", False), ("copilot", False)):
             with self.subTest(harness=harness), patch.dict(os.environ, self.env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -4040,6 +4046,7 @@ with open(sys.argv[1], "ab") as out:
                         ("s2", "%4", "usage", waiting, ["succeed", "--home", str(self.home), "--account-walled",
                                                         "--usage-wall", "s2", "4242 %4"], 4))):
                     plant(session, pane, turn)
+                    self.module.orch_runtime = lambda: orch
                     log = self.session_command(answer, code)
                     self.wall_passes(watch, 1000 + 30 * index)
                     self.assertEqual(log.read_text().splitlines() if log.exists() else [],
@@ -4051,6 +4058,103 @@ with open(sys.argv[1], "ab") as out:
                     if not full_seen:
                         self.assertEqual(self.owner_notice_rows(), [], "check " + str(index))
                 self.assertNotIn("provider", watch.state)
+
+    def test_copilot_policy_failure_requests_one_bound_succession_without_resuming(self):
+        # The ordinary overload fixture supplies a native query error. The
+        # real pane judge distinguishes the terminal policy failure from it.
+        self.env.update({f"XDG_{kind.upper()}_HOME": str(self.root / kind)
+                         for kind in ("config", "data", "state", "cache")})
+        screen = self.root / "screen"
+        banner = ("❯ Brief\n✗ Execution failed: Error: GenericFailure, "
+                  "Managed MCP policy could not be applied.\n❯ \n" + "─" * 40 + "\n")
+        self.executable("tmux", "#!/bin/sh\ncase \"$3\" in\n"
+                        "capture-pane) exec cat " + shlex.quote(str(screen)) + ";;\n"
+                        "-u) printf 'jarvis\\t@1\\t%%3\\n';;\n*) exit 9;;\nesac\n")
+        account = self.root / "copilot"
+        account.mkdir()
+        stop, _ = self.provider_stop_records("copilot")
+        for generation, recorded in enumerate((stop, stop + [stop[0]]), start=1):
+            with self.subTest(native_stop=generation == 1), patch.dict(os.environ, self.env, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                identity = {"generation": generation, "server_start": 1790000000,
+                            **self.live_identity(os.getpid())}
+                status = self.controller("s1", str(account), {"event": "Stop"}, harness="copilot", identity=identity)
+                controller = json.loads(status.read_text())["result"]["recorded"]
+                binding = {key: controller[key] for key in ("session_id", "pane", "server", "generation",
+                                                           "server_start", "harness_pid", "harness_start", "account")}
+                self.session_record("copilot", account, recorded, "s1")
+                private = (Path(self.env["XDG_STATE_HOME"]) / "kendex/jarvis"
+                           / hashlib.sha256(os.fsencode(self.home)).hexdigest())
+                private.mkdir(parents=True, exist_ok=True)
+                (private / "jarvis-session.json").write_text(json.dumps({"v": 2, "home": str(self.home)}))
+                handoff = self.home / "state/handoff.md"
+                handoff.parent.mkdir(exist_ok=True)
+                handoff.write_text("# Handoff\n")
+                runtime = self.packages / "agent-runtime/scripts/agent-runtime"
+                calls = self.root / ("policy-runtime-" + str(generation))
+                transfer = self.root / ("policy-transfer-" + str(generation))
+                expected = {key: binding[key] for key in ("pane", "server", "generation", "server_start")}
+                successor = {"ok": True, "result": {"expected": expected,
+                             "successor": {"account": str(account), "harness": "copilot"}}}
+                stub = """case "$1 $2" in
+  "deliver --no-paste")
+    printf '%s\\n' 'inspect' >> CALLS
+    state=$("$0" judge --screen SCREEN --harness copilot | jq -er .result.state) || exit 9
+    if [ "$state" != managed-policy-failed ]; then
+      printf '%s\\n' '{"ok":true,"result":{}}'
+      exit 0
+    fi
+    printf '%s\\n' '{"ok":false,"refusal":{"key":"deliver-refused","fields":[["state","managed-policy-failed"]]}}'
+    exit 1 ;;
+  "controller handoff")
+    printf '%s\\n' 'handoff' >> CALLS
+    printf '%s\\n' '{"ok":true,"result":{}}'
+    exit 0 ;;
+  "controller successor")
+    printf '%s\\n' 'successor' >> CALLS
+    printf '%s\\n' SUCCESSOR
+    exit 0 ;;
+  "controller transfer")
+    printf '%s\\n' 'transfer' >> CALLS
+    while [ "$1" != --request ] && [ "$#" -gt 1 ]; do shift; done
+    cp "$2" TRANSFER || exit 9
+    printf '%s\\n' '{"ok":false,"refusal":{"key":"fixture-closed-unsuccessful"}}'
+    exit 1 ;;
+  "deliver "*)
+    printf '%s\\n' "$1 $2" >> CALLS
+    exit 9 ;;
+esac
+"""
+                for word, value in (("CALLS", calls), ("SCREEN", screen), ("SUCCESSOR", json.dumps(successor)),
+                                    ("TRANSFER", transfer)):
+                    stub = stub.replace(word, shlex.quote(str(value)))
+                wrapper = runtime.read_text().splitlines(keepends=True)
+                runtime.write_text(wrapper[0] + stub + "".join(wrapper[1:]))
+                watch = self.watch()
+                screen.write_text(banner)
+                with patch.object(watch, "session", wraps=watch.session) as session:
+                    session.__name__ = "session"
+                    self.wall_passes(watch, 1000)
+                    failure = {key: value for key, value in watch.state.items() if key.endswith("_failure")}
+                    self.assertEqual(calls.read_text().splitlines() if calls.exists() else [],
+                                     ["inspect", "handoff", "successor", "transfer"], (session.call_args_list, failure))
+                    self.assertEqual(json.loads(session.call_args.args[-1]), binding)
+                    self.wall_passes(self.watch(), 1030)
+                request = json.loads(transfer.read_text())
+                self.assertEqual((request["cause"], request["expected"]), ("dead", expected))
+                self.assertNotIn("exclude_account", request)
+                # A delayed request cannot act on a new generation in the
+                # same session and pane, or on a pane that can take input again.
+                replacement = json.loads(status.read_text())
+                replacement["result"]["recorded"]["generation"] += 1
+                status.write_text(json.dumps(replacement))
+                stale = watch.session("policy-recovery", "succeed", "--policy-failed", json.dumps(binding))
+                self.assertEqual(stale["reason"], "record-unreadable")
+                screen.write_text((REPO / "skills/agent-runtime/tests/rust/fixtures/copilot-idle.txt").read_text())
+                cleared = watch.session("policy-recovery", "succeed", "--policy-failed",
+                                        json.dumps(dict(binding, generation=generation + 1)))
+                self.assertEqual(cleared["reason"], "handover-failed")
+                self.assertEqual(calls.read_text().splitlines(), ["inspect", "handoff", "successor", "transfer", "inspect"])
 
     def test_provider_failure_reports_belong_to_the_session_and_pane(self):
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"

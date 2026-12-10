@@ -1643,8 +1643,9 @@ class Watch:
         """The recorded controller's wall: session, pane, account, kind and
         the verdict's fields, whose `stop` names the stop's kind. Where a
         Codex or Copilot record leaves the turn undecided, the pane's judged
-        screen adds its `pane` state, and a provider `stop` an idle pane
-        draws. Kind is None for a session its rows do not read walled; None
+        screen adds its `pane` state and any stop it draws. Copilot's terminal
+        policy failure also takes precedence over a native provider stop.
+        Kind is None for a session its rows do not read walled; None
         with a record that binds no controller; StoppedWall for a freshly
         confirmed stop; NO_CONTROLLER when no controller needs a status
         read; Failure when evidence could not be read."""
@@ -1724,14 +1725,22 @@ class Watch:
             walled = rows["reading"] == "live" and rows["verdict"] == "walled"
             if walled and rows["kind"] == "auth":
                 rows["controller"] = bound["controller"]
-            # `watch wall --harness` answers `live` with no stop only for a
-            # record whose last turn ended on no failure, or one still open
-            # after it: every failed turn names its stop, or reads `wedged`
-            # for a full context, which no continuation clears. Only that
-            # undecided answer is read from the pane.
-            if recorded and rows["reading"] == "live" and rows["verdict"] == "live" and rows.get("stop") is None:
-                screen = self.pane_screen(bound)
-                rows = dict(rows, **self.pane_turn(bound, screen))
+            if recorded and rows["reading"] == "live" and rows["verdict"] == "live":
+                stop = rows.get("stop")
+                if stop is None:
+                    screen = self.pane_screen(bound)
+                    rows = dict(rows, **self.pane_turn(bound, screen))
+                elif stop == "provider" and bound["harness"] == "copilot":
+                    # Copilot reports a terminal policy failure as a query
+                    # error too. An unread pane leaves the native route to
+                    # its own no-paste check; only a positive verdict diverts it.
+                    try:
+                        pane = self.pane_turn(bound, self.pane_screen(bound))
+                    except Failure:
+                        pass
+                    else:
+                        if pane.get("stop") == "managed-policy-failed":
+                            rows = dict(rows, **pane)
             reading = bound["session"], bound["pane"], bound["account"], rows["kind"] if walled else None, rows
             if rows.get("verdict") == "wedged" or (rows.get("verdict") in (None, "live") and rows.get("stop") is None):
                 self.wall_reading = record, stamp, bound, evidence, screen, reading
@@ -1774,6 +1783,8 @@ class Watch:
         names that turn."""
         judged = json.loads(checked([agent_runtime(), "judge", "--screen", "/dev/stdin", "--harness", bound["harness"]],
                                     data=screen, operation="controller-wall"))["result"]
+        if judged["state"] == "managed-policy-failed":
+            return {"pane": judged["state"], "stop": judged["state"], "controller": bound["controller"]}
         drawn = {"stop": "provider", "turn": judged["turn"]} if judged["state"] == "idle" and judged.get("turn") else {}
         return {"pane": judged["state"], **drawn}
 
@@ -2654,6 +2665,13 @@ class Watch:
                 self.accept_succession(wall[1].result(), wall[2], now)
             elif wall[0] == "provider":
                 self.accept_provider(wall[1].result(), wall[2])
+            elif wall[0] == "policy":
+                answer = wall[1].result()
+                if isinstance(answer, Failure):
+                    self.failed_pass("policy-recovery", answer.record, controller=wall[2])
+                elif answer.get("state") not in ("running", "handing-over"):
+                    cause = Failure("policy-recovery", "succeed", answer.get("reason"), answer.get("detail") or "")
+                    self.failed_pass("policy-recovery", cause.record, controller=wall[2])
             elif not closing:
                 reading = wall[1].result()
                 recorded = reading is not NO_CONTROLLER
@@ -2681,6 +2699,12 @@ class Watch:
                 # Read on every reading, so a wall's verdict ends the episode
                 # before its recovery starts.
                 provider = self.provider_stop(reading)
+                rows = reading[4] if reading is not None and not isinstance(reading, Failure) else {}
+                policy = rows["controller"] if rows.get("stop") == "managed-policy-failed" else None
+                prior = self.state.get("policy-recovery_failure")
+                if prior and not isinstance(reading, Failure) and prior.get("controller") != policy:
+                    del self.state["policy-recovery_failure"]
+                    self.save()
                 if status:
                     self.exited_pending = ("read", passes.submit(self.exited), stopped)
                 if kind is not None:
@@ -2702,6 +2726,9 @@ class Watch:
                     else:
                         auth_wall = self.state["wall"].get("controller") or {}
                     self.wall_pending = ("succession", passes.submit(self.succeed, usage, auth_wall), requested)
+                elif policy is not None:
+                    self.wall_pending = ("policy", passes.submit(self.session, "policy-recovery", "succeed",
+                                                                 "--policy-failed", json.dumps(policy)), policy)
                 elif provider is not None:
                     self.wall_pending = ("provider", passes.submit(self.recover_provider, provider), provider)
         exited = self.exited_pending
