@@ -18,7 +18,6 @@ from typing import Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 
 from refusals import Refusal, keyed
-from secret import check as secret_check
 
 DEFAULT_API_URL = "https://slack.com/api"
 DEFAULT_POLL_SECONDS = 15
@@ -187,6 +186,9 @@ def load_presence(root: Path) -> Presence:
 
 
 def load_post_identity(root: Path) -> Dict[str, str]:
+    # Jarvis carries only settings and refusals for presence reads.
+    from secret import check as secret_check
+
     values = _root_values(root, "SLACK_POST_NAME", "SLACK_POST_ICON")
     fields = {}
     name = values.get("SLACK_POST_NAME", "").strip()
