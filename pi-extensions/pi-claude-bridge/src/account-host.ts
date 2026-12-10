@@ -10,7 +10,7 @@ import { CLAUDE_BRIDGE_TOOL_ISOLATION, connectorsEnabledFor, denyAllToolsHook, s
 import { debug, makeCliDebugOptions } from "./debug.js";
 import { sdkQueryFactory } from "./sdk-query.js";
 import { readSettingsFiles } from "./package-config.js";
-import type { Query, SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import type { Query, Settings, SettingSource } from "@anthropic-ai/claude-agent-sdk";
 
 // Finish inside Pi's model picker deadline even when the SDK never settles.
 const MODEL_PROBE_DEADLINE_MS = 3_000;
@@ -23,8 +23,9 @@ const MODEL_ENV_KEYS = [
 		.flatMap((model) => ["", "_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].map((suffix) => model + suffix)),
 ];
 
-function managedModelEnv(profile: ClaudeAccountRoute, cwd: string, sources: readonly SettingSource[]): NodeJS.ProcessEnv {
+function managedModelSettings(profile: ClaudeAccountRoute, cwd: string, sources: readonly SettingSource[]) {
 	const env = subscriberProfileEnv(profile);
+	let modelPicker: Settings["modelPicker"];
 	const paths = {
 		user: join(claudeDirForProfile(profile), "settings.json"),
 		project: join(cwd, ".claude", "settings.json"),
@@ -33,6 +34,9 @@ function managedModelEnv(profile: ClaudeAccountRoute, cwd: string, sources: read
 	for (const file of readSettingsFiles((["user", "project", "local"] as const)
 		.filter((source) => sources.includes(source)).map((source) => paths[source]))) {
 		if (file.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file.path}`);
+		// Claude Code permits user modelPicker settings and ignores checkout ones.
+		// Preserve that boundary when translating a profile into SDK flag settings.
+		if (file.path === paths.user) modelPicker = file.settings.modelPicker as Settings["modelPicker"];
 		const configured = file.settings.env;
 		if (!configured || typeof configured !== "object") continue;
 		const values = configured as Record<string, unknown>;
@@ -40,7 +44,7 @@ function managedModelEnv(profile: ClaudeAccountRoute, cwd: string, sources: read
 			if (typeof values[key] === "string") env[key] = values[key];
 		}
 	}
-	return env;
+	return { env, modelPicker };
 }
 
 export async function probeClaudeModels(input: {
@@ -54,7 +58,8 @@ export async function probeClaudeModels(input: {
 	const settings = config.provider ?? {};
 	const sources = (settingSourcesForQuery(connectorsEnabledFor(config), settings.appendSystemPrompt !== false, settings.settingSources)
 		?? ["user", "project", "local"]).filter((source) => source === "user" || (input.projectTrusted && !isolatedFromEnv()));
-	const env = input.profile ? managedModelEnv(input.profile, input.cwd, sources) : process.env;
+	const managed = input.profile && managedModelSettings(input.profile, input.cwd, sources);
+	const env = managed?.env ?? process.env;
 	const executable = resolveClaudeExecutable(settings.pathToClaudeCodeExecutable);
 	if (executable) preflightClaudeExecutable(executable, input.cwd);
 	const controller = new AbortController();
@@ -77,7 +82,11 @@ export async function probeClaudeModels(input: {
 				persistSession: false,
 				settingSources: input.profile ? [] : sources,
 				// Flag settings apply before startup hooks and override user/project settings.env.
-				settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } },
+				settings: {
+					disableAllHooks: true,
+					env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
+					...(managed?.modelPicker === undefined ? {} : { modelPicker: managed.modelPicker }),
+				},
 				strictMcpConfig: true,
 				tools: [],
 				...(executable ? { pathToClaudeCodeExecutable: executable } : {}),

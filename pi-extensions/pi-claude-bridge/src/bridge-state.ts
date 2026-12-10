@@ -72,6 +72,7 @@ function sharedSessionLaneStore(): SharedSessionLaneStoreV1 {
 
 export let extensionApi: ExtensionAPI | undefined;
 export let piUI: ExtensionUIContext | undefined;
+const sessionOwners = new Map<ExtensionAPI, ExtensionUIContext>();
 
 export function getSharedSession(): SessionState | null {
 	const store = sharedSessionLaneStore();
@@ -149,8 +150,17 @@ export function setExtensionApi(next: ExtensionAPI | undefined): void {
 	extensionApi = next;
 }
 
-export function setPiUI(next: ExtensionUIContext | undefined): void {
-	piUI = next;
+export function retainSessionOwner(api: ExtensionAPI, ui: ExtensionUIContext): () => void {
+	sessionOwners.set(api, ui);
+	extensionApi = api;
+	piUI = ui;
+	return () => {
+		sessionOwners.delete(api);
+		if (extensionApi !== api) return;
+		const remaining = [...sessionOwners].at(-1);
+		extensionApi = remaining?.[0];
+		piUI = remaining?.[1];
+	};
 }
 
 export function safeNotify(message: string, level: "info" | "warning" | "error" = "warning"): void {

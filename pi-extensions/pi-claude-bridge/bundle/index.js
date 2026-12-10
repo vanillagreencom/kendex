@@ -46782,6 +46782,7 @@ function sharedSessionLaneStore() {
 }
 var extensionApi;
 var piUI;
+var sessionOwners = /* @__PURE__ */ new Map();
 function getSharedSession() {
   const store = sharedSessionLaneStore();
   const sessionId = currentRequestLaneId();
@@ -46827,11 +46828,17 @@ function markSessionForRebuild(opts = {}) {
   if (!sharedSession) return;
   setSharedSession({ ...sharedSession, needsRebuild: true, ...opts.forceRotate ? { forceRotate: true } : {} });
 }
-function setExtensionApi(next) {
-  extensionApi = next;
-}
-function setPiUI(next) {
-  piUI = next;
+function retainSessionOwner(api, ui2) {
+  sessionOwners.set(api, ui2);
+  extensionApi = api;
+  piUI = ui2;
+  return () => {
+    sessionOwners.delete(api);
+    if (extensionApi !== api) return;
+    const remaining = [...sessionOwners].at(-1);
+    extensionApi = remaining?.[0];
+    piUI = remaining?.[1];
+  };
 }
 function safeNotify(message, level = "warning") {
   try {
@@ -51960,8 +51967,9 @@ var MODEL_ENV_KEYS = [
   "ANTHROPIC_DEFAULT_MODEL",
   ...["ANTHROPIC_CUSTOM_MODEL_OPTION", ...["FABLE", "OPUS", "SONNET", "HAIKU"].map((family) => `ANTHROPIC_DEFAULT_${family}_MODEL`)].flatMap((model) => ["", "_NAME", "_DESCRIPTION", "_SUPPORTED_CAPABILITIES"].map((suffix) => model + suffix))
 ];
-function managedModelEnv(profile, cwd, sources) {
+function managedModelSettings(profile, cwd, sources) {
   const env = subscriberProfileEnv(profile);
+  let modelPicker;
   const paths = {
     user: join9(claudeDirForProfile(profile), "settings.json"),
     project: join9(cwd, ".claude", "settings.json"),
@@ -51969,6 +51977,7 @@ function managedModelEnv(profile, cwd, sources) {
   };
   for (const file2 of readSettingsFiles(["user", "project", "local"].filter((source) => sources.includes(source)).map((source) => paths[source]))) {
     if (file2.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file2.path}`);
+    if (file2.path === paths.user) modelPicker = file2.settings.modelPicker;
     const configured = file2.settings.env;
     if (!configured || typeof configured !== "object") continue;
     const values = configured;
@@ -51976,14 +51985,15 @@ function managedModelEnv(profile, cwd, sources) {
       if (typeof values[key] === "string") env[key] = values[key];
     }
   }
-  return env;
+  return { env, modelPicker };
 }
 async function probeClaudeModels(input2) {
   input2.signal.throwIfAborted();
   const config2 = loadConfig(input2.cwd);
   const settings = config2.provider ?? {};
   const sources = (settingSourcesForQuery(connectorsEnabledFor(config2), settings.appendSystemPrompt !== false, settings.settingSources) ?? ["user", "project", "local"]).filter((source) => source === "user" || input2.projectTrusted && !isolatedFromEnv());
-  const env = input2.profile ? managedModelEnv(input2.profile, input2.cwd, sources) : process.env;
+  const managed = input2.profile && managedModelSettings(input2.profile, input2.cwd, sources);
+  const env = managed?.env ?? process.env;
   const executable = resolveClaudeExecutable(settings.pathToClaudeCodeExecutable);
   if (executable) preflightClaudeExecutable(executable, input2.cwd);
   const controller = new AbortController();
@@ -52007,7 +52017,11 @@ async function probeClaudeModels(input2) {
         persistSession: false,
         settingSources: input2.profile ? [] : sources,
         // Flag settings apply before startup hooks and override user/project settings.env.
-        settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } },
+        settings: {
+          disableAllHooks: true,
+          env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
+          ...managed?.modelPicker === void 0 ? {} : { modelPicker: managed.modelPicker }
+        },
         strictMcpConfig: true,
         tools: [],
         ...executable ? { pathToClaudeCodeExecutable: executable } : {},
@@ -52893,9 +52907,6 @@ function releaseProviderTokens(event) {
   }
 }
 var liveRegistrations = 0;
-var registrationOwners = new FinalizationRegistry(() => {
-  if (--liveRegistrations === 0) releaseProviderTokens("session collected");
-});
 var notifiedNativeUnsupported = false;
 function applyProviderRegistration(pi4, registration, trigger) {
   const g3 = globalThis;
@@ -52922,13 +52933,11 @@ function applyProviderRegistration(pi4, registration, trigger) {
       const api = owner.deref();
       if (api) applyProviderRegistration(api, registration, "pre-spawn");
     };
+    const readModels = () => registration.provider?.getModels() ?? MODELS;
     registration.provider ??= buildNativeProvider(
       _piAi,
       MODELS,
-      ((model, context, options) => withBridgeModels(
-        registration.provider?.getModels() ?? MODELS,
-        () => streamClaudeAgentSdk(model, context, options, refreshAvailability)
-      )),
+      ((model, context, options) => streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)),
       process.env,
       // Availability includes a companion account pool: the router owns
       // credentials the direct existence probes cannot see.
@@ -52986,7 +52995,7 @@ function onPiHistoryReplaced(event) {
     markSessionForRebuild({ forceRotate: restarts });
   }
 }
-function streamClaudeAgentSdk(model, context, options, refreshAvailability) {
+function streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels) {
   const piOneShot = options?.cacheRetention === "none";
   const laneId = piOneShot ? `one-shot:${randomUUID2()}` : options?.sessionId;
   const releaseEphemeralLane = () => {
@@ -52997,14 +53006,14 @@ function streamClaudeAgentSdk(model, context, options, refreshAvailability) {
   };
   return runInRequestLane(laneId, () => {
     try {
-      return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability);
+      return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability, readModels);
     } catch (error62) {
       releaseEphemeralLane();
       throw error62;
     }
   });
 }
-function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability) {
+function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability, readModels) {
   const stream = newAssistantMessageEventStream();
   const laneId = currentRequestLaneId();
   const lastMsgRole = context.messages[context.messages.length - 1]?.role;
@@ -53026,7 +53035,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
     if (abortedTeardown) {
       debug("provider: call arrived while an aborted query tears down; waiting for teardown");
       void abortedTeardown.then(async () => {
-        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability)) stream.push(event);
+        for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) stream.push(event);
         stream.end();
       }).catch((error62) => {
         debug("provider: call after abort teardown failed:", error62);
@@ -53227,7 +53236,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
       if (!(error62 instanceof RequiredConnectorUnavailable)) throw error62;
       return failBeforeQuery(error62);
     }
-    return startClaudeQuery({
+    return withBridgeModels(readModels?.() ?? currentBridgeModels(), () => startClaudeQuery({
       model,
       context,
       options,
@@ -53256,7 +53265,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
         }
         return resolveConnectors(inventory2, allowedAtStart && enabledNow);
       }
-    });
+    }));
   };
   const signal = options?.signal;
   const onAbort = () => failBeforeQuery("Operation aborted", "aborted");
@@ -53757,7 +53766,6 @@ function startClaudeQuery({
   return stream;
 }
 function index_default(pi4) {
-  setExtensionApi(pi4);
   process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   const config2 = loadConfig(process.cwd());
   debug("loadConfig:", () => JSON.stringify(config2));
@@ -53772,7 +53780,9 @@ function index_default(pi4) {
     const session = registration.session;
     if (!session) return;
     registration.session = void 0;
-    if (registrationOwners.unregister(session.lifetime)) liveRegistrations -= 1;
+    session.unregisterCleanup?.();
+    session.releaseOwner();
+    liveRegistrations -= 1;
     session.lifetime.abort();
   };
   if (claimPrimaryInstance()) {
@@ -53785,12 +53795,25 @@ function index_default(pi4) {
     debug(`${event}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
     setSharedSession(null);
   };
+  const disposeSession = (sessionManager) => {
+    const sessionId = takeStartedLane(sessionManager) ?? sessionManager.getSessionId();
+    runInRequestLane(sessionId, () => {
+      cancelScheduledSessionPersistence(sessionManager);
+      clearSession("session teardown");
+      if (registration.session?.id === sessionId) closeCatalogSession();
+      if (liveRegistrations === 0) releaseProviderTokens("session teardown");
+    });
+    deleteSharedSessionLane(sessionId);
+    deleteQueryLane(sessionId);
+    deleteBillingIdentityLane(sessionId);
+    setSessionConnectorScope(sessionId, "account-default");
+  };
   installSettingsCacheRefresh(pi4);
   pi4.on("session_start", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
-    const sessionId = ctx2.sessionManager.getSessionId();
-    recordStartedLane(ctx2.sessionManager, sessionId);
+    const { sessionManager } = ctx2;
+    const sessionId = sessionManager.getSessionId();
+    recordStartedLane(sessionManager, sessionId);
     recordProjectTrust2(ctx2);
-    setPiUI(ctx2.ui);
     closeCatalogSession();
     const lifetime = new AbortController();
     registration.session = {
@@ -53799,29 +53822,20 @@ function index_default(pi4) {
       modelId: ctx2.model?.provider === PROVIDER_ID ? ctx2.model.id : "default",
       projectTrusted: ctx2.isProjectTrusted?.() === true,
       modelRegistry: ctx2.modelRegistry && new WeakRef(ctx2.modelRegistry),
-      lifetime
+      lifetime,
+      releaseOwner: retainSessionOwner(pi4, ctx2.ui)
     };
-    registrationOwners.register(ctx2.sessionManager, void 0, lifetime);
     liveRegistrations += 1;
+    registration.session.unregisterCleanup = piAi2.registerSessionResourceCleanup?.((disposedSessionId) => {
+      if (disposedSessionId === sessionId) disposeSession(sessionManager);
+    });
     if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
       clearSession(`session_start:${event.reason}`);
     }
     if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx2);
     applyProviderRegistration(pi4, registration, `session_start:${event.reason}`);
   }));
-  pi4.on("session_shutdown", (_event, ctx2) => {
-    const sessionId = takeStartedLane(ctx2.sessionManager) ?? ctx2.sessionManager.getSessionId();
-    runInRequestLane(sessionId, () => {
-      cancelScheduledSessionPersistence(ctx2.sessionManager);
-      clearSession("session_shutdown");
-      if (registration.session?.id === sessionId) closeCatalogSession();
-      if (liveRegistrations === 0) releaseProviderTokens("session_shutdown");
-    });
-    deleteSharedSessionLane(sessionId);
-    deleteQueryLane(sessionId);
-    deleteBillingIdentityLane(sessionId);
-    setSessionConnectorScope(sessionId, "account-default");
-  });
+  pi4.on("session_shutdown", (_event, ctx2) => disposeSession(ctx2.sessionManager));
   pi4.on("model_select", ({ model }) => {
     if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
   });
