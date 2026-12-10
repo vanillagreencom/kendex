@@ -47290,7 +47290,7 @@ function primeConnectorServers(claudeConfigDir, overrides = {}) {
 }
 function primeForSource(source, overrides = {}) {
   const key = connectorMemoryKey(source.env);
-  if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
+  if (joinPendingConnectorRead(key, source.piDir) || connectorServerCache.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
@@ -47300,11 +47300,17 @@ function primeForSource(source, overrides = {}) {
   }
   void loadConnectorServers(source, overrides);
 }
+function joinPendingConnectorRead(key, piDir) {
+  const pending = connectorServerPending.get(key);
+  pending?.piDirs.add(piDir);
+  return pending?.result;
+}
 function loadConnectorServers({ env, piDir }, overrides = {}) {
   const key = connectorMemoryKey(env);
-  const cacheKey = connectorCacheScopeKey(env);
-  const pending = connectorServerPending.get(key);
+  const pending = joinPendingConnectorRead(key, piDir);
   if (pending) return pending;
+  const cacheKey = connectorCacheScopeKey(env);
+  const piDirs = /* @__PURE__ */ new Set([piDir]);
   const attempt = Promise.resolve().then(async () => {
     const fail = (reason, error62) => {
       const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
@@ -47330,8 +47336,10 @@ function loadConnectorServers({ env, piDir }, overrides = {}) {
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
-      if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, piDir)) {
-        debug(`connectors: cached ${inventory.connectors.length} entries`);
+      for (const dir of piDirs) {
+        if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
+          debug(`connectors: cached ${inventory.connectors.length} entries`);
+        }
       }
       return inventory;
     } catch (error62) {
@@ -47340,7 +47348,7 @@ function loadConnectorServers({ env, piDir }, overrides = {}) {
       connectorServerPending.delete(key);
     }
   });
-  connectorServerPending.set(key, attempt);
+  connectorServerPending.set(key, { result: attempt, piDirs });
   return attempt;
 }
 function connectorServersSnapshot(claudeConfigDir) {

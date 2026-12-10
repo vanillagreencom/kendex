@@ -146,8 +146,12 @@ export function readCredentialFile(path: string): string | undefined {
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
 export type ConnectorInventoryRead = CompleteInventory | { ok: false; cause: "credentials" | "inventory" };
+type PendingConnectorInventory = {
+	result: Promise<ConnectorInventoryRead>;
+	piDirs: Set<string>;
+};
 const connectorServerCache = new Map<string, CompleteInventory>();
-const connectorServerPending = new Map<string, Promise<ConnectorInventoryRead>>();
+const connectorServerPending = new Map<string, PendingConnectorInventory>();
 // Epoch ms of the last FAILED inventory attempt per scope, so a persistently
 // failing account cools down instead of issuing one HTTPS request per turn
 //  Missing credentials are exempt: that check is a local file read
@@ -203,7 +207,7 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
 	const key = connectorMemoryKey(source.env);
-	if (connectorServerCache.has(key) || connectorServerPending.has(key)) return;
+	if (joinPendingConnectorRead(key, source.piDir) || connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -214,11 +218,18 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 	void loadConnectorServers(source, overrides);
 }
 
+function joinPendingConnectorRead(key: string, piDir: string): Promise<ConnectorInventoryRead> | undefined {
+	const pending = connectorServerPending.get(key);
+	pending?.piDirs.add(piDir);
+	return pending?.result;
+}
+
 function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorInventoryRead> {
 	const key = connectorMemoryKey(env);
-	const cacheKey = connectorCacheScopeKey(env);
-	const pending = connectorServerPending.get(key);
+	const pending = joinPendingConnectorRead(key, piDir);
 	if (pending) return pending;
+	const cacheKey = connectorCacheScopeKey(env);
+	const piDirs = new Set([piDir]);
 	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
 		const fail = (reason: string, error?: unknown): ConnectorInventoryRead => {
 			const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
@@ -244,9 +255,12 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
-			// Persist completed inventories, including an empty account.
-			if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, piDir)) {
-				debug(`connectors: cached ${inventory.connectors.length} entries`);
+			// The credential scope shares a fetch across Pi directories, but each
+			// participating directory needs the completed snapshot for cold starts.
+			for (const dir of piDirs) {
+				if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
+					debug(`connectors: cached ${inventory.connectors.length} entries`);
+				}
 			}
 			return inventory;
 		} catch (error) {
@@ -255,7 +269,7 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 			connectorServerPending.delete(key);
 		}
 	});
-	connectorServerPending.set(key, attempt);
+	connectorServerPending.set(key, { result: attempt, piDirs });
 	return attempt;
 }
 
