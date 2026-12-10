@@ -49,7 +49,9 @@ Keys: usage, runtime-missing, cargo-missing, digest-tool-missing,
 inputs-missing, inputs-unreadable, manifest-unreadable, digest-failed,
 cache-unwritable, toolchain-missing (its fix= names the rustup install, to
 the line's end), build-failed, binary-missing, place-failed, sources-changed,
-build-lost, build-capped, claim-update-timeout and claim-wait-timeout. bin/ never
+build-lost, build-capped, claim-update-timeout and claim-wait-timeout. A
+claim-update-timeout with holder=unknown names the guard and how to clear it
+after stopping the setups that use its cache. bin/ never
 holds a partial binary: setup stages the copy beside the target and links it
 into place once complete. A concurrent placement keeps the existing file.
 
@@ -141,30 +143,88 @@ refuse() { # KEY FIELD=VALUE...
   exit 1
 }
 
+# The lease follows fd 9 through fork and exec. Linux and macOS flock(2)
+# release it after the last duplicate closes, including a callback's children.
+# Return 2 for contention and 3 when we cannot establish ownership.
+claim_update_lease() {
+  local result=0 reply
+  if command -v flock >/dev/null 2>&1; then
+    flock -n -E 2 9 2>/dev/null || result=$?
+    case "$result" in
+      0) [ ! -L "$1" ] && [ "$1" -ef /dev/fd/9 ] && return 0 ;;
+      2) return 2 ;;
+    esac
+  fi
+  # macOS has native flock(2) but no system flock command. Require native
+  # flock in Perl as its fcntl emulation would release the lease on exit.
+  # Perl startup can exit with a status that also looks like contention.
+  reply="$(perl -MConfig -MFcntl=:flock -MErrno=EAGAIN,EWOULDBLOCK -e '
+    exit 1 unless ($Config{d_flock} || "") eq "define";
+    unless (flock(STDIN, LOCK_EX | LOCK_NB)) {
+      exit 1 unless $! == EAGAIN || $! == EWOULDBLOCK;
+      print "busy\n";
+      exit;
+    }
+    my @held = stat(STDIN);
+    my @named = lstat($ARGV[0]);
+    exit 1 unless @held && @named && $held[0] == $named[0] && $held[1] == $named[1];
+    print "locked\n";
+  ' -- "$1" <&9 2>/dev/null)" || return 3
+  case "$reply" in
+    locked) return 0 ;;
+    busy) return 2 ;;
+    *) return 3 ;;
+  esac
+}
+
 # Only claim decisions touch this short guard. Cargo and publication hold
 # the keyed owner record instead, so a contender can inspect a live build.
 with_claim_update() (
-  local guard="$1" error attempts=0 status=0
+  local guard="$1" error attempts=0 status=0 lease=0 recovered=0
   shift
   until error="$(mkdir -- "$guard" 2>&1)"; do
     [ -w "${guard%/*}" ] && [ -x "${guard%/*}" ] ||
       refuse cache-unwritable "path=$guard cause=$error"
+    lease=0
+    if [ ! -L "$guard" ] && [ -f "$guard/.flock" ] && { exec 9<"$guard"; } 2>/dev/null; then
+      # Check again after opening. An older setup or a new holder may have
+      # created an unmarked directory in place of the one we observed.
+      if [ -f "$guard/.flock" ]; then
+        claim_update_lease "$guard" || lease=$?
+        if [ "$lease" -eq 0 ] && [ -f "$guard/.flock" ]; then
+          recovered=1
+          break
+        fi
+      fi
+      exec 9<&-
+    fi
     attempts=$((attempts + 1))
     if [ "$attempts" -ge 30 ]; then
       [ -d "$guard" ] || refuse cache-unwritable "path=$guard cause=$error"
-      refuse claim-update-timeout "path=$guard"
+      [ "$lease" -ne 2 ] || refuse claim-update-timeout "path=$guard"
+      local holder=(holder=unknown)
+      [ "$lease" -ne 3 ] || holder+=(cause=lease-unavailable)
+      refuse claim-update-timeout "path=$guard" "${holder[@]}" \
+        'fix=stop all setup processes using this cache, then remove the guard directory and retry'
     fi
     sleep 0.1
   done
   remove_guard() {
-    rm -f -- "$guard/claim" "$guard/mirror"
+    rm -f -- "$guard/claim" "$guard/mirror" && rm -f -- "$guard/.flock" || return 1
     rmdir -- "$guard"
   }
   trap remove_guard EXIT
-  # Bash 3.2 suppresses a nested EXIT trap when claim release already runs
-  # inside EXIT. Catch callback refusals and remove the guard explicitly.
-  ( "$@" ) || status=$?
+  if [ "$recovered" -eq 1 ]; then
+    rm -f -- "$guard/claim" "$guard/mirror" || refuse cache-unwritable "path=$guard operation=clear-staging"
+  elif { exec 9<"$guard"; } 2>/dev/null && claim_update_lease "$guard"; then
+    # A marker says every holder of this directory keeps the kernel lease.
+    # Without a lease provider the mkdir guard still excludes contenders.
+    : >"$guard/.flock" || refuse cache-unwritable "path=$guard operation=mark-lease"
+  fi
+  # The callback can outlive this updater. Keep the guard named until the
+  # callback returns, even when only mkdir protects the update.
   trap - EXIT
+  ( "$@" ) || status=$?
   remove_guard || { [ "$status" -ne 0 ] || status=1; }
   exit "$status"
 )
