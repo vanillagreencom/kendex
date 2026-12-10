@@ -41,11 +41,14 @@ A walled case is pending when its walk chooses no successor, or leaves a provide
 
 The resume ends the case on the pass that asks it. The wake confirms the resume from the overseer's own transcript before it reads the screen, whatever banner stays on screen. A later wall on the same account is a new episode.
 
-A Herdr controller is walked and resumed the same way:
+A Herdr controller needs a recorded account before the watch can walk it. If the watch reports `account-unrecorded`, record the account with `agent-runtime controller adopt --account` as described under Controller start and adoption in [the oversee workflow](../workflows/oversee.md).
 
-- Its resume is bound to the controller generation, the native session and the account that read room. A record that lacks any of them is walked and never resumed at its reset.
-- The wake types the resume only while the record still names all three. A delivery after the account changed refuses `hc-room-account-moved`, and the next pass clears the resume.
-- Until the next case, the overseer's mail is typed past the banner under that binding.
+- The watch binds a wall to the adopted controller, its generation, the native transcript lookup and the recorded account. A reset resume requires the full binding and a reading of room on that account.
+- A usage wall already announced can ask for a resume before its first walk when the account reads room and the composer stands idle. Any transfer already requested settles first.
+- The wake types and confirms the resume only under its original binding. Re-adoption that changes the binding clears the old request. A delivery after the account changed refuses `hc-room-account-moved`.
+- Digest-only confirmation reads the original transcript after proving the live binding. It can confirm an exact turn when screen capture fails.
+- While the bound request stands, the wake keeps that resume's original digest and cursor when new mail replaces its mark. New mail can be typed past the banner on an idle composer while confirmation is pending.
+- A visibly working turn postpones usage-wall recovery, including after the watch asks for the resume.
 
 A turn run on the overseer, as one the owner types, holds the case on every pass it runs without ending it: nothing announces the wall again, resumes the overseer or moves it, whatever the account or the session's last failure reads. Once the turn stops, the case is pending as before, and only the walk or the resume ends it. This holds for a wall that a session's own record holds too.
 
