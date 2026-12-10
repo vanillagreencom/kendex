@@ -4699,6 +4699,10 @@ fn admit(
 const USAGE_EXIT: i32 = 2;
 
 #[cfg(target_os = "linux")]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the native launch entry holds the database lock outside Bubblewrap until its child exits"
+)]
 fn shared_sqlite_step(words: Vec<std::ffi::OsString>) -> Result<i32> {
     use std::os::unix::process::ExitStatusExt as _;
 

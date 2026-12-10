@@ -240,58 +240,175 @@ fn create_sqlite_database(path: &Path, mode: &str) {
 
 #[test]
 #[cfg(target_os = "linux")]
-fn a_shared_sqlite_wrapper_runs_the_native_launcher() {
+#[allow(
+    clippy::print_stderr,
+    reason = "report an unavailable Linux namespace in the test log"
+)]
+fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
     use agent_runtime::Harness;
     use agent_runtime::confine::{self, Confinement, Grants, Host, SharedSqlite, Word};
+    use std::io::{BufRead as _, BufReader};
+    use std::os::unix::fs::symlink;
+    use std::process::{Command, Stdio};
 
-    if confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()).is_err() {
+    if let Err(error) = confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()) {
+        eprintln!("SQLite namespace check unavailable: {error}");
         return;
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
-    let database = root.join("state_5.sqlite");
-    create_sqlite_database(&database, "wal");
-    let grants = Grants {
-        writable: Vec::new(),
-        seats: Vec::new(),
-        seat_mounts: Vec::new(),
-        shared_sqlite: Some(SharedSqlite {
-            launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
-            databases: vec![database.clone()],
-        }),
-        read_only: Vec::new(),
-        runtime_dir: None,
-        sockets: Vec::new(),
-        desktop: false,
-        gh_token: None,
-        unconfined: None,
-        file: root.join("grants.json"),
-    };
-    let Confinement::Confined { wrapper } =
-        confine::confinement(Host::Linux, Harness::Codex, &grants).unwrap()
-    else {
-        panic!("expected a confined launch");
-    };
-    let output = std::process::Command::new(wrapper.program)
-        .args(wrapper.words.into_iter().map(|word| match word {
-            Word::Plain(word) => word,
-            Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
-        }))
-        .args([
-            "/bin/sh",
-            "-c",
-            "test -w \"$1\" && test -w \"$1-wal\" && test -w \"$1-shm\" && exit 23",
-            "sqlite-worker",
-        ])
-        .arg(&database)
-        .current_dir("/")
-        .output()
+    let primary = root.join("first");
+    let seat = root.join("second");
+    let sessions = primary.join("sessions");
+    let dotfiles = root.join("dotfiles");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir(&seat).unwrap();
+    fs::create_dir_all(dotfiles.join("rules")).unwrap();
+    fs::write(dotfiles.join("config.toml"), "").unwrap();
+    for name in ["config.toml", "rules"] {
+        symlink(dotfiles.join(name), primary.join(name)).unwrap();
+    }
+    let db = primary.join("state_5.sqlite");
+    symlink(&db, seat.join("state_5.sqlite")).unwrap();
+    symlink(&sessions, seat.join("sessions")).unwrap();
+    let script = r#"
+import errno
+import pathlib
+import socket
+import sqlite3
+import sys
+
+role, seat, db = sys.argv[1], *map(pathlib.Path, sys.argv[2:])
+sidecars = [pathlib.Path(str(db) + suffix) for suffix in ("-wal", "-shm")]
+
+def inodes():
+    return [path.stat().st_ino for path in sidecars]
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
+    sync.settimeout(15)
+    if role == "host":
+        connection = sqlite3.connect(db)
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("CREATE TABLE events (n INTEGER)")
+        connection.execute("INSERT INTO events VALUES (1)")
+        connection.commit()
+        connection.close()
+        assert not any(path.exists() for path in sidecars)
+        sync.bind(str(seat / "sync"))
+        sync.listen()
+        print("ready", flush=True)
+        peer, _ = sync.accept()
+        with peer:
+            peer.settimeout(15)
+            assert peer.recv(1) == b"1"
+            original = inodes()
+            connection = sqlite3.connect(db)
+            assert connection.execute("SELECT n FROM events").fetchall() == [(1,)]
+            connection.close()
+            assert inodes() == original
+            connection = sqlite3.connect(db)
+            connection.execute("INSERT INTO events VALUES (2)")
+            connection.commit()
+            assert inodes() == original
+            peer.sendall(b"2")
+            assert peer.recv(1) == b"3"
+            assert connection.execute("SELECT n FROM events ORDER BY n").fetchall() == [(1,), (2,), (3,)]
+            connection.close()
+    else:
+        sync.connect(str(seat / "sync"))
+        original = inodes()
+        sync.sendall(b"1")
+        assert sync.recv(1) == b"2"
+        assert inodes() == original
+        connection = sqlite3.connect(seat / db.name)
+        assert connection.execute("SELECT n FROM events ORDER BY n").fetchall() == [(1,), (2,)]
+        connection.execute("INSERT INTO events VALUES (3)")
+        connection.commit()
+        connection.close()
+        (seat / "sessions" / "fixture").write_text("shared")
+        for link in (db.parent / "config.toml", db.parent / "rules"):
+            assert link.is_symlink(), link
+            try:
+                link.unlink()
+            except OSError as error:
+                assert error.errno == errno.EROFS, error
+            else:
+                raise AssertionError(f"could replace {link}")
+        sync.sendall(b"3")
+"#;
+    let mut host = Command::new("python3")
+        .args(["-I", "-B", "-c", script, "host"])
+        .arg(&seat)
+        .arg(&db)
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
+    let stdout = host.stdout.take().unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let mut ready = String::new();
+        BufReader::new(stdout).read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+
+        let grants = Grants {
+            writable: vec![seat.clone(), sessions.clone()],
+            seats: vec![seat.clone()],
+            seat_mounts: Vec::new(),
+            shared_sqlite: Some(SharedSqlite {
+                launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
+                databases: vec![db.clone()],
+            }),
+            read_only: Vec::new(),
+            runtime_dir: None,
+            sockets: Vec::new(),
+            desktop: false,
+            gh_token: None,
+            unconfined: None,
+            file: root.join("grants.json"),
+        };
+        let Confinement::Confined { wrapper } =
+            confine::confinement(Host::Linux, Harness::Codex, &grants).unwrap()
+        else {
+            panic!("expected a confined launch");
+        };
+        let mut args: Vec<std::ffi::OsString> = wrapper
+            .words
+            .into_iter()
+            .map(|word| match word {
+                Word::Plain(word) => word.into(),
+                Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
+            })
+            .collect();
+        // Keep the fixture visible below Bubblewrap's private /tmp.
+        let pos = args.iter().position(|word| word == "--bind").unwrap();
+        args.splice(
+            pos..pos,
+            ["--ro-bind".into(), root.clone().into(), root.clone().into()],
+        );
+        let worker = Command::new(wrapper.program)
+            .args(args)
+            .args(["python3", "-I", "-B", "-c", script, "worker"])
+            .arg(&seat)
+            .arg(&db)
+            .current_dir("/")
+            .output()
+            .unwrap();
+        assert!(
+            worker.status.success(),
+            "{}",
+            String::from_utf8_lossy(&worker.stderr)
+        );
+    });
+    if outcome.is_err() {
+        let _ = host.kill();
+    }
+    let host_status = host.wait().unwrap();
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error);
+    }
+    assert!(host_status.success());
     assert_eq!(
-        output.status.code(),
-        Some(23),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        fs::read_to_string(sessions.join("fixture")).unwrap(),
+        "shared"
     );
 }
 
