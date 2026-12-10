@@ -5426,6 +5426,107 @@ impl Drop for GroupWorld {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn stop_with_a_descendant_in_its_own_session(keep_descendant: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("lane-host-pid");
+    let ready = dir.path().join("descendant");
+    let leader = Command::new("setsid")
+        .arg(binary())
+        .args(["process", "lead", "--file"])
+        .arg(&record)
+        .args([
+            "--",
+            "sh",
+            "-c",
+            r#"setsid sh -c 'sleep 600 & printf "%s %s\n" "$$" "$!" > "$1"; wait' detached "$1" &
+wait"#,
+            "leader",
+        ])
+        .arg(&ready)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let leader_pid = leader.id();
+    let mut world = GroupWorld {
+        record,
+        session: None,
+        children: vec![leader],
+    };
+    let pids = pids_at(&ready);
+    let (session, descendant) = (pids[0], pids[1]);
+    world.session = Some(session);
+
+    let bystander_ready = dir.path().join("bystander");
+    let bystander = Command::new("setsid")
+        .args([
+            "sh",
+            "-c",
+            r#"printf '%s\n' "$$" > "$1"; exec sleep 600"#,
+            "bystander",
+        ])
+        .arg(&bystander_ready)
+        .spawn()
+        .unwrap();
+    let bystander_pid = bystander.id();
+    world.children.push(bystander);
+    assert_eq!(pids_at(&bystander_ready), vec![bystander_pid]);
+    let bystander_identity = identity_reading(bystander_pid);
+    assert_eq!(bystander_identity["reading"], "live");
+
+    let mut stop = Command::new(binary());
+    stop.args(["process", "stop", "--grace-secs", "1", "--file"])
+        .arg(&world.record);
+    if keep_descendant {
+        // The signal command returns success without delivering to the leaf.
+        // The stop must confirm the same identity even after its parent exits.
+        write_executable(
+            &dir.path().join("kill"),
+            "#!/bin/sh\n[ \"$2\" != \"$HELD_DESCENDANT\" ] || exit 0\nexec /bin/kill \"$@\"\n",
+        );
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        stop.env("HELD_DESCENDANT", descendant.to_string()).env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(dir.path().to_path_buf()).chain(std::env::split_paths(&path)),
+            )
+            .unwrap(),
+        );
+    }
+    let out = stop.output().unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{reply}");
+    assert_eq!(identity_reading(leader_pid)["reading"], "gone");
+    assert_eq!(
+        identity_reading(descendant)["reading"],
+        if keep_descendant { "live" } else { "gone" },
+        "detached descendant {descendant}, stop returned {reply}"
+    );
+    assert_eq!(identity_reading(session)["reading"], "gone");
+    assert_eq!(identity_reading(bystander_pid), bystander_identity);
+    if keep_descendant {
+        assert_eq!(
+            reply["result"]["stop"],
+            serde_json::json!({"outcome": "timeout", "pid": descendant}),
+        );
+    } else {
+        assert_eq!(reply["result"]["stop"]["outcome"], "stopped", "{reply}");
+        world.session = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recorded_stop_ends_a_descendant_in_its_own_session() {
+    stop_with_a_descendant_in_its_own_session(false);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recorded_stop_names_a_surviving_descendant_in_its_own_session() {
+    stop_with_a_descendant_in_its_own_session(true);
+}
+
 /// A non-leader with no terminal, as an SSH server runs a command inside the
 /// group it shares with every other session's commands: the lead makes a new
 /// group in place, records its leader, and becomes the program; the group

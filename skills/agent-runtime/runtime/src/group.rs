@@ -1,7 +1,8 @@
 //! A process group a launch makes in place and records in a file, for a
 //! program that runs in no pane this crate owns, such as a hosted lane on its
 //! host: `lead` makes the group, records its leader's identity and becomes
-//! the program; `reading` and `stop` act on the recorded group alone.
+//! the program; `reading` and `stop` use the recorded group to identify its
+//! members and descendants.
 //!
 //! The group is made, never taken from whatever started the caller: an SSH
 //! server may run a command in a group it shares with every other session's
@@ -411,8 +412,10 @@ fn with_member(mut value: Value, member: Option<bool>) -> Value {
     value
 }
 
-/// Stop the recorded group alone, every member by its own identity: TERM,
-/// `grace`, then KILL. No record is a group already gone.
+/// Stop the recorded group's members and their descendants by identity:
+/// TERM, `grace`, then KILL. A process orphaned outside the group before the
+/// first table read has no discoverable link to it. No record is a group
+/// already gone.
 pub fn stop(path: &Path, grace: Duration) -> Result<Value> {
     Ok(json!({"stop": stopped(path, grace)?}))
 }
