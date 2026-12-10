@@ -178,7 +178,16 @@ async function singleShotSummary(ctx: ExtensionContext, request: SummarizeReques
 		() => complete(
 			model,
 			{ messages: [message], systemPrompt: QOL_COMPACTION_SYSTEM_PROMPT },
-			{ apiKey: auth.apiKey, env: auth.env, headers: auth.headers, maxTokens: options.maxTokens, signal: options.signal, onPayload: gatewayPrivacyOnPayload(ctx) },
+			{
+				apiKey: auth.apiKey,
+				env: auth.env,
+				headers: auth.headers,
+				maxTokens: options.maxTokens,
+				signal: options.signal,
+				onPayload: gatewayPrivacyOnPayload(ctx),
+				cacheRetention: "none",
+				sessionId: ctx.sessionManager?.getSessionId?.(),
+			},
 		),
 		options.signal,
 		{
