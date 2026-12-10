@@ -744,6 +744,18 @@ impl Settings {
         }
     }
 
+    /// Select this checkout's name for the confinement grant, even when
+    /// the settings load skips the private env file.
+    pub(crate) fn private_env_name(&self, root: &Path) -> Result<shared::PrivateEnvName> {
+        let named = self
+            .restated
+            .iter()
+            .rev()
+            .filter(|(key, _)| key == shared::ENV_FILE_KEY)
+            .find_map(|(_, value)| value.to_str());
+        Ok(shared::local_private_env_name(root, named)?)
+    }
+
     /// The account settings an account reading judges by: the keys the
     /// load judged, and this machine's stated plan ends
     /// (`AGENT_RUNTIME_ACCOUNT_RETIRE`) read and judged from the settings
