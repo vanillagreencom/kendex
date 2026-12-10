@@ -308,10 +308,11 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
 
     logged is the log's records before this one. The covered range keeps the
     line's first id if logged holds it. Otherwise it starts at the first
-    logged record, or at identity when logged is empty. The range
-    ends at identity when every record after the line's last id is confirmed;
-    otherwise at the last confirmed record before the first unconfirmed one,
-    or none when no record is covered. The line keeps its session unless
+    logged record, or at identity when logged is empty. Coverage starts
+    after the line's last id if logged holds it, or at the start of logged.
+    The range ends at identity if all checked records are confirmed, or at
+    the preceding live record when one is unconfirmed. It reads log none
+    when no live record is covered. The line keeps its session unless
     sessions, the identities of the entry this record set, are given and it
     names none of them. A missing line is added at the end of State.
     """
@@ -319,12 +320,13 @@ def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     held = lines[index] if index is not None else ""
     named = re.findall(_RECORD_ID, held)
     known = [record["id"] for record in logged]
-    after = logged[known.index(named[-1]) + 1:] if named and named[-1] in known else logged
+    last_covered = named[-1] if named and named[-1] in known else None
+    after = logged[known.index(last_covered) + 1:] if last_covered else logged
     unconfirmed = next((at for at, record in enumerate(after) if not confirmed(record)), None)
     if unconfirmed is None:
         covered_to = identity
     else:
-        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else (named[-1] if named else None)
+        covered_to = after[unconfirmed - 1]["id"] if unconfirmed else last_covered
     first = known[0] if known else identity
     if named and named[0] in known:
         first = named[0]

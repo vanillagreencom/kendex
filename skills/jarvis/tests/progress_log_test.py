@@ -1211,7 +1211,7 @@ class ProgressLog(ProgressLogCommands):
             ("none leaves line", "- wake=mail: wait\n" + held, [state_set], "none", "- wake=mail: wait\n" + held),
             ("none adds no line", "- wake=mail: wait\n", [state_set], "none", "- wake=mail: wait\n"),
             ("unread record stops range", "- wake=mail: wait\n" + held, [unread], "set",
-             hold + "Checkpoint: checked %s; session control; log %s..P-20000101T000001Z\n" % (STAMP, first)),
+             hold + "Checkpoint: checked %s; session control; log none\n" % STAMP),
             ("unread first record covers none", "- wake=mail: wait\n", [unread], "set",
              hold + "Checkpoint: checked %s; log none\n" % STAMP),
             ("unread mid-log record stops range", "- wake=mail: wait\n", three, "set",
