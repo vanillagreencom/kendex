@@ -1175,29 +1175,6 @@ fn project_reader(project: &Path) -> Result<Gh<'static>> {
         .in_dir(project))
 }
 
-/// A checkpoint release needs the live merge of the checkout's own head.
-/// The head repository disambiguates a fork with the same branch and SHA.
-pub(crate) fn checkpoint_merge_proven(
-    project: &Path,
-    item: &str,
-    delivery: &state::BoxDelivery,
-    branch: &str,
-    head: &str,
-) -> Result<bool> {
-    let gh = project_reader(project)?.adding_env(vec![("GH_HOST".into(), "github.com".into())]);
-    let pull = pull_by_number(&gh, &delivery.repo, delivery.pr)?;
-    let Some((owner, _)) = delivery.repo.split_once('/') else {
-        return Ok(false);
-    };
-    Ok(pull.number == delivery.pr
-        && pull.state == "closed"
-        && merged_at(&pull, None).is_some()
-        && pull.head.branch == branch
-        && pull.head.sha == head
-        && matches!(&pull.head.repo, Nullable::Present(repo) if repo.full_name.eq_ignore_ascii_case(&delivery.repo))
-        && lane_own(&pull, item, owner, None))
-}
-
 /// Read every candidate the handoff names. A missing or failed lookup
 /// leaves the selection unread; two merged PRs on the branch are ambiguous.
 pub fn close_out_delivery(

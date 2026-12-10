@@ -552,7 +552,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 4. **Prepare branch and worktree cleanup.**
 
-   - In a lane, the merging lane releases its recorded review checkpoints in step 6. The overseer's close handles ordinary item branches and worktree cleanup. Its release of the item's origin branches is [lane-reach.md § What the close does](../references/lane-reach.md#what-the-close-does). The lane still runs step 6's close-out.
+   - In a lane, the overseer's close owns branch and worktree cleanup. Its release of the item's origin branches is [lane-reach.md § What the close does](../references/lane-reach.md#what-the-close-does). The lane still runs step 6's close-out.
    - A local close keeps a dirty or unmerged worktree, and records the reason.
    - The static SSH provider can remove a clean detached worktree without checking whether another ref reaches its HEAD. Preserve needed commits before you hand back a hosted lane for close.
    - A run outside a lane cleans up only the PR's own branch and worktree, never unrelated branches or sibling worktrees:
@@ -632,7 +632,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    .agents/skills/orch/scripts/orch-runtime state remove --item [STATE_KEY] --merged "[MERGE_REPO_SLUG]#[PR_NUMBER]"
    ```
 
-   - A successful call records the lane's checkpoint release in the item's record, stamps the close-out and answers `state-remove: left cause=confined owner=overseer`. The stamp completes close-out.
+   - A successful call stamps the item's record and answers `state-remove: left cause=confined owner=overseer`. The stamp completes close-out.
    - The overseer's close reads the stamp as this step's end. It ends the lane on its merge, and keeps the item's files with the open item ([schemas/workflow-state.md § Item close-out](../schemas/workflow-state.md#item-close-out)).
    - § 6's `tmp/ close-out` line reads `left to the overseer's close`.
    - A refusal keeps the worktree, and its key goes on that line.
@@ -647,7 +647,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
    Close the item out before any worktree removal, whatever the item's tracker state: Done, Verifying, or In Review with a box still open.
 
-   - The merging lane uses its push credential to release its recorded review checkpoints after it proves the merge. The close-out records each deletion and refusal. A hold on stopping or removing a hosted lane's host still applies to the host.
+   - The close-out removes only the item's records, so a hold on stopping or removing a hosted lane's host does not cover it.
    - The overseer's close never runs it for an open item: it refuses `lane-live` while the record stands.
    - Pass no `--state-dir`: the runtime resolves the state folder the run's launch names.
    - Where § 4 found an issue worktree, pass its `tmp/` as input to `--archive`. Otherwise omit the `--archive` pair. When an archive root is configured, the command writes the tarball there without path admission.

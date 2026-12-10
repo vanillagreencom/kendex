@@ -292,25 +292,20 @@ origin_push_refs() { # WT PATTERN...
     --server-option=kendex-ref-proof -- "$ORIGIN_PUSH_ENDPOINT" "$@"
 }
 
-# Delete one direct ref at the bound URL, with a lease on its observed tip.
-# Keep only Git's exact ref verdict or a transport status in DELETE_OUTPUT.
+# Delete REF on origin under a lease on OID. A zero exit alone does not
+# confirm the deletion. DELETE_OUTPUT holds the refusal if Git cannot prove it.
 delete_origin_ref() { # WT REF OID
-  local wt="$1" ref="$2" oid="$3" name="kendex-worktree-release-$$"
+  local wt="$1" ref="$2" oid="$3"
   local output="" row="" status=0 deleted="" verdict=""
-  output="$(LC_ALL=C origin_push_git "$wt" \
-    -c "remote.$name.url=$ORIGIN_PUSH_ENDPOINT" \
-    -c "remote.$name.pushurl=$ORIGIN_PUSH_ENDPOINT" \
-    -c "remote.$name.mirror=false" -c push.pushOption= \
+  output="$(LC_ALL=C git_with_bounded_github_https_auth -C "$wt" \
     push --porcelain --no-follow-tags --recurse-submodules=no \
-    "--force-with-lease=$ref:$oid" "$name" ":$ref" 2>&1)" || status=$?
+    "--force-with-lease=$ref:$oid" origin ":$ref" 2>&1)" || status=$?
   while IFS= read -r row; do
     case "$row" in
       -$'\t:'"$ref"$'\t[deleted]') deleted=yes ;;
       !$'\t:'"$ref"$'\t[remote rejected]'*) verdict='[remote rejected]' ;;
       !$'\t:'"$ref"$'\t[remote failure]'*) verdict='[remote failure]' ;;
       !$'\t:'"$ref"$'\t[rejected]'*) verdict='[rejected]' ;;
-      *'The requested URL returned error: '[45][0-9][0-9])
-        [[ -n "$verdict" ]] || verdict="HTTP ${row##* }" ;;
     esac
   done <<<"$output"
   DELETE_OUTPUT=""
@@ -423,14 +418,14 @@ base_holds_tip() { # BASE TIP
 
 # The tip ROWS (origin_push_refs) advertise for REF, where REF is direct.
 listing_tip() { # ROWS REF
-  local row="" tip=""
+  local row=""
   while IFS= read -r row; do
-    [[ "$row" == *$'\t'"$2" ]] || continue
-    [[ -z "$tip" ]] || return 1
-    tip="${row%%$'\t'*}"
-    [[ "$tip" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] || return 1
+    case "$row" in
+      "ref: "*$'\t'"$2") return 1 ;;
+      *$'\t'"$2") printf '%s\n' "${row%%$'\t'*}"; return 0 ;;
+    esac
   done <<<"$1"
-  printf '%s' "$tip"
+  return 1
 }
 
 # Seconds from the script's start within which the release may judge a
@@ -449,84 +444,25 @@ release_unread() { # CAUSE
   exit 2
 }
 
-# The fetch-side repository must be the bound push destination.
-bind_release_origin() { # WT
-  local wt="$1" fetch_url=""
-  declare -F kendex_github_run_bounded >/dev/null || release_unread transport-unavailable
-  read_committed_unexport || release_unread settings-unread
-  bind_origin_push "$wt" 2>/dev/null || release_unread origin-unbound
-  fetch_url="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)" ||
-    release_unread origin-unread
-  [[ "$fetch_url" == "$ORIGIN_PUSH_URL" ]] || release_unread origin-split
-}
-
-# Release checkpoints selected by the merging lane's item journal. Each ref
-# may have several sends. A matching record must bind both URL and tip.
-release_checkpoints() { # ITEM REPO REF OID URL...
-  local item="$1" repo="$2" wt="$CALLER_ROOT" slug="" lower="" rows=""
-  local ref="" tip="" status=0 i=0 j=0 seen="" matches=""
-  local -a refs=() tips=() urls=()
-  shift 2
-  lower="$(printf '%s' "$item" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-  while [[ $# -gt 0 ]]; do
-    [[ "$1" == "refs/heads/recovery/$lower-review-"?* && "$2" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] &&
-      git check-ref-format "$1" >/dev/null 2>&1 || release_unread checkpoint-invalid
-    refs+=("$1")
-    tips+=("$2")
-    urls+=("$3")
-    shift 3
-  done
-  bind_release_origin "$wt"
-  # Resolve the URL we just bound, so an origin change cannot swap the
-  # release destination after the repository identity is checked.
-  slug="$(
-    git() { printf '%s\n' "$ORIGIN_PUSH_URL"; }
-    kendex_github_origin_slug "$wt" 2>/dev/null
-  )" || release_unread origin-mismatch
-  [[ "$(printf '%s' "$slug" | LC_ALL=C tr '[:upper:]' '[:lower:]')" == "$repo" ]] ||
-    release_unread origin-mismatch
-  rows="$(origin_push_refs "$wt" "refs/heads/recovery/$lower-review-*" 2>/dev/null)" ||
-    release_unread "list-failed status=$?"
-  for ((i = 0; i < ${#refs[@]}; i++)); do
-    ref="${refs[$i]}"
-    case "$seen" in *$'\n'"$ref"$'\n'*) continue ;; esac
-    seen+=$'\n'"$ref"$'\n'
-    if ! tip="$(listing_tip "$rows" "$ref")"; then
-      worktree_message checkpoint-kept "$ref ref-unread"
-      continue
-    fi
-    [[ -n "$tip" ]] || continue
-    matches=""
-    for ((j = i; j < ${#refs[@]}; j++)); do
-      if [[ "${refs[$j]}" == "$ref" && "${tips[$j]}" == "$tip" && "${urls[$j]}" == "$ORIGIN_PUSH_URL" ]]; then
-        matches=yes
-        break
-      fi
-    done
-    if [[ -z "$matches" ]]; then
-      worktree_message checkpoint-kept "$ref checkpoint-tip-or-destination-changed"
-    elif ((SECONDS >= RELEASE_BUDGET)); then
-      worktree_message checkpoint-kept "$ref unread-deadline"
-    else
-      status=0
-      delete_origin_ref "$wt" "$ref" "$tip" || status=$?
-      if [[ "$status" == 0 ]]; then
-        worktree_message checkpoint-deleted "$ref"
-      else
-        worktree_message checkpoint-kept "$ref delete-failed status=$status $DELETE_OUTPUT"
-      fi
-    fi
-  done
-}
-
 # Releases the origin branches named for ITEM (release-branches --help): one
 # stdout record per branch, deleted or kept with its cause.
 release_item_branches() { # ITEM
-  local item="$1" lower="" rows="" lowered="" row="" low=""
+  local item="$1" lower="" fetch_url="" rows="" lowered="" row="" low=""
   local ref="" name="" tip="" symref="" base_ref="" base_tip="" status=0 i=0
   local -a refs=() tips=() kinds=() wants=()
+  declare -F kendex_github_run_bounded >/dev/null || release_unread transport-unavailable
   # The deletes' pre-push hooks must read the item tree's own settings.
-  bind_release_origin "$PROJECT_ROOT"
+  read_committed_unexport || release_unread settings-unread
+  bind_origin_push "$PROJECT_ROOT" || release_unread origin-unbound
+  # orch's close checks the lane's repository against origin's fetch URL,
+  # and GitHub names the default branch of that repository: either speaks
+  # for the destination the deletes reach only where the two URLs agree.
+  # Read under the push URL's rewrites, so an SSH remote the GitHub route
+  # rewrites to HTTPS is compared in the same form.
+  fetch_url="$(git_with_bounded_github_https_auth -C "$PROJECT_ROOT" remote get-url --all origin)" ||
+    release_unread origin-unread
+  [[ -n "$fetch_url" && "$fetch_url" != *$'\n'* && "$fetch_url" == "$ORIGIN_PUSH_URL" ]] ||
+    release_unread origin-split
   rows="$(origin_push_refs "$PROJECT_ROOT" 'refs/heads/*')" || release_unread "list-failed status=$?"
   lower="$(printf '%s' "$item" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
   lowered="$(printf '%s\n' "$rows" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
@@ -562,8 +498,7 @@ release_item_branches() { # ITEM
   if [[ ${#wants[@]} -gt 0 ]]; then
     resolve_default_branch || release_unread base-unknown
     base_ref="refs/heads/$DEFAULT_BRANCH"
-    base_tip="$(listing_tip "$rows" "$base_ref")" && [[ -n "$base_tip" ]] ||
-      release_unread "base-absent branch=$DEFAULT_BRANCH"
+    base_tip="$(listing_tip "$rows" "$base_ref")" || release_unread "base-absent branch=$DEFAULT_BRANCH"
     origin_push_git "$PROJECT_ROOT" fetch --quiet --no-tags --no-write-fetch-head -- \
       "$ORIGIN_PUSH_ENDPOINT" "$base_tip" "${wants[@]}" || release_unread "fetch-failed status=$?"
     release_scratch || release_unread scratch-failed
@@ -5719,14 +5654,6 @@ case "${1:-}" in
       worktree_message preserve-disposition "$PRESERVE_DISPOSITION" >&2
     fi
     printf 'preserved=%s\n' "$PRESERVE_TIP"
-    ;;
-
-  release-checkpoints)
-    if [[ $# -lt 6 ]] || (( ($# - 3) % 3 != 0 )); then
-      release_unread checkpoint-arguments
-    fi
-    validate_issue_id "$2" || exit 1
-    release_checkpoints "${@:2}"
     ;;
 
   release-branches)

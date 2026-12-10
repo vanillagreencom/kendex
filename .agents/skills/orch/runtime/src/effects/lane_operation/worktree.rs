@@ -12,9 +12,8 @@ use agent_runtime::host;
 use agent_runtime::record::Locking;
 
 use crate::marker;
-use crate::ops::{CheckpointClose, push};
+use crate::ops::push;
 use crate::settings::Settings;
-use crate::state::BoxDelivery;
 use crate::watch::github;
 
 fn close_env(credential: &github::Credential) -> Vec<(&str, &OsStr)> {
@@ -775,115 +774,6 @@ pub(super) fn merged(cli: &Path, project: &Path, item: &str) -> std::result::Res
     }
 }
 
-pub(super) fn checkpoint_merge(
-    checkout: &Path,
-    item: &str,
-    delivery: &BoxDelivery,
-) -> Result<(), String> {
-    let read = |operation, args: &[&str]| {
-        let out = host::run_tagged_in(
-            "close",
-            "git",
-            Path::new("git"),
-            operation,
-            args,
-            host::Place {
-                cwd: Some(checkout),
-                env: &[],
-            },
-            CLI_TIMEOUT,
-        )
-        .map_err(|e| format!("{operation}: {}", e.key()))?;
-        let stdout = host::stdout_text(&out);
-        let value = stdout.trim_end_matches('\n');
-        if !out.status.success() || value.is_empty() || value.contains(['\n', '\r', '\0']) {
-            return Err(format!("{operation}: unread"));
-        }
-        Ok(value.to_owned())
-    };
-    let branch = read(
-        "checkpoint-branch",
-        &["symbolic-ref", "--quiet", "--short", "HEAD"],
-    )?;
-    let head = read("checkpoint-head", &["rev-parse", "HEAD"])?;
-    match github::checkpoint_merge_proven(checkout, item, delivery, &branch, &head) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("merge-unproven".into()),
-        Err(e) => Err(format!("merge-unread: {}", e.key())),
-    }
-}
-
-pub(super) fn release_review_checkpoints(
-    settings: &Settings,
-    item: &str,
-    close: &mut CheckpointClose,
-    _signal: agent_runtime::effects::Signalled,
-) {
-    let mut args = vec!["release-checkpoints", item, &close.delivery.repo];
-    for send in &close.sends {
-        for endpoint in send
-            .repositories
-            .iter()
-            .map(String::as_str)
-            .chain(send.repositories.is_empty().then_some(""))
-        {
-            args.extend([send.reference.as_str(), &send.head, endpoint]);
-        }
-    }
-    let result = host::run_tagged_in(
-        "close",
-        "worktree",
-        &settings.worktree_cli,
-        "release-checkpoints",
-        &args,
-        host::Place {
-            cwd: Some(&close.checkout),
-            env: crate::settings::worktree_env(),
-        },
-        RELEASE_TIMEOUT,
-    );
-    let out = match result {
-        Ok(out) => out,
-        Err(error) => {
-            close.release.unread = Some(format!("checkpoint-release: {}", error.key()));
-            return;
-        }
-    };
-    if !out.status.success() {
-        close.release.unread = Some(
-            keyed_lines(&host::stderr_text(&out))
-                .find(|(key, _)| *key == "branch-release-unread")
-                .map_or_else(
-                    || format!("checkpoint-release: {}", out.status),
-                    |(_, cause)| cause.to_owned(),
-                ),
-        );
-        return;
-    }
-    for (key, row) in keyed_lines(&host::stdout_text(&out)) {
-        let (reference, cause) = row.split_once(' ').unwrap_or((row, ""));
-        if close.sends.iter().any(|send| send.reference == reference) {
-            match (key, cause) {
-                ("checkpoint-deleted", "") => {
-                    close.release.deleted.push(reference.to_owned());
-                    close
-                        .release
-                        .kept
-                        .retain(|kept| kept.reference != reference);
-                    continue;
-                }
-                ("checkpoint-kept", cause) if !cause.is_empty() => {
-                    close.release.keep(reference.to_owned(), cause);
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        close.release.unread = Some("checkpoint-release: reply-unread".into());
-    }
-    close.release.deleted.sort();
-}
-
 /// What the worktree package's `release-branches` did with an item's origin
 /// branches.
 #[derive(Debug, Default)]
@@ -906,7 +796,7 @@ pub(in crate::effects) struct KeptBranch {
 pub(in crate::effects) enum BranchKept {
     /// The base lacks its work: the one cause the item is told of.
     Unmerged,
-    /// A `recovery/*` branch kept for its recovery owner.
+    /// A `recovery/*` branch, which fleet's reap releases.
     Recovery,
     /// A branch alias, whose delete is not proved to stop at the alias.
     Symbolic,

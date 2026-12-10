@@ -1,4 +1,4 @@
-//! The intent journal: the one-open-intent rule, the
+//! The intent journal of the fleet record: the one-open-intent rule, the
 //! claim of an intent's owner lease, the progress write and the generic part
 //! of the outcome write, each committed through the record store's write
 //! check. The record a caller's operation moves beside an outcome is the
@@ -473,31 +473,6 @@ pub(crate) fn journal_kind(path: &Path, op: &'static str) -> Result<()> {
     Ok(())
 }
 
-/// An item close can only write the journal of its own item.
-pub(crate) fn item_close_journal(path: &Path, intent: &Intent) -> bool {
-    intent.op == EffectOp::CloseResources
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix("workflow-state-"))
-            .and_then(|n| n.strip_suffix(".json"))
-            == Some(intent.target.as_str())
-        && path.parent().and_then(Path::file_name) == Some(intent.target.as_ref())
-        && path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::file_name)
-            == Some("items".as_ref())
-}
-
-fn effect_journal(path: &Path, doc: &Document, id: &str, op: &'static str) -> Result<()> {
-    if journal_kind(path, op).is_ok() || item_close_journal(path, &find_intent(path, doc, id)?.1) {
-        Ok(())
-    } else {
-        journal_kind(path, op)
-    }
-}
-
 /// The journal's progress write: the phase, the obligation set or the
 /// notice's mark on one intent, revision-checked against the set the writer
 /// read and conditional on its owner. A write made under an owner is read
@@ -508,12 +483,8 @@ pub(crate) fn write_progress(
     r: &RecordProgress,
     locking: Locking,
 ) -> Result<ProgressRecorded> {
-    let attempt = || {
-        commit(path, locking, &|| {}, |doc| {
-            effect_journal(path, doc, &r.intent_id, "record-progress")?;
-            record_progress(path, doc, r)
-        })
-    };
+    journal_kind(path, "record-progress")?;
+    let attempt = || commit(path, locking, &|| {}, |doc| record_progress(path, doc, r));
     if r.while_owner.is_some() {
         record::reread(attempt, Error::key)
     } else {
@@ -548,9 +519,9 @@ pub(crate) fn write_outcome<E: From<Error>>(
     locking: Locking,
     arm: OutcomeArm<E>,
 ) -> std::result::Result<OutcomeWritten, E> {
+    journal_kind(path, "record-outcome")?;
     let once = || {
         attempt(path, locking, &|| {}, |doc| {
-            effect_journal(path, doc, &r.intent_id, "record-outcome")?;
             record_outcome(path, doc, r, env, arm).map(|report| (report, None))
         })
     };

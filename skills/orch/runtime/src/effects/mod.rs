@@ -190,34 +190,6 @@ fn engine_run<'a>(
     }
 }
 
-/// Close the merging lane's checkpoints before its item receipt is written.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "an absent item record has only its retained receipt and needs no new effect"
-)]
-pub fn close_review_checkpoints(
-    path: &Path,
-    item: &str,
-    delivery: &state::BoxDelivery,
-    attempt: Option<&str>,
-    settings: &Settings,
-    env: &Env,
-    locking: Locking,
-) -> Result<()> {
-    if state::load(path)?.is_none() {
-        return Ok(());
-    }
-    let run = engine_run(
-        path,
-        settings,
-        fleet_mailbox(settings),
-        env,
-        locking,
-        &agent_runtime::clock::SystemClock,
-    );
-    lane_operation::close_review_checkpoints(&run, settings, item, delivery, attempt)
-}
-
 /// The fleet's own mailbox, with no server: what a watch's start named; in
 /// any other process the mailbox program and main checkout of the checkout
 /// these settings were read for. A validation notice needs no server, so a

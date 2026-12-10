@@ -113,10 +113,10 @@ A full close of an ended item writes `result.observation.branches` (§ What the 
   - `deleted` lists each branch the close deleted.
   - `kept` lists each branch it kept, with its `tip` and its `cause`:
     - `unmerged`: the base lacks its work. Merge or delete it by hand.
-    - `recovery`: a `recovery/*` branch. The merging lane releases its review checkpoints. Fleet reap checks the rest against the base.
+    - `recovery`: a `recovery/*` branch, which fleet's reap releases once the base holds its work.
     - `symbolic`: a branch alias. Delete it by hand.
     - `unread`, naming the read that did not answer (`is-ancestor`, `merge-tree` or `base-tree`), or `deadline` where the release's time budget ran out before the branch was judged. Run that read by hand to find the cause. A `deadline` branch was not judged: delete it by hand once the base holds its work.
-    - `delete-failed`, with Git's exit status and, where available, the verdict for that ref or the HTTP status. Fix the cause, then delete it by hand.
+    - `delete-failed`, with the failure status and Git's rejection for the named ref, or `missing-delete-verdict` if Git did not confirm deletion. Fix the cause, then delete it by hand.
 - `unread` alone, with its cause, where a read judged no branch, whether or not origin holds one. Its cause is `repo-other` for a lane whose record names another repository.
 
 A kept branch holds no other part of the close. `result.observation.branches_comment` is the answer of the one comment the confirming close posts on a Linear item, naming each `unmerged` branch and its tip.
@@ -213,10 +213,6 @@ A full close of an ended item also releases the item's origin branches. The item
 - The base is the one `worktree push` publishes to.
 - The worktree package's `release-branches` judges and deletes each branch, under the credential a push takes (`worktree release-branches --help`).
 - A lane whose record names a repository other than the checkout's `origin` releases no branch.
-
-The merging lane releases its recorded `refs/heads/recovery/<item>-review-<round>` checkpoints during [merge close-out](../workflows/merge-pr.md#5-execute-the-merge). It confirms the pull request merged from its own branch in the origin repository. It uses its push credential and deletes each checkpoint only at the tip it published. This also applies to squash merges. Other recovery branches stay available to restore work, and a park, hold or abandon keeps the checkpoints.
-
-Read `review_checkpoint_release` in `close-out.json` or in the confined lane's item stamp. `deleted` lists the refs deleted. `kept` names refused refs and their causes. `unread` gives the cause when the lane could establish no deletion proof. A refusal leaves the checkpoint and the close continues.
 
 Where the clone or the item's worktree on the host holds a dirty path it cannot set aside, the provider's close answers `host_close: refused` with `path` ([lane-host.md § Provider protocol](../schemas/lane-host.md#provider-protocol), `close`). Clean or commit what that checkout holds, then close again.
 
