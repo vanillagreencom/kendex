@@ -16,8 +16,8 @@ use agent_runtime::{
 use serde::Serialize;
 
 use super::files::StopRecord;
+use super::{EXCUSED_FILE, MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use super::{KILL_GRACE, apply, ci_env, item_of_run_dir, load};
-use super::{MERGE_GROUP_CONTEXT_ENV, MERGE_GROUP_CONTEXT_FILE, MergeGroupContext};
 use crate::error::{Error, Result};
 use crate::ops::validate::{self, MarkNotice, RecordEnd, RecordStop, Validate, Validated};
 use crate::ops::{self, ReconcileRound, Request, job_ended};
@@ -132,6 +132,11 @@ fn execute_reading_tree(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(fail("sentinel", e.to_string())),
     }
+    let excused = match fs::read_to_string(run_dir.join(EXCUSED_FILE)) {
+        Ok(names) => Some(names),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(fail(EXCUSED_FILE, e.to_string())),
+    };
     executor_mark(run_dir)?;
     let mut claim = fs::OpenOptions::new()
         .write(true)
@@ -270,6 +275,8 @@ fn execute_reading_tree(
         )
         .env("DEV_VALIDATE_MODE", field("validate-mode"))
         .env("DEV_VALIDATE_PATHS", &paths)
+        .env_remove("DEV_VALIDATE_EXCUSED")
+        .envs(excused.map(|names| ("DEV_VALIDATE_EXCUSED", names)))
         .env_remove(MERGE_GROUP_CONTEXT_ENV)
         .envs(merge_group_path.map(|path| (MERGE_GROUP_CONTEXT_ENV, path)))
         .envs(ci_env(field("ci-event"), field("ci-fallback")))
@@ -1394,7 +1401,13 @@ const HOST_TAG: &str = "validate";
 const HOST_CALL_BOUND: Duration = Duration::from_secs(2 * super::READ_TIMEOUT.as_secs());
 
 /// The run files the executor reads, which a host's copy of a run keeps.
-const EXECUTOR_INPUTS: [&str; 4] = ["start", "cmd", "paths", MERGE_GROUP_CONTEXT_FILE];
+const EXECUTOR_INPUTS: [&str; 5] = [
+    "start",
+    "cmd",
+    "paths",
+    EXCUSED_FILE,
+    MERGE_GROUP_CONTEXT_FILE,
+];
 
 /// The run files the executor writes and the record reads, which a host's
 /// run hands back: `exit` last, since a reader takes its sentinel as the

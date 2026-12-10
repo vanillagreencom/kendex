@@ -46,6 +46,7 @@ const RUN_DIR_PREFIX: &str = "dev-validate-";
 /// The run inventory the lane facts and the report read.
 const RUN_INDEX: &str = "validation-runs";
 pub(super) const MERGE_GROUP_CONTEXT_FILE: &str = "merge-group-context.json";
+pub(super) const EXCUSED_FILE: &str = "excused";
 pub(super) const MERGE_GROUP_CONTEXT_ENV: &str = "DEV_VALIDATE_MERGE_GROUP_CONTEXT";
 
 /// The directory of run `id` in `worktree`: the start that runs it and a
@@ -1555,6 +1556,7 @@ fn ci_admission(
 /// the run directory takes, and whether a command runs at all.
 struct Resolved {
     proof: Proof,
+    excused: Option<String>,
     conflict_base: Option<String>,
     /// The head whose standing conflict pass a narrowed conflict run
     /// selects from: publication holds the run's pass to that source.
@@ -2168,6 +2170,7 @@ fn resolve(
     }
     Ok(Resolved {
         proof,
+        excused: None,
         conflict_base,
         conflict_source,
         class_log: log,
@@ -2304,6 +2307,9 @@ fn write_run_dir(
     }
     write("paths", &paths)?;
     write("cmd", &resolved.proof.cmd)?;
+    if let Some(excused) = &resolved.excused {
+        write(EXCUSED_FILE, excused)?;
+    }
     if let Some(context) = &resolved.merge_group {
         let json = serde_json::to_string(context).map_err(|error| {
             format!("run-dir-unwritable file={MERGE_GROUP_CONTEXT_FILE} cause={error}")
@@ -2894,12 +2900,12 @@ fn start_admitted(
             .map(|host| run::host_ready(&worktree, host))
             .transpose()?;
         let scratch = Scratch::new(env)?;
-        let checkpoint = stages.iter().any(|stage| {
-            stage.kind == StageKind::Dev
-                && stage.round_id.as_deref() == Some(round.as_str())
-                && stage.checkpoint_base.is_some()
+        let round_stage = stages.iter().find(|stage| {
+            stage.kind != StageKind::Validate && stage.round_id.as_deref() == Some(round.as_str())
         });
-        let resolved = resolve(
+        let checkpoint = round_stage
+            .is_some_and(|stage| stage.kind == StageKind::Dev && stage.checkpoint_base.is_some());
+        let mut resolved = resolve(
             settings,
             &scratch,
             &worktree,
@@ -2908,6 +2914,9 @@ fn start_admitted(
             RunSource::Admitted { checkpoint },
             env,
         )?;
+        resolved.excused = round_stage
+            .and_then(|stage| stage.exception.as_ref())
+            .map(|exception| exception.excused.csv());
         let run_dir_given = req.run_dir.clone().or_else(|| {
             stages
                 .iter()
@@ -3050,6 +3059,144 @@ mod tests {
     use agent_runtime::reading::Unreadable;
     use agent_runtime::settings::Roots;
     use serde_json::json;
+
+    #[test]
+    fn validation_child_receives_only_its_rounds_excused_checks() {
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+
+        const FIXTURE: &str = "KENDEX_TEST_VALIDATION_EXCUSED_ROOT";
+        const RUN_ID: &str = "20261210T000000Z-excused";
+        if let Some(root) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            #[derive(Parser)]
+            struct Entry {
+                #[command(flatten)]
+                args: entry::Args,
+            }
+
+            let mut args = Entry::parse_from(["entry", "--foreground", "--reproduce"]).args;
+            args.worktree = Some(root.clone());
+            if state::item_path(&root.join("state"), "KEN-1").exists() {
+                args.run_id = Some(RUN_ID.into());
+            }
+            let flags = crate::settings::Flags {
+                state_dir: Some(root.join("state")),
+                private_env: false,
+            };
+            assert_eq!(
+                entry::dispatch(&args, &flags, &Env::system().unwrap(), Locking::FLOCK),
+                0
+            );
+            return;
+        }
+
+        let cases = [
+            (
+                "excused",
+                Some(json!({"by": "overseer", "id": "approval", "excused": [
+                    "z check", "line one\nline two", "a check"
+                ]})),
+                "z check,line one\nline two,a check",
+            ),
+            (
+                "admitted without exception",
+                Some(serde_json::Value::Null),
+                "<unset>",
+            ),
+            ("ad hoc", None, "<unset>"),
+        ];
+        for (case, exception, expected) in cases {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path().canonicalize().unwrap();
+            let path = std::env::var_os("PATH").unwrap();
+            let invoke = |program, executable: &Path, args: &[&str]| {
+                host::run_tagged_alone(
+                    "validate-test",
+                    program,
+                    executable,
+                    case,
+                    args,
+                    at(
+                        &root,
+                        &[
+                            ("PATH", &path),
+                            ("HOME", root.as_os_str()),
+                            ("GIT_CONFIG_NOSYSTEM", OsStr::new("1")),
+                            (FIXTURE, root.as_os_str()),
+                            ("DEV_VALIDATE_EXCUSED", OsStr::new("inherited")),
+                            (
+                                "DEV_VALIDATE_CMD",
+                                OsStr::new(
+                                    r#"printf '%s' "${DEV_VALIDATE_EXCUSED-<unset>}" > observed"#,
+                                ),
+                            ),
+                        ],
+                    ),
+                    READ_TIMEOUT,
+                )
+                .unwrap()
+            };
+            for args in [
+                &["init", "-q"][..],
+                &["config", "gc.auto", "0"],
+                &["config", "maintenance.auto", "false"],
+            ] {
+                assert!(invoke("git", Path::new("git"), args).status.success());
+            }
+            let orch = root.join(".agents/skills/orch/scripts");
+            fs::create_dir_all(&orch).unwrap();
+            let base = orch.join("resolve-base-branch");
+            fs::write(&base, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+            let leader = root.join(".agents/skills/github/scripts/lib/group-leader.sh");
+            fs::create_dir_all(leader.parent().unwrap()).unwrap();
+            fs::write(
+                &leader,
+                include_str!("../../../../github/scripts/lib/group-leader.sh"),
+            )
+            .unwrap();
+            if let Some(exception) = exception {
+                let path = state::item_path(&root.join("state"), "KEN-1");
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(
+                    path,
+                    json!({
+                        "issue_id": "KEN-1",
+                        "worktree": root,
+                        "dev_round_id": "round",
+                        "stages": [
+                            {"kind": "dev", "round_id": "earlier", "start": 1, "end": 2,
+                             "exception": {"by": "overseer", "id": "earlier", "excused": ["wrong round"]}},
+                            {"kind": "dev", "round_id": "round", "start": 3, "exception": exception},
+                            {"kind": "validate", "round_id": "round", "start": 4, "run_dir": run_dir_of(&root, RUN_ID)}
+                        ]
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+            let output = invoke(
+                "test-executable",
+                &std::env::current_exe().unwrap(),
+                &[
+                    "--exact",
+                    "validate::tests::validation_child_receives_only_its_rounds_excused_checks",
+                    "--nocapture",
+                ],
+            );
+            assert!(
+                output.status.success(),
+                "{case}\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("observed")).unwrap(),
+                expected,
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn an_admitted_start_refuses_an_unreadable_registered_worktree() {
