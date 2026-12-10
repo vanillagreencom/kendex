@@ -2995,7 +2995,7 @@ lm_present_notice() {
 # append under the close's lock so a reply racing its deadline wins if it
 # landed first. The close record follows these optional answer bytes.
 lm_guard_close() { # FILE
-  local reserved rc=0 prior line="$GUARDED_LINE" late="" accepted="$ANSWER_LINE" _earlier_id _earlier_by earlier_key
+  local reserved rc=0 prior line="$GUARDED_LINE" late="" accepted="$ANSWER_LINE" _earlier_id _earlier_by earlier_key successor
   lm_guard_resolve "$1" || rc=$?
   if [ "$rc" -ne 0 ]; then
     [ "$rc" -eq 1 ] || return "$rc"
@@ -3043,9 +3043,19 @@ lm_guard_close() { # FILE
       late="$(lm_late_answer "$ANSWER_LINE")" || return 2
     fi
     accepted=""
-  else
-    prior="$accepted"
+  elif [ "$ASK_TO" = owner ] && [ "$BY" != default ] && [ -z "$DELIVERY_ID$REPLACED_BY" ]; then
+    # Use the ask snapshot from before the inbound lock. A successor's close
+    # shares this lock, and taking the outbound lock here would reverse their order.
+    successor="$(jq -rRn --arg re "$MSGID" --rawfile asks "$WORK_DIR/ask.jsonl" "$MAILBOX_CLASS_JQ"'
+      [inputs | fromjson? | objects | select(overseer_mail_class == "close") | .re] as $closed
+      | last($asks | split("\n")[] | fromjson? | objects
+        | select(.kind == "ask" and .to == "owner" and .replaces[0].id == $re)
+        | .id | strings | select(. as $id | $closed | index($id) | not)) // empty' <"$1")" || return 2
+    if [ -n "$successor" ]; then
+      line="$(jq -c --arg successor "$successor" '. + {replaced_by: $successor}' <<<"$line")" || return 2
+    fi
   fi
+  prior="${prior:-$accepted}"
   if [ -n "$prior" ]; then
     printf '%s\n' "$prior" >"$WORK_DIR/resolve.answer" || return 3
     line="$(jq -c --slurpfile source "$WORK_DIR/resolve.answer" '
@@ -3053,7 +3063,9 @@ lm_guard_close() { # FILE
       . + {answer_id: $answer.id}
       | if $answer.delivery_id != null and ($answer.answer_source == "resolve" or .delivery_id == null)
         then .delivery_id = $answer.delivery_id else . end
-      | if $answer.answer_source == "resolve" and $answer.by != null then .by = $answer.by else . end' <<<"$line")" || return 2
+      | if $answer.answer_source == "resolve" and $answer.by != null then .by = $answer.by
+        elif .by == "default" then .by = ($answer.by // "text")
+        else . end' <<<"$line")" || return 2
   fi
   printf '%s\n' "$line" >"$WORK_DIR/resolved.new" || return 3
   if [ -n "$accepted" ]; then

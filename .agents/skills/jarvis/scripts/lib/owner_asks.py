@@ -1534,7 +1534,13 @@ def replacement_lineage(ask, links):
 def presentation_outcomes(ask, close, presentation, replacement_url=None, *, replacement_skipped=False):
     if close:
         if not close.get("replaced_by"):
-            yield "resolution", close["id"], "This ask is complete."
+            if close.get("by") == "default":
+                text = "The deadline passed. The recommended answer was used."
+            elif close.get("answer_id"):
+                text = "This ask is complete."
+            else:
+                text = "The asker withdrew this question. No answer is needed."
+            yield "resolution", close["id"], text
         elif replacement_url is not None:
             withdrawn = replacement_skipped and close["terminal_withdrawn"]
             if replacement_url:

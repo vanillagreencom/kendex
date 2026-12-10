@@ -3117,6 +3117,12 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         relay("listen", "--once")
         self.assertEqual(control("state")["messages"][channel], [initial])
 
+        close_text = self.root / "close-text"
+        close_text.write_text("Use the revised setting.")
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", original, "--text", close_text],
+                     origin).check_returncode()
+        result, waiting = self.run_cli("deliver")
+        self.assertEqual((result.returncode, waiting["followups"]), (0, []), result.stderr)
         project()
         projected = origin_asks()
         successor_issue = projected[successor]["projection"]["binding"]["issue_id"]
@@ -3163,6 +3169,7 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
                 self.assertFalse(any(row["kind"] == "resolution" and row["re"] == successor
                                      for row in self.box(origin, "to-lane")))
                 self.assertEqual(self.box(self.home, "to-overseer"), home_mail)
+                self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", retained], origin).check_returncode()
 
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", successor], origin).check_returncode()
         result, closed = self.run_cli("deliver")
@@ -3179,7 +3186,39 @@ sys.exit(Relay([root], settings, api_for(settings), clock=lambda: now).run(True)
         replacement_url = (f"https://workspace.slack.com/archives/{channel}/p{successor_post['ts'].replace('.', '')}"
                            f"?thread_ts={initial['ts']}&cid={channel}")
         self.assertEqual([message.get("thread_ts") for message in updates], [initial["ts"]])
-        self.assertIn(replacement_url, updates[0]["text"])
+        self.assertEqual(updates[0]["text"], f"This ask was replaced by [the new question]({replacement_url}).")
+        self.assertFalse(any(message["text"] == "This ask is complete." for message in control("state")["messages"][channel]))
+
+    def test_presented_close_followup_names_its_cause(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home, origin)
+        relay, _, _ = self.slack_fixture()
+        rows = (
+            ("default", "The deadline passed. The recommended answer was used."),
+            ("withdrawal", "The asker withdrew this question. No answer is needed."),
+            ("answer", "This ask is complete."),
+            ("answered-default", "This ask is complete."),
+        )
+        for cause, expected in rows:
+            with self.subTest(cause=cause):
+                ask = self.mail(origin, "ask", f"Choose a setting for {cause}?", "--to", "owner",
+                                "--options", "yes,no", "--recommend", "yes", "--effect", "none")
+                result, presented = self.run_cli("present", None, None, "--destination", "local", "--root", origin, "--id", ask)
+                self.assertEqual((result.returncode, presented["kind"]), (0, "presented"), result.stderr)
+                presenter = presented["presentation"]["presenter"]
+                relay("listen", "--once")
+                resolution = [LANE_MAIL, "resolve", "--item", "overseer", "--id", ask]
+                if cause == "default":
+                    resolution += ["--default"]
+                elif cause in ("answer", "answered-default"):
+                    answer = self.mail(origin, "send", "no", "--re", ask, "--sender", "owner")
+                    resolution += ["--answer-id", answer] if cause == "answer" else ["--default"]
+                self.command(resolution, origin).check_returncode()
+                result, receipt = self.run_cli("deliver")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                followup, = (row for row in self.box(self.home, "to-overseer") if row["id"] in receipt["followups"])
+                self.assertEqual((followup["ref"], followup["owner_followup"], followup["text"]),
+                                 (presenter, "resolution", expected))
 
     def test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused(self):
         # The close can land between the list and the owner's reply.
