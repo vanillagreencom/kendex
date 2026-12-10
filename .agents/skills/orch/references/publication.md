@@ -70,6 +70,7 @@ git -C "[WORKTREE_PATH]" diff "origin/[BASE_BRANCH_FROM_PREVIOUS_COMMAND]"...HEA
 ```
 
 - Correct or remove each claim about changed or unchanged behaviour that the diff does not support. Follow [reviewer SKILL.md § Ethos](../../reviewer/SKILL.md#ethos).
+- Apply `ui-copy` § Pull requests to this complete branch diff when building or updating the body. Add missing entries, correct inaccurate entries and remove stale entries before posting.
 - Use the same diff and the repository's release policy to determine whether `## Callers` is required. Report a missing section or missing search evidence as a body defect and correct it before posting.
 - A failed read stops the body build: never post a body that went unchecked.
 

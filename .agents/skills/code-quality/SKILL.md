@@ -240,7 +240,8 @@ Before changing code, load only the references for the code being changed:
 - Rust, Cargo or Rust benchmarks: [references/rust.md](references/rust.md).
 - Bash or shell suites: [references/bash.md](references/bash.md).
 - TypeScript or JavaScript: [references/typescript.md](references/typescript.md).
-- A view, layout, styling or UI copy, in any stack: [references/ui.md](references/ui.md).
+- A view, layout or styling in any stack: [references/ui.md](references/ui.md).
+- Visible product text in any file: [ui-copy](../ui-copy/SKILL.md).
 
 ## Comments and Prose
 
