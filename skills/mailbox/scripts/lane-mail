@@ -173,7 +173,8 @@ Overseer side:
               the watch acknowledges that mailbox with --ack
               --require-reader, used by Jarvis owner-note, is accepted only
               with --item overseer --directive without --host. It refuses
-              no-reader (live=false) or reader-unjudged (cause=<the
+              no-reader (live=false, the recorded terminal on its
+              `terminal=` line) or reader-unjudged (cause=<the
               agent-runtime refusal's cause>) before appending. It judges
               the current recorded controller, including during succession,
               not whether it is taking a turn. Peer delivery remains advisory
@@ -469,14 +470,15 @@ Peer side, one other repository's overseer mailbox per call:
               `id=<id>`. `pending --item overseer` lists it until REPO answers
               and `wait --item overseer --id <id>` blocks for that answer.
               Both records use the reply's data-only lookup before either append;
-              REPO's pane is judged as `peer send` judges it after the `id=` line
+              REPO's reader is judged as `peer send` judges it after the `id=` line
   peer send --repo REPO --file PATH [--re MSGID]
               append to REPO's overseer to-lane.jsonl the answer to MSGID, or
               a directive that answers no ask; prints the same receipt `send`
               prints, whose item is the `overseer` mailbox it wrote and never
               the repository that holds it. That mailbox has one reader, the
-              session REPO's fleet record names by the `server` and `pane` of
-              its `controller` member (orch schemas/workflow-state.md). A local or SSH
+              session REPO's fleet record names by the terminal of its
+              `controller` member, a tmux `server` and `pane` or an engine
+              core and address (orch schemas/workflow-state.md). A local or SSH
               send, an answer included, refuses before appending where no
               overseer is recorded here: `lane-mail: overseer-absent=<root>`
               names `orch-runtime register --fleet` in the session that
@@ -487,14 +489,16 @@ Peer side, one other repository's overseer mailbox per call:
               this send needs beside the mailbox. Where that status reads the
               recorded controller not live, stderr opens
               `lane-mail: no-reader=<REPO root> live=false` with a `fix=` line
-              naming `orch-runtime register --fleet`; where the status could
+              naming `orch-runtime register --fleet` and a last line
+              `terminal=` naming the recorded terminal, `tmux:<server>/<pane>`,
+              `hc:<core id>/<address>` or `none`; where the status could
               not be read, `lane-mail: reader-unjudged=<REPO root> cause=C`
               with agent-runtime's cause and its refusal. For an older provider
               that only supports append, lane-mail reports `cause=hosted`.
               Either is a notice after the
               receipt, at exit 0: the note landed. Only ORCH_STATE_DIR is
               read from REPO's settings files, as data, to place its record,
-              and no file of REPO's is sourced. An answer (--re) has no pane
+              and no file of REPO's is sourced. An answer (--re) has no reader
               check: the asker's `wait --item overseer --id` reads it with
               no named session. Its --re is the whole id of a line a peer
               overseer sent to this repository's own to-lane.jsonl; any
@@ -827,9 +831,10 @@ lm_message() { # KEY VALUE
     repo-self) text='A peer is another repository, and that value resolves to this one. Both sides of an exchange would land in one mailbox, where this repository is reported as its own peer. To write a note to this overseer, use `send --item overseer`.' ;;
     peer-envelope) text='The hosted peer delivery needs one complete peer note, ask or answer.' ;;
     lane-foreign) text='That mailbox belongs to another repository. A send reaches only this repository: its lanes, and its own overseer mailbox. Reach a peer overseer with `lane-mail peer`.' ;;
-    no-reader) text="$reader_outcome"' no session reads that checkout'\''s overseer mailbox: agent-runtime'\''s controller status reads the controller its fleet record names not live (live=false), a record naming no tmux pane and server start, a pane that no longer runs or holds no harness, or a tmux server that is gone or replaced. The lane-mail hooks hand that mailbox only to the session the record names.
-fix=run `orch-runtime register --fleet` from the orch skill in the session that should read that checkout'\''s mail, which makes that session the checkout'\''s overseer, its turn end held at the context marks for a succession as a fleet overseer'\''s is; or start its fleet with the runtime'\''s `start-controller` request, as orch'\''s workflows/oversee.md § Controller start and adoption states' ;;
-    reader-unjudged) text="$reader_outcome"' whether a session reads that checkout'\''s overseer mailbox is unknown: a hosted peer keeps its fleet record and tmux server on its own host (cause=hosted), or agent-runtime'\''s controller status could not read the session the record names, and the cause is its own; its refusal follows.' ;;
+    no-reader) text="$reader_outcome"' no session reads that checkout'\''s overseer mailbox: agent-runtime'\''s controller status reads the controller its fleet record names not live (live=false): a record naming no terminal, a tmux pane and server start or an engine core and address, a terminal that no longer runs or holds no harness, or a tmux server that is gone or replaced. The lane-mail hooks hand that mailbox only to the session the record names, the terminal on the terminal= line below.
+fix=run `orch-runtime register --fleet` from the orch skill in the session that should read that checkout'\''s mail, which makes that session the checkout'\''s overseer, its turn end held at the context marks for a succession as a fleet overseer'\''s is; or start its fleet with the runtime'\''s `start-controller` request, as orch'\''s workflows/oversee.md § Controller start and adoption states
+terminal='"${LM_READER_TERMINAL:-none}" ;;
+    reader-unjudged) text="$reader_outcome"' whether a session reads that checkout'\''s overseer mailbox is unknown: a hosted peer keeps its fleet record and its terminals on its own host (cause=hosted), or agent-runtime'\''s controller status could not read the session the record names, an engine core that answers under another id included, and the cause is its own; its refusal follows.' ;;
     overseer-unreadable) text='The checkout overseer record could not be read. Nothing was appended.' ;;
     mailbox-unsafe) text='A mailbox directory, file, cursor or lock is a symlink or not the kind of file it names, so nothing is read or written through it. Remove it; the next write recreates it.' ;;
     item-case-variant) text='A mailbox for this item already exists under another spelling of the same name, so a lane and an overseer would read separate folders on a case-sensitive disk. Use that spelling, or drain it and remove it.' ;;
@@ -2660,9 +2665,10 @@ lm_overseer_absent() { # ROOT
 # leaves the cause; any other answer is overseer-unreadable with its words.
 LM_READER_LIVE=""
 LM_READER_CAUSE=""
+LM_READER_TERMINAL=""
 lm_require_overseer() { # full|data ROOT
   local scope="$1" root="$2" path reply answer
-  LM_READER_LIVE="" LM_READER_CAUSE=""
+  LM_READER_LIVE="" LM_READER_CAUSE="" LM_READER_TERMINAL=""
   if [ ! -x "$AGENT_RUNTIME_SCRIPTS/agent-runtime" ]; then
     lm_overseer_absent "$root"
     printf '%s\n' 'agent-runtime is not installed beside this package, so no session reads this mailbox.' >&2
@@ -2677,7 +2683,15 @@ lm_require_overseer() { # full|data ROOT
     else ["refused", .refusal.key, ([.refusal.fields[] | select(.[0] == "cause") | .[1]] | first // "")] end
     | map(tostring) | join(" ")' <<<"$reply" 2>/dev/null)" || answer=""
   case "$answer" in
-    'true true' | 'true false') LM_READER_LIVE="${answer#true }" ;;
+    'true true' | 'true false')
+      LM_READER_LIVE="${answer#true }"
+      # The terminal the record names, in the spelling AGENT_RUNTIME_TERMINAL
+      # gives an engine one, so the refusal names the session it judged.
+      LM_READER_TERMINAL="$(jq -r '.result.recorded
+        | (try (.herdr.terminal | [.core.id, .address]) catch null) as $hc
+        | if ($hc | type) == "array" and ($hc | all(type == "string" and . != "")) then "hc:\($hc[0])/\($hc[1])"
+          elif ((.server // "") | tostring) != "" and ((.pane // "") | tostring) != "" then "tmux:\(.server)/\(.pane)"
+          else "none" end' <<<"$reply" 2>/dev/null)" || LM_READER_TERMINAL=none ;;
     'false false' | 'refused record-missing '*) lm_overseer_absent "$root"; exit 2 ;;
     'refused controller-unreadable '?*) LM_READER_CAUSE="${answer#refused controller-unreadable }" ;;
     *) refuse overseer-unreadable "$root" "$(cat -- "$WORK_DIR/status.err")" ;;

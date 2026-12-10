@@ -2,7 +2,7 @@
 
 The catalog's hooks, one script each. `crates/core/tests/hooks_readme.rs` renders this file from each hook's frontmatter, and fails when the committed file differs. The tools a hook does not run on, each with its reason, are on its package page and in `kendex show hook <name>` and `kendex index --json`.
 
-- `block-argv-kill`: Stops a command that kills processes by name, which on a machine running several agents stops every lane using that tool, and, inside tmux, a tmux stop that names no socket, which can act on the server your own session runs in. The refusal asks you to have the process owner stop the process or to name the socket you started for a tmux stop.
+- `block-argv-kill`: Stops a command that kills processes by name, which on a machine running several agents stops every lane using that tool; inside tmux, a tmux stop that names no socket; and inside an engine terminal, an `hc server stop` or `restart` that names no other core. The last two can act on the server or core your own session runs on, so the refusal asks you to name the one you started, and for a kill by name to have the process owner stop the process.
 - `block-bare-cd`: Stops a command whose whole line is a `cd`; a `cd` line inside a here-document body passes. Where the shell stays open between tool calls, that moves every later command with it.
 - `block-repo-copy`: Stops a copy of a repository's `.git` folder or build output into a temporary folder, which can fill the disk. Suggests reading the source where it sits instead.
 - `block-unsafe-rm`: Stops plain rm on shared directory roots, their direct globs or child paths with . or .. segments, and paths that start with a variable that may be empty. The refusal gives a safe cleanup pattern.

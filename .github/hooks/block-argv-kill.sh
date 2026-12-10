@@ -3,9 +3,9 @@
 # name: block-argv-kill
 # event: PreToolUse
 # matcher: Bash
-# description: Refuse a command that kills processes by name or by argv pattern (`pkill`, `killall`), whatever flags follow. On a machine where several agents share one checkout and its worktrees, a pattern that matches a tool's name matches every lane running that tool, the caller's own shell included when its command line holds the pattern. Route the stop to the process owner and the job or service manager that started it. For a manual stop, the owner must use a retained process handle or a host-native stop that verifies the original launch identity at the point of signaling. Use the host process tools for diagnostics. A saved PID can refer to a different process even when the working directory matches. Leave the process running if the owner cannot verify its identity. Inside a tmux session (`TMUX` set), also refuse a `tmux kill-server` or `kill-session` that names no `-S` or `-L` socket: tmux then takes the server `TMUX` names, or under `env -u TMUX` its default socket, and either can be the server the caller's own session runs in, so the stop can end that session or others on it. Names `env -u TMUX tmux -S PATH` before the verb and tells the caller to keep the stop's own arguments after it.
-# summary: Stops a command that kills processes by name, which on a machine running several agents stops every lane using that tool, and, inside tmux, a tmux stop that names no socket, which can act on the server your own session runs in. The refusal asks you to have the process owner stop the process or to name the socket you started for a tmux stop.
-# safety: For the name rule, one regex over the raw command decides: a `pkill` or `killall` word between two word edges, wherever in the command it stands, a path prefix, a quote or a substitution around it included. Reading the word wherever it stands refuses a harmless command that merely spells it, an echo or a heredoc line included, and that is the accepted cost: it fails closed, so it stalls one command rather than ending another lane's run. A word is seen only where the command already spells it: a spelling the shell assembles from quotes or escapes (`p\kill`, `p'kill'`) is not seen here and reaches the shell, the frozen lexical-scanner class every guard in this directory declares. `kill`, `pgrep` and `ps` are not read, so the same hazard spelled as `kill $(pgrep -f …)` or `pgrep -f … | xargs kill` passes; the rule is the two verbs and the remedy directs the caller to the process owner. The tmux rule holds only while `TMUX` is set in the hook's environment, which the harness inherits from its pane. Each simple command, split at `;`, `&`, `|`, parentheses, backquotes and newlines, is read word by word: after a `tmux` word, its flags and the arguments of `-c`, `-f`, `-L`, `-S` and `-T`, then its command word; `kill-server` or `kill-session` there is refused unless a `-L` or `-S` flag came first; an `env -u TMUX` before `tmux` does not lift it, because tmux then takes its default socket. The command word ends the scan of its simple command, so the split is what finds a stop after an earlier tmux command on the same line. The same reading refuses `echo tmux kill-server`, and does not see a stop chained after `\;`, an abbreviated command name, a tmux the shell assembles at run time or one a script file runs. Missing tools or unreadable payload produce one keyed warning and allow the call. Every refusal opens with `block-argv-kill: <key>=<value>`; what a command this hook runs writes is captured at the site and replayed under that line, so nothing precedes the key.
+# description: Refuse a command that kills processes by name or by argv pattern (`pkill`, `killall`), whatever flags follow. On a machine where several agents share one checkout and its worktrees, a pattern that matches a tool's name matches every lane running that tool, the caller's own shell included when its command line holds the pattern. Route the stop to the process owner and the job or service manager that started it. For a manual stop, the owner must use a retained process handle or a host-native stop that verifies the original launch identity at the point of signaling. Use the host process tools for diagnostics. A saved PID can refer to a different process even when the working directory matches. Leave the process running if the owner cannot verify its identity. Inside a tmux session (`TMUX` set), also refuse a `tmux kill-server` or `kill-session` that names no `-S` or `-L` socket: tmux then takes the server `TMUX` names, or under `env -u TMUX` its default socket, and either can be the server the caller's own session runs in, so the stop can end that session or others on it. Names `env -u TMUX tmux -S PATH` before the verb and tells the caller to keep the stop's own arguments after it. Inside an engine terminal (`AGENT_RUNTIME_TERMINAL` or `HC_TERMINAL_ID` set), also refuse an `hc server stop` or `hc server restart` that names no other core: hc then takes the core `HC_SOCKET`, its config file or its default names, which there is the caller's own, so the command acts on the caller's own terminal and every other terminal that core holds. Names `HC_SOCKET=PATH hc server <verb>`, PATH being the socket of the core the caller started. `hc exec` is read as a wrapper: its program and arguments meet these rules as a command of their own.
+# summary: Stops a command that kills processes by name, which on a machine running several agents stops every lane using that tool; inside tmux, a tmux stop that names no socket; and inside an engine terminal, an `hc server stop` or `restart` that names no other core. The last two can act on the server or core your own session runs on, so the refusal asks you to name the one you started, and for a kill by name to have the process owner stop the process.
+# safety: For the name rule, one regex over the raw command decides: a `pkill` or `killall` word between two word edges, wherever in the command it stands, a path prefix, a quote or a substitution around it included. Reading the word wherever it stands refuses a harmless command that merely spells it, an echo or a heredoc line included, and that is the accepted cost: it fails closed, so it stalls one command rather than ending another lane's run. A word is seen only where the command already spells it: a spelling the shell assembles from quotes or escapes (`p\kill`, `p'kill'`) is not seen here and reaches the shell, the frozen lexical-scanner class every guard in this directory declares. `kill`, `pgrep` and `ps` are not read, so the same hazard spelled as `kill $(pgrep -f …)` or `pgrep -f … | xargs kill` passes; the rule is the two verbs and the remedy directs the caller to the process owner. The tmux rule holds only while `TMUX` is set in the hook's environment, which the harness inherits from its pane. Each simple command, split at `;`, `&`, `|`, parentheses, backquotes and newlines, is read word by word: after a `tmux` word, its flags and the arguments of `-c`, `-f`, `-L`, `-S` and `-T`, then its command word; `kill-server` or `kill-session` there is refused unless a `-L` or `-S` flag came first; an `env -u TMUX` before `tmux` does not lift it, because tmux then takes its default socket. The command word ends the scan of its simple command, so the split is what finds a stop after an earlier tmux command on the same line. The same reading refuses `echo tmux kill-server`, and does not see a stop chained after `\;`, an abbreviated command name, a tmux the shell assembles at run time or one a script file runs. Missing tools or unreadable payload produce one keyed warning and allow the call. Every refusal opens with `block-argv-kill: <key>=<value>`; what a command this hook runs writes is captured at the site and replayed under that line, so nothing precedes the key. The engine rule holds only while `AGENT_RUNTIME_TERMINAL` or `HC_TERMINAL_ID` is set in the hook's environment. It splits the command as the tmux rule does; after an `hc` word, its flags, then `server` and its flags, `stop` or `restart` is refused unless an `HC_SOCKET=PATH` word came first in that simple command whose PATH is nonempty, contains no `$` or quote after the hook trims any leading and trailing quote from the word, opens with no `~`, and is not the socket `HC_TERMINAL_SOCKET` names, by spelling or by file. After `hc exec`, its flags and the values of `--on`, `--cwd`, `--env` and `--timeout` are skipped and the words after them are read afresh as a command, where an `HC_SOCKET=PATH` before `hc exec` does not reach them and that exec's own `--env HC_SOCKET=PATH` does. The same reading refuses `echo hc server stop` and does not see an `hc` under another name, such as the `herdr-core` binary it links to.
 # timeout: 10
 # ---
 
@@ -63,12 +63,22 @@ refuse() { # KEY VALUE [CAUSE]
       echo "  tmux -L NAME $2                NAME is the socket name you gave tmux -L" >&2
       echo "Keep the stop's own tmux arguments, such as -t TARGET or -a, after $2." >&2
       ;;
+    hc-core=*)
+      printf 'block-argv-kill: fix=HC_SOCKET=PATH hc server %s\n' "$2" >&2
+      echo "refusing an engine server $2 that names no other core:" >&2
+      echo "  $COMMAND" >&2
+      echo "This command names no core, so hc takes the one HC_SOCKET, its config file's socket or its default names, and inside an engine terminal that is the core your own session runs on." >&2
+      echo "A $2 there acts on your own terminal and on every other terminal that core holds." >&2
+      echo "Name the core you started instead:" >&2
+      echo "  HC_SOCKET=PATH hc server $2    PATH is the socket of the core you started, not the one your terminal runs on" >&2
+      echo "Leave your own core to the person or service that runs it." >&2
+      ;;
   esac
   # The cause a command this hook ran wrote, captured at the site and replayed
   # here: under the keyed line, never ahead of it.
   [ -z "${3:-}" ] || printf '%s\n' "$3" >&2
   case "$1" in
-    refused | tmux-socket | path) exit 2 ;;
+    refused | tmux-socket | hc-core | path) exit 2 ;;
     *)
       echo "Check skipped. Repair the hook installation, tools or payload adapter; retry the command." >&2
       exit 0 ;;
@@ -174,4 +184,67 @@ tmux_unnamed_stop() { # -> STOP_VERB set; status 0 when a stop names no server
 # for a stop to end.
 if [ -n "${TMUX:-}" ] && tmux_unnamed_stop; then
   refuse tmux-socket "$STOP_VERB"
+fi
+
+# hc takes its core from HC_SOCKET, else the `socket` its config file names,
+# else its HC_SESSION default (herdr-core 0.1.21 paths.rs, the order
+# agent-runtime's host module reads), and `hc server` takes no core option.
+# Inside an engine terminal that selection is the caller's own core, so a
+# server stop or restart that names no other core acts on the caller's own
+# terminal. Only an `HC_SOCKET=PATH` word in the same simple command names
+# another, and only as a literal path that is not the socket Herdr handed the
+# caller's terminal. `hc exec` runs its ARGV, with no shell, on the core's
+# own environment and its `--env` pairs, so its words are read as a command of
+# their own: an HC_SOCKET outside it does not reach them, and its own
+# `--env HC_SOCKET=PATH` does.
+names_other_core() { # PATH; status 0 when PATH is a literal socket other than the caller's
+  case "$1" in '' | *'$'* | '~'* | *\"* | *\'*) return 1 ;; esac
+  [ -n "${HC_TERMINAL_SOCKET:-}" ] || return 0
+  [ "$1" != "$HC_TERMINAL_SOCKET" ] && ! [ "$1" -ef "$HC_TERMINAL_SOCKET" ]
+}
+hc_own_core_stop() { # -> HC_VERB set; status 0 when a server stop or restart names no other core
+  local segments=$COMMAND nl=$'\n' sep segment word state named
+  local -a words
+  for sep in ';' '&' '|' '(' ')' '`'; do segments=${segments//"$sep"/$nl}; done
+  while IFS= read -r segment; do
+    read -ra words <<<"$segment"
+    state=scan named=0
+    for word in ${words[@]+"${words[@]}"}; do
+      word=${word#[\"\']}
+      word=${word%[\"\']}
+      case "$state:$word" in
+        scan:hc | scan:*/hc) state=hc ;;
+        scan:HC_SOCKET=*) named=0; ! names_other_core "${word#HC_SOCKET=}" || named=1 ;;
+        scan:*) ;;
+        hc:server) state=server ;;
+        hc:exec) state='exec' named=0 ;;
+        hc:-*) ;;
+        hc:*) break ;;
+        server:stop | server:restart)
+          [ "$named" = 1 ] || { HC_VERB=$word; return 0; }
+          break ;;
+        server:-*) ;;
+        server:*) break ;;
+        exec-env:*)
+          state='exec'
+          case "$word" in HC_SOCKET=*) named=0; ! names_other_core "${word#HC_SOCKET=}" || named=1 ;; esac ;;
+        exec-value:*) state='exec' ;;
+        exec:--env) state=exec-env ;;
+        exec:--env=HC_SOCKET=*) named=0; ! names_other_core "${word#--env=HC_SOCKET=}" || named=1 ;;
+        exec:--on | exec:--cwd | exec:--timeout) state=exec-value ;;
+        exec:-*) ;;
+        exec:*) case "$word" in hc | */hc) state=hc ;; *) state=scan ;; esac ;;
+      esac
+    done
+  done <<<"$segments"
+  return 1
+}
+
+# AGENT_RUNTIME_TERMINAL is the core and address a runtime launch recorded,
+# the one mark that still names the core once confinement removes
+# HC_TERMINAL_SOCKET; HC_TERMINAL_ID is the address Herdr hands every
+# terminal, a session started by hand included. With neither, the caller's
+# session runs on no core for a stop to end.
+if [ -n "${AGENT_RUNTIME_TERMINAL:-}${HC_TERMINAL_ID:-}" ] && hc_own_core_stop; then
+  refuse hc-core "$HC_VERB"
 fi

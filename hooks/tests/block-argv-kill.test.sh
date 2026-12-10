@@ -56,6 +56,29 @@ run_with_tmux() { # TMUX-value command -> rc, stderr in ERR_FILE; an empty value
   set -e
 }
 
+# The engine rule reads the terminal marks from the hook's own environment, so
+# these rows clear every mark and the core selector, then set the ones a row's
+# place names: `managed` a runtime launch's recorded core and address, the one
+# mark that still names the core once confinement removes HC_TERMINAL_SOCKET;
+# `terminal` the address and socket Herdr hands a terminal, a session started
+# by hand; `out` none. TMUX is cleared so the
+# tmux rule cannot answer for it.
+TERMINAL_SOCKET="$TMP_ROOT/core/hc.sock"
+mkdir -p "$TMP_ROOT/core"
+: > "$TERMINAL_SOCKET"
+run_in_engine() { # managed|terminal|out command -> rc, stderr in ERR_FILE
+  local -a marks=()
+  case "$1" in
+    managed) marks=(AGENT_RUNTIME_TERMINAL=c1/t1) ;;
+    terminal) marks=(HC_TERMINAL_ID=t1 "HC_TERMINAL_SOCKET=$TERMINAL_SOCKET") ;;
+  esac
+  set +e
+  json_for "$2" | env -u TMUX -u AGENT_RUNTIME_TERMINAL -u HC_TERMINAL_ID -u HC_TERMINAL_SOCKET -u HC_SOCKET \
+    ${marks[@]+"${marks[@]}"} "$BASH_BIN" "$HOOK" >/dev/null 2>"$ERR_FILE"
+  rc=$?
+  set -e
+}
+
 run_payload() { # raw-json -> rc, stderr in ERR_FILE
   set +e
   printf '%s' "$1" | "$BASH_BIN" "$HOOK" >/dev/null 2>"$ERR_FILE"
@@ -144,6 +167,57 @@ a tmux command that stops nothing passes|lane|passes|tmux list-sessions
 outside a tmux session no server is inherited|out|passes|tmux kill-server
 the words inside a quoted string are refused|lane|refused|echo "tmux kill-server"
 a stop chained after another tmux command is not seen|lane|passes|tmux new -d \; kill-server
+ROWS
+
+echo "=== block-argv-kill: an engine server stop inside an engine terminal names its core ==="
+# A row is `label|where|want|command`, `where` as run_in_engine takes it;
+# `want` is the status and the leading keyed lines, `;`-joined, with `stop`
+# and `restart` the refusal of that verb. `@` in a command is the directory of the
+# socket the terminal was handed. The last two rows are the word reading's stated
+# limits, in both directions.
+while IFS='|' read -r label where want text; do
+  [ -n "$label" ] || continue
+  case "$want" in
+    stop | restart) want="rc=2 keys=hc-core=$want;fix=HC_SOCKET=PATH hc server $want" ;;
+    passes) want='rc=0 keys=' ;;
+  esac
+  run_in_engine "$where" "${text//@/${TERMINAL_SOCKET%/*}}"
+  assert_eq "rc=$rc keys=$(keyed_block "$ERR_FILE" block-argv-kill)" "$want" "$label"
+done <<'ROWS'
+a runtime launch's server stop is refused|managed|stop|hc server stop
+a restart is refused the same way|managed|restart|hc server restart
+a session started by hand in a terminal is refused|terminal|stop|hc server stop
+a flag between server and its verb names no core|terminal|stop|hc server --json stop
+a flag before server names no core|terminal|stop|hc --json server stop
+a path in front of hc is still hc|terminal|stop|/usr/local/bin/hc server stop
+a stop after an earlier hc command on the line is found|terminal|stop|hc ls; hc server stop
+a socket of another core names it|terminal|passes|HC_SOCKET=/tmp/other/hc.sock hc server stop
+a socket of another core names it in a runtime launch|managed|passes|HC_SOCKET=/tmp/other/hc.sock hc server stop
+an env naming another core's socket names it|terminal|passes|env HC_SOCKET=/tmp/other/hc.sock hc server restart
+the terminal's own socket names the caller's core|terminal|stop|HC_SOCKET=@/hc.sock hc server stop
+the terminal's own socket spelled another way is the same file|terminal|stop|HC_SOCKET=@/./hc.sock hc server stop
+a single-quoted assignment names no literal core|terminal|stop|HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted assignment names no literal core|terminal|stop|HC_SOCKET="@/hc.sock" hc server stop
+a socket the shell expands names no literal core|terminal|stop|HC_SOCKET=$OTHER hc server stop
+an empty socket names no core|terminal|stop|HC_SOCKET= hc server stop
+a socket from the home names no literal core|terminal|stop|HC_SOCKET=~/other/hc.sock hc server stop
+an env that unsets the selector names no core|terminal|stop|env -u HC_SOCKET hc server stop
+a server command that stops nothing passes|terminal|passes|hc server status
+outside an engine terminal no core is inherited|out|passes|hc server stop
+a stop hc exec runs is read as a command of its own|terminal|stop|hc exec hc server stop
+exec's own options and their values are passed over|managed|restart|hc exec --on vps --cwd /tmp --timeout 9 -i hc server restart
+a value exec's option takes is not its program, an hc directory included|terminal|stop|hc exec --cwd /opt/hc hc server stop
+exec's env naming another core names it|terminal|passes|hc exec --env HC_SOCKET=/tmp/other/hc.sock hc server stop
+exec's env spelled with = names it too|terminal|passes|hc exec --env=HC_SOCKET=/tmp/other/hc.sock hc server stop
+a single-quoted exec env value names no literal core|terminal|stop|hc exec --env HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted exec env value names no literal core|terminal|stop|hc exec --env HC_SOCKET="@/hc.sock" hc server stop
+a single-quoted exec equals env value names no literal core|terminal|stop|hc exec --env=HC_SOCKET='@/hc.sock' hc server stop
+a double-quoted exec equals env value names no literal core|terminal|stop|hc exec --env=HC_SOCKET="@/hc.sock" hc server stop
+a selector outside exec does not reach the program it runs|terminal|stop|HC_SOCKET=/tmp/other/hc.sock hc exec hc server stop
+an env exec runs names the core for the stop after it|terminal|passes|hc exec env HC_SOCKET=/tmp/other/hc.sock hc server stop
+an exec of another program passes|terminal|passes|hc exec --cwd /tmp ls
+the words inside a quoted string are refused|terminal|stop|echo "hc server stop"
+an hc under another name is not seen|terminal|passes|herdr-core server stop
 ROWS
 
 echo "=== block-argv-kill: the first line of every condition ==="

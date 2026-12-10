@@ -29,7 +29,13 @@ TMP_ROOT="$(cd -- "$TMP_ROOT" && pwd -P)" || { echo "lane-mail-peer-reader: scra
 LIVE=""
 # The private tmux server every reader row names, on its own socket.
 REAL_SOCK="$TMP_ROOT/real.sock"
-trap '[ -z "$LIVE" ] || kill "$LIVE" 2>/dev/null; [ ! -S "$REAL_SOCK" ] || tmux -S "$REAL_SOCK" kill-server 2>/dev/null; rm -rf -- "${TMP_ROOT:?}"' EXIT
+# The private Herdr core the engine rows start, stopped by its own socket.
+stop_engine() {
+  [ -S "$TMP_ROOT/hc/hc.sock" ] || return 0
+  HC_SOCKET="$TMP_ROOT/hc/hc.sock" XDG_STATE_HOME="$TMP_ROOT/hc/state" XDG_CONFIG_HOME="$TMP_ROOT/hc/config" \
+    XDG_RUNTIME_DIR="$TMP_ROOT/hc/run" hc server stop >/dev/null 2>&1 || :
+}
+trap '[ -z "$LIVE" ] || kill "$LIVE" 2>/dev/null; [ ! -S "$REAL_SOCK" ] || tmux -S "$REAL_SOCK" kill-server 2>/dev/null; stop_engine; rm -rf -- "${TMP_ROOT:?}"' EXIT
 
 # shellcheck source=../../orch/tests/lib/assertions.sh
 source "$REPO_ROOT/skills/orch/tests/lib/assertions.sh"
@@ -140,6 +146,8 @@ send() { peer_call send "$@"; }
 first_err() { awk 'NR == 1' "$TMP_ROOT/err"; }
 err_lines() { wc -l < "$TMP_ROOT/err" | tr -d ' '; }
 fix_lines() { grep -c '^fix=.*orch-runtime register --fleet' "$TMP_ROOT/err" || :; }
+# The terminal a no-reader notice names on its `terminal=` line, `-` for none.
+terminal_line() { grep '^terminal=' "$TMP_ROOT/err" || printf -- '-'; }
 # The record of the session the private server runs in its first window.
 pane_record() { # PANE
   printf '{"server":"%s","server_start":%s,"pane":"%s","server_socket":"%s"}' \
@@ -147,22 +155,53 @@ pane_record() { # PANE
 }
 live_record() { record "$(pane_record "$REAL_RUNNING")"; }
 
-# RECORD|FIRST STDERR LINE|FIX LINES|LABEL. FIRST `-` is an empty stderr. No
-# row sources the peer's private env file.
-while IFS='|' read -r rec first fix label; do
-  record "$rec"
-  send "$label"
-  assert_eq "$RC ${OUT%% id=*} lines=$LINES" "0 lane-mail: sent item=overseer lines=1" \
-    "the note lands and its receipt prints: $label" "$TMP_ROOT/err"
-  assert_eq "$(first_err) fix=$(fix_lines)" "${first/#-/} fix=$fix" "$label" "$TMP_ROOT/err"
-done <<EOF
-$(pane_record "$REAL_RUNNING")|-|0|a record naming a live pane says nothing
-{"window":"@1"}|lane-mail: no-reader=$PEER live=false|1|a record naming no server and pane names no reader
-$(pane_record "$REAL_DEAD")|lane-mail: no-reader=$PEER live=false|1|a pane its server keeps after its process exited names no reader
-$(pane_record "$REAL_CLOSED")|lane-mail: no-reader=$PEER live=false|1|a pane its server no longer lists names no reader
-{"server":"$REAL_PID","server_start":$((REAL_START - 1)),"pane":"$REAL_RUNNING","server_socket":"$REAL_SOCK"}|lane-mail: no-reader=$PEER live=false|1|an earlier server handed the same pid and pane names no reader
-{"server":"$GONE","server_start":$REAL_START,"pane":"%9","server_socket":"$TMP_ROOT/gone.sock"}|lane-mail: no-reader=$PEER live=false|1|a server that is gone with its process names no reader
+# RECORD|FIRST STDERR LINE|FIX LINES|TERMINAL LINE|LABEL. FIRST and TERMINAL
+# `-` are none. No row sources the peer's private env file.
+reader_rows() {
+  local rec first fix terminal label
+  while IFS='|' read -r rec first fix terminal label; do
+    record "$rec"
+    send "$label"
+    assert_eq "$RC ${OUT%% id=*} lines=$LINES" "0 lane-mail: sent item=overseer lines=1" \
+      "the note lands and its receipt prints: $label" "$TMP_ROOT/err"
+    assert_eq "$(first_err) fix=$(fix_lines) $(terminal_line)" "${first/#-/} fix=$fix $terminal" "$label" "$TMP_ROOT/err"
+  done
+}
+reader_rows <<EOF
+$(pane_record "$REAL_RUNNING")|-|0|-|a record naming a live pane says nothing
+{"window":"@1"}|lane-mail: no-reader=$PEER live=false|1|terminal=none|a record naming no server and pane names no reader
+$(pane_record "$REAL_DEAD")|lane-mail: no-reader=$PEER live=false|1|terminal=tmux:$REAL_PID/$REAL_DEAD|a pane its server keeps after its process exited names no reader
+$(pane_record "$REAL_CLOSED")|lane-mail: no-reader=$PEER live=false|1|terminal=tmux:$REAL_PID/$REAL_CLOSED|a pane its server no longer lists names no reader
+{"server":"$REAL_PID","server_start":$((REAL_START - 1)),"pane":"$REAL_RUNNING","server_socket":"$REAL_SOCK"}|lane-mail: no-reader=$PEER live=false|1|terminal=tmux:$REAL_PID/$REAL_RUNNING|an earlier server handed the same pid and pane names no reader
+{"server":"$GONE","server_start":$REAL_START,"pane":"%9","server_socket":"$TMP_ROOT/gone.sock"}|lane-mail: no-reader=$PEER live=false|1|terminal=tmux:$GONE/%9|a server that is gone with its process names no reader
 EOF
+
+# An engine record, judged on a private Herdr core this suite starts on its
+# own socket and state, where the recorded address holds no terminal. The
+# status there answers, so the notice names the core and address the record
+# holds. A host without hc runs the tmux rows alone.
+ENGINE_ENV=("HC_SOCKET=$TMP_ROOT/hc/hc.sock" "XDG_STATE_HOME=$TMP_ROOT/hc/state"
+  "XDG_CONFIG_HOME=$TMP_ROOT/hc/config" "XDG_RUNTIME_DIR=$TMP_ROOT/hc/run")
+if command -v hc >/dev/null 2>&1; then
+  mkdir -p "$TMP_ROOT/hc/run" "$TMP_ROOT/hc/state" "$TMP_ROOT/hc/config"
+  chmod 700 "$TMP_ROOT/hc/run"
+  env "${ENGINE_ENV[@]}" hc server start >/dev/null
+  ENGINE_CORE="$(env "${ENGINE_ENV[@]}" hc server status --json | jq -er .core.id)"
+  engine_record() { # ADDRESS
+    jq -nc --arg core "$ENGINE_CORE" --arg address "$1" --arg pid "$LIVE" \
+      '{runtime: "herdr", generation: 1, harness: "claude", home: "/h", cwd: "/w", session_id: "s1",
+        herdr: {terminal: {core: {id: $core}, address: $address},
+                original: {pid: ($pid | tonumber), start: "lstart:x"},
+                foreground: {pid: ($pid | tonumber), start: "lstart:x"}}}'
+  }
+  SEND_ENV=("${ENGINE_ENV[@]}")
+  reader_rows <<EOF
+$(engine_record t9)|lane-mail: no-reader=$PEER live=false|1|terminal=hc:$ENGINE_CORE/t9|an engine address its core does not hold names no reader, by core and address
+EOF
+  SEND_ENV=()
+else
+  printf 'lane-mail-peer-reader: engine rows skipped: hc is not on PATH\n'
+fi
 
 # A server whose process lives and whose socket answers nothing is a read
 # that failed: unjudged, with agent-runtime's own cause and its refusal under
@@ -405,7 +444,7 @@ record '{"window":"@1"}'
 ask 'control: an unjudged ask lands'
 assert_eq "$(first_err)" "" "control: without the judgement an ask to a checkout no session reads says nothing"
 
-mutant live-unread '    '\''true true'\'' | '\''true false'\'') LM_READER_LIVE="${answer#true }" ;;' '    '\''true true'\'' | '\''true false'\'') LM_READER_LIVE=true ;;'
+mutant live-unread '      LM_READER_LIVE="${answer#true }"' '      LM_READER_LIVE=true'
 record "$(pane_record "$REAL_DEAD")"
 send 'Status live unread.'
 assert_eq "$(first_err)" "" "control: a reader that takes no live member from the status reads a dead pane as its reader"
