@@ -3,12 +3,12 @@
 # name: ui-copy-note
 # event: PostToolUse
 # matcher: Edit|MultiEdit|Write|Bash
-# description: Gives the session the installed code-quality UI copy reference after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
+# description: Gives the session the installed ui-copy skill path after the first matching edit attempt. Successful Claude Code Bash calls check tracked changes across the checkout, including changes already present. Matches each path relative to its project against QA_UI_PATHS. When the setting is unset or empty, the fallback is *.qml *.tsx *.jsx *.vue *.svelte. Codex apply_patch renames use the destination and deletions are skipped. A Pi copy reads its skills under the registration scope and root the pi-hooks carrier passes as KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT. Not run on copilot: postToolUse has no measured additionalContext delivery to the model. Not run on gemini: the AfterTool edit payload and context delivery are unmeasured. Not run on opencode: it executes no hook commands. Not run on cursor: it executes no edit event. Not run on antigravity: its toolCall.args payload has no reader here.
 # summary: Points the assistant at the UI copy rules on the first matching edit attempt or Claude Code Bash result with matching tracked changes.
 # safety: Advisory reader. The standard installed settings loader resolves the effective QA_UI_PATHS value from the process environment and the edited project's settings and private env data. Claude Code Bash calls also read tracked Git status. Writes a session marker under the XDG state directory and prunes markers older than 30 days. Reader or marker failures produce keyed context at exit 0.
 # timeout: 10
 # harnesses: [claude, codex, pi]
-# requires-skills: [code-quality, decider]
+# requires-skills: [decider, ui-copy]
 # reads-registration: true
 # ---
 # kendex: a pi-hooks carrier before 0.19.3 names no registration, so this
@@ -407,8 +407,8 @@ if [ -z "$MATCH" ]; then
   exit 0
 fi
 
-REFERENCE=$(installed code-quality references/ui.md) || { notice reference missing "$ISSUES"; exit 0; }
-DETAIL="Read § UI copy in $REFERENCE and apply it to this edit."
+REFERENCE=$(installed ui-copy SKILL.md) || { notice reference missing "$ISSUES"; exit 0; }
+DETAIL="Read $REFERENCE and apply its required rules to this edit."
 MARK=$(mark_session) || { [ -z "$ISSUES" ] || context "$ISSUES"; exit 0; }
 DETAIL="$DETAIL${MARK:+$'\n'$MARK}"
 notice path "$MATCH" "$DETAIL${ISSUES:+$'\n'$ISSUES}"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Surface: ui-copy-note.sh. Inputs: that hook, tests/lib/assert.sh, the
-# decider settings reader, code-quality UI reference, and the tracked Claude
+# decider settings reader, skills/ui-copy/SKILL.md, and the tracked Claude
 # Code and Codex registrations. A Pi row runs the hook the way the
 # pi-hooks carrier spawns it, with the KENDEX_HOOK_SCOPE and KENDEX_HOOK_ROOT
 # its registry suite holds the carrier to.
@@ -25,11 +25,10 @@ export XDG_CACHE_HOME="$TMP_ROOT/home/cache" XDG_STATE_HOME="$TMP_ROOT/home/stat
 REPO="$TMP_ROOT/project"
 FALLBACK="$TMP_ROOT/no-setting"
 INSTALL="$TMP_ROOT/install"
-GUIDE="$INSTALL/.agents/skills/code-quality/references/ui.md"
+GUIDE="$INSTALL/.agents/skills/ui-copy/SKILL.md"
 install_skills() { # SKILLS-DIRECTORY
-  mkdir -p "$1/decider/scripts/lib" "$1/code-quality/references"
-  cp -- "$CATALOG/skills/decider/scripts/lib/kendex-env.sh" "$1/decider/scripts/lib/kendex-env.sh"
-  cp -- "$CATALOG/skills/code-quality/references/ui.md" "$1/code-quality/references/ui.md"
+  mkdir -p "$1"
+  cp -R -- "$CATALOG/skills/decider" "$CATALOG/skills/ui-copy" "$1/"
 }
 mkdir -p "$HOME" "$REPO/shell" "$FALLBACK"
 install_skills "$INSTALL/.agents/skills"
@@ -93,7 +92,7 @@ session_rows() {
 session_rows
 check 'Codex directory glob' codex "$(edit Write "$REPO" ui/nested/View.txt codex-dir)" 'ui-copy-note: path=ui/nested/View.txt'
 install_skills "$FALLBACK/.agents/skills"
-FIXTURE_INSTALL="$FALLBACK" EXPECTED_GUIDE="$FALLBACK/.agents/skills/code-quality/references/ui.md" \
+FIXTURE_INSTALL="$FALLBACK" EXPECTED_GUIDE="$FALLBACK/.agents/skills/ui-copy/SKILL.md" \
   check 'project install with no Git or settings' claude "$(edit Write "$FALLBACK" ui/View.tsx fallback)" 'ui-copy-note: path=ui/View.tsx'
 QA_UI_PATHS='*.qml' check 'otherwise matching path outside any project' claude \
   "$(edit Edit "$REPO/shell" '../../home/Other.qml' outside)" ''
@@ -192,10 +191,10 @@ no_git_rows
 
 RELOCATED="$TMP_ROOT/relocated/kendex"
 install_skills "$RELOCATED/skills"
-CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$RELOCATED/skills/code-quality/references/ui.md" \
+CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$RELOCATED/skills/ui-copy/SKILL.md" \
   check 'relocated Codex native copy ending in kendex' codex-global \
     "$(edit Edit "$REPO" shell/Panel.qml global-codex)" 'ui-copy-note: path=shell/Panel.qml'
-CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$RELOCATED/skills/code-quality/references/ui.md" \
+CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$RELOCATED/skills/ui-copy/SKILL.md" \
   check 'Codex global registration with two matching targets in one patch' codex-global \
     "$(patch_payload codex-two $'*** Add File: shell/First.qml\n*** Update File: ui/Second.tsx')" \
     'ui-copy-note: path=shell/First.qml'
@@ -206,7 +205,7 @@ codex_backslash_rows() {
   export XDG_STATE_HOME
   printf -v command 'OSTYPE=msys CODEX_HOME=%q bash %q' "${home//\//\\}" "$home/hooks/ui-copy-note.sh"
   CODEX_HOME="$home" FIXTURE_INSTALL="$home" FIXTURE_COMMAND="$command" \
-    EXPECTED_GUIDE="$home/skills/code-quality/references/ui.md" \
+    EXPECTED_GUIDE="$home/skills/ui-copy/SKILL.md" \
     check 'relocated Codex native copy named by a backslash CODEX_HOME' codex-global \
       "$(edit Edit "$REPO" shell/Panel.qml global-codex-backslash)" 'ui-copy-note: path=shell/Panel.qml'
 }
@@ -215,13 +214,13 @@ RELOCATED="$SIBLING/codex-global"
 mkdir -p "$SIBLING/.agents/skills/decider/scripts/lib"
 printf 'printf "fixture reader crossed scope\\n" >&2\nreturn 17\n' >"$SIBLING/.agents/skills/decider/scripts/lib/kendex-env.sh"
 install_skills "$HOME/.agents/skills"
-CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$HOME/.agents/skills/code-quality/references/ui.md" \
+CODEX_HOME="$RELOCATED" EXPECTED_GUIDE="$HOME/.agents/skills/ui-copy/SKILL.md" \
   check 'relocated global Codex skips adjacent project reader' codex-global \
     "$(edit Edit "$REPO" shell/Panel.qml global-shared)" 'ui-copy-note: path=shell/Panel.qml'
 mkdir -p "$TMP_ROOT/dotfiles/claude-home"
 ln -s "$TMP_ROOT/dotfiles/claude-home" "$HOME/.claude"
 [ -L "$HOME/.claude" ]
-EXPECTED_GUIDE="$HOME/.agents/skills/code-quality/references/ui.md" \
+EXPECTED_GUIDE="$HOME/.agents/skills/ui-copy/SKILL.md" \
   check 'global Claude dotfiles alias' claude-global \
     "$(edit Edit "$REPO" shell/Panel.qml global-claude)" 'ui-copy-note: path=shell/Panel.qml'
 
@@ -235,7 +234,7 @@ pi_rows() {
   local XDG_STATE_HOME="$TMP_ROOT/pi-state-${HOOK##*/}"
   export XDG_STATE_HOME
   KENDEX_HOOK_SCOPE=global KENDEX_HOOK_ROOT="$SIBLING/.pi" \
-    EXPECTED_GUIDE="$HOME/.agents/skills/code-quality/references/ui.md" \
+    EXPECTED_GUIDE="$HOME/.agents/skills/ui-copy/SKILL.md" \
     check 'relocated global Pi skips adjacent project reader' pi-global \
       "$(pi_edit "$REPO/shell/Panel.qml" pi-relocated)" 'ui-copy-note: path=shell/Panel.qml'
 }
@@ -245,7 +244,7 @@ case "$OSTYPE" in
   msys* | cygwin*)
     drive_target=$(cygpath -aw "$REPO/ui/Panel.tsx")
     KENDEX_HOOK_SCOPE=global KENDEX_HOOK_ROOT="$SIBLING/.pi" \
-      EXPECTED_GUIDE="$HOME/.agents/skills/code-quality/references/ui.md" \
+      EXPECTED_GUIDE="$HOME/.agents/skills/ui-copy/SKILL.md" \
       check 'Pi edit with a Windows drive path' pi-global \
         "$(pi_edit "$drive_target" pi-drive-path)" 'ui-copy-note: path=ui/Panel.tsx'
     ;;
@@ -255,7 +254,7 @@ ln -s "$TMP_ROOT/dotfiles/pi-home" "$HOME/.pi"
 [ -L "$HOME/.pi" ]
 install_skills "$HOME/.pi/agent/skills"
 KENDEX_HOOK_SCOPE=global KENDEX_HOOK_ROOT="$HOME/.pi/agent" \
-  EXPECTED_GUIDE="$HOME/.pi/agent/skills/code-quality/references/ui.md" \
+  EXPECTED_GUIDE="$HOME/.pi/agent/skills/ui-copy/SKILL.md" \
   check 'global Pi through a symlinked harness folder' pi-global \
     "$(pi_edit "$REPO/shell/Panel.qml" pi-global-alias)" 'ui-copy-note: path=shell/Panel.qml'
 PI_PROJECT="$TMP_ROOT/pi-project"
@@ -265,7 +264,7 @@ ln -s "$TMP_ROOT/physical-pi" "$PI_PROJECT/.pi"
 [ -L "$PI_PROJECT/.pi" ]
 install_skills "$PI_PROJECT/.agents/skills"
 KENDEX_HOOK_SCOPE=project KENDEX_HOOK_ROOT="$PI_PROJECT" \
-  EXPECTED_GUIDE="$PI_PROJECT/.agents/skills/code-quality/references/ui.md" \
+  EXPECTED_GUIDE="$PI_PROJECT/.agents/skills/ui-copy/SKILL.md" \
   check 'project Pi through a symlinked harness folder' pi-project \
     "$(pi_edit "$PI_PROJECT/Panel.qml" pi-project)" 'ui-copy-note: path=Panel.qml'
 
@@ -291,7 +290,7 @@ for harness in claude codex; do
   esac
   command=$(jq -er '.hooks.PostToolUse[].hooks[] | .command | select(contains("/ui-copy-note.sh"))' "$CATALOG/$registry")
   FIXTURE_INSTALL="$ALIASED" FIXTURE_COMMAND="$command" CLAUDE_PROJECT_DIR="$ALIASED" \
-    EXPECTED_GUIDE="$ALIASED/.agents/skills/code-quality/references/ui.md" \
+    EXPECTED_GUIDE="$ALIASED/.agents/skills/ui-copy/SKILL.md" \
     check "aliased project $harness registry" "$harness" \
       "$(edit Edit "$ALIASED" Panel.qml "aliased-$harness")" 'ui-copy-note: path=Panel.qml'
 done
