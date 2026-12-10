@@ -153,6 +153,20 @@ SHIM
 cat >"$TMP_ROOT/bin/ln" <<'SHIM'
 #!/bin/sh
 case "${4:-}" in
+  */.owner)
+    if [ -n "${SETUP_UPDATE_HOLD:-}" ]; then
+      callback=$(ps -o ppid= -p "$$" | tr -d '[:space:]')
+      updater=$(ps -o ppid= -p "$callback" | tr -d '[:space:]')
+      printf '%s\n' "$updater" >"$SETUP_UPDATE_HOLD.pid"
+      : >"$SETUP_UPDATE_HOLD.ready"
+      i=0
+      while [ -e "$SETUP_UPDATE_HOLD" ] && [ "$i" -lt 150 ]; do
+        sleep 0.1
+        i=$((i + 1))
+      done
+      exit 1
+    fi
+    ;;
   *.lock.update/claim)
     if [ "${SETUP_DENY_CLAIM_LINK:-0}" -eq 1 ]; then
       printf '%s\n' 'fixture: cannot create staged claim' >&2
@@ -192,6 +206,62 @@ key_of() { # OUT — the key the success line names
   line="${line#*key=}"
   printf '%s' "${line%% *}"
 }
+
+claim_update_recovery() {
+  local cache="$TMP_ROOT/cache-update" hold="$TMP_ROOT/update-hold" key guard pid updater
+  local before status=0 retry_status=0 expected
+  key="$(bash -c '. "$1"; agent_runtime_key "$2"' _ "$PKG/scripts/lib/key.sh" "$PKG/runtime")"
+  guard="$cache/build/agent-runtime/$key.lock.update"
+  before="$(calls)"
+  : >"$hold"
+  SETUP_UPDATE_HOLD="$hold" AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/holder.out" 2>"$TMP_ROOT/holder.err" &
+  pid=$!
+  # The holder is the shell executing with_claim_update. Its callback is
+  # blocked inside take_claim before the shim creates the first claim link.
+  if ! await_marker "$hold.ready" || ! read -r updater <"$hold.pid" ||
+    [ "$(ps -o ppid= -p "$updater" | tr -d '[:space:]')" != "$pid" ]; then
+    rm -- "$hold"
+    wait "$pid" || :
+    fail 'claim update: the launched setup reaches the claim callback' "$TMP_ROOT/holder.err"
+    return
+  fi
+  kill -KILL "$updater"
+  wait "$pid" || status=$?
+  assert_eq "$status" 137 'claim update: the update holder was killed inside the callback'
+  if [ "${1:-}" != dead-only ]; then
+    run "$cache" "$SETUP"
+    assert_eq "$RC|$ERR|$(calls)" "1|agent-runtime-setup: claim-update-timeout path=$guard|$before" \
+      'claim update: a surviving callback keeps the guard held after the updater dies'
+  fi
+  # The shim exits without writing a claim. There is no cleanup from the
+  # killed updater. Two contenders must share one successful build.
+  rm -- "$hold"
+  [ -d "$guard" ] || fail 'claim update: the killed holder left its guard'
+  AGENT_RUNTIME_CACHE="$cache" "$SETUP" >"$TMP_ROOT/update-retry.out" 2>"$TMP_ROOT/update-retry.err" &
+  pid=$!
+  run "$cache" "$SETUP"
+  wait "$pid" || retry_status=$?
+  expected="agent-runtime-setup: key=$key binary=$cache/bin/agent-runtime-$key"
+  assert_eq "$RC|$retry_status|$OUT|$(cat "$TMP_ROOT/update-retry.out")|$(calls)" \
+    "0|0|$expected|$expected|$((before + 1))" \
+    'claim update: the next setups recover the dead holder and build once' "$TMP_ROOT/err"
+  if [ "${1:-}" = dead-only ]; then return; fi
+  if [ -d "$guard" ]; then fail 'claim update: the finished build releases its guard'; return; fi
+
+  cache="$TMP_ROOT/cache-update-legacy"
+  guard="$cache/build/agent-runtime/$key.lock.update"
+  mkdir -p -- "$guard"
+  run "$cache" "$SETUP"
+  assert_eq "$RC" 1 'claim update: an unmarked legacy guard refuses the build'
+  assert_contains "$ERR" "claim-update-timeout path=$guard holder=unknown fix=" \
+    'claim update: the refusal identifies the unverified guard and recovery step'
+  [ -d "$guard" ] || fail 'claim update: the legacy guard is left for manual recovery'
+}
+
+if [ "${1:-}" = claim-update ]; then
+  claim_update_recovery "${2:-}"
+  exit "$((FAIL != 0))"
+fi
 
 concurrent_placement() {
   local cache="$TMP_ROOT/cache-race" hold="$TMP_ROOT/race-hold" claim="$TMP_ROOT/race-wait" reap="$TMP_ROOT/race-reap"
@@ -590,6 +660,7 @@ if [ "${1:-}" = wrapper-timeout ]; then
   exit "$((FAIL != 0))"
 fi
 
+claim_update_recovery
 concurrent_placement
 
 # --- --offline reaches cargo ----------------------------------------------
