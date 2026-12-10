@@ -93,6 +93,24 @@ def transfer_failure(recorded, submission):
     return mark if at is not None and at != submission["unproved_at"] else None
 
 
+def transfer_admission_refused(refusal):
+    key, fields = refusal.get("key"), refusal.get("fields")
+    if not key or fields is None:
+        return False
+    fields = dict(fields)
+    # controller::run tags dispatch errors after admission. With
+    # --effect-exit, hand_over can also refuse without the tag while
+    # computing job_bound or reading the settled intent and its fleet.
+    if "persisted_intent" in fields:
+        return False
+    if key == "setting-invalid":
+        return fields.get("key") not in (None, "AGENT_RUNTIME_TMUX_VERIFY_SECS")
+    return key not in {
+        "io-failed", "json-invalid", "record-missing", "record-shape", "record-stamped", "intent-unknown",
+        "unsupported-open-transfer", "lane-tmux-endpoint-invalid", "lane-tmux-endpoint-conflict",
+    }
+
+
 # Reasons that name no cause by themselves: a refusal of one carries its
 # cause, in its detail or, where the answer's contract keeps the detail
 # empty, beside it.
@@ -1474,30 +1492,26 @@ class Session:
                                                "cause": cause,
                                                **({"exclude_account": recorded["account"]} if cause == "walled" else {})}))
                 choice = None
-                effect_exit = ("--effect-exit",)
-                if policy_binding is not None:
+                transfer = ("controller", "transfer", *self.reach(socket), "--request", request, "--effect-exit")
+                if policy_binding is None:
+                    result, code, refusal_key, errors = self.runtime(*transfer, timeout=3600)
+                else:
                     # The walk reads the fleet again. Keep the predecessor's
                     # binding only once the request is ready to submit.
                     self.check_policy_controller(self.status(reconcile=False), policy_binding)
                     record.update(intent="succeed", failure=None, reason="new-requested",
                                   policy_submission=dict(submission, binding=policy_binding))
                     self.write(record)
-                    # The transfer dispatcher tags post-admission refusals
-                    # with persisted_intent; --effect-exit's later settle
-                    # read can fail without that tag. Read the outcome below.
-                    effect_exit = ()
-                result, code, refusal, errors = self.reply("controller", "transfer", *self.reach(socket),
-                                                           "--request", request, *effect_exit, timeout=3600)
+                    result, code, refusal, errors = self.reply(*transfer, timeout=3600)
+                    refusal_key = refusal.get("key")
+                    if code == 1 and transfer_admission_refused(refusal):
+                        del record["policy_submission"]
+                        self.write(record)
+                        sys.stderr.write(errors)
+                        detail = refusal.get("text") or refusal_key
+                        raise Refusal("handover-failed", short("Controller transfer refused: " + detail),
+                                      "failed", cause=refusal_key)
                 print(errors, end="", file=sys.stderr)
-                refusal_key = refusal.get("key")
-                fields = refusal.get("fields")
-                if (policy_binding is not None and code == 1 and refusal_key and fields is not None
-                        and "persisted_intent" not in dict(fields)):
-                    del record["policy_submission"]
-                    self.write(record)
-                    detail = refusal.get("text") or refusal_key
-                    raise Refusal("handover-failed", short("Controller transfer refused: " + detail),
-                                  "failed", cause=refusal_key)
                 # From here the transfer's own report decides: every read
                 # runs under the settle's bound, the call's deadline its
                 # backstop.

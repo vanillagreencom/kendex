@@ -2097,10 +2097,14 @@ class PolicyRecoveryContract(unittest.TestCase):
             ("admission-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
             ("terminal-failure", "handover-failed",
              ["handoff", "walk", "transfer", "reconcile", "walk", "walk", "transfer"]),
+            ("unclaimed-no-mark", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
+            ("settle-unread", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
+            ("binary-missing", "handover-failed", ["handoff", "walk", "transfer"]),
             ("lost-reply", "launch-failed", ["handoff", "walk", "transfer", "reconcile", "reconcile"]),
         )
         for row, first_refusal, expected_effects in rows:
             with self.subTest(row=row), tempfile.TemporaryDirectory() as directory:
+                retry_blocked = row in ("unclaimed-no-mark", "settle-unread", "binary-missing")
                 root = Path(directory).resolve()
                 handoff = root / "state/handoff.md"
                 handoff.parent.mkdir()
@@ -2155,11 +2159,27 @@ class PolicyRecoveryContract(unittest.TestCase):
                         if row == "admission-refused" and not repaired:
                             return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"],
                                                                       ["value", "0"]])
-                        if row in ("lost-reply", "terminal-failure") and not repaired:
+                        if row == "binary-missing" and not repaired:
+                            # A launch can fail without marking the account.
+                            # Only controller transfer --effect-exit includes
+                            # the closed intent's observation in this receipt.
+                            result = {"effect": {"intent": "transfer"}}
+                            if "--effect-exit" in argv:
+                                result["settled"] = {"outcome": "failed", "observation": {
+                                    "note": "harness-binary-missing", "program": "/missing/claude"}}
+                                return subprocess.CompletedProcess(
+                                    argv, 3, json.dumps({"ok": True, "result": result}), "")
+                            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
+                        if row in ("lost-reply", "terminal-failure", "unclaimed-no-mark", "settle-unread") and not repaired:
                             status["open_intents"] = [{"id": "transfer", "op": "request-transfer",
                                                        "target": "controller"}]
                             if row == "lost-reply":
                                 return subprocess.CompletedProcess(argv, 75, "", "")
+                            if row == "settle-unread":
+                                # The effect-exit settle read can refuse after
+                                # the transfer dispatcher already admitted it.
+                                return refused(argv, "io-failed", [["operation", "read"],
+                                                                 ["path", str(root / "fleet.json")]])
                             return refused(argv, "job-unclaimed", [["persisted_intent", "transfer"]])
                         publish(successor if row != "terminal-failure" else fallback)
                     elif command == ("controller", "reconcile"):
@@ -2168,6 +2188,8 @@ class PolicyRecoveryContract(unittest.TestCase):
                             status.update(open_intents=[], recorded=dict(controller, unproved=[
                                 {"account": successor["account"], "note": "successor-not-ready",
                                  "at": "2026-12-10T00:00:00Z"}]))
+                        elif row in ("unclaimed-no-mark", "settle-unread"):
+                            status.update(open_intents=[])
                         elif repaired:
                             publish(successor)
                     else:
@@ -2191,6 +2213,9 @@ class PolicyRecoveryContract(unittest.TestCase):
                     self.assertEqual(status["recorded"]["generation"], 1)
                     if row == "admission-refused":
                         self.assertEqual(failed.exception.cause, "setting-invalid")
+                    if row == "binary-missing":
+                        # The watch routes detail into the policy recovery event.
+                        self.assertIn("harness-binary-missing", failed.exception.detail)
                     if row == "roomless":
                         with self.assertRaises(Refusal) as refused_again:
                             session().succeed(policy_failed=binding)
@@ -2202,6 +2227,12 @@ class PolicyRecoveryContract(unittest.TestCase):
                         with self.assertRaises(Refusal) as stale:
                             session().succeed(policy_failed=binding)
                         self.assertEqual(stale.exception.cause, "policy-controller-changed")
+                    elif retry_blocked:
+                        repaired = True
+                        with self.assertRaises(Refusal) as without_evidence:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(without_evidence.exception.reason, "handover-failed")
+                        self.assertEqual(submissions, [successor["account"]])
                     else:
                         repaired = True
                         answer, code = session().succeed(policy_failed=binding)
@@ -2210,7 +2241,7 @@ class PolicyRecoveryContract(unittest.TestCase):
                     self.assertEqual(effects, expected_effects)
                     if row == "terminal-failure":
                         self.assertEqual(submissions, [successor["account"], fallback["account"]])
-                    self.assertEqual(status["recorded"]["generation"], 2)
+                    self.assertEqual(status["recorded"]["generation"], 1 if retry_blocked else 2)
 
 
 class FixtureLifetimeContract(unittest.TestCase):
