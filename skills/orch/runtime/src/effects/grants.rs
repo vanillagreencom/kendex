@@ -5,6 +5,7 @@
 //! launch record names the answer, the seats and the token's handing.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
+use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, SettingsBind};
 use crate::settings::Settings;
 use crate::state::Lane;
 
@@ -207,7 +209,7 @@ pub(super) struct Granted {
 /// running lane, which then reads the new file whole.
 pub(super) struct LaneSettings {
     /// The common checkout's private file and any distinct lane file.
-    destinations: Vec<PathBuf>,
+    destinations: Vec<SettingsBind>,
     stand_in: PathBuf,
     text: Vec<u8>,
     /// The checked worktree-relative name the confined Linear helper opens.
@@ -225,7 +227,7 @@ impl LaneSettings {
     }
 
     fn mounts(&self) -> impl Iterator<Item = SeatMount> + '_ {
-        self.destinations.iter().map(|destination| SeatMount {
+        self.destinations.iter().map(|(destination, _)| SeatMount {
             source: self.stand_in.clone(),
             destination: destination.clone(),
             writable: false,
@@ -345,7 +347,7 @@ fn lane_settings(
             ],
         )
     };
-    let Some(private) = common_target else {
+    let Some((private, identity)) = common_target else {
         if let Some(lane_entry) = lane_target
             .is_some()
             .then_some(&lane_file)
@@ -394,9 +396,9 @@ fn lane_settings(
             ],
         ));
     }
-    let mut destinations = vec![private.clone()];
+    let mut destinations = vec![(private.clone(), identity)];
     for target in [lane_target, common_lane_target].into_iter().flatten() {
-        if !destinations.contains(&target) {
+        if !destinations.iter().any(|(path, _)| path == &target.0) {
             destinations.push(target);
         }
     }
@@ -422,7 +424,7 @@ fn lane_settings(
 
 /// Resolve an existing bind target without opening its contents. A dangling
 /// link and a non-regular file cannot take a private file's stand-in.
-fn private_file_target(path: &Path) -> Result<Option<PathBuf>> {
+fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
     use std::io::ErrorKind::NotFound;
 
     let target = match std::fs::canonicalize(path) {
@@ -438,7 +440,7 @@ fn private_file_target(path: &Path) -> Result<Option<PathBuf>> {
     if !meta.is_file() {
         return Err(settings_unread(path, "not-file"));
     }
-    Ok(Some(target))
+    Ok(Some((target, [meta.dev(), meta.ino()])))
 }
 
 fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
@@ -2074,6 +2076,9 @@ impl Granted {
         if !self.lane_writable.is_empty() {
             record["lane_writable"] = json!(self.lane_writable);
         }
+        if let Some(settings) = &self.lane_settings {
+            record[PRIVATE_SETTINGS_BINDS] = json!(settings.destinations);
+        }
         record
     }
 
@@ -3081,7 +3086,10 @@ mod tests {
     )]
     fn a_confined_lane_reads_linear_as_the_workers_app_and_the_overseer_keeps_its_key() {
         use crate::settings::{Flags, load};
+        use crate::watch::lanes::{self, Pass, Readers, WallRoute};
+        use crate::watch::{Event, baseline::Baseline, hosted};
         use agent_runtime::confine::{Confinement, Word, confinement};
+        use agent_runtime::reading::Reading;
         use agent_runtime::settings::roots;
         use std::os::unix::fs::PermissionsExt as _;
         use std::process::{Command, Stdio};
@@ -3273,8 +3281,7 @@ exec bash {} auth-check 2>&1
             .unwrap();
             let stand_in = stand_in.expect("the main checkout has a private file");
             stand_in.write().unwrap();
-            let linear_env = stand_in.linear_env();
-            (mounts, stand_in.stand_in, linear_env)
+            (mounts, stand_in, settings)
         };
 
         enum LaneFile {
@@ -3319,7 +3326,9 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, bound, linear_env) = launch(cwd, item);
+                let (mounts, stand_in, settings) = launch(cwd, item);
+                let linear_env = stand_in.linear_env();
+                let bound = stand_in.stand_in;
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
@@ -3401,7 +3410,7 @@ exec bash {} auth-check 2>&1
                         "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
                     );
                     std::fs::write(&private, &host_text).unwrap();
-                    assert_eq!(launch(&overseer, "KEN-2").1, bound);
+                    assert_eq!(launch(&overseer, "KEN-2").1.stand_in, bound);
                     std::fs::write(&go, "").unwrap();
                 }
                 let out = child.wait_with_output().unwrap();
@@ -3431,6 +3440,98 @@ exec bash {} auth-check 2>&1
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
                 assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
+                if waits {
+                    let now = 1_800_000_000;
+                    let at = agent_runtime::clock::iso_utc(now);
+                    let fleet_path = root.join("workflow-state-oversee.json");
+                    let mut doc = serde_json::from_value(json!({"lanes": [{
+                        "item": item, "harness": "claude", "status": "preparing",
+                    }]}))
+                    .unwrap();
+                    let mut intent = serde_json::from_value(json!({
+                        "id": "launch", "op": "launch-session", "target": item,
+                        "outcome": "not-started", "created_at": at,
+                    }))
+                    .unwrap();
+                    let outcome = serde_json::from_value(json!({
+                        "intent_id": "launch", "outcome": "confirmed",
+                        "observation": {(PRIVATE_SETTINGS_BINDS): stand_in.destinations},
+                    }))
+                    .unwrap();
+                    let stale = crate::ops::outcome_arm(
+                        &fleet_path,
+                        &mut doc,
+                        &mut intent,
+                        &outcome,
+                        &at,
+                        true,
+                        &mut Default::default(),
+                    )
+                    .unwrap();
+                    assert!(stale.is_none());
+                    std::fs::write(&fleet_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+                    let fleet = lanes::read_fleet(&fleet_path).unwrap();
+                    let watch = settings.watch.get().unwrap();
+                    let pass = Pass {
+                        fleet: &fleet,
+                        fleet_path: &fleet_path,
+                        readers: &Readers {
+                            pane: &|_, _, _, _| Reading::Gone,
+                            ..Readers::kernel()
+                        },
+                        baseline: &Baseline::default(),
+                        settings: &watch,
+                        now,
+                        session: None,
+                        own_panes: &[],
+                        state_dir: &root,
+                        claim_store: &settings.claim_store,
+                        account_state: &settings.account_state,
+                        scripts: &bin,
+                        copilot_home: None,
+                        server: None,
+                        route: &WallRoute {
+                            relaunch: watch.wall_relaunch,
+                            preference: None,
+                            host: Ok(None),
+                            walk: &|_, _| panic!("unexpected account walk"),
+                            halted: &|_| panic!("unexpected halt read"),
+                            exited: &|_| panic!("unexpected exit read"),
+                            start: &|_| panic!("unexpected relaunch"),
+                        },
+                        wall_pauses: &|_| panic!("unexpected wall write"),
+                        hosted: &hosted::Reads {
+                            gh: &bin.join("unused-gh"),
+                            roster: &|| panic!("unexpected roster read"),
+                            project: &lane,
+                            reads: &settings.reads,
+                        },
+                    };
+                    let lapses = || {
+                        let out = lanes::observe(&pass);
+                        assert_eq!(out.failed, None);
+                        out.events
+                            .into_iter()
+                            .filter(|event| matches!(event, Event::LaneSettingsLapse { .. }))
+                            .collect::<Vec<_>>()
+                    };
+                    assert!(lapses().is_empty());
+                    let replacement = root.join("new-private");
+                    std::fs::write(&replacement, "OTHER=1\n").unwrap();
+                    std::fs::rename(&replacement, &private).unwrap();
+                    let replaced = lapses();
+                    std::fs::remove_file(&private).unwrap();
+                    for (got, unread) in [(replaced, false), (lapses(), true)] {
+                        assert_eq!(
+                            got,
+                            vec![Event::LaneSettingsLapse {
+                                path: private.clone(),
+                                unread,
+                                lanes: vec![item.to_owned()],
+                            }]
+                        );
+                    }
+                }
             }
             if !matches!(file, LaneFile::Absent) {
                 std::fs::remove_file(&lane_file).unwrap();

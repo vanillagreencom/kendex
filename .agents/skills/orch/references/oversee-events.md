@@ -488,6 +488,12 @@ Handle the line under [lane-reach.md § Ended lanes](lane-reach.md#ended-lanes) 
 - The line is never `window-gone` or `lane-exited`: relaunch nothing on it alone.
 - A cause that stands across passes is a fault of the recorded tmux server or of the lane's `mail_root`: read and correct it.
 
+### `lane-settings-lapse`
+
+`EVENT lane-settings-lapse {"path":"[FILE]","status":"[STATUS]","lanes":["[ITEM]", ...]}` prints once per affected file each pass. The watch checks running lanes with bind targets recorded at launch. `replaced` means the device or inode changed. `unread` means the watch could not read the metadata of a regular file at that path.
+
+Restart each named lane at its next safe point.
+
 ### `stray-window`
 
 `EVENT stray-window [PANE] window=[ID] server=[PID] name=[NAME]`: a window of the fleet's tmux session that no lane record, overseer record, open intent or receipt names. The watch judges each window against those records as it reads them after it lists the session, so a window a launch or a succession opened during the pass is not reported. If an open launch has asked for a window on that server and has not recorded its pane, the watch holds each unnamed window for one pass and reports it on the next pass that still finds it unnamed. The watch reports it once while it stands, and never closes or adopts it. Find what opened it, such as a person or a launch whose record was lost. Then close it or register it.

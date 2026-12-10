@@ -58,6 +58,7 @@ use agent_runtime::record::Document;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -74,7 +75,7 @@ use agent_runtime::rows::{self, LaneVerdict};
 use agent_runtime::session;
 use agent_runtime::stop::{self, Action, Kind, Session, reset};
 use jiff::tz::TimeZone;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Produced;
@@ -89,7 +90,7 @@ use crate::effects::start_brief;
 use crate::mailbox::Refusal;
 use crate::marker;
 use crate::ops::admission::bind_relaunch_brief;
-use crate::ops::lane::RecoveryReason;
+use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, RecoveryReason, SettingsBind};
 use crate::ops::wall::{self, RecordWallPauses, WallObservation, WallReading};
 use crate::ops::{CLOUD_KIND, admit_launch_key};
 use crate::settings::{self, Settings, WallRelaunch, WatchSettings};
@@ -1340,6 +1341,41 @@ pub fn watch_state_dir(claim_store: &Path) -> &Path {
     claim_store.parent().unwrap_or(claim_store)
 }
 
+fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
+    let mut paths = BTreeMap::<_, Vec<_>>::new();
+    for lane in lanes {
+        if lane.status != LaneStatus::Running {
+            continue;
+        }
+        let Some(binds) = lane.extra.get(PRIVATE_SETTINGS_BINDS) else {
+            continue;
+        };
+        for (path, identity) in Vec::<SettingsBind>::deserialize(binds).unwrap_or_default() {
+            paths.entry(path).or_default().push((&lane.item, identity));
+        }
+    }
+    paths
+        .into_iter()
+        .filter_map(|(path, binds)| {
+            let current = path
+                .metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| [meta.dev(), meta.ino()]);
+            let lanes: Vec<_> = binds
+                .into_iter()
+                .filter(|(_, identity)| current != Some(*identity))
+                .map(|(item, _)| item.clone())
+                .collect();
+            (!lanes.is_empty()).then_some(Event::LaneSettingsLapse {
+                path,
+                unread: current.is_none(),
+                lanes,
+            })
+        })
+        .collect()
+}
+
 /// The lanes pass: every in-flight lane a pane or the provider's status verb
 /// judges read once, the lines printed for each kind, the hosted readings (the
 /// prepare records, the cloud stall), the finished close of a merged lane, the stray
@@ -1356,6 +1392,7 @@ pub(super) fn observe_with_runner(
     reads: &hosted::PassReads,
 ) -> Produced {
     let mut out = Produced::default();
+    out.events.extend(settings_lapses(&pass.fleet.lanes));
     let cap = pass.settings.tail_lines as usize;
     // The hosts of the lanes this pass judges, the in-flight ones alone: a
     // parked, done or stopped record's host is not asked; `lane_long`'s parked
