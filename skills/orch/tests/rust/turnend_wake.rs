@@ -1151,17 +1151,17 @@ fn a_data_notice_handed_over_at_a_turn_end_is_framed_as_data_from_its_source() {
     assert_eq!(overseer_cursor(&world), "1");
 }
 
-/// Hook-only delivery of the mailbox's owner ask, ask with choices, notice
-/// and data envelope. The selected text file may be absent or unreadable.
+/// Hook-only delivery with an ask at the end, where the carrier can trim
+/// trailing whitespace. The selected text file may be absent or unreadable.
 #[test]
 fn overseer_mail_advisory_is_printed_beneath_each_ask_and_mail_is_acknowledged() {
     let ask = json!({"id": "a1", "kind": "ask", "to": "owner", "text": "Review this change?", "ask_type": "decision"});
     let choice = json!({"id": "a2", "kind": "ask", "to": "owner", "options": ["yes", "no"], "text": "Ship this change?", "ask_type": "decision"});
     let notice = json!({"id": "n1", "kind": "notice", "text": "Review finished."});
     let data = json!({"id": "d1", "kind": "data", "from": "owner", "source": "fixture", "text": "Review count: 2."});
-    let mail = format!("{ask}\n{choice}\n{notice}\n{data}\n");
+    let mail = format!("{ask}\n{notice}\n{data}\n{choice}\n");
     let advisory = "  Does the owner need to decide?\n\nWhere is the evidence?  \n";
-    let annotated = format!("{ask}\n{advisory}{choice}\n{advisory}{notice}\n{data}\n");
+    let annotated = format!("{ask}\n{advisory}{notice}\n{data}\n{choice}\n{advisory}");
     for (name, setting, file, delivered) in [
         (
             "configured",
@@ -1209,7 +1209,11 @@ fn overseer_mail_advisory_is_printed_beneath_each_ask_and_mail_is_acknowledged()
             "{name}: {}",
             out.stderr
         );
-        assert!(out.stderr.ends_with(delivered), "{name}: {}", out.stderr);
+        assert!(
+            out.stderr.trim_end().ends_with(delivered.trim_end()),
+            "{name}: {}",
+            out.stderr
+        );
         assert_eq!(overseer_cursor(&world), "4", "{name}");
     }
 }
