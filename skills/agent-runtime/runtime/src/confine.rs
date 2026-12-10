@@ -1396,24 +1396,11 @@ pub fn run_with_shared_sqlite(
 )]
 fn lock_shared_sqlite(database: &Path) -> Result<std::fs::File> {
     use std::fs::OpenOptions;
-    use std::io::Read as _;
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let failed = |path: &Path, error| Error::io("hold shared SQLite file", path, error);
-    let open_flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(open_flags)
-        .open(database)
-        .map_err(|error| failed(database, error))?;
-    let metadata = file.metadata().map_err(|error| failed(database, error))?;
-    if !metadata.is_file() || metadata.nlink() != 1 {
-        return Err(Error::refused(
-            "shared-sqlite-file",
-            &[("path", &database.display().to_string())],
-        ));
-    }
+    let (mut file, metadata) = open_shared_sqlite(database)?;
     // SQLite takes an exclusive POSIX lock before deleting the WAL and SHM.
     // See https://www.sqlite.org/walformat.html#operations_that_require_locks_and_which_locks_those_operations_use.
     let mut lock = libc::flock {
@@ -1433,25 +1420,14 @@ fn lock_shared_sqlite(database: &Path) -> Result<std::fs::File> {
         return Err(failed(database, std::io::Error::last_os_error()));
     }
 
-    // Bytes 18 and 19 identify WAL mode. Rollback mode needs an exclusive
-    // database lock, which this lease deliberately prevents.
-    // See https://www.sqlite.org/fileformat2.html#file_format_version_numbers.
-    let mut header = [0; 20];
-    file.read_exact(&mut header)
-        .map_err(|error| failed(database, error))?;
-    if &header[..16] != b"SQLite format 3\0" || header[18..] != [2, 2] {
-        return Err(Error::refused(
-            "shared-sqlite-wal-required",
-            &[("path", &database.display().to_string())],
-        ));
-    }
+    require_sqlite_wal(database, &mut file)?;
     for companion in sqlite_files(database).skip(1) {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(metadata.mode() & 0o666)
-            .custom_flags(open_flags)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&companion)
             .map_err(|error| failed(&companion, error))?;
         let metadata = file.metadata().map_err(|error| failed(&companion, error))?;
@@ -1463,6 +1439,53 @@ fn lock_shared_sqlite(database: &Path) -> Result<std::fs::File> {
         }
     }
     Ok(file)
+}
+
+/// Inspect the same database form the launch revalidates under its lock.
+pub fn check_shared_sqlite(database: &Path) -> Result<()> {
+    let (mut file, _) = open_shared_sqlite(database)?;
+    require_sqlite_wal(database, &mut file)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the shared database before the wrapper begins"
+)]
+fn open_shared_sqlite(database: &Path) -> Result<(std::fs::File, std::fs::Metadata)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let failed = |error| Error::io("open shared SQLite database", database, error);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(database)
+        .map_err(failed)?;
+    let metadata = file.metadata().map_err(failed)?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(Error::refused(
+            "shared-sqlite-file",
+            &[("path", &database.display().to_string())],
+        ));
+    }
+    Ok((file, metadata))
+}
+
+fn require_sqlite_wal(database: &Path, file: &mut std::fs::File) -> Result<()> {
+    use std::io::{ErrorKind, Read as _};
+
+    // SQLite's WAL-mode header sets both format versions to 2.
+    // See https://www.sqlite.org/fileformat2.html#file_format_version_numbers.
+    let mut header = [0; 20];
+    match file.read_exact(&mut header) {
+        Ok(()) if &header[..16] == b"SQLite format 3\0" && header[18..] == [2, 2] => return Ok(()),
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => {}
+        Err(error) => return Err(Error::io("read shared SQLite header", database, error)),
+    }
+    Err(Error::refused(
+        "shared-sqlite-wal-required",
+        &[("path", &database.display().to_string())],
+    ))
 }
 
 /// The variable `gh` takes its token from before any stored login.

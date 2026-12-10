@@ -4736,11 +4736,9 @@ fn main() {
         match shared_sqlite_step(std::env::args_os().skip(2).collect()) {
             Ok(code) => std::process::exit(code),
             Err(error) => {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "{}",
-                    protocol::diagnostic_line(&error)
-                );
+                let mut stderr = std::io::stderr().lock();
+                let _ = writeln!(stderr, "{}", protocol::diagnostic_line(&error));
+                let _ = writeln!(stderr, "{error}");
                 std::process::exit(1);
             }
         }

@@ -968,6 +968,7 @@ fn check_copilot_stores(
     writable: &[PathBuf],
     views: &SeatViews,
     view_root: &Path,
+    databases: &[PathBuf],
 ) -> Result<()> {
     for seat in seats {
         let store = seat.join(COPILOT_SESSION_STATE);
@@ -984,8 +985,14 @@ fn check_copilot_stores(
             .iter()
             .chain(mounts.map(|mount| &mount.source))
             .chain(destinations)
+            .cloned()
+            .chain(
+                databases
+                    .iter()
+                    .flat_map(|path| confine::sqlite_files(path)),
+            )
         {
-            let physical = crate::archive::resolve(grant);
+            let physical = crate::archive::resolve(&grant);
             if [grant.as_path(), physical.as_path()]
                 .into_iter()
                 .any(|path| {
@@ -1326,9 +1333,6 @@ pub(super) fn of(
             }
         }
     }
-    if answer == Answer::Confined {
-        check_copilot_stores(&copilot_seats, &writable, &views, &view_root)?;
-    }
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
     read_only.extend(
@@ -1345,9 +1349,6 @@ pub(super) fn of(
             .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
             .cloned(),
     );
-    if !views.directories.is_empty() {
-        read_only.push(view_root);
-    }
     if lane.read_only
         && let Answer::Unconfined { cause } = answer
     {
@@ -1371,6 +1372,27 @@ pub(super) fn of(
             .collect(),
         Answer::Unconfined { .. } => Vec::new(),
     };
+    let databases = if answer == Answer::Confined {
+        if let Some((link, error)) = codex_links.sqlite_refusals(&writable).next() {
+            return Err(refused(
+                error.key(),
+                &[
+                    ("path", &link.path.display().to_string()),
+                    ("target", &link.target.display().to_string()),
+                    ("cause", &error.to_string()),
+                ],
+            ));
+        }
+        codex_links.mount_read_only(&mut read_only, &mut views.mounts);
+        let databases = codex_links.mount_shared_files(&writable, &mut views.mounts);
+        check_copilot_stores(&copilot_seats, &writable, &views, &view_root, &databases)?;
+        databases
+    } else {
+        Vec::new()
+    };
+    if !views.directories.is_empty() {
+        read_only.push(view_root);
+    }
     let gh_token = match answer {
         Answer::Confined => Some(fleet_token(
             item,
@@ -1380,12 +1402,6 @@ pub(super) fn of(
             runtime_dir.as_deref(),
         )?),
         Answer::Unconfined { .. } => None,
-    };
-    let databases = if answer == Answer::Confined {
-        codex_links.mount_read_only(&mut read_only, &mut views.mounts);
-        codex_links.mount_shared_files(&writable, &mut views.mounts)
-    } else {
-        Vec::new()
     };
     let shared_sqlite = if databases.is_empty() {
         None
@@ -1503,12 +1519,24 @@ pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> 
             continue;
         }
         let links = CodexSeatLinks::read(seat, &known, None)?;
+        let blocked: Vec<_> = links
+            .blocked(&writable, &[], &[], runtime_dir.as_deref())
+            .cloned()
+            .collect();
+        let mut sqlite_refusals = Vec::new();
+        if blocked.is_empty() {
+            let mut seat_writable = vec![seat.clone()];
+            links.grant_shared_folders(&mut seat_writable);
+            sqlite_refusals.extend(
+                links
+                    .sqlite_refusals(&seat_writable)
+                    .map(|(link, error)| (link.clone(), error.key())),
+            );
+        }
         linked.push(CodexSeatStatus {
             seat: seat.clone(),
-            blocked: links
-                .blocked(&writable, &[], &[], runtime_dir.as_deref())
-                .cloned()
-                .collect(),
+            blocked,
+            sqlite_refusals,
         });
     }
     Ok(linked)
@@ -1517,6 +1545,7 @@ pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> 
 pub(crate) struct CodexSeatStatus {
     pub seat: PathBuf,
     pub blocked: Vec<CodexSeatLink>,
+    pub sqlite_refusals: Vec<(CodexSeatLink, &'static str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -1621,19 +1650,35 @@ impl CodexSeatLinks {
         }
     }
 
+    fn shared_files<'a>(
+        &'a self,
+        writable: &'a [PathBuf],
+    ) -> impl Iterator<Item = &'a CodexSeatLink> {
+        self.0.iter().filter(move |link| {
+            matches!(link.access, CodexLinkAccess::SharedFile)
+                && !writable.iter().any(|path| link.target.starts_with(path))
+        })
+    }
+
+    fn sqlite_refusals<'a>(
+        &'a self,
+        writable: &'a [PathBuf],
+    ) -> impl Iterator<Item = (&'a CodexSeatLink, agent_runtime::Error)> {
+        self.shared_files(writable)
+            .filter(|link| link.is_database())
+            .filter_map(|link| {
+                confine::check_shared_sqlite(&link.target)
+                    .err()
+                    .map(|error| (link, error))
+            })
+    }
+
     fn mount_shared_files(
         &self,
         writable: &[PathBuf],
         mounts: &mut Vec<SeatMount>,
     ) -> Vec<PathBuf> {
-        let files: Vec<_> = self
-            .0
-            .iter()
-            .filter(|link| {
-                matches!(link.access, CodexLinkAccess::SharedFile)
-                    && !writable.iter().any(|path| link.target.starts_with(path))
-            })
-            .collect();
+        let files: Vec<_> = self.shared_files(writable).collect();
         let mut databases: Vec<_> = files
             .iter()
             .filter(|link| link.is_database())

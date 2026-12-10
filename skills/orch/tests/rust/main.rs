@@ -150,8 +150,9 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
     write(&shared, "AGENTS.md", "operator\n");
     fs::create_dir_all(shared.join("rules")).unwrap();
     fs::create_dir_all(shared.join("skills")).unwrap();
-    let [linked, plain] = ["codex-linked", "codex-plain"].map(|name| root.join(name));
-    for seat in [&linked, &plain] {
+    let [linked, plain, rollback] =
+        ["codex-linked", "codex-plain", "codex-rollback"].map(|name| root.join(name));
+    for seat in [&linked, &plain, &rollback] {
         fs::create_dir_all(seat).unwrap();
         write(seat, "auth.json", "{}");
         for name in ["config.toml", "hooks.json", "AGENTS.md", "rules", "skills"] {
@@ -159,7 +160,11 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
         }
     }
     symlink(shared.join("sessions"), linked.join("sessions")).unwrap();
-    let dirs = std::ffi::OsString::from(format!("{}:{}", linked.display(), plain.display()));
+    let database = plain.join("state_5.sqlite");
+    create_sqlite_database(&database, "delete");
+    let database_link = rollback.join("state_5.sqlite");
+    symlink(&database, &database_link).unwrap();
+    let dirs = std::env::join_paths([&linked, &plain, &rollback]).unwrap();
     let (lines, _) = ready_in(
         &root,
         &["--duty", "launch"],
@@ -191,6 +196,88 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
             plain.display()
         )),
         "{lines:?}"
+    );
+    assert!(lines.contains(&format!(
+        "confinement=refused harness=codex cause=shared-sqlite-wal-required seat={} link={} target={}",
+        rollback.display(),
+        database_link.display(),
+        database.display()
+    )));
+}
+
+#[cfg(target_os = "linux")]
+fn create_sqlite_database(path: &Path, mode: &str) {
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sqlite3, sys\nwith sqlite3.connect(sys.argv[1]) as db:\n    assert db.execute('PRAGMA journal_mode=' + sys.argv[2]).fetchone() == (sys.argv[2],)\n    db.execute('CREATE TABLE seed (value INTEGER)')",
+        ])
+        .arg(path)
+        .arg(mode)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_shared_sqlite_wrapper_runs_the_native_launcher() {
+    use agent_runtime::Harness;
+    use agent_runtime::confine::{self, Confinement, Grants, Host, SharedSqlite, Word};
+
+    if confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()).is_err() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let database = root.join("state_5.sqlite");
+    create_sqlite_database(&database, "wal");
+    let grants = Grants {
+        writable: Vec::new(),
+        seats: Vec::new(),
+        seat_mounts: Vec::new(),
+        shared_sqlite: Some(SharedSqlite {
+            launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
+            databases: vec![database.clone()],
+        }),
+        read_only: Vec::new(),
+        runtime_dir: None,
+        sockets: Vec::new(),
+        desktop: false,
+        gh_token: None,
+        unconfined: None,
+        file: root.join("grants.json"),
+    };
+    let Confinement::Confined { wrapper } =
+        confine::confinement(Host::Linux, Harness::Codex, &grants).unwrap()
+    else {
+        panic!("expected a confined launch");
+    };
+    let output = std::process::Command::new(wrapper.program)
+        .args(wrapper.words.into_iter().map(|word| match word {
+            Word::Plain(word) => word,
+            Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
+        }))
+        .args([
+            "/bin/sh",
+            "-c",
+            "test -w \"$1\" && test -w \"$1-wal\" && test -w \"$1-shm\" && exit 23",
+            "sqlite-worker",
+        ])
+        .arg(&database)
+        .current_dir("/")
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }
 

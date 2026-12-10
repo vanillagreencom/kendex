@@ -410,7 +410,7 @@ pub fn report(
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
                 for status in crate::effects::linked_seats(settings)? {
-                    if status.blocked.is_empty() {
+                    if status.blocked.is_empty() && status.sqlite_refusals.is_empty() {
                         lines.push(format!(
                             "confinement=on harness={} seat={}",
                             Harness::Codex.name(),
@@ -422,6 +422,15 @@ pub fn report(
                                 linked_seat_line(&status.seat, &link.path, &link.target)
                             }),
                         );
+                        lines.extend(status.sqlite_refusals.iter().map(|(link, cause)| {
+                            format!(
+                                "confinement=refused harness={} cause={cause} seat={} link={} target={}",
+                                Harness::Codex.name(),
+                                status.seat.display(),
+                                link.path.display(),
+                                link.target.display()
+                            )
+                        }));
                     }
                 }
             }
