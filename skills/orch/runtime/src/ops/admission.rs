@@ -1330,6 +1330,10 @@ fn meets(a: &str, b: &str) -> bool {
 
 /// Whether an in-scope entry `scope` covers `file`: the same path, or
 /// `file` under it, by [`meets`]'s string rule.
+///
+/// The lane applies this rule to tracked repository files and new files it
+/// plans to commit. Git-ignored scratch writes under the repository's `tmp/`,
+/// including close-out copies and archives, need no admission.
 fn covers(scope: &str, file: &str) -> bool {
     LanePaths::covers(scope, file)
 }

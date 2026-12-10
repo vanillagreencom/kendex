@@ -637,7 +637,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - § 6's `tmp/ close-out` line reads `left to the overseer's close`.
    - A refusal keeps the worktree, and its key goes on that line.
 
-   **The close-out elsewhere.** In an unconfined lane, save the item's record for the overseer's cycle row before the close-out:
+   **The close-out elsewhere.** In an unconfined lane, save the item's record for the overseer's cycle row before the close-out. The copy and archive under Git-ignored `tmp/` need no path admission under [dev § Round Contract](../../dev/SKILL.md#round-contract).
 
    - Read its path, the reply's `result.path`, with `orch-runtime state path --item [STATE_KEY]` from `[MAIN_REPO_ROOT]`.
    - Create `[MAIN_REPO_ROOT]/tmp/cycle-state/` if needed.
