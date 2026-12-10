@@ -1189,6 +1189,18 @@ printf '%s\n' '{"id":"KEN-1","uuid":"uuid-KEN-1","state":"Done","state_type":"co
             None,
         );
         runner.run().unwrap();
+        let reset_headers: Vec<_> = events::read_since(&paths.log, 1)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.line)
+            .filter(|line| {
+                line == "EVENT account-reset" || line.starts_with("EVENT account-reset ")
+            })
+            .collect();
+        assert_eq!(
+            reset_headers,
+            [format!("EVENT account-reset at={}", iso_utc(RESET_WALL))]
+        );
         assert_eq!(
             Baseline::load(&paths.baseline)
                 .unwrap()

@@ -214,7 +214,7 @@ For a worker's `idle-after-return` or a recovery event such as a stop, exit, win
 
 ### `watch-step-failed`
 
-`EVENT watch-step-failed step=[STEP] count=[N]`: the named duty or account reset read failed, whole or in part, `N` times in a row. The line prints on the first failure and on every `ORCH_OVERSEER_MARK_REPEAT`th after. A duty runs again at its next cadence. For `step=account-reset`, handle the valid rows from that read. The next heartbeat or outstanding reset reads the roster again.
+`EVENT watch-step-failed step=[STEP] count=[N]` means the named duty or account reset pass failed, in whole or in part, `N` times in a row. The line prints on the first failure and on every `ORCH_OVERSEER_MARK_REPEAT`th after. A duty runs again at its next cadence. For `step=account-reset`, the roster read or a launch check failed. Handle the rows the pass could judge. The next heartbeat or outstanding reset reads the roster and checks launches again.
 
 1. Read the cause in `oversee-watch.err` beside the fleet state, under the same `watch-step-failed step=[STEP] count=[N]` words.
 2. Correct what the cause names. Correct a malformed fleet record against [workflow-state.md § Oversee state](../schemas/workflow-state.md#oversee-state).
