@@ -127,6 +127,7 @@ pub fn composed<'a>(
             Some(item),
             host,
             time.into(),
+            None,
         )?;
     }
     let brief: Brief = match handoff_standing(&settings.state_dir, &lane) {
