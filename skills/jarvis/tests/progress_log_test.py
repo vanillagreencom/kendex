@@ -2096,9 +2096,17 @@ class ConsumerRecovery(ProgressLogCommands):
 
 
 class TaskReconciliation(unittest.TestCase):
-    """Run explicitly with progress-log.test.sh TaskReconciliation and an authenticated Codex."""
+    """Run from the repository root with an authenticated Codex.
+
+    skills/jarvis/tests/progress-log.test.sh TaskReconciliation < skills/jarvis/workflows/tasks.md
+    """
 
     def test_checkpoint_reports_open_task_without_a_disposition(self):
+        missing_workflow = "Pass the Jarvis task workflow on stdin using input redirection."
+        self.assertFalse(sys.stdin.isatty(), missing_workflow)
+        workflow = sys.stdin.read()
+        self.assertTrue(workflow.strip(), missing_workflow)
+
         items = [
             {
                 "id": "KEN-21",
@@ -2118,7 +2126,6 @@ class TaskReconciliation(unittest.TestCase):
              "description": "## Done when\n\n" + box(REQUEST, 2, "Deliver the maintenance note.", delivered=DELIVERY),
              "comments": ["The owner accepted the delivered note."]},
         ]
-        workflow = (SCRIPTS.parent / "workflows/tasks.md").read_text(encoding="utf-8")
         prompt = (
             "Act as Jarvis at a routine progress checkpoint. Apply the supplied workflow to the complete "
             "tracker read below. Access and pagination are confirmed. No new reply, result or blocker "
