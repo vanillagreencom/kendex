@@ -1808,6 +1808,7 @@ cat > /dev/null
             writable: vec![root.to_path_buf()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
+            shared_sqlite: None,
             read_only: Vec::new(),
             runtime_dir: None,
             sockets: Vec::new(),

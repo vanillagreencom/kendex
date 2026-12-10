@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
-use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount};
+use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount, SharedSqlite};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::session::{
@@ -1242,7 +1242,7 @@ pub(super) fn of(
     )?;
     writable.extend(lane_writable.iter().cloned());
     if codex_links.outside().next().is_none() {
-        codex_links.grant_shared_folders(&mut writable, &mut read_only)?;
+        codex_links.grant_shared_folders(&mut writable);
     }
     // kendex's folder under the cache folder holds what kendex installs
     // from (`crates/core/src/env.rs` `source_cache_dir`,
@@ -1381,9 +1381,22 @@ pub(super) fn of(
         )?),
         Answer::Unconfined { .. } => None,
     };
-    if answer == Answer::Confined {
+    let databases = if answer == Answer::Confined {
         codex_links.mount_read_only(&mut read_only, &mut views.mounts);
-    }
+        codex_links.mount_shared_files(&writable, &mut views.mounts)
+    } else {
+        Vec::new()
+    };
+    let shared_sqlite = if databases.is_empty() {
+        None
+    } else {
+        let launcher = std::env::current_exe()
+            .map_err(|error| refused("grant-sqlite-launcher", &[("cause", &error.to_string())]))?;
+        Some(SharedSqlite {
+            launcher,
+            databases,
+        })
+    };
     let (seat_mounts, lane_settings) = lane_mounts(
         answer,
         runtime_dir.as_deref(),
@@ -1405,6 +1418,7 @@ pub(super) fn of(
         writable,
         seats: seat_paths,
         seat_mounts,
+        shared_sqlite,
         read_only,
         runtime_dir,
         sockets: Vec::new(),
@@ -1515,7 +1529,8 @@ pub(crate) struct CodexSeatLink {
 #[derive(Clone, Debug)]
 enum CodexLinkAccess {
     ReadOnly,
-    SharedFolder(PathBuf),
+    SharedFolder,
+    SharedFile,
     Outside,
 }
 
@@ -1525,9 +1540,7 @@ struct CodexSeatLinks(Vec<CodexSeatLink>);
 impl CodexSeatLinks {
     /// Inspect top-level links as Codex uses them. The read-only entry names
     /// identify the dotfiles it reads, wherever their targets are stored.
-    /// Other entries may share storage within a known Codex account. A file
-    /// needs its containing folder, so SQLite can recreate WAL and SHM
-    /// sidecars without leaving stale files pinned under individual binds.
+    /// Other entries may share storage within a known Codex account.
     #[allow(
         clippy::disallowed_methods,
         reason = "inspect the Codex home and link targets before the window opens"
@@ -1571,12 +1584,9 @@ impl CodexSeatLinks {
                 std::fs::File::open(&target)
                     .map_err(|e| failed("grant-link-unreadable", &path, e))?;
                 CodexLinkAccess::ReadOnly
-            } else if let Some(folder) =
-                shared_codex_folder(&target, &metadata, known, seat, account)
-            {
-                CodexLinkAccess::SharedFolder(folder.to_path_buf())
             } else {
-                CodexLinkAccess::Outside
+                shared_codex_access(&target, &metadata, known, seat, account)
+                    .unwrap_or(CodexLinkAccess::Outside)
             };
             links.push(CodexSeatLink {
                 path,
@@ -1595,100 +1605,59 @@ impl CodexSeatLinks {
     }
 
     fn shared_folders(&self) -> impl Iterator<Item = &Path> {
-        self.0.iter().filter_map(|link| match &link.access {
-            CodexLinkAccess::SharedFolder(folder) => Some(folder.as_path()),
-            CodexLinkAccess::ReadOnly | CodexLinkAccess::Outside => None,
-        })
+        self.0
+            .iter()
+            .filter(|link| matches!(link.access, CodexLinkAccess::SharedFolder))
+            .map(|link| link.target.as_path())
     }
 
-    fn grant_shared_folders(
-        &self,
-        writable: &mut Vec<PathBuf>,
-        read_only: &mut Vec<PathBuf>,
-    ) -> Result<()> {
+    fn grant_shared_folders(&self, writable: &mut Vec<PathBuf>) {
         let mut folders: Vec<_> = self.shared_folders().collect();
         folders.sort_unstable_by_key(|folder| folder.components().count());
         for folder in folders {
-            if writable.iter().any(|path| folder.starts_with(path)) {
-                continue;
+            if !writable.iter().any(|path| folder.starts_with(path)) {
+                writable.push(folder.to_path_buf());
             }
-            self.protect_shared_siblings(folder, writable, read_only)?;
-            writable.push(folder.to_path_buf());
         }
-        Ok(())
     }
 
-    /// A linked file needs a writable parent for SQLite's companion files.
-    /// Keep its standing siblings read-only unless another link shares them.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "inspect the existing shared directory entries before granting writes"
-    )]
-    fn protect_shared_siblings(
+    fn mount_shared_files(
         &self,
-        folder: &Path,
-        existing_writable: &[PathBuf],
-        read_only: &mut Vec<PathBuf>,
-    ) -> Result<()> {
-        if self.0.iter().any(|link| {
-            matches!(&link.access, CodexLinkAccess::SharedFolder(shared) if shared == folder)
-                && link.target == folder
-        }) {
-            return Ok(());
-        }
-        let writable = |path: &Path| {
-            self.0.iter().any(|link| {
-                let CodexLinkAccess::SharedFolder(shared) = &link.access else {
-                    return false;
-                };
-                if shared != folder {
-                    return path.starts_with(shared);
-                }
-                path == link.target
-                    || ["-wal", "-shm", "-journal"].iter().any(|suffix| {
-                        let mut companion = link.target.as_os_str().to_os_string();
-                        companion.push(suffix);
-                        path == Path::new(&companion)
-                    })
+        writable: &[PathBuf],
+        mounts: &mut Vec<SeatMount>,
+    ) -> Vec<PathBuf> {
+        let files: Vec<_> = self
+            .0
+            .iter()
+            .filter(|link| {
+                matches!(link.access, CodexLinkAccess::SharedFile)
+                    && !writable.iter().any(|path| link.target.starts_with(path))
             })
-        };
-        let unread = |path: &Path, error: std::io::Error| {
-            refused(
-                "grant-seats-unread",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("cause", &error.to_string()),
-                ],
-            )
-        };
-        let mut inspect = vec![folder.to_path_buf()];
-        while let Some(dir) = inspect.pop() {
-            for entry in std::fs::read_dir(&dir).map_err(|e| unread(&dir, e))? {
-                let entry = entry.map_err(|e| unread(&dir, e))?;
-                let path = entry.path();
-                if writable(&path)
-                    || existing_writable
-                        .iter()
-                        .any(|grant| path.starts_with(grant))
-                    || entry
-                        .file_type()
-                        .map_err(|e| unread(&path, e))?
-                        .is_symlink()
-                {
-                    continue;
-                }
-                if self
-                    .shared_folders()
-                    .chain(existing_writable.iter().map(PathBuf::as_path))
-                    .any(|shared| shared.starts_with(&path))
-                {
-                    inspect.push(path);
-                } else {
-                    read_only.push(path);
-                }
+            .collect();
+        let mut databases: Vec<_> = files
+            .iter()
+            .filter(|link| link.is_database())
+            .map(|link| link.target.clone())
+            .collect();
+        databases.sort_unstable();
+        databases.dedup();
+        for link in files {
+            if databases
+                .iter()
+                .any(|database| confine::sqlite_files(database).any(|path| path == link.target))
+            {
+                continue;
+            }
+            let mount = SeatMount {
+                source: link.target.clone(),
+                destination: link.target.clone(),
+                writable: true,
+            };
+            if !mounts.contains(&mount) {
+                mounts.push(mount);
             }
         }
-        Ok(())
+        databases
     }
 
     fn blocked<'a>(
@@ -1710,10 +1679,22 @@ impl CodexSeatLinks {
                         .chain(runtime_dir)
                         .any(|dir| dir.starts_with(&link.target) || link.target.starts_with(dir))
             }
-            CodexLinkAccess::SharedFolder(_) => read_only.iter().any(|path| {
-                link.target.starts_with(path)
-                    || resolved(path).is_some_and(|path| link.target.starts_with(path))
-            }),
+            CodexLinkAccess::SharedFolder | CodexLinkAccess::SharedFile => {
+                let protected = |target: &Path| {
+                    read_only.iter().any(|path| {
+                        target.starts_with(path)
+                            || resolved(path).is_some_and(|path| target.starts_with(path))
+                    }) || self.0.iter().any(|other| {
+                        matches!(other.access, CodexLinkAccess::ReadOnly)
+                            && target.starts_with(&other.target)
+                    })
+                };
+                if link.is_database() {
+                    confine::sqlite_files(&link.target).any(|path| protected(&path))
+                } else {
+                    protected(&link.target)
+                }
+            }
             CodexLinkAccess::Outside => true,
         })
     }
@@ -1736,6 +1717,16 @@ impl CodexSeatLinks {
     }
 }
 
+impl CodexSeatLink {
+    fn is_database(&self) -> bool {
+        matches!(self.access, CodexLinkAccess::SharedFile)
+            && self
+                .target
+                .extension()
+                .is_some_and(|extension| extension == "sqlite")
+    }
+}
+
 fn codex_read_only_name(name: &std::ffi::OsStr) -> bool {
     let (settings, _) = settings_file(Harness::Codex);
     let HomeWrites::Whole(code) = Harness::Codex.home_writes() else {
@@ -1744,17 +1735,17 @@ fn codex_read_only_name(name: &std::ffi::OsStr) -> bool {
     name == settings || code.iter().any(|entry| name == *entry)
 }
 
-fn shared_codex_folder<'a>(
-    target: &'a Path,
+fn shared_codex_access(
+    target: &Path,
     metadata: &std::fs::Metadata,
     known: &[(PathBuf, Harness)],
     source: &Path,
     account: Option<&Path>,
-) -> Option<&'a Path> {
-    let folder = if metadata.is_dir() {
-        target
+) -> Option<CodexLinkAccess> {
+    let access = if metadata.is_dir() {
+        CodexLinkAccess::SharedFolder
     } else if metadata.is_file() {
-        target.parent()?
+        CodexLinkAccess::SharedFile
     } else {
         return None;
     };
@@ -1772,13 +1763,13 @@ fn shared_codex_folder<'a>(
                 .iter()
                 .any(|name| entry.as_os_str() == *name))
         || known.iter().any(|(other, kind)| {
-            (*kind != Harness::Codex && folder.starts_with(other))
-                || (other != seat && other.starts_with(folder))
+            (*kind != Harness::Codex && target.starts_with(other))
+                || (other != seat && other.starts_with(target))
         })
     {
         return None;
     }
-    Some(folder)
+    Some(access)
 }
 
 /// The variable a variable-named folder is read from, absolute only.
@@ -2256,7 +2247,7 @@ mod tests {
         clippy::print_stderr,
         reason = "report an unavailable Linux namespace in the test log"
     )]
-    fn a_codex_shared_store_recreates_wal_and_shm_inside_confinement() {
+    fn a_codex_shared_store_survives_host_reopen_without_writable_siblings() {
         use agent_runtime::confine::{Confinement, Word, confinement};
         use std::os::unix::fs::symlink;
 
@@ -2265,64 +2256,18 @@ mod tests {
         let primary = root.join("first");
         let seat = codex_stow_seat(&root);
         let sessions = primary.join("sessions");
-        let other_rules = primary.join("rules");
         std::fs::create_dir_all(&sessions).unwrap();
-        std::fs::create_dir_all(&other_rules).unwrap();
-        std::fs::create_dir(primary.join("lane-launch")).unwrap();
-        std::fs::write(primary.join("lane-launch/receipt"), "fixture").unwrap();
-        std::fs::write(primary.join("auth.json"), "{}").unwrap();
-        std::fs::write(other_rules.join("default.rules"), "fixture").unwrap();
-        std::fs::write(seat.join("rules/default.rules"), "fixture").unwrap();
+        for name in ["config.toml", "rules"] {
+            symlink(
+                root.join("dotfiles/codex/.codex").join(name),
+                primary.join(name),
+            )
+            .unwrap();
+        }
         let db = primary.join("state_5.sqlite");
-        std::fs::File::create(&db).unwrap();
         symlink(&db, seat.join("state_5.sqlite")).unwrap();
         symlink(&sessions, seat.join("sessions")).unwrap();
-        let known = [
-            (primary.clone(), Harness::Codex),
-            (seat.clone(), Harness::Codex),
-        ];
-        let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
-        assert!(links.outside().next().is_none());
-        assert_eq!(
-            links.shared_folders().collect::<Vec<_>>(),
-            [&sessions, &primary]
-        );
 
-        let mut grants = Grants {
-            writable: vec![seat.clone()],
-            seats: vec![seat.clone()],
-            seat_mounts: Vec::new(),
-            read_only: Vec::new(),
-            runtime_dir: None,
-            sockets: Vec::new(),
-            desktop: false,
-            gh_token: None,
-            unconfined: None,
-            file: root.join("grants.json"),
-        };
-        links
-            .grant_shared_folders(&mut grants.writable, &mut grants.read_only)
-            .unwrap();
-        assert_eq!(grants.writable, [seat.clone(), primary.clone()]);
-        for path in [
-            other_rules,
-            primary.join("auth.json"),
-            primary.join("lane-launch"),
-        ] {
-            assert!(grants.read_only.contains(&path));
-        }
-        assert!(
-            links
-                .blocked(&grants.writable, &grants.read_only, &grants.seats, None)
-                .next()
-                .is_none()
-        );
-        links.mount_read_only(&mut grants.read_only, &mut grants.seat_mounts);
-        let Confinement::Confined { wrapper } =
-            confinement(Host::Linux, Harness::Codex, &grants).unwrap()
-        else {
-            panic!("expected a confined launch");
-        };
         if let Err(error) = confine::probe(Host::Linux, std::env::var_os("PATH").as_deref()) {
             eprintln!("SQLite namespace check unavailable: {error}");
             return;
@@ -2331,47 +2276,159 @@ mod tests {
         let script = r#"
 import errno
 import pathlib
+import socket
 import sqlite3
 import sys
 
-seat, db = map(pathlib.Path, sys.argv[1:])
+role, seat, db = sys.argv[1], *map(pathlib.Path, sys.argv[2:])
 sidecars = [pathlib.Path(str(db) + suffix) for suffix in ("-wal", "-shm")]
-for turn in range(2):
-    connection = sqlite3.connect(seat / db.name)
-    assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
-    connection.execute("CREATE TABLE IF NOT EXISTS events (turn INTEGER)")
-    connection.execute("INSERT INTO events VALUES (?)", (turn,))
-    connection.commit()
-    assert connection.execute("SELECT COUNT(*) FROM events").fetchone() == (turn + 1,)
-    assert all(path.is_file() for path in sidecars), sidecars
-    connection.close()
-    assert not any(path.exists() for path in sidecars), sidecars
-(seat / "sessions" / "fixture").write_text("shared")
-for rule_file in (seat / "rules/default.rules", db.parent / "rules/default.rules",
-                  db.parent / "auth.json", db.parent / "lane-launch/receipt"):
-    try:
-        rule_file.write_text("changed")
-    except OSError as error:
-        assert error.errno == errno.EROFS, error
+
+def inodes():
+    return [path.stat().st_ino for path in sidecars]
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
+    sync.settimeout(15)
+    if role == "host":
+        connection = sqlite3.connect(db)
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("CREATE TABLE events (n INTEGER)")
+        connection.execute("INSERT INTO events VALUES (1)")
+        connection.commit()
+        connection.close()
+        assert not any(path.exists() for path in sidecars)
+        sync.bind(str(seat / "sync"))
+        sync.listen()
+        print("ready", flush=True)
+        peer, _ = sync.accept()
+        with peer:
+            peer.settimeout(15)
+            assert peer.recv(1) == b"1"
+            original = inodes()
+            connection = sqlite3.connect(db)
+            assert connection.execute("SELECT n FROM events").fetchall() == [(1,)]
+            connection.close()
+            assert inodes() == original
+            connection = sqlite3.connect(db)
+            connection.execute("INSERT INTO events VALUES (2)")
+            connection.commit()
+            assert inodes() == original
+            peer.sendall(b"2")
+            assert peer.recv(1) == b"3"
+            assert connection.execute("SELECT n FROM events ORDER BY n").fetchall() == [(1,), (2,), (3,)]
+            connection.close()
     else:
-        raise AssertionError(f"rules write allowed: {rule_file}")
+        sync.connect(str(seat / "sync"))
+        original = inodes()
+        sync.sendall(b"1")
+        assert sync.recv(1) == b"2"
+        assert inodes() == original
+        connection = sqlite3.connect(seat / db.name)
+        assert connection.execute("SELECT n FROM events ORDER BY n").fetchall() == [(1,), (2,)]
+        connection.execute("INSERT INTO events VALUES (3)")
+        connection.commit()
+        connection.close()
+        (seat / "sessions" / "fixture").write_text("shared")
+        for link in (db.parent / "config.toml", db.parent / "rules"):
+            assert link.is_symlink(), link
+            try:
+                link.unlink()
+            except OSError as error:
+                assert error.errno == errno.EROFS, error
+            else:
+                raise AssertionError(f"could replace {link}")
+        sync.sendall(b"3")
 "#;
-        let output = std::process::Command::new(wrapper.program)
-            .args(wrapper.words.into_iter().map(|word| match word {
-                Word::Plain(word) => word,
-                Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
-            }))
-            .args(["python3", "-c", script])
+        use std::io::{BufRead as _, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut host = Command::new("python3")
+            .args(["-I", "-B", "-c", script, "host"])
             .arg(&seat)
             .arg(&db)
-            .current_dir("/")
-            .output()
+            .stdout(Stdio::piped())
+            .spawn()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let stdout = host.stdout.take().unwrap();
+        let outcome = std::panic::catch_unwind(|| {
+            let mut ready = String::new();
+            BufReader::new(stdout).read_line(&mut ready).unwrap();
+            assert_eq!(ready.trim(), "ready");
+
+            let known = [
+                (primary.clone(), Harness::Codex),
+                (seat.clone(), Harness::Codex),
+            ];
+            let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
+            let mut writable = vec![seat.clone()];
+            links.grant_shared_folders(&mut writable);
+            assert_eq!(writable, [seat.clone(), sessions.clone()]);
+            let mut mounts = Vec::new();
+            let databases = links.mount_shared_files(&writable, &mut mounts);
+            assert_eq!(databases.as_slice(), std::slice::from_ref(&db));
+            assert!(mounts.is_empty());
+            let mut read_only = vec![seat.join("rules")];
+            assert!(
+                links
+                    .blocked(&writable, &read_only, std::slice::from_ref(&seat), None)
+                    .next()
+                    .is_none()
+            );
+            links.mount_read_only(&mut read_only, &mut mounts);
+
+            let grants = Grants {
+                writable,
+                seats: vec![seat.clone()],
+                seat_mounts: mounts,
+                shared_sqlite: Some(SharedSqlite {
+                    launcher: std::env::current_exe().unwrap(),
+                    databases: databases.clone(),
+                }),
+                read_only,
+                runtime_dir: None,
+                sockets: Vec::new(),
+                desktop: false,
+                gh_token: None,
+                unconfined: None,
+                file: root.join("grants.json"),
+            };
+            let Confinement::Confined { wrapper } =
+                confinement(Host::Linux, Harness::Codex, &grants).unwrap()
+            else {
+                panic!("expected a confined launch");
+            };
+            let mut args: Vec<std::ffi::OsString> = wrapper
+                .words
+                .into_iter()
+                .skip(3)
+                .map(|word| match word {
+                    Word::Plain(word) => word.into(),
+                    Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
+                })
+                .collect();
+            // Keep the fixture visible below Bubblewrap's private /tmp.
+            let pos = args.iter().position(|word| word == "--bind").unwrap();
+            args.splice(
+                pos..pos,
+                ["--ro-bind".into(), root.clone().into(), root.clone().into()],
+            );
+            args.extend(
+                ["python3", "-I", "-B", "-c", script, "worker"].map(std::ffi::OsString::from),
+            );
+            args.extend([seat.clone().into_os_string(), db.clone().into_os_string()]);
+            assert!(
+                confine::run_with_shared_sqlite(&databases, &args)
+                    .unwrap()
+                    .success()
+            );
+        });
+        if outcome.is_err() {
+            let _ = host.kill();
+        }
+        let host_status = host.wait().unwrap();
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error);
+        }
+        assert!(host_status.success());
         assert_eq!(
             std::fs::read_to_string(sessions.join("fixture")).unwrap(),
             "shared"
@@ -3319,6 +3376,7 @@ exec bash {} auth-check 2>&1
                     writable: vec![root.clone()],
                     seats: Vec::new(),
                     seat_mounts: mounts,
+                    shared_sqlite: None,
                     // Keep the script package reachable when scratch is under /tmp.
                     read_only: vec![package.clone()],
                     runtime_dir: Some(runtime_dir.clone()),
