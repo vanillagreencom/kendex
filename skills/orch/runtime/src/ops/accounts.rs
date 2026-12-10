@@ -699,10 +699,23 @@ pub fn walk<'a>(
     req: &WalkRequest,
     time: impl Into<ReadTime<'a>>,
 ) -> crate::error::Result<Walked> {
+    walk_with_reads(settings, fleet_path, kernel, replaces, req, time, None)
+}
+
+pub(crate) fn walk_with_reads<'a>(
+    settings: &Settings,
+    fleet_path: &Path,
+    kernel: &Host,
+    replaces: Option<&str>,
+    req: &WalkRequest,
+    time: impl Into<ReadTime<'a>>,
+    pass: Option<&PassReads>,
+) -> crate::error::Result<Walked> {
     let time = time.into();
     let now = time.snapshot;
     let provider = settings.provider.get()?;
     let reads = RefCell::new(Reads {
+        pass,
         live_occupancy: true,
         ..Reads::default()
     });
@@ -1008,6 +1021,7 @@ pub(crate) fn pick_account_for_marks(
     host: &Host,
     req: &PickRequest,
     time: ReadTime<'_>,
+    pass: Option<&PassReads>,
 ) -> PickAnswer {
     let fleet = Fleet {
         settings,
@@ -1017,7 +1031,11 @@ pub(crate) fn pick_account_for_marks(
         time,
         local_usage: LocalUsage::Named,
     };
-    pick_read(&fleet, None, req, Naming::Judge, &mut Reads::default())
+    let mut reads = Reads {
+        pass,
+        ..Reads::default()
+    };
+    pick_read(&fleet, None, req, Naming::Judge, &mut reads)
 }
 
 /// The fleet a pick is judged for: its settings, its record, the

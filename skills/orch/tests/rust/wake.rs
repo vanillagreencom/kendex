@@ -3087,6 +3087,9 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
         return;
     }
     let mut fleet = Fleet::new();
+    let controller = fleet.open("overseer", "claude", "lead-o", &[]);
+    fleet.server.await_composer(&controller.id);
+    fleet.set_overseer(fleet.overseer("claude", &controller));
     let clock = FakeClock::new();
     let root_read = "status --item KEN-1 --harness claude --worktree";
     let row_read = |root: &Path| {
@@ -3202,13 +3205,14 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
         nonce: 1,
         owner: None,
     };
+    let observation = watch::overseer::Slot::new();
     watch::overseer::register(
         &mut runner,
         &fleet_path,
         &fleet.settings,
         &env,
         Locking::FLOCK,
-        watch::overseer::Slot::new(),
+        observation.clone(),
     );
     watch::heartbeat::register(
         &mut runner,
@@ -3258,7 +3262,16 @@ fn scheduled_accounts_share_the_hosted_duties_capability_read() {
             "the watch owns its claim while serving the passes"
         );
         let first = calls(&log);
-        assert_eq!(count(&first, "accounts"), 1, "the roster reached the configured provider: {first:?}");
+        assert_eq!(
+            observation.read().unwrap().verdict,
+            watch::overseer::Verdict::Live,
+            "native observation reached the live overseer's account marks"
+        );
+        assert_eq!(
+            count(&first, "accounts"),
+            1,
+            "the watch reached the configured provider's account roster: {first:?}"
+        );
         let observed = Baseline::load(&fleet.paths.baseline).unwrap();
         assert!(
             observed
