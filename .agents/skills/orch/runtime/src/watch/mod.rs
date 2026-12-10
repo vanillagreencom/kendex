@@ -562,9 +562,8 @@ impl<'a> Runner<'a> {
             *lock(&follow.failed) = Some(key);
             stop.store(false, Ordering::SeqCst);
         }
-        let store = store.into_inner().unwrap_or_else(|p| p.into_inner());
         Ok(Ended {
-            events: store.log.last(),
+            events: events::line_count(&self.paths.log)?,
             stopped: "requested",
         })
     }

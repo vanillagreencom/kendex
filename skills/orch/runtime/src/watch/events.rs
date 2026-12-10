@@ -10,14 +10,15 @@
 //! next run and prints the line again, and no event is ever lost.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::record::{self, Locking};
 use serde::Serialize;
 
 use super::ended::{Stop, Wait};
-use crate::error::{Result, WatchError};
+use crate::error::{Error, Result, WatchError};
 use crate::schedule::Duty;
 use crate::state::LaneStatus;
 use agent_runtime::settings::Succession;
@@ -74,6 +75,13 @@ pub enum Event {
     /// Heads the launch verdicts from a read at a scheduled account reset.
     AccountReset {
         at: u64,
+    },
+    /// A detached job whose completion the launching overseer follows.
+    JobEnded {
+        name: String,
+        unit: Option<String>,
+        exit: i32,
+        run_dir: PathBuf,
     },
     /// A claim taken over, naming the identity it read;
     /// `start` is `None` on a record that carries no start, rendered `none`.
@@ -561,6 +569,20 @@ impl Event {
                     agent_runtime::clock::iso_utc(*at)
                 )
             }
+            Event::JobEnded {
+                name,
+                unit,
+                exit,
+                run_dir,
+            } => format!(
+                "EVENT job-ended {}",
+                serde_json::json!({
+                    "name": name,
+                    "unit": unit,
+                    "exit": exit,
+                    "run_dir": run_dir.to_string_lossy(),
+                })
+            ),
             Event::WatchTakenOver { pid, start, reason } => {
                 format!(
                     "EVENT watch-taken-over pid={pid} start={} reason={}",
@@ -922,11 +944,11 @@ pub struct Numbered {
     pub line: String,
 }
 
-/// The log open for appending, with the number of the last line it holds.
+/// The log open for appending. The lock beside it also serializes detached
+/// job writers, whose lines the watch has no in-memory count of.
 pub struct EventLog {
     path: PathBuf,
     file: File,
-    last: u64,
 }
 
 fn record_error(path: &Path, op: &'static str, e: std::io::Error) -> WatchError {
@@ -940,29 +962,48 @@ fn record_error(path: &Path, op: &'static str, e: std::io::Error) -> WatchError 
 /// The number of lines the log holds, the number of its last line; none
 /// where no log stands yet.
 pub fn line_count(path: &Path) -> Result<u64> {
-    match File::open(path) {
-        Ok(file) => Ok(BufReader::new(file).lines().count() as u64),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(record_error(path, "read", e).into()),
-    }
+    read_lines(path, |_, _| Ok(()))
 }
 
 /// The lines from number `since` (1-based) on; none where no log stands.
 pub fn read_since(path: &Path, since: u64) -> Result<Vec<Numbered>> {
+    let mut out = Vec::new();
+    read_lines(path, |n, bytes| {
+        let line = std::str::from_utf8(bytes).map_err(io::Error::other)?;
+        if n >= since {
+            out.push(Numbered {
+                n,
+                line: line.to_owned(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Read only through a newline, so a cursor never advances past a line
+/// that an independent writer has yet to finish.
+fn read_lines(path: &Path, mut visit: impl FnMut(u64, &[u8]) -> io::Result<()>) -> Result<u64> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(record_error(path, "read", e).into()),
     };
-    let mut out = Vec::new();
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let n = index as u64 + 1;
-        let line = line.map_err(|e| record_error(path, "read", e))?;
-        if n >= since {
-            out.push(Numbered { n, line });
-        }
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut n = 0;
+    loop {
+        reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| record_error(path, "read", e))?;
+        let Some(bytes) = line.strip_suffix(b"\n") else {
+            return Ok(n);
+        };
+        n += 1;
+        visit(n, bytes.strip_suffix(b"\r").unwrap_or(bytes))
+            .map_err(|e| record_error(path, "read", e))?;
+        line.clear();
     }
-    Ok(out)
 }
 
 /// Whether the open log ends in a partial line: a last byte that is no
@@ -978,67 +1019,69 @@ fn ends_unterminated(file: &mut File) -> std::io::Result<bool> {
     Ok(last[0] != b'\n')
 }
 
+fn terminate_partial_line(file: &mut File) -> std::io::Result<()> {
+    if ends_unterminated(file)? {
+        file.write_all(b"\n")?;
+        file.sync_data()?;
+    }
+    Ok(())
+}
+
 impl EventLog {
     /// Open the log for appending, creating it where none stands, terminate
     /// a trailing partial line so the next append starts a line of its
-    /// own, and count the lines it holds so the next line's number follows
-    /// them.
+    /// own.
     #[allow(
         clippy::disallowed_methods,
-        reason = "the event log's one open for appending: the runner's own record beside the fleet state"
+        reason = "repairing the fleet event log's tail takes the same lock as a writer"
     )]
     pub fn open(path: &Path) -> Result<EventLog> {
         let mut file = open_live(path)?;
-        let terminate = |file: &mut File| -> std::io::Result<()> {
-            if ends_unterminated(file)? {
-                file.write_all(b"\n")?;
-                file.sync_data()?;
-            }
-            Ok(())
-        };
-        terminate(&mut file).map_err(|e| record_error(path, "terminate", e))?;
-        let last = line_count(path)?;
+        record::locked(path, Locking::FLOCK, || {
+            terminate_partial_line(&mut file)
+                .map_err(|e| Error::from(record_error(path, "terminate", e)))
+        })?;
         Ok(EventLog {
             path: path.to_path_buf(),
             file,
-            last,
         })
     }
 
-    /// The number of the last line written.
-    pub fn last(&self) -> u64 {
-        self.last
-    }
-
     /// Append one line per event and sync the file, so every line is on disk
-    /// when this returns; the number of the last line written.
-    pub fn append(&mut self, events: &[Event]) -> Result<u64> {
+    /// when this returns.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the watch and detached job writers serialize tail repair and append on the fleet event log"
+    )]
+    pub fn append(&mut self, events: &[Event]) -> Result<()> {
         if events.is_empty() {
-            return Ok(self.last);
+            return Ok(());
         }
         let mut text = String::new();
         for event in events {
             text.push_str(&event.render());
             text.push('\n');
         }
-        self.file
-            .write_all(text.as_bytes())
-            .and_then(|()| self.file.sync_data())
-            .map_err(|e| record_error(&self.path, "append", e))?;
-        self.last += events.len() as u64;
-        Ok(self.last)
+        record::locked(&self.path, Locking::FLOCK, || {
+            terminate_partial_line(&mut self.file)
+                .and_then(|()| self.file.write_all(text.as_bytes()))
+                .and_then(|()| self.file.sync_data())
+                .map_err(|e| record_error(&self.path, "append", e).into())
+        })
     }
 }
 
 /// Empty the log, creating it where none stands: its next line is line 1.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the event log's one emptying, at a fleet's first start: the runner's own record beside the fleet state"
+    reason = "the fleet's first start empties its event log under the same lock as its writers"
 )]
 pub fn empty(path: &Path) -> Result<()> {
-    File::create(path)
-        .map(drop)
-        .map_err(|e| record_error(path, "empty", e).into())
+    record::locked(path, Locking::FLOCK, || {
+        File::create(path)
+            .map(drop)
+            .map_err(|e| record_error(path, "empty", e).into())
+    })
 }
 
 /// The log open for appending, created where none stands.
@@ -1072,10 +1115,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oversee-watch.log");
         std::fs::write(&path, "EVENT handoff KEN-1\nEVENT tri").unwrap();
+        assert_eq!(line_count(&path).unwrap(), 1);
+        assert_eq!(read_since(&path, 2).unwrap(), Vec::new());
         let mut log = EventLog::open(&path).unwrap();
-        assert_eq!(log.last(), 2);
-        let n = log.append(&[Event::Triage { id: "KEN-2".into() }]).unwrap();
-        assert_eq!(n, 3);
+        assert_eq!(line_count(&path).unwrap(), 2);
+        log.append(&[Event::Triage { id: "KEN-2".into() }]).unwrap();
+        assert_eq!(line_count(&path).unwrap(), 3);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "EVENT handoff KEN-1\nEVENT tri\nEVENT triage KEN-2\n"
@@ -1088,11 +1133,11 @@ mod tests {
             }]
         );
         // A terminated log and an empty one are left as they are.
-        let log = EventLog::open(&path).unwrap();
-        assert_eq!(log.last(), 3);
+        EventLog::open(&path).unwrap();
+        assert_eq!(line_count(&path).unwrap(), 3);
         let empty = dir.path().join("empty.log");
-        let log = EventLog::open(&empty).unwrap();
-        assert_eq!(log.last(), 0);
+        EventLog::open(&empty).unwrap();
+        assert_eq!(line_count(&empty).unwrap(), 0);
         assert_eq!(std::fs::read(&empty).unwrap(), b"");
     }
 }
