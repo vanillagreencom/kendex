@@ -346,11 +346,15 @@ fn lane_settings(
         )
     };
     let Some(private) = common_target else {
-        if let Some(lane_path) = lane_target.as_ref().or(common_lane_target.as_ref()) {
+        if let Some(lane_entry) = lane_target
+            .is_some()
+            .then_some(&lane_file)
+            .or_else(|| common_lane_target.is_some().then_some(&common_in_lane))
+        {
             return Err(refused(
                 "lane-settings-unread",
                 &[
-                    ("path", &lane_path.display().to_string()),
+                    ("path", &lane_entry.display().to_string()),
                     ("private", &shown),
                     ("cause", "no-common-file"),
                     (
@@ -2085,6 +2089,7 @@ mod tests {
 
         enum LaneFile {
             Linked,
+            LinkedElsewhere,
             Copied,
             Directory,
             Absent,
@@ -2187,6 +2192,17 @@ mod tests {
                 lane: LaneFile::Copied,
                 ..row(
                     "no Linear work, only the lane file",
+                    "issue-7",
+                    None,
+                    Outcome::Refused("lane-settings-unread", Some("no-common-file")),
+                )
+            },
+            Row {
+                configured: Some("main-private.env"),
+                lane_name: Some("lane-private.env"),
+                lane: LaneFile::LinkedElsewhere,
+                ..row(
+                    "no Linear work, only a lane link at the common filename",
                     "issue-7",
                     None,
                     Outcome::Refused("lane-settings-unread", Some("no-common-file")),
@@ -2436,6 +2452,11 @@ mod tests {
             }
             match row.lane {
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, lane.join(file)).unwrap(),
+                LaneFile::LinkedElsewhere => {
+                    let target = home.join("shared-private.env");
+                    std::fs::write(&target, LANE_COPY).unwrap();
+                    std::os::unix::fs::symlink(target, lane.join(file)).unwrap();
+                }
                 LaneFile::Copied => std::fs::write(lane.join(file), LANE_COPY).unwrap(),
                 LaneFile::Directory => std::fs::create_dir(lane.join(file)).unwrap(),
                 LaneFile::Absent => {}
@@ -2516,7 +2537,7 @@ mod tests {
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
                     if cause == Some("no-common-file") {
-                        let copy = if row.selected_copy {
+                        let entry = if row.selected_copy {
                             lane.join(row.lane_name.unwrap())
                         } else {
                             lane.join(file)
@@ -2529,7 +2550,7 @@ mod tests {
                             panic!("{name}: expected a refusal");
                         };
                         assert!(
-                            fields.contains(&("path".to_owned(), copy.display().to_string())),
+                            fields.contains(&("path".to_owned(), entry.display().to_string())),
                             "{name}"
                         );
                         assert!(
