@@ -3946,7 +3946,9 @@ mod dev_artifacts {
         result(&w.range_write(&round, &run));
         assert_eq!(w.check(&round)["verdict"], "accept");
 
-        w.commit("later.txt");
+        let validated_tree = w.tree();
+        git(&w.wt, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        assert_eq!(w.tree(), validated_tree);
         refused(&w.range_write(&round, &run), "run-off-round");
         assert_eq!(w.check(&round)["reason"], "head_moved");
     }
