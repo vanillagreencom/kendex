@@ -1194,7 +1194,11 @@ impl Wake {
             .iter()
             .any(|r| r.kind == UNREAD_KIND && r.identity == OVERSEER_TARGET);
         if let Err(cause) = self.follow(tick.wall, mail_owed, &mut produced) {
-            produced.failed = Some(cause.to_string());
+            let failed = produced.failed.get_or_insert_with(String::new);
+            if !failed.is_empty() {
+                failed.push('\n');
+            }
+            failed.push_str(&cause.to_string());
         }
         Ok(produced)
     }
@@ -1822,7 +1826,9 @@ impl Wake {
             Some(WakeOutcome::Delivered { .. }) => return Ok(()),
             // A limit stands as read: the pane is not read again for it,
             // and the owner's turn is all that is left.
-            Some(WakeOutcome::Limit { .. }) => return self.owner_turn(target, mark, record),
+            Some(WakeOutcome::Limit { .. }) => {
+                return self.owner_turn(target, mark, record, produced);
+            }
             None | Some(WakeOutcome::Unconfirmed { .. }) => {}
         }
         // The paste may have gone in: the file alone says whether the turn
@@ -1902,7 +1908,7 @@ impl Wake {
                     cause: cause.clone(),
                 };
                 if mark.outcome.as_ref() == Some(&outcome) {
-                    return self.owner_turn(target, mark, record);
+                    return self.owner_turn(target, mark, record, produced);
                 }
                 let had_outcome = mark.outcome.is_some();
                 mark.outcome = Some(outcome);
@@ -1921,7 +1927,7 @@ impl Wake {
                 self.lost(&name, mark, resume, record, produced)
             }
             // Still idle and unwoken: the owner's turn.
-            Confirmation::Unconfirmed { .. } => self.owner_turn(target, mark, record),
+            Confirmation::Unconfirmed { .. } => self.owner_turn(target, mark, record, produced),
             // Not idle, or the pane gone or unreadable: the reading the
             // alert would stand on is not there this pass.
             Confirmation::Refused => Ok(()),
@@ -2116,6 +2122,7 @@ impl Wake {
         target: &Target,
         mut mark: WakeMark,
         record: &mut WakeRecord,
+        produced: &mut Produced,
     ) -> Result<()> {
         if mark.owner != Some(Word::Told) {
             return Ok(());
@@ -2144,10 +2151,9 @@ impl Wake {
                 self.write(record, &target.name, Some(mark))?;
                 context::note("wake-owner-alerted", &fields);
             }
-            Err(cause) => context::note(
-                "overseer-notice-failed",
-                &format!("channel=owner cause={cause}"),
-            ),
+            Err(cause) => {
+                produced.failed = Some(format!("overseer-notice-failed {cause}"));
+            }
         }
         Ok(())
     }

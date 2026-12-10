@@ -979,6 +979,13 @@ impl Drop for PrivatePane {
 
 #[test]
 fn succession_moves_only_sessions_viewing_the_predecessor() {
+    for held in [false, true] {
+        assert_viewers_follow_successor(held);
+    }
+}
+
+fn assert_viewers_follow_successor(held: bool) {
+    use agent_runtime::{process, reading::Reading};
     use serde_json::{Value, json};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -1057,19 +1064,34 @@ fn succession_moves_only_sessions_viewing_the_predecessor() {
     }
 
     let record = cwd.join("workflow-state-oversee.json");
-    let controller = json!({
+    let mut controller = json!({
         "generation": 1, "runtime": "tmux", "harness": "claude", "cwd": cwd,
         "server": mux.server_pid.to_string(), "server_start": mux.server_start,
         "server_socket": mux.socket, "pane": mux.pane, "window": mux.window,
     });
+    if held {
+        mux.run_stub(
+            &cwd,
+            "claude",
+            "printf '❯\\302\\240\\n  ? for shortcuts\\n'\n",
+        );
+        mux.await_row(&|row| row.contains("? for shortcuts"));
+        let pid = mux.tmux(&["display-message", "-pt", &mux.pane, "#{pane_pid}"]);
+        let Reading::Live(identity) = process::identity(pid.trim().parse().unwrap()) else {
+            panic!("the predecessor's harness did not stay live");
+        };
+        controller["harness_pid"] = json!(identity.pid);
+        controller["harness_start"] = json!(identity.start);
+    }
     std::fs::write(&record, json!({"controller": controller}).to_string()).unwrap();
-    transfer_to_answering_claude(&mux, &cwd, &record, &controller);
-    // The initiating process must exit before the job can retire its pane.
+    transfer_to_answering_claude(&mux, &cwd, &record, &controller, held);
+    // The initiating process answers once the runner is up, before the
+    // effect knows whether it can retire the predecessor.
+    let read = || serde_json::from_slice::<Value>(&std::fs::read(&record).unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     let state = loop {
-        let state: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        let state = read();
         if state["intents"][0]["outcome"] != "not-started" {
-            assert_eq!(state["intents"][0]["outcome"], "confirmed", "{state}");
             break state;
         }
         assert!(
@@ -1077,6 +1099,67 @@ fn succession_moves_only_sessions_viewing_the_predecessor() {
             "transfer did not settle: {state}"
         );
         std::thread::sleep(Duration::from_millis(20));
+    };
+    let expected = if held { "unconfirmed" } else { "confirmed" };
+    assert_eq!(state["intents"][0]["outcome"], expected, "{state}");
+    let state = if held {
+        assert_eq!(
+            state["intents"][0]["observation"]["cause"], "successor-dialog-open",
+            "{state}"
+        );
+        for (viewer, before) in viewers
+            .into_iter()
+            .zip([previous, previous, previous, lane])
+        {
+            assert_eq!(
+                current(viewer),
+                before,
+                "{viewer} while the transfer is held"
+            );
+        }
+        let pane = mux.tmux(&[
+            "list-panes",
+            "-s",
+            "-t",
+            "probe",
+            "-F",
+            "#{pane_id} #{window_id}",
+        ]);
+        let successor = pane
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(_, window)| *window != previous && *window != lane)
+            .unwrap()
+            .0;
+        mux.tmux(&["send-keys", "-t", successor, "Enter"]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !mux
+            .tmux(&["capture-pane", "-p", "-t", successor])
+            .contains("? for shortcuts")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the successor's dialog did not clear"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let reconciled = transfer_command(&cwd)
+            .args(["controller", "reconcile", "--record"])
+            .arg(&record)
+            .arg("--mail-program")
+            .arg(cwd.join("mail"))
+            .arg("--mail-root")
+            .arg(&cwd)
+            .output()
+            .unwrap();
+        assert!(
+            reconciled.status.success(),
+            "{}",
+            isolation::stderr(&reconciled)
+        );
+        read()
+    } else {
+        state
     };
     assert_eq!(state["controller"]["generation"], 2, "{state}");
     let successor_pane = state["controller"]["pane"].as_str().unwrap();
@@ -1101,6 +1184,7 @@ fn transfer_to_answering_claude(
     cwd: &Path,
     record: &Path,
     expected: &serde_json::Value,
+    held: bool,
 ) {
     use agent_runtime::{launch::shell_quote, session::claude_slug};
     use serde_json::json;
@@ -1125,12 +1209,24 @@ stty -echo
 printf '❯ \n  ? for shortcuts\n'
 while IFS= read -r line; do
     [ "$line" = 'take over' ] || continue
+    {dialog}
     printf '%s\n' '{{"type":"user","message":{{"role":"user","content":"take over"}}}}' '{{"type":"assistant","message":{{"role":"assistant","content":[{{"type":"text","text":"ready"}}]}}}}' >> "$file"
+    {dismiss}
     printf '❯ \n  ? for shortcuts\n'
 done
 "#,
             transcripts = shell_quote(transcripts.to_str().unwrap()),
             cwd_json = shell_quote(&json!(cwd).to_string()),
+            dialog = if held {
+                "printf '\\033[2J\\033[H'; ".to_owned() + DIALOG
+            } else {
+                String::new()
+            },
+            dismiss = if held {
+                "IFS= read -r _; printf '\\033[2J\\033[H'"
+            } else {
+                ""
+            },
         ),
     );
     let (request, brief, handoff, mail) = (
@@ -1143,16 +1239,10 @@ done
     std::fs::write(&handoff, "Start here: generation=1\n").unwrap();
     write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
     std::fs::write(&request, json!({
-        "expected": expected, "cause": "dead", "session": mux.session, "brief_file": brief,
+        "expected": expected, "cause": if held { "live" } else { "dead" }, "session": mux.session, "brief_file": brief,
         "successor": {"harness": "claude", "account": home, "cwd": cwd, "permission": "bypass", "handoff": handoff},
     }).to_string()).unwrap();
-    let output = isolation::program(binary())
-        .current_dir(cwd)
-        .env(
-            "AGENT_RUNTIME_HARNESS_BINARIES",
-            format!("claude={}", program.display()),
-        )
-        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6")
+    let output = transfer_command(cwd)
         .args(["controller", "transfer", "--effect-exit", "--record"])
         .arg(record)
         .arg("--request")
@@ -1166,11 +1256,23 @@ done
         .output()
         .unwrap();
     assert!(
-        output.status.success(),
+        output.status.success() || held && output.status.code() == Some(75),
         "{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         isolation::stderr(&output)
     );
+}
+
+fn transfer_command(cwd: &Path) -> Command {
+    let mut command = isolation::program(binary());
+    command
+        .current_dir(cwd)
+        .env(
+            "AGENT_RUNTIME_HARNESS_BINARIES",
+            format!("claude={}", cwd.join("claude").display()),
+        )
+        .env("AGENT_RUNTIME_TMUX_VERIFY_SECS", "6");
+    command
 }
 
 /// `inspect` on a record written at `path`, the reply's result.

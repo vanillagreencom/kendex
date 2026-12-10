@@ -4169,6 +4169,24 @@ mod tests {
                 "Error: Execution failed: Error: GenericFailure, Managed MCP policy could not be applied",
                 true,
             ),
+            (
+                "! Managed plugin policy could not be a\npplied. Managed policy application fai\nled. Queued turns remain paused.",
+                true,
+            ),
+            (
+                "Error: Execution failed: Error: GenericFailure, Managed MCP policy could not be \napplied",
+                true,
+            ),
+            ("! Managed policy is not\n  ready", true),
+            (
+                "! Managed plugin policy failed its settings settlement",
+                false,
+            ),
+            ("! Managed plugin policy could not be\n\napplied", false),
+            (
+                "! Managed plugin policy could not be\n❯ New turn\napplied",
+                false,
+            ),
             ("✗ Execution failed: CAPIError: Connection error.", false),
         ] {
             let dir = tempfile::tempdir().unwrap();

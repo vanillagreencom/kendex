@@ -314,6 +314,30 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
             assert!(out.stdout.is_empty(), "{case}: {}", out.stdout);
         }
     }
+    fs::write(session.join("events.jsonl"), format!("{task}\n")).unwrap();
+    let after_completion = copilot_turn(&world, &env, None);
+    assert!(
+        after_completion
+            .keyed()
+            .contains(&"wake-stop=task-complete"),
+        "{}",
+        after_completion.stderr
+    );
+    fs::remove_file(session.join("events.jsonl")).unwrap();
+    fs::create_dir(session.join("events.jsonl")).unwrap();
+    let unread = copilot_turn(&world, &env, None);
+    let keys = unread.keyed();
+    assert!(keys.contains(&"wake=unarmed"), "{}", unread.stderr);
+    assert!(
+        keys.contains(&"wake-single-pass=no-waiter-argv"),
+        "{}",
+        unread.stderr
+    );
+    assert!(
+        keys.iter().any(|key| key.starts_with("wake-stop-record=")),
+        "{}",
+        unread.stderr
+    );
 }
 
 #[test]
@@ -399,6 +423,30 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
         .unwrap()
         .1 = format!("sh {} ", regex::escape(service.to_str().unwrap()));
     assert_armed(copilot_turn(&world, &service_env, None));
+    let session = account.join("session-state").join(SESSION);
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("workspace.yaml"), "").unwrap();
+    fs::write(
+        session.join("events.jsonl"),
+        format!(
+            "{}\n",
+            json!({"type": "session.task_complete", "timestamp": "1970-01-01T00:00:02Z"})
+        ),
+    )
+    .unwrap();
+    assert_armed(copilot_turn(&world, &service_env, None));
+    let no_wake: Vec<_> = env
+        .iter()
+        .filter(|(key, _)| !key.starts_with("ORCH_WAKE_"))
+        .cloned()
+        .collect();
+    assert_armed(copilot_turn(&world, &no_wake, None));
+    let completed = copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake)));
+    assert!(
+        completed.keyed().contains(&"wake-stop=task-complete"),
+        "{}",
+        completed.stderr
+    );
 
     #[cfg(target_os = "linux")]
     {
@@ -417,6 +465,7 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
     }
 
     let watch = Owned::sleep();
+    fs::write(session.join("events.jsonl"), "").unwrap();
     let cwd = live_claim(&world, &watch);
     install_watch_guide(&cwd);
     let unarmed = copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake)));

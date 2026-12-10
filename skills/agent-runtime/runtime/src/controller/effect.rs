@@ -1200,6 +1200,18 @@ fn names_pane_on(overseer: &Overseer, server: &Server) -> bool {
         && number("server_start") == Some(server.start)
 }
 
+fn follow_predecessor_window(successor: &Runner, overseer: &Overseer) {
+    // Move viewers before tmux can pick a fallback window on retirement.
+    // Focus is best effort and does not decide retirement.
+    if let (Some(pane), Some(previous)) = (
+        successor.tmux(),
+        overseer.extra.get("pane").and_then(Value::as_str),
+    ) && names_pane_on(overseer, &pane.server)
+    {
+        host::follow_window(pane, previous);
+    }
+}
+
 /// The idle shell the publication closes: the session's one pane where it
 /// is an idle shell ([`host::sole_idle_shell`]), read before the
 /// controller's window opens beside it, for a start and a transfer alike.
@@ -1741,15 +1753,6 @@ fn succeed(
     // It has only its reply left to make once the job holds the lease, so
     // the job lets it exit first, within the bound.
     operation.await_caller_gone()?;
-    // Move viewers before the predecessor can exit and leave tmux to pick
-    // another window. Focus is best effort and does not decide retirement.
-    if let (Some(pane), Some(previous)) = (
-        pane.tmux(),
-        overseer.extra.get("pane").and_then(Value::as_str),
-    ) && names_pane_on(&overseer, &pane.server)
-    {
-        host::follow_window(pane, previous);
-    }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
     // publication or a failure after retirement consumes them.
@@ -1771,13 +1774,14 @@ fn succeed(
                 overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
             let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
             let stop = match transfer_foreground(&mut operation, &opened, runner_id, &successor)? {
-                TransferDecision::Ready(_) => {
+                TransferDecision::Ready(ready) => {
                     if !transfer_binding_current(run, &operation, &overseer, &identity)? {
                         return Ok(operation.hold(json!({
                             "retired": false,
                             "note": "predecessor-binding-changed",
                         })));
                     }
+                    follow_predecessor_window(&ready, &overseer);
                     let answer =
                         operation.stop_transfer_predecessor(&overseer, &identity, &owns)?;
                     if operation
@@ -1882,6 +1886,7 @@ fn succeed(
                     }));
                 }
             }
+            follow_predecessor_window(&pane, &overseer);
             by
         }
     };
@@ -4142,6 +4147,7 @@ fn resume_live_transfer(
             .as_ref()
             .is_some_and(|target| target.owns(name))
     };
+    follow_predecessor_window(&pane, overseer);
     let stop = operation.stop_transfer_predecessor(overseer, &predecessor, &owns)?;
     if let Some(cause) = pending_transfer_stop(&operation) {
         return Ok(operation.hold(json!({

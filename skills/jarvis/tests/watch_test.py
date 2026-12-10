@@ -3489,8 +3489,21 @@ with open(sys.argv[1], "ab") as out:
                                     first)
                     self.assertEqual(len(self.user_turns(rows)), int(not drop))
                     self.assertEqual(self.owner_notice_rows(), [])
-                    self.wall_passes(watch, 60)
+                    if drop:
+                        self.intercept_mail(
+                            'if [ "$1" = notice ]; then echo "lane-mail: write-failed=overseer" >&2; exit 1; fi')
+                        try:
+                            self.wall_passes(watch, 60)
+                            self.assertEqual(self.owner_notice_rows(), [])
+                            self.assertNotIn("wall_failure", watch.state)
+                            self.assertIn("wake-pass-failed", watch.state["wake_failure"]["detail"])
+                            self.assertIn("write-failed", watch.state["wake_failure"]["detail"])
+                        finally:
+                            shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+                    else:
+                        self.wall_passes(watch, 60)
                     self.wall_passes(watch, 90)
+                    self.assertNotIn("wake_failure", watch.state)
                 self.assertEqual(log.getvalue().count("EVENT idle-unread overseer"), 1)
                 self.assertEqual(len(self.user_turns(rows)), int(not drop))
                 self.assertEqual(len(self.owner_notice_rows()), int(drop))

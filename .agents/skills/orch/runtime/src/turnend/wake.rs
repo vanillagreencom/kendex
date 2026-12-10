@@ -67,32 +67,6 @@ pub(super) fn check(
     fleet: &Path,
 ) -> Flow {
     let harness = Harness::parse(marks::harness_word(turn.harness));
-    if harness == Some(Harness::Copilot) {
-        match copilot_task_completed(vars, payload) {
-            Reading::Live(true) => {
-                // See the measured Task complete exit in watch-delivery.md.
-                return held(
-                    turn,
-                    payload,
-                    Said::WakeUnarmed,
-                    "lane-mail-check: wake-stop=task-complete\n\
-                     Copilot holds the attached waiter's result after task_complete. \
-                     End the turn without calling task_complete so the waiter can wake it.",
-                );
-            }
-            Reading::Unreadable { cause } => {
-                return report_gap(
-                    turn,
-                    (
-                        "wake-stop-record",
-                        payload.session.clone(),
-                        cause.to_owned(),
-                    ),
-                );
-            }
-            Reading::Live(false) | Reading::Gone => {}
-        }
-    }
     let wake = match wake(lane, vars, fleet, harness) {
         Ok(Some(wake)) => wake,
         Ok(None) => return Ok(()),
@@ -101,6 +75,9 @@ pub(super) fn check(
     if let Wake::Watch { follow, cwd } = &wake
         && harness == Some(Harness::Copilot)
     {
+        if let Some(flow) = check_copilot_completion(turn, vars, payload) {
+            return flow;
+        }
         return check_copilot_watch(turn, payload, follow, cwd);
     }
     let (pattern, start, woken) = match &wake {
@@ -114,18 +91,15 @@ pub(super) fn check(
     let Some(pattern) = pattern else {
         return held(turn, payload, Said::WakeUnarmed, start);
     };
-    let running = if matches!(&wake, Wake::Home(_)) && harness == Some(Harness::Copilot) {
-        copilot_processes(HookWaiters::AttachedOrService).and_then(|lines| {
-            // The home pattern searches the host's readable arguments, including
-            // standalone processes that may exit or hide argv during the scan.
-            let readable = lines
-                .into_iter()
-                .filter(|(_, line)| matches!(line, CommandLine::Arguments(_)));
-            claim::running_in(pattern, readable)
-        })
-    } else {
-        claim::running(pattern)
-    };
+    if matches!(&wake, Wake::Home(_)) && harness == Some(Harness::Copilot) {
+        return match copilot_home_route(pattern) {
+            Ok(Some(true)) => check_copilot_completion(turn, vars, payload).unwrap_or(Ok(())),
+            Ok(Some(false)) => Ok(()),
+            Ok(None) => held(turn, payload, Said::WakeUnarmed, start),
+            Err(cause) => report_gap(turn, ("wake-process", pattern.as_str().to_owned(), cause)),
+        };
+    }
+    let running = claim::running(pattern);
     match running {
         Ok(Some(_)) if !woken => held(turn, payload, Said::WakeUnwatched, start),
         Ok(Some(_)) => Ok(()),
@@ -134,13 +108,54 @@ pub(super) fn check(
     }
 }
 
+/// Whether the matched home wake depends on an attached command. A
+/// matching standing service can wake Copilot even after Autopilot ends.
+fn copilot_home_route(pattern: &Regex) -> Result<Option<bool>, String> {
+    let eligible = copilot_processes(HookWaiters::AttachedOrService)?;
+    let readable = eligible
+        .into_iter()
+        .filter(|(_, line)| matches!(line, CommandLine::Arguments(_)));
+    let attached = copilot_processes(HookWaiters::Attached)?;
+    let attached_ids: std::collections::HashSet<_> =
+        attached.into_iter().map(|(pid, _)| pid).collect();
+    let (attached, standing): (Vec<_>, Vec<_>) =
+        readable.partition(|(pid, _)| attached_ids.contains(pid));
+    if claim::running_in(pattern, standing)?.is_some() {
+        Ok(Some(false))
+    } else {
+        Ok(claim::running_in(pattern, attached)?.map(|_| true))
+    }
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the turn-end hook reads only its own Copilot session to judge this stop"
 )]
-fn copilot_task_completed(vars: &Vars, payload: &Payload) -> Reading<bool> {
+fn check_copilot_completion(turn: &mut Turn, vars: &Vars, payload: &Payload) -> Option<Flow> {
     let home = model::harness_home(Harness::Copilot, vars);
-    session::copilot_task_completed(&home, &payload.session, payload.copilot_stop_time())
+    match session::copilot_task_completed(&home, &payload.session, payload.copilot_stop_time()) {
+        // See the measured Task complete exit in watch-delivery.md.
+        Reading::Live(true) => Some(held(
+            turn,
+            payload,
+            Said::WakeUnarmed,
+            "lane-mail-check: wake-stop=task-complete\n\
+             Copilot holds the attached waiter's result after task_complete. \
+             End the turn without calling task_complete so the waiter can wake it.",
+        )),
+        Reading::Unreadable { cause } => {
+            report(
+                turn,
+                &Said::WakeUnjudged {
+                    gap: "wake-stop-record",
+                    value: payload.session.clone(),
+                },
+                cause,
+            );
+            None
+        }
+        Reading::Live(false) | Reading::Gone => None,
+    }
 }
 
 fn check_copilot_watch(

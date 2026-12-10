@@ -375,7 +375,35 @@ static COPILOT_POLICY_LOADING: LazyLock<Regex> =
 // Copilot pauses queued turns after either failure (recorded in KEN-6421).
 // Its per-request error hook cannot distinguish that from a retryable error.
 static COPILOT_POLICY_FAILED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:(?:[!✗] |(?:✗ )?(?:Error: )?Execution failed: Error: GenericFailure, )Managed (?:plugin|MCP) policy could not be applied\b|Managed plugin policy could not be applied\. Managed policy application failed\.)").unwrap()
+    // Match only continuations of the literal banner, not a flattened pane.
+    // tmux can break a word between any two cells, while Copilot's own
+    // wrapping breaks at spaces and can indent the next physical row.
+    const SPACE: &str = r"(?: +| *\n *)";
+    let wrapped = |text: &str| {
+        text.split(' ')
+            .map(|word| {
+                word.chars()
+                    .map(|c| regex::escape(&c.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(r"\n?")
+            })
+            .collect::<Vec<_>>()
+            .join(SPACE)
+    };
+    let execution = wrapped("Execution failed: Error: GenericFailure,");
+    let failures = [
+        "Managed plugin policy could not be applied",
+        "Managed MCP policy could not be applied",
+        "Managed policy is not ready",
+    ]
+    .map(wrapped)
+    .join("|");
+    let bare_plugin =
+        wrapped("Managed plugin policy could not be applied. Managed policy application failed.");
+    Regex::new(&format!(
+        r"(?m)^ *(?:(?:[!✗]|(?:✗ )?(?:Error: )?{execution}){SPACE}(?:{failures})\b|{bare_plugin})"
+    ))
+    .unwrap()
 });
 const COPILOT_PROMPT_INDICATOR: &str = "Start of Prompt Indicator";
 
@@ -988,9 +1016,7 @@ fn judge_slice(
             process,
             ProcessReading::HarnessUp | ProcessReading::Harness { .. }
         )
-        && slice
-            .lines()
-            .any(|line| COPILOT_POLICY_FAILED.is_match(line))
+        && COPILOT_POLICY_FAILED.is_match(slice)
     {
         return State::ManagedPolicyFailed;
     }

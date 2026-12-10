@@ -1004,6 +1004,15 @@ mod tests {
 
         assert!(!lane.iter().any(|word| word == "--excluded-tools"));
         assert_eq!(controller, lane);
+        for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
+            let mut controller = bare(harness);
+            controller.agent = Some(CONTROLLER_AGENT.to_owned());
+            let words = build(&controller).unwrap().args;
+            assert!(
+                !words.iter().any(|word| word == "--excluded-tools"),
+                "{harness}"
+            );
+        }
     }
 
     #[test]
