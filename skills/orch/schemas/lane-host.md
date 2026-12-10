@@ -196,7 +196,9 @@ Each verb, its arguments, and its answer:
   - A row carries `stop` only while the provider holds the sandbox stopped after the lane's harness ended: `{"at": UTC, "why": WORD}`, or `{"unreadable": TEXT}` where the provider cannot read its own record of the stop.
 - `capture --item ID`.
   - Asked only of a `pane=verb` host.
-  - The harness's visible screen as plain text on stdout, exit `0`.
+  - Return the harness's visible screen as plain text on stdout with exit `0` on both tmux and Herdr. Preserve line breaks and trailing blanks for the screen judge.
+  - A failed capture is an unreadable screen. The `status` verb supplies the process reading.
+  - Fleet also offers `capture --history` as a separate plain-text read with exit `0`. Orch's launch and watch ask for the visible screen.
 - `send --item ID --file PATH` or `send --item ID --key KEY`.
   - Asked only of a `pane=verb` host.
   - `--file`: type the text of `PATH`, a file on the control machine, into the harness and submit it.
