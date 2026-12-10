@@ -138,7 +138,7 @@ from markup import Verbatim, continuations, escape, outbound, plain
 from refusals import LockRefusal, Refusal, keyed, notice, print_refusal
 from secret import check as secret_check
 from secret import checked_file
-from settings import CALLER_ENV, JARVIS_SESSION, RENAMED_SETTINGS, Presence, Settings, load_presence
+from settings import CALLER_ENV, JARVIS_SESSION, RENAMED_SETTINGS, Presence, Settings, load_post_identity, load_presence
 from store import (
     MARK_GIVEN_UP,
     PRESENTATION_CLOSED_BEFORE_POST,
@@ -648,7 +648,8 @@ def closes_ask(events: EventView, env_id: str) -> bool:
 
 class RootRelay:
     def __init__(self, path: Path, settings: Settings, presence: Presence, api: Slack, clock: Callable[[], float],
-                 bot_user: str = "") -> None:
+                 bot_user: str = "", *, bot_id: str = "",
+                 post_identity: Optional[Union[Dict[str, str], Refusal]] = None) -> None:
         self.path = path
         self.settings = settings
         self.presence = presence
@@ -658,7 +659,9 @@ class RootRelay:
         # writes the new file only after the rename.
         self.replaced_session_file = ""
         self.api = api
+        self.post_identity = post_identity or {}
         self.bot_user = bot_user
+        self.bot_id = bot_id
         self.clock = clock
         self._mail: Optional[LaneMail] = None
         self.binding = read_binding(path)
@@ -669,6 +672,7 @@ class RootRelay:
         self.skipped = ScratchKeys()
         self.last_ok: Optional[float] = None
         self.post_failed: Optional[Refusal] = None
+        self.refusal_reply_error: Optional[Refusal] = None
         self.names: Dict[str, str] = {}
         # Socket Mode acknowledges before delivery. History cannot recover
         # an old-thread reply, so its root retains the event until handled.
@@ -705,6 +709,15 @@ class RootRelay:
     @property
     def channel(self) -> str:
         return self.binding.channel
+
+    def post_message(self, **body: object) -> Dict:
+        if isinstance(self.post_identity, Refusal):
+            raise self.post_identity.with_traceback(None)
+        return self.api.post("chat.postMessage", channel=self.channel, **self.post_identity, **body)
+
+    @property
+    def post_scope_missing(self) -> bool:
+        return isinstance(self.post_identity, dict) and bool(self.post_identity) and self.api.post_scope_missing
 
     @property
     def presenter(self) -> str:
@@ -818,6 +831,8 @@ class RootRelay:
                     raise
                 print_refusal(err)
                 self.catch_up_at = self.clock() + err.retry_after
+        self.post_failed = self.post_failed or self.refusal_reply_error
+        self.refusal_reply_error = None
         if self.post_failed is None:
             try:
                 self.post_pending()
@@ -839,6 +854,9 @@ class RootRelay:
         self.last_ok = self.clock()
 
     def post_pending(self) -> None:
+        # Keep queued mail eligible across a restart with repaired settings.
+        if isinstance(self.post_identity, Refusal):
+            raise self.post_identity.with_traceback(None)
         touched = self.refresh_hold()
         now = self.clock()
         if presence_fresh(touched, self.presence, now):
@@ -1074,6 +1092,17 @@ class RootRelay:
             self.journal.append(t="thread", ts=thread.ts, seen=replies[-1]["ts"])
         return True
 
+    def ignore_message(self, ts: str, thread_ts: str, reason: str, reply: str) -> None:
+        if not isinstance(self.post_identity, Refusal) and not self.post_scope_missing:
+            try:
+                self.post_message(thread_ts=thread_ts, text=reply)
+            except Refusal as err:
+                if err.key != "slack-api-failed" or err.error != "missing_scope":
+                    raise
+                # Report Slack's refusal in the poll after inbound delivery.
+                self.refusal_reply_error = err.with_traceback(None)
+        self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason=reason)
+
     def handle(self, message: Dict, bot_user: str, path: str = "catch-up", page: Optional[Page] = None,
                active: bool = True) -> None:
         ts = str(message["ts"])
@@ -1095,14 +1124,12 @@ class RootRelay:
             self.ready()
         user = str(message.get("user", ""))
         if user not in self.binding.owner_ids.values():
-            self.api.post("chat.postMessage", channel=self.channel, thread_ts=thread_ts, text=NOT_OWNER)
-            self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason="not-owner")
+            self.ignore_message(ts, thread_ts, "not-owner", NOT_OWNER)
             return
         text = plain((message.get("text") or "").strip(), self.user_name)
         lines = ([text] if text else []) + self.fetch_files(message)
         if not lines:
-            self.api.post("chat.postMessage", channel=self.channel, thread_ts=thread_ts, text=NO_TEXT)
-            self.journal.append(t="in", channel=self.channel, ts=ts, kind="ignored", reason="no-text")
+            self.ignore_message(ts, thread_ts, "no-text", NO_TEXT)
             return
         text = "\n".join(lines)
         delivery = f"{self.channel}:{ts}"
@@ -1671,8 +1698,7 @@ class RootRelay:
             for index in range(start, len(parts)):
                 fields = {"thread": root} if kind == "presentation" and root else {}
                 self._out(envelope, kind, "inflight", **fields)
-                ts = str(self.api.post("chat.postMessage", channel=self.channel, thread_ts=root,
-                                       metadata=metadata, **{body_arg: parts[index]})["ts"])
+                ts = str(self.post_message(thread_ts=root, metadata=metadata, **{body_arg: parts[index]})["ts"])
                 root = root or ts
                 if len(parts) > 1:
                     self._out(envelope, kind, "progress", thread=root, next=index + 1, hash=digest)
@@ -1696,7 +1722,11 @@ class RootRelay:
 
     def recover_presentation(self, message: Dict, bot_user: str) -> None:
         """Rebind an accepted post after a stop before its Slack stamp was saved."""
-        if message.get("user") != bot_user:
+        # Customized bot messages can omit user. Match the posting token's
+        # bot_id from https://docs.slack.dev/reference/methods/auth.test/#response.
+        same_bot = ((bot_user and message.get("user") == bot_user)
+                    or (self.bot_id and message.get("bot_id") == self.bot_id))
+        if not same_bot:
             return
         metadata = message.get("metadata") or {}
         if metadata.get("event_type") != "kendex_owner_presentation":
@@ -2152,6 +2182,7 @@ class RootRelay:
                 "connection_error": connection_error,
                 "held_by": JARVIS_SESSION if self.state.held else "",
                 "app_in_channel": self.app_in_channel,
+                "post_scope_missing": self.post_scope_missing,
             },
         )
 
@@ -2191,7 +2222,9 @@ class Relay:
         # into their own mailbox and both post there.
         for path in roots:
             self.claim_channel(path, read_binding(path).channel)
-        self.bot_user = str(api.get("auth.test")["user_id"])
+        auth = api.get("auth.test")
+        self.bot_user = str(auth["user_id"])
+        self.bot_id = str(auth.get("bot_id") or "")
         # The channels the bot user is in, or the refusal of the last read;
         # None before the first.
         self.joined: Optional[Union[Set[str], Refusal]] = None
@@ -2235,7 +2268,13 @@ class Relay:
         root = None
         try:
             previous = self.by_channel.get(self.channels[path])
-            root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock, self.bot_user)
+            post_identity: Union[Dict[str, str], Refusal]
+            try:
+                post_identity = load_post_identity(path)
+            except Refusal as err:
+                post_identity = err.with_traceback(None)
+            root = RootRelay(path, self.settings, load_presence(path), self.api, self.clock, self.bot_user,
+                             bot_id=self.bot_id, post_identity=post_identity)
             if previous is not None:
                 root.pending_live = previous.pending_live
             self.claim_channel(path, root.channel)

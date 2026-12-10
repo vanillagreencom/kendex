@@ -299,6 +299,7 @@ One thread read was refused.
 | `connection_error` | The keyed refusal of the last refused connect or drop while `reconnecting` |
 | `held_by` | `jarvis` while a hold stands, empty otherwise |
 | `app_in_channel` | Whether the relay's own bot user, the one `auth.test` names for `SLACK_BOT_TOKEN`, is a member of the bound channel; `null` before the first read or when the read was refused |
+| `post_scope_missing` | Whether the root has a configured post name or icon and the startup `auth.test` response's `x-oauth-scopes` header lacks `chat:write.customize`. An absent header leaves the flag false. |
 
 - A re-execution onto updated code keeps `pid`.
 - `code` is 12 hex characters of one sha256 over `scripts/slack`, sorted `scripts/lib/*.py`, and the mailbox store, projection definitions and common-root resolver from the mailbox package installed beside Slack.
@@ -308,14 +309,19 @@ One thread read was refused.
 - The reader uses `inbound` to choose its output, including for `--once` records.
 - `connection_error` is empty once a connection opens.
 - `app_in_channel` is read from Slack's `users.conversations` list of the bot user's private channels when the relay starts and then once a minute. A refused read leaves it `null` and records each poll until the next read as failed with that refusal, after the poll's posts.
+- A refused post identity leaves queued mail eligible after a restart with repaired settings. The relay continues delivering owner messages and records the keyed refusal in `last_error`.
 
 `listen --status` prints per root:
 
-- `state`:
-  - `ok` inside two poll intervals plus five seconds of a successful poll.
-  - `failing` inside two poll intervals plus five seconds of a refused poll, of a poll whose `app_in_channel` is `false`, or of a poll with a `connection_error` after 120 seconds `reconnecting`.
-  - `stale` past two poll intervals plus five seconds of the last poll.
-  - `never` with no record.
+- `state` and `fix=`, in priority order
+  1. `failing` for a missing or unreadable binding. Restore it with `slack setup --take CHANNEL --root DIR`.
+  2. `never` with no status record. Start the relay.
+  3. `stale` past two poll intervals plus five seconds of the last poll. Restart the relay and read its log.
+  4. `failing` when `app_in_channel` is false. Invite the relay's Slack app to the channel. The line includes `cause=app-not-in-channel` before `fix=` and appends `last_error` to the fix if the poll was refused.
+  5. `failing` after a refused poll. The fix gives `last_error` or points to the relay log.
+  6. `failing` with a `connection_error` after 120 seconds reconnecting. The fix gives that error.
+  7. `failing` when `post_scope_missing` is true. Reinstall the Slack app with the requested scope and restart the relay.
+  8. `ok` after a successful poll.
 - `channel`.
 - `code`, `-` for a record without one.
 - `last_poll_age`.
@@ -327,10 +333,9 @@ One thread read was refused.
     - For a record an older relay wrote without the connection fields, `unknown` since its `last_poll`, its state read from freshness and `last_poll_ok` alone.
 - `last_delivered_ts`, `open_asks`, `oldest_unknown`, `refused`, `calls_last_minute`.
 - `held-by=jarvis` while a hold stands.
-- `cause=app-not-in-channel` before `fix=` when a fresh record's `app_in_channel` is `false`, whether or not its poll was refused.
-- `fix=` when the state is not `ok`: inviting the relay's app for `cause=app-not-in-channel`, followed by a refused poll's `last_error`; else `last_error` for a refused poll, else `connection_error` for `failing`, a restart for `stale`, the start command for `never`.
+- `missing_scope=chat:write.customize` while the status record's `post_scope_missing` is true, even when a higher-priority condition supplies the fix.
 
-A `never` line carries `fix=` alone, with no other field.
+A `never` line carries the root, state and fix.
 
 ## The Jarvis session hold
 

@@ -69,4 +69,6 @@ SLACK_LINEAR_DIR="$linear"
 export SLACK_LINEAR_DIR
 # Internal transport, consumed and removed by settings.py, not a setting.
 export _KENDEX_SLACK_CALLER_ENV="$_slack_caller_env"
+# Direct posts default to the checkout whose process settings were loaded.
+export _KENDEX_SLACK_LAUNCH_ROOT="$project"
 exec python3 -B "$here/lib/main.py" "$@"

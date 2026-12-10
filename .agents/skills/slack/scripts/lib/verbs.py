@@ -12,13 +12,13 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from api import Slack, markdown_checked
+from api import POST_CUSTOMIZE_SCOPE, Slack, markdown_checked
 from markup import outbound, plain
 from refusals import Refusal, keyed, notice
 from relay import LAUNCHER, RECONNECT_BOUND_SECONDS, author_of, jarvis_session_held, mention, resolve_owner_ids
 from secret import check as secret_check
 from secret import checked_file
-from settings import CALLER_ENV, Settings, load, load_presence, user_handle
+from settings import CALLER_ENV, Settings, load, load_post_identity, load_presence, user_handle
 from store import Binding, RelayLock, compact, format_at, journal_exists, parse_at, read_binding, read_status, write_binding
 
 UNIT = "slack-listen.service"
@@ -287,7 +287,8 @@ def post(
         api.post("chat.update", channel=channel, ts=update, **{body_arg: body})
         notice("updated", f"{update} channel={channel}")
         return 0
-    answer = api.post("chat.postMessage", channel=channel, **{body_arg: body}, thread_ts=thread)
+    post_identity = load_post_identity(root)
+    answer = api.post("chat.postMessage", channel=channel, **{body_arg: body}, thread_ts=thread, **post_identity)
     notice("posted", f"{answer['ts']} channel={channel}")
     return 0
 
@@ -443,6 +444,7 @@ def status(roots: List[Path], now: float) -> int:
         link_error = record.get("connection_error", "")
         if connection == "reconnecting" and now - parse_at(connection_since) <= RECONNECT_BOUND_SECONDS:
             link_error = ""
+        missing_scope = f" missing_scope={POST_CUSTOMIZE_SCOPE}" if record.get("post_scope_missing") else ""
         if not fresh:
             state, fix = "stale", " fix=restart the relay and read its last lines"
         elif record.get("app_in_channel") is False:
@@ -457,6 +459,8 @@ def status(roots: List[Path], now: float) -> int:
             state, fix = "failing", f" fix={record.get('last_error') or 'read the relay log'}"
         elif link_error:
             state, fix = "failing", f" fix={link_error}"
+        elif missing_scope:
+            state, fix = "failing", " fix=reinstall the Slack app with the requested scope and restart the relay"
         else:
             state, fix = "ok", ""
         # A stale record's relay is gone, whatever connection it recorded.
@@ -476,7 +480,7 @@ def status(roots: List[Path], now: float) -> int:
                 f" last_delivered_ts={record.get('last_delivered_ts') or '-'}"
                 f" open_asks={len(record.get('open_asks') or [])} oldest_unknown={unknown[0] if unknown else '-'}"
                 f" refused={len(record.get('refused') or [])} calls_last_minute={record.get('calls_last_minute', 0)}"
-                f"{held}{fix}",
+                f"{held}{missing_scope}{fix}",
             )
         )
     return 0

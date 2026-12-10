@@ -1,4 +1,4 @@
-"""Process settings and each root's Jarvis session presence settings.
+"""Process settings and each root's presence and post identity settings.
 
 Both use kendex's one settings reader. A root load starts from the caller's
 original environment, not the launch checkout's loaded exports.
@@ -14,7 +14,8 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
+from urllib.parse import urlsplit
 
 from refusals import Refusal, keyed
 
@@ -34,6 +35,7 @@ PRESENCE_ALIASES = {
 # through this internal transport and removes it from root settings reads.
 RENAMED_SETTINGS = set(json.loads(os.environ.pop("_KENDEX_SLACK_RENAMED_SETTINGS", "[]")))
 EMAIL = re.compile(r"^[^\s@,]+@[^\s@,]+$")
+POST_ICON_EMOJI = re.compile(r":[a-zA-Z0-9_+-]+:")
 # Direct library callers have no launcher snapshot. Do not pass the internal
 # transport on to lane-mail or the root settings subprocess.
 CALLER_ENV = (
@@ -144,15 +146,13 @@ def user_handle() -> str:
     return local
 
 
-def load_presence(root: Path) -> Presence:
-    """Read only the presence pair from this root, with caller precedence."""
+def _root_values(root: Path, *names: str) -> Dict[str, str]:
     orch = os.environ.get("SLACK_ORCH_DIR", "")
     if not orch:
         raise Refusal("orch-missing", str(root))
     try:
         proc = subprocess.run(
-            ["bash", "-c", ROOT_ENV, "slack-root-settings", orch, str(root), sys.executable,
-             *PRESENCE_ALIASES, *PRESENCE_ALIASES.values()],
+            ["bash", "-c", ROOT_ENV, "slack-root-settings", orch, str(root), sys.executable, *names],
             cwd=str(root), env=CALLER_ENV, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, check=False,
         )
@@ -161,9 +161,14 @@ def load_presence(root: Path) -> Presence:
     if proc.returncode != 0:
         raise Refusal("setting-invalid", f"root={root} settings-reader={proc.stderr.strip()}")
     try:
-        values = json.loads(proc.stdout)
+        return json.loads(proc.stdout)
     except ValueError as err:
         raise Refusal("setting-invalid", f"root={root} settings-reader=invalid-output") from err
+
+
+def load_presence(root: Path) -> Presence:
+    """Read only the presence pair from this root, with caller precedence."""
+    values = _root_values(root, *PRESENCE_ALIASES, *PRESENCE_ALIASES.values())
     for name, old in PRESENCE_ALIASES.items():
         if name not in values and old in values:
             values[name] = values[old]
@@ -178,6 +183,37 @@ def load_presence(root: Path) -> Presence:
         jarvis_session_max_age=_positive_int("SLACK_JARVIS_SESSION_MAX_AGE", DEFAULT_JARVIS_SESSION_MAX_AGE, values, root),
         private_file=values["private_file"],
     )
+
+
+def load_post_identity(root: Path) -> Dict[str, str]:
+    # Jarvis carries only settings and refusals for presence reads.
+    from secret import check as secret_check
+
+    values = _root_values(root, "SLACK_POST_NAME", "SLACK_POST_ICON")
+    fields = {}
+    name = values.get("SLACK_POST_NAME", "").strip()
+    if name:
+        secret_check(name.encode(), "SLACK_POST_NAME")
+        fields["username"] = name
+    icon = values.get("SLACK_POST_ICON", "").strip()
+    if not icon:
+        return fields
+    if POST_ICON_EMOJI.fullmatch(icon):
+        fields["icon_emoji"] = icon
+        return fields
+    try:
+        url = urlsplit(icon)
+        # urlsplit accepts a nonnumeric port until it is read.
+        port = url.port
+        # RFC 9110 § 4.2.4 forbids userinfo in HTTPS URLs sent to another party.
+        if (url.scheme == "https" and url.hostname and port != 0 and url.username is None
+                and not re.search(r"[\s\x00-\x1f\x7f\\]", icon)):
+            secret_check(icon.encode(), "SLACK_POST_ICON")
+            fields["icon_url"] = icon
+            return fields
+    except ValueError:
+        pass
+    raise Refusal("setting-invalid", f"SLACK_POST_ICON root={root} fix=use an emoji shortcode or an HTTPS image URL")
 
 
 def load(need_token: bool = True, need_owners: bool = True, need_app_token: bool = False) -> Settings:

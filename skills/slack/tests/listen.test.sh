@@ -1762,4 +1762,182 @@ assert_eq "$RC=$(jq -r "select(.t == \"out\" and .id == \"$ASK10\" and .state !=
   "control: a refused connection read as a lost response, the unsent ask is journaled unknown"
 sk_bin_reset
 
+# --- root post identity -------------------------------------------------------
+post_identity_rows() {
+  local named plain named_channel plain_channel ask owner outsider empty bad_icon before first second lost lost_ts reply
+  named="$(sk_new_root identity-named)" || return 1
+  plain="$(sk_new_root identity-plain)" || return 1
+  sk_bind "$named"
+  [ "$RC" = 0 ] || return 1
+  sk_bind "$plain"
+  [ "$RC" = 0 ] || return 1
+  named_channel="$(sk_channel "$named")" || return 1
+  plain_channel="$(sk_channel "$plain")" || return 1
+  printf '[env]\nSLACK_POST_NAME = "Named overseer"\nSLACK_POST_ICON = ":robot_face:"\n' \
+    >"$named/kendex.settings.toml" || return 1
+  sk_ctl /_test/oauth-scopes '{"scopes":"chat:write, chat:write.customize"}' >/dev/null || return 1
+  SK_RUN_FROM="$named" sk_run -- listen --root "$named" --root "$plain" --once
+  [ "$RC" = 0 ] || return 1
+
+  ask="$(sk_lm "$named" ask --item overseer --to owner --options yes,no --recommend yes \
+    --effect none --file "$(sk_text identity-ask 'Identity question?')")" || return 1
+  sk_lm "$named" notice --item overseer --to owner \
+    --file "$(sk_text identity-notice 'Identity notice')" >/dev/null || return 1
+  sk_lm "$plain" notice --item overseer --to owner \
+    --file "$(sk_text identity-plain 'Default identity notice')" >/dev/null || return 1
+  outsider="$(sk_inject "$named_channel" U404 'Not authorized')" || return 1
+  empty="$(sk_inject "$named_channel" U001 '')" || return 1
+  SK_RUN_FROM="$named" sk_run -- listen --root "$named" --root "$plain" --once
+  [ "$RC" = 0 ] || return 1
+  sk_lm "$named" resolve --item overseer --id "${ask#id=}" \
+    --text "$(sk_text identity-answer 'Identity answer')" >/dev/null || return 1
+  sk_poll "$named"
+  [ "$RC" = 0 ] || return 1
+  mkdir -- "$named/subdirectory" || return 1
+  SK_RUN_FROM="$named/subdirectory" sk_run -- post --channel "$named_channel" --text 'Identity from slack post'
+  [ "$RC" = 0 ] || return 1
+
+  assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg outsider "$outsider" --arg empty "$empty" '
+    [.messages[$channel][] | select(.bot_id == "B01")] as $posts
+    | [($posts | length), ([$posts[] | select(.username == "Named overseer"
+      and .icon_emoji == ":robot_face:" and (has("icon_url") | not))] | length),
+      (["Identity question?", "Identity notice", "Identity answer", "Identity from slack post"]
+        | all(. as $text | any($posts[]; .text | contains($text)))),
+      ([$outsider, $empty] | all(. as $ts | any($posts[]; .thread_ts == $ts)))]')" \
+    '[6,6,true,true]' "asks, notices, answers, direct posts and both refusal replies carry the root identity"
+  assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$plain_channel" '
+    [.messages[$channel][] | select(.user == "UBOT") | [has("username"), has("icon_emoji"), has("icon_url")]]')" \
+    '[[false,false,false]]' "an unset root sends no identity fields while sharing the launch root's client"
+  sk_run -- listen --status --root "$named"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+    "0|slack: slack-relay=$named|ok|" "status names the healthy root with the granted scope"
+
+  printf '[env]\nSLACK_POST_ICON = "https://example.test/overseer.png"\n' \
+    >"$plain/kendex.settings.toml" || return 1
+  SK_RUN_FROM="$named" sk_run -- post --root "$plain" --text 'Identity with an image'
+  [ "$RC" = 0 ] || return 1
+  assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$plain_channel" '
+    .messages[$channel] | last | [.icon_url, has("username"), has("icon_emoji")]')" \
+    '["https://example.test/overseer.png",false,false]' "an icon-only root sends an HTTPS image URL"
+  before="$(calls_of chat.postMessage)" || return 1
+  for bad_icon in 'robot_face' 'http://example.test/icon.png' 'https:///icon.png' 'https://example.test:wrong/icon' \
+                  'https://image-user:image-password@example.test/icon.png' 'https://@example.test/icon.png'; do
+    sk_run "SLACK_POST_ICON=$bad_icon" -- post --root "$plain" --text 'Invalid identity'
+    assert_eq "$RC" 2 "invalid icon $bad_icon is refused"
+    assert_has "$ERR1" "setting-invalid=SLACK_POST_ICON" "the refusal identifies the invalid icon setting"
+    assert_lacks "$ERR" "$bad_icon" "a refusal omits the supplied icon value"
+  done
+  assert_eq "$(calls_of chat.postMessage)" "$before" "invalid icons never reach chat.postMessage"
+
+  printf '[env]\n' >"$plain/kendex.settings.toml" || return 1
+  sk_ctl /_test/oauth-scopes '{"scopes":"chat:write"}' >/dev/null || return 1
+  owner="$(sk_inject "$named_channel" U001 'Still deliver owner messages')" || return 1
+  sk_run -- listen --root "$named" --root "$plain" --once
+  [ "$RC" = 0 ] || return 1
+  assert_has "$(directives "$named")" "$named_channel:$owner" "missing customization permission does not block owner delivery"
+  sk_run -- listen --status --root "$named" --root "$plain"
+  first="$(printf '%s\n' "$OUT" | sed -n '1p')"
+  second="$(printf '%s\n' "$OUT" | sed -n '2p')"
+  assert_eq "$RC|${first%% state=*}|$(field "$first" state)|$(field "$first" missing_scope)" \
+    "0|slack: slack-relay=$named|failing|chat:write.customize" "status names the configured root's missing grant"
+  assert_eq "${second%% state=*}|$(field "$second" state)|$(field "$second" missing_scope)" \
+    "slack: slack-relay=$plain|ok|" "status names the unconfigured root on the same token as healthy"
+  sk_ctl /_test/oauth-scopes '{"scopes":null}' >/dev/null || return 1
+  sk_poll "$named"
+  [ "$RC" = 0 ] || return 1
+  sk_run -- listen --status --root "$named"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+    "0|slack: slack-relay=$named|ok|" "status names the healthy root when scope information is unavailable"
+
+  lost="$(sk_lm "$named" ask --item overseer --to owner --options yes,no --reserved \
+    --file "$(sk_text identity-lost 'Recover this customized ask?')")" || return 1
+  lost="${lost#id=}"
+  sk_ctl /_test/fault '{"method":"chat.postMessage","cut":"length"}' >/dev/null || return 1
+  sk_poll "$named"
+  assert_eq "$RC|$(jq -c .unknown "$named/tmp/slack/status.json")" \
+    "0|[\"$lost\"]" "a lost response leaves the customized ask unknown"
+  first="$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg id "$lost" '
+    .messages[$channel][] | select(.metadata.event_payload.id == $id)')" || return 1
+  lost_ts="$(jq -er .ts <<< "$first")" || return 1
+  assert_eq "$(jq -c '[.bot_id, has("user"), .username]' <<< "$first")" \
+    '["B01",false,"Named overseer"]' "Slack accepted the customized ask with a bot id and no user"
+  reply="$(sk_inject "$named_channel" U001 'Continue the original ask' "$lost_ts")" || return 1
+  sk_poll "$named"
+  assert_eq "$RC|$(jq -cs --arg id "$named_channel:$reply" '
+    [.[] | select(.delivery_id == $id) | [.kind, .re]]' "$(sk_box "$named")/to-lane.jsonl")" \
+    "0|[[\"answer\",\"$lost\"]]" "the owner's reply answers the original customized ask after readback"
+  assert_eq "$(sk_ctl /_test/state | jq -c --arg channel "$named_channel" --arg id "$lost" '
+    [.messages[$channel][] | select(.metadata.event_payload.id == $id) | .ts]')" \
+    "[\"$lost_ts\"]" "the recovered ask was posted once"
+
+  printf '[env]\nSLACK_POST_ICON = "http://example.test/invalid.png"\n' \
+    >"$plain/kendex.settings.toml" || return 1
+  sk_lm "$plain" notice --item overseer --to owner \
+    --file "$(sk_text identity-held 'Notice awaiting a repaired icon')" >/dev/null || return 1
+  before="$(calls_of chat.postMessage)" || return 1
+  sk_relay_start "$plain" SLACK_INBOUND=queue
+  sk_run -- listen --status --root "$plain"
+  first="${OUT#* fix=}"
+  assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|${first%% *}" \
+    "0|slack: slack-relay=$plain|failing|setting-invalid=SLACK_POST_ICON" "status names the root and its refused icon"
+  assert_has "$(cat "$SK_TMP/relay.err")" "setting-invalid=SLACK_POST_ICON" "the running listener diagnoses the invalid icon"
+  owner="$(sk_inject "$plain_channel" U001 'Deliver despite the invalid icon')" || return 1
+  sk_ctl /_test/state | jq --arg channel "$plain_channel" --arg ts "$owner" \
+    '.messages[$channel][] | select(.ts == $ts) | . + {channel: $channel}' >"$SK_TMP/event.json" || return 1
+  sk_run SLACK_INBOUND=queue -- deliver --root "$plain" <"$SK_TMP/event.json"
+  assert_eq "$RC|$(field "$OUT" path)|$(landed "$plain" "$plain_channel:$owner" 1)" \
+    '0|queue|Deliver despite the invalid icon' "the queue listener delivers while its icon is refused"
+  sk_relay_stop
+  assert_eq "$(calls_of chat.postMessage)" "$before" "the invalid icon blocks the pending notice before posting"
+  printf '[env]\nSLACK_POST_ICON = ":robot_face:"\n' >"$plain/kendex.settings.toml" || return 1
+  sk_poll "$plain" SLACK_INBOUND=queue
+  assert_eq "$RC|$(sk_ctl /_test/state | jq -c --arg channel "$plain_channel" '
+    [.messages[$channel][] | select(.text == "Notice awaiting a repaired icon") | .icon_emoji]')" \
+    '0|[":robot_face:"]' "restarting with a repaired icon posts the queued notice once"
+}
+post_identity_rows || bad "root post identity fixture completed" "$ERR"
+
+# --- refusal replies without the post scope -----------------------------------
+refusal_reply_scope_rows() {
+  local mode scopes attempts poll_rc scope last_error root channel outsider empty owner before
+  while read -r mode scopes attempts poll_rc scope; do
+    root="$(sk_new_root "refusal-scope-$mode")" || return 1
+    sk_bind "$root"
+    [ "$RC" = 0 ] || return 1
+    channel="$(sk_channel "$root")" || return 1
+    printf '[env]\nSLACK_POST_NAME = "Named overseer"\n' >"$root/kendex.settings.toml" || return 1
+    sk_ctl /_test/oauth-scopes "{\"scopes\":$scopes}" >/dev/null || return 1
+    sk_poll "$root"
+    [ "$RC" = 0 ] || return 1
+    last_error=''
+    if [ "$mode" = absent-header ]; then
+      sk_ctl /_test/fault '{"method":"chat.postMessage","error":"missing_scope","times":2}' >/dev/null || return 1
+      last_error='slack-api-failed=chat.postMessage error=missing_scope'
+    fi
+    outsider="$(sk_inject "$channel" U404 'Do not deliver this outsider message')" || return 1
+    empty="$(sk_inject "$channel" U001 '')" || return 1
+    owner="$(sk_inject "$channel" U001 'Deliver after both refusals')" || return 1
+    before="$(calls_of chat.postMessage)" || return 1
+    sk_poll "$root"
+    assert_eq "$RC|$(jq -r .last_error "$root/tmp/slack/status.json")" "$poll_rc|$last_error" \
+      "$mode: the poll retains the cause when Slack refuses a reply"
+    assert_eq "$(jq -cs --arg outsider "$outsider" --arg empty "$empty" '
+      [.[] | select(.t == "in" and (.ts == $outsider or .ts == $empty)) | [.kind, .reason]]
+    ' "$(sk_journal "$root")")" '[["ignored","not-owner"],["ignored","no-text"]]' \
+      "$mode: catch-up journals both ignored reasons"
+    assert_eq "$(directives "$root")|$(jq -r .seen_ts "$root/tmp/slack/status.json")" \
+      "$channel:$owner Deliver after both refusals|$owner" "$mode: catch-up delivers the later owner message and advances"
+    assert_eq "$(calls_of chat.postMessage)|$(sk_ctl /_test/state | jq -c --arg channel "$channel" '
+      [.messages[$channel][] | select(.bot_id)]')" "$((before + attempts))|[]" \
+      "$mode: a refused reply never lands under the default identity"
+    sk_run -- listen --status --root "$root"
+    assert_eq "$RC|${OUT%% state=*}|$(field "$OUT" state)|$(field "$OUT" missing_scope)" \
+      "0|slack: slack-relay=$root|failing|$scope" "$mode: status names the root and the confirmed missing grant"
+  done <<'ROWS'
+known-grant-missing "chat:write" 0 0 chat:write.customize
+absent-header null 2 1
+ROWS
+}
+refusal_reply_scope_rows || bad "refusal reply scope fixture completed" "$ERR"
+
 sk_summary

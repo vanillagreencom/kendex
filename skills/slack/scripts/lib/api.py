@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
-from typing import BinaryIO, Callable, Deque, Dict, List, Optional, Tuple
+from typing import BinaryIO, Callable, Deque, Dict, FrozenSet, List, Optional, Tuple
 
 from refusals import Refusal
 
@@ -51,6 +51,7 @@ TIMEOUT_SECONDS = 30
 COPY_BYTES = 64 * 1024
 # The cap chat.postMessage and chat.update put on `markdown_text`.
 MARKDOWN_LIMIT = 12000
+POST_CUSTOMIZE_SCOPE = "chat:write.customize"
 
 
 def markdown_checked(text: str, what: str) -> None:
@@ -86,11 +87,16 @@ class Slack:
         self.progress = progress
         self.calls: Deque[float] = deque()
         self.retry_at: Dict[str, float] = {}
+        self.oauth_scopes: Optional[FrozenSet[str]] = None
 
     def method_ready(self, method: str) -> bool:
         # Roots share the bot client, so Slack's method cooldown crosses channels.
         # https://docs.slack.dev/apis/web-api/rate-limits/#responding-to-rate-limiting-conditions
         return self.clock() >= self.retry_at.get(method, 0.0)
+
+    @property
+    def post_scope_missing(self) -> bool:
+        return self.oauth_scopes is not None and POST_CUSTOMIZE_SCOPE not in self.oauth_scopes
 
     def calls_last_minute(self) -> int:
         now = self.clock()
@@ -117,9 +123,20 @@ class Slack:
             self.progress("api:" + label, True)
 
     def _request(self, req: urllib.request.Request, method: str, retries: int) -> Dict:
+        scopes = None
+
+        def read_response(resp):
+            nonlocal scopes
+            body = resp.read()
+            # The existing startup auth.test carries the token's grants.
+            # https://docs.slack.dev/authentication/installing-with-oauth/#appending-scopes
+            if method == "auth.test":
+                scopes = resp.headers.get("x-oauth-scopes")
+            return body
+
         for attempt in range(retries + 1):
             try:
-                body = self._open(req, method)
+                body = self._open(req, method, read_response)
                 break
             except urllib.error.HTTPError as err:
                 header = err.headers.get("Retry-After", "1")
@@ -143,6 +160,8 @@ class Slack:
                 held = f" with {self.scope}" if self.scope else ""
                 raise Refusal("slack-auth-failed", f"{error} fix=set a live {self.token_name}{held} and restart the relay")
             raise Refusal("slack-api-failed", f"{method} error={error}", error=error)
+        if scopes is not None:
+            self.oauth_scopes = frozenset(scope.strip() for scope in scopes.split(","))
         return answer
 
     def get(self, method: str, retries: int = RETRIES, **params: object) -> Dict:

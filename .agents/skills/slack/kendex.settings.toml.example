@@ -3,7 +3,7 @@
 # SLACK — the relay between an overseer's mailbox and a private Slack channel.
 # Nothing below is marked `# required`, so installing this skill writes
 # nothing into <project>/kendex.settings.toml. The defaults are what the
-# owner runs. Full key reference: slack README.md § Setup.
+# owner runs.
 
 # The email addresses of the people whose messages steer, comma-separated.
 # Anyone else in a channel can read but not steer. After a change, run
@@ -12,6 +12,26 @@
 # but never invites an added one. Empty uses KENDEX_USER_EMAIL; with that
 # unset too, setup and the relay refuse and name the key.
 SLACK_OWNERS = ""
+
+# The name for chat.postMessage channel and thread posts from this checkout.
+# Empty uses the Slack app's name.
+# Restart the relay after editing either identity setting. A refused identity
+# holds queued mail while the relay continues delivering owner messages.
+# Both settings need the chat:write.customize bot scope. Add it to an existing
+# app and reinstall the app in the workspace to grant it. Run
+# `slack listen --status --root ROOT` to see if the root's token lacks the scope.
+# The relay uses the app identity for file shares and ephemeral slash-command
+# replies through response_url. Edits through chat.update keep the existing
+# post's name and icon.
+# https://docs.slack.dev/reference/methods/chat.postMessage/
+# https://docs.slack.dev/reference/methods/files.completeUploadExternal/
+# https://docs.slack.dev/reference/methods/chat.update/
+SLACK_POST_NAME = ""
+
+# The icon for chat.postMessage channel and thread posts from this checkout.
+# Empty uses the Slack app's icon. Use an emoji shortcode such as
+# ":robot_face:" or an HTTPS image URL without user info.
+SLACK_POST_ICON = ""
 
 # Owner-message source: socket opens this machine's Slack app connection;
 # queue receives events from a hosted receiver through `slack deliver`.
