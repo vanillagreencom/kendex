@@ -1009,30 +1009,19 @@ pub fn file_rung(
     local: bool,
     keys: &Keys,
 ) -> Result<FileRung> {
-    let mut values: BTreeMap<String, String> = BTreeMap::new();
-    for name in SETTINGS_FILES {
-        let path = root.join(name);
-        if let Some(text) = read(&path)? {
-            for (key, value) in settings_text(&path, &text)? {
-                values.insert(key, value);
-            }
-        }
-    }
+    let values = settings_values(root, read)?;
     let Some((named, home)) = private else {
         return Ok(FileRung {
             values,
             private: None,
         });
     };
-    let named = named
-        .or_else(|| values.get(ENV_FILE_KEY).map(String::as_str))
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned);
-    let named = private_env_name(named.as_deref())?;
-    if local {
-        private_env_inside(root, &named)?;
-    }
-    let path = root.join(named);
+    let name = private_env_name(&values, named)?;
+    let path = if local {
+        name.at(root)?
+    } else {
+        root.join(name.relative())
+    };
     let home = home
         .or_else(|| values.get(HOME_KEY).map(String::as_str))
         .map(str::to_owned);
@@ -1049,11 +1038,50 @@ pub fn file_rung(
     })
 }
 
+fn settings_values(root: &Path, read: FileRead) -> Result<BTreeMap<String, String>> {
+    let mut values = BTreeMap::new();
+    for name in SETTINGS_FILES {
+        let path = root.join(name);
+        if let Some(text) = read(&path)? {
+            values.extend(settings_text(&path, &text)?);
+        }
+    }
+    Ok(values)
+}
+
+/// A project-relative private env filename selected by the settings ladder.
+pub struct PrivateEnvName(PathBuf);
+
+impl PrivateEnvName {
+    pub fn relative(&self) -> &Path {
+        &self.0
+    }
+
+    /// Locate this name in a local checkout after checking its directory.
+    pub fn at(&self, root: &Path) -> Result<PathBuf> {
+        private_env_inside(root, &self.0)?;
+        Ok(root.join(&self.0))
+    }
+}
+
+/// Select a local checkout's private env name without opening that file.
+/// Call [`PrivateEnvName::at`] before using the name in any checkout.
+pub fn local_private_env_name(root: &Path, named: Option<&str>) -> Result<PrivateEnvName> {
+    let values = settings_values(root, &read_text)?;
+    private_env_name(&values, named)
+}
+
 /// The private env file's project-relative name: the default, or the
 /// configured one held to the spelling the shell loader admits.
-fn private_env_name(named: Option<&str>) -> Result<PathBuf> {
+fn private_env_name(
+    values: &BTreeMap<String, String>,
+    named: Option<&str>,
+) -> Result<PrivateEnvName> {
+    let named = named
+        .or_else(|| values.get(ENV_FILE_KEY).map(String::as_str))
+        .filter(|v| !v.is_empty());
     let Some(named) = named else {
-        return Ok(PathBuf::from(DEFAULT_ENV_FILE));
+        return Ok(PrivateEnvName(PathBuf::from(DEFAULT_ENV_FILE)));
     };
     let outside = named.starts_with('/')
         || named.contains(':')
@@ -1065,7 +1093,7 @@ fn private_env_name(named: Option<&str>) -> Result<PathBuf> {
     if outside {
         return Err(refused("private-env-path", &[("path", named)]));
     }
-    Ok(PathBuf::from(named))
+    Ok(PrivateEnvName(PathBuf::from(named)))
 }
 
 /// Whether the directory the private env file `named` sits in stays inside
@@ -1497,6 +1525,16 @@ mod tests {
         );
         let values = load(dir.path(), &[], true).unwrap();
         assert_eq!(values.get(TMUX_SESSION_KEY), Some("fleet"));
+        // A path-only caller can locate a file that the text reader refuses.
+        write(dir.path(), "config/private.env", "\u{feff}fixture");
+        let name = local_private_env_name(dir.path(), None).unwrap();
+        assert_eq!(name.relative(), Path::new("config/private.env"));
+        let path = name.at(dir.path()).unwrap();
+        assert_eq!(path, dir.path().join("config/private.env"));
+        assert_eq!(
+            field(&read_text(&path).unwrap_err(), "reason"),
+            "byte-order-mark"
+        );
         for bad in ["/etc/env", "../x", "a/../b", "c:d", "a\\b"] {
             let err = load(dir.path(), &[(ENV_FILE_KEY, bad)], true).unwrap_err();
             assert_eq!(err.key(), "private-env-path", "{bad}");
@@ -1615,6 +1653,10 @@ mod tests {
             fs::create_dir_all(&project).unwrap();
             plant(&project);
             let caller: Vec<(&str, &str)> = named.map(|n| (ENV_FILE_KEY, n)).into_iter().collect();
+            if want.0.starts_with("private-env-") {
+                let name = local_private_env_name(&project, named).unwrap();
+                assert_eq!(name.at(&project).unwrap_err().key(), want.0, "{case}");
+            }
             let got = match load(&project, &caller, true) {
                 Ok(values) => (
                     "loaded".to_owned(),

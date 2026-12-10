@@ -210,9 +210,20 @@ pub(super) struct LaneSettings {
     destinations: Vec<PathBuf>,
     stand_in: PathBuf,
     text: Vec<u8>,
+    /// The checked worktree-relative name the confined Linear helper opens.
+    linear_file: Option<PathBuf>,
 }
 
 impl LaneSettings {
+    fn linear_env(&self) -> Option<(String, String)> {
+        self.linear_file.as_ref().map(|file| {
+            (
+                agent_runtime::settings::ENV_FILE_KEY.to_owned(),
+                file.display().to_string(),
+            )
+        })
+    }
+
     fn mounts(&self) -> impl Iterator<Item = SeatMount> + '_ {
         self.destinations.iter().map(|destination| SeatMount {
             source: self.stand_in.clone(),
@@ -286,22 +297,12 @@ fn lane_mounts(
     Ok((mounts, lane_settings))
 }
 
-/// Resolve the stand-in under the common checkout, including on a wall
-/// relaunch from the lane's checkout. The caller's `KENDEX_ENV_FILE`
-/// outranks the common checkout's settings, also under `--no-private-env`.
-///
-/// - `None` where neither file stands, for a lane that does no Linear work;
-///   for one that does (`linear`), `linear-worker-credential-missing`.
-/// - `lane-settings-invalid` for a file that opens with a byte order mark
-///   or holds a NUL byte, whose lines the removal could misread.
-/// - `lane-settings-unlinked`, for a Linear lane, where the `checkout`
-///   holds no file of that name: the lane's Linear helper loads its own
-///   checkout's file alone, so it would read no token.
-/// - The worker token's refusals, [`worker_token`]'s.
-///
-/// Bind over both the common file and any distinct lane file. Lanes using
-/// the same common file and Linear access share one stand-in in `runtime_dir`.
-/// A later launch replaces it whole, leaving existing binds in place.
+/// Build the stand-in from the common checkout on first launch and relaunch.
+/// Cover the lane's own selection and any file worktree setup placed at the
+/// common relative name. Linear opens a checked lane path under either name.
+/// `lane-settings-unlinked` means neither lane path exists for Linear.
+/// `lane-settings-unread` covers an unreadable path or a lane file with no
+/// common source. A BOM or NUL in that source refuses `lane-settings-invalid`.
 fn lane_settings(
     settings: &Settings,
     runtime_dir: &Path,
@@ -309,36 +310,28 @@ fn lane_settings(
     checkout: &Path,
     secret_reader: Option<&Path>,
 ) -> Result<Option<LaneSettings>> {
-    use agent_runtime::settings::{Keys, file_rung, read_text};
     let common = &settings.roots.common;
-    let none = Keys {
-        read: &[],
-        load: &[],
-    };
-    let (path, _) = file_rung(
-        common,
-        &read_text,
-        Some((settings.private_env_override(), settings.home.as_deref())),
-        true,
-        &none,
-    )?
-    .private
-    .expect("a rung asked for the private file names it");
+    let common_name = settings.private_env_name(common)?;
+    let path = common_name.at(common)?;
     let shown = path.display().to_string();
-    let unread = |path: &Path, e: std::io::Error| {
-        refused(
-            "lane-settings-unread",
-            &[
-                ("path", &path.display().to_string()),
-                ("cause", &e.to_string()),
-            ],
-        )
+    let common_target = private_file_target(&path)?;
+    let lane_name = settings.private_env_name(checkout)?;
+    let lane_file = lane_name.at(checkout)?;
+    let lane_target = if lane_file == path {
+        common_target.clone()
+    } else {
+        private_file_target(&lane_file)?
     };
-    let relative = path
-        .strip_prefix(common)
-        .expect("the private file is under the common checkout");
-    let lane_file = checkout.join(relative);
-    let lane_target = std::fs::canonicalize(&lane_file);
+    let common_in_lane = common_name.at(checkout)?;
+    let common_lane_target = if common_in_lane == lane_file {
+        None
+    } else {
+        private_file_target(&common_in_lane)?
+    };
+    let checked_name = lane_target
+        .as_ref()
+        .map(|_| lane_name.relative())
+        .or_else(|| common_lane_target.as_ref().map(|_| common_name.relative()));
     let unlinked = || {
         refused(
             "lane-settings-unlinked",
@@ -352,29 +345,39 @@ fn lane_settings(
             ],
         )
     };
-    let private = match std::fs::canonicalize(&path) {
-        Ok(private) => private,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !linear => {
-            // A lane-only copy has no common source for a stand-in.
-            return match lane_target {
-                Ok(_) => Err(unread(&path, e)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(unread(&lane_file, e)),
-            };
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && linear && lane_file == path => {
-            return Err(unlinked());
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && linear => {
-            return Err(worker_refusal(
-                &shown,
-                "linear-worker-credential-missing",
-                "absent",
+    let Some(private) = common_target else {
+        if let Some(lane_path) = lane_target.as_ref().or(common_lane_target.as_ref()) {
+            return Err(refused(
+                "lane-settings-unread",
+                &[
+                    ("path", &lane_path.display().to_string()),
+                    ("private", &shown),
+                    ("cause", "no-common-file"),
+                    (
+                        "fix",
+                        "remove the lane's private file or create the main checkout's private file",
+                    ),
+                ],
             ));
         }
-        Err(e) => return Err(unread(&path, e)),
+        if !linear {
+            return Ok(None);
+        }
+        if lane_file == path {
+            return Err(unlinked());
+        }
+        return Err(worker_refusal(
+            &shown,
+            "linear-worker-credential-missing",
+            "absent",
+        ));
     };
-    let data = std::fs::read(&private).map_err(|e| unread(&path, e))?;
+    let linear_file = if linear {
+        Some(checked_name.ok_or_else(unlinked)?.to_owned())
+    } else {
+        None
+    };
+    let data = std::fs::read(&private).map_err(|e| settings_unread(&path, &e.to_string()))?;
     if data.starts_with(b"\xEF\xBB\xBF") || data.contains(&0) {
         return Err(refused(
             "lane-settings-invalid",
@@ -388,16 +391,13 @@ fn lane_settings(
         ));
     }
     let mut destinations = vec![private.clone()];
-    match lane_target {
-        Ok(target) if target != private => destinations.push(target),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && linear => return Err(unlinked()),
-        // No file the lane could read stands there.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(unread(&lane_file, e)),
+    for target in [lane_target, common_lane_target].into_iter().flatten() {
+        if !destinations.contains(&target) {
+            destinations.push(target);
+        }
     }
     let mut text = linear_lines().replace_all(&data, &b""[..]).into_owned();
-    if linear {
+    if linear_file.is_some() {
         let token = worker_token(&path, &data, settings.home.as_deref(), secret_reader)?;
         if !text.is_empty() && !text.ends_with(b"\n") {
             text.push(b'\n');
@@ -412,7 +412,36 @@ fn lane_settings(
             .join(format!("{:016x}.env", key.finish())),
         destinations,
         text,
+        linear_file,
     }))
+}
+
+/// Resolve an existing bind target without opening its contents. A dangling
+/// link and a non-regular file cannot take a private file's stand-in.
+fn private_file_target(path: &Path) -> Result<Option<PathBuf>> {
+    use std::io::ErrorKind::NotFound;
+
+    let target = match std::fs::canonicalize(path) {
+        Ok(target) => target,
+        Err(e) if e.kind() == NotFound => match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == NotFound => return Ok(None),
+            Err(e) => return Err(settings_unread(path, &e.to_string())),
+            Ok(_) => return Err(settings_unread(path, "unresolved-link")),
+        },
+        Err(e) => return Err(settings_unread(path, &e.to_string())),
+    };
+    let meta = std::fs::metadata(&target).map_err(|e| settings_unread(path, &e.to_string()))?;
+    if !meta.is_file() {
+        return Err(settings_unread(path, "not-file"));
+    }
+    Ok(Some(target))
+}
+
+fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "lane-settings-unread",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
 }
 
 /// Every line of a private file that assigns a Linear credential
@@ -1684,6 +1713,11 @@ impl Granted {
         if let Some(key) = &self.claude_key {
             env.push((CLAUDE_PROJECT_NAME_VAR.to_owned(), key.clone()));
         }
+        env.extend(
+            self.lane_settings
+                .as_ref()
+                .and_then(LaneSettings::linear_env),
+        );
         env
     }
 
@@ -2023,13 +2057,10 @@ mod tests {
         (key, cause)
     }
 
-    /// A launch's stand-in for the overseer's private file, as of() composes
-    /// it: the file's text with every Linear credential's line removed and,
-    /// for an item that does Linear work, the workers' token, bound over the
-    /// file its settings load names; or a refusal by cause where it cannot
-    /// hand that token. A wall relaunch and a first launch use the same
-    /// common checkout. Lanes whose stand-in text has the same inputs share
-    /// one.
+    /// Each launch uses the common file's sanitized bytes at every checked
+    /// destination. A Linear launch names a covered file in its checkout and
+    /// reads the workers' token there. Check refusals by cause when a file
+    /// cannot be covered or the token cannot be supplied.
     #[test]
     #[cfg(unix)]
     fn a_confined_launch_hands_the_worker_token_or_refuses_by_cause() {
@@ -2055,6 +2086,7 @@ mod tests {
         enum LaneFile {
             Linked,
             Copied,
+            Directory,
             Absent,
         }
         enum Outcome {
@@ -2068,6 +2100,8 @@ mod tests {
             tracker: Option<&'static str>,
             named: Option<&'static str>,
             configured: Option<&'static str>,
+            lane_name: Option<&'static str>,
+            selected_copy: bool,
             text: Option<&'static [u8]>,
             lane: LaneFile,
             reader: bool,
@@ -2079,6 +2113,7 @@ mod tests {
             outcome: Outcome,
         }
         const WORKER: &[u8] = b"LINEAR_WORKER_APP_TOKEN=worker\n";
+        const LANE_COPY: &[u8] = b"LINEAR_WORKER_APP_TOKEN=stale-worker\nA=lane\n";
         let row = |name: &'static str,
                    item: &'static str,
                    text: Option<&'static [u8]>,
@@ -2088,6 +2123,8 @@ mod tests {
             tracker: None,
             named: None,
             configured: None,
+            lane_name: None,
+            selected_copy: false,
             text,
             lane: LaneFile::Linked,
             reader: true,
@@ -2113,6 +2150,7 @@ mod tests {
             Row {
                 named: Some("private.env"),
                 configured: Some("lower-priority.env"),
+                lane_name: Some("lane-private.env"),
                 ..row(
                     "named",
                     "KEN-1",
@@ -2135,6 +2173,33 @@ mod tests {
             Row {
                 lane: LaneFile::Absent,
                 ..row("no Linear work, no file", "issue-7", None, Outcome::NoMount)
+            },
+            Row {
+                lane: LaneFile::Copied,
+                ..row(
+                    "no Linear work, copied",
+                    "issue-7",
+                    Some(b"LINEAR_API_KEY=controller\nA=main\n"),
+                    Outcome::Mount(b"A=main\n"),
+                )
+            },
+            Row {
+                lane: LaneFile::Copied,
+                ..row(
+                    "no Linear work, only the lane file",
+                    "issue-7",
+                    None,
+                    Outcome::Refused("lane-settings-unread", Some("no-common-file")),
+                )
+            },
+            Row {
+                lane: LaneFile::Directory,
+                ..row(
+                    "no Linear work, directory at the lane filename",
+                    "issue-7",
+                    Some(WORKER),
+                    Outcome::Refused("lane-settings-unread", Some("not-file")),
+                )
             },
             Row {
                 tracker: Some("github"),
@@ -2205,6 +2270,15 @@ mod tests {
                 Some(b"LINEAR_WORKER_APP_TOKEN=\"it's\"\n"),
                 Outcome::Refused(invalid, Some("unquotable")),
             ),
+            Row {
+                private_env: false,
+                ..row(
+                    "byte order mark",
+                    "KEN-1",
+                    Some(b"\xEF\xBB\xBFLINEAR_WORKER_APP_TOKEN=worker\n"),
+                    Outcome::Refused("lane-settings-invalid", None),
+                )
+            },
             row(
                 "NUL byte",
                 "KEN-1",
@@ -2278,18 +2352,47 @@ mod tests {
             },
             Row {
                 configured: Some("main-private.env"),
+                lane_name: Some("lane-private.env"),
+                selected_copy: true,
                 relaunch: true,
                 lane: LaneFile::Copied,
                 ..row(
-                    "common checkout's configured name",
+                    "copies at both configured names",
                     "KEN-1",
                     Some(WORKER),
                     Outcome::Mount(b"LINEAR_APP_TOKEN='worker'\n"),
                 )
             },
             Row {
+                configured: Some("main-private.env"),
+                lane_name: Some("lane-private.env"),
+                selected_copy: true,
+                relaunch: true,
+                lane: LaneFile::Absent,
+                ..row(
+                    "only the lane-selected name exists in the lane",
+                    "KEN-1",
+                    Some(WORKER),
+                    Outcome::Mount(b"LINEAR_APP_TOKEN='worker'\n"),
+                )
+            },
+            Row {
+                configured: Some("main-private.env"),
+                lane_name: Some("lane-private.env"),
+                selected_copy: true,
+                relaunch: true,
+                lane: LaneFile::Absent,
+                ..row(
+                    "no Linear work, only the lane-selected file",
+                    "issue-7",
+                    None,
+                    Outcome::Refused("lane-settings-unread", Some("no-common-file")),
+                )
+            },
+            Row {
                 named: Some("private.env"),
                 configured: Some("lower-priority.env"),
+                lane_name: Some("lane-private.env"),
                 relaunch: true,
                 private_env: false,
                 lane: LaneFile::Copied,
@@ -2333,7 +2436,8 @@ mod tests {
             }
             match row.lane {
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, lane.join(file)).unwrap(),
-                LaneFile::Copied => std::fs::copy(&private, lane.join(file)).map(drop).unwrap(),
+                LaneFile::Copied => std::fs::write(lane.join(file), LANE_COPY).unwrap(),
+                LaneFile::Directory => std::fs::create_dir(lane.join(file)).unwrap(),
                 LaneFile::Absent => {}
             }
             let mut environment = vec![("HOME".into(), home.as_os_str().to_owned())];
@@ -2347,11 +2451,16 @@ mod tests {
                     format!("[env]\nKENDEX_ENV_FILE = '{configured}'\n"),
                 )
                 .unwrap();
+            }
+            if let Some(lane_name) = row.lane_name {
                 std::fs::write(
                     lane.join("kendex.settings.toml"),
-                    "[env]\nKENDEX_ENV_FILE = 'lane-private.env'\n",
+                    format!("[env]\nKENDEX_ENV_FILE = '{lane_name}'\n"),
                 )
                 .unwrap();
+                if row.selected_copy {
+                    std::fs::write(lane.join(lane_name), LANE_COPY).unwrap();
+                }
             }
             let project = if row.relaunch { &lane } else { &overseer };
             let settings = load(
@@ -2378,6 +2487,13 @@ mod tests {
             match (row.outcome, composed) {
                 (Outcome::Mount(text), Ok((mounts, Some(stand_in)))) => {
                     let mut expected = vec![private.canonicalize().unwrap()];
+                    let linear_file = if row.selected_copy {
+                        let lane_name = row.lane_name.unwrap();
+                        expected.push(lane.join(lane_name).canonicalize().unwrap());
+                        lane_name
+                    } else {
+                        file
+                    };
                     if matches!(row.lane, LaneFile::Copied) {
                         expected.push(lane.join(file).canonicalize().unwrap());
                     }
@@ -2386,6 +2502,9 @@ mod tests {
                         .map(|mount| mount.destination.clone())
                         .collect();
                     assert_eq!(destinations, expected, "{name}");
+                    let expected_env = (row.item == "KEN-1" && row.tracker.is_none())
+                        .then(|| ("KENDEX_ENV_FILE".to_owned(), linear_file.to_owned()));
+                    assert_eq!(stand_in.linear_env(), expected_env, "{name}");
                     assert!(mounts.iter().all(|mount| !mount.writable), "{name}");
                     stand_in.write().unwrap();
                     for mount in mounts {
@@ -2396,6 +2515,30 @@ mod tests {
                 (Outcome::NoMount, Ok((mounts, None))) => assert!(mounts.is_empty(), "{name}"),
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
+                    if cause == Some("no-common-file") {
+                        let copy = if row.selected_copy {
+                            lane.join(row.lane_name.unwrap())
+                        } else {
+                            lane.join(file)
+                        };
+                        let crate::error::Error::Runtime(agent_runtime::Error::Refused {
+                            fields,
+                            ..
+                        }) = error
+                        else {
+                            panic!("{name}: expected a refusal");
+                        };
+                        assert!(
+                            fields.contains(&("path".to_owned(), copy.display().to_string())),
+                            "{name}"
+                        );
+                        assert!(
+                            fields
+                                .iter()
+                                .any(|(key, value)| *key == "fix" && !value.is_empty()),
+                            "{name}"
+                        );
+                    }
                 }
                 (_, Ok((mounts, stand_in))) => panic!(
                     "{name}: an unexpected grant {mounts:?} {:?}",
@@ -2656,7 +2799,8 @@ exec bash {} auth-check 2>&1
             .unwrap();
             let stand_in = stand_in.expect("the main checkout has a private file");
             stand_in.write().unwrap();
-            (mounts, stand_in.stand_in)
+            let linear_env = stand_in.linear_env();
+            (mounts, stand_in.stand_in, linear_env)
         };
 
         enum LaneFile {
@@ -2665,6 +2809,7 @@ exec bash {} auth-check 2>&1
             Linked,
         }
 
+        let lane_settings_file = lane.join("kendex.settings.toml");
         for (row, file, item, credential, actor) in [
             ("unlinked", LaneFile::Absent, "issue-7", "unset", None),
             (
@@ -2686,12 +2831,21 @@ exec bash {} auth-check 2>&1
             match file {
                 LaneFile::Absent => {}
                 LaneFile::Copied => {
-                    std::fs::copy(&private, &lane_file).unwrap();
+                    std::fs::write(
+                        &lane_file,
+                        "ORCH_STATE_DIR=/fixture/old\nLINEAR_WORKER_APP_TOKEN=stale-worker-fixture\n",
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        &lane_settings_file,
+                        "[env]\nKENDEX_ENV_FILE = 'absent-private.env'\n",
+                    )
+                    .unwrap();
                 }
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, bound) = launch(cwd, item);
+                let (mounts, bound, linear_env) = launch(cwd, item);
                 let mut expected = vec![private.canonicalize().unwrap()];
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
@@ -2728,6 +2882,7 @@ exec bash {} auth-check 2>&1
                 let waits = matches!(file, LaneFile::Linked) && cwd == &lane;
                 let mut env = base_env.clone();
                 env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
+                env.extend(linear_env);
                 env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
                 if waits {
                     env.extend([
@@ -2804,6 +2959,9 @@ exec bash {} auth-check 2>&1
             }
             if !matches!(file, LaneFile::Absent) {
                 std::fs::remove_file(&lane_file).unwrap();
+            }
+            if matches!(file, LaneFile::Copied) {
+                std::fs::remove_file(&lane_settings_file).unwrap();
             }
         }
     }
