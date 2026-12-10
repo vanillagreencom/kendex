@@ -71,8 +71,7 @@ pub(crate) use close::{account_room, room_measured};
 pub(crate) use grants::{claude_credential_forked, linked_seats, writable_beside_checkout};
 pub use lane_operation::follow_base;
 pub(crate) use lane_operation::{
-    FRESH_PRESERVE_REFUSAL, preservation_held, provider_close_pending, release_review_checkpoints,
-    retire_preserve_refusal,
+    FRESH_PRESERVE_REFUSAL, preservation_held, provider_close_pending, retire_preserve_refusal,
 };
 pub(crate) use launch::start_brief;
 
@@ -189,6 +188,34 @@ fn engine_run<'a>(
         outcome_arm: ops::engine_outcome_arm,
         job_words,
     }
+}
+
+/// Close the merging lane's checkpoints before its item receipt is written.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "an absent item record has only its retained receipt and needs no new effect"
+)]
+pub fn close_review_checkpoints(
+    path: &Path,
+    item: &str,
+    delivery: &state::BoxDelivery,
+    attempt: Option<&str>,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+) -> Result<()> {
+    if state::load(path)?.is_none() {
+        return Ok(());
+    }
+    let run = engine_run(
+        path,
+        settings,
+        fleet_mailbox(settings),
+        env,
+        locking,
+        &agent_runtime::clock::SystemClock,
+    );
+    lane_operation::close_review_checkpoints(&run, settings, item, delivery, attempt)
 }
 
 /// The fleet's own mailbox, with no server: what a watch's start named; in

@@ -1167,6 +1167,9 @@ pub fn apply_outcome_with(
     }
     let r =
         crate::journal::write_outcome(run.path, &outcome, run.env, run.locking, run.outcome_arm)?;
+    if crate::journal::item_close_journal(run.path, &r.intent) {
+        return Ok(r);
+    }
     // The notice the record owes and the closed intent's files are this
     // writer's only while the intent is still its own: a launcher whose
     // intent a job claimed leaves the claimant's notices and files to

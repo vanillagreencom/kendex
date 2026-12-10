@@ -605,6 +605,7 @@ The reply's `result` carries `removed`, the paths that left; `kept`, the archive
 
 A lane runs `remove` at [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6:
 
+- The merging lane's `--merged` close records an item `CloseResources` intent naming its checkout, pull request and recorded checkpoint sends. It checks the live merge, then releases matching checkpoint refs with its own push credential. The close-out's `review_checkpoint_release` records confirmed deletions and the reasons for refusals. A replacement that closes the same pull request carries forward prior confirmed deletions.
 - A confined lane writes `closed_out_at`, the selected `close_out_delivery` and `close_out_attempt` under the item lock. The attempt comes from the launch intent through the worker's launch environment. The command answers `state-remove: left cause=confined owner=overseer` and exits 0.
 - An unconfined lane writes these members to `items/[ITEM]/close-out.json` under the same lock before unlinking its live state, including with archives disabled.
 - When the live state is already absent, a verified close-out carrying the replacement's launch identity can write its receipt in either route. A replay for the same attempt and delivery keeps the existing receipt.

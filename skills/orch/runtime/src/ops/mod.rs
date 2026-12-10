@@ -1032,6 +1032,173 @@ fn string_or_null(value: &Option<String>) -> Value {
     }
 }
 
+pub(crate) const CHECKPOINT_CLOSE: &str = "review_checkpoint_close";
+pub(crate) const CHECKPOINT_RELEASE: &str = "review_checkpoint_release";
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct CheckpointClose {
+    pub checkout: std::path::PathBuf,
+    pub delivery: state::BoxDelivery,
+    pub attempt: Option<String>,
+    pub sends: Vec<push::CheckpointSend>,
+    pub release: CheckpointRelease,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+pub(crate) struct CheckpointRelease {
+    pub deleted: Vec<String>,
+    pub kept: Vec<CheckpointKept>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) struct CheckpointKept {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub cause: String,
+}
+
+impl CheckpointRelease {
+    pub(crate) fn keep(&mut self, reference: String, cause: impl Into<String>) {
+        self.kept.push(CheckpointKept {
+            reference,
+            cause: cause.into(),
+        });
+    }
+
+    pub(crate) fn carry_deleted(&mut self, prior: Self) {
+        self.deleted.extend(prior.deleted);
+        self.deleted.sort();
+        self.deleted.dedup();
+    }
+}
+
+pub(crate) fn checkpoint_close(intent: &Intent) -> Option<CheckpointClose> {
+    (intent.op == EffectOp::CloseResources)
+        .then(|| serde_json::from_value(intent.extra.get(CHECKPOINT_CLOSE)?.clone()).ok())
+        .flatten()
+}
+
+pub(crate) fn checkpoint_closes(path: &Path, doc: &record::Document) -> Result<Vec<Intent>> {
+    Ok(journal::intents_matching(path, doc, |row| {
+        row.extra.contains_key(CHECKPOINT_CLOSE)
+    })?)
+}
+
+/// Reserve the exact release before the merging lane opens the effect.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reserve or reclaim a checkpoint close in the item's journal"
+)]
+pub(crate) fn reserve_checkpoint_close(
+    path: &Path,
+    item: &str,
+    checkout: &Path,
+    delivery: &state::BoxDelivery,
+    attempt: Option<&str>,
+    env: &Env,
+    locking: Locking,
+) -> Result<Option<Intent>> {
+    record::reread(
+        || {
+            journal::commit(path, locking, &|| {}, |doc| {
+                let closes = checkpoint_closes(path, doc)?;
+                if let Some(intent) = journal::open_intent(&closes, EffectOp::CloseResources, item)?
+                {
+                    return Ok(Some(intent));
+                }
+                if closes.iter().any(|intent| {
+                    checkpoint_close(intent).is_some_and(|close| {
+                        close.delivery.same_pull(delivery) && close.attempt.as_deref() == attempt
+                    })
+                }) {
+                    return Ok(None);
+                }
+                let mut release = CheckpointRelease::default();
+                let mut sends = Vec::new();
+                for (reference, send) in push::review_checkpoint_sends(path, doc, item) {
+                    match send {
+                        Ok(mut send) => {
+                            // Credentials and line breaks must never enter the release record.
+                            send.repositories.retain(|url| {
+                                !url.contains(['\n', '\r', '\0'])
+                                    && !url.split_once("://").is_some_and(|(scheme, rest)| {
+                                        rest.split('/').next().is_some_and(|authority| {
+                                            authority.rsplit_once('@').is_some_and(|(user, _)| {
+                                                scheme != "ssh" || user != "git"
+                                            })
+                                        })
+                                    })
+                            });
+                            sends.push(send);
+                        }
+                        Err(cause) => release.keep(reference, cause),
+                    }
+                }
+                if sends.is_empty() && release.kept.is_empty() {
+                    return Ok(None);
+                }
+                if doc.get("issue_id").and_then(Value::as_str) != Some(item)
+                    || !doc
+                        .get("worktree")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| {
+                            std::fs::canonicalize(path).is_ok_and(|path| path == checkout)
+                        })
+                {
+                    release.unread = Some("checkout-mismatch".into());
+                }
+                let mut intent = journal::new_intent(EffectOp::CloseResources, item, env)?;
+                intent.extra.insert(
+                    CHECKPOINT_CLOSE.into(),
+                    serde_json::to_value(CheckpointClose {
+                        checkout: checkout.to_owned(),
+                        delivery: delivery.clone(),
+                        attempt: attempt.map(str::to_owned),
+                        sends,
+                        release,
+                    })?,
+                );
+                journal::push_intent(path, doc, &intent)?;
+                Ok(Some(intent))
+            })
+        },
+        Error::key,
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "reclaim the checkpoint close only from the owner the effect read gone"
+)]
+pub(crate) fn reclaim_checkpoint_close(
+    path: &Path,
+    prior: &Intent,
+    env: &Env,
+    locking: Locking,
+) -> Result<Intent> {
+    journal::commit(path, locking, &|| {}, |doc| {
+        let (_, found) = journal::find_intent(path, doc, &prior.id)?;
+        if found != *prior {
+            return Err(agent_runtime::Error::refused(
+                "checkpoint-close-changed",
+                &[("intent", &prior.id)],
+            )
+            .into());
+        }
+        Ok(journal::claim_intent(
+            path,
+            doc,
+            &ClaimIntent {
+                intent_id: prior.id.clone(),
+            },
+            env,
+        )?
+        .intent)
+    })
+}
+
 /// orch's arms of an outcome's transition, by the intent's operation: the
 /// lane arms are `lane`'s, judged against the lane's stamp and launch keys;
 /// the succession arms `controller`'s, judged against the controller
@@ -1048,6 +1215,9 @@ pub fn engine_outcome_arm(
     terminal: bool,
     target: &mut Map<String, Value>,
 ) -> agent_runtime::Result<Option<Reconciled>> {
+    if state::item_of(path) == Some(intent.target.as_str()) && checkpoint_close(intent).is_some() {
+        return Ok(None);
+    }
     outcome_arm(path, doc, intent, r, at, terminal, target).map_err(agent_runtime::Error::from)
 }
 

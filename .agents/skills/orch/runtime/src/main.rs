@@ -3900,13 +3900,19 @@ fn state_verb(op: StateOp, flags: &Flags, locking: Locking) -> Result<serde_json
                     .and_then(|id| id.split_once(':'))
                     .is_some_and(|(target, nonce)| target == item && !nonce.is_empty())
             });
+            if let Some(delivery) = &delivery {
+                effects::close_review_checkpoints(
+                    &state::item_path(&settings.state_dir, &item),
+                    &item,
+                    delivery,
+                    attempt.as_deref(),
+                    &settings,
+                    &env,
+                    locking,
+                )?;
+            }
             let close =
                 orch_runtime::archive::CloseOutDelivery::new(env.now_secs, delivery, attempt);
-            let close = if merged.is_some() {
-                close.with_merging_checkout(settings.roots.project.clone())
-            } else {
-                close
-            };
             if confine::confined() {
                 close.stamp_confined(
                     &state::item_path(&settings.state_dir, &item),

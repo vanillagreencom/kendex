@@ -1082,7 +1082,8 @@ each tip judged. Where origin has no single push destination, or its fetch
 URL differs from that destination, no branch is judged.
 
 Each branch named for the item is judged at the tip the listing gave:
-  recovery/*  kept: fleet's reap releases it
+  recovery/*  kept for its recovery owner. A merging orch lane releases
+              its recorded review checkpoints during merged close-out.
   symbolic    kept: a branch alias, whose delete is not proved to stop at
               the alias
   held        deleted, under a lease on that tip, where the default branch
@@ -1109,7 +1110,8 @@ Output, one stdout record per branch named for the item:
 <cause> is unmerged, recovery, symbolic, unread or delete-failed.
 For unread, <detail> names the failed read (is-ancestor, merge-tree or
 base-tree) or is deadline when the 60-second budget ran out.
-For delete-failed, <detail> gives Git's exit status and first output line.
+For delete-failed, <detail> gives Git's exit status and the exact ref
+verdict or an HTTP status, when available.
 
 Exit 0 once the release has reported each deletion or keep, including
 branches left unjudged and kept as unread deadline.

@@ -161,13 +161,14 @@ impl RoundCheckpoint {
     }
 }
 
-/// The refs this item attempted to create, with the repository and tip each
-/// send owned. An attempted send can have landed before its reply was lost.
-pub(crate) fn review_checkpoint_sends(
-    record: &Path,
-    doc: &Document,
-    item: &str,
-) -> impl Iterator<Item = (String, String, Vec<String>)> {
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub(crate) struct CheckpointSend {
+    pub reference: String,
+    pub head: String,
+    pub repositories: Vec<String>,
+}
+
+fn checkpoint_attempts(doc: &Document) -> impl Iterator<Item = &Value> {
     doc.get("push_attempt")
         .into_iter()
         .chain(
@@ -176,31 +177,57 @@ pub(crate) fn review_checkpoint_sends(
                 .into_iter()
                 .flat_map(|history| history.values()),
         )
-        .filter(|attempt| {
-            attempt["mode"] == "checkpoint"
-                && matches!(attempt["state"].as_str(), Some("confirmed" | "attempted"))
-        })
-        .filter_map(move |attempt| {
-            let round: RoundCheckpoint = serde_json::from_value(attempt["round"].clone()).ok()?;
-            let send: SendIdentity = if let Some(send) = attempt.get("send") {
-                serde_json::from_value(send.clone()).ok()?
-            } else {
-                let name = attempt["receipt"]
-                    .as_str()
-                    .filter(|name| valid_item(name))?;
-                let AttemptReceipt::Sending(send) =
-                    AttemptReceipt::read(&record.with_file_name(name)).ok()??
-                else {
-                    return None;
-                };
-                send
-            };
-            (round.matches(item, &send) && publication_oid(&send.head)).then_some((
-                send.reference,
-                send.head,
-                send.repositories,
-            ))
-        })
+        .filter(|attempt| attempt["mode"] == "checkpoint")
+}
+
+fn confirmed_checkpoint(
+    item: &str,
+    attempt: &Value,
+    round: &RoundCheckpoint,
+) -> Option<SendIdentity> {
+    let send = serde_json::from_value(attempt.get("send")?.clone()).ok()?;
+    (round.matches(item, &send) && publication_oid(&send.head)).then_some(send)
+}
+
+/// A sending receipt may have landed before its caller lost the reply.
+pub(crate) fn review_checkpoint_sends(
+    record: &Path,
+    doc: &Document,
+    item: &str,
+) -> impl Iterator<Item = (String, std::result::Result<CheckpointSend, String>)> {
+    checkpoint_attempts(doc).filter_map(move |attempt| {
+        let round: RoundCheckpoint = serde_json::from_value(attempt["round"].clone()).ok()?;
+        if !valid_item(&round.id) {
+            return None;
+        }
+        let reference = round.reference(item);
+        let send = match attempt["state"].as_str()? {
+            "confirmed" => confirmed_checkpoint(item, attempt, &round)
+                .ok_or_else(|| "confirmed-send-unread".into()),
+            "attempted" => {
+                let receipt = attempt["receipt"].as_str().filter(|name| valid_item(name));
+                match receipt.map(|name| AttemptReceipt::read(&record.with_file_name(name))) {
+                    Some(Ok(Some(AttemptReceipt::Sending(send))))
+                        if round.matches(item, &send) && publication_oid(&send.head) =>
+                    {
+                        Ok(send)
+                    }
+                    Some(Ok(Some(AttemptReceipt::Preparing { .. }) | None)) => return None,
+                    Some(Err(error)) => Err(format!("attempted-send-unread: {}", error.key())),
+                    _ => Err("attempted-send-unread: invalid-identity".into()),
+                }
+            }
+            _ => return None,
+        };
+        Some((
+            reference,
+            send.map(|send| CheckpointSend {
+                reference: send.reference,
+                head: send.head,
+                repositories: send.repositories,
+            }),
+        ))
+    })
 }
 
 impl RecordPush {
@@ -1132,17 +1159,14 @@ pub(super) fn confirm_checkpoint(
     if round.head == base {
         return Ok(());
     }
-    let history = doc.get("push_attempt_history").and_then(Value::as_object);
-    let send = doc
-        .get("push_attempt")
-        .into_iter()
-        .chain(history.into_iter().flat_map(|history| history.values()))
-        .filter(|attempt| attempt["state"] == "confirmed" && attempt["mode"] == "checkpoint")
+    let send = checkpoint_attempts(doc)
+        .filter(|attempt| attempt["state"] == "confirmed")
         .filter_map(|attempt| {
             let recorded: RoundCheckpoint =
                 serde_json::from_value(attempt["round"].clone()).ok()?;
-            let send: SendIdentity = serde_json::from_value(attempt["send"].clone()).ok()?;
-            (recorded == round && round.matches(item, &send)).then_some(send)
+            (recorded == round)
+                .then(|| confirmed_checkpoint(item, attempt, &round))
+                .flatten()
         })
         .next()
         .ok_or_else(|| {

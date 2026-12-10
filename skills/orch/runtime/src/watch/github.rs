@@ -1186,7 +1186,9 @@ pub(crate) fn checkpoint_merge_proven(
 ) -> Result<bool> {
     let gh = project_reader(project)?.adding_env(vec![("GH_HOST".into(), "github.com".into())]);
     let pull = pull_by_number(&gh, &delivery.repo, delivery.pr)?;
-    let (owner, _) = delivery.repo.split_once('/').expect("validated repo");
+    let Some((owner, _)) = delivery.repo.split_once('/') else {
+        return Ok(false);
+    };
     Ok(pull.number == delivery.pr
         && pull.state == "closed"
         && merged_at(&pull, None).is_some()

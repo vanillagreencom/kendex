@@ -116,7 +116,7 @@ A full close of an ended item writes `result.observation.branches` (§ What the 
     - `recovery`: a `recovery/*` branch. The merging lane releases its review checkpoints. Fleet reap checks the rest against the base.
     - `symbolic`: a branch alias. Delete it by hand.
     - `unread`, naming the read that did not answer (`is-ancestor`, `merge-tree` or `base-tree`), or `deadline` where the release's time budget ran out before the branch was judged. Run that read by hand to find the cause. A `deadline` branch was not judged: delete it by hand once the base holds its work.
-    - `delete-failed`, with Git's exit status and the first line it printed. Fix the cause, then delete it by hand.
+    - `delete-failed`, with Git's exit status and, where available, the verdict for that ref or the HTTP status. Fix the cause, then delete it by hand.
 - `unread` alone, with its cause, where a read judged no branch, whether or not origin holds one. Its cause is `repo-other` for a lane whose record names another repository.
 
 A kept branch holds no other part of the close. `result.observation.branches_comment` is the answer of the one comment the confirming close posts on a Linear item, naming each `unmerged` branch and its tip.
