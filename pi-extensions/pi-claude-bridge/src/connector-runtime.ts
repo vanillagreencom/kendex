@@ -99,15 +99,16 @@ function requiredConnectorRefusal(enabled: boolean): "disabled" | "declarations"
 // This check only avoids an unnecessary network request. It does not authorize
 // a child; the caller must resolve its scope synchronously after any wait.
 export function prepareConnectorInventory(
-	scope: SessionConnectorScope,
+	scope: () => SessionConnectorScope,
 	connectorsEnabled: () => boolean,
 	source: ConnectorInventorySource,
 	refresh: RenewalCaller["refresh"],
 ): PreparedConnectorInventory | undefined {
-	if (scope !== "required-google-calendar" || requiredConnectorRefusal(connectorsEnabled()) !== undefined) return undefined;
+	const eligible = () => scope() === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined;
+	if (!eligible()) return undefined;
 	const key = connectorMemoryKey(source.env);
 	const entry = loadConnectorServers(source);
-	const caller: RenewalCaller = { refresh };
+	const caller: RenewalCaller = { eligible, refresh };
 	entry.callers.add(caller);
 	return {
 		result: entry.result,
@@ -172,6 +173,7 @@ type PreparedConnectorInventory = {
 	release(): void;
 };
 type RenewalCaller = {
+	eligible: () => boolean;
 	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>;
 };
 type PendingConnectorInventory = {
@@ -279,8 +281,10 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 			const credentialPath = credentials.credentialPath;
 			const credentialDir = dirname(resolve(credentialPath));
 			let inventory = await readInventory(credentials);
-			const caller = entry.callers.values().next().value;
-			if (inventory.ok === false && inventory.httpStatus === 401 && caller) {
+			const caller = inventory.ok === false && inventory.httpStatus === 401
+				? Array.from(entry.callers).find((caller) => caller.eligible())
+				: undefined;
+			if (caller) {
 				const readRenewal = () => {
 					const latest = resolveClaudeOAuthSource(readCredentialFile, env);
 					return latest?.credentialPath === credentialPath && latest.accessToken !== credentials.accessToken ? latest : undefined;

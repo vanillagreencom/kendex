@@ -1041,7 +1041,11 @@ function streamClaudeAgentSdkInLane(
 	const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
 	const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
-		scopeForChild(), () => connectorsEnabledFor(config ??= loadConfig(cwd)), inventorySource,
+		scopeForChild, () => {
+			const current = loadConfig(cwd);
+			config ??= current;
+			return connectorsEnabledFor(current);
+		}, inventorySource,
 		(credentialDir, signal) => refreshConnectorCredentials({
 			cwd, childEnv: { ...childEnv, ...inventorySource.env }, credentialDir, signal,
 			configuredExecutable: config?.provider?.pathToClaudeCodeExecutable,
@@ -1121,7 +1125,7 @@ function startClaudeQuery({
 	childEnv: NodeJS.ProcessEnv;
 	claudeDir: string;
 	connectorScope: ConnectorQueryScope;
-	prepareConnectors: () => Promise<ConnectorInventoryRead> | undefined;
+	prepareConnectors: () => ReturnType<typeof prepareConnectorInventory>;
 	resolveReplayConnectors: (inventory: ConnectorInventoryRead | undefined, allowedAtStart: boolean) => ConnectorQueryScope;
 }): AssistantMessageEventStream {
 	// 1. Determine reentrancy and push parent context if needed.
@@ -1287,12 +1291,13 @@ function startClaudeQuery({
 		// may still carry an expired token in its environment on later turns.
 		sdkOptions.env = { ...sdkOptions.env, CLAUDE_SECURESTORAGE_CONFIG_DIR: scope.requiredServer.credentialDir };
 		delete sdkOptions.env.CLAUDE_CODE_OAUTH_TOKEN;
-		const { promise, resolve: releaseInput } = Promise.withResolvers<void>();
+		let releaseInput: () => void;
+		const inputReleased = new Promise<void>((resolve) => { releaseInput = resolve; });
 		async function* keepControlOpen() {
 			yield* typeof input === "string" ? wrapPromptStream(input) : input;
 			// A single-string SDK query closes stdin as it sees the result.
 			// Keep controls open until the consumer checks required MCP status.
-			await promise;
+			await inputReleased;
 		}
 		return {
 			query: sdkQueryFactory({ prompt: keepControlOpen(), options: sdkOptions }),

@@ -176,6 +176,12 @@ export async function consumeQuery(
 				break;
 			}
 			case "result":
+				// Classify managed fallback recovery before deciding whether this
+				// result can succeed and must prove Calendar is connected.
+				if (failure && message.subtype === "success" && queryCtx.committedOutput) {
+					debug(`consumeQuery: clearing informational ${failure.kind ?? "unclassified"} failure — query recovered with committed output`);
+					holdFailure(undefined);
+				}
 				if (required) {
 					try {
 						if (message.subtype === "success" && !message.is_error && !failure && requiredServerStatus !== "connected") {
@@ -187,15 +193,6 @@ export async function consumeQuery(
 					} finally {
 						required.releaseInput();
 					}
-				}
-				// A failure signal followed by a result whose visible output already
-				// committed (e.g. the SDK's fallback-model reroute recovering after a
-				// rejected rate limit) means the query ultimately SUCCEEDED: the
-				// failure was informational and must neither surface an error after
-				// the answer nor skip session persistence.
-				if (failure && message.subtype === "success" && queryCtx.committedOutput) {
-					debug(`consumeQuery: clearing informational ${failure.kind ?? "unclassified"} failure — query recovered with committed output`);
-					holdFailure(undefined);
 				}
 				// The SDK can label the synthetic friendly error carrier as a
 				// successful result immediately before its iterator throws. Once a

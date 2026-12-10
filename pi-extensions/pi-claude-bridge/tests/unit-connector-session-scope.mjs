@@ -18,6 +18,7 @@ import claudeBridge, {
 } from "../src/index.ts";
 import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
 import { DEBUG_LOG_PATH } from "../src/debug.ts";
+import { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/account-router.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
 import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
 import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
@@ -316,14 +317,32 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 });
 
 test("required Calendar fails when the SDK cannot attach the declared server", async (t) => {
-	for (const { status, later, name = status } of [
+	for (const { status, later, fallback, name = status } of [
 		{ status: "needs-auth" }, { status: "failed" }, { name: "missing status" },
 		{ status: "pending", later: "connected", name: "pending resolves before the result is accepted" },
 		{ status: "pending", later: "failed", name: "pending fails before the result is accepted" },
+		{ status: "pending", later: "failed", fallback: true, name: "managed fallback cannot succeed when pending Calendar fails" },
 	]) {
 		await t.test(name, async (t) => {
-			const { turn } = fixture(t, [calendar]);
+			const { root, turn } = fixture(t, [calendar]);
+			const router = globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+			const restoreRouter = () => {
+				if (router === undefined) delete globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+				else globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = router;
+			};
+			let rejected = 0;
+			if (fallback) {
+				globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = {
+					version: 1,
+					acquire: () => ({ profileId: "calendar", label: "Calendar", configDir: root }),
+					recordRateLimit: () => { rejected++; },
+					recordIdentity() {},
+					recordUsage() {},
+				};
+				t.after(restoreRouter);
+			}
 			const declarations = [];
+			let statusReads = 0;
 			__testSetSdkQueryFactory(({ options, prompt }) => {
 				declarations.push(options.mcpServers[calendarServer]);
 				const answer = answerWithConnectorStatus("[]", randomUUID(), status);
@@ -337,11 +356,19 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 				}).then(({ done }) => { inputClosed = done; });
 				return {
 					...answer,
+					async accountInfo() { return {}; },
+					async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() { return {}; },
 					async *[Symbol.asyncIterator]() {
-						yield* answer;
+						for await (const message of answer) {
+							yield message;
+							if (fallback && message.type === "system") {
+								yield { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } };
+							}
+						}
 						await end;
 					},
 					async mcpServerStatus() {
+						statusReads++;
 						assert.equal(inputClosed, false);
 						return [{ name: calendarServer, status: later }];
 					},
@@ -352,6 +379,11 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 			const outcome = await turn(id);
 			if (later === "connected") assert.equal(outcome?.type, "done");
 			else assertRequiredRefusal(outcome);
+			assert.equal(statusReads, later ? 1 : 0);
+			if (fallback) {
+				assert.equal(rejected, 1);
+				restoreRouter();
+			}
 			assert.equal(declarations[0]?.id, calendar.installedServerId);
 			setSessionConnectorScope(id, "account-default");
 			assert.equal((await turn(id))?.type, "done");
@@ -424,7 +456,7 @@ function gatedInventory(t) {
 			entered.resolve();
 			return inventory.promise;
 		},
-		release: () => inventory.resolve(Response.json({ results: [gmail, calendar] })),
+		release: (result = Response.json({ results: [gmail, calendar] })) => inventory.resolve(result),
 	};
 }
 
@@ -509,7 +541,7 @@ test("a fresh child uses the scope and permission at launch after a live read", 
 			await gate.entered;
 			assert.deepEqual(bridge.queries, []);
 			change(bridge, id);
-			gate.release();
+			gate.release(rejectedInventory(false));
 			if (spawns) {
 				assert.equal((await result)?.type, "done");
 				assert.deepEqual(Object.keys(bridge.queries[0].mcpServers), ["custom-tools"]);
@@ -562,7 +594,7 @@ async function deferredSteer(t, change) {
 		assert.equal(queries.length, 1);
 		if (change === "disable") setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" });
 		else setSessionConnectorScope(id, "none");
-		gate.release();
+		gate.release(rejectedInventory(false));
 	}
 	if (change === "disable" || requiresCalendarAfterEnable) {
 		assertRequiredRefusal(await replay);
