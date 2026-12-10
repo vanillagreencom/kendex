@@ -1474,7 +1474,9 @@ pub const KEYS: [&str; 14] = [
 
 /// Press one named key.
 pub fn send_key(pane: &Pane, key: &str) -> Result<()> {
-    if !KEYS.contains(&key) {
+    // The controller can decline a recognized startup question. The session
+    // key command keeps its own allowlist in `KEYS`.
+    if key != "Escape" && !KEYS.contains(&key) {
         return Err(Error::refused("key-invalid", &[("key", key)]));
     }
     let client = confirm(&pane.server)?;

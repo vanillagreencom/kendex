@@ -2994,6 +2994,18 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
         ));
     }
     match &judged.state {
+        State::Asking {
+            dialog: observe::Dialog::AutoModeMigration,
+        } => {
+            return Err(Error::refused(
+                "deliver-refused",
+                &[
+                    ("pane", pane_id),
+                    ("state", "asking"),
+                    ("dialog", "auto-mode-migration"),
+                ],
+            ));
+        }
         State::Asking { .. } | State::RateLimitSwitch => {}
         State::Idle
         | State::Working

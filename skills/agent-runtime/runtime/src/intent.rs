@@ -750,6 +750,9 @@ pub struct TmuxTransfer {
     pub stop_in_progress: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub abort: Option<TransferAbort>,
+    /// The foreground for which this transfer reserved its one Escape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_mode_decline: Option<Identity>,
     /// First exact observation that the stop execution ended, before grace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_ended_ms: Option<u64>,

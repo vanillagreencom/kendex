@@ -805,19 +805,24 @@ mod herdr {
             )
         }
 
-        pub(crate) fn enter_attempt(
+        pub(crate) fn press_attempt(
             &self,
             original: &Identity,
             foreground: &Identity,
             attempt: &str,
+            key: super::ControllerKey,
         ) -> Result<()> {
+            let key = match key {
+                super::ControllerKey::Enter => "enter",
+                super::ControllerKey::Escape => "esc",
+            };
             self.input(
                 original,
                 foreground,
                 true,
                 Some(attempt),
                 "terminal.keys",
-                |address| json!({"terminal": address, "keys": ["enter"]}),
+                |address| json!({"terminal": address, "keys": [key]}),
             )
         }
 
@@ -1819,6 +1824,12 @@ mod herdr {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ControllerKey {
+    Enter,
+    Escape,
 }
 
 pub(crate) use herdr::LaunchDisposition as HerdrLaunchDisposition;

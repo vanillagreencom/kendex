@@ -8,6 +8,7 @@ use crate::accounts::wall::canon;
 use crate::controller::{Overseer, views};
 use crate::record::Locking;
 use crate::settings::EngineSettings;
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -57,13 +58,24 @@ impl Runner {
         }
     }
 
-    pub(super) fn press_enter(&self, identity: Option<&Identity>) -> Result<()> {
+    pub(super) fn press_key(
+        &self,
+        identity: Option<&Identity>,
+        key: host::ControllerKey,
+    ) -> Result<()> {
         match self {
-            Self::Tmux(pane) => host::send_key(pane, "Enter"),
-            Self::Herdr(herdr) => herdr.terminal.enter_attempt(
+            Self::Tmux(pane) => host::send_key(
+                pane,
+                match key {
+                    host::ControllerKey::Enter => "Enter",
+                    host::ControllerKey::Escape => "Escape",
+                },
+            ),
+            Self::Herdr(herdr) => herdr.terminal.press_attempt(
                 &herdr.original,
                 identity.ok_or_else(|| Error::refused("hc-foreground-not-standing", &[]))?,
                 &herdr.attempt,
+                key,
             ),
         }
     }
@@ -2797,39 +2809,58 @@ impl Operation<'_> {
         text: &str,
         delivering: Phase,
     ) -> Result<Delivery> {
+        Ok(self
+            .deliver_checked(pane, text, delivering, |_| Ok(Ok::<(), Infallible>(())))?
+            .unwrap_or_else(|never| match never {}))
+    }
+
+    fn deliver_checked<E>(
+        &mut self,
+        pane: &Standing<Pane>,
+        text: &str,
+        delivering: Phase,
+        before_paste: impl FnOnce(&mut Self) -> Result<std::result::Result<(), E>>,
+    ) -> Result<std::result::Result<Delivery, E>> {
         self.check_pane_token(pane)?;
         let loaded = match host::load_line(pane.key(), text) {
             Ok(loaded) => loaded,
-            Err(e) => return Ok(Delivery::Unsent(e)),
+            Err(e) => return Ok(Ok(Delivery::Unsent(e))),
         };
+        if let Err(refusal) = before_paste(self)? {
+            return Ok(Err(refusal));
+        }
         self.record_phase(delivering)?;
-        Ok(match loaded.paste() {
+        Ok(Ok(match loaded.paste() {
             Ok(()) => Delivery::Pasted,
             Err(e) => Delivery::Unanswered(e),
-        })
+        }))
     }
 
-    pub(crate) fn deliver_runner(
+    pub(crate) fn deliver_runner<E>(
         &mut self,
         runner: &Runner,
         identity: Option<&Identity>,
         text: &str,
         delivering: Phase,
-    ) -> Result<Delivery> {
+        before_paste: impl FnOnce(&mut Self) -> Result<std::result::Result<(), E>>,
+    ) -> Result<std::result::Result<Delivery, E>> {
         let herdr = match runner {
             Runner::Tmux(pane) => {
                 return match self.standing_pane(pane.clone()) {
-                    Ok(token) => self.deliver(&token, text, delivering),
-                    Err(_) => Ok(Delivery::Unsent(Error::refused("pane-not-standing", &[]))),
+                    Ok(token) => self.deliver_checked(&token, text, delivering, before_paste),
+                    Err(_) => Ok(Ok(Delivery::Unsent(Error::refused(
+                        "pane-not-standing",
+                        &[],
+                    )))),
                 };
             }
             Runner::Herdr(herdr) => herdr,
         };
         let Some(identity) = identity.filter(|id| self.standing_process(id).is_some()) else {
-            return Ok(Delivery::Unsent(Error::refused(
+            return Ok(Ok(Delivery::Unsent(Error::refused(
                 "hc-foreground-not-standing",
                 &[],
-            )));
+            ))));
         };
         let binding = host::HerdrController {
             terminal: herdr.terminal.clone(),
@@ -2839,20 +2870,23 @@ impl Operation<'_> {
         if !self.obligations.stands(&Obligation::HerdrProgram {
             opened: herdr.clone(),
         }) {
-            return Ok(Delivery::Unsent(Error::refused(
+            return Ok(Ok(Delivery::Unsent(Error::refused(
                 "hc-terminal-not-standing",
                 &[],
-            )));
+            ))));
         }
         if let Err(error) = binding.require_attempt_foreground(&herdr.attempt) {
-            return Ok(Delivery::Unsent(error));
+            return Ok(Ok(Delivery::Unsent(error)));
+        }
+        if let Err(refusal) = before_paste(self)? {
+            return Ok(Err(refusal));
         }
         let saved = self
             .phase
             .clone()
             .ok_or_else(|| Error::refused("hc-delivery-phase-unrecorded", &[]))?;
         self.record_phase(delivering)?;
-        Ok(
+        Ok(Ok(
             match herdr
                 .terminal
                 .send_attempt(&herdr.original, identity, &herdr.attempt, text)
@@ -2864,7 +2898,7 @@ impl Operation<'_> {
                 }
                 Err(error) => Delivery::Unanswered(error),
             },
-        )
+        ))
     }
 
     /// The user turns the session file `file` records.

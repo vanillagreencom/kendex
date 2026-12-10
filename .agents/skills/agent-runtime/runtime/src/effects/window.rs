@@ -5,6 +5,7 @@
 //! this handle's own read.
 
 use std::convert::Infallible;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use super::host::{Foreground, Observed, Recorded, Runner, SessionFloor, unanswering};
 use super::obligations::{Discharge, Obligations, PaneEnd, PaneRef, ReceiptEnd};
 use super::{Close, Operation, POLL, Pane, Server, Target, receipt};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::intent::{
     HerdrAttempt, HerdrOpened, HerdrOpening, Obligation, OpenedPane, Opening, OpeningMeta, Phase,
     Role, TerminalHost, TmuxOpening,
@@ -48,9 +49,8 @@ pub enum Polled {
     Ready { identity: Recorded<Identity> },
     /// The pane is gone: the exec'd harness exited.
     Gone,
-    /// The bound passed; the last reading is carried for the record, with the
-    /// recorded harness identity where the reading named one and the tail of
-    /// the screen judged ([`observe::screen_tail`]).
+    /// The bound passed. Carry the recorded identity and screen tail with
+    /// the last reading.
     Pending {
         identity: Option<Recorded<Identity>>,
         reading: ProcessReading,
@@ -60,6 +60,20 @@ pub enum Polled {
     /// The bound passed with the pane unreadable: the host did not answer
     /// for it, so nothing about it is settled.
     Unobservable { cause: &'static str },
+}
+
+struct ScreenCheck<'a> {
+    accept: &'a dyn Fn(&State) -> bool,
+    stop_at_migration: bool,
+}
+
+impl<'a> ScreenCheck<'a> {
+    fn accepting(accept: &'a dyn Fn(&State) -> bool) -> Self {
+        Self {
+            accept,
+            stop_at_migration: false,
+        }
+    }
 }
 
 /// How the wait for the delivered turn ended. An unconfirmed turn carries
@@ -96,8 +110,15 @@ fn retry_brief_submit(
 ) {
     // Charge the attempt if the host cannot confirm its send.
     *presses += 1;
-    if let Err(e) = terminal.press_enter(identity) {
+    if let Err(e) = terminal.press_key(identity, host::ControllerKey::Enter) {
         *submit_error = Some(json!(crate::protocol::Refusal::from(&e)));
+    }
+}
+
+fn note_open_migration(observation: &mut Value) {
+    observation["dialog"] = json!(observe::Dialog::AutoModeMigration);
+    if observation.get("cause").is_none() {
+        observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
     }
 }
 
@@ -937,7 +958,82 @@ impl Operation<'_> {
         accept: &dyn Fn(&State) -> bool,
     ) -> Result<Polled> {
         let deadline = self.verify_deadline()?;
-        self.await_state_until(terminal, harness, owns, recorded, accept, deadline)
+        Ok(self
+            .await_state_until(
+                terminal,
+                harness,
+                owns,
+                recorded,
+                ScreenCheck::accepting(accept),
+                deadline,
+            )?
+            .continue_value()
+            .expect("a plain screen wait does not stop at a migration"))
+    }
+
+    pub(crate) fn await_brief_screen(
+        &mut self,
+        terminal: &Runner,
+        harness: Harness,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: &Identity,
+        stop_at_migration: bool,
+    ) -> Result<ControlFlow<Recorded<Identity>, Polled>> {
+        let deadline = self.verify_deadline()?;
+        self.await_state_until(
+            terminal,
+            harness,
+            owns,
+            Some(recorded),
+            ScreenCheck {
+                accept: &crate::effects::prepare::idle,
+                stop_at_migration,
+            },
+            deadline,
+        )
+    }
+
+    /// Reserve this transfer's only Escape, then re-read the same foreground,
+    /// its dialog and its account. An interrupted or unanswered send keeps
+    /// the reservation so a reconcile can only observe what followed it.
+    pub(crate) fn decline_auto_mode_migration(
+        &mut self,
+        terminal: &Runner,
+        owns: &dyn Fn(&str) -> bool,
+        recorded: &Identity,
+        account_matches: &dyn Fn(u32) -> bool,
+    ) -> Result<Option<Error>> {
+        let mut transfer = self
+            .transfer()
+            .ok_or_else(|| Error::refused("auto-mode-decline-needs-transfer", &[]))?;
+        if transfer.auto_mode_decline.is_some() {
+            return Ok(None);
+        }
+        transfer.auto_mode_decline = Some(recorded.clone());
+        self.record_transfer(transfer)?;
+        match self.read_runner_screen(terminal, Harness::Claude, owns, Some(recorded))? {
+            Reading::Live((
+                Foreground {
+                    harness: Some(identity),
+                    ..
+                },
+                state,
+                _,
+            )) if state.auto_mode_migration() => {
+                let current = identity.identity();
+                if !account_matches(current.pid) {
+                    return Ok(Some(Error::refused(
+                        "auto-mode-decline-account-unproved",
+                        &[],
+                    )));
+                }
+                Ok(terminal
+                    .press_key(Some(current), host::ControllerKey::Escape)
+                    .err())
+            }
+            Reading::Unreadable { cause } => Ok(Some(Error::refused(cause, &[]))),
+            Reading::Live(_) | Reading::Gone => Ok(None),
+        }
     }
 
     fn await_state_until(
@@ -946,25 +1042,35 @@ impl Operation<'_> {
         harness: Harness,
         owns: &dyn Fn(&str) -> bool,
         recorded: Option<&Identity>,
-        accept: &dyn Fn(&State) -> bool,
+        check: ScreenCheck<'_>,
         deadline: Instant,
-    ) -> Result<Polled> {
+    ) -> Result<ControlFlow<Recorded<Identity>, Polled>> {
         loop {
             let polled = match self.read_runner_screen(terminal, harness, owns, recorded)? {
-                Reading::Gone => return Ok(Polled::Gone),
-                Reading::Live((Foreground { reading, harness }, state, screen)) => match harness {
-                    Some(identity) if accept(&state) => return Ok(Polled::Ready { identity }),
-                    harness => Polled::Pending {
+                Reading::Gone => return Ok(ControlFlow::Continue(Polled::Gone)),
+                Reading::Live((Foreground { reading, harness }, state, screen)) => {
+                    let harness = match harness {
+                        Some(identity)
+                            if check.stop_at_migration && state.auto_mode_migration() =>
+                        {
+                            return Ok(ControlFlow::Break(identity));
+                        }
+                        Some(identity) if (check.accept)(&state) => {
+                            return Ok(ControlFlow::Continue(Polled::Ready { identity }));
+                        }
+                        harness => harness,
+                    };
+                    Polled::Pending {
                         identity: harness,
                         reading,
                         state,
                         screen_tail: observe::screen_tail(&screen),
-                    },
-                },
+                    }
+                }
                 Reading::Unreadable { cause } => Polled::Unobservable { cause },
             };
             if self.now() >= deadline {
-                return Ok(polled);
+                return Ok(ControlFlow::Continue(polled));
             }
             self.sleep(POLL);
         }
@@ -985,14 +1091,17 @@ impl Operation<'_> {
         deadline: Instant,
     ) -> Result<Polled> {
         if let Some(holds) = holds {
-            return self.await_state_until(
-                terminal,
-                harness,
-                owns,
-                recorded,
-                &|state| !holds(state),
-                deadline,
-            );
+            return Ok(self
+                .await_state_until(
+                    terminal,
+                    harness,
+                    owns,
+                    recorded,
+                    ScreenCheck::accepting(&|state| !holds(state)),
+                    deadline,
+                )?
+                .continue_value()
+                .expect("a held screen wait does not stop at a migration"));
         }
         loop {
             let at_bound = self.now() >= deadline;
@@ -1190,6 +1299,14 @@ impl Operation<'_> {
             );
             let screen = (observed_limit.is_some() || now >= next_look || at_bound)
                 .then(|| terminal.capture());
+            let migration_open = answer_wait.is_some()
+                && harness == Harness::Claude
+                && screen.as_ref().is_some_and(|read| {
+                    read.as_ref().is_ok_and(|screen| {
+                        observe::judge(screen, harness, &ProcessReading::HarnessUp, None)
+                            .auto_mode_migration()
+                    })
+                });
             if answer_wait.is_some()
                 && let Some((kind, _)) = screen
                     .as_ref()
@@ -1251,9 +1368,11 @@ impl Operation<'_> {
                     }
                 }
                 if !at_bound {
-                    return Ok(TurnConfirm::Pending {
-                        observation: json!({"brief_wait": pending}),
-                    });
+                    let mut observation = json!({"brief_wait": pending});
+                    if migration_open {
+                        note_open_migration(&mut observation);
+                    }
+                    return Ok(TurnConfirm::Pending { observation });
                 }
             } else if now >= next_look || at_bound {
                 let retry_due = now >= next_look;
@@ -1282,6 +1401,9 @@ impl Operation<'_> {
                 } else if refused {
                     observation["cause"] = json!("submit-refused");
                     observation["presses"] = json!(presses);
+                }
+                if migration_open {
+                    note_open_migration(&mut observation);
                 }
                 if let Some(error) = submit_error {
                     observation["submit_error"] = error;
