@@ -225,18 +225,20 @@ pub struct Listed {
 /// no repository takes no listed stop; a hosted launch refuses a request
 /// naming none. A host answering exit `2` lists no stop.
 ///
-/// A `stopped` record's host is read here although [`Hosts`] serves the
-/// lane duty's in-flight lanes: the heartbeat asks it once per heartbeat,
-/// not once per pass, and a host that is gone is the heartbeat's named
-/// failure until the record closes, which is the stopped lane the line
-/// exists to name.
-pub fn listed(scripts: &Path, fleet: &FleetState, items: &Items) -> Listed {
+/// A stopped record's host still participates here. Its failed read is
+/// reported by the heartbeat until the record closes.
+pub(super) fn listed(
+    scripts: &Path,
+    fleet: &FleetState,
+    items: &Items,
+    reads: &hosted::PassReads,
+) -> Listed {
     let lanes: Vec<&Lane> = latest(fleet)
         .into_values()
         .filter(|l| matches!(l.status, LaneStatus::Running | LaneStatus::Stopped))
         .filter(|l| l.provider_hosted() && items.read(&l.item) != ItemRead::Ended)
         .collect();
-    let hosts = Hosts::read(scripts, lanes.iter().copied());
+    let hosts = Hosts::in_pass(reads, scripts, lanes.iter().copied());
     let mut out = Listed::default();
     out.failed.extend(hosts.unreadable().map(str::to_owned));
     let mut by_host: BTreeMap<&str, Vec<&Lane>> = BTreeMap::new();
