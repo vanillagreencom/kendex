@@ -170,7 +170,7 @@ assert_eq "$(jq -c '.open_asks' "$ROOT/tmp/slack/status.json")" "[]" "explicit c
 sk_poll "$ROOT"
 assert_eq "$(jq -s --arg id "$ASK" '[.[] | select(.t == "resolved" and .id == $id)] | length' "$(sk_journal "$ROOT")")" "1" "restart consumes the close once"
 
-# --- a refused edit leaves one link reply and the Slack cause -----------------
+# --- a refused edit records the Slack cause ----------------------------------
 sk_lm "$ROOT" ask --item overseer --to owner --reserved --file "$(sk_text issue-refused 'Hold the scanner?')" --options hold,cut >"$SK_TMP/issue-refused.out" || exit 1
 REFUSED_ASK="$(sed 's/^id=//' "$SK_TMP/issue-refused.out")"
 sk_poll "$ROOT"
@@ -180,12 +180,12 @@ sk_ctl /_test/fault "{\"method\":\"chat.update\",\"ts\":\"$REFUSED_TS\",\"error\
 confirm_ask_issue "$ROOT" "$REFUSED_ASK" "$REFUSED_URL" || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ROOT"
-assert_eq "$RC" "0" "a refused edit can fall back during the same poll"
+assert_eq "$RC" "0" "a permanent edit refusal leaves the relay poll healthy"
 sk_poll "$ROOT"
-assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.C001[] | select(.text | contains(\"$REFUSED_URL\")) | [.thread_ts, .text] | join(\"|\")")" \
-  "0|1|1|$REFUSED_TS|[Ask issue]($REFUSED_URL)" "a refused edit leaves exactly one link reply across restart"
-assert_eq "$(jq -r --arg id "$REFUSED_ASK:issue" 'select(.t == "out" and .id == $id and .state == "retry") | [.reason, .error] | join("|")' "$(sk_journal "$ROOT")")" \
-  "slack-api-failed|cant_update_message" "the relay journals Slack's edit refusal before sending the link reply"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "0|1|0" "a refused edit posts nothing and stays settled across restart"
+assert_eq "$(jq -r --arg id "$REFUSED_ASK:issue" 'select(.t == "out" and .id == $id and .state == "refused") | [.reason, .error] | join("|")' "$(sk_journal "$ROOT")")" \
+  "slack-api-failed|cant_update_message" "the relay journals Slack's edit refusal and error"
 sk_lm "$ROOT" resolve --item overseer --id "$REFUSED_ASK" >/dev/null || exit 1
 
 # --- a chat answer and a deadline default appear in the thread ------------------
@@ -1283,7 +1283,22 @@ sk_poll "$ISSUE_ROOT"
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$REBOUND_URL\")) | .ts")|$(asks "$ISSUE_CH" "$DELEGATED_URL")" \
   "0|1|0|$REPLACEMENT_TS|0" "restart neither repeats an uncertain edit nor replies with a duplicate issue link"
 
-# A channel-level fallback can age out while its original presentation is retained.
+# The ask closed through the mailbox before the relay could present it.
+UNMAPPED="jarvis-$(printf '%064d' 5)"
+declare_issue_presentation "$UNMAPPED" 'Keep the unposted plan?' || exit 1
+UNMAPPED_URL=https://linear.app/fixture/issue/BRAD-5
+confirm_delegated_issue "$UNMAPPED" 6 "$UNMAPPED_URL" || exit 1
+RESOLUTION_EVENT="$(printf '%064d' 7)"
+jq -cn --arg event "$RESOLUTION_EVENT" '{event:{id:$event,kind:"resolution",text:"Closed"}}' >"$SK_TMP/delegated-close" &&
+  sk_lm "$ISSUE_ROOT" present --item overseer --id "$UNMAPPED" --presenter "$UNMAPPED" --file "$SK_TMP/delegated-close" >/dev/null || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
+sk_poll "$ISSUE_ROOT"
+sk_poll "$ISSUE_ROOT"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "0|0|0" "an issue follow-up without a presentation posts nothing across restart"
+assert_eq "$(jq -r --arg id "$UNMAPPED-$(printf '%064d' 6)" 'select(.t == "out" and .id == $id and .state == "refused") | .reason' "$(sk_journal "$ISSUE_ROOT")")" \
+  "presentation-unavailable" "the relay records why it could not edit the unposted presentation"
+
 compact_issue_past_horizon() {
   PYTHONPATH="${SK_BIN%/*}/lib" python3 -c 'import pathlib, sys, time; from store import compact; compact(pathlib.Path(sys.argv[1]), time.time() + 86400)' "$1"
 }
@@ -1294,6 +1309,7 @@ expire_issue_ask() { # ROOT ASK
     mv -- "$SK_TMP/issue-overdue.jsonl" "$box"
 }
 
+# Slack no longer has the message, but the relay still knows its stamp.
 DELETED_ASK="$(sk_lm "$ISSUE_ROOT" ask --item overseer --to owner --reserved --wait 900 \
   --file "$(sk_text deleted-ask 'Keep the old plan?')" --options keep,drop)" || exit 1
 DELETED_ASK="${DELETED_ASK#id=}"
@@ -1301,21 +1317,15 @@ sk_poll "$ISSUE_ROOT"
 DELETED_TS="$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"Keep the old plan?\")) | .ts")"
 [ -n "$DELETED_TS" ] || exit 1
 sk_ctl /_test/delete "{\"channel\":\"$ISSUE_CH\",\"ts\":\"$DELETED_TS\"}" >/dev/null || exit 1
-DELETED_URL=https://linear.app/fixture/issue/BRAD-5
-confirm_ask_issue "$ISSUE_ROOT" "$DELETED_ASK" "$DELETED_URL" || exit 1
+confirm_ask_issue "$ISSUE_ROOT" "$DELETED_ASK" https://linear.app/fixture/issue/BRAD-9 || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$ISSUE_ROOT"
-assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${ISSUE_CH}[] | select(.text | contains(\"$DELETED_URL\")) | (.thread_ts // \"channel\")")" \
-  "0|1|1|channel" "a deleted ask falls back to one issue link in the channel"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "0|1|0" "a deleted ask receives no standalone issue link"
 compact_issue_past_horizon "$ISSUE_ROOT" || exit 1
 sk_poll "$ISSUE_ROOT"
-assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(asks "$ISSUE_CH" "$DELETED_URL")" \
-  "0|1|1|1" "compaction keeps the fallback receipt with its retained ask"
-FALLBACK_TS="$(sk_state "first(.messages.${ISSUE_CH}[] | select(.text | contains(\"$DELETED_URL\"))) | .ts")"
-FALLBACK_REPLY="$(sk_inject "$ISSUE_CH" U001 'Follow up on this link.' "$FALLBACK_TS")" || exit 1
-sk_poll "$ISSUE_ROOT"
-assert_eq "$(jq -r --arg d "$ISSUE_CH:$FALLBACK_REPLY" 'select(.delivery_id == $d) | [.kind, .thread_ts, .parent.ts, .parent.envelope] | join("|")' "$(sk_box "$ISSUE_ROOT")/to-lane.jsonl")" \
-  "directive|$FALLBACK_TS|$FALLBACK_TS|$DELETED_ASK:issue" "a reply after compaction carries the actual fallback thread and its relay envelope"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)" \
+  "0|1|0" "compaction preserves the terminal refusal without repeating the edit"
 sk_lm "$ISSUE_ROOT" resolve --item overseer --id "$DELETED_ASK" >/dev/null || exit 1
 
 # Older mailbox writers let the overdue reminder move the ask without retaining its first thread.
@@ -1329,12 +1339,13 @@ MOVED_ASK="${MOVED_ASK#id=}"
 sk_poll "$MOVED_ROOT"
 MOVED_FIRST="$(sk_state ".messages.${MOVED_CH}[] | select(.text | contains(\"Keep the replacement plan?\")) | .ts")"
 [ -n "$MOVED_FIRST" ] || exit 1
-sk_ctl /_test/delete "{\"channel\":\"$MOVED_CH\",\"ts\":\"$MOVED_FIRST\"}" >/dev/null || exit 1
 MOVED_URL=https://linear.app/fixture/issue/BRAD-8
 confirm_ask_issue "$MOVED_ROOT" "$MOVED_ASK" "$MOVED_URL" || exit 1
+sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$MOVED_ROOT"
-assert_eq "$RC|$(sk_state ".messages.${MOVED_CH}[] | select(.text == \"[Ask issue]($MOVED_URL)\") | (.thread_ts // \"channel\")")" \
-  "0|channel" "the legacy ask posts its issue fallback before the overdue rebind"
+assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(sk_state ".messages.${MOVED_CH}[] | select(.text | contains(\"$MOVED_URL\")) | .ts")" \
+  "0|1|0|$MOVED_FIRST" "the legacy ask receives its issue link before the overdue rebind"
+sk_ctl /_test/delete "{\"channel\":\"$MOVED_CH\",\"ts\":\"$MOVED_FIRST\"}" >/dev/null || exit 1
 expire_issue_ask "$MOVED_ROOT" "$MOVED_ASK" || exit 1
 sk_poll "$MOVED_ROOT"
 MOVED_TS="$(sk_state ".messages.${MOVED_CH}[] | select(.text | contains(\"Keep the replacement plan?\")) | .ts")"
@@ -1344,7 +1355,7 @@ compact_issue_past_horizon "$MOVED_ROOT" || exit 1
 sk_ctl /_test/calls-reset >/dev/null || exit 1
 sk_poll "$MOVED_ROOT"
 assert_eq "$RC|$(calls_of chat.update)|$(calls_of chat.postMessage)|$(asks "$MOVED_CH" "$MOVED_URL")" \
-  "0|0|0|1" "compaction keeps the issue receipt after the ask moves and its replacement is deleted"
+  "0|0|0|0" "compaction keeps the issue receipt after the ask moves and its replacement is deleted"
 
 # A temporary permalink failure waits. A definite deletion leaves an editable ask.
 REF_TS="$(sk_inject "$ISSUE_CH" U001 'Start from this conversation.')" || exit 1
