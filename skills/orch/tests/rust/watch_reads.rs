@@ -4820,6 +4820,67 @@ fn priority_queue_outranks_lower_parked_resume() {
 }
 
 #[test]
+fn priority_resume_outranks_ready_work_after_a_non_merge_release() {
+    if !isolated_row("priority_resume_outranks_ready_work_after_a_non_merge_release") {
+        return;
+    }
+
+    let queue_park = json!({"repo": "owner/repo", "pr": 12, "at": SINCE, "head": HEAD_12});
+    let mut ask_park = queue_park.clone();
+    ask_park["ask"] = json!("wait-for-answer");
+    let mut hold_park = queue_park.clone();
+    hold_park["hold"] = json!(true);
+    let dependency_park = json!({"until_repo": "owner/repo", "until_pr": 8, "at": SINCE});
+    let disarmed = reducer_pull(12, HEAD_12, "APPROVED", false, 0);
+    let mut unread = disarmed.clone();
+    unread["reviewDecision"] = json!("INVALID");
+    let other_pull = reducer_pull(13, HEAD_12, "APPROVED", false, 0);
+
+    for (case, park, pulls, expected) in [
+        (
+            "disarmed",
+            queue_park.clone(),
+            vec![disarmed.clone()],
+            "outranked by=KEN-8",
+        ),
+        ("manual ask", ask_park, vec![disarmed.clone()], "ready"),
+        ("hold", hold_park, vec![disarmed], "ready"),
+        ("unread PR", queue_park.clone(), vec![unread], "ready"),
+        ("different PR", queue_park, vec![other_pull], "ready"),
+        (
+            "closed dependency",
+            dependency_park,
+            vec![],
+            "outranked by=KEN-8",
+        ),
+    ] {
+        let mut world = parked_merge_world();
+        world.linear("teams get", json!({"body": {"key": "KEN"}}));
+        world.pulls("owner/repo", pulls);
+        if case == "closed dependency" {
+            let mut closed = merged_pull(8, "dependency");
+            closed["merged_at"] = Value::Null;
+            world.gh("repos/owner/repo/pulls/8", json!({"body": closed}));
+        }
+        let mut parked = queue_lane(&world, "KEN-8", "parked", None, &["src/b.sh"]);
+        parked["parked"] = park;
+        parked["checkout"] = json!(world.dir.path());
+        world.write_fleet(
+            &json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [parked]}),
+        );
+        let items = [
+            item("KEN-Q", SINCE, "Todo", "unstarted", json!(3), &[]),
+            item("KEN-8", SINCE, "In Progress", "started", json!(2), &[]),
+        ];
+        let lines = priority_heartbeat(&mut world, &items, "1", false);
+        assert!(
+            lines.contains(&format!("launch-queue KEN-Q verdict={expected}")),
+            "{case}: {lines:?}"
+        );
+    }
+}
+
+#[test]
 fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
     if !isolated_row("priority_owed_candidate_outranks_only_ready_work_it_can_displace") {
         return;

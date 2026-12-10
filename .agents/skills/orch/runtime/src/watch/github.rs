@@ -137,6 +137,14 @@ pub struct Inventory {
 }
 
 impl Inventory {
+    fn release_park(&mut self, lane: &Lane) {
+        if lane.status == LaneStatus::Parked
+            && let Some(park) = lane.extra.get("parked")
+        {
+            self.released_parks.insert(lane.item.clone(), park.clone());
+        }
+    }
+
     pub(super) fn park_released(&self, lane: &Lane) -> bool {
         lane.extra.get("parked").is_some_and(|park| {
             park.get("hold").and_then(Value::as_bool) != Some(true)
@@ -1614,7 +1622,10 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
     };
     let mut read = read(&gh, &inputs, tick.baseline, ctx)?;
     let audits = audit_repositories(&ctx.repos, &ctx.settings);
-    read.inventory.pr_watch = pr_watch::pass(
+    let pr_watch::Reduction {
+        context,
+        resume_prs,
+    } = pr_watch::pass(
         &gh,
         &ctx.pr_watch,
         &reducer_repositories(&ctx.repos, &ctx.settings),
@@ -1622,6 +1633,17 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         tick.baseline,
         &mut read.produced,
     )?;
+    read.inventory.pr_watch = context;
+    if !resume_prs.is_empty() {
+        for entry in merge_items(&lanes) {
+            if entry
+                .parked_key
+                .is_some_and(|key| resume_prs.contains(&key))
+            {
+                read.inventory.release_park(entry.lane);
+            }
+        }
+    }
     outside::pass(
         &gh,
         &ctx.settings,
@@ -2284,13 +2306,7 @@ fn merged(
             (None, false) => false,
             (Some(TerminalState::Completed | TerminalState::Canceled), _) => true,
             (Some(TerminalState::Open), _) | (None, true) => {
-                if entry.parked
-                    && let Some(park) = entry.lane.extra.get("parked")
-                {
-                    inventory
-                        .released_parks
-                        .insert(entry.item.clone(), park.clone());
-                }
+                inventory.release_park(entry.lane);
                 let (repo, pr) = key.rsplit_once('#').unwrap_or((key, ""));
                 produced.events.push(Event::ParkedMerged {
                     item: entry.item.clone(),
@@ -2330,6 +2346,9 @@ fn merged(
                     ));
                 }
             };
+            if state == "CLOSED" {
+                inventory.release_park(entry.lane);
+            }
             let target = format!("{repo}#{until}");
             let key = format!("{target} {state}");
             if baseline.get(PARKED_UNTIL_ROW, &entry.item) != Some(key.as_str())
@@ -3987,6 +4006,21 @@ pub fn row_kinds() -> [&'static str; 13] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_matches_only_the_observed_park_attempt() {
+        let mut lane: Lane = serde_json::from_value(serde_json::json!({
+            "item": "KEN-1", "status": "parked",
+            "parked": {"repo": "owner/repo", "pr": 7, "at": "2026-10-01T00:00:00Z"}
+        }))
+        .unwrap();
+        let mut inventory = Inventory::default();
+        inventory.release_park(&lane);
+        assert!(inventory.park_released(&lane));
+
+        lane.extra.get_mut("parked").unwrap()["at"] = "2026-10-01T01:00:00Z".into();
+        assert!(!inventory.park_released(&lane));
+    }
 
     #[test]
     fn a_partial_merge_row_defers_local_delivery_until_precedence_is_known() {
