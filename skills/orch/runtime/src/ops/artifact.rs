@@ -85,6 +85,9 @@ pub struct StampRound {
     pub source: Option<String>,
     #[arg(long)]
     pub finding_occurrences_file: Option<PathBuf>,
+    /// Validate an approved existing HEAD from the original fix round's base.
+    #[arg(long, num_args = 2, value_names = ["FIX_ROUND", "HEAD"], conflicts_with_all = ["adds", "cut"])]
+    pub validation_only_from: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -667,6 +670,11 @@ fn round_record(id: &Identity) -> Result<Value> {
                     == a.len()
         })
         || !(r["cut"].is_null() || r["cut"].is_boolean())
+        || !(r["validation_only"].is_null()
+            || (r["validation_only"]["head"].as_str().is_some_and(sha)
+                && r["validation_only"]["from_round"]
+                    .as_str()
+                    .is_some_and(|source| source != id.round_id && token(source).is_ok())))
     {
         return Err(refuse("round-schema", path.display()));
     }
@@ -808,8 +816,49 @@ pub fn stamp(r: &StampRound, cut: bool, env: &Env) -> Result<Answer> {
     if let Some(source) = &r.source {
         token(source)?;
     }
-    let base = git(&r.id.worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let mut record = json!({"schema_version": 2, "round_id": r.id.round_id, "issue": r.id.issue, "base_sha": base, "delegated_at": env.now_secs, "adds": adds, "cut": cut || r.cut, "source": r.source, "items": items});
+    let head = git(&r.id.worktree, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let mut record = json!({"schema_version": 2, "round_id": r.id.round_id, "issue": r.id.issue, "base_sha": head, "delegated_at": env.now_secs, "adds": adds, "cut": cut || r.cut, "source": r.source, "items": items});
+    if let [from_round, approved_head] = r.validation_only_from.as_slice() {
+        if cut {
+            return Err(refuse("validation-only-source", "a cut edits the worktree"));
+        }
+        token(from_round)?;
+        if from_round == &r.id.round_id {
+            return Err(refuse("validation-only-source", from_round));
+        }
+        let prior = round_record(&Identity {
+            worktree: r.id.worktree.clone(),
+            issue: r.id.issue.clone(),
+            round_id: from_round.clone(),
+        })?;
+        if !prior["validation_only"].is_null() || prior["items"] != record["items"] {
+            return Err(refuse("validation-only-source", from_round));
+        }
+        if approved_head != &head
+            || !git(
+                &r.id.worktree,
+                &["status", "--porcelain", "--untracked-files=all"],
+            )?
+            .is_empty()
+        {
+            return Err(refuse(
+                "validation-only-head",
+                format!(
+                    "approved={approved_head} HEAD={head}; requires the approved commit and a clean worktree"
+                ),
+            ));
+        }
+        let base = prior["base_sha"].as_str().expect("round schema");
+        if base == head || !ancestor(&r.id.worktree, base, &head)? {
+            return Err(refuse(
+                "validation-only-base",
+                format!("round={from_round} base={base} HEAD={head}; requires a strict ancestor"),
+            ));
+        }
+        record["base_sha"] = prior["base_sha"].clone();
+        record["adds"] = prior["adds"].clone();
+        record["validation_only"] = json!({"from_round": from_round, "head": head});
+    }
     if let Some(path) = &r.finding_occurrences_file {
         let findings = json_file(path, "findings-input")?;
         if !["none", "unknown"].contains(&findings["prior"].as_str().unwrap_or_default())
@@ -1153,6 +1202,14 @@ const OFF_BASE: &str = "the run head does not contain the round base";
 /// validated.
 fn bind_run(settings: &Settings, r: &WriteReturn, run: &Run, commit: &str) -> Result<String> {
     let round = round_record(&r.id)?;
+    if let Some(head) = round["validation_only"]["head"].as_str()
+        && commit != head
+    {
+        return Err(refuse(
+            "run-off-round",
+            format!("validation-only HEAD={head} receipt commit={commit}"),
+        ));
+    }
     let base = round["base_sha"].as_str().expect("round schema");
     let tree = run_tree(&r.id, run)?;
     let carried = carries(settings, &r.id, run, base, &tree)?;
@@ -1898,12 +1955,11 @@ fn hand_over(settings: &Settings, r: &WriteReturn, commit: &str) -> Result<bool>
         None => return Err(refuse("handover-final", "group=unrecorded")),
     }
     let delegated = if r.kind == "fix" {
-        Some(
-            round_record(&r.id)?["base_sha"]
-                .as_str()
-                .expect("round schema")
-                .to_owned(),
-        )
+        let round = round_record(&r.id)?;
+        if !round["validation_only"].is_null() {
+            return Err(refuse("handover-unmoved", "validation-only round"));
+        }
+        Some(round["base_sha"].as_str().expect("round schema").to_owned())
     } else {
         snapshot.as_ref().and_then(|s| {
             s.doc
@@ -2989,6 +3045,13 @@ fn check_evaluate(settings: &Settings, r: &CheckReturn) -> Result<Answer> {
     if v["validate"] == "not-run" && commit != git(&repo, &["rev-parse", "HEAD"])? {
         return Ok(emit("head_moved", None, None, &[]));
     }
+    if let Some(head) = round
+        .as_ref()
+        .and_then(|round| round["validation_only"]["head"].as_str())
+        && (commit != head || git(&repo, &["rev-parse", "HEAD"])? != head)
+    {
+        return Ok(emit("head_moved", None, None, &[]));
+    }
     let warning = if ancestor(&repo, commit, "HEAD")? {
         None
     } else {
@@ -3524,7 +3587,7 @@ pub fn recover(settings: &Settings, r: &RecoverRound, env: &Env) -> Result<Answe
         };
         let mut at_head = false;
         if commits == "none" {
-            at_head = head == base;
+            at_head = head == round["validation_only"]["head"].as_str().unwrap_or(base);
         } else {
             for commit in commits
                 .split([',', ' ', '\t'])

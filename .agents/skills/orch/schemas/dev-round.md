@@ -35,15 +35,17 @@ The optional `finding_occurrences` holds the `result` of the pre-stamp `orch-run
 | `schema_version` | Yes | constant `2` | Record schema version |
 | `round_id` | Yes | `--round-id` | The round's token |
 | `issue` | Yes | `--issue` | The normalized workflow-state key |
-| `base_sha` | Yes | read from `HEAD` | The commit at delegation |
+| `base_sha` | Yes | read from `HEAD` or the original fix stamp | The comparison base |
 | `delegated_at` | Yes | read from the clock | The epoch second of the round's first stamp |
 | `adds` | Yes | `--adds "PATH [PATH...]"` | The exact protected additions the round may make |
 | `cut` | Yes | `--cut`, or the `round cut` verb | Whether the round was declared a branch cut |
 | `source` | Yes | `--source NAME` | The brief's `Source:` value |
 | `items` | Yes, at least one | `--items-file` or `--item N TEXT REACH` | The delegated items |
+| `validation_only` | For a validation-only replacement | `--validation-only-from FIX_ROUND HEAD` | The original fix stamp's token in `from_round` and the approved commit in `head` |
 
 - `round_id` equals the name's token and the round's `dev_round_id`.
 - `base_sha` is exactly 40 lowercase hex characters. A reader refuses anything else.
+- A [validation-only replacement](../workflows/dev-fix.md#validation-only-replacement) takes `base_sha` and `adds` from the original fix stamp. The stamp requires the same items in the same order, clean HEAD at `validation_only.head`, and `base_sha` strictly before that commit on its ancestry. It accepts a source from the same worktree and issue, distinct from the new round and itself stamped for a fix.
 - `delegated_at`: an identical retry keeps it; identity compares every other field.
 - `adds`: an empty array allows none.
 - `cut`: a reader takes a missing or `null` `cut` as `false` and refuses any other non-boolean.
@@ -121,7 +123,7 @@ The record is input, never a receipt. It proves what was delegated, not that any
 
 The gate checks additions only. Outside a fold, Git detects moves and renames and excludes them from the check.
 
-`base_sha` records the round's starting tree. A file already there is not this round's, so a later round does not refuse an addition an earlier round authorized.
+The gate compares from the tree at `base_sha`. A validation-only replacement uses the original fix round's starting tree and its protected additions. Other rounds start at their own delegation HEAD.
 
 Where a rebase moved that commit off the branch, the receipt check projects it to a rewritten commit in `HEAD`'s ancestry:
 

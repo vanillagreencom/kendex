@@ -180,6 +180,7 @@ The writer reports `validate-disagrees` when `--validate` differs from the named
 
 A `fix` receipt that names a run must bind it to its round record ([dev-round.md](dev-round.md)), or the writer refuses `run-off-round`:
 
+- For an authorized [validation-only replacement](../workflows/dev-fix.md#validation-only-replacement), the stamp carries the original fix round's `base_sha` and records the approved HEAD. A run comparing from that base uses the round-base proof rule below. The receipt names the approved HEAD, which must still be the worktree's HEAD at acceptance.
 - A `pass` or `no-verdict` run validated the receipt's committed tree. A `FAILING` run binds over the tree it ran, staged work included, and the receipt stores that tree as `validate_tree`.
 - The run's HEAD contains the record's `base_sha`; or the base's tree is the run's tree; or the run's start record names that base as its `validate-base`; or the run's HEAD contains the base's rewritten commit in the worktree-private `kendex-rebase-map` (ordered hops per [workflow-state.md](workflow-state.md), `rebase_map` rules). Where no map file stands, the rewritten commit is the first one the item record's `rebase_map` maps the base to, hop by hop, that the worktree's HEAD contains.
 - A run directory whose start record names no tree, and a foreground record, prove their recorded HEAD's tree only while that HEAD is the worktree's HEAD and `git status --porcelain --untracked-files=all` prints nothing.

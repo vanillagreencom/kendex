@@ -547,6 +547,7 @@ mod dev_artifacts {
         let path = PathBuf::from(a["path"].as_str().unwrap());
         let first = fs::read(&path).unwrap();
         let stamped: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(stamped["base_sha"], w.head());
         assert!(stamped["delegated_at"].as_u64().unwrap() >= before);
         assert_eq!(w.stamp("r1")["path"], a["path"]);
         assert_eq!(fs::read(&path).unwrap(), first);
@@ -3889,6 +3890,146 @@ mod dev_artifacts {
                 .output()
                 .unwrap()
         }
+    }
+
+    #[test]
+    fn validation_only_round_binds_a_range_from_the_original_fix_base() {
+        let w = World::new();
+        w.with_origin();
+        w.commit("branch.txt");
+        let base = w.head();
+        result(&w.call(
+            &["round", "stamp"],
+            "r1",
+            &[
+                "--item",
+                "1",
+                "repair parser",
+                "app.txt CLI input",
+                "--adds",
+                "tools/fix-fixture",
+            ],
+        ));
+        w.commit("app.txt");
+        w.commit("tools/fix-fixture");
+        let approved = w.head();
+
+        let round = w.begin_with(&json!({"op": "begin-round", "kind": "dev"}));
+        let args = [
+            "--item",
+            "1",
+            "repair parser",
+            "app.txt CLI input",
+            "--validation-only-from",
+            "r1",
+            &approved,
+        ];
+        result(&w.call(&["round", "stamp"], &round, &args));
+        let path = w.round_path(&round);
+        let first = fs::read(&path).unwrap();
+        let stamp: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(stamp["base_sha"], base);
+        assert_eq!(
+            stamp["validation_only"],
+            json!({"from_round":"r1","head":approved})
+        );
+        result(&w.call(&["round", "stamp"], &round, &args));
+        assert_eq!(fs::read(&path).unwrap(), first);
+
+        let run = w.range_run("cited", &base);
+        fs::write(run.join("paths"), "app.txt\ntools/fix-fixture\n").unwrap();
+        let mut stage = World::ledger_stage(&run);
+        stage["round_id"] = json!(round);
+        let mut doc = w.doc();
+        doc["stages"].as_array_mut().unwrap().push(stage);
+        fs::write(w.item(), doc.to_string()).unwrap();
+        result(&w.range_write(&round, &run));
+        assert_eq!(w.check(&round)["verdict"], "accept");
+
+        w.commit("later.txt");
+        refused(&w.range_write(&round, &run), "run-off-round");
+        assert_eq!(w.check(&round)["reason"], "head_moved");
+    }
+
+    #[test]
+    fn validation_only_round_refuses_invalid_sources_and_checkouts() {
+        let w = World::new();
+        let first = w.head();
+        w.stamp("valid");
+        w.commit("fix.txt");
+        let approved = w.head();
+        w.stamp("equal");
+        let sibling = git(
+            &w.wt,
+            &["commit-tree", &w.tree(), "-p", &first, "-m", "sibling"],
+        );
+        let stamp: Value =
+            serde_json::from_slice(&fs::read(w.round_path("valid")).unwrap()).unwrap();
+        for (id, issue, base) in [
+            ("sibling", "issue-8", sibling.as_str()),
+            ("other-issue", "issue-9", first.as_str()),
+        ] {
+            let mut fixture = stamp.clone();
+            fixture["round_id"] = json!(id);
+            fixture["issue"] = json!(issue);
+            fixture["base_sha"] = json!(base);
+            fs::write(w.round_path(id), fixture.to_string()).unwrap();
+        }
+        let cases = [
+            (
+                "missing",
+                approved.as_str(),
+                "repair parser",
+                "round-missing",
+            ),
+            ("new", &approved, "repair parser", "validation-only-source"),
+            ("other-issue", &approved, "repair parser", "round-schema"),
+            (
+                "valid",
+                &approved,
+                "different item",
+                "validation-only-source",
+            ),
+            ("valid", &first, "repair parser", "validation-only-head"),
+            ("equal", &approved, "repair parser", "validation-only-base"),
+            (
+                "sibling",
+                &approved,
+                "repair parser",
+                "validation-only-base",
+            ),
+        ];
+        for (source, head, item, key) in cases {
+            let args = [
+                "--item",
+                "1",
+                item,
+                "app.txt CLI input",
+                "--validation-only-from",
+                source,
+                head,
+            ];
+            refused(&w.call(&["round", "stamp"], "new", &args), key);
+            assert!(!w.round_path("new").exists(), "{source} {head}");
+        }
+        fs::write(w.wt.join("uncommitted.txt"), "pending").unwrap();
+        refused(
+            &w.call(
+                &["round", "stamp"],
+                "new",
+                &[
+                    "--item",
+                    "1",
+                    "repair parser",
+                    "app.txt CLI input",
+                    "--validation-only-from",
+                    "valid",
+                    &approved,
+                ],
+            ),
+            "validation-only-head",
+        );
+        assert!(!w.round_path("new").exists());
     }
 
     #[test]
