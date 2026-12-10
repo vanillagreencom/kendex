@@ -306,13 +306,9 @@ def checkpoint_index(lines):
 def set_checkpoint(lines, identity, stamp, logged, sessions=()):
     """Point State's Checkpoint line at record identity, written at stamp, after the confirmed records in logged.
 
-    logged is the log's records before this one. The covered range keeps the
-    line's first id if logged holds it. Otherwise it starts at the first
-    logged record, or at identity when logged is empty. Coverage starts
-    after the line's last id if logged holds it, or at the start of logged.
-    The range ends at identity if all checked records are confirmed, or at
-    the preceding live record when one is unconfirmed. It reads log none
-    when no live record is covered. The line keeps its session unless
+    logged holds the records before this write. Only live ids carry prior
+    coverage forward. The first unconfirmed record stops coverage.
+    The line keeps its session unless
     sessions, the identities of the entry this record set, are given and it
     names none of them. A missing line is added at the end of State.
     """
