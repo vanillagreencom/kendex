@@ -196,9 +196,10 @@ enum Verb {
     /// to `PATH.exit`; with `--owner`, it then sends that lane a `job-end`
     /// directive and writes how the send went as the log's last line.
     /// An unconfined launch without an owner reports the exit to the watch
-    /// when its watch log stands or `--state-dir` names its directory. Exit 0
-    /// started, 75 possibly started (keep the record and start nothing
-    /// again), 1 `job-launch-failed` with nothing started.
+    /// from the main checkout when its log stands, or when `--state-dir`
+    /// names the watch directory. Exit 0 started, 75 possibly started
+    /// (keep the record and start nothing again), 1 `job-launch-failed`
+    /// with nothing started.
     LaunchJob {
         /// The job's name, which names its unit.
         #[arg(long)]
@@ -1635,8 +1636,10 @@ fn job_watch_log(flags: &Flags) -> Result<Option<PathBuf>> {
         }
         Err(e) => return Err(e),
     };
-    let fleet = record::fleet_path(&settings.state_dir);
     if flags.state_dir.is_none() {
+        if settings.roots.project != settings.roots.common {
+            return Ok(None);
+        }
         let log = settings.state_dir.join(watch::claim::LOG_FILE);
         if !log
             .try_exists()
@@ -1646,6 +1649,7 @@ fn job_watch_log(flags: &Flags) -> Result<Option<PathBuf>> {
         }
     }
     settings.tell_skipped();
+    let fleet = record::fleet_path(&settings.state_dir);
     Ok(Some(watch::Paths::of(&fleet)?.log))
 }
 

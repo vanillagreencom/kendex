@@ -7642,10 +7642,23 @@ fn an_overseers_detached_job_publishes_its_unit_and_exit_to_the_fleet_watch() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     git_checkout(&root);
+    for args in [
+        &["config", "gc.auto", "0"][..],
+        &["config", "maintenance.auto", "false"][..],
+        &["commit", "-q", "--allow-empty", "-m", "base"][..],
+        &["worktree", "add", "-q", "--detach", "lane", "HEAD"][..],
+    ] {
+        let git = program("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git {args:?}: {}", stderr(&git));
+    }
+    let linked = root.join("lane");
     let bin = root.join("bin");
-    let run_dir = root.join("home run");
     let default_state = root.join("tmp");
-    for directory in [&bin, &run_dir, &default_state, &root.join("other-state")] {
+    for directory in [&bin, &default_state, &root.join("other-state")] {
         std::fs::create_dir_all(directory).unwrap();
     }
     std::fs::write(
@@ -7660,16 +7673,20 @@ fn an_overseers_detached_job_publishes_its_unit_and_exit_to_the_fleet_watch() {
         );
     }
     let path = tool_path(&[bin.as_path()]);
-    for (name, state, flags, exit, next_line) in [
-        ("home-default", "tmp", &[][..], 3, "2"),
+    for (checkout, name, flags, exit, next_line, publishes) in [
+        (&root, "home-default", &[][..], 3, "2", true),
+        (&linked, "lane-default", &[][..], 3, "3", false),
         (
+            &linked,
             "home-explicit",
-            "other-state",
             &["--state-dir", "other-state"][..],
             0,
             "1",
+            true,
         ),
     ] {
+        let run_dir = checkout.join("home run");
+        std::fs::create_dir_all(&run_dir).unwrap();
         let run = format!("home run/{name}");
         let exit_arg = exit.to_string();
         let args = [
@@ -7685,23 +7702,23 @@ fn an_overseers_detached_job_publishes_its_unit_and_exit_to_the_fleet_watch() {
             "sh",
             &exit_arg,
         ];
-        let out = job_verb(&root, Some(Path::new(&path)), &[flags, &args].concat());
+        let out = job_verb(checkout, Some(Path::new(&path)), &[flags, &args].concat());
         assert!(out.status.success(), "{}", stderr(&out));
         let started = &reply(&out)["result"];
         assert_eq!(started["runner"], "systemd");
         let unit = started["unit"].as_str().unwrap();
-        let log = root.join(state).join("oversee-watch.log");
-        wait_until(
-            "the detached job appended its watch event",
-            secs(10),
-            || log.exists() && lines_of(&log).iter().any(|line| line.contains(name)),
-        );
-        assert_eq!(lines_of(&root.join(format!("{run}.exit"))), [exit_arg]);
+        let pid = lines_of(&bin.join("units").join(unit))[0].parse().unwrap();
+        wait_until("the detached job ended", secs(10), || !live(pid));
+        assert_eq!(lines_of(&checkout.join(format!("{run}.exit"))), [exit_arg]);
         let read = ["watch", "log", "--fleet", "--since", next_line];
-        let out = job_verb(&root, None, &[flags, &read].concat());
+        let out = job_verb(checkout, None, &[flags, &read].concat());
         assert!(out.status.success(), "{}", stderr(&out));
         let response = reply(&out);
         let lines = response["result"]["lines"].as_array().unwrap();
+        if !publishes {
+            assert!(lines.is_empty(), "{lines:?}");
+            continue;
+        }
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert_eq!(lines[0]["n"], next_line.parse::<u64>().unwrap());
         let payload = lines[0]["line"]
