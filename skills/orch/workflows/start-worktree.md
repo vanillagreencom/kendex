@@ -122,7 +122,7 @@ At the standard tier, read the result of a completed small-tier round:
    {"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"complete","commit":"[CONFIRMED_HEAD]","evidence":{"1":"[COMPARISON FINDING]"}}}}
    ```
 
-   Use `"evidence": {}` for an item with no boxes. The runtime requires its recorded confirmation for the exact item, round and HEAD and ties the evidence to the recorded summary comment before it calls Linear. Read the tracker outcome from `.result.report.tracker`. The hosted lane ends after the controller replies with that outcome or the refusal. Use the steps below for conventional completion.
+   Use `"evidence": {}` for an item with no boxes. Before calling Linear, the controller checks its recorded confirmation and live readback for the exact attempt, round and HEAD. The evidence cites the recorded summary comment. Read the tracker outcome from `.result.report.tracker`. The hosted lane ends after the controller replies with that outcome or the refusal. Use the steps below for conventional completion.
 
    For an approved Triage item in a confined local lane, report the held item and comparison to the overseer and stop before step 1. Leave the Linear item open for the controller's approved no-change route.
 

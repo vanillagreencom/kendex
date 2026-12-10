@@ -639,6 +639,14 @@ pub(super) fn begin_round(
         // A replacement can be minted in the same second as the previous
         // delegation. The old timestamp must not mark the fresh token as sent.
         record::delete(doc, "dev_delegated_at");
+        // Each launch supplies its attempt to the worker. Keep it with the
+        // minted token even when the next launch retains this item record.
+        match std::env::var(state::LANE_ATTEMPT_ENV) {
+            Ok(attempt) if !attempt.is_empty() => record::set(doc, "dev_round_attempt", attempt),
+            _ => {
+                record::delete(doc, "dev_round_attempt");
+            }
+        }
     }
     let rows = record::array_mut(path, doc, "stages")?;
     let mut superseded = Vec::new();

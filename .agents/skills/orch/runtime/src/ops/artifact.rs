@@ -419,6 +419,8 @@ fn identity(id: &Identity) -> Result<()> {
 pub struct HostedNoChangeProof {
     pub issue: String,
     pub round_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_attempt: Option<String>,
     pub commit: String,
     pub branch: String,
     pub start: u64,
@@ -433,6 +435,8 @@ pub struct HostedNoChangeProof {
 pub struct HostedRoundRead {
     pub issue: String,
     pub round_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_attempt: Option<String>,
     pub commit: String,
     pub start: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,6 +492,7 @@ impl HostedNoChangeProof {
     pub(super) fn matches_delegation(&self, delegation: &HostedRoundRead) -> bool {
         self.issue == delegation.issue
             && self.round_id == delegation.round_id
+            && self.launch_attempt == delegation.launch_attempt
             && self.commit == delegation.commit
             && self.start == delegation.start
     }
@@ -513,6 +518,7 @@ fn hosted_no_change_stage(path: &Path, doc: &record::Document, id: &Identity) ->
                 && stage.run_dir.is_none()
                 && stage.checkpoint_base.is_none()
                 && stage.exception.is_none()
+                && stage.authorization.is_none()
                 && matches!(
                     (stage.end, stage.outcome),
                     (None, None) | (Some(_), Some(StageOutcome::NoChange))
@@ -541,10 +547,11 @@ pub(super) fn hosted_open_round(
             &id.round_id,
         ));
     }
-    let commit = no_change_head(&id.worktree, &id.issue, doc, None)?;
+    let commit = no_change_checkout(&id.worktree, &id.issue, doc, None)?;
     Ok(HostedRoundRead {
         issue: id.issue.clone(),
         round_id: id.round_id.clone(),
+        launch_attempt: record::field(path, doc, "dev_round_attempt")?,
         commit,
         start: stage.start,
         sandbox: Some(Box::new(HostedSandbox::read(&id.worktree)?)),
@@ -579,11 +586,12 @@ pub(super) fn hosted_no_change_proof(
     if branch != text("branch") {
         return Err(refuse("hosted-no-change-branch-mismatch", branch));
     }
-    no_change_checkout(&id.worktree, &id.issue, doc, &commit)?;
+    no_change_checkout(&id.worktree, &id.issue, doc, Some(&commit))?;
     Ok((
         HostedNoChangeProof {
             issue: id.issue.clone(),
             round_id: id.round_id.clone(),
+            launch_attempt: record::field(path, doc, "dev_round_attempt")?,
             commit,
             branch,
             start: stage.start,
@@ -1699,7 +1707,7 @@ fn no_change<'a>(settings: &Settings, r: &'a WriteReturn, commit: &str) -> Resul
     let doc = crate::validate::load(&path)?
         .map(|snapshot| snapshot.doc)
         .unwrap_or_default();
-    no_change_checkout(worktree, issue, &doc, commit)?;
+    no_change_checkout(worktree, issue, &doc, Some(commit))?;
     let item = no_change_item(settings, issue, github.then_some(worktree))?;
     let approved = if linear {
         super::boxes::approved_checklist(settings, issue)
@@ -1784,7 +1792,7 @@ pub(super) fn hosted_checkout(worktree: &Path, issue: &str) -> Result<bool> {
     }
 }
 
-fn no_change_head(
+fn no_change_checkout(
     worktree: &Path,
     issue: &str,
     doc: &record::Document,
@@ -1807,16 +1815,6 @@ fn no_change_head(
             format!("commit={commit} head={head} delegated={delegated}"),
         ));
     }
-    Ok(head)
-}
-
-fn no_change_checkout(
-    worktree: &Path,
-    issue: &str,
-    doc: &record::Document,
-    commit: &str,
-) -> Result<()> {
-    no_change_head(worktree, issue, doc, Some(commit))?;
     let status = git(worktree, &["status", "--porcelain"])?;
     if !status.is_empty() {
         return Err(refuse(
@@ -1824,7 +1822,7 @@ fn no_change_checkout(
             status.lines().next().unwrap_or_default(),
         ));
     }
-    Ok(())
+    Ok(head)
 }
 
 pub(super) fn no_change_item(

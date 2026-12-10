@@ -84,7 +84,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    - An earlier preflight, the caller's or the start's, does not replace it.
    - For a bundle, this read gives the pending sub-issues and the parent's title.
 
-2. **Base.** On a retained relaunch of a hosted approved Linear mirror, hold the standing implementation round open and report the relaunch before recording a new base or minting a round. The controller's [hosted approved no-change route](#hosted-approved-no-change) holds the original binding. Otherwise record the checkout's HEAD as the round's base, `pre_delegate_sha`:
+2. **Base.** Record the checkout's HEAD as the round's base, `pre_delegate_sha`. On a hosted relaunch, record the HEAD of the launched checkout, including any rebase:
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-round","step":"base","worktree":"[WORKTREE_PATH]"}'
@@ -161,9 +161,11 @@ Run the steps below for every delegation: once for a single issue, once per grou
 
 ### Bind the implementation round
 
-For a single hosted approved Linear mirror whose implementation round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Before asking for a replacement round, compare the worktree's `git rev-parse HEAD` with `orch-runtime state get --item [ISSUE_ID] /pre_delegate_sha`. An unread value holds delegation. Where HEAD moved, keep the original baseline and delegate without the no-change option. Where HEAD matches, ask with the replacement token. Wait for the fleet controller to confirm the binding before recording the delegation time. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
+For a single hosted approved Linear mirror whose implementation round carries no exception, send `Hosted approved no-change: bind [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail). Wait for the fleet controller to confirm the binding before recording the delegation time. The controller follows [Hosted approved no-change](#hosted-approved-no-change).
 
-On a `hosted-no-change-relaunch` refusal, keep the hosted round open and report the refusal. The controller holds the original binding.
+If the controller reports `hosted-no-change-relaunch` for a round from a prior attempt, use this workflow's Base, Standing round and Mint the round steps on the current confirmed launch. Ask with the new token. If the current launch or its worktree is unconfirmed, report the refusal and wait for confirmation before minting its round.
+
+On a same-attempt replacement from [Stalled round](../references/skill-rules.md#stalled-round), a bind refusal with provider cause `no-change-moved` or `no-change-dirty` permits patch work with the recorded base. Tell the implementer the unbound round cannot end with no change.
 
 ### Single issue
 
@@ -372,7 +374,7 @@ Each row's steps:
   2. If B still fails, re-delegate only the missing commit, or the commit or revert of the leftover files.
   3. Do not proceed.
 - **`no-change`, pass.** Read the echoed `no_change` sentence in the original body from [start.md § Approved Triage checklist](start.md#approved-triage-checklist) for a mirror take-over, or in the item's description from § 2's read otherwise.
-  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). The lane ends when the controller confirms the tracker outcome or reports a refusal.
+  - For a hosted Linear mirror whose launch names an approved checklist, send `Hosted approved no-change: settle [DEV_ROUND_ID]` as the first line of a [lane-mail ask](../references/skill-rules.md#lane-mail) and wait for settlement. The controller follows [Hosted approved no-change](#hosted-approved-no-change). On `hosted-no-change-relaunch`, follow [Bind the implementation round](#bind-the-implementation-round) to mint a fresh round. The lane ends on a confirmed tracker outcome or another refusal.
   - For an approved Triage item in a confined local lane, report the held comparison and round to the overseer. Stop before Close The Round's Stages. Leave the round and Linear item open for the controller's approved no-change route.
   - Where it permits ending this round with no change → Close The Round's Stages with `no-change`, then Store Proposed Rules, then end the workflow and return `no-change` to the caller.
   - Where it does not, the round is final → Close The Round's Stages with `fail`, then Store Proposed Rules, then end the workflow and report.
@@ -448,10 +450,10 @@ On the fleet controller, write this request to scratch and run `orch-runtime op 
 {"op":"accept-result","round_id":"[DEV_ROUND_ID]","outcome":"no-change","end":{"hosted_no_change":{"mode":"bind"}}}
 ```
 
-1. On a `bind` ask, require `.result.report.state == "bound"` and reply with that result or the keyed refusal. The controller reads the owning host's open round and live HEAD before delegation. It keeps the binding for the item and round in its fleet record. A retained relaunch refuses `hosted-no-change-relaunch` before the controller asks the provider for HEAD.
+1. On a `bind` ask, require `.result.report.state == "bound"` and reply with that result or the keyed refusal. The controller binds the current confirmed launch, a fresh undelegated round and its clean HEAD before delegation. It reads GitHub independently to establish that HEAD is an ancestor of the default branch tip or equals the published item branch tip.
 2. On a `settle` ask, use `mode: "verify"`. Require `.result.report.state == "verified"`. Read `.result.report.proof` and the approved `.result.report.body`. Continue only when the clause permits the end and the summary supplies the comparison it requires.
-3. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The controller checks the approval and delegated HEAD before asking the host to close. The host's stage is provisional until the controller records the confirmed result.
-4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. On the same launch, retry the same request after an unconfirmed host reply or a failed summary post. A refusal holds completion with its cause.
+3. Change `mode` to `accept` and add the unchanged `proof` object beside it. Run the same command. The controller checks the current approval and bound HEAD, records the proof and asks the hosted record owner to close. The controller reads back the exact closed stage before recording confirmation. The shared host account can invoke the stage transition. Only the controller's confirmation authorizes tracker completion.
+4. Require `.result.report.state == "accepted"`, a confirmed summary and matching `completion.issue`, `completion.round_id` and `completion.commit`. On the same launch, retry the same request after an unconfirmed host reply or a failed summary post. A matching closed stage keeps its original end. After a relaunch, require a fresh round on the current attempt even when the prior attempt's stage closed before the reply was lost.
 5. Complete the tracker item through [start-worktree.md § 2](start-worktree.md#2-implement) from the controller checkout. Reply to the lane with the tracker outcome or refusal.
 
 ### The exception file

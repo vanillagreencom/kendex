@@ -4226,9 +4226,9 @@ WORKTREE_SETUP_CMD = 'mkdir -p tmp; SECRET=; if test -f .env.local; then . ./.en
         self.assertEqual((clone / ".git/lane-host-item").read_text(), "OTHER-1\n")
         self.assertEqual((worktree / "tmp/other.json").read_text(), "keep")
         original = self.script.read_text()
-        answer = 'owner == b"other" and not worktree_exists(row, item):'
+        answer = 'owner == b"other"'
         self.assertEqual(original.count(answer), 1)
-        self.script.write_text(original.replace(answer, "False:"))
+        self.script.write_text(original.replace(answer, "False"))
         for verb, extra, _ in answers:
             with self.subTest(control=verb):
                 result, _ = ask(verb, extra)
