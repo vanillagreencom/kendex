@@ -694,9 +694,16 @@ pub fn copilot_turn_start_before(home: &Path, session: &str, stop_ms: u64) -> Re
 }
 
 /// Whether the lead's current turn ended Autopilot with `task_complete`.
-/// Copilot writes `session.task_complete` to its native event log; a later
-/// delivered prompt starts a new turn.
+/// The [agentStop / Stop] hook documents only `end_turn` for
+/// `stopReason` / `stop_reason`, so it cannot distinguish `task_complete`
+/// from an ordinary turn end. Instead, read the persisted
+/// [`session.task_complete`] event from the bound session's native
+/// `events.jsonl` at or before the hook timestamp. A later delivered prompt
+/// starts a new turn.
 /// Older Stop payloads without a time take the latest such event.
+///
+/// [agentStop / Stop]: https://docs.github.com/en/copilot/reference/hooks-reference#agentstop--stop
+/// [`session.task_complete`]: https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop#sessiontask_complete
 pub fn copilot_task_completed(home: &Path, session: &str, stop_ms: Option<u64>) -> Reading<bool> {
     read_copilot_turn_event(home, session, |event, at| {
         stop_ms
