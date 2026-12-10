@@ -205,18 +205,24 @@ fn ready_names_a_codex_seat_linked_outside_its_grants() {
         database_link.display(),
         database.display()
     )));
+    let writable_dirs = std::env::join_paths([database_dir, shared.join("sessions")]).unwrap();
     let (lines, _) = ready_in(
         &root,
         &["--duty", "launch"],
         &[
             ("AGENT_RUNTIME_ACCOUNT_DIRS", &dirs),
-            ("ORCH_LANE_WRITABLE", database_dir.as_os_str()),
+            ("ORCH_LANE_WRITABLE", &writable_dirs),
         ],
     );
-    assert!(lines.contains(&format!(
-        "confinement=on harness=codex seat={}",
-        rollback.display()
-    )));
+    for seat in [&linked, &rollback] {
+        assert!(
+            lines.contains(&format!(
+                "confinement=on harness=codex seat={}",
+                seat.display()
+            )),
+            "{lines:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

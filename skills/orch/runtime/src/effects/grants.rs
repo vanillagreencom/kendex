@@ -1248,9 +1248,7 @@ pub(super) fn of(
         &seat_paths,
     )?;
     writable.extend(lane_writable.iter().cloned());
-    if codex_links.outside().next().is_none() {
-        codex_links.grant_shared_folders(&mut writable);
-    }
+    codex_links.grant_shared_folders(&mut writable);
     // kendex's folder under the cache folder holds what kendex installs
     // from (`crates/core/src/env.rs` `source_cache_dir`,
     // `registry_cache_dir`, the app update) and, where
@@ -1501,8 +1499,17 @@ fn configured_writable(settings: &Settings) -> Result<Vec<PathBuf>> {
 
 /// Configured Codex seats and the links that keep them from confinement.
 pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> {
-    let writable = writable_beside_checkout(settings)?;
+    let preserve = writable_beside_checkout(settings)?;
     let configured_writable = configured_writable(settings)?;
+    let home = settings
+        .home
+        .as_deref()
+        .map(Path::new)
+        .filter(|path| path.is_absolute());
+    let read_only: Vec<_> = kendex_cache(home)
+        .into_iter()
+        .chain(shared_runtime_cache(home))
+        .collect();
     let configured = agent_runtime::accounts::listing::configured(
         &settings.accounts.get()?.account_dirs,
         settings.home.as_deref(),
@@ -1521,7 +1528,12 @@ pub(crate) fn linked_seats(settings: &Settings) -> Result<Vec<CodexSeatStatus>> 
         }
         let links = CodexSeatLinks::read(seat, &known, None)?;
         let blocked: Vec<_> = links
-            .blocked(&writable, &[], &[], runtime_dir.as_deref())
+            .blocked(
+                &configured_writable,
+                &read_only,
+                &preserve,
+                runtime_dir.as_deref(),
+            )
             .cloned()
             .collect();
         let mut sqlite_refusals = Vec::new();
@@ -1562,6 +1574,7 @@ enum CodexLinkAccess {
     ReadOnly,
     SharedFolder,
     SharedFile,
+    ExistingGrant,
     Outside,
 }
 
@@ -1616,8 +1629,7 @@ impl CodexSeatLinks {
                     .map_err(|e| failed("grant-link-unreadable", &path, e))?;
                 CodexLinkAccess::ReadOnly
             } else {
-                shared_codex_access(&target, &metadata, known, seat, account)
-                    .unwrap_or(CodexLinkAccess::Outside)
+                codex_write_access(&target, &metadata, known, seat, account)
             };
             links.push(CodexSeatLink {
                 path,
@@ -1629,12 +1641,6 @@ impl CodexSeatLinks {
         Ok(Self(links))
     }
 
-    fn outside(&self) -> impl Iterator<Item = &CodexSeatLink> {
-        self.0
-            .iter()
-            .filter(|link| matches!(link.access, CodexLinkAccess::Outside))
-    }
-
     fn shared_folders(&self) -> impl Iterator<Item = &Path> {
         self.0
             .iter()
@@ -1643,6 +1649,13 @@ impl CodexSeatLinks {
     }
 
     fn grant_shared_folders(&self, writable: &mut Vec<PathBuf>) {
+        if self
+            .0
+            .iter()
+            .any(|link| link.outside_writable_scope(writable))
+        {
+            return;
+        }
         let mut folders: Vec<_> = self.shared_folders().collect();
         folders.sort_unstable_by_key(|folder| folder.components().count());
         for folder in folders {
@@ -1711,14 +1724,14 @@ impl CodexSeatLinks {
         &'a self,
         writable: &'a [PathBuf],
         read_only: &'a [PathBuf],
-        seats: &'a [PathBuf],
+        preserve: &'a [PathBuf],
         runtime_dir: Option<&'a Path>,
     ) -> impl Iterator<Item = &'a CodexSeatLink> {
         self.0.iter().filter(move |link| match &link.access {
             CodexLinkAccess::ReadOnly => {
                 writable
                     .iter()
-                    .chain(seats)
+                    .chain(preserve)
                     .any(|path| path.starts_with(&link.target))
                     || Path::new("/tmp").starts_with(&link.target)
                     || [Path::new("/dev"), Path::new("/proc")]
@@ -1726,7 +1739,13 @@ impl CodexSeatLinks {
                         .chain(runtime_dir)
                         .any(|dir| dir.starts_with(&link.target) || link.target.starts_with(dir))
             }
-            CodexLinkAccess::SharedFolder | CodexLinkAccess::SharedFile => {
+            CodexLinkAccess::SharedFolder
+            | CodexLinkAccess::SharedFile
+            | CodexLinkAccess::ExistingGrant
+            | CodexLinkAccess::Outside => {
+                if link.outside_writable_scope(writable) {
+                    return true;
+                }
                 let protected = |target: &Path| {
                     read_only.iter().any(|path| {
                         target.starts_with(path)
@@ -1742,7 +1761,6 @@ impl CodexSeatLinks {
                     protected(&link.target)
                 }
             }
-            CodexLinkAccess::Outside => true,
         })
     }
 
@@ -1765,6 +1783,18 @@ impl CodexSeatLinks {
 }
 
 impl CodexSeatLink {
+    fn outside_writable_scope(&self, writable: &[PathBuf]) -> bool {
+        match self.access {
+            CodexLinkAccess::Outside => true,
+            CodexLinkAccess::ExistingGrant => {
+                !writable.iter().any(|grant| self.target.starts_with(grant))
+            }
+            CodexLinkAccess::ReadOnly
+            | CodexLinkAccess::SharedFolder
+            | CodexLinkAccess::SharedFile => false,
+        }
+    }
+
     fn is_database(&self) -> bool {
         matches!(self.access, CodexLinkAccess::SharedFile)
             && self
@@ -1782,27 +1812,43 @@ fn codex_read_only_name(name: &std::ffi::OsStr) -> bool {
     name == settings || code.iter().any(|entry| name == *entry)
 }
 
-fn shared_codex_access(
+fn codex_write_access(
     target: &Path,
     metadata: &std::fs::Metadata,
     known: &[(PathBuf, Harness)],
     source: &Path,
     account: Option<&Path>,
-) -> Option<CodexLinkAccess> {
+) -> CodexLinkAccess {
     let access = if metadata.is_dir() {
         CodexLinkAccess::SharedFolder
     } else if metadata.is_file() {
         CodexLinkAccess::SharedFile
     } else {
-        return None;
+        return CodexLinkAccess::Outside;
     };
-    let (seat, _) = known
+    let Some((seat, _)) = known
         .iter()
         .filter(|(seat, kind)| {
             *kind == Harness::Codex && target.starts_with(seat) && target != seat
         })
-        .max_by_key(|(seat, _)| seat.components().count())?;
-    let entry = target.strip_prefix(seat).ok()?.components().next()?;
+        .max_by_key(|(seat, _)| seat.components().count())
+    else {
+        return if known
+            .iter()
+            .any(|(seat, _)| target.starts_with(seat) || seat.starts_with(target))
+        {
+            CodexLinkAccess::Outside
+        } else {
+            CodexLinkAccess::ExistingGrant
+        };
+    };
+    let Some(entry) = target
+        .strip_prefix(seat)
+        .ok()
+        .and_then(|relative| relative.components().next())
+    else {
+        return CodexLinkAccess::Outside;
+    };
     if codex_read_only_name(entry.as_os_str())
         || (seat != source
             && account != Some(seat)
@@ -1814,9 +1860,9 @@ fn shared_codex_access(
                 || (other != seat && other.starts_with(target))
         })
     {
-        return None;
+        return CodexLinkAccess::Outside;
     }
-    Some(access)
+    access
 }
 
 /// The variable a variable-named folder is read from, absolute only.
@@ -2266,11 +2312,26 @@ mod tests {
         let link = seat.join("sessions");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let links = CodexSeatLinks::read(&seat, &[(seat.clone(), Harness::Codex)], None).unwrap();
-        let [bad]: [_; 1] = links.outside().collect::<Vec<_>>().try_into().unwrap();
+        let [bad]: [_; 1] = links
+            .blocked(&[], &[], &[], None)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
         assert_eq!((&bad.path, &bad.target), (&link, &outside));
-        assert!(links.shared_folders().next().is_none());
+        let mut writable = vec![outside.clone()];
+        assert!(links.blocked(&writable, &[], &[], None).next().is_none());
+        assert_eq!(
+            links
+                .blocked(&writable, std::slice::from_ref(&outside), &[], None)
+                .next()
+                .map(|blocked| &blocked.path),
+            Some(&link)
+        );
+        links.grant_shared_folders(&mut writable);
+        assert_eq!(writable.as_slice(), std::slice::from_ref(&outside));
         let mut read_only = vec![seat.join("rules")];
         let mut mounts = Vec::new();
+        assert!(links.mount_shared_files(&writable, &mut mounts).is_empty());
         links.mount_read_only(&mut read_only, &mut mounts);
         assert!(read_only.is_empty());
         for name in ["AGENTS.md", "config.toml", "rules", "skills"] {
@@ -2301,18 +2362,40 @@ mod tests {
         std::fs::create_dir_all(&sessions).unwrap();
         let db = primary.join("state_5.sqlite");
         std::fs::File::create(&db).unwrap();
+        let external = root.join("external");
+        std::fs::create_dir(&external).unwrap();
+        let history = external.join("history.jsonl");
+        std::fs::File::create(&history).unwrap();
         symlink(&db, seat.join("state_5.sqlite")).unwrap();
         symlink(&sessions, seat.join("sessions")).unwrap();
-        let known = [(primary, Harness::Codex), (seat.clone(), Harness::Codex)];
+        symlink(&history, seat.join("history.jsonl")).unwrap();
+        let known = [
+            (primary.clone(), Harness::Codex),
+            (seat.clone(), Harness::Codex),
+        ];
         let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
 
-        let mut writable = vec![seat.clone()];
+        let mut writable = vec![seat.clone(), external.clone()];
         links.grant_shared_folders(&mut writable);
-        assert_eq!(writable, [seat, sessions]);
+        assert_eq!(writable, [seat.clone(), external, sessions]);
         let mut mounts = Vec::new();
         let databases = links.mount_shared_files(&writable, &mut mounts);
         assert_eq!(databases.as_slice(), std::slice::from_ref(&db));
         assert!(mounts.is_empty());
+
+        let credentials = primary.join("auth.json");
+        std::fs::File::create(&credentials).unwrap();
+        let credentials_link = seat.join("readme");
+        symlink(&credentials, &credentials_link).unwrap();
+        let links = CodexSeatLinks::read(&seat, &known, None).unwrap();
+        writable.push(primary);
+        assert_eq!(
+            links
+                .blocked(&writable, &[], &[], None)
+                .next()
+                .map(|blocked| &blocked.path),
+            Some(&credentials_link)
+        );
     }
 
     #[test]
