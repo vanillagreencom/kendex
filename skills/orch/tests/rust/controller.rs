@@ -741,11 +741,12 @@ fn a_succession_retires_only_after_the_runner_answers_its_recorded_brief() {
 
 #[test]
 fn a_claude_transfer_declines_auto_mode_once_before_the_recorded_brief() {
-    for (migration, replay, expected_outcome, generation) in [
-        ("clear", false, "confirmed", 4),
-        ("sticky", false, "failed", 3),
-        ("sticky", true, "failed", 3),
-        ("late", false, "confirmed", 4),
+    for (migration, replay, dead, expected_outcome, generation) in [
+        ("clear", false, false, "confirmed", 4),
+        ("sticky", false, false, "failed", 3),
+        ("sticky", true, false, "failed", 3),
+        ("late", false, false, "confirmed", 4),
+        ("sticky", false, true, "failed", 3),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
@@ -807,8 +808,20 @@ exec "$TMUX_REAL" "$@"
         }
         let brief = root.join("handoff.md");
         std::fs::write(&brief, "HANDOFF\n").unwrap();
-        let predecessor = Owned::sleep();
-        plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+        let predecessor = (!dead).then(Owned::sleep);
+        let mut request = match &predecessor {
+            Some(predecessor) => {
+                plant_transfer(&runner, &server, predecessor.pid(), &predecessor.start());
+                transfer_request(&server, root)
+            }
+            None => {
+                let record = record_on(&server, root, "%99", None);
+                let mut request = request_for(&record, root, "dead");
+                plant(&runner, record);
+                request["successor"]["model"] = json!("sonnet");
+                request
+            }
+        };
         let intent = if replay {
             let pane = server.open_stub("successor", "stub-confirm", root, root);
             let identity = await_named(&server, &pane, "claude");
@@ -839,7 +852,6 @@ exec "$TMUX_REAL" "$@"
             });
             runner.reconcile_one()["intent"].clone()
         } else {
-            let mut request = transfer_request(&server, root);
             request["brief_file"] = json!(brief);
             runner.transfer_started(&request);
             if matches!(migration, "sticky" | "late") {
@@ -904,7 +916,7 @@ exec "$TMUX_REAL" "$@"
         };
         assert_eq!(
             intent["outcome"], expected_outcome,
-            "{migration} replay={replay}: {intent}"
+            "{migration} replay={replay} dead={dead}: {intent}"
         );
         assert_eq!(
             std::fs::read_to_string(root.join(".stub-auto-mode-keys")).unwrap(),
@@ -932,7 +944,7 @@ exec "$TMUX_REAL" "$@"
                 let row: Value = serde_json::from_str(line).unwrap();
                 row["type"] == "assistant" && row["message"]["content"][0]["text"] == "Ready."
             }));
-            assert!(!live(predecessor.pid()));
+            assert!(!live(predecessor.as_ref().unwrap().pid()));
         } else {
             assert!(runner.stub_turns(root, root).is_empty());
             assert_eq!(intent["observation"]["cause"], "auto-mode-migration-open");
@@ -940,7 +952,13 @@ exec "$TMUX_REAL" "$@"
                 intent["observation"]["state"]["dialog"],
                 "auto-mode-migration"
             );
-            assert!(live(predecessor.pid()));
+            assert_eq!(intent["observation"]["retired"], dead, "{intent}");
+            if let Some(predecessor) = &predecessor {
+                assert!(live(predecessor.pid()));
+            } else {
+                assert_eq!(intent["observation"]["retired_by"], "pane-gone", "{intent}");
+                assert_eq!(fleet["controller"]["pending"]["model"], "sonnet", "{fleet}");
+            }
         }
     }
 }

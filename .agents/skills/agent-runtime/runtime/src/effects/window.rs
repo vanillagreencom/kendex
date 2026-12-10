@@ -115,6 +115,13 @@ fn retry_brief_submit(
     }
 }
 
+fn note_open_migration(observation: &mut Value) {
+    observation["dialog"] = json!(observe::Dialog::AutoModeMigration);
+    if observation.get("cause").is_none() {
+        observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
+    }
+}
+
 struct BriefDeadline {
     delivery: Instant,
     answer: Option<Instant>,
@@ -1363,7 +1370,7 @@ impl Operation<'_> {
                 if !at_bound {
                     let mut observation = json!({"brief_wait": pending});
                     if migration_open {
-                        observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
+                        note_open_migration(&mut observation);
                     }
                     return Ok(TurnConfirm::Pending { observation });
                 }
@@ -1396,7 +1403,7 @@ impl Operation<'_> {
                     observation["presses"] = json!(presses);
                 }
                 if migration_open {
-                    observation["cause"] = json!(observe::AUTO_MODE_MIGRATION_OPEN);
+                    note_open_migration(&mut observation);
                 }
                 if let Some(error) = submit_error {
                     observation["submit_error"] = error;

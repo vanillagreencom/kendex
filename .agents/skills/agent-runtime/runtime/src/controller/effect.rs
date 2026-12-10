@@ -1274,6 +1274,10 @@ fn succeed(
             return Ok(failed_before_retirement_cause(operation, note, cause));
         }
     };
+    let retired = match &predecessor {
+        Predecessor::Absent { by } => Some(*by),
+        Predecessor::Identity(_) => None,
+    };
     // Nothing runs that the step could move under: a start's predecessor
     // is judged absent here, and the runner's runtimes and window, which
     // the step prepares for, come after it.
@@ -1531,6 +1535,19 @@ fn succeed(
             return Ok(outcome);
         }
     };
+    let refuse_migration = |mut operation: Operation, opened: &OpenedPane, abort| {
+        record_transfer_abort(&mut operation, abort)?;
+        finish_transfer_abort(
+            operation,
+            run,
+            &overseer,
+            opened,
+            opened.identity.as_ref(),
+            Some(&successor.target),
+            retired,
+            false,
+        )
+    };
     // The tmux receipt still stands after the launch line was typed.
     if pane.tmux().is_some() {
         operation.record_phase(Phase::WindowOpened {
@@ -1581,6 +1598,9 @@ fn succeed(
         }
         polled => {
             let abort = startup_refusal(&operation, &successor, &opened, &polled, noted);
+            if mode == Mode::Transfer && abort.cause == observe::AUTO_MODE_MIGRATION_OPEN {
+                return refuse_migration(operation, &opened, abort);
+            }
             let runner = reserved_decline_foreground(&operation);
             return abandon_runner(
                 operation,
@@ -1615,23 +1635,9 @@ fn succeed(
     let (turns_before, session) =
         match deliver_brief(&mut operation, &successor, &pane, &opened, held)? {
             Ok(delivered) => delivered,
-            Err(undelivered)
-                if undelivered.migration_open()
-                    && mode == Mode::Transfer
-                    && let Predecessor::Absent { by } = &predecessor =>
-            {
+            Err(undelivered) if undelivered.migration_open() && mode == Mode::Transfer => {
                 let abort = abort_with_observation(&undelivered.note, undelivered.observation);
-                record_transfer_abort(&mut operation, abort)?;
-                return finish_transfer_abort(
-                    operation,
-                    run,
-                    &overseer,
-                    &opened,
-                    Some(runner_id),
-                    Some(&successor.target),
-                    Some(*by),
-                    false,
-                );
+                return refuse_migration(operation, &opened, abort);
             }
             Err(undelivered) => {
                 return waiting.unready(
@@ -1652,10 +1658,6 @@ fn succeed(
         mode.answer_wait(run.settings.engine)?,
     )?;
     let pane = if mode == Mode::Transfer {
-        let retired = match &predecessor {
-            Predecessor::Absent { by } => Some(*by),
-            Predecessor::Identity(_) => None,
-        };
         match transfer_turn(
             &mut operation,
             turn,
