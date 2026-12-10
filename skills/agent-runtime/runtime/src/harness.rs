@@ -462,6 +462,16 @@ impl Harness {
         }
     }
 
+    pub fn settings_words_for(self, controller: bool) -> Vec<&'static str> {
+        let mut words = self.settings_words();
+        if controller && self == Harness::Copilot {
+            // A task_complete call ends Autopilot; controllers must keep
+            // accepting turns from their background waits.
+            words.extend(["--excluded-tools", "task_complete"]);
+        }
+        words
+    }
+
     /// Settings the harness reads from the child environment instead of argv.
     pub fn settings_env(self) -> &'static [(&'static str, &'static str)] {
         match self {

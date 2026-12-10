@@ -148,22 +148,12 @@ impl Written<'_> {
             }
         };
         let at_ms = (turn.harness == Harness::Copilot && event == "Stop")
-            .then(|| copilot_stop_time(payload))
+            .then(|| payload.copilot_stop_time())
             .flatten();
         if let Err(e) = rows::write_session_with_time(&file, &row, at_ms, rows::WAIT) {
             turn.note(&unwritten, &e.to_string());
         }
     }
-}
-
-/// The CLI sends epoch milliseconds for `agentStop` and an ISO timestamp
-/// in the VS Code-compatible `Stop` payload. Older payloads omit it.
-fn copilot_stop_time(payload: &Payload) -> Option<u64> {
-    let timestamp = payload.field("timestamp")?;
-    timestamp.as_u64().or_else(|| {
-        let stamp = timestamp.as_str()?.parse::<jiff::Timestamp>().ok()?;
-        u64::try_from(stamp.as_millisecond()).ok()
-    })
 }
 
 /// The lane's events follow the answer: a held Stop keeps the turn open,

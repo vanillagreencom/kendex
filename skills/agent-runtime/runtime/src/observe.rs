@@ -40,6 +40,8 @@ pub enum State {
     RateLimitSwitch,
     /// The account refused the turn.
     Walled { kind: WallKind, banner: String },
+    /// Copilot cannot take another turn in this session after policy application failed.
+    ManagedPolicyFailed,
     /// Nothing but shells run under the pane.
     Exited,
     /// The screen settles nothing.
@@ -370,6 +372,39 @@ pub fn codex_capacity_refused(slice: &str) -> bool {
 // editor when that drawing has only a bottom rule.
 static COPILOT_POLICY_LOADING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*! Managed account policy is still loading\.").unwrap());
+// Copilot pauses queued turns after either failure (recorded in KEN-6421).
+// Its per-request error hook cannot distinguish that from a retryable error.
+static COPILOT_POLICY_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    // Match only continuations of the literal banner, not a flattened pane.
+    // tmux can break a word between any two cells, while Copilot's own
+    // wrapping breaks at spaces and can indent the next physical row.
+    const SPACE: &str = r"(?: +| *\n *)";
+    let wrapped = |text: &str| {
+        text.split(' ')
+            .map(|word| {
+                word.chars()
+                    .map(|c| regex::escape(&c.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(r"\n?")
+            })
+            .collect::<Vec<_>>()
+            .join(SPACE)
+    };
+    let execution = wrapped("Execution failed: Error: GenericFailure,");
+    let failures = [
+        "Managed plugin policy could not be applied",
+        "Managed MCP policy could not be applied",
+        "Managed policy is not ready",
+    ]
+    .map(wrapped)
+    .join("|");
+    let bare_plugin =
+        wrapped("Managed plugin policy could not be applied. Managed policy application failed.");
+    Regex::new(&format!(
+        r"(?m)^ *(?:(?:[!✗]|(?:✗ )?(?:Error: )?{execution}){SPACE}(?:{failures})\b|{bare_plugin})"
+    ))
+    .unwrap()
+});
 const COPILOT_PROMPT_INDICATOR: &str = "Start of Prompt Indicator";
 
 /// Copilot can drop Enter while it loads account policy. The editor still
@@ -975,6 +1010,15 @@ fn judge_slice(
     }
     if is_working(slice) || (harness == Harness::Pi && pi_working(slice)) {
         return State::Working;
+    }
+    if harness == Harness::Copilot
+        && matches!(
+            process,
+            ProcessReading::HarnessUp | ProcessReading::Harness { .. }
+        )
+        && COPILOT_POLICY_FAILED.is_match(slice)
+    {
+        return State::ManagedPolicyFailed;
     }
     if composer_drawn(slice, harness) {
         return match process {

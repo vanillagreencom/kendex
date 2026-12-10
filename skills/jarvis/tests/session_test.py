@@ -2087,6 +2087,163 @@ for _name, _reason in HERDR_SKIPS.items():
     setattr(HerdrSessionContract, _name, unittest.skip(_reason)(getattr(SessionContract, _name)))
 
 
+class PolicyRecoveryContract(unittest.TestCase):
+    def test_policy_recovery_retries_only_with_runtime_evidence(self):
+        with patch.dict(os.environ, {"JARVIS_BASH": os.environ["JARVIS_TEST_BASH"]}):
+            module = runpy.run_path(str(SCRIPT.parent / "lib/session.py"))
+        Session, Refusal = module["Session"], module["Refusal"]
+        rows = (
+            ("roomless", "handover-failed", ["handoff", "walk", "walk", "walk", "transfer"]),
+            ("admission-refused", "handover-failed", ["handoff", "walk", "transfer", "walk", "transfer"]),
+            ("terminal-failure", "handover-failed",
+             ["handoff", "walk", "transfer", "reconcile", "walk", "walk", "transfer"]),
+            ("unclaimed-no-mark", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
+            ("settle-unread", "handover-failed", ["handoff", "walk", "transfer", "reconcile"]),
+            ("binary-missing", "handover-failed", ["handoff", "walk", "transfer"]),
+            ("lost-reply", "launch-failed", ["handoff", "walk", "transfer", "reconcile", "reconcile"]),
+        )
+        for row, first_refusal, expected_effects in rows:
+            with self.subTest(row=row), tempfile.TemporaryDirectory() as directory:
+                retry_blocked = row in ("unclaimed-no-mark", "settle-unread", "binary-missing")
+                root = Path(directory).resolve()
+                handoff = root / "state/handoff.md"
+                handoff.parent.mkdir()
+                handoff.write_text("# Handoff\n")
+                controller = {"harness": "copilot", "account": str(root / "caller"), "generation": 1,
+                              "pane": "%1", "session_id": "caller", "server": "2", "server_start": 3,
+                              "harness_pid": 4, "harness_start": "5", "cwd": str(root),
+                              "server_socket": str(root / "tmux.sock")}
+                status = {"recorded": controller, "live": True, "open_intents": [], "server_start": 3}
+                binding = module["controller_binding"](status)
+                successor = {"harness": "copilot", "account": str(root / "successor")}
+                fallback = dict(successor, account=str(root / "fallback"))
+                repaired = False
+                effects, submissions = [], []
+
+                def publish(selected):
+                    status.update(recorded=dict(controller, **selected, generation=2, pane="%2",
+                                                session_id="successor"), open_intents=[])
+
+                def refused(argv, key, fields, text=""):
+                    refusal = {"key": key, "fields": fields, "text": text}
+                    return subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "refusal": refusal}), "")
+
+                def run(argv, **_):
+                    if argv[0] == "tmux":
+                        return subprocess.CompletedProcess(argv, 0, "jarvis\t@1\t" + status["recorded"]["pane"], "")
+                    self.assertEqual(Path(argv[0]).name, "agent-runtime")
+                    command = tuple(argv[1:3])
+                    result = {}
+                    if command == ("controller", "status"):
+                        result = status
+                    elif command == ("deliver", "--no-paste"):
+                        return refused(argv, "deliver-refused", [["state", "managed-policy-failed"]])
+                    elif command == ("controller", "handoff"):
+                        effects.append("handoff")
+                        body = Path(argv[argv.index("--body") + 1]).read_text()
+                        handoff.write_text("Start here: fixture generation=1\n\n" + body)
+                        result = {"generation": 1}
+                    elif command == ("controller", "successor"):
+                        effects.append("walk")
+                        selected = successor
+                        if row == "roomless" and not repaired:
+                            selected = None
+                        elif row == "terminal-failure" and status["recorded"].get("unproved"):
+                            selected = fallback if repaired else None
+                        result = {"expected": {"generation": 1}, "successor": selected}
+                    elif command == ("controller", "transfer"):
+                        effects.append("transfer")
+                        request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
+                        self.assertEqual(request["expected"]["generation"], 1)
+                        submissions.append(request["successor"]["account"])
+                        if row == "admission-refused" and not repaired:
+                            return refused(argv, "setting-invalid", [["key", "AGENT_RUNTIME_JOB_CLAIM_SECS"],
+                                                                      ["value", "0"]])
+                        if row == "binary-missing" and not repaired:
+                            # A launch can fail without marking the account.
+                            # Only controller transfer --effect-exit includes
+                            # the closed intent's observation in this receipt.
+                            result = {"effect": {"intent": "transfer"}}
+                            if "--effect-exit" in argv:
+                                result["settled"] = {"outcome": "failed", "observation": {
+                                    "note": "harness-binary-missing", "program": "/missing/claude"}}
+                                return subprocess.CompletedProcess(
+                                    argv, 3, json.dumps({"ok": True, "result": result}), "")
+                            return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
+                        if row in ("lost-reply", "terminal-failure", "unclaimed-no-mark", "settle-unread") and not repaired:
+                            status["open_intents"] = [{"id": "transfer", "op": "request-transfer",
+                                                       "target": "controller"}]
+                            if row == "lost-reply":
+                                return subprocess.CompletedProcess(argv, 75, "", "")
+                            if row == "settle-unread":
+                                # The effect-exit settle read can refuse after
+                                # the transfer dispatcher already admitted it.
+                                return refused(argv, "io-failed", [["operation", "read"],
+                                                                 ["path", str(root / "fleet.json")]])
+                            return refused(argv, "job-unclaimed", [["persisted_intent", "transfer"]])
+                        publish(successor if row != "terminal-failure" else fallback)
+                    elif command == ("controller", "reconcile"):
+                        effects.append("reconcile")
+                        if row == "terminal-failure":
+                            status.update(open_intents=[], recorded=dict(controller, unproved=[
+                                {"account": successor["account"], "note": "successor-not-ready",
+                                 "at": "2026-12-10T00:00:00Z"}]))
+                        elif row in ("unclaimed-no-mark", "settle-unread"):
+                            status.update(open_intents=[])
+                        elif repaired:
+                            publish(successor)
+                    else:
+                        self.fail(f"unexpected runtime command: {command}")
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
+
+                def session():
+                    instance = Session(root, env={})
+                    instance.path = root / "jarvis-session.json"
+                    instance.fleet_path = root / "fleet.json"
+                    instance.host = "tmux"
+                    return instance
+
+                instance = session()
+                instance.write(instance.fresh(None, None))
+                with patch.dict(Session.succeed.__globals__, {"environment": lambda *args, **kwargs: {}}), \
+                        patch.object(Session, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(Refusal) as failed:
+                        instance.succeed(policy_failed=binding)
+                    self.assertEqual(failed.exception.reason, first_refusal)
+                    self.assertEqual(status["recorded"]["generation"], 1)
+                    if row == "admission-refused":
+                        self.assertEqual(failed.exception.cause, "setting-invalid")
+                    if row == "binary-missing":
+                        # The watch routes detail into the policy recovery event.
+                        self.assertIn("harness-binary-missing", failed.exception.detail)
+                    if row == "roomless":
+                        with self.assertRaises(Refusal) as refused_again:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(refused_again.exception.reason, first_refusal)
+                    if row == "lost-reply":
+                        answer, code = session().succeed(policy_failed=binding)
+                        self.assertEqual((answer["state"], code), ("handing-over", 0))
+                        repaired = True
+                        with self.assertRaises(Refusal) as stale:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(stale.exception.cause, "policy-controller-changed")
+                    elif retry_blocked:
+                        repaired = True
+                        with self.assertRaises(Refusal) as without_evidence:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(without_evidence.exception.reason, "handover-failed")
+                        self.assertEqual(submissions, [successor["account"]])
+                    else:
+                        repaired = True
+                        answer, code = session().succeed(policy_failed=binding)
+                        selected = fallback if row == "terminal-failure" else successor
+                        self.assertEqual((answer["account"], code), (selected["account"], 0))
+                    self.assertEqual(effects, expected_effects)
+                    if row == "terminal-failure":
+                        self.assertEqual(submissions, [successor["account"], fallback["account"]])
+                    self.assertEqual(status["recorded"]["generation"], 1 if retry_blocked else 2)
+
+
 class FixtureLifetimeContract(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()

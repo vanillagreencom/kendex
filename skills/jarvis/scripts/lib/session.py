@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 import fcntl
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -66,8 +67,8 @@ OPEN_STATES = {"start-controller": ("starting", "launching"), "request-transfer"
                "stop-controller": ("stopping", "stop-requested")}
 
 
-def auth_controller(status):
-    """The controller instance an auth wall can authorize, from runtime status."""
+def controller_binding(status):
+    """The controller instance a watch recovery can authorize, from runtime status."""
     status = status or {}
     recorded = status.get("recorded") or {}
     pane = recorded.get("pane")
@@ -80,6 +81,34 @@ def auth_controller(status):
         return None
     return {**{key: recorded.get(key) for key in ("session_id", "server", "generation", "account")},
             "pane": pane, "server_start": start, "harness_pid": pid, "harness_start": process_start}
+
+
+def unproved_account(recorded, account):
+    return next((row for row in recorded.get("unproved") or [] if row.get("account") == account), {})
+
+
+def transfer_failure(recorded, submission):
+    mark = unproved_account(recorded, submission["account"])
+    at = mark.get("at")
+    return mark if at is not None and at != submission["unproved_at"] else None
+
+
+def transfer_admission_refused(refusal):
+    key, fields = refusal.get("key"), refusal.get("fields")
+    if not key or fields is None:
+        return False
+    fields = dict(fields)
+    # controller::run tags dispatch errors after admission. With
+    # --effect-exit, hand_over can also refuse without the tag while
+    # computing job_bound or reading the settled intent and its fleet.
+    if "persisted_intent" in fields:
+        return False
+    if key == "setting-invalid":
+        return fields.get("key") not in (None, "AGENT_RUNTIME_TMUX_VERIFY_SECS")
+    return key not in {
+        "io-failed", "json-invalid", "record-missing", "record-shape", "record-stamped", "intent-unknown",
+        "unsupported-open-transfer", "lane-tmux-endpoint-invalid", "lane-tmux-endpoint-conflict",
+    }
 
 
 # Reasons that name no cause by themselves: a refusal of one carries its
@@ -1166,7 +1195,7 @@ class Session:
     def auth_recovery_status(self, auth_wall):
         """The status of the controller observed at the auth wall."""
         status = self.status()
-        current = auth_controller(status)
+        current = controller_binding(status)
         if current is None:
             raise Refusal("record-unreadable", "auth-controller-unreadable")
         if current != auth_wall:
@@ -1174,7 +1203,7 @@ class Session:
         return status
 
     def succeed(self, account_walled=False, usage_wall=None, reset_passed=False, resume_cursor=None, exited=False,
-                provider_stop=None, episode=None, *, auth_wall=None):
+                provider_stop=None, episode=None, *, auth_wall=None, policy_failed=None):
         with self.locked():
             record = self.read()
             if record and record.get("app_off"):
@@ -1182,6 +1211,8 @@ class Session:
             if not record:
                 raise Refusal("record-unreadable", "no-session-record")
             status = self.status() if auth_wall is None else self.auth_recovery_status(auth_wall)
+            if policy_failed is not None:
+                self.check_policy_controller(status, policy_failed)
             answer = self.answer(record, status)
             if (auth_wall is not None and status["live"]
                     and (answer["state"], answer["reason"]) == ("stopped", "ended")):
@@ -1210,6 +1241,8 @@ class Session:
             recorded = status["recorded"]
             seat = predecessor(recorded)
             self.env = environment(recorded.get("harness"), policy=True)
+            if policy_failed is not None:
+                return self.recover_policy_failure(record, status, seat, policy_failed)
             if provider_stop:
                 if not seat or provider_stop != [recorded.get("session_id"), seat.key]:
                     raise Refusal("record-unreadable", "provider-stop-names-another-controller")
@@ -1262,6 +1295,31 @@ class Session:
             sys.stderr.write(errors)
             return None
         return room
+
+    def check_policy_controller(self, status, binding):
+        if (controller_binding(status) != binding or not status.get("live")
+                or status["recorded"].get("harness") != "copilot"):
+            raise Refusal("record-unreadable", "policy-controller-changed")
+
+    def recover_policy_failure(self, record, status, seat, binding):
+        recorded = status["recorded"]
+        submission = record.get("policy_submission")
+        # succeed already reconciled any open intent. Without a fresh failure
+        # mark on this binding, a missing receipt cannot authorize a retry.
+        if (submission and submission["binding"] == binding
+                and not transfer_failure(recorded, submission)):
+            raise Refusal("handover-failed", "The previous policy recovery transfer has no retry evidence.", "failed")
+        _, code, refusal, errors = self.reply("deliver", "--no-paste", *self.session_facts(recorded))
+        state = dict(refusal.get("fields") or []).get("state")
+        if not (code and refusal.get("key") == "deliver-refused" and state == "managed-policy-failed"):
+            sys.stderr.write(errors)
+            raise Refusal("handover-failed", "The managed policy failure is no longer confirmed: "
+                          + str(state or refusal.get("key") or "idle") + ".", "failed")
+
+        socket = self.destination(recorded["harness"], seat)
+        # The pane cannot take another turn, but the runtime still owns
+        # retirement of the recorded foreground after proving the successor.
+        return self._hand_over(record, "headroom", socket, cause="dead", policy_binding=binding)
 
     def session_facts(self, recorded):
         """`agent-runtime deliver`'s facts of the RECORDED controller's session."""
@@ -1366,18 +1424,15 @@ class Session:
                     "wall_resume": {"cause": result["cause"], "turns_before": result["turns_before"]}}
         return {"wall_recovery": "confirmed"}
 
-    def _hand_over(self, record, mark, socket, posture=None, choice=None, cause=None, choose=None):
-        # Update the live handoff's generation header, then choose and
-        # transfer until an attempt is proved, no account is left, or the
-        # outcome is not a failure on a named account. The caller holds the
-        # lock. Every successor takes the record's stored private brief, and
-        # `posture` over the one the walk carried from its predecessor. A
-        # `dead` CAUSE hands over from a controller whose process is gone.
-        # CHOOSE asks again after a failed attempt, the MARK walk by default.
-        handoff = Path(self.home) / "state/handoff.md"
+    def prepare_handoff(self, record, handoff, policy_binding):
         contents = handoff.read_bytes()
         if not contents.strip():
             raise Refusal("record-unreadable", "handoff-empty")
+        if policy_binding is not None:
+            prepared = record.get("policy_handoff")
+            generation = policy_binding["generation"]
+            if prepared == {"generation": generation, "sha256": sha256(contents).hexdigest()}:
+                return
         # The header an earlier attempt put on the handoff is agent-runtime's
         # to write again: the body it takes holds none.
         body = self.path.parent / ("succeed-body-" + uuid.uuid4().hex + ".md")
@@ -1391,8 +1446,18 @@ class Session:
         if code:
             sys.stderr.write(errors)
             raise Refusal("record-unreadable", "handoff-refused")
+        if policy_binding is not None:
+            # Cache the installed bytes, not the walk or transfer outcome.
+            record["policy_handoff"] = {"generation": generation, "sha256": sha256(handoff.read_bytes()).hexdigest()}
+            self.write(record)
+
+    def _hand_over(self, record, mark, socket, posture=None, choice=None, cause=None, choose=None, *,
+                   policy_binding=None):
+        # The caller holds the lock. Every successor takes the record's stored
+        # private brief and `posture` over the one the walk carried.
+        handoff = Path(self.home) / "state/handoff.md"
+        self.prepare_handoff(record, handoff, policy_binding)
         brief = self.path.parent / ("succeed-brief-" + uuid.uuid4().hex + ".txt")
-        brief.write_text(start_brief(record.get("private_brief")))
         request = self.path.parent / ("succeed-request-" + uuid.uuid4().hex + ".json")
         # The accounts this call already tried: a mark the walk let expire
         # while later attempts ran must not send it back to one, so each
@@ -1402,7 +1467,10 @@ class Session:
         kept = "" if cause == "dead" else " Jarvis keeps running."
         try:
             while True:
-                recorded = self.status(reconcile=False)["recorded"]
+                status = self.status(reconcile=False)
+                if policy_binding is not None:
+                    self.check_policy_controller(status, policy_binding)
+                recorded = status["recorded"]
                 choice = choice or (choose(recorded) if choose else self.wall_choice(recorded, mark, handoff))
                 if not choice.get("successor") or choice["successor"].get("account") in tried:
                     unproved = (self.status().get("recorded") or {}).get("unproved") or []
@@ -1413,18 +1481,36 @@ class Session:
                     raise Refusal("handover-failed", short("No account is left to take over"
                                                            + (" (walk " + str(walk[0]) + ")" if walk else "")
                                                            + (": " + named if named else "") + "." + kept), "failed")
-                # The marks as they stood before this attempt: a failure
-                # retries only where it stamped the account it tried, never on
-                # an older mark, which the walk may have let expire.
-                stamped = {entry.get("account"): entry.get("at") for entry in recorded.get("unproved") or []}
                 successor = dict(choice["successor"], window=SESSION_NAME, seat=SEAT, **(posture or {}))
+                attempted = successor.get("account")
+                # An older account mark cannot prove this submission failed.
+                submission = {"account": attempted, "unproved_at": unproved_account(recorded, attempted).get("at")}
+                if not tried:
+                    brief.write_text(start_brief(record.get("private_brief")))
                 request.write_text(json.dumps({"expected": choice["expected"], "successor": successor,
                                                "brief_file": str(brief), "session": SESSION_NAME,
                                                "cause": cause,
                                                **({"exclude_account": recorded["account"]} if cause == "walled" else {})}))
                 choice = None
-                result, code, refusal, errors = self.runtime("controller", "transfer", *self.reach(socket),
-                                                             "--request", request, "--effect-exit", timeout=3600)
+                transfer = ("controller", "transfer", *self.reach(socket), "--request", request, "--effect-exit")
+                if policy_binding is None:
+                    result, code, refusal_key, errors = self.runtime(*transfer, timeout=3600)
+                else:
+                    # The walk reads the fleet again. Keep the predecessor's
+                    # binding only once the request is ready to submit.
+                    self.check_policy_controller(self.status(reconcile=False), policy_binding)
+                    record.update(intent="succeed", failure=None, reason="new-requested",
+                                  policy_submission=dict(submission, binding=policy_binding))
+                    self.write(record)
+                    result, code, refusal, errors = self.reply(*transfer, timeout=3600)
+                    refusal_key = refusal.get("key")
+                    if code == 1 and transfer_admission_refused(refusal):
+                        del record["policy_submission"]
+                        self.write(record)
+                        sys.stderr.write(errors)
+                        detail = refusal.get("text") or refusal_key
+                        raise Refusal("handover-failed", short("Controller transfer refused: " + detail),
+                                      "failed", cause=refusal_key)
                 print(errors, end="", file=sys.stderr)
                 # From here the transfer's own report decides: every read
                 # runs under the settle's bound, the call's deadline its
@@ -1440,16 +1526,14 @@ class Session:
                     return self.answer(record, settled), 0
                 if code == 75:
                     return self.answer(record, state="handing-over", reason="succession"), 0
-                attempted = successor.get("account")
                 if attempted:
                     tried.add(attempted)
-                unproved = (settled.get("recorded") or {}).get("unproved") or []
-                marked = {entry.get("account"): entry for entry in unproved}
-                if attempted and attempted in marked and marked[attempted].get("at") != stamped.get(attempted):
+                failure = transfer_failure(settled.get("recorded") or {}, submission) if attempted else None
+                if failure:
                     print("jarvis-session: successor-unproved account=" + attempted
-                          + " note=" + str(marked[attempted].get("note")), file=sys.stderr)
+                          + " note=" + str(failure.get("note")), file=sys.stderr)
                     continue
-                note = ((((result or {}).get("settled") or {}).get("observation")) or {}).get("note") or refusal
+                note = ((((result or {}).get("settled") or {}).get("observation")) or {}).get("note") or refusal_key
                 raise Refusal("handover-failed", short("The successor on " + str(attempted) + " failed"
                                                        + (": " + note if note else "") + "." + kept), "failed")
         finally:
@@ -1926,6 +2010,7 @@ def main():
             command.add_argument("--resume-cursor", type=int)
             command.add_argument("--exited", action="store_true")
             command.add_argument("--provider-stop", nargs=2, metavar=("SESSION", "PANE"))
+            command.add_argument("--policy-failed", metavar="CONTROLLER_JSON")
             # The episode an earlier provider-stop answer named.
             command.add_argument("--since", type=int)
             command.add_argument("--last", type=int)
@@ -2019,6 +2104,16 @@ def main():
                 parser.error("exited")
             if args.provider_stop and (args.account_walled or args.usage_wall or args.exited):
                 parser.error("provider-stop")
+            policy_failed = None
+            if args.policy_failed is not None:
+                if args.account_walled or args.exited or args.provider_stop:
+                    parser.error("policy-failed")
+                try:
+                    policy_failed = json.loads(args.policy_failed)
+                except ValueError:
+                    parser.error("policy-failed")
+                if not isinstance(policy_failed, dict) or not policy_failed:
+                    parser.error("policy-failed")
             if (args.since is None) != (args.last is None) or args.since is not None and not args.provider_stop:
                 parser.error("episode")
             episode = None if args.since is None else (args.since, args.last)
@@ -2031,7 +2126,8 @@ def main():
                 if not isinstance(auth_wall, dict) or not auth_wall:
                     raise Refusal("record-unreadable", "auth-controller-invalid")
             answer, code = session.succeed(args.account_walled, args.usage_wall, args.reset_passed, args.resume_cursor,
-                                           args.exited, args.provider_stop, episode, auth_wall=auth_wall)
+                                           args.exited, args.provider_stop, episode, auth_wall=auth_wall,
+                                           policy_failed=policy_failed)
         elif args.verb == "update-brief":
             answer, code = session.update_brief(args)
         elif args.verb == "report-due":
@@ -2071,7 +2167,7 @@ def main():
         answer["controller"] = None if unread or not recorded else {
             **{key: recorded.get(key) for key in ("session_id", "server_start")},
             "pane": seat.pane if seat else None,
-            "auth": auth_controller(status)}
+            "auth": controller_binding(status)}
     if not session.emitted:
         session._emit(answer)
     return code

@@ -527,6 +527,13 @@ fn classify_with(
             banner,
             source: WallSource::Pane,
         },
+        // Neither a hook row nor the still-running process permits a wake.
+        // Only controller recovery treats this as a death, not lane close.
+        State::ManagedPolicyFailed => {
+            return LaneState::Unjudged {
+                cause: "managed-policy-failed".to_owned(),
+            };
+        }
         State::Exited => LaneState::Exited,
         State::Unjudged { cause } => match process {
             ProcessReading::Unread { cause: read } if cause == "process-unread" => {

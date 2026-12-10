@@ -687,6 +687,39 @@ pub fn user_turns(harness: Harness, file: &Path) -> Result<usize> {
 /// [agent loop]: https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop
 /// [delivery]: https://github.github.com/copilot-sdk-java/1.0.29-preview.9/apidocs/com.github.copilot.java/com/github/copilot/generated/UserMessageDelivery.html
 pub fn copilot_turn_start_before(home: &Path, session: &str, stop_ms: u64) -> Reading<u64> {
+    read_copilot_turn_event(home, session, |event, at| match event {
+        CopilotTurnEvent::Prompt if at < stop_ms => Some(at),
+        CopilotTurnEvent::Prompt | CopilotTurnEvent::TaskComplete => None,
+    })
+}
+
+/// Whether the lead's current turn ended Autopilot with `task_complete`.
+/// The [agentStop / Stop] hook documents only `end_turn` for
+/// `stopReason` / `stop_reason`, so it cannot distinguish `task_complete`
+/// from an ordinary turn end. Instead, read the persisted
+/// [`session.task_complete`] event from the bound session's native
+/// `events.jsonl` at or before the hook timestamp. A later delivered prompt
+/// starts a new turn.
+/// Older Stop payloads without a time take the latest such event.
+///
+/// [agentStop / Stop]: https://docs.github.com/en/copilot/reference/hooks-reference#agentstop--stop
+/// [`session.task_complete`]: https://docs.github.com/en/copilot/how-tos/copilot-sdk/features/agent-loop#sessiontask_complete
+pub fn copilot_task_completed(home: &Path, session: &str, stop_ms: Option<u64>) -> Reading<bool> {
+    read_copilot_turn_event(home, session, |event, at| {
+        stop_ms
+            .is_none_or(|stop| at <= stop)
+            .then_some(match event {
+                CopilotTurnEvent::Prompt => false,
+                CopilotTurnEvent::TaskComplete => true,
+            })
+    })
+}
+
+fn read_copilot_turn_event<T>(
+    home: &Path,
+    session: &str,
+    select: impl Fn(CopilotTurnEvent, u64) -> Option<T>,
+) -> Reading<T> {
     if !crate::context::session_bound(session) {
         return Reading::Gone;
     }
@@ -699,7 +732,10 @@ pub fn copilot_turn_start_before(home: &Path, session: &str, stop_ms: u64) -> Re
     let unreadable = Reading::Unreadable {
         cause: "record-unreadable",
     };
-    let select = |line: &str| copilot_delivered_prompt(line).filter(|at| *at < stop_ms);
+    let select = |line: &str| {
+        let (event, at) = copilot_turn_event(line)?;
+        select(event, at)
+    };
     match crate::context::copilot_event_from_tail(
         &events,
         crate::context::COPILOT_SESSION_FIRST,
@@ -709,41 +745,52 @@ pub fn copilot_turn_start_before(home: &Path, session: &str, stop_ms: u64) -> Re
         Ok(None) => {}
         Err(_) => return unreadable,
     }
-    // The Stop can precede the tail, or follow a prompt with many tool rows.
+    // The Stop can precede the tail, or follow a turn with many tool rows.
     // Stream the fallback so a long session does not require a full buffer.
-    let mut started = None;
+    let mut latest = None;
     let read = read_session_lines(&events, |line| {
-        if let Some(at) = select(line) {
-            started = Some(at);
+        if let Some(event) = select(line) {
+            latest = Some(event);
         }
         false
     });
     if read.is_err() {
         return unreadable;
     }
-    started.map_or(Reading::Gone, Reading::Live)
+    latest.map_or(Reading::Gone, Reading::Live)
 }
 
-fn copilot_delivered_prompt(line: &str) -> Option<u64> {
-    if !line.contains("\"user.message\"") {
+enum CopilotTurnEvent {
+    Prompt,
+    TaskComplete,
+}
+
+fn copilot_turn_event(line: &str) -> Option<(CopilotTurnEvent, u64)> {
+    if !line.contains("\"user.message\"") && !line.contains("\"session.task_complete\"") {
         return None;
     }
     let row: Value = serde_json::from_str(line).ok()?;
-    if row.get("type").and_then(Value::as_str) != Some("user.message")
-        || !lead_row(Harness::Copilot, &row)
-        || !matches!(
-            row.pointer("/data/delivery").and_then(Value::as_str),
-            Some("idle" | "queued")
-        )
-    {
+    if !lead_row(Harness::Copilot, &row) {
         return None;
     }
+    let event = match row.get("type")?.as_str()? {
+        "session.task_complete" => CopilotTurnEvent::TaskComplete,
+        "user.message"
+            if matches!(
+                row.pointer("/data/delivery").and_then(Value::as_str),
+                Some("idle" | "queued")
+            ) =>
+        {
+            CopilotTurnEvent::Prompt
+        }
+        _ => return None,
+    };
     let stamp = row
         .get("timestamp")?
         .as_str()?
         .parse::<jiff::Timestamp>()
         .ok()?;
-    u64::try_from(stamp.as_millisecond()).ok()
+    Some((event, u64::try_from(stamp.as_millisecond()).ok()?))
 }
 
 pub fn normalize_user_text(text: &str) -> String {

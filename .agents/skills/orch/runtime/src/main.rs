@@ -1048,6 +1048,20 @@ enum WatchOp {
         #[arg(long)]
         harness: Option<String>,
     },
+    /// Check one tmux controller and its mailbox outside a fleet watch.
+    /// An idle controller gets one wake per unread state. Pass again to
+    /// confirm a pending turn or tell the owner if no turn follows.
+    Wake {
+        #[arg(long)]
+        controller_record: PathBuf,
+        /// The recorded pane key, "SERVER_PID %PANE_ID".
+        #[arg(long)]
+        pane: String,
+        #[arg(long)]
+        session_id: String,
+        #[command(flatten)]
+        reach: WatchReach,
+    },
 }
 
 /// The mailbox a detached process reaches (a watch, a validation run) and
@@ -2776,7 +2790,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
         WatchOp::Start { .. }
         | WatchOp::Status { .. }
         | WatchOp::Stop { .. }
-        | WatchOp::Log { .. } => None,
+        | WatchOp::Log { .. }
+        | WatchOp::Wake { .. } => None,
     };
     let mut settings = resolve_settings(flags)?;
     settings.reach = named;
@@ -2784,6 +2799,30 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
     match op {
         WatchOp::Wall { .. } | WatchOp::Retention { .. } => {
             unreachable!("watch reads before settings")
+        }
+        WatchOp::Wake {
+            controller_record,
+            pane,
+            session_id,
+            mut reach,
+        } => {
+            reach
+                .mail_program
+                .get_or_insert_with(|| settings.lane_mail_cli.clone());
+            reach
+                .mail_root
+                .get_or_insert_with(|| settings.roots.common.clone());
+            settings.reach = Some(reach.mailbox()?);
+            let events = watch::wake::controller_pass(
+                &controller_record,
+                &pane,
+                &session_id,
+                settings,
+                locking,
+            )?;
+            Ok(serde_json::json!({
+                "events": events.iter().map(watch::Event::render).collect::<Vec<_>>(),
+            }))
         }
         WatchOp::Run {
             target,

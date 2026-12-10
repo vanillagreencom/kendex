@@ -1200,6 +1200,23 @@ fn names_pane_on(overseer: &Overseer, server: &Server) -> bool {
         && number("server_start") == Some(server.start)
 }
 
+fn retire_predecessor<T>(
+    successor: &Runner,
+    overseer: &Overseer,
+    retire: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    // Move viewers before tmux can pick a fallback window on retirement.
+    // Focus is best effort and does not decide retirement.
+    if let (Some(pane), Some(previous)) = (
+        successor.tmux(),
+        overseer.extra.get("pane").and_then(Value::as_str),
+    ) && names_pane_on(overseer, &pane.server)
+    {
+        host::follow_window(pane, previous);
+    }
+    retire()
+}
+
 /// The idle shell the publication closes: the session's one pane where it
 /// is an idle shell ([`host::sole_idle_shell`]), read before the
 /// controller's window opens beside it, for a start and a transfer alike.
@@ -1694,6 +1711,7 @@ fn succeed(
                 kind: WallKind::Usage,
                 ..
             }
+            | State::ManagedPolicyFailed
             | State::Exited
             | State::Unjudged { .. } => blocks(state),
         };
@@ -1740,17 +1758,6 @@ fn succeed(
     // It has only its reply left to make once the job holds the lease, so
     // the job lets it exit first, within the bound.
     operation.await_caller_gone()?;
-    // The successor's window comes to the front where the predecessor's
-    // stood there, before that window's close leaves tmux to pick the next
-    // one. Focus is presentation: an unread answer or a refused select
-    // changes nothing of the hand-over.
-    if let (Some(pane), Some(previous)) = (
-        pane.tmux(),
-        overseer.extra.get("pane").and_then(Value::as_str),
-    ) && host::window_in_front(&pane.server, previous)
-    {
-        let _ = host::select_window(pane);
-    }
     // The predecessor's recorded handles become obligations of the intent at
     // the start of its retirement, written before the first signal; the
     // publication or a failure after retirement consumes them.
@@ -1772,15 +1779,16 @@ fn succeed(
                 overseer_target_of(&run.settings.engine.harness_binaries, &overseer)?;
             let owns = |name: &str| predecessor_target.as_ref().is_some_and(|t| t.owns(name));
             let stop = match transfer_foreground(&mut operation, &opened, runner_id, &successor)? {
-                TransferDecision::Ready(_) => {
+                TransferDecision::Ready(ready) => {
                     if !transfer_binding_current(run, &operation, &overseer, &identity)? {
                         return Ok(operation.hold(json!({
                             "retired": false,
                             "note": "predecessor-binding-changed",
                         })));
                     }
-                    let answer =
-                        operation.stop_transfer_predecessor(&overseer, &identity, &owns)?;
+                    let answer = retire_predecessor(&ready, &overseer, || {
+                        operation.stop_transfer_predecessor(&overseer, &identity, &owns)
+                    })?;
                     if operation
                         .transfer()
                         .is_some_and(|state| state.abort.is_some())
@@ -1888,7 +1896,9 @@ fn succeed(
     };
     // The predecessor's own window, closed by exact id on its proven server:
     // a handle of the record the publication settles.
-    let window = operation.close_overseer_window(&overseer)?;
+    let window = retire_predecessor(&pane, &overseer, || {
+        operation.close_overseer_window(&overseer)
+    })?;
 
     // --- Retired. From here a failure is a recoverable stopped transition.
     // The phase stays `delivered`: a reconcile reads the retirement from the
@@ -2333,6 +2343,7 @@ fn pastes(state: &State) -> bool {
         | State::Asking { .. }
         | State::RateLimitSwitch
         | State::Walled { .. }
+        | State::ManagedPolicyFailed
         | State::Exited => false,
     }
 }
@@ -2342,7 +2353,10 @@ fn pastes(state: &State) -> bool {
 /// recognises. A screen no rule knows holds nothing.
 fn blocks(state: &State) -> bool {
     match state {
-        State::Asking { .. } | State::RateLimitSwitch | State::Walled { .. } => true,
+        State::Asking { .. }
+        | State::RateLimitSwitch
+        | State::Walled { .. }
+        | State::ManagedPolicyFailed => true,
         State::Idle | State::Working | State::Exited | State::Unjudged { .. } => false,
     }
 }
@@ -2752,7 +2766,9 @@ fn publish(
     }
     let window = match retired.window {
         Some(window) => window,
-        None => operation.close_overseer_window(retired.overseer)?,
+        None => retire_predecessor(pane, retired.overseer, || {
+            operation.close_overseer_window(retired.overseer)
+        })?,
     };
     let window_word = window.word();
     if operation.mixed()
@@ -4139,7 +4155,9 @@ fn resume_live_transfer(
             .as_ref()
             .is_some_and(|target| target.owns(name))
     };
-    let stop = operation.stop_transfer_predecessor(overseer, &predecessor, &owns)?;
+    let stop = retire_predecessor(&pane, overseer, || {
+        operation.stop_transfer_predecessor(overseer, &predecessor, &owns)
+    })?;
     if let Some(cause) = pending_transfer_stop(&operation) {
         return Ok(operation.hold(json!({
             "retired": false, "note": "predecessor-retiring", "cause": cause, "stop": stop,

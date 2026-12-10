@@ -16,9 +16,8 @@ DEFECTS = (
     ("spent account", SESSION, '**({"exclude_account": recorded["account"]} if cause == "walled" else {})',
      '**({} if cause == "walled" else {})', "test_successor_setup_readiness"),
     # Without the repeat, an unproved first successor ends the hand-over.
-    ("repeat", SESSION,
-     'if attempted and attempted in marked and marked[attempted].get("at") != stamped.get(attempted):',
-     "if False:", "test_a_successor_that_cannot_sign_in_is_passed_for_the_next_account"),
+    ("repeat", SESSION, "                if failure:\n", "                if False:\n",
+     "test_a_successor_that_cannot_sign_in_is_passed_for_the_next_account"),
     # Without the per-call bound, an account the walk offers again is
     # relaunched onto without end.
     ("tried bound", SESSION, ' or choice["successor"].get("account") in tried:', ":",

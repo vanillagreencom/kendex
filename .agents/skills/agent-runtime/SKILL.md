@@ -37,6 +37,7 @@ This package owns launch, account selection under the caller's policy, session i
 - For a standalone launch with `AGENT_RUNTIME_HOST=hc`, read [Herdr host setup](README.md#herdr-host-setup) for the required guarded entry.
 - Write no harness flag, process classifier or stop sequence of your own.
 - Use `agent-runtime unattended-words --harness <claude|codex|copilot|pi>` for the common launch settings and the arguments that disable the question tool.
+  - Add `--controller` when hand-starting a controller.
   - The query starts no session. The JSON reply's `result.words` is an ordered array with one string per argument.
   - Apply each entry in `result.env` to the child process environment. An older runtime may omit this map.
   - Supply model, account, session and permission options separately. For Copilot, `copilot-context-words` reads the context tier for a specific home and model.

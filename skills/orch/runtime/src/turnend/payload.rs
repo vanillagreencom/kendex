@@ -152,6 +152,16 @@ impl Payload {
         self.value.get(name)
     }
 
+    /// The CLI sends epoch milliseconds for `agentStop` and an ISO timestamp
+    /// in the VS Code-compatible `Stop` payload. Older payloads omit it.
+    pub(super) fn copilot_stop_time(&self) -> Option<u64> {
+        let timestamp = self.field("timestamp")?;
+        timestamp.as_u64().or_else(|| {
+            let stamp = timestamp.as_str()?.parse::<jiff::Timestamp>().ok()?;
+            u64::try_from(stamp.as_millisecond()).ok()
+        })
+    }
+
     /// The command the call about to run carries, where each harness
     /// carries it: `tool_input.command`, or Copilot's `toolArgs.command`,
     /// whose `toolArgs` arrives as an object or as one JSON-encoded string.

@@ -1030,9 +1030,8 @@ pub struct Pass<'a> {
     pub server: Option<&'a Path>,
 }
 
-/// The verdict of the record's session from the reads: the login wall
-/// first, then the exit record over a bare shell, then the rows, then the
-/// pane.
+/// The verdict of the record's session from the reads: a terminal pane
+/// failure or login wall before the exit record, rows and other pane states.
 fn judge(
     record: &Record,
     reads: &Reads,
@@ -1055,6 +1054,11 @@ fn judge(
             cause: "harness-unrecorded".to_owned(),
         };
     };
+    if *state == State::ManagedPolicyFailed {
+        return Verdict::Exited {
+            source: Source::Pane,
+        };
+    }
     if let State::Walled {
         kind: WallKind::Auth,
         banner,
@@ -1130,6 +1134,7 @@ fn judge(
         }
     }
     match state {
+        State::ManagedPolicyFailed => unreachable!("terminal pane failure takes precedence"),
         State::Exited => Verdict::Exited {
             source: Source::Process,
         },
@@ -4139,6 +4144,199 @@ fn absorb(into: &mut Produced, from: Produced) {
 mod tests {
     use super::*;
     use crate::state::Record;
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the wake fixture writes its own fleet and delivery stub and supplies the scheduler timestamp"
+    )]
+    fn copilot_managed_policy_failure_requests_one_successor_and_types_no_resume() {
+        use std::cell::RefCell;
+        use std::os::unix::fs::PermissionsExt;
+
+        use agent_runtime::clock::{Clock, SystemClock};
+        use agent_runtime::host::{Pane, PaneFields, Server};
+        use agent_runtime::session::Failure;
+        use agent_runtime::settings::Roots;
+
+        for (error, dead) in [
+            (
+                "! Managed plugin policy could not be applied. Managed policy application failed. Queued turns remain paused.",
+                true,
+            ),
+            (
+                "Error: Execution failed: Error: GenericFailure, Managed MCP policy could not be applied",
+                true,
+            ),
+            (
+                "! Managed plugin policy could not be a\npplied. Managed policy application fai\nled. Queued turns remain paused.",
+                true,
+            ),
+            (
+                "Error: Execution failed: Error: GenericFailure, Managed MCP policy could not be \napplied",
+                true,
+            ),
+            ("! Managed policy is not\n  ready", true),
+            (
+                "! Managed plugin policy failed its settings settlement",
+                false,
+            ),
+            ("! Managed plugin policy could not be\n\napplied", false),
+            (
+                "! Managed plugin policy could not be\n❯ New turn\napplied",
+                false,
+            ),
+            ("✗ Execution failed: CAPIError: Connection error.", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let path = agent_runtime::record::fleet_path(&root);
+            let delivery = root.join("deliver");
+            // Record a typed line through the wake duty's normal delivery receipt.
+            std::fs::write(
+                &delivery,
+                r#"#!/bin/sh
+for arg do
+  case "$arg" in
+    --no-paste) printf '%s\n' '{"ok":true,"result":{"delivery":"read","turns":1}}'; exit 0 ;;
+    --line) printf '%s\n' '{"ok":true,"result":{"delivery":"confirmed","turns_after":2}}'; exit 0 ;;
+  esac
+done
+exit 1
+"#,
+            )
+            .unwrap();
+            std::fs::set_permissions(&delivery, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut settings = crate::settings::load(
+                &Roots {
+                    project: root.clone(),
+                    common: root.clone(),
+                },
+                &[],
+                &crate::settings::Flags {
+                    state_dir: Some(root.clone()),
+                    private_env: false,
+                },
+            )
+            .unwrap();
+            settings.agent_runtime = delivery;
+            let document = json!({
+                "controller": {
+                    "generation": 1, "server": 101, "server_start": 10, "pane": "%7",
+                    "window": "@3", "server_socket": root.join("tmux"), "harness": "copilot",
+                    "account": root, "home": root, "cwd": root, "session_id": "session",
+                },
+            });
+            std::fs::write(&path, document.to_string()).unwrap();
+            let fleet = FleetState::view(&path, document.as_object().unwrap()).unwrap();
+            let pane = |_: &[PathBuf], _, _, _: &str| {
+                Reading::Live(PaneState::Running(PaneFields {
+                    pane: Pane {
+                        server: Server {
+                            socket: root.join("tmux"),
+                            pid: 101,
+                            start: 10,
+                        },
+                        id: "%7".to_owned(),
+                        window: "@3".to_owned(),
+                        session: "fleet".to_owned(),
+                    },
+                    pid: 102,
+                    command: "copilot".to_owned(),
+                }))
+            };
+            let readers = LaneReaders {
+                pane: &pane,
+                foreground: &|_, _, _| ProcessReading::HarnessUp,
+                capture: &|_| Ok(format!("❯ Brief\n{error}\n❯ \n────────────────────\n")),
+                session_failure: &|_, _, _, _| {
+                    Reading::Live(Some(Failure {
+                        error: Some("query".to_owned()),
+                        status: None,
+                        message: error.to_owned(),
+                        at: None,
+                    }))
+                },
+                ..LaneReaders::kernel()
+            };
+            let judges = Judges {
+                scripts: root.clone(),
+                marks: &|_, _| {
+                    let mut marks = Marks::new(MarkKey::Below, Succession::On);
+                    marks.own = Some((AccountState::HasRoom, Seat::Room));
+                    Ok(marks)
+                },
+                walk: &|_| panic!("the recorded account has room"),
+                relaunch: &|_| panic!("there is no walled lane"),
+                memory: &|_| Reading::Live(None),
+            };
+            let transfers = RefCell::new(Vec::new());
+            let transfer = |request: RequestTransfer| {
+                transfers.borrow_mut().push(request);
+                Ok("request-transfer:overseer:1:1-1".to_owned())
+            };
+            let mut run_wake = wake::body(&path, &settings);
+            let mut baseline = Baseline::default();
+            baseline.apply(set(
+                wake::RESUME_KIND,
+                wake::OVERSEER_TARGET,
+                "api-error|101 %7|previous-pass".to_owned(),
+            ));
+            let watch = settings.watch.get().unwrap();
+            for now in 10..if dead { 14 } else { 11 } {
+                let pass = Pass {
+                    fleet: &fleet,
+                    readers: &readers,
+                    judges: &judges,
+                    baseline: &baseline,
+                    settings: &watch,
+                    succession: Succession::On,
+                    preference: None,
+                    now,
+                    transfer: &transfer,
+                    context_record: None,
+                    alert: &|_, _| Ok(()),
+                    server: None,
+                };
+                let observed = observe(&pass, &Slot::new());
+                assert!(observed.failed.is_none(), "{observed:?}");
+                for change in observed.changes {
+                    baseline.apply(change);
+                }
+                let woke = run_wake(&Tick {
+                    duty: crate::schedule::Duty::Wake,
+                    now: SystemClock.now(),
+                    wall: now,
+                    baseline: &baseline,
+                    clock: &SystemClock,
+                })
+                .unwrap();
+                assert!(woke.failed.is_none(), "{woke:?}");
+                if dead {
+                    assert!(woke.events.is_empty(), "{error}: {:?}", woke.events);
+                } else {
+                    assert!(matches!(
+                        woke.events.as_slice(),
+                        [Event::WakeDelivered { resume: Some(cause), .. }] if cause == stop::API_ERROR
+                    ));
+                }
+            }
+            let transfers = transfers.into_inner();
+            if dead {
+                let [one] = transfers.as_slice() else {
+                    panic!(
+                        "{error}: expected exactly one succession, got {}",
+                        transfers.len()
+                    );
+                };
+                assert_eq!(one.cause, TransferCause::Dead);
+                assert!(one.successor.resume.is_none());
+            } else {
+                assert!(transfers.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn a_claude_headroom_reset_needs_readable_context_and_the_own_account() {

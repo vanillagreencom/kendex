@@ -1120,6 +1120,68 @@ struct Wake {
     clock: Box<dyn agent_runtime::clock::Clock + Send>,
 }
 
+/// One pass for a tmux controller outside `watch run`. Jarvis consumes the
+/// same event lines a fleet watch writes to its log. `pane` and `session`
+/// bind the request to the controller the caller saw.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "concurrent standalone passes serialize the wake's mark and paste on its own record"
+)]
+pub fn controller_pass(
+    controller: &Path,
+    pane: &str,
+    session: &str,
+    settings: Settings,
+    locking: agent_runtime::record::Locking,
+) -> Result<Vec<Event>> {
+    let wake = Wake {
+        fleet: controller.to_path_buf(),
+        record: controller.with_extension("wake.json"),
+        settings,
+        clock: Box::new(agent_runtime::clock::SystemClock),
+    };
+    agent_runtime::record::locked(&wake.record, locking, || {
+        let mail = crate::effects::fleet_mailbox(&wake.settings);
+        let unread =
+            super::mail::read_controller_unread(&Mailbox::new(mail.mail_program), &mail.mail_root)
+                .map_err(|cause| Error::Artifact {
+                    key: "wake-mail-unreadable",
+                    cause,
+                })?;
+        let Some(unread) = unread else {
+            return Ok(Vec::new());
+        };
+        let Some(fleet) = load_fleet(controller)? else {
+            return Ok(Vec::new());
+        };
+        let Some(target) = wake.controller_target(&fleet)?.filter(|target| {
+            target.session_id.as_deref() == Some(session)
+                && matches!(&target.key, WakeTarget::Tmux { pane: id, server, .. }
+                    if pane == format!("{server} {id}"))
+        }) else {
+            return Ok(Vec::new());
+        };
+        let clock = wake.clock.as_ref();
+        let tick = Tick {
+            duty: Duty::Wake,
+            now: clock.now(),
+            wall: super::epoch(clock),
+            baseline: &super::Baseline::default(),
+            clock,
+        };
+        let mut record = load_record(&wake.record)?;
+        let mut produced = Produced::default();
+        wake.serve(&target, &unread, &tick, &mut record, &mut produced)?;
+        if let Some(cause) = produced.failed {
+            return Err(Error::Artifact {
+                key: "wake-pass-failed",
+                cause,
+            });
+        }
+        Ok(produced.events)
+    })
+}
+
 impl Wake {
     /// One pass: the unread and resume rows, then the overseer's follow. A
     /// follow arm that fails leaves the lines the rows earned standing, with
@@ -1132,7 +1194,11 @@ impl Wake {
             .iter()
             .any(|r| r.kind == UNREAD_KIND && r.identity == OVERSEER_TARGET);
         if let Err(cause) = self.follow(tick.wall, mail_owed, &mut produced) {
-            produced.failed = Some(cause.to_string());
+            let failed = produced.failed.get_or_insert_with(String::new);
+            if !failed.is_empty() {
+                failed.push('\n');
+            }
+            failed.push_str(&cause.to_string());
         }
         Ok(produced)
     }
@@ -1760,7 +1826,9 @@ impl Wake {
             Some(WakeOutcome::Delivered { .. }) => return Ok(()),
             // A limit stands as read: the pane is not read again for it,
             // and the owner's turn is all that is left.
-            Some(WakeOutcome::Limit { .. }) => return self.owner_turn(target, mark, record),
+            Some(WakeOutcome::Limit { .. }) => {
+                return self.owner_turn(target, mark, record, produced);
+            }
             None | Some(WakeOutcome::Unconfirmed { .. }) => {}
         }
         // The paste may have gone in: the file alone says whether the turn
@@ -1840,7 +1908,7 @@ impl Wake {
                     cause: cause.clone(),
                 };
                 if mark.outcome.as_ref() == Some(&outcome) {
-                    return self.owner_turn(target, mark, record);
+                    return self.owner_turn(target, mark, record, produced);
                 }
                 let had_outcome = mark.outcome.is_some();
                 mark.outcome = Some(outcome);
@@ -1859,7 +1927,7 @@ impl Wake {
                 self.lost(&name, mark, resume, record, produced)
             }
             // Still idle and unwoken: the owner's turn.
-            Confirmation::Unconfirmed { .. } => self.owner_turn(target, mark, record),
+            Confirmation::Unconfirmed { .. } => self.owner_turn(target, mark, record, produced),
             // Not idle, or the pane gone or unreadable: the reading the
             // alert would stand on is not there this pass.
             Confirmation::Refused => Ok(()),
@@ -2054,6 +2122,7 @@ impl Wake {
         target: &Target,
         mut mark: WakeMark,
         record: &mut WakeRecord,
+        produced: &mut Produced,
     ) -> Result<()> {
         if mark.owner != Some(Word::Told) {
             return Ok(());
@@ -2082,10 +2151,9 @@ impl Wake {
                 self.write(record, &target.name, Some(mark))?;
                 context::note("wake-owner-alerted", &fields);
             }
-            Err(cause) => context::note(
-                "overseer-notice-failed",
-                &format!("channel=owner cause={cause}"),
-            ),
+            Err(cause) => {
+                produced.failed = Some(format!("overseer-notice-failed {cause}"));
+            }
         }
         Ok(())
     }

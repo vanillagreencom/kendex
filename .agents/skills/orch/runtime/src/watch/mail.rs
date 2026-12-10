@@ -153,13 +153,45 @@ impl Config {
     /// The lead's read cursor on its box, `to-lane.cursor`, the file
     /// `lane-mail inbox --item overseer` keeps.
     pub fn overseer_cursor(&self) -> PathBuf {
-        self.overseer_dir().join("to-lane.cursor")
+        overseer_cursor(&self.common_root)
     }
 }
 
 /// The overseer's mailbox directory, `<common root>/tmp/lane-mail/overseer`.
 pub fn overseer_dir(common_root: &Path) -> PathBuf {
     common_root.join("tmp").join("lane-mail").join(OVERSEER)
+}
+
+fn overseer_cursor(root: &Path) -> PathBuf {
+    overseer_dir(root).join("to-lane.cursor")
+}
+
+/// A standalone wake reads only its controller's inbox, not the fleet's
+/// announcements or due asks.
+pub(super) fn read_controller_unread(
+    mailbox: &Mailbox,
+    root: &Path,
+) -> std::result::Result<Option<String>, String> {
+    let read = cursor_count(&overseer_cursor(root))?;
+    let events = mailbox.box_events(root, read).map_err(|e| e.to_string())?;
+    Ok(controller_unread(read, &events))
+}
+
+fn controller_unread(read: u64, events: &BoxEvents) -> Option<String> {
+    // Skip answered tail rows. An absent logical line uses the index fallback.
+    let mut count = events.count;
+    let mut newest = None;
+    for envelope in events.envelopes.iter().rev() {
+        if count <= read || envelope.line != Some(count) {
+            break;
+        }
+        if !envelope.answered {
+            newest = Some((count, envelope.id()));
+            break;
+        }
+        count -= 1;
+    }
+    (count > read).then(|| unread_value(newest, count))
 }
 
 /// Register the mail duty on `runner` for the fleet state at `fleet`, with
@@ -1470,27 +1502,8 @@ impl MailDuty {
                 .render(),
             );
         }
-        // Skip answered tail rows. An absent logical line still uses the
-        // existing index fallback when the events read carries no envelope.
-        let mut count = events.count;
-        let mut newest = None;
-        for envelope in events.envelopes.iter().rev() {
-            if count <= read || envelope.line != Some(count) {
-                break;
-            }
-            if !envelope.answered {
-                newest = Some((count, envelope.id()));
-                break;
-            }
-            count -= 1;
-        }
-        if count > read {
-            turn.set(
-                baseline,
-                UNREAD_KIND,
-                OVERSEER_TARGET,
-                unread_value(newest, count),
-            );
+        if let Some(unread) = controller_unread(read, &events) {
+            turn.set(baseline, UNREAD_KIND, OVERSEER_TARGET, unread);
         } else {
             turn.clear(baseline, UNREAD_KIND, OVERSEER_TARGET);
         }

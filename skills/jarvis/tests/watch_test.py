@@ -3403,11 +3403,115 @@ with open(sys.argv[1], "ab") as out:
         class Inline:
             def submit(self, work, *args):
                 future = Future()
-                if work.__name__ == "wall" or work.__name__ in ("succeed", "recover_provider") and succeeding:
+                if work.__name__ == "wall" or work.__name__ in ("succeed", "recover_provider", "session") and succeeding:
                     future.set_result(work(*args))
                 return future
         for offset in range(3):
             watch._poll(Inline(), Future(), now + offset)
+
+    def idle_controller(self, *, drop=False):
+        stub = REPO / "skills/orch/tests/rust/fixtures/stub-turns/copilot"
+        # Darwin's ps comm reports argv[0], which a shebang sets to /bin/bash.
+        # Run the fixture under a Copilot-named executable so the live pane
+        # check doesn't see an interactive shell instead of the harness.
+        copilot = self.home / "copilot"
+        shutil.copy("/bin/bash", copilot)
+        runtime = REPO / "skills/orch/scripts/orch-runtime"
+        socket = self.root / (self.home.name + ".sock")
+        account = self.root / (self.home.name + "-account")
+        session = str(uuid.uuid4())
+        tmux = ["tmux", "-S", socket]
+        self.env.update({f"XDG_{kind.upper()}_HOME": str(self.root / kind)
+                         for kind in ("config", "data", "state", "cache")})
+        self.env.update(ORCH_AGENT_RUNTIME=str(REPO / "skills/agent-runtime/scripts/agent-runtime"),
+                        AGENT_RUNTIME_HARNESS_BINARIES="copilot=" + str(copilot),
+                        COPILOT_HOME=str(account), STUB_TURNS_DROP="1" if drop else "")
+        opened = self.command([*tmux, "-f", "/dev/null", "new-session", "-dP",
+                               "-F", "#{pid} #{start_time} #{pane_id} #{pane_pid}",
+                               "-c", self.home, "-x", "160", "./copilot", stub, "--session-id", session])
+        self.assertEqual(opened.returncode, 0, opened.stderr)
+        self.addCleanup(self.command, [*tmux, "kill-server"], self.home)
+        server, started, pane, pid = opened.stdout.split()
+        end = monotonic() + 5
+        while "────────────────────" not in self.command([*tmux, "capture-pane", "-p", "-t", pane]).stdout:
+            self.assertLess(monotonic(), end, "Copilot fixture did not draw its idle composer")
+            time.sleep(0.02)
+        controller = dict(runtime="tmux", generation=1, server=server, server_start=int(started),
+                          server_socket=str(socket), pane=pane, harness="copilot",
+                          home=str(account), account=str(account), cwd=str(self.home),
+                          session_id=session, **self.live_identity(int(pid)))
+        result = self.command([runtime, "state", "set", "--fleet", "/controller", json.dumps(controller)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = account / "session-state" / session / "events.jsonl"
+        return f"{server} {pane}", session, rows
+
+    @staticmethod
+    def user_turns(rows):
+        return [row["data"]["content"] for line in rows.read_text().splitlines()
+                if (row := json.loads(line))["type"] == "user.message"]
+
+    def old_owner_note(self):
+        self.clock(-900)
+        self.owner_note("Please check the waiting mail.")
+        self.bin.joinpath("date").unlink()
+
+    def test_standalone_idle_unread_wakes_once_and_skips_empty_mail(self):
+        pane, session, rows = self.idle_controller()
+        wake = [REPO / "skills/orch/scripts/orch-runtime", "watch", "wake",
+                "--controller-record", self.home / "tmp/workflow-state-oversee.json",
+                "--pane", pane, "--session-id", session, "--mail-program", self.mail_command,
+                "--mail-root", self.home]
+
+        def events():
+            result = self.command(wake)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["result"]["events"]
+
+        self.assertEqual(events(), [])
+        self.assertEqual(self.user_turns(rows), [])
+        self.old_owner_note()
+        self.assertEqual(events(), ["EVENT idle-unread overseer", "EVENT wake-delivered overseer"])
+        self.assertEqual(events(), [])
+        turn, = self.user_turns(rows)
+        self.assertIn("lane-mail inbox --item overseer", turn)
+        self.assertEqual(self.owner_notice_rows(), [])
+
+    def test_watcher_idle_unread_checks_cached_pane_and_reports_no_turn(self):
+        for drop in (False, True):
+            with self.subTest(turn_follows=not drop):
+                self.home = self.project(f"home-wake-{drop}")
+                self.settings["JARVIS_LOG_DIR"] = str(self.root / f"log-wake-{drop}")
+                _, _, rows = self.idle_controller(drop=drop)
+                watch = self.watch()
+                with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()) as log:
+                    self.wall_passes(watch, 0)
+                    self.old_owner_note()
+                    self.wall_passes(watch, 30)
+                    first = log.getvalue().splitlines()
+                    self.assertIn("watch-loop: EVENT idle-unread overseer", first)
+                    outcome = "wake-unconfirmed" if drop else "wake-delivered"
+                    self.assertTrue(any(line.startswith(f"watch-loop: EVENT {outcome} overseer") for line in first),
+                                    first)
+                    self.assertEqual(len(self.user_turns(rows)), int(not drop))
+                    self.assertEqual(self.owner_notice_rows(), [])
+                    if drop:
+                        self.intercept_mail(
+                            'if [ "$1" = notice ]; then echo "lane-mail: write-failed=overseer" >&2; exit 1; fi')
+                        try:
+                            self.wall_passes(watch, 60)
+                            self.assertEqual(self.owner_notice_rows(), [])
+                            self.assertNotIn("wall_failure", watch.state)
+                            self.assertIn("wake-pass-failed", watch.state["wake_failure"]["detail"])
+                            self.assertIn("write-failed", watch.state["wake_failure"]["detail"])
+                        finally:
+                            shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+                    else:
+                        self.wall_passes(watch, 60)
+                    self.wall_passes(watch, 90)
+                    self.assertNotIn("wake_failure", watch.state)
+                self.assertEqual(log.getvalue().count("EVENT idle-unread overseer"), 1)
+                self.assertEqual(len(self.user_turns(rows)), int(not drop))
+                self.assertEqual(len(self.owner_notice_rows()), int(drop))
 
     def test_first_turn_auth_wall_without_heartbeat(self):
         # Record a started controller and the StopFailure row the native hook
@@ -3881,6 +3985,12 @@ with open(sys.argv[1], "ab") as out:
         panes.mkdir()
         self.executable("tmux", '#!/bin/sh\n[ "$1 $2 $3" = "-S /sock capture-pane" ] || exit 9\n'
                                 'for pane; do :; done\nexec cat ' + shlex.quote(str(panes)) + '/"$pane"\n')
+        # The synthetic panes in this recovery table have no unread-wake
+        # target. Keep wake failures from counting as provider refusals.
+        orch = self.executable("provider-orch", '#!/bin/sh\nif [ "$1 $2" = "watch wake" ]; then\n'
+                               '  printf \'%s\\n\' \'{"ok":true,"result":{"events":[]}}\'\n'
+                               '  exit 0\nfi\nexec ' +
+                               shlex.quote(str(self.packages / "orch/scripts/orch-runtime")) + ' "$@"\n')
         for harness, ends in (("claude", True), ("codex", False), ("copilot", False)):
             with self.subTest(harness=harness), patch.dict(os.environ, self.env, clear=True), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -3941,6 +4051,7 @@ with open(sys.argv[1], "ab") as out:
                         ("s2", "%4", "usage", waiting, ["succeed", "--home", str(self.home), "--account-walled",
                                                         "--usage-wall", "s2", "4242 %4"], 4))):
                     plant(session, pane, turn)
+                    self.module.orch_runtime = lambda: orch
                     log = self.session_command(answer, code)
                     self.wall_passes(watch, 1000 + 30 * index)
                     self.assertEqual(log.read_text().splitlines() if log.exists() else [],
@@ -3952,6 +4063,103 @@ with open(sys.argv[1], "ab") as out:
                     if not full_seen:
                         self.assertEqual(self.owner_notice_rows(), [], "check " + str(index))
                 self.assertNotIn("provider", watch.state)
+
+    def test_copilot_policy_failure_requests_one_bound_succession_without_resuming(self):
+        # The ordinary overload fixture supplies a native query error. The
+        # real pane judge distinguishes the terminal policy failure from it.
+        self.env.update({f"XDG_{kind.upper()}_HOME": str(self.root / kind)
+                         for kind in ("config", "data", "state", "cache")})
+        screen = self.root / "screen"
+        banner = ("❯ Brief\n✗ Execution failed: Error: GenericFailure, "
+                  "Managed MCP policy could not be applied.\n❯ \n" + "─" * 40 + "\n")
+        self.executable("tmux", "#!/bin/sh\ncase \"$3\" in\n"
+                        "capture-pane) exec cat " + shlex.quote(str(screen)) + ";;\n"
+                        "-u) printf 'jarvis\\t@1\\t%%3\\n';;\n*) exit 9;;\nesac\n")
+        account = self.root / "copilot"
+        account.mkdir()
+        stop, _ = self.provider_stop_records("copilot")
+        for generation, recorded in enumerate((stop, stop + [stop[0]]), start=1):
+            with self.subTest(native_stop=generation == 1), patch.dict(os.environ, self.env, clear=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                identity = {"generation": generation, "server_start": 1790000000,
+                            **self.live_identity(os.getpid())}
+                status = self.controller("s1", str(account), {"event": "Stop"}, harness="copilot", identity=identity)
+                controller = json.loads(status.read_text())["result"]["recorded"]
+                binding = {key: controller[key] for key in ("session_id", "pane", "server", "generation",
+                                                           "server_start", "harness_pid", "harness_start", "account")}
+                self.session_record("copilot", account, recorded, "s1")
+                private = (Path(self.env["XDG_STATE_HOME"]) / "kendex/jarvis"
+                           / hashlib.sha256(os.fsencode(self.home)).hexdigest())
+                private.mkdir(parents=True, exist_ok=True)
+                (private / "jarvis-session.json").write_text(json.dumps({"v": 2, "home": str(self.home)}))
+                handoff = self.home / "state/handoff.md"
+                handoff.parent.mkdir(exist_ok=True)
+                handoff.write_text("# Handoff\n")
+                runtime = self.packages / "agent-runtime/scripts/agent-runtime"
+                calls = self.root / ("policy-runtime-" + str(generation))
+                transfer = self.root / ("policy-transfer-" + str(generation))
+                expected = {key: binding[key] for key in ("pane", "server", "generation", "server_start")}
+                successor = {"ok": True, "result": {"expected": expected,
+                             "successor": {"account": str(account), "harness": "copilot"}}}
+                stub = """case "$1 $2" in
+  "deliver --no-paste")
+    printf '%s\\n' 'inspect' >> CALLS
+    state=$("$0" judge --screen SCREEN --harness copilot | jq -er .result.state) || exit 9
+    if [ "$state" != managed-policy-failed ]; then
+      printf '%s\\n' '{"ok":true,"result":{}}'
+      exit 0
+    fi
+    printf '%s\\n' '{"ok":false,"refusal":{"key":"deliver-refused","fields":[["state","managed-policy-failed"]]}}'
+    exit 1 ;;
+  "controller handoff")
+    printf '%s\\n' 'handoff' >> CALLS
+    printf '%s\\n' '{"ok":true,"result":{}}'
+    exit 0 ;;
+  "controller successor")
+    printf '%s\\n' 'successor' >> CALLS
+    printf '%s\\n' SUCCESSOR
+    exit 0 ;;
+  "controller transfer")
+    printf '%s\\n' 'transfer' >> CALLS
+    while [ "$1" != --request ] && [ "$#" -gt 1 ]; do shift; done
+    cp "$2" TRANSFER || exit 9
+    printf '%s\\n' '{"ok":false,"refusal":{"key":"fixture-closed-unsuccessful"}}'
+    exit 1 ;;
+  "deliver "*)
+    printf '%s\\n' "$1 $2" >> CALLS
+    exit 9 ;;
+esac
+"""
+                for word, value in (("CALLS", calls), ("SCREEN", screen), ("SUCCESSOR", json.dumps(successor)),
+                                    ("TRANSFER", transfer)):
+                    stub = stub.replace(word, shlex.quote(str(value)))
+                wrapper = runtime.read_text().splitlines(keepends=True)
+                runtime.write_text(wrapper[0] + stub + "".join(wrapper[1:]))
+                watch = self.watch()
+                screen.write_text(banner)
+                with patch.object(watch, "session", wraps=watch.session) as session:
+                    session.__name__ = "session"
+                    self.wall_passes(watch, 1000)
+                    failure = {key: value for key, value in watch.state.items() if key.endswith("_failure")}
+                    self.assertEqual(calls.read_text().splitlines() if calls.exists() else [],
+                                     ["inspect", "handoff", "successor", "transfer"], (session.call_args_list, failure))
+                    self.assertEqual(json.loads(session.call_args.args[-1]), binding)
+                    self.wall_passes(self.watch(), 1030)
+                request = json.loads(transfer.read_text())
+                self.assertEqual((request["cause"], request["expected"]), ("dead", expected))
+                self.assertNotIn("exclude_account", request)
+                # A delayed request cannot act on a new generation in the
+                # same session and pane, or on a pane that can take input again.
+                replacement = json.loads(status.read_text())
+                replacement["result"]["recorded"]["generation"] += 1
+                status.write_text(json.dumps(replacement))
+                stale = watch.session("policy-recovery", "succeed", "--policy-failed", json.dumps(binding))
+                self.assertEqual(stale["reason"], "record-unreadable")
+                screen.write_text((REPO / "skills/agent-runtime/tests/rust/fixtures/copilot-idle.txt").read_text())
+                cleared = watch.session("policy-recovery", "succeed", "--policy-failed",
+                                        json.dumps(dict(binding, generation=generation + 1)))
+                self.assertEqual(cleared["reason"], "handover-failed")
+                self.assertEqual(calls.read_text().splitlines(), ["inspect", "handoff", "successor", "transfer", "inspect"])
 
     def test_provider_failure_reports_belong_to_the_session_and_pane(self):
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "86400"

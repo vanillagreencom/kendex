@@ -1488,37 +1488,70 @@ pub fn send_key(pane: &Pane, key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether the window the pane `id` stands in is its session's current one
-/// (`window_active`), read by that exact id on the confirmed server. A pane
-/// gone, a server that does not answer or an answer not read is `false`.
-pub fn window_in_front(server: &Server, id: &str) -> bool {
-    confirm(server).is_ok_and(|client| {
-        tmux(
+pub(crate) fn follow_window(successor: &Pane, predecessor: &str) {
+    let server = &successor.server;
+    let next = &successor.window;
+    // Only numeric tmux IDs may be interpolated into a tmux command list.
+    let id = |word: &str, prefix| {
+        word.strip_prefix(prefix)
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !id(predecessor, '%') || !id(next, '@') {
+        return;
+    }
+    let Ok(client) = confirm(server) else { return };
+    let Ok(previous) = tmux(
+        &client,
+        &server.socket,
+        "display-message",
+        &[
+            "display-message",
+            "-pt",
+            predecessor,
+            "#{pane_id} #{window_id}",
+        ],
+    ) else {
+        return;
+    };
+    let Some((_, previous)) = previous
+        .trim()
+        .split_once(' ')
+        .filter(|(pane, window)| *pane == predecessor && id(window, '@'))
+    else {
+        return;
+    };
+    let Ok(sessions) = tmux(
+        &client,
+        &server.socket,
+        "list-sessions",
+        &["list-sessions", "-F", "#{session_id} #{window_id}"],
+    ) else {
+        return;
+    };
+    let same_server = same_server_format(server);
+    let following = format!("#{{&&:{same_server},#{{==:#{{window_id}},{previous}}}}}");
+    // `W` expands once per window in the target session. Grouped sessions
+    // already share the successor; an independent viewer may need a link.
+    let linked = format!("#{{m:*1*,#{{W:#{{==:#{{window_id}},{next}}}}}}}");
+    for (session, _) in sessions
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .filter(|(session, window)| *window == previous && id(session, '$'))
+    {
+        let target = format!("{session}:");
+        let follow = format!(
+            "if-shell -F -t '{target}' '{linked}' \
+             'select-window -t {target}{next}' 'link-window -s {next} -t {target}'"
+        );
+        // Recheck in tmux's command queue so a viewer that moved on after
+        // the listing stays there. A refused action must not skip others.
+        let _ = tmux(
             &client,
             &server.socket,
-            "display-message",
-            &[
-                "display-message",
-                "-p",
-                "-t",
-                id,
-                "#{pane_id} #{window_active}",
-            ],
-        )
-        .is_ok_and(|answer| answer.trim() == format!("{id} 1"))
-    })
-}
-
-/// Make the pane's window its session's current one.
-pub fn select_window(pane: &Pane) -> Result<()> {
-    let client = confirm(&pane.server)?;
-    tmux(
-        &client,
-        &pane.server.socket,
-        "select-window",
-        &["select-window", "-t", &pane.window],
-    )?;
-    Ok(())
+            "follow-window",
+            &["if-shell", "-Ft", &target, &following, &follow],
+        );
+    }
 }
 
 /// Keep the pane on its server once its process exits (`remain-on-exit`, a

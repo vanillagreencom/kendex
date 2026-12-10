@@ -94,6 +94,9 @@ enum Verb {
     UnattendedWords {
         #[arg(long)]
         harness: String,
+        /// Include the settings for a controller rather than a lane.
+        #[arg(long)]
+        controller: bool,
         /// The launch directory for a hand start. For Pi, include project
         /// approval only when its saved trust decision allows this directory.
         #[arg(long, value_name = "DIR")]
@@ -2995,6 +2998,7 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
         State::Idle
         | State::Working
         | State::Walled { .. }
+        | State::ManagedPolicyFailed
         | State::Exited
         | State::Unjudged { .. } => {
             let word = serde_json::to_value(&judged.state)
@@ -3194,11 +3198,12 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
         Verb::UnattendedWords {
             harness,
+            controller,
             hand_start,
             home,
         } => {
             let harness = Harness::named(&harness)?;
-            let mut words = harness.settings_words();
+            let mut words = harness.settings_words_for(controller);
             if let Some(dir) = hand_start.filter(|_| harness == Harness::Pi)
                 && !pi_hand_start_root(home)
                     .is_some_and(|root| trust::pi_is_preapproved(&root, &dir))

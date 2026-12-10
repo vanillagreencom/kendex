@@ -389,9 +389,8 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     let mut args: Vec<String> = Vec::new();
     let mut env = intent.env.clone();
     let mut env_remove = intent.env_remove.clone();
-    let desktop: &[&str] = if intent.agent.as_deref() == Some(CONTROLLER_AGENT)
-        || intent.grants.as_ref().is_some_and(|g| g.desktop)
-    {
+    let controller = intent.agent.as_deref() == Some(CONTROLLER_AGENT);
+    let desktop: &[&str] = if controller || intent.grants.as_ref().is_some_and(|g| g.desktop) {
         &[]
     } else {
         &DESKTOP_DISPLAY
@@ -488,7 +487,11 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     // Claude reads one overlay. Compaction and hosted consent merge with the
     // common settings below when either applies.
     if h != Harness::Claude || (intent.compaction == Compaction::Native && !claude_consent) {
-        args.extend(h.settings_words().into_iter().map(str::to_owned));
+        args.extend(
+            h.settings_words_for(controller)
+                .into_iter()
+                .map(str::to_owned),
+        );
     }
     env.extend(
         h.settings_env()
@@ -983,6 +986,33 @@ mod tests {
         i.home = Some(PathBuf::from(format!("/home/x/.1{h}")));
         i.brief = Brief::None;
         i
+    }
+
+    #[test]
+    fn only_copilot_controller_launch_excludes_task_complete() {
+        let mut intent = bare(Harness::Copilot);
+        intent.agent = Some("rust".to_owned());
+        let lane = build(&intent).unwrap().args;
+
+        intent.agent = Some(CONTROLLER_AGENT.to_owned());
+        let mut controller = build(&intent).unwrap().args;
+        let exclusion = controller
+            .windows(2)
+            .position(|words| words == ["--excluded-tools", "task_complete"])
+            .expect("the Copilot controller excludes task_complete");
+        drop(controller.drain(exclusion..exclusion + 2));
+
+        assert!(!lane.iter().any(|word| word == "--excluded-tools"));
+        assert_eq!(controller, lane);
+        for harness in [Harness::Claude, Harness::Codex, Harness::Pi] {
+            let mut controller = bare(harness);
+            controller.agent = Some(CONTROLLER_AGENT.to_owned());
+            let words = build(&controller).unwrap().args;
+            assert!(
+                !words.iter().any(|word| word == "--excluded-tools"),
+                "{harness}"
+            );
+        }
     }
 
     #[test]
