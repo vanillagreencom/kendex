@@ -151,6 +151,20 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    fn cache_snapshot(&self, fetched_at: u64) -> u64 {
+        if fetched_at <= self.now {
+            return self.now;
+        }
+        // Another reader may have published since this listing started.
+        let wall = self
+            .clock
+            .wall()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.now.max(fetched_at.min(wall))
+    }
+
     fn renewal_now(&self, harness: Harness) -> u64 {
         if harness == Harness::Claude {
             self.clock
@@ -1268,7 +1282,7 @@ fn usage_reading(ctx: &mut Ctx, query: &UsageQuery<'_>) -> UsageRead {
         let figure_now = if harness == Harness::Codex {
             now
         } else {
-            ctx.now
+            ctx.cache_snapshot(record.figure_at().unwrap_or(ctx.now))
         };
         match cache::figure(&record, harness, Some(ctx.serve_max_age), figure_now) {
             FigureRead::Served(figure) => {
@@ -1598,9 +1612,12 @@ fn claude_grants(ctx: &mut Ctx, query: &UsageQuery<'_>, refresh: Option<&str>) -
     let record = (!query.credential_newer(&path))
         .then(|| query.key.read(&path))
         .flatten();
+    let now = record
+        .as_ref()
+        .map_or(ctx.now, |record| ctx.cache_snapshot(record.fetched_at));
     if let Some((refusal, _)) = record
         .as_ref()
-        .and_then(|record| cache::refusal(record, CLAUDE_GRANTS_ENDPOINT, ctx.now))
+        .and_then(|record| cache::refusal(record, CLAUDE_GRANTS_ENDPOINT, now))
     {
         return Err(refusal.detail);
     }
@@ -1613,8 +1630,8 @@ fn claude_grants(ctx: &mut Ctx, query: &UsageQuery<'_>, refresh: Option<&str>) -
         {
             return Err(format!("last grant read: {}", refusal.detail));
         }
-        return match cache::figure(&record, harness, Some(ctx.serve_max_age), ctx.now) {
-            FigureRead::Served(figure) => Ok(usage::claude_limit_resets(&figure.usage, ctx.now)),
+        return match cache::figure(&record, harness, Some(ctx.serve_max_age), now) {
+            FigureRead::Served(figure) => Ok(usage::claude_limit_resets(&figure.usage, now)),
             FigureRead::Miss | FigureRead::Reset(_) => {
                 Err("cached grant response is stale".to_owned())
             }

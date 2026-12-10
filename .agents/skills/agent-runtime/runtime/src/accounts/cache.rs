@@ -131,7 +131,7 @@ impl Record {
 
     /// The stamp of the figure the record holds: its own where it stands
     /// alone, `usage_fetched_at` where a refusal was written over it.
-    fn figure_at(&self) -> Option<u64> {
+    pub(super) fn figure_at(&self) -> Option<u64> {
         self.usage.as_ref()?;
         Some(self.usage_fetched_at.unwrap_or(self.fetched_at))
     }
