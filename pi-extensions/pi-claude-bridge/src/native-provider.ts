@@ -73,10 +73,10 @@ export function buildNativeProvider(
 	// Availability probe. Defaults to direct credential presence; the extension
 	// passes a probe that also accepts a companion account-router pool.
 	hasCredentials: () => boolean = () => hasClaudeCredentials(env),
-	refresh?: {
-		readCatalog: () => readonly BridgeModelMetadata[];
-		probe: (signal: AbortSignal) => Promise<readonly ModelInfo[]>;
-	},
+	readCatalog?: (signal: AbortSignal) => Promise<{
+		live: readonly BridgeModelMetadata[];
+		supported: readonly ModelInfo[];
+	}>,
 ): Provider {
 	if (!supportsNativeProvider(piAi)) {
 		throw Object.assign(new Error(NATIVE_PROVIDER_UNSUPPORTED_MESSAGE), { code: "CLAUDE_BRIDGE_NATIVE_PROVIDER_UNSUPPORTED" });
@@ -111,14 +111,12 @@ export function buildNativeProvider(
 			},
 		},
 		models: stamp(models),
-		fetchModels: refresh && (async (context: RefreshModelsContext) => {
-			const supported = await refresh.probe(context.signal).catch((error) => {
+		fetchModels: readCatalog && (async (context: RefreshModelsContext) => {
+			const { live, supported } = await readCatalog(context.signal).catch((error) => {
 				debug("model-refresh: Claude model probe failed", error);
 				throw probeFailed;
 			});
-			const catalog = new Map(models.map((model) => [model.id, model] as [string, BridgeModelMetadata]));
-			for (const model of refresh.readCatalog()) catalog.set(model.id, model);
-			return stamp(mergeBridgeModels([...catalog.values()], supported));
+			return stamp(mergeBridgeModels(models, live, supported));
 		}),
 		api: streams,
 	});

@@ -4577,7 +4577,7 @@ function isRef(value) {
 function cloneIssues(issues) {
   return issues.map((iss) => iss.path ? { ...iss, path: iss.path.slice() } : { ...iss });
 }
-function isRecursive(inst, stack, resolve5) {
+function isRecursive(inst, stack, resolve6) {
   const cached2 = recursive.get(inst);
   if (cached2 !== void 0)
     return cached2 ? PROVEN : NONE;
@@ -4587,7 +4587,7 @@ function isRecursive(inst, stack, resolve5) {
   let result = NONE;
   const check2 = (child) => {
     if (result !== PROVEN && child?._zod) {
-      const answer = isRecursive(child, stack, resolve5);
+      const answer = isRecursive(child, stack, resolve6);
       if (answer > result)
         result = answer;
     }
@@ -4598,7 +4598,7 @@ function isRecursive(inst, stack, resolve5) {
       const desc = Object.getOwnPropertyDescriptor(sh, key);
       if (spread && !desc.enumerable)
         continue;
-      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve5) : NONE;
+      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve6) : NONE;
       if (child > answer)
         answer = child;
     }
@@ -4662,7 +4662,7 @@ function isRecursive(inst, stack, resolve5) {
       break;
     // `$ZodLazy` caches its inner on the def, so a resolved edge is followed exactly
     case "lazy": {
-      const inner = def._cachedInner ?? (resolve5 ? inst._zod.innerType : void 0);
+      const inner = def._cachedInner ?? (resolve6 ? inst._zod.innerType : void 0);
       merge2(inner ? isRecursive(inner, stack, false) : ASSUMED);
       break;
     }
@@ -23405,7 +23405,7 @@ var require_compile = __commonJS({
       const schOrFunc = root.refs[ref];
       if (schOrFunc)
         return schOrFunc;
-      let _sch = resolve5.call(this, root, ref);
+      let _sch = resolve6.call(this, root, ref);
       if (_sch === void 0) {
         const schema = (_a5 = root.localRefs) === null || _a5 === void 0 ? void 0 : _a5[ref];
         const { schemaId } = this.opts;
@@ -23432,7 +23432,7 @@ var require_compile = __commonJS({
     function sameSchemaEnv(s1, s2) {
       return s1.schema === s2.schema && s1.root === s2.root && s1.baseId === s2.baseId;
     }
-    function resolve5(root, ref) {
+    function resolve6(root, ref) {
       let sch;
       while (typeof (sch = this.refs[ref]) == "string")
         ref = sch;
@@ -24296,7 +24296,7 @@ var require_fast_uri = __commonJS({
       }
       return uri;
     }
-    function resolve5(baseURI, relativeURI, options) {
+    function resolve6(baseURI, relativeURI, options) {
       const schemelessOptions = options ? Object.assign({ scheme: "null" }, options) : { scheme: "null" };
       const {
         parsed: baseParsed,
@@ -24687,7 +24687,7 @@ var require_fast_uri = __commonJS({
     var fastUri = {
       SCHEMES,
       normalize,
-      resolve: resolve5,
+      resolve: resolve6,
       resolveComponent,
       equal,
       serialize,
@@ -42497,7 +42497,7 @@ var Protocol = class {
           return;
         }
         const pollInterval = task2.pollInterval ?? this._options?.defaultTaskPollInterval ?? 1e3;
-        await new Promise((resolve5) => setTimeout(resolve5, pollInterval));
+        await new Promise((resolve6) => setTimeout(resolve6, pollInterval));
         options?.signal?.throwIfAborted();
       }
     } catch (error62) {
@@ -42514,7 +42514,7 @@ var Protocol = class {
    */
   request(request, resultSchema, options) {
     const { relatedRequestId, resumptionToken, onresumptiontoken, task, relatedTask } = options ?? {};
-    return new Promise((resolve5, reject) => {
+    return new Promise((resolve6, reject) => {
       const earlyReject = (error62) => {
         reject(error62);
       };
@@ -42592,7 +42592,7 @@ var Protocol = class {
           if (!parseResult.success) {
             reject(parseResult.error);
           } else {
-            resolve5(parseResult.data);
+            resolve6(parseResult.data);
           }
         } catch (error62) {
           reject(error62);
@@ -42854,12 +42854,12 @@ var Protocol = class {
       }
     } catch {
     }
-    return new Promise((resolve5, reject) => {
+    return new Promise((resolve6, reject) => {
       if (signal.aborted) {
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
         return;
       }
-      const timeoutId = setTimeout(resolve5, interval);
+      const timeoutId = setTimeout(resolve6, interval);
       signal.addEventListener("abort", () => {
         clearTimeout(timeoutId);
         reject(new McpError(ErrorCode.InvalidRequest, "Request cancelled"));
@@ -43994,7 +43994,7 @@ var McpServer = class {
     let task = createTaskResult.task;
     const pollInterval = task.pollInterval ?? 5e3;
     while (task.status !== "completed" && task.status !== "failed" && task.status !== "cancelled") {
-      await new Promise((resolve5) => setTimeout(resolve5, pollInterval));
+      await new Promise((resolve6) => setTimeout(resolve6, pollInterval));
       const updatedTask = await extra.taskStore.getTask(taskId);
       if (!updatedTask) {
         throw new McpError(ErrorCode.InternalError, `Task ${taskId} not found during polling`);
@@ -45977,8 +45977,10 @@ function nearestCatalogModel(id2, catalog) {
   }
   return nearest ?? smallest;
 }
-function mergeBridgeModels(catalog, supported) {
-  const models = new Map(catalog.map((model) => [model.id, model]));
+function mergeBridgeModels(bundled, live, supported) {
+  const catalog = new Map(bundled.map((model) => [model.id, model]));
+  for (const model of live) catalog.set(model.id, model);
+  const reference = [...catalog.values()];
   const rows = /* @__PURE__ */ new Map();
   for (const row of supported) {
     const id2 = row.resolvedModel ?? row.value;
@@ -45986,14 +45988,27 @@ function mergeBridgeModels(catalog, supported) {
     if (!previous || row.value === id2 || previous.value === "default") rows.set(id2, row);
   }
   for (const [id2, row] of rows) {
-    const existing = models.get(id2);
+    const existing = catalog.get(id2);
     if (existing && row.value !== id2) continue;
-    const metadata = existing ?? nearestCatalogModel(id2, catalog);
+    const metadata = existing ?? nearestCatalogModel(id2, reference);
     if (!metadata) continue;
-    const thinkingLevelMap = row.supportedEffortLevels ? Object.fromEntries(row.supportedEffortLevels.map((level) => [level, level])) : existing?.thinkingLevelMap;
-    models.set(id2, { ...metadata, id: id2, name: row.displayName, thinkingLevelMap });
+    let thinkingLevelMap = metadata.thinkingLevelMap;
+    if (row.supportedEffortLevels) {
+      const efforts = new Set(row.supportedEffortLevels);
+      const inherited = thinkingLevelMap;
+      thinkingLevelMap = {
+        off: inherited?.off,
+        minimal: null,
+        low: efforts.has("low") ? "low" : null,
+        medium: efforts.has("medium") ? "medium" : null,
+        high: efforts.has("high") ? "high" : null,
+        xhigh: efforts.has("xhigh") ? "xhigh" : null,
+        max: efforts.has("max") ? "max" : null
+      };
+    }
+    catalog.set(id2, { ...metadata, id: id2, name: row.displayName, thinkingLevelMap });
   }
-  return buildModels([...models.values()]);
+  return buildModels([...catalog.values()]);
 }
 
 // src/extract-tool-results.ts
@@ -47076,7 +47091,7 @@ function claudeAuthSourceLabel(env = process.env) {
   if (env.ANTHROPIC_AUTH_TOKEN?.trim()) return "ANTHROPIC_AUTH_TOKEN";
   return "Claude Code login";
 }
-function buildNativeProvider(piAi3, models, streamSimple, env = process.env, hasCredentials = () => hasClaudeCredentials(env), refresh) {
+function buildNativeProvider(piAi3, models, streamSimple, env = process.env, hasCredentials = () => hasClaudeCredentials(env), readCatalog) {
   if (!supportsNativeProvider(piAi3)) {
     throw Object.assign(new Error(NATIVE_PROVIDER_UNSUPPORTED_MESSAGE), { code: "CLAUDE_BRIDGE_NATIVE_PROVIDER_UNSUPPORTED" });
   }
@@ -47101,14 +47116,12 @@ function buildNativeProvider(piAi3, models, streamSimple, env = process.env, has
       }
     },
     models: stamp(models),
-    fetchModels: refresh && (async (context) => {
-      const supported = await refresh.probe(context.signal).catch((error62) => {
+    fetchModels: readCatalog && (async (context) => {
+      const { live, supported } = await readCatalog(context.signal).catch((error62) => {
         debug("model-refresh: Claude model probe failed", error62);
         throw probeFailed;
       });
-      const catalog = new Map(models.map((model) => [model.id, model]));
-      for (const model of refresh.readCatalog()) catalog.set(model.id, model);
-      return stamp(mergeBridgeModels([...catalog.values()], supported));
+      return stamp(mergeBridgeModels(models, live, supported));
     }),
     api: streams
   });
@@ -47433,11 +47446,11 @@ function snapshotForSource(source) {
 // src/claude-executable.ts
 import { spawn as spawnProcess } from "child_process";
 import { accessSync, closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "fs";
-import { delimiter, join as join6 } from "path";
+import { delimiter, resolve as resolve2 } from "path";
 function executableFromPath(name) {
   const paths = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
   for (const dir of paths) {
-    const candidate = join6(dir, name);
+    const candidate = resolve2(dir, name);
     try {
       accessSync(candidate, fsConstants.X_OK);
       return candidate;
@@ -47448,7 +47461,7 @@ function executableFromPath(name) {
 }
 function resolveClaudeExecutable(configured) {
   const trimmed = configured?.trim();
-  if (trimmed) return trimmed;
+  if (trimmed) return resolve2(trimmed);
   if (isolatedFromEnv()) return void 0;
   return executableFromPath("claude") ?? executableFromPath("claude-code");
 }
@@ -47674,7 +47687,7 @@ import { dirname as dirname5 } from "path";
 import { readFileSync as readFileSync4 } from "fs";
 import { realpathSync as realpathSync2 } from "fs";
 import { homedir as homedir4 } from "os";
-import { join as join7 } from "path";
+import { join as join6 } from "path";
 function parseJsonl(content) {
   return content.split("\n").filter((line) => line.trim()).map(parseRecord);
 }
@@ -47692,7 +47705,7 @@ function serializeRecord(record2) {
 }
 var MAX_SANITIZED_LENGTH = 200;
 function getClaudeDir(claudeDir) {
-  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join7(homedir4(), ".claude");
+  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join6(homedir4(), ".claude");
 }
 function normalizeProjectPath(projectPath) {
   try {
@@ -47710,10 +47723,10 @@ function projectPathToHash(projectPath) {
   return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${Math.abs(h4).toString(36)}`;
 }
 function getProjectDir(projectPath, claudeDir) {
-  return join7(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
+  return join6(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
 }
 function getSessionPath(sessionId, projectPath, claudeDir) {
-  return join7(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
+  return join6(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
 }
 function repairToolPairing(messages) {
   const result = [];
@@ -48199,7 +48212,7 @@ Malformed JSONL: ${e2.message}`);
 
 // src/account-router.ts
 import { homedir as homedir5 } from "node:os";
-import { join as join9 } from "node:path";
+import { join as join8 } from "node:path";
 
 // node_modules/@anthropic-ai/claude-agent-sdk/core.mjs
 init_core_1tccd4gq();
@@ -50812,7 +50825,7 @@ function subscriberProfileEnv(profile, base = process.env) {
   return env;
 }
 function claudeDirForProfile(profile) {
-  return profile.configDir?.trim() || join9(homedir5(), ".claude");
+  return profile.configDir?.trim() || join8(homedir5(), ".claude");
 }
 function accountSessionScope(profile) {
   return profile ? { accountProfileId: profile.profileId, claudeConfigDir: claudeDirForProfile(profile) } : {};
@@ -51924,12 +51937,15 @@ function __testSetSdkQueryFactory(factory) {
 var MODEL_PROBE_DEADLINE_MS = 3e3;
 async function probeClaudeModels(input2) {
   input2.signal.throwIfAborted();
-  const executable = resolveClaudeExecutable(loadConfig(input2.cwd).provider?.pathToClaudeCodeExecutable);
+  const config2 = loadConfig(input2.cwd);
+  const settings = config2.provider ?? {};
+  const sources = settingSourcesForQuery(connectorsEnabledFor(config2), settings.appendSystemPrompt !== false, settings.settingSources) ?? ["user", "project", "local"];
+  const executable = resolveClaudeExecutable(settings.pathToClaudeCodeExecutable);
   if (executable) preflightClaudeExecutable(executable, input2.cwd);
   const controller = new AbortController();
   const abort = () => controller.abort(input2.signal.reason);
   input2.signal.addEventListener("abort", abort, { once: true });
-  const deadline = setTimeout(() => controller.abort(new Error("Claude model probe deadline")), input2.deadlineMs ?? MODEL_PROBE_DEADLINE_MS);
+  const deadline = setTimeout(() => controller.abort(new Error("Claude model probe deadline")), MODEL_PROBE_DEADLINE_MS);
   const cancelled = new Promise((_3, reject) => {
     controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
   });
@@ -51945,7 +51961,9 @@ async function probeClaudeModels(input2) {
         abortController: controller,
         env: { ...input2.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
         persistSession: false,
-        settingSources: [],
+        settingSources: input2.projectTrusted ? sources : sources.filter((source) => source === "user"),
+        // Flag settings apply before startup hooks and override user/project settings.env.
+        settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } },
         strictMcpConfig: true,
         tools: [],
         ...executable ? { pathToClaudeCodeExecutable: executable } : {},
@@ -52332,7 +52350,7 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
   if (accountProbe) {
     await Promise.race([
       accountProbe,
-      new Promise((resolve5) => setTimeout(resolve5, 1500))
+      new Promise((resolve6) => setTimeout(resolve6, 1500))
     ]);
   }
   debug(`consumeQuery: for-await loop exited, wasAborted=${wasAborted()}, capturedSessionId=${capturedSessionId?.slice(0, 8) ?? "none"}, failure=${failure2?.kind ?? "none"}`);
@@ -52341,11 +52359,11 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
 
 // src/agents-md.ts
 import { lstatSync as lstatSync2, readFileSync as readFileSync6, statSync as statSync5 } from "fs";
-import { dirname as dirname7, join as join10, resolve as resolve3 } from "path";
+import { dirname as dirname7, join as join9, resolve as resolve4 } from "path";
 var CONTEXT_FILE_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD"];
 function contextFileInDir(dir) {
   for (const filename of CONTEXT_FILE_CANDIDATES) {
-    const candidate = join10(dir, filename);
+    const candidate = join9(dir, filename);
     try {
       if (statSync5(candidate).isFile()) return candidate;
     } catch (error62) {
@@ -52374,7 +52392,7 @@ function resolveAgentsMdPath(settingSources) {
   return contextFileInDir(piUserDir());
 }
 function findAgentsMdInParents(startDir) {
-  let current = resolve3(startDir);
+  let current = resolve4(startDir);
   while (true) {
     const candidate = contextFileInDir(current);
     if (candidate) return candidate;
@@ -52410,7 +52428,7 @@ function sanitizeAgentsContent(content) {
 
 // src/prompt-context.ts
 import { existsSync as existsSync5, readFileSync as readFileSync7 } from "fs";
-import { dirname as dirname8, join as join11, resolve as resolve4 } from "path";
+import { dirname as dirname8, join as join10, resolve as resolve5 } from "path";
 function readTrimmed(path) {
   try {
     if (!existsSync5(path)) return void 0;
@@ -52422,9 +52440,9 @@ function readTrimmed(path) {
   }
 }
 function findProjectAppendSystem(startDir) {
-  let current = resolve4(startDir);
+  let current = resolve5(startDir);
   while (true) {
-    const candidate = join11(current, ".pi", "APPEND_SYSTEM.md");
+    const candidate = join10(current, ".pi", "APPEND_SYSTEM.md");
     if (existsSync5(candidate)) return candidate;
     const parent = dirname8(current);
     if (parent === current) break;
@@ -52434,7 +52452,7 @@ function findProjectAppendSystem(startDir) {
 }
 function readAppendSystemPromptFiles(cwd) {
   const files = [
-    { label: "global APPEND_SYSTEM.md", path: join11(piUserDir(), "APPEND_SYSTEM.md") }
+    { label: "global APPEND_SYSTEM.md", path: join10(piUserDir(), "APPEND_SYSTEM.md") }
   ];
   const projectPath = isolatedFromEnv() ? void 0 : findProjectAppendSystem(cwd);
   if (projectPath) files.push({ label: "project .pi/APPEND_SYSTEM.md", path: projectPath });
@@ -52792,14 +52810,14 @@ function buildMcpServers(tools, queryCtx) {
         () => finalizeToolUseTurnFromMcpInvocation(queryCtx, toolCallId, tool.name, mappedArgs),
         `mcp-invocation:${tool.name}`
       );
-      return new Promise((resolve5) => {
+      return new Promise((resolve6) => {
         queryCtx.pendingToolCalls.set(toolCallId, {
           toolName: tool.name,
           args: mappedArgs,
           generation: queryCtx.callbackGeneration,
           resolve: (result) => {
             queryCtx.markToolResultResolved(toolCallId);
-            resolve5(result);
+            resolve6(result);
           }
         });
       });
@@ -52830,16 +52848,11 @@ function releaseProviderTokens(event) {
     g3[PRIMARY_INSTANCE_KEY] = void 0;
   }
 }
-var nativeProviderInstance;
-var modelRefreshContext;
+var sessionProviders = /* @__PURE__ */ new Map();
+var liveRegistrations = 0;
 var notifiedNativeUnsupported = false;
-setBridgeModelSource(() => nativeProviderInstance?.getModels() ?? MODELS);
-function applyProviderRegistration(trigger) {
-  const pi4 = extensionApi;
-  if (!pi4) {
-    debug(`${trigger}: applyProviderRegistration skipped \u2014 no extensionApi`);
-    return;
-  }
+setBridgeModelSource(() => sessionProviders.get(currentRequestLaneId() ?? "")?.provider?.getModels() ?? MODELS);
+function applyProviderRegistration(registration, trigger) {
   const g3 = globalThis;
   const isPrimary = claimPrimaryInstance();
   if (!isPrimary) {
@@ -52859,7 +52872,7 @@ function applyProviderRegistration(trigger) {
   if (hasClaudeCredentials() && connectorsEnabledFor(loadConfig(process.cwd()))) primeConnectorServers();
   g3[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
   try {
-    nativeProviderInstance ??= buildNativeProvider(
+    registration.provider ??= buildNativeProvider(
       _piAi,
       MODELS,
       streamClaudeAgentSdk,
@@ -52867,12 +52880,31 @@ function applyProviderRegistration(trigger) {
       // Availability includes a companion account pool: the router owns
       // credentials the direct existence probes cannot see.
       () => hasClaudeCredentials() || Boolean(resolveClaudeAccountRouter()),
-      {
-        readCatalog: () => modelRefreshContext?.modelRegistry?.getProvider("anthropic")?.getModels() ?? [],
-        probe: (signal) => probeClaudeModels({ cwd: modelRefreshContext?.cwd ?? process.cwd(), env: process.env, signal })
+      async (callerSignal) => {
+        const session = registration.session;
+        if (!session) throw new Error("Claude model refresh needs an active Pi session");
+        const signal = AbortSignal.any([callerSignal, session.lifetime.signal]);
+        signal.throwIfAborted();
+        const { cwd, model, modelRegistry } = session.context;
+        const live = modelRegistry?.getProvider("anthropic")?.getModels() ?? [];
+        const router = resolveClaudeAccountRouter();
+        let env = { ...process.env };
+        if (router) {
+          const modelId = model?.provider === PROVIDER_ID ? model.id : "default";
+          const route = router.current(modelId, session.id) ?? router.acquire({ modelId });
+          env = subscriberProfileEnv(route, env);
+        }
+        const supported = await probeClaudeModels({
+          cwd,
+          projectTrusted: session.context.isProjectTrusted?.() === true,
+          env,
+          signal
+        });
+        signal.throwIfAborted();
+        return { live, supported };
       }
     );
-    pi4.registerProvider(nativeProviderInstance);
+    registration.pi.registerProvider(registration.provider);
   } catch (err) {
     if (g3[ACTIVE_STREAM_SIMPLE_KEY] === streamClaudeAgentSdk) g3[ACTIVE_STREAM_SIMPLE_KEY] = void 0;
     debug(`${trigger}: registerProvider threw; released stream guard for retry (kept primary):`, err);
@@ -53082,8 +53114,10 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   };
   const recordBillingIdentity = beginBillingIdentityAttempt();
   if (!hasClaudeCredentials() && !resolveClaudeAccountRouter()) {
+    const sessionId = options?.sessionId;
+    const registration = sessionId === void 0 ? void 0 : sessionProviders.get(sessionId);
     try {
-      applyProviderRegistration("pre-spawn");
+      if (registration) applyProviderRegistration(registration, "pre-spawn");
     } catch {
     }
     const message = "Claude account not connected \u2014 connect an account (or run `claude login`) and retry.";
@@ -53318,14 +53352,14 @@ function startClaudeQuery({
   const sdkQuery = sdkQueryFactory({ prompt, options: queryOptions });
   ctx().activeQuery = sdkQuery;
   let releaseTeardownWaiters;
-  const teardownDone = new Promise((resolve5) => {
-    releaseTeardownWaiters = resolve5;
+  const teardownDone = new Promise((resolve6) => {
+    releaseTeardownWaiters = resolve6;
   });
   const abortCtx = ctx();
   const attemptFailure = {};
   let stopConsumption;
-  const consumptionStopped = new Promise((resolve5) => {
-    stopConsumption = () => resolve5({});
+  const consumptionStopped = new Promise((resolve6) => {
+    stopConsumption = () => resolve6({});
   });
   const persistSession = (next) => {
     if (isReentrant || foreignContext) return;
@@ -53681,6 +53715,15 @@ function index_default(pi4) {
     debug("provider: disabled by configuration");
     return;
   }
+  const registration = { pi: pi4 };
+  const closeCatalogSession = () => {
+    const session = registration.session;
+    if (!session) return;
+    registration.session = void 0;
+    liveRegistrations -= 1;
+    if (sessionProviders.get(session.id) === registration) sessionProviders.delete(session.id);
+    session.lifetime.abort();
+  };
   if (claimPrimaryInstance()) {
     const host2 = globalThis;
     host2[CLAUDE_BRIDGE_ACCOUNT_HOST_SYMBOL] = BRIDGE_ACCOUNT_HOST;
@@ -53693,24 +53736,28 @@ function index_default(pi4) {
   };
   installSettingsCacheRefresh(pi4);
   pi4.on("session_start", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
-    recordStartedLane(ctx2.sessionManager, ctx2.sessionManager.getSessionId());
+    const sessionId = ctx2.sessionManager.getSessionId();
+    recordStartedLane(ctx2.sessionManager, sessionId);
     recordProjectTrust2(ctx2);
     setPiUI(ctx2.ui);
-    modelRefreshContext = { modelRegistry: ctx2.modelRegistry, cwd: ctx2.cwd, sessionManager: ctx2.sessionManager };
+    closeCatalogSession();
+    registration.session = { context: ctx2, id: sessionId, lifetime: new AbortController() };
+    sessionProviders.set(sessionId, registration);
+    liveRegistrations += 1;
     if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
       clearSession(`session_start:${event.reason}`);
     }
     if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx2);
-    applyProviderRegistration(`session_start:${event.reason}`);
+    applyProviderRegistration(registration, `session_start:${event.reason}`);
   }));
   pi4.on("session_shutdown", (_event, ctx2) => {
     const sessionId = takeStartedLane(ctx2.sessionManager) ?? ctx2.sessionManager.getSessionId();
     runInRequestLane(sessionId, () => {
       cancelScheduledSessionPersistence(ctx2.sessionManager);
       clearSession("session_shutdown");
-      releaseProviderTokens("session_shutdown");
+      if (registration.session?.context.sessionManager === ctx2.sessionManager) closeCatalogSession();
+      if (liveRegistrations === 0) releaseProviderTokens("session_shutdown");
     });
-    if (modelRefreshContext?.sessionManager === ctx2.sessionManager) modelRefreshContext = void 0;
     deleteSharedSessionLane(sessionId);
     deleteQueryLane(sessionId);
     deleteBillingIdentityLane(sessionId);
@@ -53722,7 +53769,7 @@ function index_default(pi4) {
   }));
   pi4.on("session_compact", (_event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_compact")));
   pi4.on("session_tree", (_event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_tree")));
-  applyProviderRegistration("load");
+  applyProviderRegistration(registration, "load");
 }
 export {
   ALLOWED_RATE_LIMIT_WARNING_UTILIZATION_THRESHOLD,

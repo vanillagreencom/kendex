@@ -6,7 +6,7 @@ export type BridgeModelMetadata = {
 	id: string;
 	name: string;
 	reasoning: boolean;
-	thinkingLevelMap?: unknown;
+	thinkingLevelMap?: piAi.ThinkingLevelMap;
 	input: ("text" | "image")[];
 	contextWindow: number;
 	maxTokens: number;
@@ -59,10 +59,13 @@ function nearestCatalogModel(id: string, catalog: readonly BridgeModelMetadata[]
 }
 
 export function mergeBridgeModels(
-	catalog: readonly BridgeModelMetadata[],
+	bundled: readonly BridgeModelMetadata[],
+	live: readonly BridgeModelMetadata[],
 	supported: readonly ModelInfo[],
 ) {
-	const models = new Map(catalog.map((model) => [model.id, model]));
+	const catalog = new Map(bundled.map((model) => [model.id, model]));
+	for (const model of live) catalog.set(model.id, model);
+	const reference = [...catalog.values()];
 	const rows = new Map<string, ModelInfo>();
 	for (const row of supported) {
 		const id = row.resolvedModel ?? row.value;
@@ -70,14 +73,25 @@ export function mergeBridgeModels(
 		if (!previous || row.value === id || previous.value === "default") rows.set(id, row);
 	}
 	for (const [id, row] of rows) {
-		const existing = models.get(id);
+		const existing = catalog.get(id);
 		if (existing && row.value !== id) continue;
-		const metadata = existing ?? nearestCatalogModel(id, catalog);
+		const metadata = existing ?? nearestCatalogModel(id, reference);
 		if (!metadata) continue;
-		const thinkingLevelMap = row.supportedEffortLevels
-			? Object.fromEntries(row.supportedEffortLevels.map((level) => [level, level]))
-			: existing?.thinkingLevelMap;
-		models.set(id, { ...metadata, id, name: row.displayName, thinkingLevelMap });
+		let thinkingLevelMap = metadata.thinkingLevelMap;
+		if (row.supportedEffortLevels) {
+			const efforts = new Set(row.supportedEffortLevels);
+			const inherited = thinkingLevelMap as { off?: string | null } | undefined;
+			thinkingLevelMap = {
+				off: inherited?.off,
+				minimal: null,
+				low: efforts.has("low") ? "low" : null,
+				medium: efforts.has("medium") ? "medium" : null,
+				high: efforts.has("high") ? "high" : null,
+				xhigh: efforts.has("xhigh") ? "xhigh" : null,
+				max: efforts.has("max") ? "max" : null,
+			};
+		}
+		catalog.set(id, { ...metadata, id, name: row.displayName, thinkingLevelMap });
 	}
-	return buildModels([...models.values()]);
+	return buildModels([...catalog.values()]);
 }

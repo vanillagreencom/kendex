@@ -40,7 +40,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -142,9 +142,8 @@ const getCurrentSystemPrompt = (messages: Context["messages"]): string => _piAi.
 // as the "already registered" flag (guard === our streamSimple) and the routing
 // target for reentrant subagent calls; it closes (1).
 //
-// Both are released on session_shutdown (incl. /reload) by releaseProviderTokens
-// so the next module load starts clean. See applyProviderRegistration for the
-// native (pi >=0.81) upsert flow.
+// The last live registration releases both tokens on session_shutdown.
+// See applyProviderRegistration for the native (pi >=0.81) upsert flow.
 const PRIMARY_INSTANCE_KEY = Symbol.for("claude-bridge:primaryInstance");
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 // Deliberately NOT Symbol.for: rotation state rides options between the retry
@@ -480,8 +479,8 @@ function claimPrimaryInstance(): boolean {
 	return g[PRIMARY_INSTANCE_KEY] === streamClaudeAgentSdk;
 }
 
-// Release both process-global tokens this instance owns. Called on
-// session_shutdown (incl. /reload) so the freshly loaded instance starts clean.
+// Release both process-global tokens this instance owns when its last live
+// registration shuts down (including /reload).
 // NOTE: this does NOT unregister the provider — pi's provider registry is
 // process-lifetime state that survives module reload; the next loaded instance
 // simply upserts its own provider object over ours (registerNativeProvider is
@@ -525,14 +524,22 @@ function releaseProviderTokens(event: string): void {
 // its own streamSimple — the exact split-brain the tokens exist to prevent.
 // On a pre-0.81 host the extension declines loudly (once) instead of
 // registering wrongly through the legacy overload.
-let nativeProviderInstance: Provider | undefined;
-let modelRefreshContext: Pick<ExtensionContext, "modelRegistry" | "cwd" | "sessionManager"> | undefined;
-let notifiedNativeUnsupported = false;
-setBridgeModelSource(() => nativeProviderInstance?.getModels() ?? MODELS);
+interface ProviderRegistration {
+	pi: ExtensionAPI;
+	provider?: Provider;
+	session?: {
+		context: ExtensionContext;
+		id: string;
+		lifetime: AbortController;
+	};
+}
 
-function applyProviderRegistration(trigger: string): void {
-	const pi = extensionApi;
-	if (!pi) { debug(`${trigger}: applyProviderRegistration skipped — no extensionApi`); return; }
+const sessionProviders = new Map<string, ProviderRegistration>();
+let liveRegistrations = 0;
+let notifiedNativeUnsupported = false;
+setBridgeModelSource(() => sessionProviders.get(currentRequestLaneId() ?? "")?.provider?.getModels() ?? MODELS);
+
+function applyProviderRegistration(registration: ProviderRegistration, trigger: string): void {
 	const g = globalThis as Record<symbol, any>;
 	const isPrimary = claimPrimaryInstance();
 	if (!isPrimary) {
@@ -557,7 +564,7 @@ function applyProviderRegistration(trigger: string): void {
 	// subagent can never observe a registered provider without an owner.
 	g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
 	try {
-		nativeProviderInstance ??= buildNativeProvider(
+		registration.provider ??= buildNativeProvider(
 			_piAi,
 			MODELS,
 			streamClaudeAgentSdk as (...args: unknown[]) => unknown,
@@ -565,12 +572,30 @@ function applyProviderRegistration(trigger: string): void {
 			// Availability includes a companion account pool: the router owns
 			// credentials the direct existence probes cannot see.
 			() => hasClaudeCredentials() || Boolean(resolveClaudeAccountRouter()),
-			{
-				readCatalog: () => modelRefreshContext?.modelRegistry?.getProvider("anthropic")?.getModels() ?? [],
-				probe: (signal) => probeClaudeModels({ cwd: modelRefreshContext?.cwd ?? process.cwd(), env: process.env, signal }),
+			async (callerSignal) => {
+				const session = registration.session;
+				if (!session) throw new Error("Claude model refresh needs an active Pi session");
+				const signal = AbortSignal.any([callerSignal, session.lifetime.signal]);
+				signal.throwIfAborted();
+				const { cwd, model, modelRegistry } = session.context;
+				const live = modelRegistry?.getProvider("anthropic")?.getModels() ?? [];
+				const router = resolveClaudeAccountRouter();
+				let env = { ...process.env };
+				if (router) {
+					const modelId = model?.provider === PROVIDER_ID ? model.id : "default";
+					// Use the current route when possible. A first refresh can rank the
+					// pool without pinning a turn to the chosen account.
+					const route = router.current(modelId, session.id) ?? router.acquire({ modelId });
+					env = subscriberProfileEnv(route, env);
+				}
+				const supported = await probeClaudeModels({
+					cwd, projectTrusted: session.context.isProjectTrusted?.() === true, env, signal,
+				});
+				signal.throwIfAborted();
+				return { live, supported };
 			},
 		);
-		pi.registerProvider(nativeProviderInstance);
+		registration.pi.registerProvider(registration.provider);
 	} catch (err) {
 		// Self-heal: release ONLY the stream guard we just claimed so a later
 		// re-check retries cleanly. Keep PRIMARY_INSTANCE_KEY: releasing it would
@@ -948,7 +973,9 @@ function streamClaudeAgentSdkInLane(
 	// message instead of letting the SDK spawn die with a generic error. The
 	// check is cheap (existsSync + env reads only, no credential contents).
 	if (!hasClaudeCredentials() && !resolveClaudeAccountRouter()) {
-		try { applyProviderRegistration("pre-spawn"); } catch { /* best effort */ }
+		const sessionId = options?.sessionId;
+		const registration = sessionId === undefined ? undefined : sessionProviders.get(sessionId);
+		try { if (registration) applyProviderRegistration(registration, "pre-spawn"); } catch { /* best effort */ }
 		const message = "Claude account not connected — connect an account (or run `claude login`) and retry.";
 		debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
 		return failBeforeQuery(scopeForChild() === "required-google-calendar"
@@ -1790,6 +1817,15 @@ export default function (pi: ExtensionAPI) {
 		debug("provider: disabled by configuration");
 		return;
 	}
+	const registration: ProviderRegistration = { pi };
+	const closeCatalogSession = () => {
+		const session = registration.session;
+		if (!session) return;
+		registration.session = undefined;
+		liveRegistrations -= 1;
+		if (sessionProviders.get(session.id) === registration) sessionProviders.delete(session.id);
+		session.lifetime.abort();
+	};
 	// Publish the reciprocal account-host service (a local /usage probe) for the
 	// companion account manager. Primary instance only — a subagent reload must
 	// not swap the owner from under an in-flight probe.
@@ -1814,10 +1850,14 @@ export default function (pi: ExtensionAPI) {
 
 	installSettingsCacheRefresh(pi);
 	pi.on("session_start", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
-		recordStartedLane(ctx.sessionManager, ctx.sessionManager.getSessionId());
+		const sessionId = ctx.sessionManager.getSessionId();
+		recordStartedLane(ctx.sessionManager, sessionId);
 		recordProjectTrust(ctx);
 		setPiUI(ctx.ui);
-		modelRefreshContext = { modelRegistry: ctx.modelRegistry, cwd: ctx.cwd, sessionManager: ctx.sessionManager };
+		closeCatalogSession();
+		registration.session = { context: ctx, id: sessionId, lifetime: new AbortController() };
+		sessionProviders.set(sessionId, registration);
+		liveRegistrations += 1;
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
 		}
@@ -1828,16 +1868,16 @@ export default function (pi: ExtensionAPI) {
 		if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx);
 		// Live availability flip: re-evaluate credential presence every
 		// session_start so login/logout since load is reflected without /reload.
-		applyProviderRegistration(`session_start:${event.reason}`);
+		applyProviderRegistration(registration, `session_start:${event.reason}`);
 	}));
 	pi.on("session_shutdown", (_event, ctx) => {
 		const sessionId = takeStartedLane(ctx.sessionManager) ?? ctx.sessionManager.getSessionId();
 		runInRequestLane(sessionId, () => {
 			cancelScheduledSessionPersistence(ctx.sessionManager);
 			clearSession("session_shutdown");
-			releaseProviderTokens("session_shutdown");
+			if (registration.session?.context.sessionManager === ctx.sessionManager) closeCatalogSession();
+			if (liveRegistrations === 0) releaseProviderTokens("session_shutdown");
 		});
-		if (modelRefreshContext?.sessionManager === ctx.sessionManager) modelRefreshContext = undefined;
 		deleteSharedSessionLane(sessionId);
 		deleteQueryLane(sessionId);
 		deleteBillingIdentityLane(sessionId);
@@ -1865,5 +1905,5 @@ export default function (pi: ExtensionAPI) {
 	// load wins) and enforces the multi-instance guard: a non-primary subagent
 	// reload always no-ops, so it never overwrites the parent's streamSimple nor
 	// steals ownership. See PRIMARY_INSTANCE_KEY / ACTIVE_STREAM_SIMPLE_KEY.
-	applyProviderRegistration("load");
+	applyProviderRegistration(registration, "load");
 }

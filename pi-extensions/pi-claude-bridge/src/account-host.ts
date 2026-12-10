@@ -5,7 +5,7 @@
 import { subscriberProfileEnv, type ClaudeAccountRoute, type ClaudeBridgeAccountHostV1 } from "./account-router.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable, spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { loadConfig } from "./config.js";
-import { CLAUDE_BRIDGE_TOOL_ISOLATION, denyAllToolsHook } from "./connectors.js";
+import { CLAUDE_BRIDGE_TOOL_ISOLATION, connectorsEnabledFor, denyAllToolsHook, settingSourcesForQuery } from "./connectors.js";
 import { debug, makeCliDebugOptions } from "./debug.js";
 import { sdkQueryFactory } from "./sdk-query.js";
 import type { Query } from "@anthropic-ai/claude-agent-sdk";
@@ -15,17 +15,21 @@ const MODEL_PROBE_DEADLINE_MS = 3_000;
 
 export async function probeClaudeModels(input: {
 	cwd: string;
+	projectTrusted: boolean;
 	env: NodeJS.ProcessEnv;
 	signal: AbortSignal;
-	deadlineMs?: number;
 }) {
 	input.signal.throwIfAborted();
-	const executable = resolveClaudeExecutable(loadConfig(input.cwd).provider?.pathToClaudeCodeExecutable);
+	const config = loadConfig(input.cwd);
+	const settings = config.provider ?? {};
+	const sources = settingSourcesForQuery(connectorsEnabledFor(config), settings.appendSystemPrompt !== false, settings.settingSources)
+		?? ["user", "project", "local"];
+	const executable = resolveClaudeExecutable(settings.pathToClaudeCodeExecutable);
 	if (executable) preflightClaudeExecutable(executable, input.cwd);
 	const controller = new AbortController();
 	const abort = () => controller.abort(input.signal.reason);
 	input.signal.addEventListener("abort", abort, { once: true });
-	const deadline = setTimeout(() => controller.abort(new Error("Claude model probe deadline")), input.deadlineMs ?? MODEL_PROBE_DEADLINE_MS);
+	const deadline = setTimeout(() => controller.abort(new Error("Claude model probe deadline")), MODEL_PROBE_DEADLINE_MS);
 	const cancelled = new Promise<never>((_, reject) => {
 		controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
 	});
@@ -40,7 +44,9 @@ export async function probeClaudeModels(input: {
 				abortController: controller,
 				env: { ...input.env, ENABLE_CLAUDEAI_MCP_SERVERS: "0" },
 				persistSession: false,
-				settingSources: [],
+				settingSources: input.projectTrusted ? sources : sources.filter((source) => source === "user"),
+				// Flag settings apply before startup hooks and override user/project settings.env.
+				settings: { disableAllHooks: true, env: { ENABLE_CLAUDEAI_MCP_SERVERS: "0" } },
 				strictMcpConfig: true,
 				tools: [],
 				...(executable ? { pathToClaudeCodeExecutable: executable } : {}),

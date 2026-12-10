@@ -4,7 +4,7 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
 
 ## Invariants
 
-- On a network catalog refresh, the native provider merges the live Pi Anthropic catalog with the IDs reported by Claude Code. Pi publishes the result and keeps its previous catalog if the Claude Code probe fails or reaches its three-second deadline. See `tests/unit-native-provider.mjs`.
+- On a network catalog refresh, each native provider uses its registration's workspace and live Pi Anthropic catalog. Session shutdown cancels that registration's in-flight probe. Pi keeps the previous catalog if discovery fails or reaches its three-second deadline. See `tests/unit-native-provider.mjs`.
 - Claude Code chooses its safety fallback. Unknown model requests pass through with one notice per session. Pi restores saved selections before it calls the bridge. If a saved model is absent from Pi's list, Pi uses its initial model and shows a fallback message. The notice flag belongs to the query lane and is released with it. `tests/unit-models.mjs` checks fallback delegation. `tests/unit-account-rotation-stream.mjs` checks that the selected model reaches the SDK query options.
 - Request-owned state lives in a lane, never in a module-level binding.
   - Pi calls one provider instance concurrently for parents, subagents and sibling conversations. Ordinary requests use the supplied Pi session ID as their lane key. The active query context, Pi stream, pushed-context stack, watchdog, billing identity and Claude session record resolve through that lane.
@@ -38,7 +38,7 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
   - A provider call that arrives while an aborted query tears down waits for that teardown, then takes the fresh-query path (`QueryContext.abortedQueryTeardown`).
   - `tests/unit-compact-restart.mjs`, `tests/unit-abort-successor.mjs`.
 - An unpaired `tool_use` in a rebuilt session is paired with an explicit `is_error` result saying the output was lost, never a bare placeholder a model reads as output. `src/tool-pairing-audit.ts`.
-- The provider is registered natively and unconditionally, once, by the primary module instance: `src/native-provider.ts::buildNativeProvider` through `pi.registerProvider`, with `auth.apiKey.check` and `resolve` answering from the existence-only credential probes in `src/auth-presence.ts`, so Pi hides the models while no account is connected.
+- The primary bridge module registers one native provider per Pi extension registration. Its credential checks let Pi hide the models while no account is connected.
   - Pi's registration is upsert-by-id and replaces the stored object, so `PRIMARY_INSTANCE_KEY` and `ACTIVE_STREAM_SIMPLE_KEY` in `src/index.ts` keep a reloaded child module from swapping in its own `streamSimple` closure.
   - A host below the peer floor gets `NATIVE_PROVIDER_UNSUPPORTED_MESSAGE` once instead of a wrong registration.
   - Both native entry points route through the Claude Code subprocess; there is no raw API path, which is what keeps billing on the subscription.
