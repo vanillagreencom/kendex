@@ -792,7 +792,7 @@ fn stop_kind(word: &str) -> std::result::Result<stop::Kind, String> {
 /// A mark word as the choice takes it.
 fn mark_kind(word: &str) -> std::result::Result<MarkKind, String> {
     MarkKind::parse(word)
-        .ok_or_else(|| format!("{word} is none of context, headroom, rate, memory"))
+        .ok_or_else(|| format!("{word} is none of context, headroom, rate, memory, dead"))
 }
 
 /// The account reading's verbs.
