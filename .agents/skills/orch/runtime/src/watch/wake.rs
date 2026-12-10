@@ -135,14 +135,32 @@ pub const WALL_CAUSE: &str = "usage-limit";
 /// The separator of a Herdr wall resume's room binding, last in its row.
 const ROOM_FIELD: &str = "|room:";
 
-/// The binding a Herdr controller's wall resume carries: the controller
-/// generation, native session and account its own-account reading read
-/// room on. A delivery under it refuses once the record names another.
+/// The controller binding and account the room reading belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Room {
-    pub generation: u64,
-    pub session: String,
+    pub target: HerdrWake,
     pub account: String,
+}
+
+impl Room {
+    pub(super) fn of(overseer: &Overseer, target: HerdrWake) -> Option<Self> {
+        let account = overseer.extra.get("account")?.as_str()?;
+        (!account.is_empty()).then(|| Self {
+            target,
+            account: account.to_owned(),
+        })
+    }
+}
+
+pub(super) fn herdr_wake(
+    overseer: &Overseer,
+    binding: agent_runtime::host::HerdrController,
+) -> Option<HerdrWake> {
+    Some(HerdrWake {
+        binding,
+        generation: overseer.generation?,
+        lookup: overseer.native_lookup()?,
+    })
 }
 
 /// The overseer's wall resume row under the terminal `key`
@@ -162,6 +180,13 @@ pub fn wall_resume_row(key: &str, reset: &str, walled_at: &str, room: Option<&Ro
 pub fn wall_room(row: &str) -> Option<Room> {
     let (_, room) = row.split_once(ROOM_FIELD)?;
     serde_json::from_str(room).ok()
+}
+
+pub(super) fn bound_wall_room(row: &str, current: Option<&Room>) -> bool {
+    current.is_some_and(|room| {
+        resume_cause(row, &room.target.binding.terminal.local_name()) == Some(WALL_CAUSE)
+            && wall_room(row).as_ref() == Some(room)
+    })
 }
 
 pub(super) fn restack_key(item: &str) -> String {
@@ -188,6 +213,14 @@ struct RetiredReceipt<'a> {
 }
 
 impl<'a> RetiredReceipt<'a> {
+    fn for_row(item: &'a str, row: &'a str) -> Self {
+        Self {
+            item,
+            row,
+            through: None,
+        }
+    }
+
     fn from_key(key: &'a str) -> Option<Self> {
         let (item, rest) = key.strip_prefix(RETIRED_RESUME)?.split_once(':')?;
         let (through, row) = rest.split_once(':')?;
@@ -462,10 +495,13 @@ struct Target {
     route: Route,
     prompt_rows: Option<std::result::Result<Capabilities, String>>,
     rows_root: RowsRoot,
-    /// A Herdr controller's account its standing wall resume read room
-    /// on, bound to this target's generation and session: every delivery
-    /// carries it (`deliver --controller-room-account`).
-    room_account: Option<String>,
+    /// Every delivery carries the account guard of this bound request.
+    room: Option<RoomRequest>,
+}
+
+struct RoomRequest {
+    row: String,
+    account: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -739,29 +775,34 @@ fn resume_receipt(item: &str, mark: &WakeMark) -> Option<Resume> {
     (mark.line_digest == line_digest(&resume.line(item))).then_some(resume)
 }
 
+fn herdr_resume_attempt(target: &Target, resume: &Resume, mark: &WakeMark) -> bool {
+    mark.target == target.key
+        && mark.resume.as_deref() == Some(resume.row.as_str())
+        && mark.line_digest == line_digest(&resume.line(&target.name))
+}
+
 /// Move a replaced continuation's receipt into the same durable write as
-/// the new mark. Each receipt lives until confirmation or lane replacement.
+/// the new mark. A Herdr wall keeps even a settled attempt while its bound
+/// request stands, so a mail wake cannot make the wake type it again.
 fn retain_receipt(
     record: &mut WakeRecord,
     target: &Target,
     standing: Option<&WakeMark>,
 ) -> Option<String> {
-    let lane = match &target.route {
-        Route::Transport { lane, .. } | Route::Send { lane, .. } => lane,
-        Route::Pane => return None,
-    };
     let mark = standing?;
     let item = &target.name;
-    let resume = resume_receipt(item, mark)?;
-    if resume.rows_root(lane) != RowsRoot::Confirmed || mark.target != target.key {
-        return None;
-    }
-    let key = RetiredReceipt {
-        item,
-        row: &resume.row,
-        through: None,
-    }
-    .key();
+    let resume = match &target.route {
+        Route::Pane => {
+            let resume = Resume::of(item, &target.room.as_ref()?.row)?;
+            herdr_resume_attempt(target, &resume, mark).then_some(resume)?
+        }
+        Route::Transport { lane, .. } | Route::Send { lane, .. } => {
+            let resume = resume_receipt(item, mark)?;
+            (resume.rows_root(lane) == RowsRoot::Confirmed && mark.target == target.key)
+                .then_some(resume)?
+        }
+    };
+    let key = RetiredReceipt::for_row(item, &resume.row).key();
     if record.get(&key).is_some() {
         return None;
     }
@@ -863,7 +904,7 @@ fn running_target(lane: &Lane, key: WakeTarget, socket: &LaneReach) -> Option<Ta
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
-        room_account: None,
+        room: None,
     })
 }
 
@@ -886,11 +927,7 @@ fn overseer_target(
     };
     let key = match herdr {
         Some(binding) => WakeTarget::Herdr {
-            herdr: HerdrWake {
-                binding,
-                generation: overseer.generation?,
-                lookup: overseer.native_lookup()?,
-            },
+            herdr: herdr_wake(overseer, binding)?,
         },
         None => WakeTarget::Tmux {
             pane: text("pane")?.to_owned(),
@@ -910,7 +947,7 @@ fn overseer_target(
         route: Route::Pane,
         prompt_rows: None,
         rows_root: RowsRoot::Recorded,
-        room_account: None,
+        room: None,
     })
 }
 
@@ -1281,10 +1318,7 @@ impl Wake {
         })
     }
 
-    /// The overseer as a target. A Herdr controller's carries the room of
-    /// the standing wall resume (`baseline`) only where that row names this
-    /// terminal, its generation and native session, and the account the
-    /// record names now: a room read on another binding is no room here.
+    /// A Herdr target carries room only from the current binding's request.
     fn controller_target(
         &self,
         fleet: &FleetState,
@@ -1305,19 +1339,15 @@ impl Wake {
             return Ok(None);
         };
         if let WakeTarget::Herdr { herdr } = &target.key {
-            let account = overseer.extra.get("account").and_then(Value::as_str);
-            target.room_account = baseline
-                .get(RESUME_KIND, OVERSEER_TARGET)
-                .filter(|row| {
-                    resume_cause(row, &herdr.binding.terminal.local_name()) == Some(WALL_CAUSE)
-                })
-                .and_then(wall_room)
-                .filter(|room| {
-                    room.generation == herdr.generation
-                        && room.session == herdr.lookup.session_id
-                        && Some(room.account.as_str()) == account
-                })
-                .map(|room| room.account);
+            let current = Room::of(overseer, herdr.clone());
+            if let Some(row) = baseline.get(RESUME_KIND, OVERSEER_TARGET)
+                && bound_wall_room(row, current.as_ref())
+            {
+                target.room = current.map(|room| RoomRequest {
+                    row: row.to_owned(),
+                    account: room.account,
+                });
+            }
         }
         Ok(Some(target))
     }
@@ -1344,21 +1374,51 @@ impl Wake {
         // The marks as the record holds them at the start of this pass:
         // nothing is carried in memory between passes.
         let mut record = load_record(&self.record)?;
+        let retired_overseer: Vec<_> = record
+            .marks
+            .keys()
+            .filter_map(|key| {
+                let retired = RetiredReceipt::from_key(key)?;
+                (retired.item == OVERSEER_TARGET).then(|| (key.clone(), retired.row.to_owned()))
+            })
+            .collect();
         let pending: Vec<_> = record
             .marks
             .iter()
             .filter_map(|(key, mark)| {
                 let item =
                     RetiredReceipt::from_key(key).map_or(key.as_str(), |retired| retired.item);
+                if item == OVERSEER_TARGET {
+                    return None;
+                }
                 resume_receipt(item, mark).map(|resume| (key.clone(), mark.clone(), resume))
             })
             .collect();
-        if unread.is_empty() && resumes.is_empty() && pending.is_empty() {
+        if unread.is_empty()
+            && resumes.is_empty()
+            && pending.is_empty()
+            && retired_overseer.is_empty()
+        {
             return Ok(produced);
         }
         let Some(fleet) = load_fleet(&self.fleet)? else {
             return Ok(produced);
         };
+        if !retired_overseer.is_empty() {
+            let current = match fleet.overseer.as_ref() {
+                Some(overseer) => overseer
+                    .herdr()?
+                    .and_then(|binding| herdr_wake(overseer, binding))
+                    .and_then(|target| Room::of(overseer, target)),
+                None => None,
+            };
+            let standing = tick.baseline.get(RESUME_KIND, OVERSEER_TARGET);
+            for (key, row) in retired_overseer {
+                if standing != Some(row.as_str()) || !bound_wall_room(&row, current.as_ref()) {
+                    self.write(&mut record, &key, None)?;
+                }
+            }
+        }
         // Keyed on every input of `lane_socket` a lane's record carries;
         // the fleet's own inputs hold for the whole pass.
         let mut sockets = BTreeMap::new();
@@ -1516,13 +1576,20 @@ impl Wake {
                 if resume_cause(&row, &session).is_none() {
                     continue;
                 }
-                // A Herdr wall's room is the row's binding alone: a row
-                // bound to another account, generation or session types
-                // nothing, and the controller duty clears it.
-                if resume.wall
-                    && matches!(target.key, WakeTarget::Herdr { .. })
-                    && target.room_account.is_none()
-                {
+                if resume.wall && matches!(target.key, WakeTarget::Herdr { .. }) {
+                    if target.room.is_some()
+                        && let Err(cause) = self.herdr_resume(
+                            &target,
+                            &resume,
+                            &unread,
+                            tick,
+                            &mut record,
+                            &mut produced,
+                        )
+                    {
+                        // A failed receipt read is reported independently of mail.
+                        super::lanes::fail(&mut produced, cause.to_string());
+                    }
                     continue;
                 }
                 if let Some(mark) = record
@@ -1809,10 +1876,49 @@ impl Wake {
         if let Some(mark) = record.get(&target.name)
             && target.stands_for(mark, unread)
         {
+            // The active reset arm already reconciled this very inbox state.
+            if target.room.as_ref().is_some_and(|room| {
+                Resume::of(&target.name, &room.row)
+                    .is_some_and(|resume| herdr_resume_attempt(target, &resume, mark))
+            }) {
+                return Ok(());
+            }
             self.repeat(target, mark.clone(), None, record, produced)
         } else {
             self.first_pass(target, unread, None, tick, record, produced)
         }
+    }
+
+    fn herdr_resume(
+        &self,
+        target: &Target,
+        resume: &Resume,
+        unread: &[(String, String)],
+        tick: &Tick,
+        record: &mut WakeRecord,
+        produced: &mut Produced,
+    ) -> Result<()> {
+        let name = &target.name;
+        let retained = RetiredReceipt::for_row(name, &resume.row).key();
+        for key in [&retained, name] {
+            if let Some(mark) = record.get(key)
+                && herdr_resume_attempt(target, resume, mark)
+            {
+                return self.repeat_at(
+                    target,
+                    SavedReceipt {
+                        key,
+                        resume: Some(&resume.cause),
+                        snapshot: None,
+                    },
+                    mark.clone(),
+                    record,
+                    produced,
+                );
+            }
+        }
+        let state = wake_unread(unread, name, record.get(name)).to_owned();
+        self.first_pass(target, &state, Some(resume), tick, record, produced)
     }
 
     /// A lane's standing `mark` with no outcome (module doc, Lost outcome),
@@ -1835,7 +1941,7 @@ impl Wake {
             {
                 return self.repeat_at(&target, receipt, mark, record, produced);
             }
-            return self.lost(&lane.item, mark, receipt.resume, record, produced);
+            return self.lost(&lane.item, mark, receipt, record, produced);
         }
         match target {
             Some(target) => self.repeat_at(&target, receipt, mark, record, produced),
@@ -1849,7 +1955,7 @@ impl Wake {
         &self,
         name: &str,
         mut mark: WakeMark,
-        resume: Option<&str>,
+        receipt: SavedReceipt<'_>,
         record: &mut WakeRecord,
         produced: &mut Produced,
     ) -> Result<()> {
@@ -1857,11 +1963,11 @@ impl Wake {
             cause: OUTCOME_LOST.to_owned(),
         });
         mark.owner = owner_word(name, &mark);
-        self.write(record, &receipt_key(name, resume), Some(mark))?;
+        self.write(record, receipt.key, Some(mark))?;
         produced.events.push(Event::WakeUnconfirmed {
             target: name.to_owned(),
             cause: OUTCOME_LOST.to_owned(),
-            resume: resume.map(str::to_owned),
+            resume: receipt.resume.map(str::to_owned),
         });
         Ok(())
     }
@@ -1908,7 +2014,7 @@ impl Wake {
             // A limit stands as read: the pane is not read again for it,
             // and the owner's turn is all that is left.
             Some(WakeOutcome::Limit { .. }) => {
-                return self.owner_turn(target, mark, record, produced);
+                return self.owner_turn(target, key, mark, record, produced);
             }
             None | Some(WakeOutcome::Unconfirmed { .. }) => {}
         }
@@ -1970,7 +2076,7 @@ impl Wake {
                         && target.rows_root != RowsRoot::Confirmed
                         && !hosted_rows_refused(cause) =>
                 {
-                    return self.lost(&name, mark, resume, record, produced);
+                    return self.lost(&name, mark, receipt, record, produced);
                 }
                 Paste::Unconfirmed { cause } => Confirmation::Unconfirmed { cause },
                 Paste::Refused => Confirmation::Refused,
@@ -1981,7 +2087,8 @@ impl Wake {
                 mark.outcome = Some(WakeOutcome::Delivered { turns_after });
                 // Woken after all: nothing is owed to the owner.
                 mark.owner = None;
-                self.write(record, key, retired.is_none().then_some(mark))?;
+                let keeps_attempt = retired.is_none() || target.room.is_some();
+                self.write(record, key, keeps_attempt.then_some(mark))?;
                 produced
                     .events
                     .extend(delivered(&name, resume.map(str::to_owned)));
@@ -1994,7 +2101,7 @@ impl Wake {
                     cause: cause.clone(),
                 };
                 if mark.outcome.as_ref() == Some(&outcome) {
-                    return self.owner_turn(target, mark, record, produced);
+                    return self.owner_turn(target, key, mark, record, produced);
                 }
                 let had_outcome = mark.outcome.is_some();
                 mark.outcome = Some(outcome);
@@ -2010,10 +2117,12 @@ impl Wake {
                 Ok(())
             }
             Confirmation::Unconfirmed { .. } if mark.outcome.is_none() => {
-                self.lost(&name, mark, resume, record, produced)
+                self.lost(&name, mark, receipt, record, produced)
             }
             // Still idle and unwoken: the owner's turn.
-            Confirmation::Unconfirmed { .. } => self.owner_turn(target, mark, record, produced),
+            Confirmation::Unconfirmed { .. } => {
+                self.owner_turn(target, key, mark, record, produced)
+            }
             // Not idle, or the pane gone or unreadable: the reading the
             // alert would stand on is not there this pass.
             Confirmation::Refused => Ok(()),
@@ -2207,6 +2316,7 @@ impl Wake {
     fn owner_turn(
         &self,
         target: &Target,
+        key: &str,
         mut mark: WakeMark,
         record: &mut WakeRecord,
         produced: &mut Produced,
@@ -2235,7 +2345,7 @@ impl Wake {
         match owner_alert::send(&self.settings, file, &text) {
             Ok(()) => {
                 mark.owner = Some(Word::Alerted);
-                self.write(record, &target.name, Some(mark))?;
+                self.write(record, key, Some(mark))?;
                 context::note("wake-owner-alerted", &fields);
             }
             Err(cause) => {
@@ -2272,9 +2382,13 @@ impl Wake {
             at: tick.wall,
             outcome: None,
             owner: None,
-            resume: resume
-                .map(|r| r.row.clone())
-                .or_else(|| standing.as_ref().and_then(|m| m.resume.clone())),
+            resume: if let Some(resume) = resume {
+                Some(resume.row.clone())
+            } else if target.room.is_some() {
+                None
+            } else {
+                standing.as_ref().and_then(|mark| mark.resume.clone())
+            },
         };
         let said = resume.map(|r| r.cause.to_owned());
         let lines = |event: Event| match resume {
@@ -2390,6 +2504,9 @@ impl Wake {
                 if let Some(resume) = resume.filter(|r| r.cause == RESTACK_CAUSE) {
                     report_refusal(produced, resume, &cause);
                     return Ok(());
+                }
+                if target.room.is_some() {
+                    retain_receipt(record, target, standing.as_ref());
                 }
                 limit(&mut mark, harness, cause)
             }
@@ -2718,8 +2835,8 @@ impl Wake {
                     "--session-id".to_owned(),
                     lookup.session_id.clone(),
                 ];
-                if let Some(account) = &target.room_account {
-                    args.extend(["--controller-room-account".to_owned(), account.clone()]);
+                if let Some(room) = &target.room {
+                    args.extend(["--controller-room-account".to_owned(), room.account.clone()]);
                 }
                 return Ok(args);
             }

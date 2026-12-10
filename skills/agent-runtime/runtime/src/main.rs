@@ -2603,7 +2603,8 @@ fn controller_session(
     expected: Option<(&host::HerdrController, &str)>,
     expected_lookup: Option<&controller::NativeLookup>,
     room_account: Option<String>,
-) -> Result<(Session, Judged)> {
+    digest_only: bool,
+) -> Result<(Session, Option<Judged>)> {
     let (controller, binding) = delivery_controller(path, generation)?;
     if expected.is_some_and(|(wanted, id)| {
         *wanted != binding || controller.session_id.as_deref() != Some(id)
@@ -2621,14 +2622,16 @@ fn controller_session(
     let word = |field| controller.extra.get(field).and_then(Value::as_str);
     let harness = Harness::named(word("harness").unwrap_or_default())?;
     let file = lookup.map_or(SessionFile::Unbound, SessionFile::ById);
-    let judged = judge_herdr(
-        harness,
-        &|_| false,
-        &binding.terminal,
-        &binding.original,
-        Some(&binding.foreground),
-        room_account.as_ref().map(|_| true),
-    );
+    let judged = (!digest_only).then(|| {
+        judge_herdr(
+            harness,
+            &|_| false,
+            &binding.terminal,
+            &binding.original,
+            Some(&binding.foreground),
+            room_account.as_ref().map(|_| true),
+        )
+    });
     Ok((
         Session {
             harness,
@@ -2748,7 +2751,7 @@ impl DeliveryTranscript<'_> {
 /// a receipt needs no idle composer because it types nothing.
 fn deliver(
     session: &Session,
-    judged: Judged,
+    judged: Option<Judged>,
     input: DeliveryInput<'_>,
     force: bool,
     turns_before: Option<u64>,
@@ -2758,18 +2761,27 @@ fn deliver(
     if force && matches!(session.pane, RecordedTarget::Herdr { .. }) {
         return Err(Error::refused("hc-force-unsupported", &[]));
     }
-    match &judged.pane {
-        Reading::Live(_) => {}
-        Reading::Gone => return Err(Error::refused("pane-gone", &[("pane", pane_id)])),
-        Reading::Unreadable { cause } => {
-            return Err(Error::refused(
-                "pane-unreadable",
-                &[("pane", pane_id), ("cause", cause)],
-            ));
+    if judged.is_none() && !matches!(input, DeliveryInput::Digest(_)) {
+        return Err(Error::refused(
+            "deliver-screen-unjudged",
+            &[("pane", pane_id)],
+        ));
+    }
+    if let Some(judged) = judged.as_ref() {
+        match &judged.pane {
+            Reading::Live(_) => {}
+            Reading::Gone => return Err(Error::refused("pane-gone", &[("pane", pane_id)])),
+            Reading::Unreadable { cause } => {
+                return Err(Error::refused(
+                    "pane-unreadable",
+                    &[("pane", pane_id), ("cause", cause)],
+                ));
+            }
         }
     }
     if !force
         && matches!(input, DeliveryInput::Read | DeliveryInput::Paste(_))
+        && let Some(judged) = judged.as_ref()
         && judged.state != State::Idle
     {
         let word = serde_json::to_value(&judged.state)
@@ -2796,7 +2808,9 @@ fn deliver(
             .map_err(|e| Error::refused("paste-unsent", &[("cause", e.key())]))?
             .paste(),
         RecordedTarget::Herdr { terminal, original } => {
-            let Some(ProcessReading::Harness { identity }) = &judged.reading else {
+            let Some(ProcessReading::Harness { identity }) =
+                judged.as_ref().and_then(|judge| judge.reading.as_ref())
+            else {
                 return Err(Error::refused("hc-foreground-mismatch", &[]));
             };
             session.act(|| terminal.send(original, identity, session.controller.is_some(), text))
@@ -2873,7 +2887,9 @@ fn deliver(
     };
     if matches!(input, DeliveryInput::Read) {
         return Ok(Delivery::Read {
-            state: judged.state,
+            state: judged
+                .expect("the state read requires a screen judgment")
+                .state,
             file,
             turns: before,
         });
@@ -3535,10 +3551,14 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     expected.as_ref().zip(session_id.as_deref()),
                     lookup.as_ref(),
                     controller_room_account,
+                    no_paste && line_digest.is_some(),
                 )?
             } else {
                 match (record_path, harness) {
-                    (Some(path), None) => recorded_session(&path)?,
+                    (Some(path), None) => {
+                        let (session, judged) = recorded_session(&path)?;
+                        (session, Some(judged))
+                    }
                     (None, Some(name)) => {
                         let harness = Harness::named(&name)?;
                         let (Some(socket), Some(server_pid), Some(pane), Some(cwd)) =
@@ -3611,13 +3631,14 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                             account_room.then_some(true),
                             transport,
                         )?;
-                        (session, judged)
+                        (session, Some(judged))
                     }
                     (None, None) => return Err(Error::refused("deliver-session-missing", &[])),
                     (Some(_), Some(_)) => unreachable!("clap refuses --record with --harness"),
                 }
             };
             if let Some(key) = key {
+                let judged = judged.expect("a key press requires a screen judgment");
                 return Ok(
                     serde_json::to_value(press(&session, &judged, &key)?).unwrap_or_default()
                 );
