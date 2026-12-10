@@ -7495,6 +7495,8 @@ fn hosted_pane_lane(server: &Server, item: &str, window: &str, dir: &Path) -> (V
 
 const MERGED_CLOSE_SESSION: &str = "2026-09-20T11:00:00Z";
 const MERGED_CLOSE_AT: &str = "2026-09-20T11:20:00Z";
+const MERGED_CLOSE_LIST: &str =
+    "repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1";
 
 fn dated_close_merge(pull: &str) -> String {
     let at = clock::epoch_secs(MERGED_CLOSE_AT).unwrap();
@@ -7511,7 +7513,7 @@ fn merged_close_answers() -> Value {
     });
     json!({
         "repos/o/r/actions/workflows?per_page=100&page=1": {"body": {"total_count": 0, "workflows": []}},
-        "repos/o/r/pulls?state=closed&sort=updated&direction=desc&per_page=100&page=1": {"body": [pull.clone()]},
+        MERGED_CLOSE_LIST: {"body": [pull.clone()]},
         "repos/o/r/pulls/7": {"body": pull},
         "graphql number=7 cursor=": pull_seven_timeline(),
         "sign-in": {},
@@ -8786,6 +8788,7 @@ fn a_merge_before_the_launch_leaves_a_working_hosted_lane_open() {
 }
 
 fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::LaneStatus) {
+    const COMPETING_MERGE: &str = "2026-09-20T11:25:00Z";
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let fleet = Fleet::new(&server);
@@ -8797,9 +8800,21 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
     lane["repo"] = json!("o/r");
     lane["launched_at"] = json!(MERGED_CLOSE_SESSION);
     lane["session_since"] = json!("2026-09-20T11:30:00Z");
+    let mut answers = merged_close_answers();
     if let Some(phase) = phase {
         lane["phase_since"] = json!(phase);
         lane["launch_attempt"] = json!(close_out_attempt(item));
+        // A queue park preserves this binding without a dependency PR.
+        lane["pending_pr"] = json!({"pr": 7, "repo": "o/r", "head": "h2"});
+        let mut competitor = answers["repos/o/r/pulls/7"]["body"].clone();
+        competitor["number"] = json!(8);
+        competitor["head"]["sha"] = json!("h3");
+        competitor["merged_at"] = json!(COMPETING_MERGE);
+        competitor["updated_at"] = json!(COMPETING_MERGE);
+        answers[MERGED_CLOSE_LIST]["body"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, competitor);
     }
     let mut snapshot = fleet.runner.fleet();
     snapshot["lanes"] = json!([lane]);
@@ -8807,14 +8822,28 @@ fn hosted_exit_after_an_earlier_merge(phase: Option<&str>, expected: state::Lane
         "kind": "close", "item": item, "at": "2026-09-20T11:19:59Z"
     }]);
     fleet.runner.write_fleet(&snapshot);
-    world.plant_gh(merged_close_answers());
+    world.plant_gh(answers);
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
-    let events = read_close_merges(&fleet, &mut driver, world.gh());
+    let mut events = read_close_merges(&fleet, &mut driver, world.gh());
     let delivery = dated_close_merge("o/r#7");
     if phase.is_some() {
-        assert_eq!(events, ["EVENT merged 7 issue-1 o/r"]);
-        assert_eq!(driver.baseline.get("merged", item), Some(delivery.as_str()));
+        events.sort_unstable();
+        assert_eq!(
+            events,
+            ["EVENT merged 7 issue-1 o/r", "EVENT merged 8 issue-1 o/r"]
+        );
+        let competing_epoch = clock::epoch_secs(COMPETING_MERGE).unwrap();
+        let indexed = driver.baseline.get("merged", item).unwrap();
+        let mut rows: Vec<_> = indexed.split_whitespace().collect();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            [
+                delivery.as_str(),
+                format!("o/r#8@{competing_epoch}").as_str()
+            ]
+        );
     } else {
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(driver.baseline.get("merged", item), None);

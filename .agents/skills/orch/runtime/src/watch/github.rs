@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,6 +44,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::ops::cycle::PhaseWindow;
 use crate::ops::store::{self, LanePendingPr, Write as StoreWrite};
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
@@ -1801,7 +1803,7 @@ pub(super) enum FinishedMerge<'a> {
 
 struct MergeWindow {
     floor: Option<u64>,
-    recovery_before: Option<u64>,
+    recovery: Option<Range<u64>>,
 }
 
 /// A full close cannot distinguish a fresh legacy launch from Recovery.
@@ -1820,16 +1822,16 @@ fn lane_merge_window(lane: &Lane) -> Result<MergeWindow> {
         .or(lane.launched_at.as_deref())
         .map(parse)
         .transpose()?;
-    let recovery_before = session.filter(|_| lane.session_since.is_some() && phase.is_some());
-    let floor = if recovery_before.is_some() {
-        phase
-    } else {
-        session.or(phase)
-    };
-    Ok(MergeWindow {
-        floor,
-        recovery_before,
-    })
+    let recovery = phase
+        .zip(session)
+        .filter(|_| lane.session_since.is_some())
+        .map(|(phase, session)| phase..session);
+    let floor = recovery
+        .as_ref()
+        .map(|window| window.start)
+        .or(session)
+        .or(phase);
+    Ok(MergeWindow { floor, recovery })
 }
 
 /// A lane can see a baseline written before its launch. An undated or
@@ -1847,13 +1849,13 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
         return FinishedMerge::Undated;
     }
     let hosted = super::hosted::host_of(lane) != "local";
-    let Ok(MergeWindow {
-        floor,
-        recovery_before,
-    }) = lane_merge_window(lane)
-    else {
+    let Ok(MergeWindow { floor, recovery }) = lane_merge_window(lane) else {
         return FinishedMerge::None;
     };
+    let bound_recovery = recovery
+        .as_ref()
+        .filter(|window| !window.is_empty())
+        .and_then(|window| recovery_recorded(lane, Some(PhaseWindow::Phase(window.start))));
     let mut undated = false;
     let latest = merge_row(row)
         .filter_map(|(key, at)| {
@@ -1869,8 +1871,17 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
                 }
             }
             let recover_close_out = at
-                .zip(recovery_before)
-                .is_some_and(|(at, start)| at < start);
+                .zip(recovery.as_ref())
+                .is_some_and(|(at, window)| window.contains(&at));
+            if recover_close_out
+                && bound_recovery
+                    .as_ref()
+                    .is_some_and(|(bound_repo, bound_pr)| {
+                        pr != *bound_pr || !bound_repo.eq_ignore_ascii_case(repo)
+                    })
+            {
+                return None;
+            }
             Some((
                 FinishedDelivery {
                     repo,
