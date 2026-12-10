@@ -47302,8 +47302,10 @@ function loadConnectorServers(env, overrides = {}) {
   const pending = connectorServerPending.get(key);
   if (pending) return pending;
   const attempt = Promise.resolve().then(async () => {
-    const fail = (reason, ...details) => {
-      debug(`connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`, ...details);
+    const fail = (reason, error62) => {
+      const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
+      if (error62 === void 0) debug(message);
+      else debug(message, error62);
       connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
       return { ok: false, cause: "inventory" };
     };

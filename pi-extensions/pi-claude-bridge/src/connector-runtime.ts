@@ -210,8 +210,10 @@ function loadConnectorServers(env: NodeJS.ProcessEnv, overrides: PrimeConnectorO
 	const pending = connectorServerPending.get(key);
 	if (pending) return pending;
 	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
-		const fail = (reason: string, ...details: unknown[]): ConnectorInventoryRead => {
-			debug(`connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`, ...details);
+		const fail = (reason: string, error?: unknown): ConnectorInventoryRead => {
+			const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
+			if (error === undefined) debug(message);
+			else debug(message, error);
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
 			return { ok: false, cause: "inventory" };
 		};
