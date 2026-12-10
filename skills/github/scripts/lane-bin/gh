@@ -125,6 +125,8 @@ if [[ "${1:-}" == --lane-probe ]]; then
   exit
 fi
 [[ "${ORCH_LANE_NATIVE_GH:-}" == /* && -x "$ORCH_LANE_NATIVE_GH" ]] || refuse gh-binding-unavailable
+[[ "${ORCH_LANE_GH_CONFIG_DIR:-}" == /* && -d "$ORCH_LANE_GH_CONFIG_DIR" ]] || refuse gh-config-unavailable
+export GH_CONFIG_DIR="$ORCH_LANE_GH_CONFIG_DIR"
 case "${1:-} ${2:-}" in
   ' '|--help\ *|-h\ *|--version\ *|version\ *|help\ *) exec "$ORCH_LANE_NATIVE_GH" "$@" ;;
   'auth status') ;;
@@ -137,8 +139,7 @@ fi
 guard_destinations "$@"
 
 [[ "${ORCH_LANE_TLS_CA_FILE:-}" == /* && -r "$ORCH_LANE_TLS_CA_FILE" ]] || refuse trust-bundle-unavailable
-[[ "${ORCH_LANE_GH_CONFIG_DIR:-}" == /* && -d "$ORCH_LANE_GH_CONFIG_DIR" ]] || refuse gh-config-unavailable
-export GH_CONFIG_DIR="$ORCH_LANE_GH_CONFIG_DIR" GH_PROMPT_DISABLED=1 GH_HOST=github.com
+export GH_PROMPT_DISABLED=1 GH_HOST=github.com
 export SSL_CERT_FILE="$ORCH_LANE_TLS_CA_FILE" SSL_CERT_DIR="$ORCH_LANE_GH_CONFIG_DIR"
 # A pager or editor launched by gh would inherit the child credential.
 export GH_PAGER=cat GH_BROWSER=false GH_EDITOR=false GH_NO_UPDATE_NOTIFIER=1 GH_NO_EXTENSION_UPDATE_NOTIFIER=1
