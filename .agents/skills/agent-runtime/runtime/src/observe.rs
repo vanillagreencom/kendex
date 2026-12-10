@@ -129,7 +129,7 @@ fn claude_auto_mode_migration(slice: &str) -> bool {
     let Some((body, footer)) = slice.trim_end().rsplit_once('\n') else {
         return false;
     };
-    footer.trim() == "Not answered yet · ↑/↓ to choose · esc to decline"
+    footer.trim().ends_with("esc to decline")
         && body
             .lines()
             .any(|line| line.trim() == "Make auto mode your default permission mode?")
@@ -1101,6 +1101,19 @@ mod tests {
   ❯ Yes, set auto mode as my default permission mode
     No, keep bypass permissions
   Not answered yet · ↑/↓ to choose · esc to decline";
+        // The overseer's saved handover screen, with right padding kept on the footer.
+        let overseer_screen = "▝▜██████▀  Opus 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   ~/dev/kendex
+⚠ CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS has no effect in this session:
+  dangerous rm commands keep their usual checks.
+─────────────────────────────────────────────────────────────────────────────────────
+  Make auto mode your default permission mode?
+  Auto mode lets Claude handle permission prompts automatically. Claude checks each
+  tool call for risky actions and prompt injection before executing, runs the ones
+  it assesses as lower-risk, and blocks the rest.
+  ❯ Yes, set auto mode as my default permission mode
+    No, keep bypass permissions
+  enter to confirm · esc to decline       ";
         let (banner, modal) = screen.split_at(screen.find("  Make auto mode").unwrap());
         let (without_footer, _) = modal.rsplit_once('\n').unwrap();
         let migration = serde_json::json!({"state": "asking", "dialog": "auto-mode-migration"});
@@ -1124,6 +1137,12 @@ mod tests {
                 &idle,
             ),
             ("other harness", screen, Harness::Codex, &unjudged),
+            (
+                "overseer saved screen",
+                overseer_screen,
+                Harness::Claude,
+                &migration,
+            ),
         ] {
             let actual = judge(input, harness, &ProcessReading::HarnessUp, None);
             assert_eq!(&serde_json::to_value(actual).unwrap(), expected, "{name}");
