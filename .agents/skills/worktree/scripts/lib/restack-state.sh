@@ -4,7 +4,8 @@
 # was written for, and how an orphaned record is reported and cleared.
 #
 # Sourced by scripts/worktree after lib/messages.sh and lib/kendex-env.sh. The
-# push-authorization records these validations read are written by that script.
+# push-authorization records these validations read are written by that script;
+# this library only judges them.
 
 rebase_in_progress() {
   local wt="$1" state path
@@ -74,131 +75,6 @@ mark_pending_restack_state() {
   state_token="$(restack_state_get "$wt" stateToken)"
   [[ -n "$state_token" ]] || return 1
   printf '%s\n' "$state_token" >"$state_dir/kendex-restack-token"
-}
-
-# Orch reads this worktree-private receipt for the exact head and base of a
-# completed guarded restack. Pending receipts carry the paused state's token.
-# The body preserves Git's ls-files --unmerged -z records so paths with tabs
-# and newlines survive every pause.
-restack_candidate_file() {
-  local git_dir=""
-  git_dir="$(git -C "$1" rev-parse --absolute-git-dir)" || return 1
-  printf '%s/kendex-restack-candidate\n' "$git_dir"
-}
-
-clear_restack_candidate() {
-  local receipt=""
-  receipt="$(restack_candidate_file "$1")" || return 1
-  rm -f -- "$receipt"
-}
-
-# Use Git's untranslated conflict kinds for the receipt. The caller has
-# already removed the main checkout's settings from the command environment.
-run_restack_git() (
-  local guarded="$1"
-  shift
-  if [[ "$guarded" == true ]]; then
-    export LC_ALL=C
-  fi
-  git "$@"
-)
-
-# Take the prior scope out of circulation before Git advances. Only this
-# invocation can append the next pause or finalize. A crash between Git
-# advancing and the next receipt leaves no scope to authorize a partial run.
-take_pending_restack_candidate() (
-  local wt="$1" receipt="" token="" scratch="" last_byte=""
-  receipt="$(restack_candidate_file "$wt")" || return 1
-  [[ -e "$receipt" || -L "$receipt" ]] || return 0
-  token="$(restack_state_get "$wt" stateToken)"
-  if [[ ! -f "$receipt" || -L "$receipt" || -z "$token" ]] ||
-     ! head -n 1 "$receipt" | cmp -s - <(printf 'pending %s\n' "$token"); then
-    rm -f -- "$receipt"
-    return
-  fi
-  # Retain an empty body for a Git stop that has no unmerged entries. A
-  # truncated final entry must not join the first entry of the next pause.
-  if ! last_byte="$(tail -n +2 "$receipt" | tail -c 1 | od -An -tu1)" ||
-     [[ -n "$last_byte" && ! "$last_byte" =~ ^[[:space:]]*0$ ]]; then
-    rm -f -- "$receipt"
-    return
-  fi
-  scratch="$(mktemp "$receipt.XXXXXX")" || return 1
-  if ! mv -f -- "$receipt" "$scratch"; then
-    rm -f -- "$scratch"
-    return 1
-  fi
-  printf '%s\n' "$scratch"
-)
-
-# Git can relocate an unmerged entry and omit its original path from the
-# index, as merge-ort does for file/directory conflicts. Every entry must
-# match its path and object in the three trees of the paused pick for the
-# unmerged index to describe a usable scope.
-restack_conflict_paths_match_stages() {
-  local wt="$1" row="" metadata="" path="" picked="" ours="" tree="" object="" oid=""
-  while IFS= read -r -d '' row; do
-    if [[ -z "$picked" ]]; then
-      picked="$(restack_replayed_commit "$wt")" || return 1
-      ours="$(git -C "$wt" rev-parse --verify HEAD)" || return 1
-    fi
-    metadata="${row%%$'\t'*}"
-    path="${row#*$'\t'}"
-    object="${metadata#* }"
-    case "${metadata##* }" in
-      1) tree="$picked^" ;;
-      2) tree="$ours" ;;
-      3) tree="$picked" ;;
-      *) return 1 ;;
-    esac
-    oid="$(git -C "$wt" rev-parse --verify -q "$tree:$path")" || return 1
-    [[ "$oid" == "${object% *}" ]] || return 1
-  done
-}
-
-write_restack_candidate() (
-  local wt="$1" header="$2" previous="$3" phase="$4" receipt="" scratch=""
-  receipt="$(restack_candidate_file "$wt")" || return 1
-  scratch="$(mktemp "$receipt.XXXXXX")" || return 1
-  trap 'rm -f -- "$scratch"' EXIT
-  printf '%s\n' "$header" >"$scratch" || return 1
-  if [[ -n "$previous" ]]; then
-    tail -n +2 "$previous" >>"$scratch" || return 1
-  fi
-  if [[ "$phase" == paused ]]; then
-    git -C "$wt" ls-files --unmerged -z | tee -a "$scratch" | restack_conflict_paths_match_stages "$wt" || return 1
-  fi
-  mv -f -- "$scratch" "$receipt"
-)
-
-record_restack_candidate_pause() {
-  local wt="$1" output="$2" previous="${3:-}" token=""
-  token="$(restack_state_get "$wt" stateToken)"
-  # Git can report a structural conflict solely in merge output, even when a
-  # different path has usable index stages. Rerere's "Staged" notice means
-  # it already removed that path from the unmerged index.
-  if [[ -z "$token" ]] ||
-     ! tr '\r' '\n' <<<"$output" | awk -v prior="${previous:+yes}" '
-     /^Staged / { incomplete = 1 }
-     /^CONFLICT/ {
-       seen = 1
-       if ($0 !~ /^CONFLICT \((content|add\/add|modify\/delete)\): /) incomplete = 1
-     } END { exit incomplete || (!seen && prior != "yes") }' ||
-     ! write_restack_candidate "$wt" "pending $token" "$previous" paused; then
-    restack_candidate_scope_unavailable "$wt" "record the conflict paths"
-  fi
-}
-
-finish_restack_candidate() {
-  local wt="$1" head="$2" base="$3" previous="$4"
-  if [[ -z "$head" || "$(git -C "$wt" rev-parse --verify HEAD)" != "$head" ]] ||
-     ! write_restack_candidate "$wt" "$head $base" "$previous" complete; then
-    restack_candidate_scope_unavailable "$wt" "finalize the conflict paths"
-  fi
-}
-
-restack_candidate_scope_unavailable() {
-  worktree_message restack-candidate-scope-unavailable "$1" "Could not $2 for the guarded restack. Scoped validation is unavailable." >&2
 }
 
 # Complete a finished replay: the branch ref moves only after the whole replay
@@ -679,9 +555,6 @@ report_paused_restack() {
 # closing message differs.
 finish_guarded_restack_abort() {
   local wt="$1" outcome="$2"
-  if ! clear_restack_candidate "$wt"; then
-    restack_candidate_scope_unavailable "$wt" "clear the previous conflict receipt"
-  fi
   cancel_pending_restack_authorization "$wt"
   release_issue_claim_lock
   if ! setup_app_worktree "$wt"; then

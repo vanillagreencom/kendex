@@ -787,8 +787,8 @@ class OwnerAsksContract(unittest.TestCase):
                 ("jarvis/scripts/lib/owner_asks.py", "    0:false:* | '128::fatal: not a git repository (or any '*)",
                  "    0:false:* | 128::*)",
                  "PublicOwnerAsks.test_each_registered_folder_answers_through_its_own_mailbox", "(folder='dangling-gitfile')"),
-                ("jarvis/scripts/lib/owner_asks.py", 'common="$(mailbox_common_root "$root" && printf .)"',
-                 'common="$(mailbox_common_root "$root")"',
+                ("jarvis/scripts/lib/owner_asks.py", 'common="$(mailbox_common_root "$root" 2>"$work/probe" && printf .)"',
+                 'common="$(mailbox_common_root "$root" 2>"$work/probe")"',
                  "PublicOwnerAsks.test_each_registered_folder_answers_through_its_own_mailbox", "(folder='trailing\\n')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'or link is not None and not http(link["url"]))', 'or False)',
                  "OwnerAsksContract.test_mailbox_ask_links_are_its_projected_issue_or_null", "(link='not-http')"),
@@ -2057,6 +2057,40 @@ sys.exit(result.returncode)
         self.assertEqual((answer["re"], answer["delivery_id"]), (ask, "C123:1.000002"))
         self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], [reply])
 
+    def test_control_host_replies_fit_the_deadline_with_slow_ssh_startup(self):
+        origins, replies = [], []
+        for index in range(4):
+            origin, ask, notice = self.owner_presentation(stable=True, name=f"control-{index}",
+                                                          presenter=f"jarvis-{index:064x}", destination="ssh:fixture")
+            origins.append((origin, ask))
+            replies.append(self.queue_notice_reply(notice, index + 2))
+        account = self.root / "control-account"
+        control_account(self.executable, self.bin, account, [root for root, _ in origins])
+        self.env.update(ACCOUNT=str(account), JARVIS_OWNER_ASK_BUDGET="12", JARVIS_OWNER_ASK_TRACE="1")
+        (self.home / "kendex.settings.toml").write_text(
+            '[env]\nJARVIS_CONTROL_HOST="fixture"\nJARVIS_CONTROL_USER="overseer"\n')
+        # Delay every mailbox-read connection before the first remote phase.
+        # Registry calls and answer writes use their ordinary fixture route.
+        self.ssh('#!/bin/sh\ncase "$2" in\n'
+                 '  *"owner-asks: phase=login-shell"*) sleep 3 ;;\n'
+                 'esac\nexec sh -c "$2"\n')
+
+        with self.record_mailbox_reads() as reads:
+            result, deliveries = self.run_cli("deliver")
+            self.assertEqual((result.returncode, deliveries["delivered"], deliveries["undelivered"]),
+                             (0, replies, []), result.stderr)
+            self.assertCountEqual(reads(), [str(root) for root, _ in origins])
+        for index, (root, ask) in enumerate(origins, start=2):
+            answer, = [row for row in self.box(root, "to-lane") if row["kind"] == "answer"]
+            self.assertEqual((answer["re"], answer["delivery_id"]), (ask, f"C123:1.{index:06d}"))
+        self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], replies)
+        trace, = [json.loads(line.split("=", 1)[1]) for line in result.stderr.splitlines()
+                  if line.startswith("jarvis-session: owner-asks-timing=")]
+        self.assertLess(trace["duration_s"], trace["deadline_s"])
+        phases = [row for row in trace["steps"] if row["destination"] == "ssh:fixture" and "subprocess_deadline_s" in row]
+        self.assertEqual([row["step"] for row in phases], ["ssh-start", "login-shell", "package-start", "mailbox-read"])
+        self.assertGreaterEqual(phases[0]["duration_s"], 3)
+
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
         healthy, ask, good_notice = self.owner_presentation(stable=True, name="other", presenter="jarvis-" + "b" * 64,
@@ -2156,9 +2190,22 @@ sys.exit(result.returncode)
         self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], [reply])
 
     def test_moved_reply_precedes_a_later_reply_to_the_same_mailbox(self):
+        self.check_moved_reply_order(control=False)
+
+    def test_moved_reply_proceeds_during_a_disjoint_control_read(self):
+        self.check_moved_reply_order(control=True)
+
+    def check_moved_reply_order(self, *, control):
         old, first, moved_notice = self.owner_presentation(stable=True, destination="ssh:healthy")
-        _, _, slow_notice = self.owner_presentation(stable=True, name="slow", presenter="jarvis-" + "b" * 64,
+        _, _, slow_notice = self.owner_presentation(stable=not control, name="slow", presenter="jarvis-" + "b" * 64,
                                                     destination="ssh:slow")
+        held_notices = [slow_notice]
+        if control:
+            broken, _, broken_notice = self.owner_presentation(stable=False, name="dangling",
+                                                               presenter="jarvis-" + "d" * 64, destination="ssh:slow")
+            (broken / ".git").rename(broken / "git-held")
+            (broken / ".git").write_text(f"gitdir: {self.root / 'absent'}\n")
+            held_notices.append(broken_notice)
         moved = self.root / "moved"
         old.rename(moved)
         second = self.mail(moved, "ask", "Another question", "--to", "owner", "--options", "a,b", "--reserved")
@@ -2170,9 +2217,11 @@ sys.exit(result.returncode)
         self.register(self.registry, self.home)
         healthy_registry, slow_registry = self.root / "healthy-registry", self.root / "slow-registry"
         self.register(healthy_registry, moved)
-        self.register(slow_registry)
+        registered = make_project(self.root / "registered-on-slow")
+        self.register(slow_registry, registered)
         self.env.update(HEALTHY_REGISTRY=str(healthy_registry), SLOW_REGISTRY=str(slow_registry))
-        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="slow healthy"\n')
+        settings = 'JARVIS_CONTROL_HOST="slow"\n' if control else ''
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_REMOTE_HOSTS="slow healthy"\n' + settings)
         self.ssh('#!' + BASH + '''
 case "$1:$2" in
     "slow:kendex project list --json") exec cat "$SLOW_REGISTRY" ;;
@@ -2180,7 +2229,8 @@ case "$1:$2" in
 esac
 exec "$BASH" -c "$2"
 ''')
-        replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((moved_notice, direct_notice, slow_notice), start=2)]
+        notices = [moved_notice, direct_notice, *held_notices]
+        replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate(notices, start=2)]
         slow_started, moved_acknowledged = threading.Event(), threading.Event()
         completed_after_ack = []
         registry, mailboxes, mailbox = owner_asks.watch.destination_projects, owner_asks.Sources.mailboxes, owner_asks.Sources.mailbox
@@ -2191,9 +2241,9 @@ exec "$BASH" -c "$2"
             return registry(target, timeout)
 
         def gated_mailboxes(sources, target, roots, **kwargs):
-            if target.key == "ssh:slow" and kwargs.get("allow_missing"):
-                # The strict lookup can read this destination while its
-                # direct read waits for the real home receipt.
+            if target.key == "ssh:slow" and kwargs.get("allow_missing") is not None:
+                # The registry names a different checkout. The strict lookup
+                # reads it while this saved route waits for the home receipt.
                 slow_started.set()
                 completed_after_ack.append(moved_acknowledged.wait(sources.remaining()))
                 raise owner_asks.Unavailable("The unrelated direct read was held.")
@@ -2207,14 +2257,77 @@ exec "$BASH" -c "$2"
 
         with patch.object(owner_asks.watch, "destination_projects", gated_registry), \
                 patch.object(owner_asks.Sources, "mailboxes", gated_mailboxes), \
-                patch.object(owner_asks.Sources, "mailbox", observe_receipt):
+                patch.object(owner_asks.Sources, "mailbox", observe_receipt), self.record_mailbox_reads() as reads:
             code, deliveries, diagnostics = self.observe_delivery()
         self.assertEqual(completed_after_ack, [True], diagnostics)
         self.assertEqual((code, deliveries["delivered"], [row["id"] for row in deliveries["undelivered"]]),
-                         (1, replies[:2], [slow_notice]), diagnostics)
+                         (1, replies[:2], held_notices), diagnostics)
+        self.assertCountEqual(reads(), [str(moved), str(registered)])
         self.assertEqual([(row["re"], row["delivery_id"]) for row in self.box(moved, "to-lane") if row["kind"] == "answer"],
                          [(first, "C123:1.000002"), (second, "C123:1.000003")])
         self.assertEqual([row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"], replies[:2])
+
+    def test_control_fallback_reuses_an_inflight_aliased_read(self):
+        self.check_control_alias_overlap(refuse=False)
+
+    def test_control_fallback_reuses_an_inflight_aliased_read_refusal(self):
+        self.check_control_alias_overlap(refuse=True)
+
+    def check_control_alias_overlap(self, *, refuse):
+        old, moved_ask, moved_notice = self.owner_presentation(stable=True)
+        origin, legacy_ask, legacy_notice = self.owner_presentation(stable=False, name="control",
+                                                                     presenter="jarvis-" + "b" * 64,
+                                                                     destination="ssh:fixture")
+        moved, alias = self.root / "moved", self.root / "control-linked"
+        old.rename(moved)
+        self.command(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit",
+                      "--allow-empty", "-m", "fixture"], origin).check_returncode()
+        self.command(["git", "worktree", "add", "-q", "-b", "linked", alias], origin).check_returncode()
+        self.register(self.registry, self.home, moved)
+        control_registry = self.root / "control-registry"
+        self.register(control_registry, alias, main=origin)
+        self.env["CONTROL_REGISTRY"] = str(control_registry)
+        (self.home / "kendex.settings.toml").write_text('[env]\nJARVIS_CONTROL_HOST="fixture"\n')
+        self.ssh('#!/bin/sh\n'
+                 'if [ "$2" = "kendex project list --json" ]; then exec cat "$CONTROL_REGISTRY"; fi\n'
+                 'exec sh -c "$2"\n')
+        replies = [self.queue_notice_reply(notice, index) for index, notice in enumerate((moved_notice, legacy_notice), start=2)]
+        fallback_read = threading.Event()
+        mailboxes, call = owner_asks.Sources.mailboxes, owner_asks.Sources.call
+
+        def hold_direct_result(sources, target, roots, **kwargs):
+            records = mailboxes(sources, target, roots, **kwargs)
+            if target.key == "ssh:fixture" and kwargs.get("allow_missing") is not None:
+                self.assertTrue(fallback_read.wait(sources.remaining()), "the registered read must return while direct proof is pending")
+            return records
+
+        def observe_fallback_read(sources, target, root, package, script, args=(), **kwargs):
+            result = call(sources, target, root, package, script, args, **kwargs)
+            if target.key == "ssh:fixture" and str(alias) in args:
+                fallback_read.set()
+            return result
+
+        with patch.object(owner_asks.Sources, "mailboxes", hold_direct_result), \
+                patch.object(owner_asks.Sources, "call", observe_fallback_read), self.record_mailbox_reads() as reads:
+            if refuse:
+                self.env["REFUSED_ROOT"] = str(origin)
+                with Path(self.env["BASH_ENV"]).open("a") as startup:
+                    startup.write('''
+if [ "$PWD" = "$REFUSED_ROOT" ] && [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ]; then
+    exit 42
+fi
+''')
+            code, deliveries, diagnostics = self.observe_delivery()
+
+        expected = (1, [], [moved_notice, legacy_notice]) if refuse else (0, replies, [])
+        self.assertEqual((code, deliveries["delivered"], sorted(row["id"] for row in deliveries["undelivered"])),
+                         expected, diagnostics)
+        self.assertCountEqual(reads(), [str(moved), str(origin)])
+        if refuse:
+            self.assertEqual([row["key"] for row in diagnostics], [["mailbox/lane-mail", "exit", "42"]] * 2)
+        for root, ask in ((moved, moved_ask), (origin, legacy_ask)):
+            answers = [row["re"] for row in self.box(root, "to-lane") if row["kind"] == "answer"]
+            self.assertEqual(answers, [] if refuse else [ask])
 
     def test_stalled_write_leaves_another_destination_to_send_and_acknowledge(self):
         local, ask, local_notice = self.owner_presentation(stable=True)
@@ -2448,7 +2561,7 @@ fi
         parent.write_text(json.dumps({"ts": "1.000001", "author": "bot", "excerpt": "Which option?",
                                       "envelope": presenter}))
 
-        def repeat(read="located"):
+        def repeat(read="mailboxes"):
             return self.delivery_with_expired_budget(read, lambda *args, **kwargs: kwargs.get("include_closes"))
 
         key = "C123:1.000002"
@@ -2510,8 +2623,8 @@ fi
 
     def test_legacy_close_stays_settled_when_resolution_write_reaches_deadline(self):
         origin, _, presenter = self.closed_presentation(stable=False)
-        code, result, diagnostics = self.delivery_with_expired_budget("located",
-            lambda target, root, **kwargs: root == str(origin) and kwargs.get("include_closes"))
+        code, result, diagnostics = self.delivery_with_expired_budget("mailboxes",
+            lambda target, roots, **kwargs: str(origin) in roots and kwargs.get("include_closes"))
         self.assertEqual((code, result["followups"], result["undelivered"]), (0, [], []), diagnostics)
         self.assertEqual([(row.get("followup"), row["presentation"]) for row in diagnostics],
                          [("resolution", presenter)])

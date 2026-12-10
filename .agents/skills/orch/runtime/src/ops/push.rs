@@ -1353,8 +1353,7 @@ struct ConflictNeed<'a> {
     /// The candidate's pinned base; none takes the latest run's own.
     base: Option<&'a str>,
     admission: ConflictAdmission<'a>,
-    /// The exact candidate owes a check of these guarded conflict paths.
-    scoped_range: Option<&'a BTreeSet<String>>,
+    queued_range: bool,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
@@ -1471,19 +1470,17 @@ fn conflict_validation<'a>(
             return Ok(Some(ConflictValidation::Unproved));
         };
         if let Some(declaration) = need.admission.head() {
-            declared &= match need.scoped_range {
-                Some(paths) => {
-                    declaration.admits_conflict(pass, proof::ConflictCoverage::ScopedRange)
-                        && crate::validate::conflict_range_matches(
-                            worktree,
-                            head,
-                            required_base,
-                            run,
-                            paths,
-                        )
-                }
-                None => declaration.admits_conflict(pass, proof::ConflictCoverage::Exact),
+            let coverage = if need.queued_range
+                && run.get("ci-event") == "merge_group"
+                && pass.base == required_base
+                && pass.class_base.as_deref() == Some(required_base)
+                && run.get("restack-conflict-source").is_empty()
+            {
+                proof::ConflictCoverage::QueuedRange
+            } else {
+                proof::ConflictCoverage::Exact
             };
+            declared &= declaration.admits_conflict(pass, coverage);
         }
         // A narrowed run selected only what its resolution changed from its
         // source's passed tree, so it proves the candidate only while that
@@ -1501,7 +1498,7 @@ fn conflict_validation<'a>(
                         base: None,
                         admission: need.admission.source(),
                         citing: &citing,
-                        scoped_range: None,
+                        ..ConflictNeed::default()
                     },
                 )?;
         }
@@ -1524,20 +1521,23 @@ fn conflict_candidate<'a>(
 ) -> Result<ConflictValidation<'a>> {
     let settings = crate::validate::entry::resolve_at(worktree, flags)?;
     let declaration = proof::Declaration::of(&settings.validate);
-    let scope = crate::validate::conflict_range_scope(&settings, worktree, candidate, base, env)?;
+    let queued_range =
+        runs.iter().any(|run| {
+            run.get("head") == candidate
+                && run.get("restack-conflict-base") == base
+                && run.get("validate-mode") == "ci"
+                && run.get("ci-fallback") == crate::validate::RANGE_WORKER
+        }) && crate::validate::conflict_range_admitted(&settings, worktree, candidate, base, env)?;
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
         base: Some(base),
         admission: ConflictAdmission::Exact(&declaration),
-        citing: &[],
-        scoped_range: scope.as_ref(),
+        queued_range,
+        ..ConflictNeed::default()
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
         return Ok(exact);
-    }
-    if scope.is_some() {
-        return Ok(ConflictValidation::Owed);
     }
     let Some(previous) = marker.validated_head.as_deref() else {
         return Ok(ConflictValidation::Owed);

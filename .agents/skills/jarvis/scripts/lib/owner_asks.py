@@ -113,17 +113,42 @@ shift 3
 work="$(mktemp -d)"
 # A failed join exits with reads still running: reap them before their files go.
 trap 'wait; rm -rf -- "${work:?}"' EXIT
+contains_root() {
+  local wanted=$1 candidate
+  shift
+  for candidate in "$@"; do
+    [ "$wanted" != "$candidate" ] || return 0
+  done
+  return 1
+}
+root_failure() {
+  local status=$1
+  if [ "${saved_paths:-false}" = false ] && [ "$probe" = false ]; then
+    cat -- "$work/probe" >&2
+    exit "$status"
+  fi
+  jq -cn --arg root "$root" --argjson status "$status" --rawfile stderr "$work/probe" \
+    --arg missing "$present" \
+    '{registered: $root, mailbox: null, missing: ($missing == "missing"), failure: {status: $status, stdout: "", stderr: $stderr}}'
+}
 seen=()
+probed=()
 for root in "$@"; do
-  if [ "${allow_missing:-false}" = true ] && [ ! -d "$root" ]; then
+  probe=false
+  if [ "${probe_count:-0}" -gt 0 ]; then
+    probe=true
+    probe_count=$((probe_count - 1))
+  fi
+  present=
+  if [ ! -d "$root" ] && { [ "$probe" = true ] || contains_root "$root" ${allow_missing[@]+"${allow_missing[@]}"}; }; then
     # A stale presentation path can have moved. An unreadable path cannot
     # establish absence, even though test -d is false in both cases.
     present="$(python3 -I -c 'import os, sys
 try:
     os.stat(sys.argv[1])
 except FileNotFoundError:
-    print("missing")' "$root")"
-    if [ "$present" = missing ]; then
+    print("missing")' "$root" 2>"$work/probe")" || { root_failure "$?"; continue; }
+    if [ "$present" = missing ] && { [ "$probe" = true ] || contains_root "$root" ${canonical_only[@]+"${canonical_only[@]}"}; }; then
       jq -cn --arg root "$root" '{registered: $root, mailbox: null}'
       continue
     fi
@@ -146,20 +171,32 @@ except FileNotFoundError:
       jq -cn --arg root "$root" '{registered: $root, mailbox: null}'
       continue ;;
     *)
-      cat -- "$work/probe" >&2
-      exit 1 ;;
+      root_failure 1
+      continue ;;
   esac
   # The sentinel keeps a path's own trailing line feeds; the function adds one.
-  common="$(mailbox_common_root "$root" && printf .)"
+  common="$(mailbox_common_root "$root" 2>"$work/probe" && printf .)" || { root_failure "$?"; continue; }
+  [ ! -s "$work/probe" ] || cat -- "$work/probe" >&2
   common="${common%.}"
   common="${common%$'\n'}"
+  if [ "$probe" = true ] && [ "$common" != "$root" ] && contains_root "$root" ${probe_canonical_only[@]+"${probe_canonical_only[@]}"}; then
+    jq -cn --arg root "$root" '{registered: $root, mailbox: null}'
+    continue
+  fi
   jq -cn --arg root "$root" --arg mailbox "$common" '{registered: $root, mailbox: $mailbox}'
+  if [ "$probe" = true ]; then
+    probed+=("$common")
+    continue
+  fi
   if [ -n "${selected_root:-}" ] && [ "$common" != "$selected_root" ]; then
     continue
   fi
-  for skipped in ${skip_roots[@]+"${skip_roots[@]}"}; do
-    [ "$skipped" != "$common" ] || continue 2
-  done
+  if [ "$common" != "$root" ] && contains_root "$root" ${canonical_only[@]+"${canonical_only[@]}"}; then
+    continue
+  fi
+  if contains_root "$common" ${skip_roots[@]+"${skip_roots[@]}"} ${probed[@]+"${probed[@]}"}; then
+    continue
+  fi
   for known in ${seen[@]+"${seen[@]}"}; do
     [ "$known" != "$common" ] || continue 2
   done
@@ -377,7 +414,9 @@ class DeliveryTrace:
 
     def report(self):
         ended = time.monotonic()
-        if not self.timed_out and (self.deadline is None or ended < self.deadline):
+        timed_out = self.timed_out or (self.deadline is not None and ended >= self.deadline)
+        # The home load check uses a confirmed pass's phase timings.
+        if not timed_out and os.environ.get("JARVIS_OWNER_ASK_TRACE") != "1":
             return
 
         def offset(stamp):
@@ -391,7 +430,8 @@ class DeliveryTrace:
                           "duration_s": round(end - start, 6), "subprocess_deadline_s": offset(deadline)}
                          for step, start, end in mailbox_phases(phases, ended_at))
         steps.sort(key=lambda row: row["start_s"])
-        print("jarvis-session: owner-asks-timeout=" + encoded({
+        record = "timeout" if timed_out else "timing"
+        print("jarvis-session: owner-asks-" + record + "=" + encoded({
             "deadline_s": offset(self.deadline), "origin_deadline_s": offset(self.origin_deadline),
             "duration_s": offset(ended), "steps": steps,
         }), file=sys.stderr)
@@ -719,12 +759,14 @@ class Sources:
             raise source_failure("project-list", target.key, error) from error
         return roots
 
-    def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=False, saved=None,
-                  partial=False):
+    def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=None,
+                  canonical_only=(), saved=None, partial=False, pending=None):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
         saved = saved or {}
+        future, probe_roots, probe_canonical_only = pending if pending is not None else (None, (), ())
+        paths = [*probe_roots, *roots]
         with self.bounded("prepare-mailboxes", target.key, "mailbox/lane-mail", target.key) as remaining:
             if target.host:
                 script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
@@ -739,12 +781,16 @@ class Sources:
                 clock = "absolute"
             closes = "true" if include_closes else "false"
             script = (f"include_closes={closes}\nselected_root={shlex.quote(selected_root or '')}\n"
-                      f"allow_missing={'true' if allow_missing else 'false'}\n"
+                      f"saved_paths={'true' if allow_missing is not None else 'false'}\n"
+                      f"allow_missing=({shlex.join(allow_missing or ())})\n"
+                      f"canonical_only=({shlex.join(canonical_only)})\n"
                       f"partial={'true' if partial else 'false'}\n"
+                      f"probe_count={len(probe_roots)}\n"
+                      f"probe_canonical_only=({shlex.join(probe_canonical_only)})\n"
                       f"skip_roots=({shlex.join(saved)})\n" + script)
         timeout = None
         try:
-            result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *roots],
+            result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *paths],
                                shell_args=["-c", script, "owner-asks"], mailbox_read=True, step="read-mailboxes")
         except Unavailable as error:
             capture = error.interrupted
@@ -760,32 +806,62 @@ class Sources:
             records = [json.loads(line) for line in stdout.split("\n") if line]
             answers = [record for record in records if "registered" in record]
             reads = [record for record in records if "registered" not in record]
-            if records != answers + reads or [answer["registered"] for answer in answers] != roots:
+            if records != answers + reads or [answer["registered"] for answer in answers] != paths:
                 raise ValueError("mailbox-roots")
-            mailboxes = dict.fromkeys(answer["mailbox"] for answer in answers if answer["mailbox"] is not None
-                                      and (selected_root is None or answer["mailbox"] == selected_root))
-            expected = [root for root in mailboxes if root not in saved]
+            # An unresolvable saved path has no payload in this checkout
+            # layout. Its failure belongs to the direct read, not the registry.
+            probed = {answer["mailbox"] for answer in answers[:len(probe_roots)]}
+            answers = answers[len(probe_roots):]
+            aliases = {}
+            for answer in answers:
+                canonical, path = answer["mailbox"], answer["registered"]
+                if (canonical is not None and (selected_root is None or canonical == selected_root)
+                        and (path not in canonical_only or canonical == path)):
+                    aliases.setdefault(canonical, []).append(path)
+            overlap = aliases.keys() & probed
+            expected = [root for root in aliases if root not in saved and root not in overlap]
             if [read["root"] for read in reads] != (expected[:len(reads)] if timeout else expected):
                 raise ValueError("mailbox-reads")
+            if overlap:
+                _, direct, direct_failure = future.result()
+                if direct_failure is not None:
+                    raise direct_failure
+                if not overlap.issubset(direct):
+                    raise ValueError("direct-mailbox-roots")
+                saved = {**saved, **{root: direct[root] for root in overlap}}
             records = {**saved, **{read["root"]: read for read in reads}}
-            reads = [records[root].copy() if root in records else {"root": root, "failure": timeout} for root in mailboxes]
+            reads = [records[root].copy() if root in records else {"root": root, "failure": timeout} for root in aliases]
             own = next((answer["mailbox"] for answer in answers if answer["registered"] == self.session.home), None)
             for read in reads:
                 read["own"] = not target.host and read["root"] == own
-                read["aliases"] = [answer["registered"] for answer in answers if answer["mailbox"] == read["root"]]
+                read["aliases"] = aliases[read["root"]]
+            # Path failures have no canonical root to cache. Keep them in the
+            # result so a bad saved checkout cannot discard healthy siblings.
+            reads.extend({"root": answer["registered"], "aliases": [answer["registered"]], "own": False,
+                          "probe_failed": True, "missing": answer["missing"], "failure": answer["failure"]}
+                         for answer in answers if "failure" in answer)
+            for read in reads:
                 if "failure" in read:
                     failure = read["failure"]
                     if timeout is not None and failure is timeout:
-                        read["failure"] = Unavailable(str(timeout), dict(timeout.diagnostic, root=read["root"]))
+                        refusal = Unavailable(str(timeout), dict(timeout.diagnostic, root=read["root"]))
+                        refusal.__cause__ = timeout
+                        read["failure"] = refusal
+                        continue
+                    if isinstance(failure, Unavailable):
                         continue
                     operation = "mailbox/lane-mail"
                     child = subprocess.CompletedProcess([], failure["status"], failure["stdout"], failure["stderr"])
                     error = (watch.Failure(operation, "refusal", "lock-failed", child.stderr.strip())
                              if mailbox_lock_refusal(child) else watch.child_failure(operation, child))
+                    if self.trace is not None and child.stdout == LOCK_EXPIRY + "\n":
+                        self.trace.timed_out = True
                     refusal = source_failure(operation, target.key, error, mailbox_read=True)
                     detail = "\n".join(filter(None, ((stderr or "").strip(), error.record["detail"])))
                     refusal.diagnostic.update(root=read["root"], detail=detail)
                     read["failure"] = refusal
+        except Unavailable:
+            raise
         except (ValueError, TypeError, KeyError) as error:
             if timeout:
                 raise timeout from error
@@ -807,12 +883,25 @@ class Sources:
             roots.append(self.session.home)
         return roots
 
-    def destination(self, target, *, include_closes=False, saved=None, partial=False):
+    def destination(self, target, *, include_closes=False, presentation_read=None, partial=False):
         mailboxes, failures = [], []
-        records = self.mailboxes(target, self.read_roots(target), include_closes=include_closes,
-                                 saved=saved, partial=partial)
+        roots = self.read_roots(target)
+        saved = pending = None
+        if roots and presentation_read is not None:
+            future, _, _ = presentation_read
+            failure = None
+            if future.done():
+                _, saved, failure = future.result()
+            if target.host == self.settings.get("JARVIS_CONTROL_HOST", "") and (saved is None or failure is not None):
+                # Both calls resolve live Git paths and assume a checkout is
+                # not retargeted during the pass. A probe reads no payload.
+                # Only canonical overlaps await the direct result.
+                pending = presentation_read
+        records = self.mailboxes(target, roots, include_closes=include_closes, saved=saved, partial=partial, pending=pending)
         for record in records:
             if "failure" in record:
+                if not partial:
+                    raise record["failure"]
                 failures.append((record["failure"], record["own"]))
             else:
                 mailboxes.append(self.shaped(target, record, record["own"], read_threads=not include_closes))
@@ -832,15 +921,13 @@ class Sources:
             mailbox["relay_threads"] = self.home_threads(mailbox["outward"])
         return mailbox
 
-    def located(self, target, root, *, include_closes=False, saved_path=None):
-        """Read only ROOT's payload. A linked registration can name the canonical
-        ROOT. A legacy notice's saved path remains its identity after deregistration."""
-        roots = [root] if saved_path else self.read_roots(target)
+    def located(self, target, root, *, include_closes=False):
+        """Read only ROOT's payload. A linked registration can name the canonical ROOT."""
+        roots = self.read_roots(target)
         candidates = [root] if root in roots else roots
-        stable_path = saved_path == "stable"
-        selected_root = root if stable_path or root not in roots else None
+        selected_root = root if root not in roots else None
         return next((record for record in self.mailboxes(target, candidates, include_closes=include_closes,
-                                                        selected_root=selected_root, allow_missing=stable_path)
+                                                        selected_root=selected_root)
                      if root == record["root"] or root in record["aliases"]), None)
 
     def reread(self, mailbox):
@@ -872,14 +959,14 @@ class Sources:
                 diagnostic(error, "owner-asks-presentation-threads")
         return {}
 
-    def collect(self, requests=(), *, partial=False, include_closes=False, saved_by_destination=None):
+    def collect(self, requests=(), *, partial=False, include_closes=False, presentation_reads=None):
         targets = watch.destinations(self.settings)
-        saved_by_destination = saved_by_destination or {}
+        presentation_reads = presentation_reads or {}
         mailboxes, failures = [], []
         home_unread, failed_reads = False, 0
         with ThreadPoolExecutor(max_workers=len(targets)) as pool:
             reads = [pool.submit(self.destination, target, include_closes=include_closes,
-                                 saved=saved_by_destination.get(target.key), partial=partial) for target in targets]
+                                 presentation_read=presentation_reads.get(target.key), partial=partial) for target in targets]
             for target, read in zip(targets, reads):
                 try:
                     observed, unread = read.result()
@@ -1088,7 +1175,7 @@ class Sources:
         replaces = original.get("replaces") or []
         if not replaces:
             return None
-        _, mailbox, error = self.read_presentation_mailbox(target, root)
+        mailbox, error = self.read_presentation_mailbox(target, root)
         if error is not None:
             raise error
         if mailbox is None:
@@ -1204,7 +1291,7 @@ class Sources:
         return delivered, undelivered
 
     def presented_routes(self, notices):
-        groups, saved, missing = {}, {}, {}
+        groups, missing = {}, {}
         for notice, presentation in notices.items():
             route = presentation["route"]
             roots = groups.setdefault(route["destination"], {})
@@ -1212,8 +1299,13 @@ class Sources:
         # Roots on one destination share its worker. A slow SSH or registry
         # read cannot spend another destination's chance to read its origins.
         with ThreadPoolExecutor(max_workers=len(groups) + 1) as pool:
-            reads = {pool.submit(self.read_presentation_groups, destination, roots)
-                     for destination, roots in groups.items()}
+            direct = {}
+            for destination, roots in groups.items():
+                stable = [root for root, group in roots.items() if any(p["route"].get("origin") for _, p in group)]
+                canonical = [root for root in stable if all(p["route"].get("origin") for _, p in roots[root])]
+                future = pool.submit(self.read_presentation_groups, destination, roots, stable, canonical)
+                direct[destination] = (future, list(roots), canonical)
+            reads = {future for future, _, _ in direct.values()}
             lookup = candidates = lookup_error = None
             while reads:
                 done, reads = wait(reads, return_when=FIRST_COMPLETED)
@@ -1230,12 +1322,9 @@ class Sources:
                                 for record in records
                             }
                     else:
-                        observed, unread = self.presentation_readings(read.result(), saved, missing)
+                        observed, unread = self.presentation_readings(read.result()[0], missing)
                     if missing and lookup is None:
-                        # Reuse payloads from this pass only after the strict
-                        # search has resolved its registered paths.
-                        saved_by_destination = {destination: records.copy() for destination, records in saved.items()}
-                        lookup = pool.submit(self.collect, include_closes=True, saved_by_destination=saved_by_destination)
+                        lookup = pool.submit(self.collect, include_closes=True, presentation_reads=direct)
                         reads.add(lookup)
                     if candidates is not None or lookup_error is not None:
                         for notice, (place, failure) in missing.items():
@@ -1254,11 +1343,9 @@ class Sources:
                         yield resolved, unread + unavailable
 
     @staticmethod
-    def presentation_readings(groups, saved, missing):
+    def presentation_readings(groups, missing):
         observed, unread = {}, []
-        for destination, root, group, record, stable, legacy in groups:
-            if record is not None:
-                saved.setdefault(destination, {})[record["root"]] = record
+        for destination, root, group, stable, legacy in groups:
             for notice, presentation in group:
                 has_origin = bool(presentation["route"].get("origin"))
                 evidence, failure = stable if has_origin else legacy
@@ -1299,36 +1386,43 @@ class Sources:
             resolved[notice] = (dict(presentation, route=route), ask, close)
         return resolved, unread
 
-    def read_presentation_groups(self, destination, roots):
+    def read_presentation_groups(self, destination, roots, stable_roots, canonical_only):
         target = self.declared(destination)
+        records, failure = [], None
+        if target is not None:
+            try:
+                with self.step("locate-mailbox", destination):
+                    records = self.mailboxes(target, list(roots), include_closes=True, allow_missing=stable_roots,
+                                             canonical_only=canonical_only, partial=True)
+            except Unavailable as error:
+                failure = error
+        by_path = {path: record for record in records for path in record["aliases"]}
+        saved = {record["root"]: record for record in records if not record.get("probe_failed")}
         groups = []
         for root, group in roots.items():
-            has_origin = any(presentation["route"].get("origin") for _, presentation in group)
             # The original ask and presenter bind the saved canonical path.
             # A redirected path needs registration proof before it can move a stable route.
-            record, mailbox, error = self.read_presentation_mailbox(target, root, saved_path="stable" if has_origin else "legacy")
-            stable = (mailbox, error) if has_origin else (None, None)
-            legacy = (mailbox, error)
-            if has_origin and mailbox is None and error is None and any(not presentation["route"].get("origin") for _, presentation in group):
-                _, legacy_mailbox, legacy_error = self.read_presentation_mailbox(target, root, saved_path="legacy")
-                legacy = (legacy_mailbox, legacy_error)
-            groups.append((destination, root, group, record if has_origin else None, stable, legacy))
-        return groups
+            record = by_path.get(root)
+            legacy = self.presentation_evidence(destination, record) if record is not None else (None, failure)
+            stable = (None, None) if record is not None and (record["root"] != root or record.get("missing")) else legacy
+            groups.append((destination, root, group, stable, legacy))
+        return groups, saved, failure
 
-    def read_presentation_mailbox(self, target, root, *, saved_path=None):
-        if target is None:
-            return None, None, None
+    def read_presentation_mailbox(self, target, root):
         try:
             with self.step("locate-mailbox", target.key):
-                record = self.located(target, root, include_closes=True, saved_path=saved_path)
-            if record is None:
-                return None, None, None
+                record = self.located(target, root, include_closes=True)
         except Unavailable as error:
-            return None, None, error
+            return None, error
+        return self.presentation_evidence(target.key, record) if record is not None else (None, None)
+
+    def presentation_evidence(self, destination, record):
+        if "failure" in record:
+            return None, record["failure"]
         try:
-            return record, presentation_mailbox(target.key, record, self.events(record["outward"])), None
+            return presentation_mailbox(destination, record, self.events(record["outward"])), None
         except (ValueError, TypeError, KeyError, AttributeError) as error:
-            return None, None, source_failure("mailbox/lane-mail", target.key, error)
+            return None, source_failure("mailbox/lane-mail", destination, error)
 
     def presented_outcomes(self, local, home, notices, outgoing):
         sent = {row["id"] for row in outgoing}

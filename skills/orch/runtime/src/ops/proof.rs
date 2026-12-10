@@ -98,7 +98,7 @@ impl Declaration {
 
     pub(super) fn admits_conflict(&self, proof: &Proof, coverage: ConflictCoverage) -> bool {
         let command = match (coverage, proof.mode) {
-            (ConflictCoverage::ScopedRange, _) => self.range_cmd.as_deref().filter(|_| {
+            (ConflictCoverage::QueuedRange, _) => self.range_cmd.as_deref().filter(|_| {
                 is_conflict_range(proof) && self.ci_declared && self.selector_cmd.is_none()
             }),
             (_, ValidateMode::Ci) => self
@@ -404,13 +404,13 @@ pub(super) fn docs_scope_reaches(proof: &Proof, candidate: &str) -> bool {
 pub(super) enum ConflictCoverage {
     Exact,
     Restacked,
-    ScopedRange,
+    QueuedRange,
 }
 
 fn is_conflict_range(proof: &Proof) -> bool {
     proof.mode == ValidateMode::Ci
         && proof.scoped
-        && proof.ci_fallback.as_deref() == Some("selection-undeclared")
+        && proof.ci_fallback.as_deref() == Some(crate::validate::RANGE_WORKER)
 }
 
 pub(super) fn conflict_pass(stage: &Stage) -> Option<&Proof> {
@@ -639,7 +639,7 @@ pub(super) fn read_with_bound_run(
             }
         }
     }
-    if let Some(row) = reader.pending(&r.tree, r.head.as_deref()) {
+    if let Some(row) = reader.pending(r) {
         return (answer(Verdict::Pending, vec![row], None), None);
     }
     (
@@ -779,7 +779,8 @@ impl Reader<'_> {
 
     /// A `ci` row at `tree` closed `pass`, CI pending on the published
     /// head, not voided by a later local row that did not pass.
-    fn pending(&self, tree: &str, head: Option<&str>) -> Option<ProofRow> {
+    fn pending(&self, request: &ReadProof) -> Option<ProofRow> {
+        let tree = request.tree.as_str();
         self.stages
             .iter()
             .enumerate()
@@ -799,10 +800,9 @@ impl Reader<'_> {
                             && !tree.is_empty()
                             && (!is_conflict_range(p)
                                 || (matches!(self.need, Need::Submit | Need::Restack)
-                                    && head == Some(p.head.as_str())
-                                    && self
-                                        .declaration
-                                        .admits_conflict(p, ConflictCoverage::ScopedRange)))
+                                    && request.head.as_ref() == Some(&p.head)
+                                    && request.base.as_ref() == Some(&p.base)
+                                    && request.base == p.class_base))
                     })
             })
             .filter_map(row_of)

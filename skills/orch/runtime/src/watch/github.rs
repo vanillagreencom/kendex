@@ -31,6 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,6 +44,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::error::{Error, Result};
+use crate::ops::cycle::PhaseWindow;
 use crate::ops::store::{self, LanePendingPr, Write as StoreWrite};
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
@@ -639,6 +641,57 @@ impl Gh<'_> {
         }
     }
 
+    /// Read a cursor page through the same authenticated REST path as an
+    /// object. GitHub's activity endpoint uses the Link header's `after`
+    /// cursor and returns the same rows when only `page` changes.
+    pub(crate) fn cursor_page<T: DeserializeOwned>(
+        &self,
+        read: &'static str,
+        path: &str,
+    ) -> Result<Option<CursorPage<T>>> {
+        let Some(bytes) = self.answer(read, path, &["--include"])? else {
+            return Ok(None);
+        };
+        let invalid = || refused("github-response-invalid", &[("read", read), ("path", path)]);
+        let response = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let (headers, body) = response
+            .split_once("\r\n\r\n")
+            .or_else(|| response.split_once("\n\n"))
+            .filter(|(headers, _)| headers.starts_with("HTTP/"))
+            .ok_or_else(invalid)?;
+        let links = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .flat_map(|(_, value)| value.split(','));
+        let next = links
+            .filter_map(|link| link.rsplit_once(';'))
+            .find(|(_, rel)| rel.trim() == "rel=\"next\"")
+            .map(|(link, _)| {
+                // Reuse the original path and filters. Only the opaque cursor
+                // crosses from the Link header into the next request.
+                link.trim()
+                    .strip_prefix('<')
+                    .and_then(|link| link.strip_suffix('>'))
+                    .and_then(|link| link.split_once('?'))
+                    .and_then(|(_, query)| {
+                        query
+                            .split('&')
+                            .find_map(|part| part.strip_prefix("after="))
+                    })
+                    .filter(|cursor| {
+                        !cursor.is_empty()
+                            && !cursor.contains(['#', '<', '>'])
+                            && !cursor.contains(char::is_whitespace)
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        let members = serde_json::from_str(body).map_err(|_| invalid())?;
+        Ok(Some(CursorPage { members, next }))
+    }
+
     /// Every member of a list endpoint with no total (`verify::list`),
     /// past whose last page it is refused; a 404 on any page is `None`.
     pub(crate) fn list<T: DeserializeOwned>(
@@ -664,6 +717,11 @@ impl Gh<'_> {
 }
 
 // --- the wire shapes ------------------------------------------------------------------
+
+pub(crate) struct CursorPage<T> {
+    pub(crate) members: Vec<T>,
+    pub(crate) next: Option<String>,
+}
 
 /// `GET /search/issues`: the items' numbers; `pull_request` is present on
 /// a pull request alone.
@@ -845,8 +903,7 @@ struct MergeItem<'a> {
     /// A record carrying a dependency: its own repository and any
     /// recorded pull request number.
     own: Option<(String, Option<u64>)>,
-    /// A relaunch starts a new attempt on the same branch. Earlier merges
-    /// on that branch cannot deliver it.
+    /// The current session's lower bound when binding a replacement pull.
     resumed_at: Option<u64>,
 }
 
@@ -1232,6 +1289,23 @@ pub(crate) fn recovery_recorded(
     find(None).or_else(|| find(lane.repo.as_deref()))
 }
 
+fn recovery_delivery_matches(
+    lane: &Lane,
+    recorded: Option<&(String, u64)>,
+    repo: &str,
+    pr: u64,
+) -> bool {
+    let matches_recorded =
+        recorded.is_none_or(|(own, number)| *number == pr && own.eq_ignore_ascii_case(repo));
+    let requires_lane_repo = recorded.is_none() || lane.tracker.as_deref() == Some("github");
+    matches_recorded
+        && (!requires_lane_repo
+            || lane
+                .repo
+                .as_deref()
+                .is_some_and(|own| own.eq_ignore_ascii_case(repo)))
+}
+
 /// Authenticate the selected PR through the project's GitHub reader. A
 /// recorded delivery binds its identity. A directive or handoff can supply
 /// an unrecorded delivery only when the lane owns that PR in its own repo.
@@ -1244,15 +1318,7 @@ pub(crate) fn recovered_merge_at(
     let state::BoxDelivery { repo, pr } = delivery;
     verify::validate_repo(repo)?;
     let original = recovery_recorded(lane, phase);
-    let in_lane_repo = lane
-        .repo
-        .as_deref()
-        .is_some_and(|own| own.eq_ignore_ascii_case(repo));
-    if original
-        .as_ref()
-        .is_some_and(|(own, n)| *n != *pr || !own.eq_ignore_ascii_case(repo))
-        || ((original.is_none() || lane.tracker.as_deref() == Some("github")) && !in_lane_repo)
-    {
+    if !recovery_delivery_matches(lane, original.as_ref(), repo, *pr) {
         return Ok(None);
     }
     let gh = project_reader(project)?;
@@ -1787,16 +1853,56 @@ pub(crate) fn recent_close_out_merge(
         .map(|((repo, pr), at)| (state::BoxDelivery { repo, pr }, at)))
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FinishedDelivery<'a> {
+    pub repo: &'a str,
+    pub pr: u64,
+    pub recover_close_out: bool,
+}
+
 pub(super) enum FinishedMerge<'a> {
-    Eligible { repo: &'a str, pr: u64 },
+    Eligible(FinishedDelivery<'a>),
     Undated,
     None,
 }
 
-/// A hosted lane can see a baseline written before this attempt, while its
-/// first launch time persists across attempts. An undated or incomplete
-/// row can qualify once the GitHub duty refreshes it. The latest eligible hosted
-/// merge is the delivery, even when the GitHub reads return it out of order.
+struct MergeWindow {
+    floor: Option<u64>,
+    recovery: Option<Range<u64>>,
+}
+
+/// A full close cannot distinguish a fresh legacy launch from Recovery.
+/// Only a recorded phase and session can identify a pre-session delivery.
+fn lane_merge_window(lane: &Lane) -> Result<MergeWindow> {
+    let unread = || refused("merge-launch-unread", &[("item", &lane.item)]);
+    let parse = |stamp| clock::epoch_secs(stamp).ok_or_else(unread);
+    let phase = lane
+        .extra
+        .get(state::PHASE_SINCE)
+        .map(|stamp| parse(stamp.as_str().ok_or_else(unread)?))
+        .transpose()?;
+    let session = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .map(parse)
+        .transpose()?;
+    let recovery = phase
+        .zip(session)
+        .filter(|_| lane.session_since.is_some())
+        .map(|(phase, session)| phase..session);
+    let floor = recovery
+        .as_ref()
+        .map(|window| window.start)
+        .or(session)
+        .or(phase);
+    Ok(MergeWindow { floor, recovery })
+}
+
+/// A lane can see a baseline written before its launch. An undated or
+/// incomplete row can qualify once the GitHub duty refreshes it. The latest
+/// eligible hosted merge is the delivery even when GitHub returns it out
+/// of order.
 pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> FinishedMerge<'a> {
     let Some(row) = baseline.get(MERGED_ROW, &lane.item) else {
         return FinishedMerge::None;
@@ -1808,19 +1914,13 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
         return FinishedMerge::Undated;
     }
     let hosted = super::hosted::host_of(lane) != "local";
-    let floor = if hosted
-        && let Some(stamp) = lane
-            .session_since
-            .as_deref()
-            .or(lane.launched_at.as_deref())
-    {
-        let Some(at) = clock::epoch_secs(stamp) else {
-            return FinishedMerge::None;
-        };
-        Some(at)
-    } else {
-        None
+    let Ok(MergeWindow { floor, recovery }) = lane_merge_window(lane) else {
+        return FinishedMerge::None;
     };
+    let bound_recovery = recovery
+        .as_ref()
+        .filter(|window| !window.is_empty())
+        .and_then(|window| recovery_recorded(lane, Some(PhaseWindow::Phase(window.start))));
     let mut undated = false;
     let latest = merge_row(row)
         .filter_map(|(key, at)| {
@@ -1835,11 +1935,28 @@ pub(super) fn finished_merge<'a>(baseline: &'a Baseline, lane: &Lane) -> Finishe
                     return None;
                 }
             }
-            Some((repo, pr, at))
+            let recover_close_out = at
+                .zip(recovery.as_ref())
+                .is_some_and(|(at, window)| window.contains(&at));
+            if recover_close_out
+                && !recovery_delivery_matches(lane, bound_recovery.as_ref(), repo, pr)
+            {
+                return None;
+            }
+            Some((
+                FinishedDelivery {
+                    repo,
+                    pr,
+                    recover_close_out,
+                },
+                at,
+            ))
         })
-        .max_by_key(|(_, _, at)| if hosted { *at } else { None });
+        .max_by_key(|(delivery, at)| {
+            (!delivery.recover_close_out, if hosted { *at } else { None })
+        });
     match latest {
-        Some((repo, pr, _)) => FinishedMerge::Eligible { repo, pr },
+        Some((delivery, _)) => FinishedMerge::Eligible(delivery),
         None if undated => FinishedMerge::Undated,
         None => FinishedMerge::None,
     }
@@ -2374,6 +2491,14 @@ fn merged(
                 });
             }
         }
+        let floor = match lane_merge_window(entry.lane) {
+            Ok(window) => window.floor,
+            Err(cause) => {
+                note_merge_failure(produced, &cause);
+                inventory.merge_unread.insert(entry.item.clone());
+                continue;
+            }
+        };
         let reads = MergeReads::Indexed {
             closed,
             open,
@@ -2389,7 +2514,7 @@ fn merged(
             entry,
             repos,
             MergeQuery {
-                since: inputs.since,
+                since: inputs.since.max(floor),
                 ..MergeQuery::default()
             },
             reads,
@@ -2431,14 +2556,14 @@ fn merged(
             parked_merged(entry, parked_key, produced, inventory);
         }
         // A failed prefix cannot clear earlier proof from that repository.
-        for token in prior.split_whitespace() {
-            let key = token.split_once('@').map_or(token, |(key, _)| key);
+        for (key, at) in merge_row(prior) {
             if key
                 .rsplit_once('#')
                 .is_some_and(|(repo, _)| unread.contains(repo))
+                && floor.is_none_or(|floor| at.is_none_or(|at| at >= floor))
                 && !keys.iter().any(|known| known == key)
             {
-                dated.push(token.to_owned());
+                dated.push(at.map_or_else(|| key.to_owned(), |at| format!("{key}@{at}")));
             }
         }
         if !unread.is_empty() {
@@ -4042,10 +4167,11 @@ mod tests {
                 (finished_merge(&baseline, &lane), incomplete),
                 (FinishedMerge::Undated, true)
                     | (
-                        FinishedMerge::Eligible {
+                        FinishedMerge::Eligible(FinishedDelivery {
                             repo: "owner/repo",
-                            pr: 7
-                        },
+                            pr: 7,
+                            recover_close_out: false
+                        }),
                         false
                     )
             ));

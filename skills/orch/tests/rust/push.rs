@@ -371,10 +371,10 @@ mod push {
             test "$DEV_VALIDATE_SCOPED" = false
             test -z "${DEV_VALIDATE_MERGE_GROUP_CONTEXT:-}"
             test "$(git diff --name-only --no-renames "$DEV_VALIDATE_BASE" HEAD)" = "$(cat "$DEV_VALIDATE_PATHS")"
-            test "$(cat "$DEV_VALIDATE_PATHS")" = "removed.rs
+            test "$DEV_VALIDATE_BASE" = "$EXPECTED_BASE"
+            test "$(cat "$DEV_VALIDATE_PATHS")" = "feature
 restored.rs"
-            test "$(cat restored.rs)" = 'upstream'
-            test ! -e removed.rs
+            test "$(cat restored.rs)" = 'resolved'
             printf 'validate: lanes=range-worker selection=subset\n'
             exit "$WORKER_EXIT"
         "#;
@@ -390,15 +390,9 @@ restored.rs"
             );
             repo.link_agents();
             repo.record(json!({}));
-            commit(&repo.wt, "removed.rs", "worker\n", "removed.rs");
-            for path in ["restored.rs", "unrelated.rs"] {
-                fs::write(repo.wt.join(path), "worker\n").unwrap();
-            }
-            git(&repo.wt, &["add", "--", "restored.rs", "unrelated.rs"]);
-            git(&repo.wt, &["commit", "-qm", "restored and unrelated"]);
+            commit(&repo.wt, "restored.rs", "worker\n", "worker restored");
             let original = repo.head();
             assert_eq!(exit(&repo.push("branch")), Some(0));
-            commit(&repo.main, "removed.rs", "upstream\n", "upstream removed");
             let base = commit(&repo.main, "restored.rs", "upstream\n", "upstream restored");
             git(&repo.main, &["push", "-q", "origin", "main"]);
             assert_eq!(exit(&repo.op(json!({"op":"record-push","mode":"check-live-round","worktree":repo.wt,"landing":true}))), Some(0));
@@ -413,23 +407,11 @@ restored.rs"
             };
             let paused = worktree(&["create", "KEN-1", "--restack", "--report-disposition"]);
             assert!(
-                !paused.status.success() && stderr(&paused).contains("removed.rs"),
+                !paused.status.success() && stderr(&paused).contains("restored.rs"),
                 "{}",
                 stderr(&paused)
             );
-            git(&repo.wt, &["rm", "--", "removed.rs"]);
-            let again = worktree(&[
-                "restack",
-                "continue",
-                repo.wt.to_str().unwrap(),
-                "--report-disposition",
-            ]);
-            assert!(
-                !again.status.success() && stderr(&again).contains("restored.rs"),
-                "{}",
-                stderr(&again)
-            );
-            git(&repo.wt, &["checkout", "--ours", "--", "restored.rs"]);
+            fs::write(repo.wt.join("restored.rs"), "resolved\n").unwrap();
             git(&repo.wt, &["add", "--", "restored.rs"]);
             let landed = worktree(&[
                 "restack",
@@ -469,6 +451,7 @@ restored.rs"
                 ("DEV_VALIDATE_RANGE_CMD", RANGE),
                 ("DEV_VALIDATE_SELECTION_CMD", selector),
                 ("WORKER_EXIT", worker_exit),
+                ("EXPECTED_BASE", &base),
             ];
             let publish = || {
                 repo.op_env(
@@ -511,17 +494,36 @@ restored.rs"
                 .find_map(|word| word.strip_prefix("run-dir="))
                 .map(Path::new)
                 .unwrap_or_else(|| panic!("{row}: {output}\n{}", stderr(&run)));
-            if run.status.success() && selector.is_empty() {
-                let receipt = repo.map().with_file_name("kendex-restack-candidate");
-                let saved = receipt.with_extension("saved");
-                fs::rename(&receipt, &saved).unwrap();
-                let missing = publish();
-                fs::rename(&saved, &receipt).unwrap();
+            let start = run_dir.join("start");
+            let saved = fs::read_to_string(&start).unwrap();
+            if run.status.success()
+                && selector.is_empty()
+                && saved.contains("ci-event=merge_group\n")
+            {
+                for field in ["validate-base", "class-base"] {
+                    let pin = format!("{field}={base}\n");
+                    assert!(saved.contains(&pin), "{saved}");
+                    fs::write(
+                        &start,
+                        saved.replace(&pin, &format!("{field}={original}\n")),
+                    )
+                    .unwrap();
+                    let wrong_base = publish();
+                    fs::write(&start, &saved).unwrap();
+                    assert!(
+                        refusal(&wrong_base).contains("restack-conflict-validation"),
+                        "{field}"
+                    );
+                    assert_eq!(repo.remote("ken-1"), original, "{field}");
+                }
+                let rules = fs::read_to_string(&replies).unwrap();
+                fs::write(&replies, rules.replace("{\"type\":\"merge_queue\"},", "")).unwrap();
+                let no_queue = publish();
+                fs::write(&replies, rules).unwrap();
                 assert!(
-                    refusal(&missing).contains("restack-conflict-validation"),
-                    "{row}"
+                    refusal(&no_queue).contains("restack-conflict-validation"),
+                    "queue removed"
                 );
-                assert_eq!(repo.remote("ken-1"), original, "{row}");
             }
             let publish = publish();
             if worker_exit == "1" {
@@ -563,27 +565,37 @@ restored.rs"
                 "{row}: {start}"
             );
             let tree = git(&repo.wt, &["rev-parse", "HEAD^{tree}"]);
-            let proof = isolated()
-                .args([
-                    "--state-dir",
-                    repo.state.to_str().unwrap(),
-                    "read-proof",
-                    "--item",
-                    &repo.item,
-                    "--need",
-                    "submit",
-                    "--tree",
-                    &tree,
-                    "--head",
-                    &head,
-                    "--base",
-                    &base,
-                ])
-                .current_dir(&repo.wt)
-                .envs(env)
-                .output()
-                .unwrap();
-            assert_eq!(result(&proof)["proof"], "pending", "{row}");
+            let read_proof = |head: &str, base: &str| {
+                isolated()
+                    .args([
+                        "--state-dir",
+                        repo.state.to_str().unwrap(),
+                        "read-proof",
+                        "--item",
+                        &repo.item,
+                        "--need",
+                        "submit",
+                        "--tree",
+                        &tree,
+                        "--head",
+                        head,
+                        "--base",
+                        base,
+                    ])
+                    .current_dir(&repo.wt)
+                    .envs(env)
+                    .output()
+                    .unwrap()
+            };
+            assert_eq!(
+                result(&read_proof(&head, &base))["proof"],
+                "pending",
+                "{row}"
+            );
+            if selector.is_empty() {
+                assert_eq!(result(&read_proof(&head, &original))["proof"], "missing");
+                assert_eq!(result(&read_proof(&original, &base))["proof"], "missing");
+            }
         }
     }
 

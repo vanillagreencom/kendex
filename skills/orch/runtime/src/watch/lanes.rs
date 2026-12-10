@@ -2046,11 +2046,20 @@ fn observe_one(
             // whose read fails is resumed and moved like an unmerged one.
             let owed = get(wake::RESUME_KIND).is_some() || get(PROVIDER_ROW).is_some();
             let merge = super::github::finished_merge(pass.baseline, obs.lane);
-            let left = (continuation.is_some() || owed)
-                && matches!(merge, super::github::FinishedMerge::Eligible { .. })
-                && hosts.of(obs.lane).ok().is_some_and(|caps| {
-                    matches!(hosted::work_left(obs.lane, pass, &caps), Some(Answer::Gone))
-                });
+            let left = if (continuation.is_some() || owed)
+                && let super::github::FinishedMerge::Eligible(delivery) = &merge
+            {
+                hosts.of(obs.lane).ok().is_some_and(|caps| {
+                    let work = if delivery.recover_close_out {
+                        hosted::named_work_left(obs.lane, pass, &caps, *delivery)
+                    } else {
+                        hosted::work_left(obs.lane, pass, &caps)
+                    };
+                    matches!(work, Some(Answer::Gone))
+                })
+            } else {
+                false
+            };
             if let Some(cause) = continuation
                 && !left
                 && wake::reaches(
