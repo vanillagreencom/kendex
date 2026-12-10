@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
-use agent_runtime::confine::{self, Answer, Cause, Grants, Host, SeatMount, SharedSqlite};
+use agent_runtime::confine::{
+    self, Answer, Cause, Grants, Host, PrivateFile, SeatMount, SharedSqlite,
+};
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::session::{
@@ -195,18 +197,17 @@ pub(super) struct Granted {
     lane_settings: Option<LaneSettings>,
 }
 
-/// What a confined lane reads at the overseer's private settings file: a
-/// stand-in bound read-only over it, holding the file's text with every
-/// Linear credential's line removed and, for an item that does Linear work,
-/// the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
-/// `project_hosted_settings` writes a hosted clone's private file. The bind
-/// exists only in the lane's mount namespace: the owner's shell and the
-/// overseer read the file itself. It holds only while the host keeps the
-/// file in place: a write that replaces the file, as `sed -i`, an editor's
-/// atomic save or a renaming publisher does, detaches the bind in every
-/// running lane, which then reads the new file whole.
+/// A confined lane reads the overseer's private settings from a read-only
+/// stand-in. It omits the overseer's Linear credentials and gives a Linear
+/// item the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
+/// `project_hosted_settings` writes a hosted clone's private file. The lane's
+/// view of the main checkout keeps its top-level stand-in across host saves.
+/// Existing subfolders stay live. New or replaced top-level entries appear
+/// at relaunch. The owner's shell and the overseer read the file itself.
 pub(super) struct LaneSettings {
-    /// The common checkout's private file and any distinct lane file.
+    /// Paths protected by a private directory view in the main checkout.
+    projected: Vec<PathBuf>,
+    /// Remaining targets, including distinct files copied to the lane.
     destinations: Vec<PathBuf>,
     stand_in: PathBuf,
     text: Vec<u8>,
@@ -229,6 +230,13 @@ impl LaneSettings {
             source: self.stand_in.clone(),
             destination: destination.clone(),
             writable: false,
+        })
+    }
+
+    fn private_files(&self) -> impl Iterator<Item = PrivateFile> + '_ {
+        self.projected.iter().map(|destination| PrivateFile {
+            source: self.stand_in.clone(),
+            destination: destination.clone(),
         })
     }
 
@@ -264,10 +272,10 @@ impl LaneSettings {
 }
 
 /// The mounts after a lane's writable and read-only binds: its seat views'
-/// `mounts`, then for a confined launch the stand-in for the overseer's
-/// private file, last, so no writable bind covers it. A confined launch
-/// with no runtime folder refuses `lane-settings-unplaced`: the stand-in
-/// has nowhere hidden to live.
+/// `mounts`, then for a confined launch the stand-in for any remaining
+/// private file targets. The directory view is a separate grant. A confined
+/// launch with no runtime folder refuses `lane-settings-unplaced` because
+/// the stand-in has nowhere hidden to live.
 fn lane_mounts(
     answer: Answer,
     runtime_dir: Option<&Path>,
@@ -394,9 +402,20 @@ fn lane_settings(
             ],
         ));
     }
-    let mut destinations = vec![private.clone()];
-    for target in [lane_target, common_lane_target].into_iter().flatten() {
-        if !destinations.contains(&target) {
+    let common =
+        std::fs::canonicalize(common).map_err(|e| settings_unread(common, &e.to_string()))?;
+    let entry = common.join(common_name.relative());
+    let mut projected: Vec<_> = [entry, private.clone()]
+        .into_iter()
+        .filter(|target| target.parent() == Some(common.as_path()))
+        .collect();
+    projected.dedup();
+    let mut destinations = Vec::new();
+    for target in [Some(private.clone()), lane_target, common_lane_target]
+        .into_iter()
+        .flatten()
+    {
+        if !projected.contains(&target) && !destinations.contains(&target) {
             destinations.push(target);
         }
     }
@@ -414,6 +433,7 @@ fn lane_settings(
         stand_in: runtime_dir
             .join(LANE_SETTINGS)
             .join(format!("{:016x}.env", key.finish())),
+        projected,
         destinations,
         text,
         linear_file,
@@ -1432,6 +1452,10 @@ pub(super) fn of(
         writable,
         seats: seat_paths,
         seat_mounts,
+        private_files: lane_settings
+            .iter()
+            .flat_map(LaneSettings::private_files)
+            .collect(),
         shared_sqlite,
         read_only,
         runtime_dir,
@@ -2960,7 +2984,7 @@ mod tests {
             );
             match (row.outcome, composed) {
                 (Outcome::Mount(text), Ok((mounts, Some(stand_in)))) => {
-                    let mut expected = vec![private.canonicalize().unwrap()];
+                    let mut expected = Vec::new();
                     let linear_file = if row.selected_copy {
                         let lane_name = row.lane_name.unwrap();
                         expected.push(lane.join(lane_name).canonicalize().unwrap());
@@ -2976,11 +3000,20 @@ mod tests {
                         .map(|mount| mount.destination.clone())
                         .collect();
                     assert_eq!(destinations, expected, "{name}");
+                    assert_eq!(
+                        stand_in.private_files().collect::<Vec<_>>(),
+                        [PrivateFile {
+                            source: stand_in.stand_in.clone(),
+                            destination: private.canonicalize().unwrap(),
+                        }],
+                        "{name}"
+                    );
                     let expected_env = (row.item == "KEN-1" && row.tracker.is_none())
                         .then(|| ("KENDEX_ENV_FILE".to_owned(), linear_file.to_owned()));
                     assert_eq!(stand_in.linear_env(), expected_env, "{name}");
                     assert!(mounts.iter().all(|mount| !mount.writable), "{name}");
                     stand_in.write().unwrap();
+                    assert_eq!(std::fs::read(&stand_in.stand_in).unwrap(), text, "{name}");
                     for mount in mounts {
                         assert_eq!(mount.source, stand_in.stand_in, "{name}");
                         assert_eq!(std::fs::read(&mount.source).unwrap(), text, "{name}");
@@ -3071,8 +3104,9 @@ mod tests {
     const LANE_ROW_ROOT: &str = "ORCH_GRANTS_LANE_ROW_ROOT";
 
     /// A first launch and a wall relaunch use real checkout roots and bwrap
-    /// mounts. Run the fixture in a child because the wrapper reads the
-    /// launching process's home and cache paths.
+    /// mounts. Existing main-checkout subfolders stay live while the stand-in
+    /// survives host saves. New or replaced top-level entries appear on
+    /// relaunch. Run the fixture in a child to isolate its home and cache paths.
     #[test]
     #[cfg(target_os = "linux")]
     #[allow(
@@ -3168,6 +3202,9 @@ mod tests {
         }
         let private = overseer.join(".env.local");
         let lane_file = lane.join(".env.local");
+        let notes = overseer.join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let after_save = notes.join("after-save");
         // Linear answers as whoever the request's sign-in names.
         let curl = bin.join("curl");
         std::fs::write(
@@ -3190,6 +3227,7 @@ mod tests {
      {{ [ -e .env.local ] && grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' .env.local; }}; then exit 4; fi
   if cat "$STORE"/*.json 2>/dev/null | grep -q cached-controller-token; then exit 5; fi
   . "$PRIVATE" || exit 6
+  echo controller=hidden
   printf 'state=%s\n' "${{ORCH_STATE_DIR-}}"
   case "${{LINEAR_APP_TOKEN-}}" in
     worker-token-fixture) echo token=worker ;;
@@ -3203,6 +3241,7 @@ if [ -n "${{GO-}}" ]; then
   n=0
   until [ -e "$GO" ]; do n=$((n + 1)); [ "$n" -le 1200 ] || exit 3; sleep 0.05; done
   check
+  [ "$(cat "$AFTER_SAVE")" = "new subfolder entry" ] || exit 8
 fi
 exec bash {} auth-check 2>&1
 "#,
@@ -3274,7 +3313,8 @@ exec bash {} auth-check 2>&1
             let stand_in = stand_in.expect("the main checkout has a private file");
             stand_in.write().unwrap();
             let linear_env = stand_in.linear_env();
-            (mounts, stand_in.stand_in, linear_env)
+            let private_files = stand_in.private_files().collect::<Vec<_>>();
+            (mounts, stand_in.stand_in, linear_env, private_files)
         };
 
         enum LaneFile {
@@ -3283,22 +3323,29 @@ exec bash {} auth-check 2>&1
             Linked,
         }
 
+        enum Save {
+            InPlace,
+            Rename,
+            Recreate,
+        }
+
         let lane_settings_file = lane.join("kendex.settings.toml");
-        for (row, file, item, credential, actor) in [
-            ("unlinked", LaneFile::Absent, "issue-7", "unset", None),
+        let worker_auth = ("KEN-1", "app-token", Some("Bearer worker-token-fixture"));
+        for (row, file, save, (item, credential, actor)) in [
             (
-                "copied",
-                LaneFile::Copied,
-                "KEN-1",
-                "app-token",
-                Some("Bearer worker-token-fixture"),
+                "unlinked",
+                LaneFile::Absent,
+                None,
+                ("issue-7", "unset", None),
             ),
+            ("copied", LaneFile::Copied, None, worker_auth),
+            ("linked", LaneFile::Linked, Some(Save::InPlace), worker_auth),
+            ("renamed", LaneFile::Linked, Some(Save::Rename), worker_auth),
             (
-                "linked",
+                "recreated",
                 LaneFile::Linked,
-                "KEN-1",
-                "app-token",
-                Some("Bearer worker-token-fixture"),
+                Some(Save::Recreate),
+                worker_auth,
             ),
         ] {
             std::fs::write(&private, &text).unwrap();
@@ -3319,8 +3366,8 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, bound, linear_env) = launch(cwd, item);
-                let mut expected = vec![private.canonicalize().unwrap()];
+                let (mounts, bound, linear_env, private_files) = launch(cwd, item);
+                let mut expected = Vec::new();
                 if matches!(file, LaneFile::Copied) {
                     expected.push(lane_file.canonicalize().unwrap());
                 }
@@ -3329,6 +3376,14 @@ exec bash {} auth-check 2>&1
                     .map(|mount| mount.destination.clone())
                     .collect();
                 assert_eq!(destinations, expected, "{row} from {cwd:?}");
+                assert_eq!(
+                    private_files,
+                    [PrivateFile {
+                        source: bound.clone(),
+                        destination: private.canonicalize().unwrap(),
+                    }],
+                    "{row} from {cwd:?}"
+                );
                 assert!(
                     mounts
                         .iter()
@@ -3339,6 +3394,7 @@ exec bash {} auth-check 2>&1
                     writable: vec![root.clone()],
                     seats: Vec::new(),
                     seat_mounts: mounts,
+                    private_files,
                     shared_sqlite: None,
                     // Keep the script package reachable when scratch is under /tmp.
                     read_only: vec![package.clone()],
@@ -3354,15 +3410,16 @@ exec bash {} auth-check 2>&1
                 else {
                     panic!("expected Linux confinement");
                 };
-                let waits = matches!(file, LaneFile::Linked) && cwd == &lane;
+                let save = save.as_ref().filter(|_| cwd == &lane);
                 let mut env = base_env.clone();
                 env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
                 env.extend(linear_env);
                 env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
-                if waits {
+                if save.is_some() {
                     env.extend([
                         ("READY".to_owned(), ready.display().to_string()),
                         ("GO".to_owned(), go.display().to_string()),
+                        ("AFTER_SAVE".to_owned(), after_save.display().to_string()),
                     ]);
                 }
                 let mut child = Command::new(&wrapper.program)
@@ -3376,7 +3433,7 @@ exec bash {} auth-check 2>&1
                     .spawn()
                     .unwrap();
                 let mut host_text = text.clone();
-                if waits {
+                if let Some(save) = save {
                     let deadline = Instant::now() + Duration::from_secs(60);
                     while !ready.exists() {
                         if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
@@ -3390,21 +3447,40 @@ exec bash {} auth-check 2>&1
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    // A running lane keeps its bind when another launch updates
-                    // the shared stand-in, and cannot read a newly cached sign-in.
-                    std::fs::write(
-                        store.join("fixture.json"),
-                        "{\"access_token\":\"cached-controller-token\"}\n",
-                    )
-                    .unwrap();
                     host_text = format!(
                         "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
                     );
-                    std::fs::write(&private, &host_text).unwrap();
-                    assert_eq!(launch(&overseer, "KEN-2").1, bound);
+                    match save {
+                        Save::InPlace => {
+                            std::fs::write(&private, &host_text).unwrap();
+                            // A second launch rotates the shared stand-in and the
+                            // running lane still cannot read a newly cached sign-in.
+                            std::fs::write(
+                                store.join("fixture.json"),
+                                "{\"access_token\":\"cached-controller-token\"}\n",
+                            )
+                            .unwrap();
+                            assert_eq!(launch(&overseer, "KEN-2").1, bound);
+                        }
+                        Save::Rename => {
+                            let replacement = overseer.join(".env.local-next");
+                            std::fs::write(&replacement, &host_text).unwrap();
+                            std::fs::rename(replacement, &private).unwrap();
+                        }
+                        Save::Recreate => {
+                            std::fs::remove_file(&private).unwrap();
+                            std::fs::write(&private, &host_text).unwrap();
+                        }
+                    }
+                    std::fs::write(&after_save, "new subfolder entry").unwrap();
                     std::fs::write(&go, "").unwrap();
                 }
                 let out = child.wait_with_output().unwrap();
+                if save.is_some() {
+                    for signal in [&ready, &go, &after_save] {
+                        std::fs::remove_file(signal).unwrap();
+                    }
+                }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let shown = format!(
                     "{row} from {cwd:?}: {stdout}{}",
@@ -3415,7 +3491,8 @@ exec bash {} auth-check 2>&1
                 } else {
                     "token=unset"
                 };
-                let reads = ["state=/fixture/state", token].repeat(if waits { 2 } else { 1 });
+                let reads = ["controller=hidden", "state=/fixture/state", token]
+                    .repeat(if save.is_some() { 2 } else { 1 });
                 assert_eq!(
                     stdout.lines().take(reads.len()).collect::<Vec<_>>(),
                     reads,
@@ -3430,7 +3507,11 @@ exec bash {} auth-check 2>&1
                 assert_eq!(answer["ok"].as_bool(), Some(actor.is_some()), "{shown}");
                 assert_eq!(answer["credential"].as_str(), Some(credential), "{shown}");
                 assert_eq!(answer["actor"]["id"].as_str(), actor, "{shown}");
-                assert_eq!(std::fs::read_to_string(&private).unwrap(), host_text);
+                assert_eq!(
+                    std::fs::read_to_string(&private).unwrap(),
+                    host_text,
+                    "{shown}"
+                );
             }
             if !matches!(file, LaneFile::Absent) {
                 std::fs::remove_file(&lane_file).unwrap();

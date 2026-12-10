@@ -6479,7 +6479,14 @@ fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, Strin
         .into_iter()
         .map(|(name, value)| (name, plain(value)))
         .collect();
-    (env, linux_words(grants).into_iter().map(plain).collect())
+    (
+        env,
+        linux_words(grants)
+            .unwrap()
+            .into_iter()
+            .map(plain)
+            .collect(),
+    )
 }
 
 /// The kernel holds what the grants say, for the program and its child:
@@ -6505,6 +6512,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         writable: vec![wt.clone(), seat.join("projects")],
         seats: vec![seat.clone()],
         seat_mounts: Vec::new(),
+        private_files: Vec::new(),
         shared_sqlite: None,
         read_only: vec![seat.join("settings.json")],
         runtime_dir: Some(rt.clone()),
@@ -6584,6 +6592,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         writable: vec![wt.clone()],
         seats: Vec::new(),
         seat_mounts: Vec::new(),
+        private_files: Vec::new(),
         shared_sqlite: None,
         read_only: Vec::new(),
         runtime_dir: None,
@@ -6660,6 +6669,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             writable: vec![wt.clone()],
             seats: Vec::new(),
             seat_mounts: Vec::new(),
+            private_files: Vec::new(),
             shared_sqlite: None,
             read_only,
             runtime_dir: None,

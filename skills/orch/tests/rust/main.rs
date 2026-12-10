@@ -359,6 +359,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             writable: vec![seat.clone(), sessions.clone()],
             seats: vec![seat.clone()],
             seat_mounts: Vec::new(),
+            private_files: Vec::new(),
             shared_sqlite: Some(SharedSqlite {
                 launcher: PathBuf::from(env!("CARGO_BIN_EXE_orch-runtime")),
                 databases: vec![db.clone()],
