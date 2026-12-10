@@ -2974,25 +2974,35 @@ jobs:
         # probes catch launchers whose optional platform binaries failed to
         # install before the Rust tests start.
         run: |
-          # The Copilot launcher and its Linux binary can reach npm in either order.
-          launcher_versions="$(npm view @github/copilot versions --json)" || exit $?
-          linux_versions="$(npm view @github/copilot-linux-x64 versions --json)" || exit $?
-          copilot_version="$(jq -ner \
-            --argjson launcher "${launcher_versions:-null}" \
-            --argjson linux "${linux_versions:-null}" '
-              ($linux | arrays // error("npm returned no version list for @github/copilot-linux-x64")) as $linux
-              | ($launcher | arrays // error("npm returned no version list for @github/copilot"))
-              | map(select(test("^[0-9]+[.][0-9]+[.][0-9]+$") and IN($linux[])))
-              | max_by(split(".") | map(tonumber))
-              // error("npm lists no common stable version for Copilot and its Linux x64 package")
-            ')" || exit $?
+          # Launchers and Linux binaries can reach npm in either order.
+          # Codex publishes the binary under the launcher name with a version suffix.
+          latest_linux_version() {
+            local launcher="$1" linux_package="$2" linux_suffix="${3:-}"
+            local launcher_versions linux_versions
+            launcher_versions="$(npm view "$launcher" versions --json)" || return $?
+            linux_versions="$launcher_versions"
+            if [[ "$linux_package" != "$launcher" ]]; then
+              linux_versions="$(npm view "$linux_package" versions --json)" || return $?
+            fi
+            printf '%s\n' "${launcher_versions:-null}" "${linux_versions:-null}" | jq -ser \
+              --arg launcher "$launcher" --arg linux_package "$linux_package" --arg suffix "$linux_suffix" '
+                (.[1] | arrays // error("npm returned no version list for \($linux_package)")) as $linux
+                | (.[0] | arrays // error("npm returned no version list for \($launcher)"))
+                | map(select(test("^[0-9]+[.][0-9]+[.][0-9]+$") and IN(. + $suffix; $linux[])))
+                | max_by(split(".") | map(tonumber))
+                // error("npm lists no stable version for \($launcher) with a matching Linux x64 binary")
+              '
+          }
+          codex_version="$(latest_linux_version @openai/codex @openai/codex -linux-x64)" || exit $?
+          copilot_version="$(latest_linux_version @github/copilot @github/copilot-linux-x64)" || exit $?
+          printf 'Installing @openai/codex@%s\n' "$codex_version"
           printf 'Installing @github/copilot@%s\n' "$copilot_version"
           # The Copilot launcher can omit its Linux package. Remove the
           # explicit install once the launcher installs its platform package again.
           npm install -g \
             opencode-ai \
             @google/gemini-cli \
-            @openai/codex \
+            "@openai/codex@$codex_version" \
             "@github/copilot@$copilot_version" \
             "@github/copilot-linux-x64@$copilot_version"
           # Only CLIs whose version flag is confirmed; adding one means
