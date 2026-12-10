@@ -5434,10 +5434,6 @@ enum RecordedStop {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "exercise the job stop against a group and descendant owned by this fixture"
-)]
 fn stop_with_a_descendant_in_its_own_session(case: RecordedStop) {
     let dir = tempfile::tempdir().unwrap();
     let record = dir.path().join("lane-host-pid");
@@ -5505,11 +5501,9 @@ wait"#,
         );
     }
     let result = if matches!(case, RecordedStop::JobGroup) {
-        let leader = agent_runtime::group::read(&world.record).unwrap().unwrap();
-        serde_json::to_value(
-            agent_runtime::process::stop_group(&leader, std::time::Duration::from_secs(1)).unwrap(),
-        )
-        .unwrap()
+        let reply =
+            agent_runtime::group::stop(&world.record, std::time::Duration::from_secs(1)).unwrap();
+        reply["stop"].clone()
     } else {
         let out = stop.output().unwrap();
         let reply: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
