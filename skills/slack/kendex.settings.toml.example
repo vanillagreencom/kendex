@@ -13,6 +13,20 @@
 # unset too, setup and the relay refuse and name the key.
 SLACK_OWNERS = ""
 
+# The name and icon for new messages from this checkout, including replies.
+# Empty uses the Slack app's name or icon. Set the icon to an emoji shortcode
+# such as ":robot_face:" or an HTTPS image URL. Restart the relay after editing.
+# The app needs the chat:write.customize bot scope. Add it to an existing app
+# and reinstall the app in the workspace to grant it. Run
+# `slack listen --status --root ROOT` to see if the root's token lacks the scope.
+# The relay uses the app identity for file shares. Edits through chat.update
+# keep the existing post's name and icon. See the Slack method references.
+# https://docs.slack.dev/reference/methods/chat.postMessage/
+# https://docs.slack.dev/reference/methods/files.completeUploadExternal/
+# https://docs.slack.dev/reference/methods/chat.update/
+SLACK_POST_NAME = ""
+SLACK_POST_ICON = ""
+
 # Owner-message source: socket opens this machine's Slack app connection;
 # queue receives events from a hosted receiver through `slack deliver`.
 # Read at start; neither mode falls back to the other.

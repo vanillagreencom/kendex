@@ -137,6 +137,7 @@ class Workspace:
         self.files: dict = {}  # file id -> (bytes, content type) a download serves
         self.calls: list = []
         self.faults: list = []
+        self.oauth_scopes = None
         self.counter = 0
         self.lock = threading.Lock()
 
@@ -452,6 +453,9 @@ class Handler(BaseHTTPRequestHandler):
             body.setdefault("times", 1)
             ws.faults.append(body)
             return self.send_json({"ok": True})
+        if path == "/_test/oauth-scopes":
+            ws.oauth_scopes = body["scopes"]
+            return self.send_json({"ok": True})
         if path == "/_test/file":
             ws.files[body["id"]] = (body["content"].encode(), body.get("type") or "application/octet-stream")
             return self.send_json({"ok": True})
@@ -477,7 +481,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"ok": True, "url": f"ws://{host}/_socket"})
 
     def m_auth_test(self, params):
-        self.send_json({"ok": True, "user_id": BOT, "bot_id": BOT_ID, "team_id": "T01"})
+        scopes = self.ws.oauth_scopes
+        self.send_json({"ok": True, "user_id": BOT, "bot_id": BOT_ID, "team_id": "T01"},
+                       headers={"x-oauth-scopes": scopes} if scopes is not None else None)
 
     def m_users_lookupByEmail(self, params):
         user = self.ws.users.get(params.get("email", ""))
@@ -587,6 +593,9 @@ class Handler(BaseHTTPRequestHandler):
         if body is None:
             return None
         message = {"user": BOT, "bot_id": BOT_ID, "text": body[0], "body_arg": body[1]}
+        for field in ("username", "icon_emoji", "icon_url"):
+            if field in params:
+                message[field] = params[field]
         fault = getattr(self, "post_fault", {})
         if fault.get("message_ts"):
             message["ts"] = fault["message_ts"]
