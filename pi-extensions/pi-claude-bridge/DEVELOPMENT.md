@@ -4,9 +4,10 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
 
 ## Invariants
 
-- `src/models.ts::buildModels` projects the runtime Pi Anthropic registry. Claude Code owns the default safety fallback because query options send no fallback override. Unknown model requests handed to the bridge pass through with one notice per session. Pi restores saved selections before it calls the bridge; an absent model uses Pi's initial model with Pi's fallback message. The notice flag belongs to the existing query lane and is released with that lane. `tests/unit-models.mjs` checks the registry projection and fallback delegation; `tests/unit-account-rotation-stream.mjs` checks the selected provider model reaches SDK query options.
+- Each native provider keeps its latest catalog in memory. A fresh registration starts from the bundled catalog. A network refresh uses the registration's workspace and live Pi Anthropic catalog. Session shutdown cancels its probe. Failed and offline refreshes keep the active catalog. See `tests/unit-native-provider.mjs`.
+- Claude Code chooses its safety fallback. Unknown model requests pass through with one notice per session. Pi restores saved selections before it calls the bridge. If a saved model is absent from Pi's list, Pi uses its initial model and shows a fallback message. The notice flag belongs to the query lane and is released with it. `tests/unit-models.mjs` checks fallback delegation. `tests/unit-account-rotation-stream.mjs` checks that the selected model reaches the SDK query options.
 - Request-owned state lives in a lane, never in a module-level binding.
-  - Pi calls one provider instance concurrently for parents, subagents and sibling conversations. Ordinary requests use the supplied Pi session ID as their lane key. The active query context, Pi stream, pushed-context stack, watchdog, billing identity and Claude session record resolve through that lane.
+  - Concurrent provider calls use the supplied Pi session ID as the lane key for ordinary requests. The active query context, Pi stream, pushed-context stack, watchdog, billing identity and Claude session record resolve through that lane. The calling provider supplies the model catalog for turns and retries.
   - For each request marked `cacheRetention: "none"`, `src/index.ts::streamClaudeAgentSdk` creates a separate lane and releases it on completion or startup failure. A marked request can carry the live Pi session ID without taking ownership of its lane.
   - A fresh request clears its lane's billing identity before credential validation, so a logged-out request cannot leave the previous email visible.
   - A billing probe also carries an attempt token, so an older probe cannot overwrite a newer result in the same lane.
@@ -37,7 +38,7 @@ For maintainers and embedding hosts. What the bridge does for a Pi user is [READ
   - A provider call that arrives while an aborted query tears down waits for that teardown, then takes the fresh-query path (`QueryContext.abortedQueryTeardown`).
   - `tests/unit-compact-restart.mjs`, `tests/unit-abort-successor.mjs`.
 - An unpaired `tool_use` in a rebuilt session is paired with an explicit `is_error` result saying the output was lost, never a bare placeholder a model reads as output. `src/tool-pairing-audit.ts`.
-- The provider is registered natively and unconditionally, once, by the primary module instance: `src/native-provider.ts::buildNativeProvider` through `pi.registerProvider`, with `auth.apiKey.check` and `resolve` answering from the existence-only credential probes in `src/auth-presence.ts`, so Pi hides the models while no account is connected.
+- The primary bridge module registers one native provider per Pi extension registration. Its credential checks let Pi hide the models while no account is connected.
   - Pi's registration is upsert-by-id and replaces the stored object, so `PRIMARY_INSTANCE_KEY` and `ACTIVE_STREAM_SIMPLE_KEY` in `src/index.ts` keep a reloaded child module from swapping in its own `streamSimple` closure.
   - A host below the peer floor gets `NATIVE_PROVIDER_UNSUPPORTED_MESSAGE` once instead of a wrong registration.
   - Both native entry points route through the Claude Code subprocess; there is no raw API path, which is what keeps billing on the subscription.

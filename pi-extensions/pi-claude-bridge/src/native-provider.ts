@@ -21,8 +21,12 @@
 // the Claude Code subprocess does its own authentication; pi never needs a
 // real secret, so none is read or exposed.
 
+import type { Provider, RefreshModelsContext } from "@earendil-works/pi-ai";
+import type { ModelInfo } from "@anthropic-ai/claude-agent-sdk";
 import { hasClaudeCredentials } from "./auth-presence.js";
 import { PROVIDER_ID } from "./convert.js";
+import { debug } from "./debug.js";
+import { mergeBridgeModels, type BridgeModelMetadata, type buildModels } from "./models.js";
 
 export const NATIVE_PROVIDER_UNSUPPORTED_MESSAGE =
 	"Claude bridge 4.x requires pi >= 0.86 (native provider API and the transcript prompt/tool helpers). Upgrade the host pi.";
@@ -63,13 +67,17 @@ export function claudeAuthSourceLabel(env: NodeJS.ProcessEnv = process.env): str
  */
 export function buildNativeProvider(
 	piAi: unknown,
-	models: Array<Record<string, unknown>>,
+	models: readonly ReturnType<typeof buildModels>[number][],
 	streamSimple: (...args: unknown[]) => unknown,
 	env: NodeJS.ProcessEnv = process.env,
 	// Availability probe. Defaults to direct credential presence; the extension
 	// passes a probe that also accepts a companion account-router pool.
 	hasCredentials: () => boolean = () => hasClaudeCredentials(env),
-): unknown {
+	readCatalog?: (signal: AbortSignal) => Promise<{
+		live: readonly BridgeModelMetadata[];
+		supported: readonly ModelInfo[];
+	}>,
+): Provider {
 	if (!supportsNativeProvider(piAi)) {
 		throw Object.assign(new Error(NATIVE_PROVIDER_UNSUPPORTED_MESSAGE), { code: "CLAUDE_BRIDGE_NATIVE_PROVIDER_UNSUPPORTED" });
 	}
@@ -77,14 +85,16 @@ export function buildNativeProvider(
 	// composition; createProvider passes models through verbatim, so stamp here.
 	// Stamps win over any provider field the source model carries — the models
 	// come from pi-ai's anthropic registry and must be re-homed under pi-claude.
-	const stamped = models.map((model) => ({ ...model, api: "claude-bridge", baseUrl: "claude-bridge", provider: PROVIDER_ID }));
+	const stamp = (entries: typeof models) =>
+		entries.map((model) => ({ ...model, api: "claude-bridge", baseUrl: "claude-bridge", provider: PROVIDER_ID }));
 	// The Claude Code subprocess router IS the implementation for both stream
 	// entry points — there is no raw-API shape to dispatch to.
 	const streams = {
 		stream: streamSimple,
 		streamSimple,
 	};
-	return (piAi as { createProvider: (input: unknown) => unknown }).createProvider({
+	const probeFailed = Symbol("Claude model probe failed");
+	const provider = (piAi as { createProvider: (input: unknown) => Provider }).createProvider({
 		id: PROVIDER_ID,
 		name: "Pi Claude",
 		baseUrl: "claude-bridge",
@@ -100,7 +110,31 @@ export function buildNativeProvider(
 					: undefined),
 			},
 		},
-		models: stamped,
+		models: stamp(models),
+		fetchModels: readCatalog && (async (context: RefreshModelsContext) => {
+			const { live, supported } = await readCatalog(context.signal).catch((error) => {
+				debug("model-refresh: Claude model probe failed", error);
+				throw probeFailed;
+			});
+			return stamp(mergeBridgeModels(models, live, supported));
+		}),
 		api: streams,
 	});
+	const refreshModels = provider.refreshModels;
+	if (refreshModels) {
+		// Pi's store is keyed by provider ID. The registering session owns this
+		// catalog, so use Pi's generation check without reading or writing an overlay.
+		provider.refreshModels = async (context) => {
+			try {
+				await refreshModels({
+					...context,
+					stored: undefined,
+					publish: ({ update }) => context.publish({ update }),
+				});
+			} catch (error) {
+				if (error !== probeFailed) throw error;
+			}
+		};
+	}
+	return provider;
 }

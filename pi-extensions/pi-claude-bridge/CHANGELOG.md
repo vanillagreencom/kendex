@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.0
+
+- Pi Claude adds models reported by your signed-in Claude Code when Pi refreshes its model menu. New models can appear without a Pi or bridge update.
+
 ### 5.1.1
 
 - If the host switches profiles while a turn waits for Google Calendar, the connector cache stays in the original Pi directory and the Claude child can resume a conversation rebuilt in its original profile.

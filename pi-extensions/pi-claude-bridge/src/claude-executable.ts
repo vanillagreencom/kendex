@@ -1,14 +1,14 @@
 import { type SpawnOptions, type SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { spawn as spawnProcess } from "child_process";
 import { accessSync, closeSync, constants as fsConstants, openSync, readSync, realpathSync, statSync } from "fs";
-import { delimiter, join } from "path";
+import { delimiter, resolve } from "path";
 import { isolatedFromEnv } from "./config.js";
 import { DEBUG, debug } from "./debug.js";
 
 function executableFromPath(name: string): string | undefined {
 	const paths = (process.env.PATH ?? "").split(delimiter).filter(Boolean);
 	for (const dir of paths) {
-		const candidate = join(dir, name);
+		const candidate = resolve(dir, name);
 		try {
 			accessSync(candidate, fsConstants.X_OK);
 			return candidate;
@@ -21,7 +21,7 @@ function executableFromPath(name: string): string | undefined {
 
 export function resolveClaudeExecutable(configured?: string): string | undefined {
 	const trimmed = configured?.trim();
-	if (trimmed) return trimmed;
+	if (trimmed) return resolve(trimmed);
 	// Isolated mode: never run whatever `claude` happens to be on $PATH — the
 	// host app either pins an executable in config or gets the SDK's bundled
 	// default, which ships inside the host bundle.

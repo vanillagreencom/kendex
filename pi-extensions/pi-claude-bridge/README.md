@@ -33,7 +33,7 @@ Fable 5.1 requires [Claude Code 2.1.255 or later](https://code.claude.com/docs/e
 
 ## How it works
 
-- You pick a `pi-claude` model from Pi's Anthropic model list. Claude Code chooses its safety fallback. If the bridge receives an unknown model request, it keeps the ID and shows one notice per session. A saved model absent from Pi's list uses Pi's initial model with Pi's fallback message.
+- The `pi-claude` model menu combines Pi's Anthropic catalog and the models offered by your Claude Code connection, including a companion account pool when configured. When Pi refreshes the catalog, new Claude Code models can appear without an update. Claude Code chooses its safety fallback. If the bridge receives an unknown model request, it keeps the ID and shows one notice per session. A saved model absent from Pi's list uses Pi's initial model with Pi's fallback message.
 - The bridge starts Claude Code, or resumes it, through the Claude Agent SDK, Anthropic's library for driving Claude Code from another program.
 - It sends your prompt to Claude Code and offers it Pi's tools.
 - When Claude Code calls a tool, Pi runs the tool and sends the result back to Claude Code.

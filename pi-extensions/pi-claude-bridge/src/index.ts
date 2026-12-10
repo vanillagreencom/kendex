@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
+import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type Provider, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import * as piAi from "@earendil-works/pi-ai";
-import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type McpSdkServerConfigWithInstance, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Base64ImageSource, ContentBlockParam, MessageParam } from "@anthropic-ai/sdk/resources";
 import { PROVIDER_ID, messageContentToText } from "./convert.js";
-import { MODELS, modelDisplayName } from "./models.js";
+import { MODELS, currentBridgeModels, modelDisplayName, withBridgeModels } from "./models.js";
 import { MCP_SERVER_NAME, MCP_TOOL_PREFIX } from "./skills.js";
 import { extractAllToolResults as _extractAllToolResults, type McpResult } from "./extract-tool-results.js";
 import { QueryContext, ctx, deleteQueryLane, drainPendingToolCalls, drainStrandedToolCalls, stackDepth, pushContext, failedTurnOutput, summarizeDroppedUserMessages, takeQueuedOrParkedResult, takeUnknownModelNotice, toolCallDrainCause, type DeferredUserMessage, type QueryRestartRequest } from "./query-state.js";
@@ -40,7 +40,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, extensionApi, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, safeNotify, safeToolCallSummary, setExtensionApi, setPiUI, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -63,7 +63,7 @@ import {
 	type ClaudeAccountRoute,
 	type ClaudeAccountRouterV1,
 } from "./account-router.js";
-import { BRIDGE_ACCOUNT_HOST } from "./account-host.js";
+import { BRIDGE_ACCOUNT_HOST, probeClaudeModels } from "./account-host.js";
 import { BRIDGE_BILLING_IDENTITY, CLAUDE_BILLING_IDENTITY_SYMBOL, beginBillingIdentityAttempt, deleteBillingIdentityLane } from "./billing-identity.js";
 import { registerBridgeCommands } from "./bridge-commands.js";
 import { consumeQuery, emitRateLimitEvent, type ClaudeAttemptFailure, type ConsumeQueryResult } from "./consume-query.js";
@@ -142,9 +142,8 @@ const getCurrentSystemPrompt = (messages: Context["messages"]): string => _piAi.
 // as the "already registered" flag (guard === our streamSimple) and the routing
 // target for reentrant subagent calls; it closes (1).
 //
-// Both are released on session_shutdown (incl. /reload) by releaseProviderTokens
-// so the next module load starts clean. See applyProviderRegistration for the
-// native (pi >=0.81) upsert flow.
+// The last live registration releases both tokens on session_shutdown.
+// See applyProviderRegistration for the native (pi >=0.81) upsert flow.
 const PRIMARY_INSTANCE_KEY = Symbol.for("claude-bridge:primaryInstance");
 const ACTIVE_STREAM_SIMPLE_KEY = Symbol.for("claude-bridge:activeStreamSimple");
 // Deliberately NOT Symbol.for: rotation state rides options between the retry
@@ -480,8 +479,8 @@ function claimPrimaryInstance(): boolean {
 	return g[PRIMARY_INSTANCE_KEY] === streamClaudeAgentSdk;
 }
 
-// Release both process-global tokens this instance owns. Called on
-// session_shutdown (incl. /reload) so the freshly loaded instance starts clean.
+// Release both process-global tokens this instance owns when its last live
+// registration shuts down (including /reload).
 // NOTE: this does NOT unregister the provider — pi's provider registry is
 // process-lifetime state that survives module reload; the next loaded instance
 // simply upserts its own provider object over ours (registerNativeProvider is
@@ -525,12 +524,26 @@ function releaseProviderTokens(event: string): void {
 // its own streamSimple — the exact split-brain the tokens exist to prevent.
 // On a pre-0.81 host the extension declines loudly (once) instead of
 // registering wrongly through the legacy overload.
-let nativeProviderInstance: unknown;
+interface ProviderRegistration {
+	provider?: Provider;
+	session?: {
+		id: string;
+		cwd: string;
+		modelId: string;
+		projectTrusted: boolean;
+		modelRegistry?: WeakRef<ExtensionContext["modelRegistry"]>;
+		lifetime: AbortController;
+	};
+}
+
+let liveRegistrations = 0;
+// An embedding host can dispose its runner without emitting session_shutdown.
+const registrationOwners = new FinalizationRegistry(() => {
+	if (--liveRegistrations === 0) releaseProviderTokens("session collected");
+});
 let notifiedNativeUnsupported = false;
 
-function applyProviderRegistration(trigger: string): void {
-	const pi = extensionApi;
-	if (!pi) { debug(`${trigger}: applyProviderRegistration skipped — no extensionApi`); return; }
+function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegistration, trigger: string): void {
 	const g = globalThis as Record<symbol, any>;
 	const isPrimary = claimPrimaryInstance();
 	if (!isPrimary) {
@@ -555,16 +568,38 @@ function applyProviderRegistration(trigger: string): void {
 	// subagent can never observe a registered provider without an owner.
 	g[ACTIVE_STREAM_SIMPLE_KEY] = streamClaudeAgentSdk;
 	try {
-		nativeProviderInstance ??= buildNativeProvider(
+		const owner = new WeakRef(pi);
+		const refreshAvailability = () => {
+			const api = owner.deref();
+			if (api) applyProviderRegistration(api, registration, "pre-spawn");
+		};
+		registration.provider ??= buildNativeProvider(
 			_piAi,
 			MODELS,
-			streamClaudeAgentSdk as (...args: unknown[]) => unknown,
+			((model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
+				withBridgeModels(registration.provider?.getModels() ?? MODELS,
+					() => streamClaudeAgentSdk(model, context, options, refreshAvailability))) as (...args: unknown[]) => unknown,
 			process.env,
 			// Availability includes a companion account pool: the router owns
 			// credentials the direct existence probes cannot see.
 			() => hasClaudeCredentials() || Boolean(resolveClaudeAccountRouter()),
+			async (callerSignal) => {
+				const session = registration.session;
+				if (!session) throw new Error("Claude model refresh needs an active Pi session");
+				const signal = AbortSignal.any([callerSignal, session.lifetime.signal]);
+				signal.throwIfAborted();
+				const { cwd, modelId, projectTrusted } = session;
+				const registry = session.modelRegistry?.deref();
+				const live = registry?.getProvider("anthropic")?.getModels() ?? [];
+				const router = resolveClaudeAccountRouter();
+				// Rank the pool without pinning a turn when the session has no route yet.
+				const profile = router && (router.current(modelId, session.id) ?? router.acquire({ modelId }));
+				const supported = await probeClaudeModels({ cwd, projectTrusted, profile, signal });
+				signal.throwIfAborted();
+				return { live, supported };
+			},
 		);
-		(pi.registerProvider as (provider: unknown) => void)(nativeProviderInstance);
+		pi.registerProvider(registration.provider);
 	} catch (err) {
 		// Self-heal: release ONLY the stream guard we just claimed so a later
 		// re-check retries cleanly. Keep PRIMARY_INSTANCE_KEY: releasing it would
@@ -656,7 +691,9 @@ export function onPiHistoryReplaced(event: string): void {
 /** Provider entry point. Pi calls this for each prompt and each tool result.
  *  Two cases: tool result delivery (active query) or fresh query. Exported for
  *  the rotation-stream unit tests, which drive it with a fake SDK factory. */
-export function streamClaudeAgentSdk(model: Model<any>, context: Context, options?: SimpleStreamOptions): AssistantMessageEventStream {
+export function streamClaudeAgentSdk(
+	model: Model<any>, context: Context, options?: SimpleStreamOptions, refreshAvailability?: () => void,
+): AssistantMessageEventStream {
 	// /bug can carry the live Pi id, so a one-shot cannot own that lane.
 	const piOneShot = options?.cacheRetention === "none";
 	const laneId = piOneShot ? `one-shot:${randomUUID()}` : options?.sessionId;
@@ -668,7 +705,7 @@ export function streamClaudeAgentSdk(model: Model<any>, context: Context, option
 	};
 	return runInRequestLane(laneId, () => {
 		try {
-			return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane);
+			return streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseEphemeralLane, refreshAvailability);
 		} catch (error) {
 			releaseEphemeralLane();
 			throw error;
@@ -678,7 +715,7 @@ export function streamClaudeAgentSdk(model: Model<any>, context: Context, option
 
 function streamClaudeAgentSdkInLane(
 	model: Model<any>, context: Context, options: SimpleStreamOptions | undefined,
-	piOneShot: boolean, releaseEphemeralLane: () => void,
+	piOneShot: boolean, releaseEphemeralLane: () => void, refreshAvailability?: () => void,
 ): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
 	// Abort listeners run in the aborter's async context, not the request's.
@@ -719,7 +756,7 @@ function streamClaudeAgentSdkInLane(
 			debug("provider: call arrived while an aborted query tears down; waiting for teardown");
 			void abortedTeardown
 				.then(async () => {
-					for await (const event of streamClaudeAgentSdk(model, context, options)) stream.push(event);
+					for await (const event of streamClaudeAgentSdk(model, context, options, refreshAvailability)) stream.push(event);
 					stream.end();
 				})
 				.catch((error) => {
@@ -942,7 +979,7 @@ function streamClaudeAgentSdkInLane(
 	// message instead of letting the SDK spawn die with a generic error. The
 	// check is cheap (existsSync + env reads only, no credential contents).
 	if (!hasClaudeCredentials() && !resolveClaudeAccountRouter()) {
-		try { applyProviderRegistration("pre-spawn"); } catch { /* best effort */ }
+		try { refreshAvailability?.(); } catch { /* best effort */ }
 		const message = "Claude account not connected — connect an account (or run `claude login`) and retry.";
 		debug(`provider: pre-spawn credential check failed; failing fast: ${message}`);
 		return failBeforeQuery(scopeForChild() === "required-google-calendar"
@@ -1014,7 +1051,7 @@ function streamClaudeAgentSdkInLane(
 			return failBeforeQuery(error);
 		}
 		return startClaudeQuery({
-			model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
+			model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, refreshAvailability, recordBillingIdentity,
 			account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors,
 			resolveReplayConnectors: (inventory, allowedAtStart) =>
 				resolveConnectors(inventory, allowedAtStart && connectorsEnabledFor(loadConfig(cwd))),
@@ -1041,7 +1078,7 @@ function streamClaudeAgentSdkInLane(
 }
 
 function startClaudeQuery({
-	model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, recordBillingIdentity,
+	model, context, options, stream, cwd, lastMsgRole, piOneShot, releaseEphemeralLane, refreshAvailability, recordBillingIdentity,
 	account, router, rotationState, bridgeConfig, accountScope, childEnv, claudeDir, connectorScope, prepareConnectors, resolveReplayConnectors,
 }: {
 	model: Model<any>;
@@ -1052,6 +1089,7 @@ function startClaudeQuery({
 	lastMsgRole: Context["messages"][number]["role"] | undefined;
 	piOneShot: boolean;
 	releaseEphemeralLane: () => void;
+	refreshAvailability?: () => void;
 	recordBillingIdentity: ReturnType<typeof beginBillingIdentityAttempt>;
 	account?: ClaudeAccountRoute;
 	router: ClaudeAccountRouterV1 | undefined;
@@ -1100,7 +1138,7 @@ function startClaudeQuery({
 	const queryModel = account?.modelId && account.modelId !== model.id
 		? { ...model, id: account.modelId, name: modelDisplayName(account.modelId) }
 		: model;
-	if (!MODELS.some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
+	if (!currentBridgeModels().some((entry) => entry.id === queryModel.id) && takeUnknownModelNotice()) {
 		debug(`model-resolution: unknown=${queryModel.id}`);
 		safeNotify(`Pi Claude uses ${queryModel.id} as requested. Claude Code chooses its fallback.`, "warning");
 	}
@@ -1707,7 +1745,7 @@ function startClaudeQuery({
 				const pending = [...unansweredRequest, ...abortCtx.deferredUserMessages.flatMap((steer) => steer.messages)];
 				const replacement = historyRestartCall(restart, pending);
 				debug(`provider: restarting query on replaced history, ${restart.context.messages.length} pi message(s), ${replacement.context.messages.length - restart.context.messages.length} added`);
-				for await (const event of streamClaudeAgentSdk(restart.model, replacement.context, replacement.options)) reentryStream.push(event);
+				for await (const event of streamClaudeAgentSdk(restart.model, replacement.context, replacement.options, refreshAvailability)) reentryStream.push(event);
 				reentryStream.end();
 				return;
 			}
@@ -1734,7 +1772,7 @@ function startClaudeQuery({
 			const retryStream = streamClaudeAgentSdk(model, context, {
 				...(options ?? {}),
 				[ROTATION_STATE_KEY]: rotationState,
-			} as BridgeStreamOptions);
+			} as BridgeStreamOptions, refreshAvailability);
 			// End exactly once per outcome. Ending in a `finally` ran on
 			// the throw path too, BEFORE the .catch below could push its error
 			// event — and EventStream.push is a silent no-op after end, so a failed
@@ -1784,6 +1822,14 @@ export default function (pi: ExtensionAPI) {
 		debug("provider: disabled by configuration");
 		return;
 	}
+	const registration: ProviderRegistration = {};
+	const closeCatalogSession = () => {
+		const session = registration.session;
+		if (!session) return;
+		registration.session = undefined;
+		if (registrationOwners.unregister(session.lifetime)) liveRegistrations -= 1;
+		session.lifetime.abort();
+	};
 	// Publish the reciprocal account-host service (a local /usage probe) for the
 	// companion account manager. Primary instance only — a subagent reload must
 	// not swap the owner from under an in-flight probe.
@@ -1808,9 +1854,22 @@ export default function (pi: ExtensionAPI) {
 
 	installSettingsCacheRefresh(pi);
 	pi.on("session_start", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
-		recordStartedLane(ctx.sessionManager, ctx.sessionManager.getSessionId());
+		const sessionId = ctx.sessionManager.getSessionId();
+		recordStartedLane(ctx.sessionManager, sessionId);
 		recordProjectTrust(ctx);
 		setPiUI(ctx.ui);
+		closeCatalogSession();
+		const lifetime = new AbortController();
+		registration.session = {
+			id: sessionId,
+			cwd: ctx.cwd,
+			modelId: ctx.model?.provider === PROVIDER_ID ? ctx.model.id : "default",
+			projectTrusted: ctx.isProjectTrusted?.() === true,
+			modelRegistry: ctx.modelRegistry && new WeakRef(ctx.modelRegistry),
+			lifetime,
+		};
+		registrationOwners.register(ctx.sessionManager, undefined, lifetime);
+		liveRegistrations += 1;
 		if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
 			clearSession(`session_start:${event.reason}`);
 		}
@@ -1821,19 +1880,23 @@ export default function (pi: ExtensionAPI) {
 		if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx);
 		// Live availability flip: re-evaluate credential presence every
 		// session_start so login/logout since load is reflected without /reload.
-		applyProviderRegistration(`session_start:${event.reason}`);
+		applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
 	}));
 	pi.on("session_shutdown", (_event, ctx) => {
 		const sessionId = takeStartedLane(ctx.sessionManager) ?? ctx.sessionManager.getSessionId();
 		runInRequestLane(sessionId, () => {
 			cancelScheduledSessionPersistence(ctx.sessionManager);
 			clearSession("session_shutdown");
-			releaseProviderTokens("session_shutdown");
+			if (registration.session?.id === sessionId) closeCatalogSession();
+			if (liveRegistrations === 0) releaseProviderTokens("session_shutdown");
 		});
 		deleteSharedSessionLane(sessionId);
 		deleteQueryLane(sessionId);
 		deleteBillingIdentityLane(sessionId);
 		setSessionConnectorScope(sessionId, "account-default");
+	});
+	pi.on("model_select", ({ model }) => {
+		if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
 	});
 	pi.on("message_end", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
 		const message = (event as { message?: AssistantMessage }).message;
@@ -1857,5 +1920,5 @@ export default function (pi: ExtensionAPI) {
 	// load wins) and enforces the multi-instance guard: a non-primary subagent
 	// reload always no-ops, so it never overwrites the parent's streamSimple nor
 	// steals ownership. See PRIMARY_INSTANCE_KEY / ACTIVE_STREAM_SIMPLE_KEY.
-	applyProviderRegistration("load");
+	applyProviderRegistration(pi, registration, "load");
 }
