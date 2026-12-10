@@ -440,12 +440,15 @@ class SuccessionContract(SessionContract):
         self.assertEqual([row["account"] for row in self.started()], [str(self.account)] * 2)
         self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
-    def hand_started_harness(self, name, session_id):
+    def hand_started_harness(self, name, session_id, *, cwd=None):
         """The fixture harness a person started by hand on the home's
         account: the terminal, its caller's environment, and its launch row."""
         launched = len(self.started())
-        hand = self.hand_started(name, ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
-                                        "claude", "--session-id", session_id])
+        argv = ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
+                "claude", "--session-id", session_id]
+        if cwd is not None:
+            argv = ["/bin/sh", "-c", 'cd "$1" && shift && exec "$@"', "fixture-cwd", str(cwd), *argv]
+        hand = self.hand_started(name, argv)
         deadline = time.monotonic() + 30
         while len(self.started()) == launched and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -504,6 +507,9 @@ class SuccessionContract(SessionContract):
                     self.call("stop")
                     self.settled()
 
+    def refusal_candidate(self, case):
+        return self.hand_started_harness("owner-" + case, "adopted-" + case)
+
     def test_an_adoption_refuses_before_it_changes_either_session(self):
         # The failure it stops: an adoption that binds, stops or replaces a
         # session the person did not name. Each refusal leaves the home's
@@ -515,7 +521,7 @@ class SuccessionContract(SessionContract):
             with self.subTest(case=case):
                 if case == "occupied":
                     self.running()
-                hand, adopted = self.hand_started_harness("owner-" + case, "adopted-" + case)
+                hand, adopted = self.refusal_candidate(case)
                 if case == "finished":
                     self.finish(hand, adopted["pid"])
                 records = [path.read_text() if path.exists() else None for path in (self.fleet, self.record)]
@@ -607,35 +613,38 @@ with patch.object(session['Session'], 'run', without_cwd):
                                   env=dict(hand.env, JARVIS_BASH=hand.env["JARVIS_TEST_BASH"]),
                                   capture_output=True, text=True, timeout=300)
 
-    def test_live_adoption_refuses_when_the_foreground_cwd_is_unreadable(self):
+    def hand_started_without_cwd(self, name, session_id):
         # A removed cwd also makes the Linux /proc lookup unusable. The
         # native fixture keeps running with that cwd after writing its row.
         cwd = self.root / "unlinked-cwd"
         cwd.mkdir()
-        for name in (".fixture.json", ".fixture-harness.py"):
-            (cwd / name).symlink_to(self.home / name)
-        terminal = self.core.engine("run", "--json", "--bg", "--keep", "--cwd", str(cwd), "--", "env",
-                                    "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
-                                    "claude", "--session-id", "missing-cwd")["address"]
-        deadline = time.monotonic() + 30
-        while not self.started():
-            self.assertLess(time.monotonic(), deadline, self.diagnostics())
-            time.sleep(0.1)
+        for fixture_name in (".fixture.json", ".fixture-harness.py"):
+            (cwd / fixture_name).symlink_to(self.home / fixture_name)
+        hand, adopted = self.hand_started_harness(name, session_id, cwd=cwd)
         for path in cwd.iterdir():
             path.unlink()
         cwd.rmdir()
+        return hand, adopted
+
+    def refusal_candidate(self, case):
+        if case == "not-pid":
+            return self.hand_started_without_cwd("owner-not-pid", "adopted-not-pid")
+        return super().refusal_candidate(case)
+
+    def test_live_adoption_refuses_when_the_foreground_cwd_is_unreadable(self):
+        hand, _ = self.hand_started_without_cwd("missing-cwd", "missing-cwd")
         self.fleet.parent.mkdir(parents=True, exist_ok=True)
         empty = b'{"intents":[]}'
         self.fleet.write_bytes(empty)
-        with self.without_foreground_cwd(terminal) as relay:
+        with self.without_foreground_cwd(hand.terminal) as relay:
             argv = [str(session_test.SKILLS / "agent-runtime/scripts/agent-runtime"), "controller", "adopt",
-                    "--record", str(self.fleet), "--terminal", terminal, "--harness", "claude"]
+                    "--record", str(self.fleet), "--terminal", hand.terminal, "--harness", "claude"]
             result = subprocess.run(argv, cwd=self.home, env=dict(self.env, HC_SOCKET=relay),
                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)["refusal"]["key"], "hc-cwd-unreadable")
         self.assertEqual(self.fleet.read_bytes(), empty)
-        self.assertIsNone(self.core.detail(terminal).get("labels", {}).get("kendex.launch"))
+        self.assertIsNone(self.core.detail(hand.terminal).get("labels", {}).get("kendex.launch"))
 
     def on_host(self, settings):
         self.HOST_SETTINGS = settings
