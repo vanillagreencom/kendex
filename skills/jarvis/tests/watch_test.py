@@ -3411,6 +3411,11 @@ with open(sys.argv[1], "ab") as out:
 
     def idle_controller(self, *, drop=False):
         stub = REPO / "skills/orch/tests/rust/fixtures/stub-turns/copilot"
+        # Darwin's ps comm reports argv[0], which a shebang sets to /bin/bash.
+        # Run the fixture under a Copilot-named executable so the live pane
+        # check doesn't see an interactive shell instead of the harness.
+        copilot = self.home / "copilot"
+        shutil.copy("/bin/bash", copilot)
         runtime = REPO / "skills/orch/scripts/orch-runtime"
         socket = self.root / (self.home.name + ".sock")
         account = self.root / (self.home.name + "-account")
@@ -3419,11 +3424,11 @@ with open(sys.argv[1], "ab") as out:
         self.env.update({f"XDG_{kind.upper()}_HOME": str(self.root / kind)
                          for kind in ("config", "data", "state", "cache")})
         self.env.update(ORCH_AGENT_RUNTIME=str(REPO / "skills/agent-runtime/scripts/agent-runtime"),
-                        AGENT_RUNTIME_HARNESS_BINARIES="copilot=" + str(stub),
+                        AGENT_RUNTIME_HARNESS_BINARIES="copilot=" + str(copilot),
                         COPILOT_HOME=str(account), STUB_TURNS_DROP="1" if drop else "")
         opened = self.command([*tmux, "-f", "/dev/null", "new-session", "-dP",
                                "-F", "#{pid} #{start_time} #{pane_id} #{pane_pid}",
-                               "-c", self.home, "-x", "160", stub, "--session-id", session])
+                               "-c", self.home, "-x", "160", "./copilot", stub, "--session-id", session])
         self.assertEqual(opened.returncode, 0, opened.stderr)
         self.addCleanup(self.command, [*tmux, "kill-server"], self.home)
         server, started, pane, pid = opened.stdout.split()
