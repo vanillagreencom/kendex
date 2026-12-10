@@ -199,7 +199,7 @@ pub fn pane_at(
 }
 
 /// The production [`WindowsRead`]. A recorded endpoint is looked for at its
-/// own socket alone, by [`agent_runtime::effects::server_at`]; no socket
+/// own socket alone, by [`agent_runtime::effects::endpoint_server`]; no socket
 /// named, or none answering, lists nothing.
 pub fn windows_of(
     server: SweptServer<'_>,
@@ -207,15 +207,13 @@ pub fn windows_of(
 ) -> Reading<(TmuxEndpoint, Vec<WindowRow>)> {
     use agent_runtime::effects::Observed;
     match server {
-        SweptServer::Recorded(endpoint) => match agent_runtime::effects::server_at(
-            std::slice::from_ref(&endpoint.socket),
-            endpoint.pid,
-            Some(endpoint.start),
-        ) {
-            Observed::Present(live) => windows_on(live, session),
-            Observed::Gone { cause: _ } => Reading::Gone,
-            Observed::Unobservable { cause } => Reading::Unreadable { cause },
-        },
+        SweptServer::Recorded(endpoint) => {
+            match agent_runtime::effects::endpoint_server(endpoint) {
+                Observed::Present(live) => windows_on(live, session),
+                Observed::Gone { cause: _ } => Reading::Gone,
+                Observed::Unobservable { cause } => Reading::Unreadable { cause },
+            }
+        }
         SweptServer::At(Some(socket)) => windows_at(socket, session),
         SweptServer::At(None) => Reading::Gone,
     }
@@ -5045,11 +5043,13 @@ mod tests {
             socket: dir.path().join("a"),
             pid: 101,
             start: 10,
+            process_start: None,
         };
         let b = TmuxEndpoint {
             socket: dir.path().join("b"),
             pid: 202,
             start: 20,
+            process_start: None,
         };
         let runner = Some((&b, "%4"));
         let intent = "launch-session:ken-2:1-1";

@@ -216,7 +216,12 @@ impl Overseer {
         else {
             return Ok(None);
         };
-        let endpoint = crate::intent::TmuxEndpoint { socket, pid, start };
+        let endpoint = crate::intent::TmuxEndpoint {
+            socket,
+            pid,
+            start,
+            process_start: None,
+        };
         if !endpoint.valid() {
             return Err(crate::Error::refused(
                 "controller-tmux-endpoint-invalid",

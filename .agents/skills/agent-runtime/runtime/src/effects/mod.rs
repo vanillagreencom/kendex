@@ -90,7 +90,9 @@ pub use host::{
 pub use host::{
     CallerHost, caller_host, herdr_caller, herdr_tool_caller, process_var, register_controller,
 };
-pub use host::{FleetSockets, Observed, fleet_sockets, overseer_socket, proof_of, server_at};
+pub use host::{
+    FleetSockets, Observed, endpoint_server, fleet_sockets, overseer_socket, proof_of, server_at,
+};
 pub(crate) use host::{
     PaneRetirement, TmuxRetirement, dedicated_tmux_predecessor, herdr_transfer_retirement,
     mixed_predecessor_matches,

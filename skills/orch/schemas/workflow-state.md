@@ -269,7 +269,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 |---|---|---|---|
 | `lanes` | object[] | `launch-lane`, `close-lane`, `park-lane`, `reserve-lane`, `release-lane`, `admit`, `state merge`, `record-surface-lane`, the watch | One record per lane ([§ Lane records](#lane-records)). |
 | `tmux` | object | `launch-lane` | `{session}`: the tmux session the fleet's lane windows open in. |
-| `lane_tmux_servers` | object[] | agent-runtime's transfer request and transfer outcome | Retained tmux endpoints `{socket, pid, start}`, newest departure first. |
+| `lane_tmux_servers` | object[] | agent-runtime's transfer request and transfer outcome | Retained tmux endpoints `{socket, pid, start, process_start?}`, newest departure first. |
 | `controller` | object | agent-runtime's controller transitions, `orch-runtime register --fleet` | The overseer session ([§ Controller](#controller)). |
 | `intents` | object[] | agent-runtime's journal | Operation rows with phase, obligations and outcome. The watch prunes settled rows under [§ Prune](#prune). |
 | `handoff` | object | `record-overseer-ledger` entry `handoff` | The overseer's own hand-off: `{handoff_file, pane_key, session_id, context, written_at}`. |
@@ -285,7 +285,7 @@ The fleet record `workflow-state-oversee.json` holds the init object and the mem
 The members' rules, in the table's order:
 
 - `tmux`: the first launch writes it. Later launches read it where `AGENT_RUNTIME_TMUX_SESSION` names none ([lane-directive.md § Tmux session](../references/lane-directive.md#tmux-session)).
-- `lane_tmux_servers` preserves local lanes when the controller leaves a tmux server. Each endpoint holds the socket path, server PID and tmux `start_time`. An absent member reads as an empty list. The transfer outcome publishes departures with the new controller binding. A transfer request and a transfer outcome remove a server once its exact identity reads gone and no open obligation refers to it, so a replacement server on the same socket is admitted. A lane row keeps its own exact reach and holds no server on the list.
+- `lane_tmux_servers` preserves local lanes when the controller leaves a tmux server. Each endpoint holds the socket path, server PID and tmux `start_time`. An endpoint recorded while its server answered also holds the server process's start as the process identity reader records it, `process_start`: where no server answers the socket, a PID another process holds under another start reads the server gone. Where no server answers, an endpoint without it reads unobservable while any process holds its PID. An absent member reads as an empty list. The transfer outcome publishes departures with the new controller binding. A transfer request and a transfer outcome remove a server once its exact identity reads gone and no open obligation refers to it, so a replacement server on the same socket is admitted. A lane row keeps its own exact reach and holds no server on the list.
 - `intents`: `orch-runtime state inspect --fleet` lists the open ones under `open_intents`.
 - `handoff`: `written_at` is stamped under the fleet log's time rule.
 - `last_backlog_audit`: the [heartbeat audit](../references/heartbeat-audit.md) reads it.

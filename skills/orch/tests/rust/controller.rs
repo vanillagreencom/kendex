@@ -11417,9 +11417,16 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
             "socket": server.socket, "pid": server.pid, "start": server.start,
         })
     };
+    // A departure records the server process's start beside its endpoint;
+    // a lane's own reach does not.
+    let retained = |server: &Server| {
+        let mut retained = endpoint(server);
+        retained["process_start"] = json!(server.process_start);
+        retained
+    };
     let untouched = decoy.panes();
     transfer("hc", &a);
-    assert_eq!(runner.fleet()["lane_tmux_servers"], json!([endpoint(&a)]));
+    assert_eq!(runner.fleet()["lane_tmux_servers"], json!([retained(&a)]));
     assert_eq!(launch("KEN-2", &decoy)["tmux_reach"], endpoint(&a));
 
     transfer("tmux", &b);
@@ -11427,7 +11434,7 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
         runner.fleet()["controller"]["server_socket"],
         json!(b.socket)
     );
-    assert_eq!(runner.fleet()["lane_tmux_servers"], json!([endpoint(&a)]));
+    assert_eq!(runner.fleet()["lane_tmux_servers"], json!([retained(&a)]));
     let lane_b = launch("KEN-3", &decoy);
     assert_eq!(lane_b["tmux_reach"], endpoint(&b));
     assert_eq!(lane_a["launch"]["pane"], lane_b["launch"]["pane"]);
@@ -11447,7 +11454,7 @@ fn lanes_keep_exact_reach_across_two_tmux_departures() {
     transfer("hc", &b);
     assert_eq!(
         runner.fleet()["lane_tmux_servers"],
-        json!([endpoint(&b), endpoint(&a)])
+        json!([retained(&b), retained(&a)])
     );
     for (item, server, other) in [("KEN-1", &a, &b), ("KEN-3", &b, &a)] {
         let other_before = drawn(other, "retained dialog accepted");
@@ -11549,6 +11556,7 @@ fn a_real_stray_pass_keeps_equal_pane_ids_on_separate_servers() {
         runner.fleet()["lane_tmux_servers"],
         json!([{
             "socket": a.socket, "pid": a.pid, "start": a.start,
+            "process_start": a.process_start,
         }])
     );
     let path = agent_runtime::record::fleet_path(&home);
@@ -12210,6 +12218,7 @@ fn close_and_relaunch_saved_lane(runner: &Runner, server: &Server, decoy: &Serve
         runner.fleet()["lane_tmux_servers"],
         json!([{
             "socket": server.socket, "pid": server.pid, "start": server.start,
+            "process_start": server.process_start,
         }])
     );
     assert!(live(pid));

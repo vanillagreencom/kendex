@@ -1379,14 +1379,38 @@ fn record_lane_departure(path: &Path, doc: &mut Document, intent: &Intent) -> Re
         MixedReach::HerdrToHerdr { .. } => (None, None),
     };
     let open = journal::intents_matching(path, doc, |row| row.open() && row.id != intent.id)?;
-    let mut kept: Vec<TmuxEndpoint> = departing.into_iter().cloned().collect();
-    for endpoint in retained_lane_servers(endpoints, &open, continuing) {
-        if !kept.contains(&endpoint) {
-            kept.push(endpoint);
+    // A recorded departure goes first and supplies its process start when
+    // known. A dead recovery may lack that start, so keep the older evidence.
+    let recorded_departure = departing.filter(|endpoint| endpoints.contains(endpoint));
+    let mut candidates: Vec<TmuxEndpoint> = Vec::new();
+    for endpoint in recorded_departure.into_iter().cloned().chain(endpoints) {
+        if let Some(candidate) = candidates
+            .iter_mut()
+            .find(|candidate| **candidate == endpoint)
+        {
+            if candidate.process_start.is_none() {
+                candidate.process_start = endpoint.process_start;
+            }
+        } else {
+            candidates.push(endpoint);
         }
     }
-    if kept.as_slice() != admitted {
-        record::set(doc, crate::effects::LANE_TMUX_SERVERS, value(path, &kept)?);
+    let mut kept = retained_lane_servers(candidates, &open, continuing);
+    // An open intent can pin a recorded endpoint. A new departure that
+    // already ended has no server to retain.
+    if let Some(departure) = departing.filter(|_| recorded_departure.is_none())
+        && !matches!(
+            crate::effects::endpoint_server(departure),
+            crate::effects::Observed::Gone { .. }
+        )
+    {
+        kept.insert(0, departure.clone());
+    }
+    // Compared as written: a departure carrying the process start that an
+    // older record of the same server lacks is still written.
+    let kept = value(path, &kept)?;
+    if kept != value(path, admitted)? {
+        record::set(doc, crate::effects::LANE_TMUX_SERVERS, kept);
     }
     Ok(())
 }
@@ -1408,11 +1432,7 @@ fn retained_lane_servers(
             continuing == Some(endpoint)
                 || open.iter().any(|row| row.references_tmux(endpoint))
                 || !matches!(
-                    crate::effects::server_at(
-                        std::slice::from_ref(&endpoint.socket),
-                        endpoint.pid,
-                        Some(endpoint.start),
-                    ),
+                    crate::effects::endpoint_server(endpoint),
                     crate::effects::Observed::Gone { .. }
                 )
         })
@@ -1703,10 +1723,17 @@ mod tests {
     fn mixed_publication_compares_retained_reach_and_commits_the_new_binding_with_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        // The departing server stands, its process start recorded as the
+        // admission reads it.
+        let departing = crate::host::Private::start(dir.path());
+        let crate::reading::Reading::Live(server_process) =
+            crate::process::identity(departing.0.pid)
+        else {
+            panic!("the departing server's process reads live");
+        };
         let source = TmuxEndpoint {
-            socket: dir.path().join("a.sock"),
-            pid: 101,
-            start: 10,
+            process_start: Some(server_process.start),
+            ..TmuxEndpoint::from(&departing.0)
         };
         // A live process with no server answering on the socket reads
         // unobservable, which a publication keeps.
@@ -1714,6 +1741,7 @@ mod tests {
             socket: dir.path().join("b.sock"),
             pid: u64::from(std::process::id()),
             start: 20,
+            process_start: None,
         };
         let core = json!({"id": "fixture-core", "socket": dir.path().join("core.sock")});
         let worker = json!({"pid": 301, "start": "ticks:3"});
@@ -1783,6 +1811,102 @@ mod tests {
         assert_eq!(written["intents"][0]["obligations"]["standing"], json!([]));
         run(&path, &confirm).unwrap();
         assert_eq!(Value::Object(object(&path)), written);
+
+        // An older record of the departing server, written without its
+        // process start, gives way to the departure that carries it.
+        let legacy = TmuxEndpoint {
+            process_start: None,
+            ..source.clone()
+        };
+        let mut older = body.clone();
+        older["lane_tmux_servers"] = json!([legacy, retained]);
+        older["intents"][0]["obligations"]["standing"][0]["lane_tmux_servers"] =
+            json!([legacy, retained]);
+        fs::write(&path, older.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(
+            object(&path)["lane_tmux_servers"],
+            json!([source, retained])
+        );
+
+        // A dead recovery admits a departure whose server already ended,
+        // recorded without its process start: the outcome does not keep it.
+        let pid = departing.0.pid;
+        drop(departing);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(crate::process::identity(pid), crate::reading::Reading::Gone) {
+            assert!(std::time::Instant::now() < deadline, "the server ended");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut ended = body.clone();
+        ended["intents"][0]["obligations"]["standing"][0]["reach"]["predecessor"] = json!(legacy);
+        fs::write(&path, ended.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(object(&path)["lane_tmux_servers"], json!([retained]));
+
+        // A lane launch can still owe an opening on the ended server, even
+        // if that server was never retained.
+        let mut pinned = ended;
+        pinned["intents"].as_array_mut().unwrap().push(json!({
+            "id": "launch-session:ken-2:1-1", "op": "launch-session", "target": "ken-2",
+            "created_at": "2026-12-05T09:00:00Z", "outcome": "not-started",
+            "phase": {"phase": "opening", "server": source.pid, "server_start": source.start,
+                "socket": source.socket, "since_ms": 0},
+        }));
+        fs::write(&path, pinned.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(
+            object(&path)["lane_tmux_servers"],
+            json!([retained]),
+            "an open launch does not add an ended server"
+        );
+
+        // If the open launch pins an already retained endpoint, the endpoint
+        // keeps its known process start for later pruning.
+        pinned["lane_tmux_servers"] = json!([retained, source]);
+        pinned["intents"][0]["obligations"]["standing"][0]["lane_tmux_servers"] =
+            json!([retained, source]);
+        fs::write(&path, pinned.to_string()).unwrap();
+        run(&path, &confirm).unwrap();
+        assert_eq!(
+            object(&path)["lane_tmux_servers"],
+            json!([source, retained]),
+            "an open launch pins the departed server with its known process start"
+        );
+    }
+
+    /// Transfer pruning releases a retained server whose pid another live
+    /// process now holds under another start, and keeps one whose own
+    /// process still runs without answering its socket. An endpoint
+    /// that records no process start is read by its pid alone and kept
+    /// while any process holds it.
+    #[test]
+    fn transfer_pruning_releases_a_retained_server_whose_pid_another_process_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let me = std::process::id();
+        let crate::reading::Reading::Live(own) = crate::process::identity(me) else {
+            panic!("this test's own process reads live");
+        };
+        // No server answers here; this test's own process holds the pid.
+        let endpoint = |process_start: Option<&str>| TmuxEndpoint {
+            socket: dir.path().join("ended.sock"),
+            pid: u64::from(me),
+            start: 20,
+            process_start: process_start.map(str::to_owned),
+        };
+        // A start in the `lstart:` form, read on every host, that no
+        // process running now carries.
+        let reused = "lstart:Thu Jan  1 00:00:00 1970";
+        let rows = [
+            ("pid reused", Some(reused), false),
+            ("same server unanswering", Some(own.start.as_str()), true),
+            ("recorded without its start", None, true),
+        ];
+        for (name, process_start, kept) in rows {
+            let retained = endpoint(process_start);
+            let after = retained_lane_servers(vec![retained.clone()], &[], None);
+            assert_eq!(after == [retained], kept, "{name}");
+        }
     }
 
     /// A retained server that ended no longer holds its socket: a return

@@ -2774,6 +2774,45 @@ fn an_unread_stray_input_fails_the_pass_and_keeps_its_rows() {
     }
 }
 
+/// The stray sweep reads a retained server whose socket no server answers
+/// by its recorded process start: another live process holding its pid
+/// under another start is the server ended, which the pass lists nothing
+/// for and fails on nothing; the same process still running is unread, the
+/// pass's failure. A retained endpoint recording no process start is read
+/// by its pid alone, unread while any process holds it.
+#[test]
+fn the_stray_sweep_passes_over_a_retained_server_whose_pid_another_process_holds() {
+    let Reading::Live(own) = agent_runtime::process::identity(std::process::id()) else {
+        panic!("this test's own process reads live");
+    };
+    // A start in the `lstart:` form, read on every host, that no process
+    // running now carries.
+    let reused = "lstart:Thu Jan  1 00:00:00 1970";
+    let rows = [
+        ("pid reused", Some(reused), false),
+        ("same server unanswering", Some(own.start.as_str()), true),
+        ("recorded without its start", None, true),
+    ];
+    for (name, process_start, unread) in rows {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let mut doc = fleet.runner.fleet();
+        doc["lane_tmux_servers"] = json!([{
+            "socket": dir.path().join("ended.sock"), "pid": std::process::id(), "start": 20,
+            "process_start": process_start,
+        }]);
+        fleet.runner.write_fleet(&doc);
+        lane_driver!(server, fleet, readers, driver);
+        let produced = driver.pass(&fleet.read());
+        match (unread, produced.failed.as_deref()) {
+            (false, None) => {}
+            (true, Some(cause)) if cause.starts_with("stray-sweep-unread server=") => {}
+            (_, failed) => panic!("{name}: {failed:?}"),
+        }
+    }
+}
+
 /// The overseer duty's driver: the pass over the fleet with planted judge
 /// answers and a recording transfer.
 struct OverseerDriver<'a> {

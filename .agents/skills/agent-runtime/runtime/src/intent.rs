@@ -600,12 +600,29 @@ impl Phase {
 }
 
 /// A tmux socket and the exact server that gave it meaning.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TmuxEndpoint {
     pub socket: std::path::PathBuf,
     pub pid: u64,
     pub start: u64,
+    /// The server process's start as the one identity reader records it,
+    /// read while the server answered, so a pid another process now holds
+    /// reads the server ended. Where no server answers its socket, an
+    /// endpoint recorded without it is read by its pid alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_start: Option<String>,
 }
+
+/// Two records of one server are the same endpoint whether or not one
+/// carries the process start: the start is evidence for reading the server
+/// ended, never part of which server the endpoint names.
+impl PartialEq for TmuxEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.socket == other.socket && self.pid == other.pid && self.start == other.start
+    }
+}
+
+impl Eq for TmuxEndpoint {}
 
 impl TmuxEndpoint {
     pub fn names(&self, pid: u64, start: Option<u64>) -> bool {
@@ -636,6 +653,7 @@ impl From<&crate::host::Server> for TmuxEndpoint {
             socket: server.socket.clone(),
             pid: u64::from(server.pid),
             start: server.start,
+            process_start: None,
         }
     }
 }

@@ -3118,6 +3118,7 @@ mod tests {
                 socket,
                 pid: pid.parse().unwrap(),
                 start: start.parse().unwrap(),
+                process_start: None,
             })
         }
 
@@ -3152,8 +3153,9 @@ mod tests {
 
     /// A fresh local launch under a Herdr controller opens on the newest
     /// departed tmux server still standing. One that ended is passed over,
-    /// and with none standing the run's own reach serves; one that cannot be
-    /// read refuses.
+    /// also where another live process now holds its pid under another
+    /// start, and with none standing the run's own reach serves; one that
+    /// cannot be read, its own process still running, refuses.
     #[test]
     fn a_fresh_launch_under_herdr_passes_over_departed_servers_that_ended() {
         use agent_runtime::intent::TmuxEndpoint;
@@ -3215,13 +3217,31 @@ mod tests {
             socket: ended.socket.clone(),
             pid: u64::from(std::process::id()),
             start: ended.start,
+            process_start: None,
         };
-        let rows: [(Vec<TmuxEndpoint>, Opened); 4] = [
+        let agent_runtime::reading::Reading::Live(own) =
+            agent_runtime::process::identity(std::process::id())
+        else {
+            panic!("this test's own process reads live");
+        };
+        let unanswering = TmuxEndpoint {
+            process_start: Some(own.start),
+            ..unread.clone()
+        };
+        // A start in the `lstart:` form, read on every host, that no process
+        // running now carries: the pid holder is not the recorded server.
+        let reused = TmuxEndpoint {
+            process_start: Some("lstart:Thu Jan  1 00:00:00 1970".into()),
+            ..unread.clone()
+        };
+        let rows: [(Vec<TmuxEndpoint>, Opened); 6] = [
             (vec![ended.clone()], Ok(None)),
             (
                 vec![ended.clone(), live.0.clone()],
                 Ok(Some(live.0.clone())),
             ),
+            (vec![reused], Ok(None)),
+            (vec![unanswering], Err("server-unreachable")),
             (vec![live.0.clone(), ended], Ok(Some(live.0.clone()))),
             (vec![unread], Err("server-unreachable")),
         ];
