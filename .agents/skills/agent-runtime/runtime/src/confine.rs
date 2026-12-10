@@ -9,7 +9,6 @@
 //! harness starts is inside too. A refused write is the kernel's, and the
 //! grants file says why.
 
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1353,9 +1352,10 @@ pub struct SeatMount {
     pub writable: bool,
 }
 
-/// A host file replaced inside a private view of its parent directory.
+/// A host file replaced inside a namespace-private settings directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrivateFile {
+    pub directory: PathBuf,
     pub source: PathBuf,
     pub destination: PathBuf,
 }
@@ -1679,7 +1679,7 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             grants
                 .private_files
                 .iter()
-                .flat_map(|m| [&m.source, &m.destination]),
+                .flat_map(|m| [&m.directory, &m.source, &m.destination]),
         );
     let paths = grants
         .writable
@@ -1768,38 +1768,10 @@ fn linux_words_with_masks(
 ) -> Result<Vec<Word>> {
     let mut words: Vec<Word> = BASE.iter().map(|w| plain(w)).collect();
     if let Some(dir) = &grants.runtime_dir {
-        words.push(plain("--tmpfs"));
-        words.push(plain(&dir.display().to_string()));
+        words.extend([plain("--tmpfs"), plain(&dir.display().to_string())]);
     }
-    let views = private_file_views(&grants.private_files)?;
-    for view in &views {
-        view.mount(&mut words, "--ro-bind");
-    }
-    let mount = |words: &mut Vec<Word>, verb, source: &Path, destination: &Path| {
-        if grants
-            .private_files
-            .iter()
-            .any(|file| file.destination == destination)
-        {
-            return;
-        }
-        bind(words, verb, source, destination);
-        // An ancestor bind covers the private view. Restore it before later
-        // grants bind writable folders or read-only carve-outs inside it.
-        for view in views
-            .iter()
-            .filter(|view| view.directory.starts_with(destination))
-        {
-            let sibling_verb = if verb == "--bind" {
-                "--bind"
-            } else {
-                "--ro-bind"
-            };
-            view.mount(words, sibling_verb);
-        }
-    };
     for path in &grants.writable {
-        mount(&mut words, "--bind", path, path);
+        bind(&mut words, "--bind", path, path);
     }
     if let Some(shared) = &grants.shared_sqlite {
         for path in shared
@@ -1807,18 +1779,43 @@ fn linux_words_with_masks(
             .iter()
             .flat_map(|database| sqlite_files(database))
         {
-            mount(&mut words, "--bind", &path, &path);
+            bind(&mut words, "--bind", &path, &path);
         }
     }
     for path in &grants.read_only {
-        mount(&mut words, "--ro-bind", path, path);
+        bind(&mut words, "--ro-bind", path, path);
     }
     for seat in &grants.seat_mounts {
         let verb = if seat.writable { "--bind" } else { "--ro-bind" };
-        mount(&mut words, verb, &seat.source, &seat.destination);
+        bind(&mut words, verb, &seat.source, &seat.destination);
+    }
+    // Keep the sanitized file on an inode the host's writers never replace.
+    // Apply the private view after every checkout or Git ancestor grant.
+    for file in &grants.private_files {
+        if !file.destination.starts_with(&file.directory) || file.destination == file.directory {
+            return Err(Error::refused(
+                "private-file-outside-directory",
+                &[("path", &file.destination.display().to_string())],
+            ));
+        }
+        if let Some(dir) = &grants.runtime_dir
+            && (dir.starts_with(&file.directory) || file.directory.starts_with(dir))
+        {
+            return Err(Error::refused(
+                "private-settings-runtime-overlap",
+                &[
+                    ("path", &file.directory.display().to_string()),
+                    ("runtime", &dir.display().to_string()),
+                ],
+            ));
+        }
+        let directory = file.directory.display().to_string();
+        words.extend([plain("--tmpfs"), plain(&directory)]);
+        bind(&mut words, "--ro-bind", &file.source, &file.destination);
+        words.extend([plain("--remount-ro"), plain(&directory)]);
     }
     for path in &grants.sockets {
-        mount(&mut words, "--bind-try", path, path);
+        bind(&mut words, "--bind-try", path, path);
     }
     if grants.desktop {
         if let Some(dir) = &grants.runtime_dir {
@@ -1845,83 +1842,6 @@ fn linux_words_with_masks(
     }
     words.push(plain("--"));
     Ok(words)
-}
-
-struct PrivateFileView<'a> {
-    directory: &'a Path,
-    files: Vec<&'a PrivateFile>,
-    siblings: BTreeMap<PathBuf, Option<PathBuf>>,
-}
-
-impl PrivateFileView<'_> {
-    fn mount(&self, words: &mut Vec<Word>, sibling_verb: &str) {
-        let directory = self.directory.display().to_string();
-        words.extend([plain("--tmpfs"), plain(&directory)]);
-        for (path, link) in &self.siblings {
-            if let Some(link) = link {
-                bind(words, "--symlink", link, path);
-            } else {
-                pair(words, sibling_verb, path);
-            }
-        }
-        for file in &self.files {
-            bind(words, "--ro-bind", &file.source, &file.destination);
-        }
-        words.extend([plain("--remount-ro"), plain(&directory)]);
-    }
-}
-
-fn private_file_views(files: &[PrivateFile]) -> Result<Vec<PrivateFileView<'_>>> {
-    let mut directories = BTreeMap::<&Path, Vec<&PrivateFile>>::new();
-    for file in files {
-        let directory = file
-            .destination
-            .parent()
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| {
-                Error::refused(
-                    "private-file-parent",
-                    &[("path", &file.destination.display().to_string())],
-                )
-            })?;
-        directories.entry(directory).or_default().push(file);
-    }
-    directories
-        .into_iter()
-        .map(|(directory, files)| {
-            let error = |path: &Path, error| Error::io("read private file view", path, error);
-            let mut siblings = BTreeMap::new();
-            for entry in std::fs::read_dir(directory).map_err(|e| error(directory, e))? {
-                let entry = entry.map_err(|e| error(directory, e))?;
-                let path = entry.path();
-                if files.iter().any(|file| file.destination == path) {
-                    continue;
-                }
-                let link = entry
-                    .file_type()
-                    .map_err(|e| error(&path, e))?
-                    .is_symlink()
-                    .then(|| std::fs::read_link(&path).map_err(|e| error(&path, e)))
-                    .transpose()?;
-                if path.to_str().is_none()
-                    || link
-                        .as_ref()
-                        .is_some_and(|target| target.to_str().is_none())
-                {
-                    return Err(Error::refused(
-                        "private-file-view-encoding",
-                        &[("path", &path.display().to_string())],
-                    ));
-                }
-                siblings.insert(path, link);
-            }
-            Ok(PrivateFileView {
-                directory,
-                files,
-                siblings,
-            })
-        })
-        .collect()
 }
 
 /// The pane's variables the harness never inherits beside

@@ -1701,7 +1701,7 @@ pub fn plant_worker_token_within(roots: &[&Path], dir: &Path) {
         .join(".env.local");
     let file = match std::fs::canonicalize(&link) {
         Ok(target) => target,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => link,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => link.clone(),
         Err(e) => panic!("the private file {}: {e}", link.display()),
     };
     assert!(
@@ -1714,30 +1714,43 @@ pub fn plant_worker_token_within(roots: &[&Path], dir: &Path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => panic!("the private file {}: {e}", file.display()),
     };
-    if held
+    if !held
         .lines()
         .any(|line| line.starts_with("LINEAR_WORKER_APP_TOKEN="))
     {
-        return;
+        let mut text = held;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(LINE);
+        let tmp = file.with_file_name(format!(
+            ".env.local.{}.{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut staged| staged.write_all(text.as_bytes()))
+            .expect("the private file's next text");
+        std::fs::rename(&tmp, &file).expect("the private file in place");
     }
-    let mut text = held;
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+    if file == link
+        && dir
+            .join(".git")
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir())
+    {
+        let out = program(binary())
+            .current_dir(dir)
+            .env("KENDEX_ENV_FILE", ".env.local")
+            .arg("migrate-private-settings")
+            .output()
+            .expect("migrate the fixture checkout's private settings");
+        assert!(out.status.success(), "fixture migration: {}", stderr(&out));
     }
-    text.push_str(LINE);
-    let tmp = file.with_file_name(format!(
-        ".env.local.{}.{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut staged| staged.write_all(text.as_bytes()))
-        .expect("the private file's next text");
-    std::fs::rename(&tmp, &file).expect("the private file in place");
 }
 
 /// The class and reason a test's launch states.

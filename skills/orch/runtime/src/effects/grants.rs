@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use super::refused;
 use crate::error::Result;
-use crate::settings::Settings;
+use crate::settings::{PrivateSettings, Settings};
 use crate::state::Lane;
 
 /// The grants as JSON, the lane's to read.
@@ -200,13 +200,13 @@ pub(super) struct Granted {
 /// A confined lane reads the overseer's private settings from a read-only
 /// stand-in. It omits the overseer's Linear credentials and gives a Linear
 /// item the workers' token as `LINEAR_APP_TOKEN`, as lane-host-ssh
-/// `project_hosted_settings` writes a hosted clone's private file. The lane's
-/// view of the main checkout keeps its top-level stand-in across host saves.
-/// Existing subfolders stay live. New or replaced top-level entries appear
-/// at relaunch. The owner's shell and the overseer read the file itself.
+/// `project_hosted_settings` writes a hosted clone's private file. The main
+/// checkout's compatibility link reaches the stand-in inside a read-only
+/// view of the dedicated directory. Host saves replace only files inside
+/// the physical directory.
 pub(super) struct LaneSettings {
-    /// Paths protected by a private directory view in the main checkout.
-    projected: Vec<PathBuf>,
+    directory: PathBuf,
+    physical: PathBuf,
     /// Remaining targets, including distinct files copied to the lane.
     destinations: Vec<PathBuf>,
     stand_in: PathBuf,
@@ -233,11 +233,12 @@ impl LaneSettings {
         })
     }
 
-    fn private_files(&self) -> impl Iterator<Item = PrivateFile> + '_ {
-        self.projected.iter().map(|destination| PrivateFile {
+    fn private_file(&self) -> PrivateFile {
+        PrivateFile {
+            directory: self.directory.clone(),
             source: self.stand_in.clone(),
-            destination: destination.clone(),
-        })
+            destination: self.physical.clone(),
+        }
     }
 
     /// Replace the stand-in whole, so a launch that reads it never sees a
@@ -281,7 +282,7 @@ fn lane_mounts(
     runtime_dir: Option<&Path>,
     settings: &Settings,
     (item, tracker): (&str, Option<&str>),
-    checkout: &Path,
+    (checkout, git_common): (&Path, &Path),
     secret_reader: Option<&Path>,
     mut mounts: Vec<SeatMount>,
 ) -> Result<(Vec<SeatMount>, Option<LaneSettings>)> {
@@ -290,7 +291,7 @@ fn lane_mounts(
             settings,
             dir,
             works_linear(tracker, item),
-            checkout,
+            (checkout, git_common),
             secret_reader,
         )?,
         (Answer::Confined, None) => {
@@ -315,14 +316,15 @@ fn lane_settings(
     settings: &Settings,
     runtime_dir: &Path,
     linear: bool,
-    checkout: &Path,
+    (checkout, git_common): (&Path, &Path),
     secret_reader: Option<&Path>,
 ) -> Result<Option<LaneSettings>> {
     let common = &settings.roots.common;
     let common_name = settings.private_env_name(common)?;
     let path = common_name.at(common)?;
     let shown = path.display().to_string();
-    let common_target = private_file_target(&path)?;
+    let layout = PrivateSettings::new(common, git_common, &common_name)?;
+    let common_target = layout.target()?;
     let lane_name = settings.private_env_name(checkout)?;
     let lane_file = lane_name.at(checkout)?;
     let lane_target = if lane_file == path {
@@ -402,20 +404,9 @@ fn lane_settings(
             ],
         ));
     }
-    let common =
-        std::fs::canonicalize(common).map_err(|e| settings_unread(common, &e.to_string()))?;
-    let entry = common.join(common_name.relative());
-    let mut projected: Vec<_> = [entry, private.clone()]
-        .into_iter()
-        .filter(|target| target.parent() == Some(common.as_path()))
-        .collect();
-    projected.dedup();
     let mut destinations = Vec::new();
-    for target in [Some(private.clone()), lane_target, common_lane_target]
-        .into_iter()
-        .flatten()
-    {
-        if !projected.contains(&target) && !destinations.contains(&target) {
+    for target in [lane_target, common_lane_target].into_iter().flatten() {
+        if target != private && !destinations.contains(&target) {
             destinations.push(target);
         }
     }
@@ -433,7 +424,8 @@ fn lane_settings(
         stand_in: runtime_dir
             .join(LANE_SETTINGS)
             .join(format!("{:016x}.env", key.finish())),
-        projected,
+        directory: layout.directory().to_path_buf(),
+        physical: private,
         destinations,
         text,
         linear_file,
@@ -1289,7 +1281,7 @@ pub(super) fn of(
             kept.push(protected.clone());
         }
     }
-    let runtime_dir = env_dir(RUNTIME_DIR_VAR);
+    let runtime_dir = env_dir(RUNTIME_DIR_VAR).map(|dir| resolved(&dir).unwrap_or(dir));
     let linked = codex_links
         .blocked(&writable, &read_only, &seat_paths, runtime_dir.as_deref())
         .next()
@@ -1411,16 +1403,6 @@ pub(super) fn of(
     if !views.directories.is_empty() {
         read_only.push(view_root);
     }
-    let gh_token = match answer {
-        Answer::Confined => Some(fleet_token(
-            item,
-            lane,
-            settings,
-            &checkout.root,
-            runtime_dir.as_deref(),
-        )?),
-        Answer::Unconfined { .. } => None,
-    };
     let shared_sqlite = if databases.is_empty() {
         None
     } else {
@@ -1431,15 +1413,45 @@ pub(super) fn of(
             databases,
         })
     };
+    let settings_git = if answer == Answer::Confined {
+        match crate::marker::located(&settings.roots.common)? {
+            Ok(checkout) => checkout.common,
+            Err(words) if words.contains("not a git repository") => {
+                settings.roots.common.join(".git")
+            }
+            Err(words) => {
+                let cause = words.lines().next().unwrap_or("");
+                return Err(refused(
+                    "lane-settings-git-unread",
+                    &[
+                        ("path", &settings.roots.common.display().to_string()),
+                        ("cause", cause),
+                    ],
+                ));
+            }
+        }
+    } else {
+        checkout.common.clone()
+    };
     let (seat_mounts, lane_settings) = lane_mounts(
         answer,
         runtime_dir.as_deref(),
         settings,
         (item, lane.tracker.as_deref()),
-        &checkout.root,
+        (&checkout.root, &settings_git),
         crate::ready::on_path(SECRET_READER).as_deref(),
         views.mounts,
     )?;
+    let gh_token = match answer {
+        Answer::Confined => Some(fleet_token(
+            item,
+            lane,
+            settings,
+            &checkout.root,
+            runtime_dir.as_deref(),
+        )?),
+        Answer::Unconfined { .. } => None,
+    };
     let read_only = match answer {
         Answer::Confined => read_only
             .into_iter()
@@ -1454,7 +1466,7 @@ pub(super) fn of(
         seat_mounts,
         private_files: lane_settings
             .iter()
-            .flat_map(LaneSettings::private_files)
+            .map(LaneSettings::private_file)
             .collect(),
         shared_sqlite,
         read_only,
@@ -2924,8 +2936,16 @@ mod tests {
             }
             let file = row.named.or(row.configured).unwrap_or(".env.local");
             let private = overseer.join(file);
+            let common = overseer.join(".git");
+            std::fs::create_dir(&common).unwrap();
             if let Some(text) = row.text {
                 std::fs::write(&private, text).unwrap();
+                let name =
+                    agent_runtime::settings::local_private_env_name(&overseer, Some(file)).unwrap();
+                PrivateSettings::new(&overseer, &common, &name)
+                    .unwrap()
+                    .migrate()
+                    .unwrap();
             }
             match row.lane {
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, lane.join(file)).unwrap(),
@@ -2978,7 +2998,7 @@ mod tests {
                 row.runtime.then_some(runtime_dir.as_path()),
                 &settings,
                 (row.item, row.tracker),
-                &lane,
+                (&lane, &common),
                 row.reader.then_some(reader.as_path()),
                 Vec::new(),
             );
@@ -3001,11 +3021,12 @@ mod tests {
                         .collect();
                     assert_eq!(destinations, expected, "{name}");
                     assert_eq!(
-                        stand_in.private_files().collect::<Vec<_>>(),
-                        [PrivateFile {
+                        stand_in.private_file(),
+                        PrivateFile {
+                            directory: common.join("kendex-private-settings"),
                             source: stand_in.stand_in.clone(),
                             destination: private.canonicalize().unwrap(),
-                        }],
+                        },
                         "{name}"
                     );
                     let expected_env = (row.item == "KEN-1" && row.tracker.is_none())
@@ -3066,6 +3087,13 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(overseer.join(".env.local"), WORKER).unwrap();
+        let common = overseer.join(".git");
+        std::fs::create_dir(&common).unwrap();
+        let name = agent_runtime::settings::local_private_env_name(&overseer, None).unwrap();
+        PrivateSettings::new(&overseer, &common, &name)
+            .unwrap()
+            .migrate()
+            .unwrap();
         std::os::unix::fs::symlink(overseer.join(".env.local"), lane.join(".env.local")).unwrap();
         let settings = load(
             &Roots {
@@ -3086,7 +3114,7 @@ mod tests {
                     Some(&runtime_dir),
                     &settings,
                     (item, None),
-                    &lane,
+                    (&lane, &common),
                     None,
                     Vec::new(),
                 )
@@ -3103,10 +3131,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     const LANE_ROW_ROOT: &str = "ORCH_GRANTS_LANE_ROW_ROOT";
 
-    /// A first launch and a wall relaunch use real checkout roots and bwrap
-    /// mounts. Existing main-checkout subfolders stay live while the stand-in
-    /// survives host saves. New or replaced top-level entries appear on
-    /// relaunch. Run the fixture in a child to isolate its home and cache paths.
+    /// Exercise the production grant planner and real wrapper through host
+    /// saves. The shell fixture and its Linear HTTP client use synthetic data.
     #[test]
     #[cfg(target_os = "linux")]
     #[allow(
@@ -3122,7 +3148,9 @@ mod tests {
         use std::time::Instant;
 
         let Some(base) = std::env::var_os(LANE_ROW_ROOT).map(PathBuf::from) else {
-            let temp = tempfile::tempdir().unwrap();
+            let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tmp");
+            std::fs::create_dir_all(&scratch).unwrap();
+            let temp = tempfile::tempdir_in(scratch).unwrap();
             let base = temp.path().canonicalize().unwrap();
             let home = base.join("root").join("home");
             let xdg = home.join("xdg");
@@ -3149,6 +3177,8 @@ mod tests {
                     .map(|name| (name, &xdg)),
                 )
                 .env("TMPDIR", &tmp)
+                .env("XDG_RUNTIME_DIR", base.join("runtime"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env(LANE_ROW_ROOT, &base)
                 .output()
                 .unwrap();
@@ -3176,6 +3206,7 @@ mod tests {
         // The overseer's own Linear sign-in store, which its linear.sh
         // fills when it signs in with the client pair.
         let store = xdg.join("kendex").join("linear-oauth");
+        std::fs::create_dir_all(&store).unwrap();
         for args in [
             &["init", "-q"][..],
             &["config", "gc.auto", "0"],
@@ -3200,11 +3231,16 @@ mod tests {
                 .unwrap();
             assert!(out.status.success(), "{out:?}");
         }
+        for checkout in [&overseer, &lane] {
+            std::fs::create_dir(checkout.join("tmp")).unwrap();
+        }
         let private = overseer.join(".env.local");
         let lane_file = lane.join(".env.local");
-        let notes = overseer.join("notes");
-        std::fs::create_dir(&notes).unwrap();
-        let after_save = notes.join("after-save");
+        let token = runtime_dir.join(FLEET_TOKENS).join("fixture/repo");
+        std::fs::create_dir_all(&token).unwrap();
+        std::fs::write(token.join(FLEET_TOKEN_FILE), "fixture-repo-token").unwrap();
+        let runtime_marker = runtime_dir.join("host-only");
+        std::fs::write(&runtime_marker, "fixture runtime sentinel").unwrap();
         // Linear answers as whoever the request's sign-in names.
         let curl = bin.join("curl");
         std::fs::write(
@@ -3218,11 +3254,13 @@ mod tests {
             .canonicalize()
             .unwrap();
         let linear = package.join("scripts/linear.sh");
-        let (ready, go) = (root.join("ready"), root.join("go"));
+        let (ready, go) = (lane.join("ready"), lane.join("go"));
         // With `GO` set, the lane reads once, says so, and reads again once
         // the host has acted, then names the token its file hands.
         let script = format!(
             r#"check() {{
+  [ ! -e "$RUNTIME_MARKER" ] || exit 9
+  [ ! -e "$STAGED_SETTING" ] || exit 10
   if grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' "$PRIVATE" ||
      {{ [ -e .env.local ] && grep -Eq '^LINEAR_(API_KEY|WORKER_APP_TOKEN)=' .env.local; }}; then exit 4; fi
   if cat "$STORE"/*.json 2>/dev/null | grep -q cached-controller-token; then exit 5; fi
@@ -3236,12 +3274,16 @@ mod tests {
   esac
 }}
 check
+if [ -n "${{ROOT_ENTRY-}}" ]; then
+  printf 'created\n' > "$ROOT_ENTRY" &&
+  printf 'replaced\n' > "$ROOT_ENTRY.next" &&
+  mv "$ROOT_ENTRY.next" "$ROOT_ENTRY" || exit 11
+fi
 if [ -n "${{GO-}}" ]; then
   : > "$READY"
   n=0
   until [ -e "$GO" ]; do n=$((n + 1)); [ "$n" -le 1200 ] || exit 3; sleep 0.05; done
   check
-  [ "$(cat "$AFTER_SAVE")" = "new subfolder entry" ] || exit 8
 fi
 exec bash {} auth-check 2>&1
 "#,
@@ -3288,6 +3330,8 @@ exec bash {} auth-check 2>&1
         };
 
         let launch = |cwd: &Path, item: &str| {
+            use agent_runtime::effects::{Bootstrap, NoticeAudience, Reach};
+            use agent_runtime::intent::{Intent, Role};
             let roots = roots(cwd).unwrap();
             assert_eq!(roots.project, cwd);
             assert_eq!(roots.common, overseer);
@@ -3300,22 +3344,82 @@ exec bash {} auth-check 2>&1
                 },
             )
             .unwrap();
-            let (mounts, stand_in) = lane_mounts(
-                Answer::Confined,
-                Some(&runtime_dir),
+            let env = agent_runtime::journal::Env {
+                now_secs: 1_769_700_000,
+                now_nanos: 1_769_700_000_000_000_000,
+                nonce: 77,
+                owner: None,
+            };
+            let fleet = root.join(agent_runtime::record::FLEET_FILE_NAME);
+            let run = super::super::engine_run(
+                &fleet,
                 &settings,
-                (item, None),
-                &lane,
-                None,
-                Vec::new(),
+                Reach {
+                    mail_program: bin.join("lane-mail"),
+                    mail_root: cwd.to_path_buf(),
+                    notice_to: NoticeAudience::Owner,
+                    socket: None,
+                },
+                &env,
+                agent_runtime::record::Locking::FLOCK,
+                &agent_runtime::clock::SystemClock,
+            );
+            let intent: Intent = serde_json::from_value(json!({
+                "id": format!("launch-session:{item}:fixture"), "op": "launch-session",
+                "target": item, "created_at": "2026-01-29T15:20:00Z",
+                "outcome": "not-started", "obligations": {},
+            }))
+            .unwrap();
+            let operation = Operation::open(
+                &run,
+                &intent,
+                Bootstrap::Phase {
+                    principal: Role::Harness,
+                    harness: Some(Harness::Claude),
+                },
             )
             .unwrap();
-            let stand_in = stand_in.expect("the main checkout has a private file");
-            stand_in.write().unwrap();
-            let linear_env = stand_in.linear_env();
-            let private_files = stand_in.private_files().collect::<Vec<_>>();
-            (mounts, stand_in.stand_in, linear_env, private_files)
+            let lane = serde_json::from_value(json!({
+                "item": item, "status": "preparing", "repo": "fixture/repo",
+            }))
+            .unwrap();
+            let homes = LaunchHome {
+                named: None,
+                cleared: false,
+                account: None,
+                sessions: None,
+                trust: None,
+            };
+            of(
+                &operation,
+                &settings,
+                cwd,
+                Harness::Claude,
+                None,
+                &homes,
+                &lane,
+            )
         };
+
+        // Both caller roots refuse the legacy layout before running a wrapper.
+        std::fs::write(&private, &text).unwrap();
+        std::os::unix::fs::symlink(&private, &lane_file).unwrap();
+        for cwd in [&overseer, &lane] {
+            let error = launch(cwd, "KEN-1")
+                .err()
+                .expect("the old layout is refused");
+            assert_eq!(error.key(), "private-settings-migration-required");
+        }
+        let physical = crate::settings::migrate_private_settings(&overseer, None).unwrap();
+        assert_eq!(
+            crate::settings::migrate_private_settings(&overseer, None).unwrap(),
+            physical
+        );
+        assert_eq!(std::fs::read_to_string(&private).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&lane_file).unwrap(), text);
+        std::fs::remove_file(&lane_file).unwrap();
+        let staged = physical.with_file_name("next.env");
+        let root_entry = overseer.join("ordinary-entry");
 
         enum LaneFile {
             Absent,
@@ -3323,10 +3427,12 @@ exec bash {} auth-check 2>&1
             Linked,
         }
 
+        #[derive(Clone, Copy)]
         enum Save {
             InPlace,
             Rename,
             Recreate,
+            DuringLaunch,
         }
 
         let lane_settings_file = lane.join("kendex.settings.toml");
@@ -3347,16 +3453,20 @@ exec bash {} auth-check 2>&1
                 Some(Save::Recreate),
                 worker_auth,
             ),
+            (
+                "launching",
+                LaneFile::Linked,
+                Some(Save::DuringLaunch),
+                worker_auth,
+            ),
         ] {
-            std::fs::write(&private, &text).unwrap();
             match file {
                 LaneFile::Absent => {}
                 LaneFile::Copied => {
                     std::fs::write(
                         &lane_file,
                         "ORCH_STATE_DIR=/fixture/old\nLINEAR_WORKER_APP_TOKEN=stale-worker-fixture\n",
-                    )
-                    .unwrap();
+                    ).unwrap();
                     std::fs::write(
                         &lane_settings_file,
                         "[env]\nKENDEX_ENV_FILE = 'absent-private.env'\n",
@@ -3366,74 +3476,72 @@ exec bash {} auth-check 2>&1
                 LaneFile::Linked => std::os::unix::fs::symlink(&private, &lane_file).unwrap(),
             }
             for cwd in [&overseer, &lane] {
-                let (mounts, bound, linear_env, private_files) = launch(cwd, item);
-                let mut expected = Vec::new();
-                if matches!(file, LaneFile::Copied) {
-                    expected.push(lane_file.canonicalize().unwrap());
+                std::fs::write(&physical, &text).unwrap();
+                let grant = launch(cwd, item).unwrap();
+                grant.write().unwrap();
+                if row == "launching" && cwd == &lane {
+                    let mut overlap = grant.grants.clone();
+                    overlap.runtime_dir = Some(physical.parent().unwrap().to_path_buf());
+                    assert_eq!(
+                        confinement(Host::Linux, Harness::Claude, &overlap)
+                            .unwrap_err()
+                            .key(),
+                        "private-settings-runtime-overlap"
+                    );
                 }
-                let destinations: Vec<_> = mounts
-                    .iter()
-                    .map(|mount| mount.destination.clone())
-                    .collect();
-                assert_eq!(destinations, expected, "{row} from {cwd:?}");
-                assert_eq!(
-                    private_files,
-                    [PrivateFile {
-                        source: bound.clone(),
-                        destination: private.canonicalize().unwrap(),
-                    }],
-                    "{row} from {cwd:?}"
-                );
-                assert!(
-                    mounts
-                        .iter()
-                        .all(|mount| !mount.writable && mount.source == bound),
-                    "{row} from {cwd:?}"
-                );
-                let grants = Grants {
-                    writable: vec![root.clone()],
-                    seats: Vec::new(),
-                    seat_mounts: mounts,
-                    private_files,
-                    shared_sqlite: None,
-                    // Keep the script package reachable when scratch is under /tmp.
-                    read_only: vec![package.clone()],
-                    runtime_dir: Some(runtime_dir.clone()),
-                    sockets: Vec::new(),
-                    desktop: false,
-                    gh_token: None,
-                    unconfined: None,
-                    file: root.join("grants.json"),
-                };
                 let Confinement::Confined { wrapper } =
-                    confinement(Host::Linux, Harness::Claude, &grants).unwrap()
+                    confinement(Host::Linux, Harness::Claude, &grant.grants).unwrap()
                 else {
                     panic!("expected Linux confinement");
                 };
-                let save = save.as_ref().filter(|_| cwd == &lane);
+                let save = save.filter(|_| cwd == &lane);
+                let running_save = save.filter(|save| !matches!(save, Save::DuringLaunch));
                 let mut env = base_env.clone();
                 env.extend(inherited.map(|(k, v)| (k.to_owned(), v.to_owned())));
-                env.extend(linear_env);
-                env.extend(wrapper.env.into_iter().map(|(k, v)| (k, plain(v))));
-                if save.is_some() {
+                env.extend(grant.env());
+                for (name, word) in wrapper.env {
+                    if let Word::Plain(value) = word {
+                        env.push((name, value));
+                    }
+                }
+                env.extend([
+                    (
+                        "RUNTIME_MARKER".to_owned(),
+                        runtime_marker.display().to_string(),
+                    ),
+                    ("STAGED_SETTING".to_owned(), staged.display().to_string()),
+                ]);
+                if cwd == &overseer {
+                    env.push(("ROOT_ENTRY".to_owned(), root_entry.display().to_string()));
+                }
+                if running_save.is_some() {
                     env.extend([
                         ("READY".to_owned(), ready.display().to_string()),
                         ("GO".to_owned(), go.display().to_string()),
-                        ("AFTER_SAVE".to_owned(), after_save.display().to_string()),
                     ]);
+                }
+                let mut host_text = text.clone();
+                let next =
+                    format!("{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n");
+                if matches!(save, Some(Save::DuringLaunch)) {
+                    // Pause between the production planner and the wrapper.
+                    // Leave a synthetic staged file present during wrapper setup.
+                    std::fs::write(&staged, &next).unwrap();
+                    std::fs::write(physical.with_file_name("save.env"), &next).unwrap();
+                    std::fs::rename(physical.with_file_name("save.env"), &physical).unwrap();
+                    host_text.clone_from(&next);
                 }
                 let mut child = Command::new(&wrapper.program)
                     .args(wrapper.words.into_iter().map(plain))
                     .args(["/bin/sh", "-c", &script])
                     .env_clear()
                     .envs(env)
-                    .current_dir(&lane)
+                    .current_dir(cwd)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let mut host_text = text.clone();
-                if let Some(save) = save {
+                if let Some(save) = running_save {
                     let deadline = Instant::now() + Duration::from_secs(60);
                     while !ready.exists() {
                         if child.try_wait().unwrap().is_some() || Instant::now() > deadline {
@@ -3447,39 +3555,41 @@ exec bash {} auth-check 2>&1
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    host_text = format!(
-                        "{CONTROLLER}{STATE}LINEAR_WORKER_APP_TOKEN=rotated-token-fixture\n"
-                    );
                     match save {
                         Save::InPlace => {
-                            std::fs::write(&private, &host_text).unwrap();
-                            // A second launch rotates the shared stand-in and the
-                            // running lane still cannot read a newly cached sign-in.
+                            std::fs::write(&physical, &next).unwrap();
                             std::fs::write(
                                 store.join("fixture.json"),
                                 "{\"access_token\":\"cached-controller-token\"}\n",
                             )
                             .unwrap();
-                            assert_eq!(launch(&overseer, "KEN-2").1, bound);
+                            launch(&overseer, "KEN-2").unwrap().write().unwrap();
                         }
                         Save::Rename => {
-                            let replacement = overseer.join(".env.local-next");
-                            std::fs::write(&replacement, &host_text).unwrap();
-                            std::fs::rename(replacement, &private).unwrap();
+                            std::fs::write(&staged, &next).unwrap();
+                            std::fs::rename(&staged, &physical).unwrap();
                         }
                         Save::Recreate => {
-                            std::fs::remove_file(&private).unwrap();
-                            std::fs::write(&private, &host_text).unwrap();
+                            std::fs::remove_file(&physical).unwrap();
+                            std::fs::write(&physical, &next).unwrap();
                         }
+                        Save::DuringLaunch => unreachable!("this save precedes wrapper setup"),
                     }
-                    std::fs::write(&after_save, "new subfolder entry").unwrap();
+                    host_text = next;
                     std::fs::write(&go, "").unwrap();
                 }
                 let out = child.wait_with_output().unwrap();
-                if save.is_some() {
-                    for signal in [&ready, &go, &after_save] {
+                if running_save.is_some() {
+                    for signal in [&ready, &go] {
                         std::fs::remove_file(signal).unwrap();
                     }
+                }
+                if matches!(save, Some(Save::DuringLaunch)) {
+                    std::fs::remove_file(&staged).unwrap();
+                }
+                if cwd == &overseer {
+                    assert_eq!(std::fs::read_to_string(&root_entry).unwrap(), "replaced\n");
+                    std::fs::remove_file(&root_entry).unwrap();
                 }
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let shown = format!(
@@ -3492,7 +3602,7 @@ exec bash {} auth-check 2>&1
                     "token=unset"
                 };
                 let reads = ["controller=hidden", "state=/fixture/state", token]
-                    .repeat(if save.is_some() { 2 } else { 1 });
+                    .repeat(if running_save.is_some() { 2 } else { 1 });
                 assert_eq!(
                     stdout.lines().take(reads.len()).collect::<Vec<_>>(),
                     reads,
@@ -3520,6 +3630,21 @@ exec bash {} auth-check 2>&1
                 std::fs::remove_file(&lane_settings_file).unwrap();
             }
         }
+
+        let custom = overseer.join("custom.env");
+        std::fs::write(&custom, "custom-fixture\n").unwrap();
+        std::fs::write(
+            overseer.join("kendex.settings.toml"),
+            "[env]\nKENDEX_ENV_FILE = 'custom.env'\n",
+        )
+        .unwrap();
+        let error = crate::settings::migrate_private_settings(&overseer, None).unwrap_err();
+        assert_eq!(error.key(), "private-settings-migration-conflict");
+        assert_eq!(
+            std::fs::read_to_string(&custom).unwrap(),
+            "custom-fixture\n"
+        );
+        assert_eq!(std::fs::read_link(&private).unwrap(), physical);
     }
 
     #[test]

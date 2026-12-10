@@ -3,6 +3,9 @@
 //! blocks), with the command line's state directory over every rung.
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::fs::{self, File, Metadata};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -14,6 +17,273 @@ use agent_runtime::settings::{
 
 use crate::archive::ArchiveRoot;
 use crate::error::Result;
+
+const PRIVATE_SETTINGS_DIR: &str = "kendex-private-settings";
+const MIGRATE_PRIVATE_SETTINGS: &str =
+    ".agents/skills/orch/scripts/orch-runtime migrate-private-settings";
+
+/// The selected compatibility path and its corresponding physical write path.
+pub(crate) struct PrivateSettings {
+    entry: PathBuf,
+    directory: PathBuf,
+    physical: PathBuf,
+    hosted: PathBuf,
+}
+
+type RuntimeError = agent_runtime::Error;
+
+fn entry_metadata(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(RuntimeError::io("inspect private settings", path, error).into()),
+    }
+}
+
+impl PrivateSettings {
+    pub(crate) fn new(root: &Path, git: &Path, name: &shared::PrivateEnvName) -> Result<Self> {
+        let entry = name.at(root)?;
+        let git = match git.canonicalize() {
+            Ok(path) => path,
+            Err(e) if e.kind() == ErrorKind::NotFound => git.to_path_buf(),
+            Err(e) => return Err(RuntimeError::io("resolve Git common directory", git, e).into()),
+        };
+        let directory = git.join(PRIVATE_SETTINGS_DIR);
+        let relative = name.relative().components().collect::<PathBuf>();
+        let physical = directory.join(relative);
+        let hosted = root.join(shared::DEFAULT_ENV_FILE);
+        Ok(Self {
+            entry,
+            directory,
+            physical,
+            hosted,
+        })
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    fn refusal(&self, key: &'static str, cause: &str) -> crate::error::Error {
+        RuntimeError::refused(
+            key,
+            &[
+                ("path", &self.entry.display().to_string()),
+                ("cause", cause),
+                ("fix", MIGRATE_PRIVATE_SETTINGS),
+            ],
+        )
+        .into()
+    }
+
+    fn conflict(&self, cause: &str) -> crate::error::Error {
+        self.refusal("private-settings-migration-conflict", cause)
+    }
+
+    /// Hosted provisioning reads the default name independently of the
+    /// selector. A link through the compatibility entry keeps that read.
+    fn check_hosted(&self) -> Result<()> {
+        if self.hosted != self.entry && entry_metadata(&self.hosted)?.is_some() {
+            if fs::read_link(&self.hosted).is_ok_and(|target| {
+                let target = self
+                    .hosted
+                    .parent()
+                    .expect("hosted path has a parent")
+                    .join(target);
+                target == self.entry || target == self.physical
+            }) {
+                return Ok(());
+            }
+            return Err(RuntimeError::refused(
+                "private-settings-migration-conflict",
+                &[
+                    ("path", &self.hosted.display().to_string()),
+                    ("selected", &self.entry.display().to_string()),
+                    ("cause", "distinct-hosted-settings"),
+                ],
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn check_directory(&self) -> Result<u32> {
+        let git = self
+            .directory
+            .parent()
+            .expect("inside the Git common directory");
+        let owner = git
+            .metadata()
+            .map_err(|e| RuntimeError::io("inspect Git common directory", git, e))?
+            .uid();
+        if let Some(meta) = entry_metadata(&self.directory)?
+            && meta.is_dir()
+            && meta.uid() == owner
+            && meta.mode() & 0o7777 == 0o700
+        {
+            return Ok(owner);
+        }
+        Err(self.conflict("expected-owner-only-directory"))
+    }
+
+    fn physical_entry(&self, owner: u32) -> Result<Option<Metadata>> {
+        let Some(meta) = entry_metadata(&self.physical)? else {
+            return Ok(None);
+        };
+        if !meta.is_file()
+            || meta.uid() != owner
+            || self
+                .physical
+                .canonicalize()
+                .map_err(|e| RuntimeError::io("resolve private settings", &self.physical, e))?
+                != self.physical
+        {
+            return Err(self.conflict("expected-owned-file-in-private-directory"));
+        }
+        Ok(Some(meta))
+    }
+
+    fn linked(&self, meta: &Metadata) -> Result<bool> {
+        if !meta.is_symlink() {
+            return Ok(false);
+        }
+        let target = fs::read_link(&self.entry)
+            .map_err(|e| RuntimeError::io("read private settings link", &self.entry, e))?;
+        Ok(target == self.physical)
+    }
+
+    /// Confined starts and relaunches require the stable mount directory
+    /// before opening any private settings for projection.
+    pub(crate) fn target(&self) -> Result<Option<PathBuf>> {
+        self.check_hosted()?;
+        let required = || self.refusal("private-settings-migration-required", "local-confinement");
+        let Some(meta) = entry_metadata(&self.entry)? else {
+            if entry_metadata(&self.directory)?.is_some() {
+                return Err(required());
+            }
+            return Ok(None);
+        };
+        if !self.linked(&meta)? {
+            return Err(required());
+        }
+        let owner = self.check_directory()?;
+        let meta = self.physical_entry(owner)?.ok_or_else(|| {
+            RuntimeError::io(
+                "read migrated private settings",
+                &self.physical,
+                io::Error::from(ErrorKind::NotFound),
+            )
+        })?;
+        if meta.nlink() != 1 {
+            return Err(required());
+        }
+        Ok(Some(self.physical.clone()))
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the explicit migration command moves only the selected private settings file"
+    )]
+    pub(crate) fn migrate(&self) -> Result<PathBuf> {
+        self.check_hosted()?;
+        if entry_metadata(&self.entry)?.is_none() && entry_metadata(&self.directory)?.is_none() {
+            return Err(self.conflict("selected-file-missing"));
+        }
+        let io = |path: &Path, error| RuntimeError::io("migrate private settings", path, error);
+        match fs::DirBuilder::new().mode(0o700).create(&self.directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(io(&self.directory, error).into()),
+        }
+        let owner = self.check_directory()?;
+        let directory = File::open(&self.directory).map_err(|e| io(&self.directory, e))?;
+        // The directory lock serializes migration invocations. Settings
+        // writers and old launches must be paused before the move.
+        directory.lock().map_err(|e| io(&self.directory, e))?;
+        let source = entry_metadata(&self.entry)?;
+        let destination = self.physical_entry(owner)?;
+        if let Some(source) = &source {
+            if self.linked(source)? {
+                if destination.is_some_and(|meta| meta.nlink() == 1) {
+                    return Ok(self.physical.clone());
+                }
+                return Err(self.conflict("compatibility-link-without-exclusive-file"));
+            }
+            if !source.is_file() || source.uid() != owner {
+                return Err(self.conflict("selected-path-must-be-an-owned-regular-file"));
+            }
+            match destination {
+                Some(meta)
+                    if meta.dev() == source.dev()
+                        && meta.ino() == source.ino()
+                        && source.nlink() == 2 => {}
+                Some(_) => return Err(self.conflict("destination-already-exists")),
+                None if source.nlink() == 1 => {
+                    let parent = self.physical.parent().expect("physical path has a parent");
+                    let mut path = self.directory.clone();
+                    let relative = parent
+                        .strip_prefix(&path)
+                        .expect("physical path is inside the directory");
+                    for part in relative {
+                        path.push(part);
+                        match fs::create_dir(&path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                                if !entry_metadata(&path)?
+                                    .is_some_and(|meta| meta.is_dir() && meta.uid() == owner)
+                                {
+                                    return Err(self.conflict("untrusted-destination-directory"));
+                                }
+                            }
+                            Err(e) => return Err(io(&path, e).into()),
+                        }
+                    }
+                    // A hard link creates the destination without replacing
+                    // a competing file and preserves the source on errors.
+                    fs::hard_link(&self.entry, &self.physical)
+                        .map_err(|e| io(&self.physical, e))?;
+                }
+                None => return Err(self.conflict("selected-file-has-other-hard-links")),
+            }
+            // Publish the compatibility link without interrupting hosted
+            // reads of the old name. A retry recognizes the two hard links
+            // left if this command stops before the rename.
+            let staging =
+                tempfile::tempdir_in(&self.directory).map_err(|e| io(&self.directory, e))?;
+            let link = staging.path().join("compatibility-link");
+            symlink(&self.physical, &link).map_err(|e| io(&link, e))?;
+            if !entry_metadata(&self.entry)?.is_some_and(|meta| {
+                meta.is_file() && meta.dev() == source.dev() && meta.ino() == source.ino()
+            }) {
+                return Err(self.conflict("selected-file-changed-during-migration"));
+            }
+            fs::rename(&link, &self.entry).map_err(|e| io(&self.entry, e))?;
+        } else {
+            if destination.is_none_or(|meta| meta.nlink() != 1) {
+                return Err(self.conflict("selected-file-missing"));
+            }
+            symlink(&self.physical, &self.entry).map_err(|e| io(&self.entry, e))?;
+        }
+        Ok(self.physical.clone())
+    }
+}
+
+/// Move the main checkout's selected file without reading its contents.
+pub fn migrate_private_settings(cwd: &Path, named: Option<&str>) -> Result<PathBuf> {
+    let checkout = crate::marker::checkout(cwd)?;
+    if checkout.git_dir != checkout.common {
+        return Err(RuntimeError::refused(
+            "private-settings-migration-checkout",
+            &[
+                ("path", &checkout.root.display().to_string()),
+                ("cause", "run-from-main-checkout"),
+            ],
+        )
+        .into());
+    }
+    let name = shared::local_private_env_name(&checkout.root, named)?;
+    PrivateSettings::new(&checkout.root, &checkout.common, &name)?.migrate()
+}
 
 /// The folder the per-item state is kept in, relative to the main checkout
 /// unless absolute; `tmp` when nothing names one.

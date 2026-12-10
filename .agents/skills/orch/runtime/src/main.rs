@@ -55,6 +55,9 @@ struct Cli {
 enum Verb {
     /// Print the protocol and crate version.
     Version,
+    /// From the main checkout with local lanes and settings writers paused,
+    /// move private settings and print the physical path under `write_path`.
+    MigratePrivateSettings,
     /// Whether what each duty needs is ready on this computer, one line per
     /// duty on stdout: `ready duty=D`, or `unready duty=D program=P cause=C
     /// fix=F` per program it lacks, with ` build=B` to the line's end where
@@ -1825,6 +1828,13 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             });
             answer[watch::program::RESUMES] = serde_json::Value::Bool(true);
             answer
+        }
+        Verb::MigratePrivateSettings => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| agent_runtime::Error::io("cwd", PathBuf::from("."), e))?;
+            let named = std::env::var(agent_runtime::settings::ENV_FILE_KEY).ok();
+            let write_path = settings::migrate_private_settings(&cwd, named.as_deref())?;
+            serde_json::json!({"write_path": write_path})
         }
         Verb::Ready { duties } => ready_verb(&duties, &flags)?,
         Verb::Host { host, args } => {

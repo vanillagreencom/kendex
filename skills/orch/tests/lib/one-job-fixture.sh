@@ -152,6 +152,7 @@ ORCH_LANE_WRITABLE = "$root/origin.git:$(cd -- "$STUB_DIR" && pwd -P)"
 TOML
   git -C "$main" add .
   git -C "$main" commit -qm 'chore: consumer base'
+  (cd "$main" && KENDEX_ENV_FILE=.env.local .agents/skills/orch/scripts/orch-runtime migrate-private-settings >/dev/null) || return
   git init -q --bare "$root/origin.git"
   git --git-dir="$root/origin.git" config gc.auto 0
   git --git-dir="$root/origin.git" config maintenance.auto false
