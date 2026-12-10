@@ -4,9 +4,11 @@
 //! kendex's own repository and from a fork holding the same bytes.
 
 use crate::test_util;
-use test_util::rooted;
+use test_util::{checkout_root, rooted};
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use kendex_core::apply;
@@ -35,9 +37,14 @@ struct World {
 }
 
 #[allow(clippy::unwrap_used)]
-fn git(dir: &Path, args: &[&str]) {
+fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     let output = Hardened::git(args, Some(dir)).run().unwrap();
-    assert!(output.status.success(), "git {args:?}");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
 }
 
 #[allow(clippy::unwrap_used)]
@@ -56,15 +63,19 @@ fn copy_tree(from: &Path, to: &Path) {
 }
 
 /// A repository at `repo` under the fake git base, holding this
-/// repository's own copy of the package.
+/// checkout's tracked package files, read from the working tree.
 #[allow(clippy::unwrap_used)]
-fn publish(home: &Path, repo: &str) {
+fn publish(checkout: &Path, home: &Path, repo: &str) {
     let upstream = home.join("git").join(repo);
-    let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
-    copy_tree(
-        &shipped.join(PACKAGE),
-        &upstream.join("skills").join(PACKAGE),
-    );
+    let package = format!("skills/{PACKAGE}");
+    let tracked = git(checkout, &["ls-files", "-z", "--", &package]);
+    assert!(!tracked.is_empty(), "{package} has no tracked files");
+    for entry in tracked.strip_suffix(&[0]).unwrap().split(|byte| *byte == 0) {
+        let path = Path::new(OsStr::from_bytes(entry));
+        let target = upstream.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::copy(checkout.join(path), target).unwrap();
+    }
     fs::write(upstream.join("kendex.toml"), "is_source_catalog = true\n").unwrap();
     git(&upstream, &["init", "--quiet", "-b", "main"]);
     git(&upstream, &["add", "-A"]);
@@ -89,14 +100,49 @@ fn publish(home: &Path, repo: &str) {
 fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let home = rooted(&tmp);
-    publish(&home, KENDEX);
-    publish(&home, FORK);
+    let checkout = checkout_root();
+    publish(&checkout, &home, KENDEX);
+    publish(&checkout, &home, FORK);
     fs::create_dir_all(home.join(".claude")).unwrap();
     let base = format!("file://{}", home.join("git").display());
     World {
         env: Env::fake(&home, FakeOs::Linux).with_var("KENDEX_GIT_BASE", &base),
         home,
         _tmp: tmp,
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn published_repositories_exclude_untracked_build_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = rooted(&tmp);
+    let checkout = home.join("checkout");
+    let package = PathBuf::from("skills").join(PACKAGE);
+    let skill = package.join("SKILL.md");
+    fs::create_dir_all(checkout.join(&package)).unwrap();
+    fs::write(checkout.join(&skill), b"tracked skill\n").unwrap();
+    git(&checkout, &["init", "--quiet"]);
+    git(&checkout, &["add", "--", "."]);
+
+    let artifact = package.join("runtime/target/debug/local-build");
+    fs::create_dir_all(checkout.join(artifact.parent().unwrap())).unwrap();
+    fs::File::create(checkout.join(&artifact))
+        .unwrap()
+        .set_len(64 * 1024 * 1024)
+        .unwrap();
+
+    for repo in [KENDEX, FORK] {
+        publish(&checkout, &home, repo);
+        let published = home.join("git").join(repo);
+        assert_eq!(
+            fs::read(published.join(&skill)).unwrap(),
+            b"tracked skill\n"
+        );
+        assert!(
+            !published.join(&artifact).try_exists().unwrap(),
+            "{repo} copied local build output"
+        );
     }
 }
 
