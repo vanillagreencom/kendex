@@ -176,6 +176,7 @@ except FileNotFoundError:
   esac
   # The sentinel keeps a path's own trailing line feeds; the function adds one.
   common="$(mailbox_common_root "$root" 2>"$work/probe" && printf .)" || { root_failure "$?"; continue; }
+  [ ! -s "$work/probe" ] || cat -- "$work/probe" >&2
   common="${common%.}"
   common="${common%$'\n'}"
   if [ "$probe" = true ] && [ "$common" != "$root" ] && contains_root "$root" ${probe_canonical_only[@]+"${probe_canonical_only[@]}"}; then
