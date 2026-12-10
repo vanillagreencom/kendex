@@ -2995,14 +2995,18 @@ fn press(session: &Session, judged: &Judged, key: &str) -> Result<Delivery> {
     }
     match &judged.state {
         State::Asking {
-            dialog: observe::Dialog::AutoModeMigration,
+            dialog:
+                dialog @ (observe::Dialog::AutoModeMigration | observe::Dialog::AutocompactDefault),
         } => {
             return Err(Error::refused(
                 "deliver-refused",
                 &[
                     ("pane", pane_id),
                     ("state", "asking"),
-                    ("dialog", "auto-mode-migration"),
+                    (
+                        "dialog",
+                        dialog.step().expect("protected dialog has a step"),
+                    ),
                 ],
             ));
         }

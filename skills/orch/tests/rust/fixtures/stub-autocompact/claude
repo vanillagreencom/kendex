@@ -1,0 +1,29 @@
+#!/bin/bash
+if [ "${1:-}" = --version ]; then
+  printf '%s\n' '2.1.341 (Claude Code)'
+  exit 0
+fi
+
+export LC_ALL=C
+stty raw -echo || exit 1
+: > .stub-autocompact-input || exit 1
+# Jarvis's tmux capture of Claude Code 2.1.341 on 2026-12-10.
+printf '\r\n%.0s' {1..11}
+while IFS= read -r row; do
+  printf '%s\r\n' "$row"
+done <<'PANE'
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Autocompact now defaults to 400k tokens
+
+  Auto will now compact near 400k tokens instead of 1M. Quality should stay the same for most tasks at lower usage and
+  cost, especially on long sessions. You can change your model's compaction threshold at any time with /autocompact.
+
+  ❯ Apply (all models)
+    Apply (Fable 5.2 only)
+    Keep 1M
+
+  enter to confirm · esc to close
+PANE
+while IFS= read -r -n 1 key; do
+  printf '%s' "${key:-$'\n'}" >> .stub-autocompact-input || exit 1
+done
