@@ -17347,6 +17347,7 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
         )
         .unwrap();
+        let program_path = stub(screen);
         let out = workflow_launch(
             &runner,
             &scripts,
@@ -17355,7 +17356,7 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             &work,
             "claude",
             "fable",
-            &stub(screen),
+            &program_path,
         )
         .predecessor("%99")
         .env("PATH", path.to_str().unwrap())
@@ -17375,8 +17376,38 @@ fn a_successor_on_a_dialog_ends_the_wait_naming_its_first_run_step_or_marking_th
             );
             assert!(width.status.success(), "{width:?}");
             assert_eq!(width.stdout, b"120\n");
-            // The successor is still waiting for cleanup, so the probe
-            // must be the first input the chooser received.
+            let mut key = program(agent_runtime());
+            runner.apply_env(&mut key);
+            let answer = key
+                .args(["deliver", "--harness", "claude", "--program"])
+                .arg(&program_path)
+                .arg("--socket")
+                .arg(&server.socket)
+                .args([
+                    "--server-pid",
+                    &server.pid.to_string(),
+                    "--server-start",
+                    &server.start.to_string(),
+                    "--pane",
+                    pane,
+                ])
+                .arg("--cwd")
+                .arg(&work)
+                .args(["--key", "Enter"])
+                .output()
+                .unwrap();
+            let response = reply(&answer);
+            assert_eq!(response["refusal"]["key"], "deliver-refused", "{response}");
+            assert_eq!(answer.status.code(), Some(1), "{response}");
+            assert!(
+                response["refusal"]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!(["dialog", "autocompact-default"])),
+                "{response}"
+            );
+            // The successor is still waiting for cleanup. Neither the
+            // transfer nor explicit key delivery should precede the probe.
             let probe = "CHOOSER_INPUT_PROBE";
             let send = tmux(&server.socket, &["send-keys", "-t", pane, "-l", probe]);
             assert!(send.status.success(), "{send:?}");
