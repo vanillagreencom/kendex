@@ -979,12 +979,12 @@ impl Drop for PrivatePane {
 
 #[test]
 fn succession_moves_only_sessions_viewing_the_predecessor() {
-    for held in [false, true] {
-        assert_viewers_follow_successor(held);
+    for (held, retained) in [(false, false), (true, false), (true, true)] {
+        assert_viewers_follow_successor(held, retained);
     }
 }
 
-fn assert_viewers_follow_successor(held: bool) {
+fn assert_viewers_follow_successor(held: bool, retained: bool) {
     use agent_runtime::{process, reading::Reading};
     use serde_json::{Value, json};
     use std::process::Stdio;
@@ -1116,6 +1116,25 @@ fn assert_viewers_follow_successor(held: bool) {
                 before,
                 "{viewer} while the transfer is held"
             );
+        }
+        if retained {
+            mux.tmux(&["set-option", "-w", "-t", previous, "remain-on-exit", "on"]);
+            mux.tmux(&["send-keys", "-t", &mux.pane, "Enter"]);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while mux
+                .tmux(&["display-message", "-pt", &mux.pane, "#{pane_dead}"])
+                .trim()
+                != "1"
+            {
+                assert!(Instant::now() < deadline, "the predecessor did not exit");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for (viewer, before) in viewers
+                .into_iter()
+                .zip([previous, previous, previous, lane])
+            {
+                assert_eq!(current(viewer), before, "{viewer} after predecessor exit");
+            }
         }
         let pane = mux.tmux(&[
             "list-panes",

@@ -1200,7 +1200,11 @@ fn names_pane_on(overseer: &Overseer, server: &Server) -> bool {
         && number("server_start") == Some(server.start)
 }
 
-fn follow_predecessor_window(successor: &Runner, overseer: &Overseer) {
+fn retire_predecessor<T>(
+    successor: &Runner,
+    overseer: &Overseer,
+    retire: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     // Move viewers before tmux can pick a fallback window on retirement.
     // Focus is best effort and does not decide retirement.
     if let (Some(pane), Some(previous)) = (
@@ -1210,6 +1214,7 @@ fn follow_predecessor_window(successor: &Runner, overseer: &Overseer) {
     {
         host::follow_window(pane, previous);
     }
+    retire()
 }
 
 /// The idle shell the publication closes: the session's one pane where it
@@ -1781,9 +1786,9 @@ fn succeed(
                             "note": "predecessor-binding-changed",
                         })));
                     }
-                    follow_predecessor_window(&ready, &overseer);
-                    let answer =
-                        operation.stop_transfer_predecessor(&overseer, &identity, &owns)?;
+                    let answer = retire_predecessor(&ready, &overseer, || {
+                        operation.stop_transfer_predecessor(&overseer, &identity, &owns)
+                    })?;
                     if operation
                         .transfer()
                         .is_some_and(|state| state.abort.is_some())
@@ -1886,13 +1891,14 @@ fn succeed(
                     }));
                 }
             }
-            follow_predecessor_window(&pane, &overseer);
             by
         }
     };
     // The predecessor's own window, closed by exact id on its proven server:
     // a handle of the record the publication settles.
-    let window = operation.close_overseer_window(&overseer)?;
+    let window = retire_predecessor(&pane, &overseer, || {
+        operation.close_overseer_window(&overseer)
+    })?;
 
     // --- Retired. From here a failure is a recoverable stopped transition.
     // The phase stays `delivered`: a reconcile reads the retirement from the
@@ -2760,7 +2766,9 @@ fn publish(
     }
     let window = match retired.window {
         Some(window) => window,
-        None => operation.close_overseer_window(retired.overseer)?,
+        None => retire_predecessor(pane, retired.overseer, || {
+            operation.close_overseer_window(retired.overseer)
+        })?,
     };
     let window_word = window.word();
     if operation.mixed()
@@ -4147,8 +4155,9 @@ fn resume_live_transfer(
             .as_ref()
             .is_some_and(|target| target.owns(name))
     };
-    follow_predecessor_window(&pane, overseer);
-    let stop = operation.stop_transfer_predecessor(overseer, &predecessor, &owns)?;
+    let stop = retire_predecessor(&pane, overseer, || {
+        operation.stop_transfer_predecessor(overseer, &predecessor, &owns)
+    })?;
     if let Some(cause) = pending_transfer_stop(&operation) {
         return Ok(operation.hold(json!({
             "retired": false, "note": "predecessor-retiring", "cause": cause, "stop": stop,

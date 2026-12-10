@@ -2087,6 +2087,100 @@ for _name, _reason in HERDR_SKIPS.items():
     setattr(HerdrSessionContract, _name, unittest.skip(_reason)(getattr(SessionContract, _name)))
 
 
+class PolicyRecoveryContract(unittest.TestCase):
+    def test_policy_recovery_retries_preparation_but_reconciles_a_lost_transfer(self):
+        module = runpy.run_path(str(SCRIPT.parent / "lib/session.py"))
+        Session, Refusal = module["Session"], module["Refusal"]
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                handoff = root / "state/handoff.md"
+                handoff.parent.mkdir()
+                handoff.write_text("# Handoff\n")
+                controller = {"harness": "copilot", "account": str(root / "caller"), "generation": 1,
+                              "pane": "%1", "session_id": "caller", "server": "2", "server_start": 3,
+                              "harness_pid": 4, "harness_start": "5", "cwd": str(root),
+                              "server_socket": str(root / "tmux.sock")}
+                status = {"recorded": controller, "live": True, "open_intents": [], "server_start": 3}
+                binding = module["controller_binding"](status)
+                successor = {"harness": "copilot", "account": str(root / "successor")}
+                room, ready = lost_reply, False
+                effects = []
+
+                def publish():
+                    status.update(recorded=dict(controller, **successor, generation=2, pane="%2",
+                                                session_id="successor"), open_intents=[])
+
+                def run(argv, **_):
+                    if argv[0] == "tmux":
+                        return subprocess.CompletedProcess(argv, 0, "jarvis\t@1\t" + status["recorded"]["pane"], "")
+                    self.assertEqual(Path(argv[0]).name, "agent-runtime")
+                    command = tuple(argv[1:3])
+                    result = {}
+                    if command == ("controller", "status"):
+                        result = status
+                    elif command == ("deliver", "--no-paste"):
+                        refusal = {"key": "deliver-refused", "fields": [["state", "managed-policy-failed"]]}
+                        return subprocess.CompletedProcess(argv, 1, json.dumps({"ok": False, "refusal": refusal}), "")
+                    elif command == ("controller", "handoff"):
+                        effects.append("handoff")
+                        body = Path(argv[argv.index("--body") + 1]).read_text()
+                        handoff.write_text("Start here: fixture generation=1\n\n" + body)
+                        result = {"generation": 1}
+                    elif command == ("controller", "successor"):
+                        effects.append("walk")
+                        result = {"expected": {"generation": 1}, "successor": successor if room else None}
+                    elif command == ("controller", "transfer"):
+                        effects.append("transfer")
+                        request = json.loads(Path(argv[argv.index("--request") + 1]).read_text())
+                        self.assertEqual(request["expected"]["generation"], 1)
+                        if lost_reply:
+                            status["open_intents"] = [{"id": "transfer", "op": "request-transfer",
+                                                       "target": "controller"}]
+                            return subprocess.CompletedProcess(argv, 75, "", "")
+                        publish()
+                    elif command == ("controller", "reconcile"):
+                        effects.append("reconcile")
+                        if ready:
+                            publish()
+                    else:
+                        self.fail(f"unexpected runtime command: {command}")
+                    return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "result": result}), "")
+
+                def session():
+                    instance = Session(root, env={})
+                    instance.path = root / "jarvis-session.json"
+                    instance.fleet_path = root / "fleet.json"
+                    instance.host = "tmux"
+                    return instance
+
+                instance = session()
+                instance.write(instance.fresh(None, None))
+                with patch.dict(Session.succeed.__globals__, {"environment": lambda *args, **kwargs: {}}), \
+                        patch.object(Session, "run", side_effect=run), contextlib.redirect_stderr(io.StringIO()):
+                    if lost_reply:
+                        with self.assertRaises(Refusal) as lost:
+                            instance.succeed(policy_failed=binding)
+                        self.assertEqual(lost.exception.reason, "launch-failed")
+                        answer, code = session().succeed(policy_failed=binding)
+                        self.assertEqual((answer["state"], code), ("handing-over", 0))
+                        ready = True
+                        with self.assertRaises(Refusal) as stale:
+                            session().succeed(policy_failed=binding)
+                        self.assertEqual(stale.exception.cause, "policy-controller-changed")
+                        self.assertEqual(effects, ["handoff", "walk", "transfer", "reconcile", "reconcile"])
+                    else:
+                        for _ in range(2):
+                            with self.assertRaises(Refusal) as refused:
+                                session().succeed(policy_failed=binding)
+                            self.assertEqual(refused.exception.reason, "handover-failed")
+                        room = True
+                        answer, code = session().succeed(policy_failed=binding)
+                        self.assertEqual((answer["account"], code), (successor["account"], 0))
+                        self.assertEqual(effects, ["handoff", "walk", "walk", "walk", "transfer"])
+                    self.assertEqual(status["recorded"]["generation"], 2)
+
+
 class FixtureLifetimeContract(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()

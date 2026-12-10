@@ -308,14 +308,14 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
         };
         assert_eq!(wake, expected, "{case}: {}", out.stderr);
         if completed && !continued {
-            let answer: Value = serde_json::from_str(&out.stdout).unwrap();
-            assert_eq!(answer["decision"], "block", "{case}: {answer}");
+            assert_copilot_block(&out);
         } else {
             assert!(out.stdout.is_empty(), "{case}: {}", out.stdout);
         }
     }
     fs::write(session.join("events.jsonl"), format!("{task}\n")).unwrap();
     let after_completion = copilot_turn(&world, &env, None);
+    assert_copilot_block(&after_completion);
     assert!(
         after_completion
             .keyed()
@@ -326,6 +326,7 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
     fs::remove_file(session.join("events.jsonl")).unwrap();
     fs::create_dir(session.join("events.jsonl")).unwrap();
     let unread = copilot_turn(&world, &env, None);
+    assert_copilot_block(&unread);
     let keys = unread.keyed();
     assert!(keys.contains(&"wake=unarmed"), "{}", unread.stderr);
     assert!(
@@ -338,6 +339,13 @@ fn copilot_turn_end_checks_its_own_pass_on_the_claims_log() {
         "{}",
         unread.stderr
     );
+}
+
+fn assert_copilot_block(out: &TurnOut) {
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let answer: Value = serde_json::from_str(&out.stdout)
+        .unwrap_or_else(|error| panic!("invalid Copilot Stop reply: {error}\n{}", out.stderr));
+    assert_eq!(answer["decision"], "block", "{answer}");
 }
 
 #[test]
@@ -362,6 +370,7 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
 
     let assert_armed = |armed: TurnOut| {
         assert_eq!(armed.code, 0, "{}", armed.stderr);
+        assert!(armed.stdout.is_empty(), "{}", armed.stdout);
         assert!(
             !armed.keyed().iter().any(|key| key.starts_with("wake")),
             "{}",
@@ -442,6 +451,7 @@ fn copilot_checks_the_configured_waiter_with_or_without_a_live_claim() {
         .collect();
     assert_armed(copilot_turn(&world, &no_wake, None));
     let completed = copilot_turn(&world, &env, Some(HookWaiter::Bash(vm_wake)));
+    assert_copilot_block(&completed);
     assert!(
         completed.keyed().contains(&"wake-stop=task-complete"),
         "{}",
