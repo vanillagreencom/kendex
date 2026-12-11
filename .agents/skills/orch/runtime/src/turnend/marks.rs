@@ -21,7 +21,7 @@ use super::answer::{Harness, Said};
 use super::controller;
 use super::identity::{Lane, shell_quoted};
 use super::model;
-use super::payload::{Caller, Leads, Payload};
+use super::payload::{Caller, Invalid, Leads, Payload};
 use super::role;
 use super::{Answer, Arm, Flow, Turn, Vars};
 use crate::marker::CONTEXT_RECORD;
@@ -914,6 +914,10 @@ impl<'a> Judge<'a> {
                 read
             }
             Harness::Pi | Harness::Copilot | Harness::Unlisted => {
+                let named = self.payload.context_window();
+                if let Err(invalid) = &named {
+                    turn.note(&Said::PayloadWindow, &invalid.0);
+                }
                 let off = match context::pi_compaction_on(
                     &self.pi_user_settings(),
                     &self.pi_project_settings(),
@@ -929,7 +933,7 @@ impl<'a> Judge<'a> {
                 let deadline = turn.deadline;
                 context::read_file(path, |text| {
                     context::pi(text, off, |model| {
-                        self.pi_reading_window(mailbox, model, &deadline)
+                        self.pi_reading_window(&named, mailbox, model, &deadline)
                     })
                 })
             }
@@ -1050,15 +1054,26 @@ impl<'a> Judge<'a> {
     }
 
     /// The window a Pi reading on `model` takes with compaction off: the
-    /// one the payload named, else the one this mailbox's record holds for
+    /// one the payload `named`, else the one this mailbox's record holds for
     /// the same session and model, else the one Pi's own model registry
-    /// holds, read within what is left of the turn end's deadline.
-    fn pi_reading_window(&self, mailbox: &Path, model: &str, deadline: &Deadline) -> Option<u64> {
-        if let Some(window) = self.payload.context_window {
-            return Some(window);
+    /// holds, read within what is left of the turn end's deadline. A window
+    /// named in a shape this install does not take is none: the window the
+    /// harness reported is unknown, and another source's figure may not be
+    /// it.
+    fn pi_reading_window(
+        &self,
+        named: &Result<Option<u64>, Invalid>,
+        mailbox: &Path,
+        model: &str,
+        deadline: &Deadline,
+    ) -> Option<u64> {
+        match named {
+            Ok(Some(window)) => Some(*window),
+            Ok(None) => self
+                .pi_record_window(mailbox, model)
+                .or_else(|| registry_window(model, &self.pi_agent_dir(), deadline)),
+            Err(_) => None,
         }
-        self.pi_record_window(mailbox, model)
-            .or_else(|| registry_window(model, &self.pi_agent_dir(), deadline))
     }
 
     /// The window this mailbox's record holds for the payload's session and

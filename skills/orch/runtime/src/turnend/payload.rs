@@ -37,7 +37,6 @@ pub struct Payload {
     /// back as for a payload carrying none.
     pub session: String,
     pub tool: String,
-    pub context_window: Option<u64>,
     /// The payload has Copilot's shape (`timestamp` or `sessionId`).
     pub copilot_call: bool,
     pub trigger: String,
@@ -125,17 +124,6 @@ impl Payload {
         let transcript = either("transcript_path", "transcriptPath")?;
         let session = either("session_id", "sessionId")?;
         let tool = either("tool_name", "toolName")?;
-        let context_window = match field("context_window") {
-            None => None,
-            Some(window) => {
-                let size = window.get("context_window_size").unwrap_or(window);
-                Some(whole(size).ok_or_else(|| {
-                    Invalid::of(format!(
-                        "context_window {window} must be a positive whole number or an object with a positive whole-number context_window_size"
-                    ))
-                })?)
-            }
-        };
         let copilot_call = value.get("timestamp").is_some() || value.get("sessionId").is_some();
         let trigger = text_of("trigger")?;
         let ack_by_caller = value.get("kendex_ack").and_then(Value::as_str) == Some("caller");
@@ -157,7 +145,6 @@ impl Payload {
             transcript,
             session: session_alphabet(session),
             tool,
-            context_window,
             copilot_call,
             trigger,
             ack_by_caller,
@@ -173,6 +160,22 @@ impl Payload {
     /// whose own forms it judges.
     pub fn field(&self, name: &str) -> Option<&Value> {
         self.value.get(name)
+    }
+
+    /// The context window the payload names, `Ok(None)` where it names
+    /// none. Read by the judgments that take a window, never at decode: a
+    /// shape this install does not take leaves those judgments unavailable,
+    /// not the halt and the mail of the same call unjudged.
+    pub fn context_window(&self) -> Result<Option<u64>, Invalid> {
+        let Some(window) = self.value.get("context_window").filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        let size = window.get("context_window_size").unwrap_or(window);
+        whole(size).map(Some).ok_or_else(|| {
+            Invalid::of(format!(
+                "context_window {window} must be a positive whole number or an object with a positive whole-number context_window_size"
+            ))
+        })
     }
 
     /// The CLI sends epoch milliseconds for `agentStop` and an ISO timestamp

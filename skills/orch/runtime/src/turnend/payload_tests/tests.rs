@@ -25,15 +25,11 @@ fn context_window_accepts_a_positive_whole_size_in_either_form() {
         (json!(null), Ok(None)),
     ] {
         let input = json!({"context_window": window}).to_string();
-        match Payload::decode(input.as_bytes(), false) {
-            Ok(payload) => {
-                assert_eq!(Ok(payload.context_window), expected, "{input}");
-            }
-            Err(cause) => {
-                assert_eq!(expected, Err(()), "refused {input}: {}", cause.0);
-                assert!(cause.0.contains("context_window"), "{}", cause.0);
-            }
-        }
+        let Ok(payload) = Payload::decode(input.as_bytes(), false) else {
+            panic!("the decode refused {input}, whose window only its readers judge");
+        };
+        let read = payload.context_window().map_err(|_| ());
+        assert_eq!(read, expected, "{input}");
     }
 }
 
@@ -59,12 +55,6 @@ fn an_unjudged_payload_holds_only_a_fresh_turn_end() {
             "claude",
             "stop",
             Some(r#"{"session_id":5,"stop_hook_active":true}"#),
-            false,
-        ),
-        (
-            "claude",
-            "stop",
-            Some(r#"{"context_window":"9","stop_hook_active":true}"#),
             false,
         ),
         ("claude", "halt", Some(r#"{"session_id":5}"#), false),

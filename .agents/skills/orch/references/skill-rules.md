@@ -396,6 +396,7 @@ On a harness that runs these hooks (`kendex show hook <name>` names the harnesse
 - The `lane-mail-deliver` hook hands over anything unread after each tool call, and the `lane-mail-check` hook at the turn end.
 - On Copilot CLI, the `lane-mail-start` and `lane-mail-prompt` hooks hand it over at session start and at each prompt.
 - While an unread halt stands, the `lane-mail-halt` hook refuses every tool call but the `lane-mail inbox` read that acknowledges it.
+  - A tool call whose hook payload the install cannot read or decode passes, halt included, reported under `lane-mail-check: payload=unreadable` or `payload=invalid-json`.
 
 Elsewhere a halt takes effect when an inbox read or an ask's wait hands it over. A `lane-mail wait` that hands over a halt acknowledges it, as an inbox read does.
 

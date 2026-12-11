@@ -1010,9 +1010,6 @@ fn a_payload_field_of_another_type_refuses_it_and_an_empty_payload_passes() {
         ("stop", r#"{"tool_name":{}}"#, true),
         ("stop", r#"{"agent_id":1}"#, true),
         ("stop", r#"{"trigger":true}"#, true),
-        ("stop", r#"{"context_window":0}"#, true),
-        ("stop", r#"{"context_window":1.5}"#, true),
-        ("stop", r#"{"context_window":"9"}"#, true),
         ("usage", r#"{"cwd":5}"#, true),
     ];
     for (arm, payload, refused) in rows {
@@ -1688,6 +1685,22 @@ fn a_halt_refuses_every_tool_call_but_the_read_that_acknowledges_it() {
     );
     let out = world.mail("claude", &["halt"], &call(&command));
     assert_eq!((out.code, out.stderr.as_str()), (0, ""), "the read passes");
+    // A context window in a shape this install does not take is read by
+    // no halt: the call is still refused and the read still passes.
+    let windowed = |command: &str| {
+        json!({"tool_name": "Bash", "tool_input": {"command": command},
+            "context_window": {"used_percentage": 4.5}})
+        .to_string()
+    };
+    let out = world.mail("claude", &["halt"], &windowed("ls"));
+    assert_eq!(out.code, 2, "{}", out.stderr);
+    assert_eq!(out.first(), "lane-mail-check: halt=h1");
+    let out = world.mail("claude", &["halt"], &windowed(&command));
+    assert_eq!(
+        (out.code, out.stderr.as_str()),
+        (0, ""),
+        "the read passes beside an unread window"
+    );
 
     let out = world.mail(
         "claude",
@@ -2837,7 +2850,7 @@ fn a_pi_reading_takes_its_window_from_the_payload_or_its_own_record() {
     let held = json!({"harness": "pi", "model": "p/m", "tokens": 1, "window": 1000,
         "session_id": "s1", "pane_key": null, "gap": null, "at": "2026-11-11T00:00:00Z"})
     .to_string();
-    let rows: &[(&str, Option<u64>, bool, i32, &str)] = &[
+    let rows: &[(&str, Option<Value>, bool, i32, &str)] = &[
         (
             r#"{"compaction":{"enabled":false}}"#,
             None,
@@ -2847,10 +2860,20 @@ fn a_pi_reading_takes_its_window_from_the_payload_or_its_own_record() {
         ),
         (
             r#"{"compaction":{"enabled":false}}"#,
-            Some(2000),
+            Some(json!(2000)),
             true,
             0,
             "lane-mail-check: account=unmeasured",
+        ),
+        // A window named in a shape this install does not take is said and
+        // left unread, never replaced by the record's: the record's window
+        // would put this reading at its mark.
+        (
+            r#"{"compaction":{"enabled":false}}"#,
+            Some(json!({"used_percentage": 4.5})),
+            true,
+            0,
+            "lane-mail-check: payload=window-unsupported",
         ),
         (
             r#"{"compaction":{"enabled":false}}"#,
