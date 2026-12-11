@@ -36,22 +36,58 @@ pub enum Unbound {
     },
 }
 
-/// The record of the session bound to the caller's own pane in `mailbox`:
+/// The record of the session bound to the caller's own pane:
 /// the record must name a session and the pane key the caller sits on, a
 /// caller and a record that both name none (a lane with no pane) being told
 /// apart by the session id alone, which the caller's own tool call wrote.
-pub fn bound_session(mailbox: &Path) -> Result<ContextRecord, Unbound> {
-    let record = mailbox.join(CONTEXT_RECORD);
+fn bound_session(
+    turn: &mut Turn,
+    vars: &Vars,
+    lane: &Lane,
+    item: &str,
+) -> Result<ContextRecord, Unbound> {
+    let record = lane.mail_root.join(item).join(CONTEXT_RECORD);
     let unrecorded = |cause: String| Unbound::Unrecorded {
         record: record.clone(),
         cause,
     };
     let text = std::fs::read_to_string(&record).map_err(|e| unrecorded(e.to_string()))?;
-    let bound = ContextRecord::parse(&text).map_err(unrecorded)?;
+    let mut bound = ContextRecord::parse(&text).map_err(&unrecorded)?;
     if bound.session_id.as_deref().is_none_or(str::is_empty) {
         return Err(unrecorded("the record names no session".to_owned()));
     }
-    let caller = role::pane_key(&Vars::read(false));
+    let mut caller = role::pane_key(vars);
+    let tmux_scrubbed = vars.tmux_socket.is_none() && vars.tmux_pane.is_none();
+    if bound.harness.as_deref() == Some(NativeHarness::Claude.name())
+        && (bound.pane_key.is_none() || tmux_scrubbed)
+    {
+        let settings =
+            marks::marks_settings(turn, &lane.root, vars.private_env).map_err(&unrecorded)?;
+        let launch_for = |item| {
+            crate::send::lane_record(&settings, item).map_err(|error| unrecorded(error.to_string()))
+        };
+        let caller_item = lane.item.as_deref();
+        let caller_launch = caller_item.map(launch_for).transpose()?.flatten();
+        if bound.pane_key.is_none() {
+            // Claude's hooks can write context without a pane key after Linux
+            // confinement strips the tmux selectors. The launch still has a pane.
+            bound.pane_key = if caller_item == Some(item) {
+                caller_launch.as_ref().and_then(local_claude_pane)
+            } else {
+                launch_for(item)?.as_ref().and_then(local_claude_pane)
+            };
+        }
+        if tmux_scrubbed && let Some(launch) = &caller_launch {
+            // Use the calling checkout's lane and its live process ancestry.
+            // An item argument or a mailbox's pane key cannot prove the caller.
+            caller = local_claude_pane(launch).filter(|_| {
+                matches!(
+                    crate::send::lead_call(&settings, launch),
+                    Some(ProcessReading::Live(_))
+                )
+            });
+        }
+    }
     if bound.pane_key != caller {
         return Err(Unbound::OtherPane {
             recorded: bound.pane_key,
@@ -59,6 +95,22 @@ pub fn bound_session(mailbox: &Path) -> Result<ContextRecord, Unbound> {
         });
     }
     Ok(bound)
+}
+
+fn local_claude_pane(lane: &crate::state::Lane) -> Option<String> {
+    if lane.harness.as_deref() != Some(NativeHarness::Claude.name())
+        || !lane
+            .host
+            .as_deref()
+            .is_none_or(|host| host.is_empty() || host == "local")
+        || lane.session_channel()
+        || lane.viewer()
+    {
+        return None;
+    }
+    let launch = lane.launch.as_ref()?;
+    let server = u32::try_from(launch.server?).ok()?;
+    Some(marker::pane_key(server, launch.pane.as_deref()?))
 }
 
 /// The model, effort and name of the session bound at the caller's pane,
@@ -89,9 +141,8 @@ pub fn session(private_env: bool) -> Answer {
         return controller_session(&mut turn, &vars, &lane, &payload)
             .unwrap_or_else(|cause| unnamed(format!("dir={} cause={cause}", dir.display())));
     };
-    let mailbox = lane.mail_root.join(item);
-    let path = mailbox.join(CONTEXT_RECORD);
-    let record = match bound_session(&mailbox) {
+    let path = lane.mail_root.join(item).join(CONTEXT_RECORD);
+    let record = match bound_session(&mut turn, &vars, &lane, item) {
         Ok(record) => record,
         Err(Unbound::Unrecorded { record, cause }) => {
             return unnamed(format!("record={} cause={cause}", record.display()));
@@ -344,7 +395,7 @@ fn admit(turn: &mut Turn, vars: &Vars, item: &str, checkpoint: bool) -> Flow<Str
     }
     let mailbox = lane.mail_root.join(item);
     let (harness, payload) = if lane.item.is_some() {
-        lane_payload(turn, &mailbox)?
+        lane_payload(turn, vars, &lane, item)?
     } else {
         standalone_payload(turn)?
     };
@@ -363,8 +414,8 @@ fn admit(turn: &mut Turn, vars: &Vars, item: &str, checkpoint: bool) -> Flow<Str
     judge_admission(turn, &judge, &mailbox, checkpoint)
 }
 
-fn lane_payload(turn: &mut Turn, mailbox: &Path) -> Flow<(Harness, Payload)> {
-    let record = match bound_session(mailbox) {
+fn lane_payload(turn: &mut Turn, vars: &Vars, lane: &Lane, item: &str) -> Flow<(Harness, Payload)> {
+    let record = match bound_session(turn, vars, lane, item) {
         Ok(record) => record,
         Err(Unbound::Unrecorded { record, cause }) => {
             return Err(turn.refuse(Said::SessionUnrecorded(record), &cause));
