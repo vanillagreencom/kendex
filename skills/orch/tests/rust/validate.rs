@@ -6276,6 +6276,42 @@ fn a_later_conflict_selects_from_its_standing_conflict_pass_else_the_whole_branc
     }
 }
 
+#[test]
+fn an_empty_narrowed_conflict_passes_without_running_the_selector() {
+    let w = World::new();
+    let ci = ci_world(&w, "queue-required");
+    let fork = w.commit_files(&[
+        ("kendex.settings.toml", QUEUE_ONLY_SETTINGS),
+        ("queue.rs", "original\n"),
+    ]);
+    let resolved = [("queue.rs", "resolved\n")];
+    let first_base = w.restack_onto(&fork, &[("queue.rs", "upstream\n")], &resolved);
+    let source = w.head();
+    let first = directory(&w.conflict_run(&ci, &first_base, "0", &w.root.join("first-selected")));
+    assert_eq!(field(&read_record(&w, &first), "verdict"), "pending");
+
+    let base = w.move_base(&[("upstream-only.rs", "pub fn on_base() {}\n")], &resolved);
+    let head = w.head();
+    let selected = w.root.join("second-selected");
+    let out = w.conflict_run(&ci, &base, "1", &selected);
+    let dir = directory(&out);
+    assert!(!selected.exists(), "selector ran: {}", text(&out));
+    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+    assert!(run_file(&dir, "paths").is_empty());
+    let record = read_record(&w, &dir);
+    assert_eq!(field(&record, "verdict"), "pending");
+    let start = run_file(&dir, "start");
+    assert_eq!(field(&start, "validate-mode"), "ci");
+    assert_eq!(field(&start, "ci-event"), "merge_group");
+    assert_eq!(field(&start, "restack-conflict-source"), source);
+    let comparison = field(&start, "class-base");
+    assert_eq!(
+        git(&w.worktree, &["rev-parse", &format!("{comparison}^")]),
+        base
+    );
+    assert_eq!(w.conflict_publication(&head, &head, &base, &[]), "exact");
+}
+
 /// A later conflict narrows only when every path its trial merge conflicts
 /// on is among the paths the resolution changed. Where the resolution
 /// equals git's own pick, as for a binary or a file the source deleted
