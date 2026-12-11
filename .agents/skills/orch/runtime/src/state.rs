@@ -291,9 +291,22 @@ impl ExcusedChecks {
         self.0.iter().any(|check| check == name)
     }
 
+    /// The names as the validation command's `DEV_VALIDATE_EXCUSED` carries
+    /// them, joined with commas. Commands split that value on commas, so a
+    /// name holding commas reads back as its parts and a command matches a
+    /// check by its parts.
     pub(crate) fn csv(&self) -> String {
         self.0.join(",")
     }
+}
+
+/// Why `name` is not a check name as a `FAILING:` list prints it: empty or
+/// padded with whitespace.
+pub fn check_name(name: &str) -> std::result::Result<(), String> {
+    if name.is_empty() || name.trim() != name {
+        return Err(format!("{name:?}"));
+    }
+    Ok(())
 }
 
 impl PartialEq for ExcusedChecks {
@@ -322,8 +335,7 @@ impl Exception {
         Ok(exception)
     }
 
-    /// An exception excuses at least one check, each named as a
-    /// receipt's `FAILING:` list names it.
+    /// An exception excuses at least one check, each a [`check_name`].
     pub fn check(&self) -> std::result::Result<(), String> {
         if self.authorization.id.trim().is_empty() {
             return Err("id=empty".into());
@@ -331,15 +343,11 @@ impl Exception {
         if self.excused.0.is_empty() {
             return Err("excused=empty".into());
         }
-        match self
-            .excused
+        self.excused
             .0
             .iter()
-            .find(|name| name.is_empty() || name.trim() != name.as_str() || name.contains(','))
-        {
-            Some(name) => Err(format!("excused={name:?}")),
-            None => Ok(()),
-        }
+            .try_for_each(|name| check_name(name))
+            .map_err(|name| format!("excused={name}"))
     }
 }
 

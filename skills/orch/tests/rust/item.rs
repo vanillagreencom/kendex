@@ -4615,18 +4615,28 @@ mod dev_artifacts {
     }
 
     /// Each check a `FAILING:` list names is its own finding record, and an
-    /// exception excuses it by that name: a list split by a semicolon would
-    /// store two failed checks as one, so the writer refuses it unwritten.
+    /// exception excuses it by that name. A list the writer cannot store
+    /// name by name refuses unwritten: a text split by a semicolon would
+    /// store two failed checks as one, and the list form takes
+    /// `--validate FAILING` with at least one name an exception could hold.
     #[test]
-    fn a_failing_list_records_each_comma_named_check_and_a_semicolon_list_is_refused() {
+    fn a_failing_list_records_each_named_check_and_an_unstorable_list_is_refused() {
         let w = World::new();
         w.stamp("r1");
         let items = ["--item", "1", "Applied", "x"];
-        refused(
-            &w.write("r1", "fix", "FAILING: lint; unit", &items),
-            "invalid-validate",
-        );
-        assert!(!w.receipt_path("r1").exists());
+        // (validate, the --failing names)
+        let refusals: [(&str, &[&str]); 4] = [
+            ("FAILING: lint; unit", &[]),
+            ("FAILING: lint", &["lint"]),
+            ("FAILING", &[]),
+            ("FAILING", &[" lint"]),
+        ];
+        for (validate, names) in refusals {
+            let mut args: Vec<&str> = names.iter().flat_map(|n| ["--failing", *n]).collect();
+            args.extend(items);
+            refused(&w.write("r1", "fix", validate, &args), "invalid-validate");
+            assert!(!w.receipt_path("r1").exists(), "{validate} {names:?}");
+        }
         result(&w.write("r1", "fix", "FAILING: lint, unit", &items));
         w.check("r1");
         let records = w.doc()["finding_occurrences"]["records"].clone();
@@ -6979,6 +6989,52 @@ esac
         );
         assert_eq!(unbegun["verdict"], "retry", "{unbegun}");
         assert_eq!(unbegun["reason"], "exception_unbegun");
+    }
+
+    /// An exception excuses a check whose name holds commas, as a CI step's
+    /// name can: the round begins with it, the receipt names each failing
+    /// check whole in its list form, and the check answers `accept-excused`
+    /// and records each check as one finding. The defect: `begin-round`
+    /// refused such a name, and a `FAILING:` text splits it at its commas.
+    #[test]
+    fn an_exception_excuses_a_check_whose_name_holds_commas() {
+        let w = World::new();
+        let gate = "Supply-chain gate (advisories, licenses, bans, sources)";
+        let exception = json!({"by": "overseer", "id": "E-1", "excused": [gate, "unit"]});
+        let round =
+            w.begin_with(&json!({"op": "begin-round", "kind": "dev", "exception": exception}));
+        w.commit("app.txt");
+        let dir = w.validated(&round, FAILING_RUN);
+        let cited = w.root.join("exception.json");
+        fs::write(&cited, exception.to_string()).unwrap();
+        let written = result(&w.write(
+            &round,
+            "implement",
+            "FAILING",
+            &[
+                "--failing",
+                gate,
+                "--failing",
+                "unit",
+                "--validate-run-dir",
+                dir.to_str().unwrap(),
+                "--exception-file",
+                cited.to_str().unwrap(),
+            ],
+        ));
+        let receipt: Value =
+            serde_json::from_str(&fs::read_to_string(written["path"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(receipt["failing"], json!([gate, "unit"]), "{receipt}");
+        let answer = result(&w.call(&["dev-return", "check"], &round, &[]));
+        assert_eq!(answer["verdict"], "accept-excused", "{answer}");
+        let recorded: Vec<_> = w.doc()["finding_occurrences"]["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["check"].as_str().map(str::to_owned))
+            .collect();
+        assert_eq!(recorded, [gate, "unit"], "{recorded:?}");
     }
 
     /// The worker never grants an exception: a receipt cites only the one
