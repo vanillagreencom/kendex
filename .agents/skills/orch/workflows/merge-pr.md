@@ -387,12 +387,12 @@ Use `-C` and absolute paths, never `cd &&` chains.
    - Keep its reply as that step says.
    - A nonzero exit records `validation-proof-missing` by [merge-contracts.md § Stop routes](../references/merge-contracts.md#stop-routes).
 
-   **Consumer notice.** Before a direct attempt, queue arm or re-arm, apply [publication.md § PR body](../references/publication.md#pr-body) to the prepared diff and the live PR body. Where it requires a notice, confirm delivery for the union of named consumer projects and unread repositories. If the notice, recipient list or receipts are incomplete or unreadable, keep the PR unarmed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) while resolving them. The main push can trigger refresh as soon as the PR lands.
+   **Consumer notice.** Before a direct attempt, queue arm or re-arm, apply [publication.md § PR body](../references/publication.md#pr-body) to the prepared diff and the live PR body's `## Callers` section. Where it requires a notice, read the receipts there for the union of named consumer projects and unread repositories. If the notice, recipient list or required receipts are incomplete or unreadable there, keep the PR unarmed through [Unarm at a stop](merge-pr-restack.md#unarm-at-a-stop) while resolving them. The main push can trigger refresh as soon as the PR lands.
 
-   - The overseer sends the notice once for each consumer through [peer mail](../references/peer-mail.md#addressing), with the PR link and item ID. A lane asks its own overseer through [Lane mail](../references/skill-rules.md#lane-mail) and waits for the recorded receipts. A lane with the `session` channel hands the pending notice back under that same section.
+   - On retry, reuse receipts already in `## Callers` for the same PR, consumer and notice. The overseer sends the notice once for each consumer through [peer mail](../references/peer-mail.md#addressing), with the PR link and item ID when there is one. A lane asks its own overseer through [Lane mail](../references/skill-rules.md#lane-mail) and waits for the receipts in `## Callers`. A lane with the `session` channel hands the pending notice back under that same section.
    - Use Jarvis's registered mailbox through the same peer send when `overseer-absent` confirms absence or `no-reader` confirms the recorded overseer is offline. Keep the consumer name in the notice to Jarvis. Record any receipt from the consumer mailbox as well. A receipt with `reader-unjudged` confirms the append. An unreadable record or other failed send leaves delivery unresolved.
-   - Record each confirmed sent ID on the item with the PR, consumer, recipient and notice it covers. Use a PR comment when there is no tracker item. On retry, reuse receipts for the same PR, consumer and notice. Resolve an uncertain send or comment write from its existing record before retrying it.
-   - Continue only when the live head and notice still match and every recipient has a confirmed receipt recorded. A moved head returns to § 3. A changed notice or recipient list repeats this check. An unresolved delivery hands back through [Stop routes](../references/merge-contracts.md#stop-routes).
+   - Use the PR body's `## Callers` as the sole record of each confirmed sent notice ID and its receipt, including the receipt time. Bind each entry to the PR, consumer, recipient and notice it covers. Resolve an uncertain send from the existing peer-mail record before retrying the send. For an uncertain body write, reread the live `## Callers` section before retrying the write.
+   - Reread the live PR body. Continue only when the live head and notice still match and `## Callers` holds a confirmed receipt for every required recipient. A moved head returns to § 3. A changed notice or recipient list repeats this check. An unresolved delivery hands back through [Stop routes](../references/merge-contracts.md#stop-routes).
 
    **Merge route.** `pr-merge` picks the route, and no step here judges it.
 
@@ -615,7 +615,7 @@ Use `-C` and absolute paths, never `cd &&` chains.
 
 6. **Verify the project and close the item out.**
 
-   For a merged PR that required a consumer notice, including an already-merged entry or resumed close-out, check the recorded receipts against the PR's merge time. Report missing, unreadable or late receipts in § 6 and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
+   For a merged PR that required a consumer notice, including an already-merged entry or resumed close-out, read every required receipt from `## Callers` in the merged PR's live body. Check that each receipt time precedes GitHub's `mergedAt` for that PR. Report missing, unreadable or late receipts in § 6 and carry them to the overseer. Receipts sent before merge prove delivery before the merge-triggered refresh.
 
    If verification, a required record read or copy, or close-out fails, keep the worktree. Report the diagnostic in § 6 and take § 7's unfinished close-out route.
 
@@ -727,6 +727,7 @@ Worktree `[WORKTREE_PATH]` gone / standing — [cause]
   - Omit the line only where § 4 found no issue worktree.
 - The `tmp/ close-out` line carries the archive step 6's close-out reported, its refusal key, or, in a confined lane, `left to the overseer's close`. Omit it where that step never ran.
 - Add a `Review gate` row only where the merge did not proceed on a plain `approved` verdict: `⚠️ reviewer-down proceed (no reviewer posted; PR_REVIEW_ON_TIMEOUT=proceed)` or `⚠️ forced (user override)`.
+- Add a `Consumer notice` row for a PR that required a notice. Report whether `## Callers` in the merged PR body proves delivery before merge, and name each recipient whose receipt is missing, unreadable or late.
 
 For `merge-pr all`, add the cross-PR analysis and a merge table:
 
