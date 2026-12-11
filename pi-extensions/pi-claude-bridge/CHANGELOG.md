@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.4
+
+- When two Pi sessions open the same saved transcript and hold different conversations, each saves a session marker that names only its own Claude session.
+
 ### 5.2.3
 
 - Pi Claude keeps recording connector calls and Claude session state in each open Pi transcript after another session closes.

@@ -24,7 +24,7 @@ import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsMana
 import activateBridge, { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/index.ts";
 import { MODELS as BUNDLED_MODELS } from "../src/models.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
-import { getSharedSession, hasLiveLaneOwner, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
+import { __testSharedSessionLaneCount, getSharedSession, hasLiveLaneOwner, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { CONNECTOR_CALL_CUSTOM_TYPE, setConnectorCallAuditSink } from "../src/connector-audit.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
 import { __testSetSdkQueryFactory } from "../src/sdk-query.ts";
@@ -268,6 +268,7 @@ for (const [setup, sharedRuntime, reuseId] of [
 ]) {
 	it(`writes a surviving Pi SDK runner's audit and persistence with ${setup}`, (t) => withTempConfigDir(async (cwd) => {
 		useTempSessionConfig(t, cwd);
+		const lanesBefore = __testSharedSessionLaneCount();
 		const survivor = await openPiSession(cwd);
 		const manager = reuseId ? SessionManager.inMemory(cwd, {}, [survivor.sessionManager.getHeader()]) : SessionManager.inMemory(cwd);
 		const outgoing = await openPiSession(cwd, manager, sharedRuntime ? survivor.modelRuntime : undefined);
@@ -292,9 +293,8 @@ for (const [setup, sharedRuntime, reuseId] of [
 		const prompt = async (session, phase) => {
 			toolUseId = `toolu_fresh_${phase}`;
 			childSessionId = `offline-child-${phase}`;
-			// The reused-ID managers represent the same saved conversation.
-			const text = reuseId && phase.endsWith("_before") ? "Check the connector" : `Check the connector ${phase}`;
-			await session.prompt(text);
+			// Distinct opening prompts give reused-ID managers distinct conversations.
+			await session.prompt(`Check the connector ${phase}`);
 			// Pi's message_end schedules the marker for the next timer turn.
 			await new Promise((resolve) => setTimeout(resolve, 0));
 			turns.get(session).push({ toolUseId, childSessionId });
@@ -333,6 +333,7 @@ for (const [setup, sharedRuntime, reuseId] of [
 		} finally {
 			survivor.dispose();
 		}
+		assert.equal(__testSharedSessionLaneCount(), lanesBefore, "disposed runners release their Claude session records");
 	}));
 }
 

@@ -34977,7 +34977,7 @@ var init_core_m9ncxr5j = __esm({
 
 // src/index.ts
 import { AsyncResource } from "node:async_hooks";
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import * as piAi2 from "@earendil-works/pi-ai";
 
 // node_modules/zod/v3/helpers/util.js
@@ -46674,6 +46674,7 @@ function deleteQueryLane(sessionId) {
 
 // src/bridge-state.ts
 import { AsyncLocalStorage as AsyncLocalStorage3 } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 
 // src/tool-pairing-audit.ts
 function contentBlocks(content) {
@@ -46803,21 +46804,30 @@ function getExtensionApi() {
   const owner = sessionOwner.getStore();
   return owner ? owner.api : testExtensionApi;
 }
+function sessionKey(laneId) {
+  const owner = sessionOwner.getStore();
+  if (!owner) return laneId;
+  return owner.key === void 0 ? null : `${owner.key}\0${laneId ?? ""}`;
+}
 function getSharedSession() {
   const store = sharedSessionLaneStore();
-  const sessionId = currentRequestLaneId();
-  return sessionId === void 0 ? store.defaultSession : store.sessions.get(sessionId) ?? null;
+  const key = sessionKey(currentRequestLaneId());
+  if (key === null) return null;
+  return key === void 0 ? store.defaultSession : store.sessions.get(key) ?? null;
 }
 function setSharedSession(next) {
   const store = sharedSessionLaneStore();
-  const sessionId = currentRequestLaneId();
-  if (sessionId === void 0) store.defaultSession = next;
-  else store.sessions.set(sessionId, next);
+  const key = sessionKey(currentRequestLaneId());
+  if (key === null) return;
+  if (key === void 0) store.defaultSession = next;
+  else store.sessions.set(key, next);
 }
 function deleteSharedSessionLane(sessionId) {
   const store = sharedSessionLaneStore();
-  if (sessionId === void 0) store.defaultSession = null;
-  else store.sessions.delete(sessionId);
+  const key = sessionKey(sessionId);
+  if (key === null) return;
+  if (key === void 0) store.defaultSession = null;
+  else store.sessions.delete(key);
 }
 function clearSharedSessionLanes() {
   const store = sharedSessionLaneStore();
@@ -46859,17 +46869,22 @@ function hasLiveLaneOwner(sessionId) {
   return sharedSessionLaneStore().liveOwners?.has(sessionId) === true;
 }
 function retainSessionOwner(sessionId, api, ui2) {
-  const owners = sharedSessionLaneStore().liveOwners ??= /* @__PURE__ */ new Map();
+  const store = sharedSessionLaneStore();
+  const owners = store.liveOwners ??= /* @__PURE__ */ new Map();
   owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
   const owner = {
     api,
     ui: ui2,
+    key: randomUUID(),
     release() {
       const count = owners.get(sessionId) - 1;
       if (count === 0) owners.delete(sessionId);
       else owners.set(sessionId, count);
+      const prefix = `${owner.key}\0`;
+      for (const key of store.sessions.keys()) if (key.startsWith(prefix)) store.sessions.delete(key);
       owner.api = void 0;
       owner.ui = void 0;
+      owner.key = void 0;
     }
   };
   return owner;
@@ -47742,7 +47757,7 @@ function spawnClaudeCodeWithDiagnostics(options) {
 }
 
 // node_modules/cc-session-io/dist/chunk-7RWUSC7F.js
-import { randomUUID } from "crypto";
+import { randomUUID as randomUUID2 } from "crypto";
 import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync2, appendFileSync as appendFileSync2, existsSync as existsSync3, rmSync } from "fs";
 import { dirname as dirname5 } from "path";
 import { readFileSync as readFileSync4 } from "fs";
@@ -47932,10 +47947,10 @@ function generateSlug() {
   return `${pick2(ADJECTIVES)}-${pick2(ADJECTIVES)}-${pick2(NOUNS)}`;
 }
 function syntheticMessageId() {
-  return `msg_syn_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  return `msg_syn_${randomUUID2().replace(/-/g, "").slice(0, 24)}`;
 }
 function syntheticRequestId() {
-  return `req_syn_${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  return `req_syn_${randomUUID2().replace(/-/g, "").slice(0, 24)}`;
 }
 var Session = class {
   sessionId;
@@ -47982,7 +47997,7 @@ var Session = class {
     );
   }
   baseFields() {
-    const uuid3 = randomUUID();
+    const uuid3 = randomUUID2();
     const record2 = {
       uuid: uuid3,
       parentUuid: this._lastUuid,
@@ -48063,7 +48078,7 @@ var Session = class {
   addToolCalls(calls, opts) {
     const toolUseBlocks = calls.map((c4) => ({
       type: "tool_use",
-      id: `toolu_syn_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+      id: `toolu_syn_${randomUUID2().replace(/-/g, "").slice(0, 20)}`,
       name: c4.name,
       input: c4.input
     }));
@@ -48152,7 +48167,7 @@ function deleteSession(sessionId, projectPath, claudeDir) {
   removeSessionFiles(jsonlPath);
 }
 function createSession(opts) {
-  const sessionId = opts.sessionId ?? randomUUID();
+  const sessionId = opts.sessionId ?? randomUUID2();
   const projectPath = normalizeProjectPath(opts.projectPath);
   const jsonlPath = getSessionPath(sessionId, projectPath, opts.claudeDir);
   return new Session({
@@ -53036,7 +53051,7 @@ function onPiHistoryReplaced(event) {
 }
 function streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels) {
   const piOneShot = options?.cacheRetention === "none";
-  const laneId = piOneShot ? `one-shot:${randomUUID2()}` : options?.sessionId;
+  const laneId = piOneShot ? `one-shot:${randomUUID3()}` : options?.sessionId;
   const releaseEphemeralLane = () => {
     if (!piOneShot || laneId === void 0) return;
     deleteSharedSessionLane(laneId);

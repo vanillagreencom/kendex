@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import { type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { DEBUG, debug, diagDump, diagGuidance, diagLogPath } from "./debug.js";
 import { type QueryContext } from "./query-state.js";
@@ -49,13 +50,15 @@ export interface SessionState {
 	forceRotate?: boolean;
 }
 
-// Claude session state is scoped to Pi's provider `sessionId`. Parent and child
-// agents can load separate copies of the extension module while sharing the
-// primary provider closure, so the lane registry must live on globalThis rather
-// than in one module instance. The versioned symbol prevents an incompatible
-// future store shape from being mistaken for this one.
+// Claude session state is scoped to Pi's provider `sessionId` and the runner
+// that sent the request. Parent and child agents can load separate copies of
+// the extension module while sharing the primary provider closure, so the lane
+// registry must live on globalThis rather than in one module instance. The
+// versioned symbol prevents an incompatible future store shape from being
+// mistaken for this one.
 interface SharedSessionLaneStoreV1 {
 	defaultSession: SessionState | null;
+	// See sessionKey for the key.
 	sessions: Map<string, SessionState | null>;
 	// Independent runners can open the same transcript ID. Older copies of
 	// the bridge can initialize this store before owner counts are available.
@@ -77,6 +80,10 @@ function sharedSessionLaneStore(): SharedSessionLaneStoreV1 {
 interface SessionOwner {
 	api?: ExtensionAPI;
 	ui?: ExtensionUIContext;
+	// Prefix of this runner's records in the shared lane store. Unset once
+	// released, so a query that ends after its runner closed neither reads nor
+	// recreates a record.
+	key?: string;
 	release: () => void;
 }
 
@@ -110,25 +117,37 @@ export function getExtensionApi(): ExtensionAPI | undefined {
 	return owner ? owner.api : testExtensionApi;
 }
 
+// Independent runners can reuse one transcript ID with different
+// conversations, so a runner's record is keyed by its owner as well as the
+// lane. A request no runner owns (a direct host call) keeps the lane key.
+// Undefined selects the default lane; null is a released runner's.
+function sessionKey(laneId: string | undefined): string | undefined | null {
+	const owner = sessionOwner.getStore();
+	if (!owner) return laneId;
+	return owner.key === undefined ? null : `${owner.key}\0${laneId ?? ""}`;
+}
+
 export function getSharedSession(): SessionState | null {
 	const store = sharedSessionLaneStore();
-	const sessionId = currentRequestLaneId();
-	return sessionId === undefined
-		? store.defaultSession
-		: (store.sessions.get(sessionId) ?? null);
+	const key = sessionKey(currentRequestLaneId());
+	if (key === null) return null;
+	return key === undefined ? store.defaultSession : (store.sessions.get(key) ?? null);
 }
 
 export function setSharedSession(next: SessionState | null): void {
 	const store = sharedSessionLaneStore();
-	const sessionId = currentRequestLaneId();
-	if (sessionId === undefined) store.defaultSession = next;
-	else store.sessions.set(sessionId, next);
+	const key = sessionKey(currentRequestLaneId());
+	if (key === null) return;
+	if (key === undefined) store.defaultSession = next;
+	else store.sessions.set(key, next);
 }
 
 export function deleteSharedSessionLane(sessionId: string | undefined): void {
 	const store = sharedSessionLaneStore();
-	if (sessionId === undefined) store.defaultSession = null;
-	else store.sessions.delete(sessionId);
+	const key = sessionKey(sessionId);
+	if (key === null) return;
+	if (key === undefined) store.defaultSession = null;
+	else store.sessions.delete(key);
 }
 
 export function clearSharedSessionLanes(): void {
@@ -200,17 +219,22 @@ export function hasLiveLaneOwner(sessionId: string): boolean {
 }
 
 export function retainSessionOwner(sessionId: string, api: ExtensionAPI, ui: ExtensionUIContext): SessionOwner {
-	const owners = sharedSessionLaneStore().liveOwners ??= new Map();
+	const store = sharedSessionLaneStore();
+	const owners = store.liveOwners ??= new Map();
 	owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
 	const owner: SessionOwner = {
 		api,
 		ui,
+		key: randomUUID(),
 		release() {
 			const count = owners.get(sessionId)! - 1;
 			if (count === 0) owners.delete(sessionId);
 			else owners.set(sessionId, count);
+			const prefix = `${owner.key}\0`;
+			for (const key of store.sessions.keys()) if (key.startsWith(prefix)) store.sessions.delete(key);
 			owner.api = undefined;
 			owner.ui = undefined;
+			owner.key = undefined;
 		},
 	};
 	return owner;
