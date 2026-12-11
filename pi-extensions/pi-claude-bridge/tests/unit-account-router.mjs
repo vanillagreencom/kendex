@@ -14,12 +14,16 @@ import {
 
 
 describe("subscriberProfileEnv", () => {
-	it("keeps the launch token only for the same credential store", () => {
+	it("keeps the launch token only when config and credential store match", () => {
+		const home = "/home/fixture";
+		const defaultDir = join(home, ".claude");
 		const rows = [
 			["same config, different launch store", "/profiles/max", "/profiles/max", "launch-token", undefined, "/profiles/other"],
 			["same config, explicit default launch store", "/profiles/max", "/profiles/max", "launch-token", undefined, ""],
-			["different configs, same selected store", "/profiles/max", "/profiles/other", "launch-token", "launch-token", "/profiles/max"],
-			["default profile matches explicit default store", undefined, "/profiles/other", "launch-token", "launch-token", ""],
+			["same credential file, different Keychain selectors", defaultDir, defaultDir, "launch-token", undefined, ""],
+			["different configs, same selected store", "/profiles/max", "/profiles/other", "launch-token", undefined, "/profiles/max"],
+			["different configs, same default store", undefined, "/profiles/other", "launch-token", undefined, ""],
+			["same config and matching launch override", "/profiles/max", "/profiles/max", "launch-token", "launch-token", "/profiles/max"],
 			["launch profile", "/profiles/max", "/profiles/max", "launch-token", "launch-token"],
 			["different profile", "/profiles/other", "/profiles/max", "launch-token", undefined],
 			["folder login fallback", "/profiles/max", "/profiles/max", undefined, undefined],
@@ -34,6 +38,7 @@ describe("subscriberProfileEnv", () => {
 		];
 		for (const [label, configDir, launchDir, token, expectedToken, secureDir] of rows) {
 			const launchEnv = {
+				HOME: home,
 				CLAUDE_CONFIG_DIR: launchDir,
 				CLAUDE_CODE_OAUTH_TOKEN: token,
 				CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir,
