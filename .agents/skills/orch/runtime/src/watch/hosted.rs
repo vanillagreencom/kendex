@@ -56,7 +56,7 @@ use super::events::Event;
 use super::github::{FinishedDelivery, FinishedMerge, finished_merge};
 use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
-    lane_name, set, standing_record, step_of, validation_runs_of, watch_state_dir,
+    lane_name, set, standing_record, step_of, validation_runs_of,
 };
 use super::tracker::{QUOTA_ROW, Quota};
 use crate::marker;
@@ -2474,8 +2474,7 @@ fn close_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// close this runtime did not see end, named as the operator's lane as the
 /// pass's failure and never closed again; a directory or a marker that
 /// cannot be read is the pass's failure and never "no marker".
-pub fn prune_close_markers(pass: &Pass, out: &mut Produced) {
-    let dir = watch_state_dir(pass.claim_store);
+pub(super) fn prune_close_markers(dir: &Path, lanes: &[Lane], out: &mut Produced) {
     let markers = match close_markers(dir) {
         Ok(markers) => markers,
         Err(cause) => {
@@ -2498,7 +2497,7 @@ pub fn prune_close_markers(pass: &Pass, out: &mut Produced) {
                 continue;
             }
         };
-        let stands = pass.fleet.lanes.iter().any(|l| {
+        let stands = lanes.iter().any(|l| {
             l.status.in_flight() && l.item == marker.item && l.launched_at == marker.launch
         });
         if stands {
@@ -2559,7 +2558,8 @@ fn close_once(
     out: &mut Produced,
 ) -> Option<Closed> {
     let item = &lane.item;
-    let path = close_marker_path(watch_state_dir(pass.claim_store), item);
+    let dir = pass.lane_files_dir();
+    let path = close_marker_path(&dir, item);
     let marker = CloseMarker {
         item: item.clone(),
         reason: reason.to_owned(),
@@ -2583,8 +2583,7 @@ fn close_once(
             return None;
         }
     }
-    let dir = watch_state_dir(pass.claim_store);
-    let request = close_request_path(dir, item);
+    let request = close_request_path(&dir, item);
     let (closed, observation) =
         match write_request(&request, &close_request(lane, reason, delivery)) {
             Ok(()) => run_close(pass.scripts, pass.state_dir, &request),
@@ -4427,6 +4426,115 @@ fn park_result(item: &str, closed: &Closed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plants the detached relaunch receipt and interrupted close request in the test's shared watch directory"
+    )]
+    fn shared_watch_files_are_read_and_removed_only_by_the_writing_fleet() {
+        use super::super::lanes::{fleet_watch_state_dir, watch_state_dir};
+        use super::super::overseer::{relaunch_exit_path, relaunch_outcomes};
+        use crate::ops::wall;
+        use crate::state::{FleetState, Record};
+        use std::time::Duration;
+
+        for legacy in [false, true] {
+            let world = tempfile::tempdir().unwrap();
+            let root = world.path().canonicalize().unwrap();
+            let claim_store = root.join("shared").join("claims");
+            let fleet_path = |name| agent_runtime::record::fleet_path(&root.join(name));
+            let owner_path = fleet_path("a");
+            let other_path = fleet_path("b");
+            let owner = fleet_watch_state_dir(&claim_store, &owner_path);
+            let other = fleet_watch_state_dir(&claim_store, &other_path);
+            // The same item/window in both records cannot identify the writer.
+            let item = "KEN-1";
+            let window = "gh-2";
+            let launch = "2026-11-29T00:00:00Z";
+            let fleet = |path, status, launched_at| {
+                let record = serde_json::json!({"lanes": [{
+                    "item": item, "window": window, "status": status, "launched_at": launched_at
+                }]});
+                FleetState::view(path, record.as_object().unwrap()).unwrap()
+            };
+            let done = fleet(&owner_path, "done", launch);
+            let running = fleet(&other_path, "running", "2026-11-29T00:01:00Z");
+            let relaunch_dir = if legacy {
+                watch_state_dir(&claim_store)
+            } else {
+                &owner
+            };
+            let marker = wall::relaunch_marker_path(relaunch_dir, window);
+            let log = wall::relaunch_log_path(owner_path.parent().unwrap(), item);
+            wall::write_relaunch_marker(&marker, item, 10, &log).unwrap();
+            let exit = relaunch_exit_path(&marker);
+            std::fs::write(&exit, "3\n").unwrap();
+
+            let close = close_marker_path(&owner, item);
+            let request = close_request_path(&owner, item);
+            let close_record = CloseMarker {
+                item: item.to_owned(),
+                reason: KEEP_REASON.to_owned(),
+                at: 10,
+                launch: Some(launch.to_owned()),
+            };
+            assert!(matches!(
+                write_marker(&close, &close_record),
+                Ok(Written::Created)
+            ));
+            write_request(&request, &close_request(&done.lanes[0], KEEP_REASON, None)).unwrap();
+
+            let outcomes = |files, fleet| {
+                relaunch_outcomes(
+                    files,
+                    fleet,
+                    Duration::from_secs(60),
+                    100,
+                    &Default::default(),
+                    &|_| unreachable!("numeric failure has no slot to release"),
+                    &|_| unreachable!("numeric failure has no continuation"),
+                )
+            };
+            let mut foreign = outcomes(&other, &running);
+            prune_close_markers(&other, &running.lanes, &mut foreign);
+            assert!(foreign.events.is_empty(), "legacy={legacy}: {foreign:?}");
+            assert!(foreign.failed.is_none(), "legacy={legacy}: {foreign:?}");
+            for path in [&marker, &exit, &close, &request] {
+                assert!(path.is_file(), "missing {}", path.display());
+            }
+            std::fs::write(&exit, "unfinished").unwrap();
+            let unreadable_foreign = outcomes(&other, &running);
+            assert!(unreadable_foreign.events.is_empty());
+            assert!(unreadable_foreign.failed.is_none());
+            assert_eq!(std::fs::read_to_string(&exit).unwrap(), "unfinished");
+            std::fs::write(&exit, "3\n").unwrap();
+
+            let mut own = outcomes(&owner, &done);
+            prune_close_markers(&owner, &done.lanes, &mut own);
+            let [
+                Event::LanePrepareFailed {
+                    item: reported,
+                    exit: Some(3),
+                    log: reported_log,
+                    ..
+                },
+            ] = own.events.as_slice()
+            else {
+                panic!("legacy={legacy}: {own:?}");
+            };
+            assert_eq!(reported, item);
+            assert_eq!(Path::new(reported_log), log);
+            assert!(own.failed.is_none(), "legacy={legacy}: {own:?}");
+            for path in [&marker, &exit, &close] {
+                assert!(
+                    !path.try_exists().unwrap(),
+                    "still present {}",
+                    path.display()
+                );
+            }
+        }
+    }
 
     #[test]
     #[allow(

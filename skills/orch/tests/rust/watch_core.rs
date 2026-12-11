@@ -1763,10 +1763,9 @@ fn a_cloud_stall_close_cut_by_a_crash_is_not_asked_again_by_the_next_run() {
         ),
     });
     baseline.store(&paths.baseline).unwrap();
-    let marker = orch_runtime::watch::hosted::close_marker_path(
-        orch_runtime::watch::lanes::watch_state_dir(&settings_in(&state_dir, 20).claim_store),
-        "CC-1",
-    );
+    let settings = settings_in(&state_dir, 20);
+    let dir = orch_runtime::watch::lanes::fleet_watch_state_dir(&settings.claim_store, &state);
+    let marker = orch_runtime::watch::hosted::close_marker_path(&dir, "CC-1");
     let asked = || -> Vec<String> {
         std::fs::read_to_string(&tracker_log)
             .unwrap_or_default()

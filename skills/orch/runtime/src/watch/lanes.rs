@@ -1344,10 +1344,49 @@ pub(super) fn fail(out: &mut Produced, line: String) {
     out.failed.get_or_insert(line);
 }
 
-/// The watch's own state directory, beside the claim store:
-/// where the account wall records and the relaunch markers live.
+/// The shared state directory, beside the claim store.
 pub fn watch_state_dir(claim_store: &Path) -> &Path {
     claim_store.parent().unwrap_or(claim_store)
+}
+
+pub(super) const FLEET_WATCH_PREFIX: &str = "fleet.";
+
+pub(super) fn fleet_watch_key(fleet_dir: &Path) -> String {
+    // The persistent path digest must survive a watch refresh and follow
+    // aliases of the fleet's state directory.
+    format!(
+        "{FLEET_WATCH_PREFIX}{}",
+        session::claude_owned_key(fleet_dir)
+    )
+}
+
+/// Per-lane files must not share a namespace just because their watches
+/// share the claim store.
+pub fn fleet_watch_state_dir(claim_store: &Path, fleet_path: &Path) -> PathBuf {
+    let fleet_dir = fleet_path.parent().unwrap_or(Path::new("."));
+    watch_state_dir(claim_store).join(fleet_watch_key(fleet_dir))
+}
+
+impl Pass<'_> {
+    pub(super) fn lane_files_dir(&self) -> PathBuf {
+        fleet_watch_state_dir(self.claim_store, self.fleet_path)
+    }
+
+    fn pending_relaunch(&self, lane: &str) -> RelaunchPending {
+        let dir = self.lane_files_dir();
+        let marker = wall::relaunch_marker_path(&dir, lane);
+        match relaunch_pending(&marker, self.settings.prepare, self.now) {
+            RelaunchPending::None => {
+                let legacy = wall::relaunch_marker_path(watch_state_dir(self.claim_store), lane);
+                if super::overseer::legacy_relaunch(&legacy, &dir).is_some() {
+                    relaunch_pending(&legacy, self.settings.prepare, self.now)
+                } else {
+                    RelaunchPending::None
+                }
+            }
+            reading @ (RelaunchPending::Pending | RelaunchPending::Unreadable { .. }) => reading,
+        }
+    }
 }
 
 fn settings_lapses(lanes: &[Lane]) -> Vec<Event> {
@@ -1445,7 +1484,7 @@ pub(super) fn observe_with_runner(
             }
         }
     }
-    hosted::prune_close_markers(pass, &mut out);
+    hosted::prune_close_markers(&pass.lane_files_dir(), &pass.fleet.lanes, &mut out);
     hosted::complete_parks(pass, &mut out);
     let sockets = match pass
         .fleet
@@ -1615,8 +1654,7 @@ fn hosted_exit_unread(
     }) {
         "attempt-changed"
     } else {
-        let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), &obs.name);
-        match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+        match pass.pending_relaunch(&obs.name) {
             RelaunchPending::None => return None,
             RelaunchPending::Pending => "relaunch-pending",
             RelaunchPending::Unreadable { path, cause } => {
@@ -1961,8 +1999,7 @@ fn observe_one(
             // opening it is not news, and its rows wait for the pass that
             // judges the gone window; a marker this pass cannot read is its
             // partial failure, never "not pending".
-            let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-            match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+            match pass.pending_relaunch(lane) {
                 RelaunchPending::Pending => return reading,
                 RelaunchPending::Unreadable { path, cause } => {
                     fail(
@@ -2328,8 +2365,7 @@ fn continue_lane(
     out: &mut Produced,
 ) {
     let lane = &obs.name;
-    let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-    match relaunch_pending(&marker, pass.settings.prepare, pass.now) {
+    match pass.pending_relaunch(lane) {
         RelaunchPending::None => {}
         // The move this episode started still owns the lane.
         RelaunchPending::Pending => return,
@@ -3709,10 +3745,8 @@ fn start_recovery(
     {
         return Err(cause);
     }
-    let marker = wall::relaunch_marker_path(watch_state_dir(pass.claim_store), lane);
-    let log = pass
-        .state_dir
-        .join(format!("wall-relaunch-{}.log", obs.lane.item));
+    let marker = wall::relaunch_marker_path(&pass.lane_files_dir(), lane);
+    let log = wall::relaunch_log_path(pass.state_dir, &obs.lane.item);
     if let Err(e) = wall::write_relaunch_marker(&marker, &obs.lane.item, pass.now, &log) {
         return Err(format!(
             "marker-unwritten path={} cause={e}",

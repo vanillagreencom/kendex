@@ -45,6 +45,10 @@ pub fn relaunch_marker_path(watch_state_dir: &Path, lane: &str) -> PathBuf {
     watch_state_dir.join(format!("wall-relaunch.{safe}"))
 }
 
+pub(crate) fn relaunch_log_path(state_dir: &Path, item: &str) -> PathBuf {
+    state_dir.join(format!("wall-relaunch-{item}.log"))
+}
+
 /// Write the relaunch marker, any earlier exit status beside it removed.
 #[allow(
     clippy::disallowed_methods,

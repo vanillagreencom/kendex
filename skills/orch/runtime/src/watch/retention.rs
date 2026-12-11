@@ -42,6 +42,7 @@ use agent_runtime::rows;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::lanes::fleet_watch_state_dir;
 use crate::archive::{name_of, read_dir};
 use crate::error::Result;
 use crate::mailbox::Mailbox;
@@ -493,24 +494,9 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
 /// An old relaunch marker still names the launch result until the observer
 /// reads and clears it.
 fn relaunching(dir: &Path) -> Result<BTreeSet<String>> {
-    read_dir(dir)?
+    super::overseer::relaunch_markers(dir)?
         .into_iter()
-        .filter(|path| {
-            let name = name_of(path);
-            name.starts_with("wall-relaunch.") && !name.ends_with(".exit")
-        })
-        .map(|path| {
-            let text = std::fs::read_to_string(&path)
-                .map_err(|e| agent_runtime::Error::io("read", &path, e))?;
-            let marker: Value = serde_json::from_str(&text)?;
-            field(&marker, "item").map(str::to_owned).ok_or_else(|| {
-                agent_runtime::Error::refused(
-                    "relaunch-item-unreadable",
-                    &[("path", &path.display().to_string())],
-                )
-                .into()
-            })
-        })
+        .map(|(_, marker)| marker.map(|marker| marker.item))
         .collect()
 }
 
@@ -724,7 +710,7 @@ struct Places<'a> {
     progress: PathBuf,
     overseer: PathBuf,
     server: Option<PathBuf>,
-    relaunch_dir: &'a Path,
+    claim_store: &'a Path,
     /// The main checkout whose scratch the pass judges, `None` for a pass
     /// that judges none.
     scratch: Option<Checkout>,
@@ -757,7 +743,7 @@ fn plan(
     let fleet_log = array(record, "fleet_log");
     let lanes = array(record, "lanes");
     let relaunching = match places.baseline {
-        Some(_) => relaunching(places.relaunch_dir)?,
+        Some(_) => relaunching(&fleet_watch_state_dir(places.claim_store, fleet))?,
         None => BTreeSet::new(),
     };
     let held: BTreeSet<&str> = prune::queue(record)
@@ -1072,7 +1058,7 @@ fn judged_pass(
             progress: settings.store.progress_report_dir.clone(),
             overseer: crate::watch::mail::overseer_dir(&reach.mail_root),
             server: reach.socket,
-            relaunch_dir: super::lanes::watch_state_dir(&settings.claim_store),
+            claim_store: &settings.claim_store,
             scratch: watch
                 .as_ref()
                 .and_then(|pass| pass.scratch)
@@ -1548,7 +1534,7 @@ mod tests {
     }
 
     #[test]
-    fn retention_reads_wall_relaunch_markers_from_the_claim_store() {
+    fn retention_holds_rows_only_for_its_fleets_relaunch_markers() {
         let world = tempfile::tempdir().unwrap();
         let root = world.path().canonicalize().unwrap();
         let fleet_dir = root.join("fleet");
@@ -1571,12 +1557,23 @@ mod tests {
             serde_json::to_vec(&json!({"lanes": [&anchor, &lane], "intents": [&launch]})).unwrap(),
         )
         .unwrap();
-        let marker = crate::ops::wall::relaunch_marker_path(&watch_dir, item);
+        let claims = watch_dir.join("claims");
+        let files = fleet_watch_state_dir(&claims, &fleet);
+        let marker = crate::ops::wall::relaunch_marker_path(&files, item);
         crate::ops::wall::write_relaunch_marker(
             &marker,
             item,
             NOW,
             &watch_dir.join("relaunch.log"),
+        )
+        .unwrap();
+        let other_fleet = record::fleet_path(&root.join("other"));
+        let other_files = fleet_watch_state_dir(&claims, &other_fleet);
+        crate::ops::wall::write_relaunch_marker(
+            &crate::ops::wall::relaunch_marker_path(&other_files, item),
+            item,
+            NOW,
+            &watch_dir.join("other-relaunch.log"),
         )
         .unwrap();
         let ctx = Context {
