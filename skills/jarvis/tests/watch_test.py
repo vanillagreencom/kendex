@@ -3515,6 +3515,7 @@ with open(sys.argv[1], "ab") as out:
 
     def test_watcher_wake_timeout_during_runtime_setup_is_busy(self):
         self.idle_controller()
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "120"
         watch = self.watch()
         run = self.module.run
 
@@ -3526,7 +3527,7 @@ with open(sys.argv[1], "ab") as out:
 
         building = b"orch-runtime: setup-building key=x run=setup\n"
         with patch.dict(os.environ, self.env, clear=True), patch.object(self.module, "run", timeout_wake):
-            stderr = building
+            stderr = b"bash: warning: setlocale: LC_ALL: cannot change locale (xx_XX.UTF-8)\n" + building
             self.wall_passes(watch, 0)
             self.assertNotIn("wake_failure", watch.state)
             if watch.log.exists():
@@ -3534,13 +3535,15 @@ with open(sys.argv[1], "ab") as out:
 
             stderr = None
             self.wall_passes(watch, 30)
-            prior = watch.state["wake_failure"]
-            self.assertEqual(prior["key"][:2], ["controller-wake", "timeout"])
-            self.assertIn("EVENT root-unreachable", watch.log.read_text())
+            self.assertEqual(watch.state["wake_failure"]["key"][:2], ["controller-wake", "timeout"])
+            self.assertEqual(watch.log.read_text().count("EVENT root-unreachable "), 1)
 
+            prior = {"key": ["controller-wake", "exit", "69"], "detail": "runtime setup required"}
+            watch.state["wake_failure"] = prior.copy()
             stderr = building.decode()
             self.wall_passes(watch, 60)
             self.assertEqual(watch.state["wake_failure"], prior)
+            self.assertEqual(watch.log.read_text().count("EVENT root-unreachable "), 1)
 
     def test_first_turn_auth_wall_without_heartbeat(self):
         # Record a started controller and the StopFailure row the native hook

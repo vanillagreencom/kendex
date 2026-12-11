@@ -1770,7 +1770,7 @@ class Watch:
                 stderr = cause.stderr
                 if isinstance(stderr, bytes):
                     stderr = stderr.decode(errors="replace")
-                if (stderr or "").startswith("orch-runtime: setup-building"):
+                if any(line.startswith("orch-runtime: setup-building ") for line in (stderr or "").splitlines()):
                     # Setup outlives the wake command. This pass cannot judge the wake.
                     return reading
             wake_failure = failure("controller-wake", error).record
