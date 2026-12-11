@@ -7822,18 +7822,21 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 /// The guarded reuse's other answers, through a planted package that
 /// records each call: one that refuses, or finds the item another
 /// session's, or hands back another tree, fails the launch with its named
-/// cause and opens no window, the claim left as it stands; one that keeps the tree on its own head
-/// (76) launches in it with `tree: unrebased`; a standing checkout's
-/// relaunch asks the package nothing.
+/// cause and opens no window, the claim left as it stands; one that keeps
+/// the tree on its own head (76) refuses `tree-unrebased`, naming the item
+/// and that head, with no window and no brief, since a session started on
+/// the old tree runs the old rules; a standing checkout's relaunch asks the
+/// package nothing.
 #[test]
-fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_one() {
+fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
     let repo = fleet_repository(&runner);
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    // (case, item, claim, the package's answer, outcome, cause, tree)
+    // (case, item, claim, the package's answer, outcome, cause, whether
+    // the package checked the claim out)
     let cases = [
         (
             "refused",
@@ -7842,7 +7845,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
             "echo 'worktree-reuse-refused: no' >&2; exit 1",
             "failed",
             Some("worktree-failed exit=1 worktree-reuse-refused: no"),
-            None,
+            false,
         ),
         (
             "owned",
@@ -7851,7 +7854,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
             "exit 75",
             "failed",
             Some("item-owned exit=75"),
-            None,
+            false,
         ),
         (
             "elsewhere",
@@ -7860,16 +7863,16 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
             "echo /nonexistent-tree",
             "failed",
             Some("worktree-reuse-elsewhere path=/nonexistent-tree"),
-            None,
+            false,
         ),
         (
             "unrebased",
             "KEN-2143",
             true,
             "git checkout-index -a && git config --worktree kendex-worktree.checkoutMode checkout && pwd -P; exit 76",
-            "confirmed",
-            None,
-            Some("unrebased"),
+            "failed",
+            Some("tree-unrebased"),
+            true,
         ),
         (
             "checkout",
@@ -7878,10 +7881,10 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
             "exit 1",
             "confirmed",
             None,
-            None,
+            true,
         ),
     ];
-    for (case, item, claim, answer, outcome, cause, tree) in cases {
+    for (case, item, claim, answer, outcome, cause, materialized) in cases {
         let wt = root.join(case);
         let at = wt.display().to_string();
         if claim {
@@ -7920,7 +7923,14 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
         assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
         let observation = &report["intent"]["observation"];
         assert_eq!(observation["cause"].as_str(), cause, "{case}: {report}");
-        assert_eq!(observation["tree"].as_str(), tree, "{case}: {report}");
+        if cause == Some("tree-unrebased") {
+            assert_eq!(observation["item"], item, "{case}: {report}");
+            assert_eq!(
+                observation["head"],
+                git(&wt, &["rev-parse", "HEAD"]),
+                "{case}: {report}"
+            );
+        }
         let asked = std::fs::read_to_string(&calls).unwrap_or_default();
         if claim {
             assert_eq!(
@@ -7937,11 +7947,14 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_reuse_and_names_an_unrebased_o
                 "{case}: a standing checkout asks the package nothing"
             );
         }
+        assert_eq!(checked_out(&wt), materialized, "{case}: the tree");
         if outcome == "failed" {
             assert_eq!(server.panes().len(), windows, "{case}: a window opened");
-            assert!(!checked_out(&wt), "{case}: the claim was rewritten");
-        } else {
-            assert!(checked_out(&wt), "{case}: launched in a claim");
+            let brief = runner.state_dir().join("intents").join(format!(
+                "{}.brief",
+                report["intent"]["id"].as_str().unwrap()
+            ));
+            assert!(!brief.exists(), "{case}: a brief was written");
         }
     }
 }
@@ -11472,8 +11485,7 @@ fn hosted_start_admission_uses_the_handoff_proof_and_refuses_before_execution() 
             json!({"stdout": format!("{line}\tproof=sandbox-a.4\n")})
         };
         if preparing {
-            answers["wait --item KEN-2134"] =
-                json!({"stdout": "tree=unrebased\tproof=sandbox-a.4\n"});
+            answers["wait --item KEN-2134"] = json!({"stdout": "proof=sandbox-a.4\n"});
         }
         let admit = "admit --item KEN-2134 --proof sandbox-a.4";
         answers[admit] = if refused {
@@ -12021,54 +12033,14 @@ fn a_hosted_launch_preserves_a_failed_boundary_probe_before_account_files() {
 /// A create whose line adds `tree=unrebased`, the shipped ssh provider's
 /// answer to a relaunch whose tree conflicts with the moved base and is kept
 /// on its own head, or a preparing create (`state=preparing`, exit 75, a
-/// provider of another kind) whose `wait` answers it: the launch goes on in
-/// that tree, its observation names the tree, and the brief closes by
-/// telling the lane its restack is its own.
+/// provider of another kind) whose `wait` answers it: the launch refuses
+/// `tree-unrebased`, naming the item and the tree's head, and starts no
+/// harness, since a session started on the old tree runs the old rules.
 #[test]
-fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
+fn a_hosted_create_or_wait_that_kept_the_tree_unrebased_refuses_before_the_harness() {
     {
-        let case = "on the create line";
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), "fleet");
-        let world = HostedLaunch::ssh(&server, dir.path());
-        commit_files(&world.source(), &[("shared.txt", "base\n")]);
-        world.launched_and_retired();
-        commit_files(&world.host_path, &[("shared.txt", "item\n")]);
-        commit_files(&world.source(), &[("shared.txt", "moved base\n")]);
-        let brief = dir.path().join("brief.md");
-        std::fs::write(&brief, "/orch start KEN-2134\n").unwrap();
-        let mut request = world.request();
-        request["brief_file"] = json!(brief.display().to_string());
-        let report = effect_report(&world.runner.op_fleet(&request));
-        assert_eq!(report["intent"]["outcome"], "confirmed", "{case}: {report}");
-        assert_eq!(
-            report["lane"]["mail_root"],
-            world.host(),
-            "{case}: {report}"
-        );
-        assert_eq!(
-            report["intent"]["observation"]["tree"], "unrebased",
-            "{case}: {report}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(world.host_path.join("shared.txt")).unwrap(),
-            "item\n",
-            "{case}: the item's work kept"
-        );
-        let ssh = std::fs::read_to_string(world.tools.join("ssh.log")).unwrap();
-        assert!(
-            ssh.contains("not rebased onto the base branch. The restack is yours to run."),
-            "{case}: the lane is told its tree is kept unrebased: {ssh}"
-        );
-        effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
-    }
-    let cases = [(
-        "on the wait",
-        "\tstate=preparing",
-        75,
-        Some("tree=unrebased\n"),
-    )];
-    for (case, fields, exit, waited) in cases {
+        let case = "on the wait";
+        let head = "0123456789abcdef0123456789abcdef01234567";
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
@@ -12079,40 +12051,57 @@ fn a_hosted_create_that_kept_the_tree_unrebased_opens_and_tells_the_lane() {
         let account = world.runner.state_dir().display().to_string();
         answers
             [format!("create --item KEN-2134 --repo o/r --harness claude --account {account}")] = json!({
-            "exit": exit,
-            "stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix=exec bash -c{fields}\n", world.host())
+            "exit": 75,
+            "stdout": format!("ssh-target=lane.example\tpath={}\tremote-prefix=exec bash -c\tstate=preparing\n", world.host())
         });
-        if let Some(stdout) = waited {
-            answers["wait --item KEN-2134"] = json!({"stdout": stdout});
-        }
+        answers["wait --item KEN-2134"] = json!({"stdout": "tree=unrebased\n"});
+        answers["cat --item KEN-2134 /srv/clone/.git/worktrees/lane/HEAD"] =
+            json!({"stdout": "ref: refs/heads/ken-2134\n"});
+        answers["cat --item KEN-2134 /srv/clone/.git/refs/heads/ken-2134"] =
+            json!({"stdout": format!("{head}\n")});
         std::fs::write(&answers_path, answers.to_string()).unwrap();
-        let brief = dir.path().join("brief.md");
-        std::fs::write(&brief, "/orch start KEN-2134\n").unwrap();
-        let mut request = world.request();
-        request["brief_file"] = json!(brief.display().to_string());
-        let report = effect_report(&world.runner.op_fleet(&request));
-        assert_eq!(report["intent"]["outcome"], "confirmed", "{case}: {report}");
-        assert_eq!(
-            report["lane"]["mail_root"],
-            world.host(),
-            "{case}: {report}"
-        );
-        assert_eq!(
-            report["intent"]["observation"]["tree"], "unrebased",
-            "{case}: {report}"
-        );
-        assert_eq!(
+        let windows = server.panes().len();
+        let report = effect_report(&world.runner.op_fleet(&world.request()));
+        assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["cause"], "tree-unrebased", "{case}: {report}");
+        assert_eq!(observation["item"], "KEN-2134", "{case}: {report}");
+        assert_eq!(observation["head"], head, "{case}: {report}");
+        assert!(
             world
                 .calls()
                 .iter()
                 .any(|call| call.ends_with(" wait --item KEN-2134")),
-            waited.is_some(),
-            "{case}: a wait is asked only after a preparing create"
+            "{case}: a preparing create is waited on"
         );
-        let ssh = std::fs::read_to_string(world.tools.join("ssh.log")).unwrap();
+        assert_eq!(server.panes().len(), windows, "{case}: a window opened");
         assert!(
-            ssh.contains("not rebased onto the base branch. The restack is yours to run."),
-            "{case}: the lane is told its tree is kept unrebased: {ssh}"
+            !world.tools.join("ssh.log").exists(),
+            "{case}: the harness's ssh client ran"
+        );
+    }
+    {
+        let case = "on the create line";
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::ssh(&server, dir.path());
+        commit_files(&world.source(), &[("shared.txt", "base\n")]);
+        world.launched_and_retired();
+        commit_files(&world.host_path, &[("shared.txt", "item\n")]);
+        commit_files(&world.source(), &[("shared.txt", "moved base\n")]);
+        let head = git(&world.host_path, &["rev-parse", "HEAD"]);
+        let windows = server.panes().len();
+        let report = effect_report(&world.runner.op_fleet(&world.request()));
+        assert_eq!(report["intent"]["outcome"], "failed", "{case}: {report}");
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["cause"], "tree-unrebased", "{case}: {report}");
+        assert_eq!(observation["item"], "KEN-2134", "{case}: {report}");
+        assert_eq!(observation["head"], head, "{case}: {report}");
+        assert_eq!(server.panes().len(), windows, "{case}: a window opened");
+        assert_eq!(
+            std::fs::read_to_string(world.host_path.join("shared.txt")).unwrap(),
+            "item\n",
+            "{case}: the item's work kept"
         );
         effect_report(&world.runner.op_fleet(&terminal_close("KEN-2134")));
     }
@@ -17050,8 +17039,7 @@ fn a_lane_brief_names_the_paths_its_launch_admitted() {
 /// monitor gets its overseer's mail only at its turn ends. Through the real
 /// `launch-lane`, reading the brief the recording harness got: a fresh
 /// local launch on Claude Code, Copilot CLI and Codex (which arms nothing),
-/// and a hosted Claude relaunch over the record its first launch left, its
-/// provider keeping the tree unrebased, which the brief tells the lane.
+/// and a hosted Claude relaunch over the record its first launch left.
 #[test]
 fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
     let text = |path: &str| {
@@ -17121,12 +17109,8 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
     }
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
-    // A relaunch whose tree conflicts with the moved base, kept unrebased.
     let world = HostedLaunch::ssh(&server, dir.path());
-    commit_files(&world.source(), &[("shared.txt", "base\n")]);
     world.launched_and_retired();
-    commit_files(&world.host_path, &[("shared.txt", "item\n")]);
-    commit_files(&world.source(), &[("shared.txt", "moved base\n")]);
     std::fs::remove_file(world.tools.join("claude")).unwrap();
     std::os::unix::fs::symlink(
         fixtures().join("stub-record/claude"),
@@ -17136,13 +17120,10 @@ fn a_launch_with_no_brief_file_starts_its_lane_on_the_armed_start_brief() {
     let report = effect_report(&world.runner.op_fleet(&world.request()));
     assert_eq!(report["intent"]["outcome"], "confirmed", "hosted: {report}");
     let recorded = launch_record_of(&world.host_path);
-    let expected = format!(
-        "{}\nYour retained work is kept as it stands, not rebased onto the base branch. The restack is yours to run.",
-        armed(
-            format!("/orch start KEN-2134 {words}\n{quiet}"),
-            "claude",
-            "KEN-2134"
-        )
+    let expected = armed(
+        format!("/orch start KEN-2134 {words}\n{quiet}"),
+        "claude",
+        "KEN-2134",
     );
     assert!(
         recorded["argv"]

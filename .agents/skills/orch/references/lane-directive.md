@@ -164,6 +164,9 @@ These causes need more:
 - `home-relative`, `no-context-reader`: [copilot-runtime.md § Account setup](copilot-runtime.md#account-setup). Repair what `file` names.
 - `tmux-session-unresolved`, `tmux-session-missing`, `tmux-server-absent`, `tmux-server-unstarted`, `tmux-socket-dir-unsafe`, `tmux-socket-dir-unmade`: § Tmux session.
 - `session-owned-elsewhere`, `session-store-unreadable`: the same request meets the same refusal. Repair the store, or report the session to the operator.
+- `tree-unrebased`: the lane's reused tree came back on its own head, not rebased onto the base, so no harness started and no brief was written. `item` and `head` name the tree; `head` is `unread`, its cause in `detail`, where the launch could not read it.
+  - Before launching again, resolve the rebase in the tree (`.agents/skills/worktree/scripts/worktree create [ITEM_KEY] --restack`, on the lane's host for a hosted lane), or relaunch fresh from the base.
+  - A local claim the package handed back is a checkout from then on, so a plain retry launches on the old tree.
 - `read-only-unconfined`: a Codex seat linked outside its grants (`linked-seat`) cannot hold a read-only lane. Repair the seat, or launch on another account.
 - `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, or, on a host that runs no renewer, to provide the renewer [README § Setup](../README.md#setup) requires. Then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `no-runtime-dir` instead names this launch's own runtime folder to repair.
 - `repo-unresolved`: the launch could not establish the lane's repository, as `detail` names.

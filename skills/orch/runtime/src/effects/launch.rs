@@ -85,10 +85,23 @@ fn closed_by(text: &str, line: &str) -> String {
     }
 }
 
-/// What a hosted lane's brief closes with where the provider kept the item's
-/// retained tree on its own head (`tree=unrebased`), and a local lane's
-/// opening where the worktree package kept its reused claim there.
-const UNREBASED_TEXT: &str = "Your retained work is kept as it stands, not rebased onto the base branch. The restack is yours to run.";
+/// The refusal of a launch whose reused tree came back on its own head,
+/// not rebased onto the base: from a hosted provider's `create` or `wait`
+/// (`tree=unrebased`), or the worktree package's kept claim (exit 76). A
+/// session started there runs the rules the old tree's render holds, which
+/// can refuse every step it tries, so the launch refuses before any brief
+/// or harness. `head` is the tree's commit, or the cause it went unread.
+fn tree_unrebased(item: &str, head: std::result::Result<String, String>) -> agent_runtime::Error {
+    match head {
+        Ok(head) => {
+            agent_runtime::Error::refused("tree-unrebased", &[("item", item), ("head", &head)])
+        }
+        Err(cause) => agent_runtime::Error::refused(
+            "tree-unrebased",
+            &[("item", item), ("head", "unread"), ("cause", &cause)],
+        ),
+    }
+}
 
 fn mode_sentence(mode: LaneOutput) -> &'static str {
     match mode {
@@ -465,8 +478,9 @@ fn route_of(
 /// never opens in one: the package's guarded reuse (`create ITEM --reuse
 /// --keep-on-conflict`) first writes the lane's branch into it with the
 /// tree's links, and keeps a tree whose rebase conflicts on its own head,
-/// `Ok(true)`, which the lane is told. A directory whose config names no
-/// claim, a directory outside git included, stands as it is, `Ok(false)`.
+/// `Ok(true)`, which the launch refuses ([`tree_unrebased`]). A directory
+/// whose config names no claim, a directory outside git included, stands
+/// as it is, `Ok(false)`.
 /// `Err` is the cause the launch fails with before any window: the mark
 /// unread, the item another session's, the package's refusal or no
 /// answer, or a reuse that handed back another tree than `dir`.
@@ -545,9 +559,6 @@ struct LaunchPrep {
     trust: Option<trust::Prepared>,
     /// What the harness may reach inside its wrapper.
     granted: super::grants::Granted,
-    /// The worktree package reused a claim in the launch directory and kept
-    /// it on its own head (`tree=unrebased`).
-    unrebased: bool,
 }
 
 /// The sign-in of the named Claude account a local lane bills, a Pi
@@ -636,13 +647,11 @@ fn prepare_launch(
             }
         }
     }
-    let unrebased = reuse_claim(&settings.worktree_cli, &cwd, &r.item).map_err(Unready::Gate)?;
+    if reuse_claim(&settings.worktree_cli, &cwd, &r.item).map_err(Unready::Gate)? {
+        let head = git_line(&cwd, "head", &["rev-parse", "--verify", "HEAD"]);
+        return Err(tree_unrebased(&r.item, head).into());
+    }
     let opening = opening_brief(r, lane, harness)?;
-    let opening = if unrebased {
-        closed_by(&opening, UNREBASED_TEXT)
-    } else {
-        opening
-    };
     // The file the line reads is the closed brief, held beside the intent.
     let brief = operation
         .hold_brief(&lane_brief(
@@ -774,7 +783,6 @@ fn prepare_launch(
         command,
         floor,
         trust: homes.trust,
-        unrebased,
     })
 }
 
@@ -1315,9 +1323,6 @@ fn local_launch(
             );
         }
     }
-    if prep.unrebased {
-        outcome.annotate("tree", json!("unrebased"));
-    }
     if let Some(cause) = &prep.command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
@@ -1579,6 +1584,18 @@ fn hosted_launch(
             return Ok(preparing_held(operation, HOST_CREATE, provider, &cause));
         }
     };
+    if created.unrebased {
+        let head =
+            hosted::worktree_head_evidence(&scripts, provider, &r.item, &created.path, false)
+                .and_then(|head| {
+                    head.map(|head| head.head)
+                        .ok_or_else(|| "head-detached".to_owned())
+                });
+        return Ok(operation.settle(
+            Word::Failed,
+            refusal_observation(&Error::from(tree_unrebased(&r.item, head))),
+        ));
+    }
     if caps.admission && created.proof.is_none() {
         return failed(operation, "host-admission-proof-unread");
     }
@@ -1649,11 +1666,6 @@ fn hosted_launch(
     ) {
         return failed(operation, &cause);
     }
-    let brief = if created.unrebased {
-        closed_by(&brief, UNREBASED_TEXT)
-    } else {
-        brief
-    };
     let client = match caps.pane {
         PaneKind::Local => Client::Window,
         PaneKind::Verb => Client::Detached,
@@ -1739,9 +1751,6 @@ fn hosted_launch(
             session_rows_at_launch,
         )?,
     };
-    if created.unrebased {
-        outcome.annotate("tree", json!("unrebased"));
-    }
     if let Some(cause) = &command.copilot_model_list_unavailable {
         outcome.annotate(COPILOT_MODEL_LIST_UNAVAILABLE, json!(cause));
     }
