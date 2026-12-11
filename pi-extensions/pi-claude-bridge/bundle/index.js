@@ -45237,6 +45237,10 @@ function rewriteSkillsBlock(skillsBlock) {
 }
 
 // src/connector-inventory.ts
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { userInfo } from "node:os";
+import { dirname as dirname4, resolve as resolve2 } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
@@ -45276,24 +45280,56 @@ function resolveClaudeOAuth(readFile, env = process.env) {
   const source = resolveClaudeOAuthSource(readFile, env);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
-function resolveClaudeOAuthSource(readFile, env) {
+function readClaudeKeychain(service) {
+  try {
+    const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
+      encoding: "utf8",
+      timeout: 2e3,
+      killSignal: "SIGKILL"
+    });
+    return result.status === 0 ? result.stdout : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseCredential(raw) {
+  if (!raw) return void 0;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return void 0;
+  }
+}
+function resolveClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
   let token;
   let organizationUuid;
   for (const path of credentialCandidatePaths(env)) {
-    const raw = readFile(path);
-    if (!raw) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
+    const parsed = parseCredential(readFile(path));
     if (!token) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid };
+    if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname4(resolve2(token.credentialPath)) };
+  }
+  if (platform !== "darwin") return void 0;
+  const configDir = env.CLAUDE_CONFIG_DIR;
+  const home = env.HOME?.trim();
+  const stores = [configDir ?? ""];
+  if (configDir && home && resolve2(configDir) === resolve2(home, ".claude")) stores.push("");
+  for (const credentialDir of stores) {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
+    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+    if (accessToken) {
+      return {
+        accessToken,
+        credentialDir,
+        // The Keychain can hold only the token. The connector endpoint
+        // routes by that token even with an all-zero UUID (see above).
+        organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid) ?? organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+      };
+    }
   }
   return void 0;
 }
@@ -47272,9 +47308,9 @@ function jsonSchemaToZodShape(schema) {
 }
 
 // src/connector-cache.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, writeFileSync } from "node:fs";
-import { dirname as dirname4, join as join5 } from "node:path";
+import { dirname as dirname5, join as join5 } from "node:path";
 var CACHE_VERSION = 2;
 var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 function scopeKeyFor(claudeConfigDir) {
@@ -47284,7 +47320,7 @@ function connectorCacheScopeKey(env = process.env) {
   return scopeKeyFor(env.CLAUDE_CONFIG_DIR);
 }
 function connectorCacheScopeDigest(scopeKey) {
-  return createHash("sha256").update(scopeKey).digest("hex");
+  return createHash2("sha256").update(scopeKey).digest("hex");
 }
 function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserDir()) {
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
@@ -47319,7 +47355,7 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
   if (!Array.isArray(connectors)) return false;
   const path = connectorCachePath(scopeKey, piDir);
   try {
-    mkdirSync2(dirname4(path), { recursive: true, mode: 448 });
+    mkdirSync2(dirname5(path), { recursive: true, mode: 448 });
     writeFileSync(
       path,
       JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt: now, connectors }),
@@ -47334,7 +47370,6 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
 
 // src/connector-runtime.ts
 import { readFileSync as nodeReadFileSync } from "node:fs";
-import { dirname as dirname5, resolve as resolve2 } from "node:path";
 var SESSION_CONNECTOR_SCOPES = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
 var MAX_SCOPED_SESSIONS = 1024;
 var host = globalThis;
@@ -47373,9 +47408,14 @@ var requiredConnectorMessages = {
 };
 var RequiredConnectorUnavailable = class extends Error {
   code = "required_connector_unavailable";
+  cause;
   constructor(cause) {
     super(requiredConnectorMessages[cause]);
+    this.cause = cause;
     debug(`${this.code}: ${cause}`);
+  }
+  get streamDetails() {
+    return { rawStopReason: this.code, requiredConnectorCause: this.cause };
   }
 };
 function accountDefaultConnectorQueryScope(enabled, claudeConfigDir) {
@@ -47401,13 +47441,13 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
   const result = loadConnectorServers(source).then(async (inventory) => {
     if (!("renewal" in inventory)) return inventory;
     if (signal.aborted || !eligible()) return authenticationFailure;
-    const { credentialPath, accessToken } = inventory.renewal;
+    const { renewal: rejected } = inventory;
     const tokenChanged = () => {
       const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
-      return latest?.credentialPath === credentialPath && latest.accessToken !== accessToken;
+      return latest && sameCredentialStore(latest, rejected) && latest.accessToken !== rejected.accessToken;
     };
     if (!tokenChanged()) {
-      const outcome = await refresh(dirname5(resolve2(credentialPath)), signal);
+      const outcome = await refresh(rejected.credentialDir, signal);
       if (signal.aborted || outcome === "cancelled") return authenticationFailure;
       if (!tokenChanged()) {
         const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
@@ -47430,14 +47470,15 @@ function resolveConnectorQueryScope(scope, enabled, source, inventory) {
       if (refusal !== void 0) throw new RequiredConnectorUnavailable(refusal);
       if (inventory === void 0) throw new RequiredConnectorUnavailable("inventory");
       if (inventory.ok === false) throw new RequiredConnectorUnavailable(inventory.cause);
-      const name = connectorServerName("Google Calendar");
-      const calendar = connectorMcpDeclarations(inventory.connectors)[name];
-      if (!calendar) throw new RequiredConnectorUnavailable("calendar");
+      const calendar = "Google Calendar";
+      const name = connectorServerName(calendar);
+      const declaration = connectorMcpDeclarations(inventory.connectors)[name];
+      if (!declaration) throw new RequiredConnectorUnavailable("calendar");
       return {
         enableCloudMcp: true,
         nativeCloudDiscovery: false,
-        connectorServers: { [name]: calendar },
-        requiredServer: { name, credentialDir: inventory.credentialDir }
+        connectorServers: { [name]: declaration },
+        requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir }
       };
     }
     default: {
@@ -47454,6 +47495,9 @@ function readCredentialFile(path) {
   }
 }
 var authenticationFailure = { ok: false, cause: "authentication" };
+function sameCredentialStore(a3, b4) {
+  return a3.credentialDir === b4.credentialDir && a3.credentialPath === b4.credentialPath;
+}
 var connectorServerCache = /* @__PURE__ */ new Map();
 var connectorServerPending = /* @__PURE__ */ new Map();
 var connectorServerFailureAt = /* @__PURE__ */ new Map();
@@ -47491,13 +47535,13 @@ function joinPendingConnectorRead(key, piDir, credentials) {
   const pending = connectorServerPending.get(key);
   if (!pending || !credentials) return void 0;
   const sent = pending.credentials;
-  if (sent.credentialPath !== credentials.credentialPath || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
+  if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
   pending.piDirs.add(piDir);
   return pending;
 }
 function loadConnectorServers({ env, piDir }, overrides = {}, credentials = resolveClaudeOAuthSource(readCredentialFile, env)) {
   if (!credentials) {
-    debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+    debug("connectors: no usable OAuth credentials; no inventory read");
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
   const key = connectorMemoryKey(env);
@@ -47512,13 +47556,15 @@ function loadConnectorServers({ env, piDir }, overrides = {}, credentials = reso
       return failure2;
     };
     try {
-      const { credentialPath, accessToken } = credentials;
       const inventory = await listAccountConnectors({
         credentials,
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
       });
       if (inventory.ok === false) {
-        return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? { ...authenticationFailure, renewal: { credentialPath, accessToken } } : void 0);
+        return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? { ...authenticationFailure, renewal: credentials } : void 0);
+      }
+      if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === "unknown")) {
+        return fail("inventory returned only unknown connector states");
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
@@ -47527,7 +47573,7 @@ function loadConnectorServers({ env, piDir }, overrides = {}, credentials = reso
           debug(`connectors: cached ${inventory.connectors.length} entries`);
         }
       }
-      return { ...inventory, credentialDir: dirname5(resolve2(credentialPath)) };
+      return { ...inventory, credentialDir: credentials.credentialDir };
     } catch {
       return fail("declaration lookup threw");
     } finally {
@@ -48237,7 +48283,7 @@ function readSession(jsonlPath, projectPath) {
 }
 
 // src/session-persistence.ts
-import { createHash as createHash2 } from "crypto";
+import { createHash as createHash3 } from "crypto";
 import { realpathSync as realpathSync4, statSync as statSync4 } from "fs";
 import { resolve as pathResolve } from "path";
 
@@ -51054,7 +51100,7 @@ function normalizedMessageText(message) {
   return text.trim();
 }
 function shortHash(text) {
-  return createHash2("sha256").update(text).digest("hex").slice(0, 12);
+  return createHash3("sha256").update(text).digest("hex").slice(0, 12);
 }
 function conversationFingerprint(messages) {
   const firstUser = messages.find((message) => message.role === "user");
@@ -51094,12 +51140,12 @@ function messageHash(message) {
     model: message.model,
     content: message.content
   } : message;
-  const hash2 = createHash2("sha256").update(JSON.stringify(normalized)).digest("hex");
+  const hash2 = createHash3("sha256").update(JSON.stringify(normalized)).digest("hex");
   messageHashes.set(message, hash2);
   return hash2;
 }
 function fingerprintMessages(messages) {
-  const hash2 = createHash2("sha256");
+  const hash2 = createHash3("sha256");
   for (const message of messages) hash2.update(messageHash(message));
   return hash2.digest("hex");
 }
@@ -51938,7 +51984,7 @@ function appendMissingToolUsesFromAssistant(assistantMsg, model, customToolNameT
   if (assistantMsg.usage && c4.turnOutput && c4.currentPiStream) updateUsage(c4.turnOutput, assistantMsg.usage, model, c4);
   return sawToolUse;
 }
-function noteChildExecutedToolResults(message, c4 = ctx()) {
+function noteChildExecutedToolResults(message, c4 = ctx(), observe) {
   if (c4.childExecutedToolCalls.size === 0) return;
   const content = message.message?.content;
   if (!Array.isArray(content)) return;
@@ -51947,6 +51993,7 @@ function noteChildExecutedToolResults(message, c4 = ctx()) {
     const name = c4.childExecutedToolCalls.get(block.tool_use_id);
     if (!name) continue;
     const isError = block.is_error === true;
+    observe?.(name, isError);
     const byteSize = connectorResultByteSize(block.content);
     const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize);
     debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);
@@ -52374,6 +52421,12 @@ async function requiredServerConnected(sdkQuery, name) {
 async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridgeConfig, wasAborted, recordBillingIdentity, account, router, attemptFailureBox, required2) {
   let capturedSessionId;
   let requiredServerStatus;
+  let requiredToolOutcome;
+  const observeRequiredResult = required2 && ((name, isError) => {
+    if (name.startsWith(required2.toolNamespace) && requiredToolOutcome !== "succeeded") {
+      requiredToolOutcome = isError ? "failed" : "succeeded";
+    }
+  });
   let failure2;
   let accountProbe;
   let accountInfoProbe;
@@ -52419,11 +52472,14 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
         }
         if (required2) {
           try {
-            if (message.subtype === "success" && !message.is_error && !failure2 && requiredServerStatus !== "connected") {
-              const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required2.name);
-              if (wasAborted()) break;
-              if (!ready) throw new RequiredConnectorUnavailable("calendar");
-              requiredServerStatus = "connected";
+            if (message.subtype === "success" && !message.is_error && !failure2) {
+              if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
+              if (requiredServerStatus !== "connected") {
+                const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required2.name);
+                if (wasAborted()) break;
+                if (!ready) throw new RequiredConnectorUnavailable("calendar");
+                requiredServerStatus = "connected";
+              }
             }
           } finally {
             required2.releaseInput();
@@ -52505,7 +52561,7 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
         }
         break;
       case "user":
-        noteChildExecutedToolResults(message, queryCtx);
+        noteChildExecutedToolResults(message, queryCtx, observeRequiredResult);
         break;
       case "rate_limit_event": {
         if (!streamLive) break;
@@ -53299,7 +53355,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
   const failBeforeQuery = (failure2, reason = "error") => {
     const output2 = failedTurnOutput(model, reason, typeof failure2 === "string" ? failure2 : failure2.message);
-    if (typeof failure2 !== "string") output2.rawStopReason = failure2.code;
+    if (typeof failure2 !== "string") Object.assign(output2, failure2.streamDetails);
     queueMicrotask(() => {
       stream.push({ type: "error", reason, error: output2 });
       stream.end();
@@ -53566,7 +53622,7 @@ function startClaudeQuery({
     }
     return {
       query: sdkQueryFactory({ prompt: keepControlOpen(), options: sdkOptions }),
-      required: { name: scope.requiredServer.name, releaseInput }
+      required: { name: scope.requiredServer.name, toolNamespace: scope.requiredServer.toolNamespace, releaseInput }
     };
   };
   if (resumeSessionId) queryOptions.resume = resumeSessionId;
@@ -53734,9 +53790,9 @@ function startClaudeQuery({
     if (abortCtx.activeQuery !== null) abortSdkQuery(abortCtx.activeQuery);
     stopConsumption();
   });
-  const surfaceFailure = (failure2, aborted2 = false, rawStopReason) => {
+  const surfaceFailure = (failure2, aborted2 = false) => {
     attemptBuffer?.commit();
-    if (failure2.rateLimitInfo) {
+    if ("rateLimitInfo" in failure2 && failure2.rateLimitInfo) {
       const info = failure2.rateLimitInfo;
       const resetAt = rateLimitResetFromInfo(info);
       const resetAtMs = rateLimitResetMs(info);
@@ -53755,7 +53811,7 @@ function startClaudeQuery({
     if (abortCtx.turnOutput) {
       abortCtx.turnOutput.stopReason = aborted2 ? "aborted" : "error";
       abortCtx.turnOutput.errorMessage = failure2.message;
-      if (rawStopReason) abortCtx.turnOutput.rawStopReason = rawStopReason;
+      if (failure2 instanceof RequiredConnectorUnavailable) Object.assign(abortCtx.turnOutput, failure2.streamDetails);
     }
     abortCtx.currentPiStream?.push({ type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
     abortCtx.currentPiStream?.end();
@@ -53859,7 +53915,7 @@ function startClaudeQuery({
         } catch (contError) {
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
           if (contError instanceof RequiredConnectorUnavailable) {
-            surfaceFailure(contError, false, contError.code);
+            surfaceFailure(contError);
             dropDeferredUserMessages("continuation-required-connector", steer);
             markRebuildForThisQuery();
             break;
@@ -53902,7 +53958,7 @@ function startClaudeQuery({
     }
     if (error62 instanceof RequiredConnectorUnavailable) {
       markRebuildForThisQuery();
-      surfaceFailure(error62, false, error62.code);
+      surfaceFailure(error62);
       return;
     }
     const failure2 = attemptFailure.failure?.rateLimitInfo ? attemptFailure.failure : {

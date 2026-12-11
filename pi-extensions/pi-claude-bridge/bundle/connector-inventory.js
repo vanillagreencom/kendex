@@ -1,4 +1,8 @@
 // src/connector-inventory.ts
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { userInfo } from "node:os";
+import { dirname, resolve } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
@@ -38,24 +42,56 @@ function resolveClaudeOAuth(readFile, env = process.env) {
   const source = resolveClaudeOAuthSource(readFile, env);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
-function resolveClaudeOAuthSource(readFile, env) {
+function readClaudeKeychain(service) {
+  try {
+    const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
+      encoding: "utf8",
+      timeout: 2e3,
+      killSignal: "SIGKILL"
+    });
+    return result.status === 0 ? result.stdout : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseCredential(raw) {
+  if (!raw) return void 0;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return void 0;
+  }
+}
+function resolveClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
   let token;
   let organizationUuid;
   for (const path of credentialCandidatePaths(env)) {
-    const raw = readFile(path);
-    if (!raw) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
-    }
+    const parsed = parseCredential(readFile(path));
     if (!token) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid };
+    if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname(resolve(token.credentialPath)) };
+  }
+  if (platform !== "darwin") return void 0;
+  const configDir = env.CLAUDE_CONFIG_DIR;
+  const home = env.HOME?.trim();
+  const stores = [configDir ?? ""];
+  if (configDir && home && resolve(configDir) === resolve(home, ".claude")) stores.push("");
+  for (const credentialDir of stores) {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
+    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+    if (accessToken) {
+      return {
+        accessToken,
+        credentialDir,
+        // The Keychain can hold only the token. The connector endpoint
+        // routes by that token even with an all-zero UUID (see above).
+        organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid) ?? organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+      };
+    }
   }
   return void 0;
 }

@@ -38,7 +38,7 @@ export {
 	type ConnectorInventory,
 } from "./connector-inventory.js";
 export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scopeKeyFor, writeCachedConnectors } from "./connector-cache.js";
-export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
+export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type RequiredConnectorCause, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
 import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getRequestOwner, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordRequestOwner, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
@@ -962,7 +962,7 @@ function streamClaudeAgentSdkInLane(
 	const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
 	const failBeforeQuery = (failure: string | RequiredConnectorUnavailable, reason: "error" | "aborted" = "error"): AssistantMessageEventStream => {
 		const output = failedTurnOutput(model, reason, typeof failure === "string" ? failure : failure.message);
-		if (typeof failure !== "string") output.rawStopReason = failure.code;
+		if (typeof failure !== "string") Object.assign(output, failure.streamDetails);
 		queueMicrotask(() => {
 			stream.push({ type: "error", reason, error: output });
 			stream.end();
@@ -1301,7 +1301,7 @@ function startClaudeQuery({
 		}
 		return {
 			query: sdkQueryFactory({ prompt: keepControlOpen(), options: sdkOptions }),
-			required: { name: scope.requiredServer.name, releaseInput },
+			required: { name: scope.requiredServer.name, toolNamespace: scope.requiredServer.toolNamespace, releaseInput },
 		};
 	};
 	if (resumeSessionId) queryOptions.resume = resumeSessionId;
@@ -1527,9 +1527,9 @@ function startClaudeQuery({
 		stopConsumption();
 	});
 
-	const surfaceFailure = (failure: ClaudeAttemptFailure, aborted = false, rawStopReason?: string): void => {
+	const surfaceFailure = (failure: ClaudeAttemptFailure | RequiredConnectorUnavailable, aborted = false): void => {
 		attemptBuffer?.commit();
-		if (failure.rateLimitInfo) {
+		if ("rateLimitInfo" in failure && failure.rateLimitInfo) {
 			// Managed rate-limit that will NOT rotate — this is the single place its
 			// event + toast are emitted (the legacy path emitted inline instead).
 			const info = failure.rateLimitInfo;
@@ -1546,7 +1546,7 @@ function startClaudeQuery({
 		if (abortCtx.turnOutput) {
 			abortCtx.turnOutput.stopReason = aborted ? "aborted" : "error";
 			abortCtx.turnOutput.errorMessage = failure.message;
-			if (rawStopReason) abortCtx.turnOutput.rawStopReason = rawStopReason;
+			if (failure instanceof RequiredConnectorUnavailable) Object.assign(abortCtx.turnOutput, failure.streamDetails);
 		}
 		abortCtx.currentPiStream?.push({ type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 		abortCtx.currentPiStream?.end();
@@ -1708,7 +1708,7 @@ function startClaudeQuery({
 						// account or a reason to drop input the rebuild carries.
 						if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
 						if (contError instanceof RequiredConnectorUnavailable) {
-							surfaceFailure(contError, false, contError.code);
+							surfaceFailure(contError);
 							dropDeferredUserMessages("continuation-required-connector", steer);
 							markRebuildForThisQuery();
 							break;
@@ -1759,7 +1759,7 @@ function startClaudeQuery({
 			}
 			if (error instanceof RequiredConnectorUnavailable) {
 				markRebuildForThisQuery();
-				surfaceFailure(error, false, error.code);
+				surfaceFailure(error);
 				return;
 			}
 			// Prefer the failure metadata consumeQuery held before the throw: a

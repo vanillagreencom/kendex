@@ -585,7 +585,11 @@ function appendMissingToolUsesFromAssistant(
  * `CustomEntry` (connector-audit.ts) so the Pi session records that the call
  * happened, without a content block Pi's agent loop could try to dispatch.
  */
-export function noteChildExecutedToolResults(message: SDKMessage, c: QueryContext = ctx()): void {
+export function noteChildExecutedToolResults(
+	message: SDKMessage,
+	c: QueryContext = ctx(),
+	observe?: (name: string, isError: boolean) => void,
+): void {
 	if (c.childExecutedToolCalls.size === 0) return;
 	const content = (message as SDKMessage & { message?: { content?: unknown } }).message?.content;
 	if (!Array.isArray(content)) return;
@@ -594,6 +598,7 @@ export function noteChildExecutedToolResults(message: SDKMessage, c: QueryContex
 		const name = c.childExecutedToolCalls.get(block.tool_use_id);
 		if (!name) continue;
 		const isError = block.is_error === true;
+		observe?.(name, isError);
 		const byteSize = connectorResultByteSize(block.content);
 		const audited = recordConnectorCallResult(c, block.tool_use_id, name, isError, byteSize);
 		debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);

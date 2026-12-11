@@ -30,6 +30,11 @@
 // is complete by construction — hence `complete: true` on success, and no
 // "partial" state. A failure is a failure, never an empty-but-successful list.
 
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { userInfo } from "node:os";
+import { dirname, resolve } from "node:path";
+
 const CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 const DEFAULT_API_BASE = "https://api.anthropic.com";
 const DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
@@ -78,8 +83,11 @@ export type ConnectorInventory =
 // working if the API starts enforcing it.
 export type ClaudeOAuthCredentials = {
 	accessToken: string;
+	/** Connector list routing value, not an account identifier. */
 	organizationUuid: string;
 };
+
+type ClaudeOAuthSource = ClaudeOAuthCredentials & { credentialDir: string; credentialPath?: string };
 
 type Json = Record<string, any>;
 
@@ -184,28 +192,66 @@ export function resolveClaudeOAuth(
 	return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
 
+function readClaudeKeychain(service: string): string | undefined {
+	try {
+		const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
+			encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL",
+		});
+		return result.status === 0 ? result.stdout : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function parseCredential(raw: string | undefined): Json | undefined {
+	if (!raw) return undefined;
+	try {
+		return JSON.parse(raw) as Json;
+	} catch {
+		return undefined;
+	}
+}
+
 export function resolveClaudeOAuthSource(
 	readFile: (path: string) => string | undefined,
 	env: NodeJS.ProcessEnv,
-): (ClaudeOAuthCredentials & { credentialPath: string }) | undefined {
+	{ platform = process.platform, readKeychain = readClaudeKeychain } = {},
+): ClaudeOAuthSource | undefined {
 	let token: { accessToken: string; credentialPath: string } | undefined;
 	let organizationUuid: string | undefined;
 
 	for (const path of credentialCandidatePaths(env)) {
-		const raw = readFile(path);
-		if (!raw) continue;
-		let parsed: Json;
-		try {
-			parsed = JSON.parse(raw) as Json;
-		} catch {
-			continue;
-		}
+		const parsed = parseCredential(readFile(path));
 		if (!token) {
 			const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
 			if (accessToken) token = { accessToken, credentialPath: path };
 		}
 		organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-		if (token && organizationUuid) return { ...token, organizationUuid };
+		if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname(resolve(token.credentialPath)) };
+	}
+
+	if (platform !== "darwin") return undefined;
+	const configDir = env.CLAUDE_CONFIG_DIR;
+	const home = env.HOME?.trim();
+	const stores = [configDir ?? ""];
+	// Managed routing can pass the actual default dir explicitly. Its login may
+	// predate that override; never read the default item for another directory.
+	if (configDir && home && resolve(configDir) === resolve(home, ".claude")) stores.push("");
+	for (const credentialDir of stores) {
+		// Claude Code hashes the NFC-normalized directory string, not its realpath:
+		// https://github.com/realiti4/claude-swap/blob/968186b92bd5b7d01bdb27bdad757827de9359ea/src/claude_swap/session.py#L326-L338
+		const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+		const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
+		const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+		if (accessToken) {
+			return {
+				accessToken, credentialDir,
+				// The Keychain can hold only the token. The connector endpoint
+				// routes by that token even with an all-zero UUID (see above).
+				organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid)
+					?? organizationUuid ?? "00000000-0000-0000-0000-000000000000",
+			};
+		}
 	}
 	return undefined;
 }

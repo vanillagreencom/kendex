@@ -1,8 +1,33 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { credentialCandidatePaths, resolveClaudeOAuth } from "../src/connector-inventory.ts";
+import { credentialCandidatePaths, resolveClaudeOAuth, resolveClaudeOAuthSource } from "../src/connector-inventory.ts";
 
 describe("credential resolution", () => {
+	it("reads only the selected macOS Keychain login when the credential files are absent", () => {
+		const token = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-fixture" } });
+		for (const { platform, configDir, service, useKeychain = true, found = true } of [
+			{ platform: "darwin", service: "Claude Code-credentials" },
+			{ platform: "darwin", configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f" },
+			{ platform: "darwin", configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f", found: false },
+			{ platform: "linux", configDir: "/acct-b", useKeychain: false, found: false },
+		]) {
+			const reads = [];
+			const resolved = resolveClaudeOAuthSource(() => undefined, { HOME: "/h", CLAUDE_CONFIG_DIR: configDir }, {
+				platform,
+				readKeychain: (name) => {
+					reads.push(name);
+					return found && name === service ? token : undefined;
+				},
+			});
+			assert.deepEqual(reads, useKeychain ? [service] : []);
+			assert.deepEqual(resolved, found ? {
+				accessToken: "keychain-fixture",
+				credentialDir: configDir ?? "",
+				organizationUuid: "00000000-0000-0000-0000-000000000000",
+			} : undefined);
+		}
+	});
+
 	it("reads token and org UUID from separate files", () => {
 		const files = {
 			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }),

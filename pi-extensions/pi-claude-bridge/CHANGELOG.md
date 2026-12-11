@@ -2,6 +2,13 @@
 
 ## Consumer-impacting changes
 
+### 5.2.6
+
+- Required connector errors include a `requiredConnectorCause` field so callers can distinguish a rejected sign-in from a failed Calendar read or a temporary inventory failure.
+- Connector inventory can use a Claude Code sign-in stored in the macOS Keychain when credential files are absent.
+- Required Calendar turns fail when all Calendar tool results report errors, instead of returning a successful empty answer.
+- An inventory response with only unknown connector states leaves the saved connector declarations intact.
+
 ### 5.2.5
 
 - Turns that require Google Calendar ask Claude Code to renew a rejected sign-in token. If Claude cannot renew it, the turn reports a Claude sign-in failure.

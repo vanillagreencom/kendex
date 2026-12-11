@@ -8,10 +8,9 @@
 // the org UUID in the request path does not select the account.
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
 import { type CredentialRefreshOutcome } from "./account-host.js";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, listAccountConnectors, resolveClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorServerName, connectorServerNamespace, listAccountConnectors, resolveClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
@@ -61,12 +60,20 @@ const requiredConnectorMessages = {
 	calendar: "Google Calendar is not available. Check its connection and retry.",
 } as const;
 
+export type RequiredConnectorCause = keyof typeof requiredConnectorMessages;
+
 export class RequiredConnectorUnavailable extends Error {
 	readonly code = "required_connector_unavailable";
+	readonly cause: RequiredConnectorCause;
 
-	constructor(cause: keyof typeof requiredConnectorMessages) {
+	constructor(cause: RequiredConnectorCause) {
 		super(requiredConnectorMessages[cause]);
+		this.cause = cause;
 		debug(`${this.code}: ${cause}`);
+	}
+
+	get streamDetails() {
+		return { rawStopReason: this.code, requiredConnectorCause: this.cause };
 	}
 }
 
@@ -75,7 +82,7 @@ export type ConnectorQueryScope = {
 	enableCloudMcp: boolean;
 	nativeCloudDiscovery: boolean;
 	connectorServers: ConnectorServers;
-	requiredServer?: { name: string; credentialDir: string };
+	requiredServer?: { name: string; toolNamespace: string; credentialDir: string };
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
@@ -111,15 +118,15 @@ export function prepareConnectorInventory(
 	const result = loadConnectorServers(source).then(async (inventory): Promise<ConnectorInventoryRead> => {
 		if (!("renewal" in inventory)) return inventory;
 		if (signal.aborted || !eligible()) return authenticationFailure;
-		const { credentialPath, accessToken } = inventory.renewal;
+		const { renewal: rejected } = inventory;
 		const tokenChanged = () => {
 			const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
-			return latest?.credentialPath === credentialPath && latest.accessToken !== accessToken;
+			return latest && sameCredentialStore(latest, rejected) && latest.accessToken !== rejected.accessToken;
 		};
 		if (!tokenChanged()) {
 			// Requests may each start a child. Claude Code locks OAuth refresh
 			// across processes, so the bridge does not add another lock.
-			const outcome = await refresh(dirname(resolve(credentialPath)), signal);
+			const outcome = await refresh(rejected.credentialDir, signal);
 			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
 			if (!tokenChanged()) {
 				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
@@ -148,12 +155,13 @@ export function resolveConnectorQueryScope(
 			if (refusal !== undefined) throw new RequiredConnectorUnavailable(refusal);
 			if (inventory === undefined) throw new RequiredConnectorUnavailable("inventory");
 			if (inventory.ok === false) throw new RequiredConnectorUnavailable(inventory.cause);
-			const name = connectorServerName("Google Calendar");
-			const calendar = connectorMcpDeclarations(inventory.connectors)[name];
-			if (!calendar) throw new RequiredConnectorUnavailable("calendar");
+			const calendar = "Google Calendar";
+			const name = connectorServerName(calendar);
+			const declaration = connectorMcpDeclarations(inventory.connectors)[name];
+			if (!declaration) throw new RequiredConnectorUnavailable("calendar");
 			return {
-				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar },
-				requiredServer: { name, credentialDir: inventory.credentialDir },
+				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: declaration },
+				requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir },
 			};
 		}
 		default: {
@@ -177,13 +185,16 @@ type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
 type InventoryFailure = { ok: false; cause: "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout" };
 export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | InventoryFailure;
 const authenticationFailure = { ok: false, cause: "authentication" } as const;
-type RenewableInventoryFailure = typeof authenticationFailure & { renewal: { credentialPath: string; accessToken: string } };
+type RenewableInventoryFailure = typeof authenticationFailure & { renewal: CredentialSnapshot };
 type SharedInventoryRead = ConnectorInventoryRead | RenewableInventoryFailure;
 type PreparedConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
 	release(): void;
 };
 type CredentialSnapshot = NonNullable<ReturnType<typeof resolveClaudeOAuthSource>>;
+function sameCredentialStore(a: CredentialSnapshot, b: CredentialSnapshot): boolean {
+	return a.credentialDir === b.credentialDir && a.credentialPath === b.credentialPath;
+}
 type PendingConnectorInventory = {
 	result: Promise<SharedInventoryRead>;
 	piDirs: Set<string>;
@@ -265,7 +276,7 @@ function joinPendingConnectorRead(key: string, piDir: string, credentials: Crede
 	const pending = connectorServerPending.get(key);
 	if (!pending || !credentials) return undefined;
 	const sent = pending.credentials;
-	if (sent.credentialPath !== credentials.credentialPath || sent.accessToken !== credentials.accessToken
+	if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken
 		|| sent.organizationUuid !== credentials.organizationUuid) return undefined;
 	pending.piDirs.add(piDir);
 	return pending;
@@ -277,7 +288,7 @@ function loadConnectorServers(
 	credentials = resolveClaudeOAuthSource(readCredentialFile, env),
 ): Promise<SharedInventoryRead> {
 	if (!credentials) {
-		debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+		debug("connectors: no usable OAuth credentials; no inventory read");
 		return Promise.resolve({ ok: false, cause: "credentials" });
 	}
 	const key = connectorMemoryKey(env);
@@ -292,15 +303,19 @@ function loadConnectorServers(
 			return failure;
 		};
 		try {
-			const { credentialPath, accessToken } = credentials;
 			const inventory = await listAccountConnectors({
 				credentials,
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
 			});
 			if (inventory.ok === false) {
 				return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401
-					? { ...authenticationFailure, renewal: { credentialPath, accessToken } }
+					? { ...authenticationFailure, renewal: credentials }
 					: undefined);
+			}
+			// A nonempty response with no known install states cannot replace
+			// declarations from a usable read. A genuine empty account still can.
+			if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === "unknown")) {
+				return fail("inventory returned only unknown connector states");
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
@@ -311,7 +326,7 @@ function loadConnectorServers(
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
-			return { ...inventory, credentialDir: dirname(resolve(credentialPath)) };
+			return { ...inventory, credentialDir: credentials.credentialDir };
 		} catch {
 			return fail("declaration lookup threw");
 		} finally {

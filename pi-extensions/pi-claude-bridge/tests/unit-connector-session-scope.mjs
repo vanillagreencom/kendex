@@ -17,7 +17,6 @@ import claudeBridge, {
 	streamClaudeAgentSdk,
 } from "../src/index.ts";
 import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
-import { DEBUG_LOG_PATH } from "../src/debug.ts";
 import { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/account-router.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
 import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
@@ -132,11 +131,12 @@ async function terminal(stream) {
 	return last;
 }
 
-function assertRequiredRefusal(result) {
+function assertRequiredRefusal(result, cause) {
 	assert.deepEqual(
 		{ type: result?.type, reason: result?.error?.rawStopReason },
 		{ type: "error", reason: "required_connector_unavailable" },
 	);
+	if (cause !== undefined) assert.equal(result.error.requiredConnectorCause, cause);
 }
 
 function assertFixturePrompt(first) {
@@ -216,10 +216,28 @@ test("required Calendar fails before the SDK when its declaration is unavailable
 			const id = "calendar-required";
 			setSessionConnectorScope(id, "required-google-calendar");
 			const result = await turn(id);
-			assertRequiredRefusal(result);
+			assertRequiredRefusal(result, inventory === undefined ? "inventory" : "calendar");
 			assert.deepEqual(queries, []);
 		});
 	}
+});
+
+test("an all-unknown required inventory leaves the account-default declaration cache intact", async (t) => {
+	const { root, queries, turn } = fixture(t, [calendar, gmail], () => Response.json({
+		results: [{ ...calendar, installState: "unknown" }, { ...gmail, installState: "unknown" }],
+	}));
+	const id = "unknown-inventory";
+	const cachePath = connectorCachePath(root);
+	const before = readFileSync(cachePath);
+	setSessionConnectorScope(id, "required-google-calendar");
+	assertRequiredRefusal(await turn(id), "inventory");
+	assert.deepEqual(readFileSync(cachePath), before);
+	assert.deepEqual(queries, []);
+
+	setSessionConnectorScope(id, "account-default");
+	assert.equal((await turn(id))?.type, "done");
+	assert.equal(queries[0].mcpServers[calendarServer]?.id, calendar.installedServerId);
+	assert.equal(queries[0].mcpServers[gmailServer]?.id, gmail.installedServerId);
 });
 
 function rejectedInventory(unreadable) {
@@ -231,11 +249,11 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 	for (const row of [
 		{ name: "renewal joins a background inventory read", prime: true, renew: true, calendar: true },
 		{ name: "fresh read renews with unreadable 401 body and an inherited token", unreadable: true, renew: true, calendar: true, retainedOverride: true },
-		{ name: "the credential owner rejects the login", sdkRejection: true, error: /sign in to Claude/i },
-		{ name: "the renewed login has no Calendar", renew: true, error: /Google Calendar.*not available/i },
-		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, error: /sign in to Claude/i },
-		{ name: "the configured Claude executable is missing", missingExecutable: true, error: /configured Claude executable/i },
-		{ name: "the Claude renewal command reaches its deadline", deadline: true, error: /timed out renewing/i },
+		{ name: "the credential owner rejects the login", sdkRejection: true, cause: "authentication" },
+		{ name: "the renewed login has no Calendar", renew: true, cause: "calendar" },
+		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, cause: "authentication" },
+		{ name: "the configured Claude executable is missing", missingExecutable: true, cause: "refreshLaunch" },
+		{ name: "the Claude renewal command reaches its deadline", deadline: true, cause: "refreshTimeout" },
 	]) {
 		await t.test(row.name, async (t) => {
 			const entered = Promise.withResolvers();
@@ -291,10 +309,8 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 				t.mock.timers.tick(10_000);
 			}
 			const outcome = await result;
-			if (row.error) {
-				assertRequiredRefusal(outcome);
-				assert.match(outcome.error.errorMessage, row.error);
-			} else assert.equal(outcome?.type, "done");
+			if (row.cause) assertRequiredRefusal(outcome, row.cause);
+			else assert.equal(outcome?.type, "done");
 			assert.deepEqual(requests.map(({ usage }) => usage), row.calendar ? [true, false] : row.missingExecutable ? [] : [true]);
 			if (!row.missingExecutable) {
 				assert.equal(requests[0].options.env.CLAUDE_CONFIG_DIR, root);
@@ -386,7 +402,7 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 			setSessionConnectorScope(id, "required-google-calendar");
 			const outcome = await turn(id);
 			if (later === "connected") assert.equal(outcome?.type, "done");
-			else assertRequiredRefusal(outcome);
+			else assertRequiredRefusal(outcome, "calendar");
 			assert.equal(statusReads, later ? 1 : 0);
 			if (later) {
 				assertFixturePrompt(await firstInput);
@@ -403,6 +419,45 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 	}
 });
 
+test("a successful SDK result cannot hide failed required Calendar calls", async (t) => {
+	for (const [name, results, refusal] of [
+		["all Calendar results failed, even with a ToolSearch success", [["ToolSearch", false], ["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", true]], true],
+		["a later Calendar call succeeds", [["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", false]], false],
+	]) {
+		await t.test(name, async (t) => {
+			const { turn } = fixture(t, [calendar]);
+			__testSetSdkQueryFactory(() => {
+				const answer = answerWithConnectorStatus("[]", randomUUID(), "connected");
+				return {
+					...answer,
+					async *[Symbol.asyncIterator]() {
+						for await (const message of answer) {
+							yield message;
+							if (message.type !== "system") continue;
+							for (const [i, [name, is_error]] of results.entries()) {
+								const id = `toolu_${i}`;
+								yield {
+									type: "assistant",
+									message: { content: [{ type: "tool_use", id, name, input: {} }] },
+								};
+								yield {
+									type: "user",
+									message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: "fixture" }] },
+								};
+							}
+						}
+					},
+				};
+			});
+			const id = "calendar-tool-results";
+			setSessionConnectorScope(id, "required-google-calendar");
+			const result = await turn(id);
+			if (refusal) assertRequiredRefusal(result, "calendar");
+			else assert.equal(result?.type, "done");
+		});
+	}
+});
+
 test("required Calendar refuses an environment-only Claude login without connector credentials", async (t) => {
 	const { root, queries, turn, fetch, setEnv } = fixture(t, [calendar]);
 	rmSync(join(root, ".credentials.json"));
@@ -411,13 +466,7 @@ test("required Calendar refuses an environment-only Claude login without connect
 	const id = "calendar-env-login";
 	assert.equal((await turn(id))?.type, "done");
 	setSessionConnectorScope(id, "required-google-calendar");
-	const logStart = readFileSync(DEBUG_LOG_PATH).length;
-	assertRequiredRefusal(await turn(id));
-	const refusalKinds = Array.from(
-		readFileSync(DEBUG_LOG_PATH).subarray(logStart).toString().matchAll(/\] required_connector_unavailable: (\w+)$/gm),
-		([, kind]) => kind,
-	);
-	assert.deepEqual(refusalKinds, ["credentials"]);
+	assertRequiredRefusal(await turn(id), "credentials");
 	assert.equal(fetch.mock.callCount(), 0);
 	assert.equal(queries.length, 1);
 });
