@@ -139,6 +139,12 @@ function assertRequiredRefusal(result) {
 	);
 }
 
+function assertFixturePrompt(first) {
+	assert.equal(first?.done, false, "the SDK receives a streamed prompt");
+	assert.equal(first.value.message.role, "user");
+	assert.equal(first.value.message.content, "fixture prompt");
+}
+
 async function bridgedTools(server) {
 	const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 	const client = new Client({ name: "fixture", version: "1" });
@@ -251,7 +257,8 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 			t.after(() => usage.release());
 			if (row.deadline) t.mock.timers.enable({ apis: ["setTimeout"] });
 			__testSetSdkQueryFactory(({ prompt, options }) => {
-				requests.push({ usage: prompt === "/usage", options });
+				const firstInput = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]().next();
+				requests.push({ usage: prompt === "/usage", options, firstInput });
 				if (prompt === "/usage") {
 					if (row.deadline) return usage.query;
 					return {
@@ -299,6 +306,7 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 			if (row.deadline) assert.equal(usage.record.closed, true);
 			assert.equal(fetch.mock.callCount(), row.renew ? 2 : 1);
 			if (row.calendar) {
+				assertFixturePrompt(await requests[1].firstInput);
 				assert.ok(requests[1].options.mcpServers[calendarServer]);
 				assert.equal(requests[1].options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, root);
 				assert.equal(requests[1].options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
@@ -343,17 +351,17 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 			}
 			const declarations = [];
 			let statusReads = 0;
+			let firstInput;
+			let inputClosedAtStatus;
 			__testSetSdkQueryFactory(({ options, prompt }) => {
 				declarations.push(options.mcpServers[calendarServer]);
 				const answer = answerWithConnectorStatus("[]", randomUUID(), status);
 				if (!later || typeof prompt === "string") return answer;
 				const stream = prompt[Symbol.asyncIterator]();
 				const first = stream.next();
+				firstInput = first;
 				let inputClosed = false;
-				const end = first.then(({ done }) => {
-					assert.equal(done, false);
-					return stream.next();
-				}).then(({ done }) => { inputClosed = done; });
+				const end = first.then(() => stream.next()).then(({ done }) => { inputClosed = done; });
 				return {
 					...answer,
 					async accountInfo() { return {}; },
@@ -369,7 +377,7 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 					},
 					async mcpServerStatus() {
 						statusReads++;
-						assert.equal(inputClosed, false);
+						inputClosedAtStatus = inputClosed;
 						return [{ name: calendarServer, status: later }];
 					},
 				};
@@ -380,6 +388,10 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 			if (later === "connected") assert.equal(outcome?.type, "done");
 			else assertRequiredRefusal(outcome);
 			assert.equal(statusReads, later ? 1 : 0);
+			if (later) {
+				assertFixturePrompt(await firstInput);
+				assert.equal(inputClosedAtStatus, false, "the SDK input is still open during the MCP status check");
+			}
 			if (fallback) {
 				assert.equal(rejected, 1);
 				restoreRouter();
@@ -522,16 +534,20 @@ test("a Calendar wait keeps the scheduled default Pi connector cache directory",
 });
 
 test("a fresh child uses the scope and permission at launch after a live read", { timeout: 5000 }, async (t) => {
-	for (const [label, change, spawns] of [
-		["connector environment disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" }), false],
-		["connector config disabled", (bridge) => bridge.setProvider({ enableConnectors: false }), false],
-		["declarations disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_CONNECTOR_DECLARE: "off" }), false],
-		["scope set to none", (_bridge, id) => setSessionConnectorScope(id, "none"), true],
+	const permissionChanges = [
+		{ label: "connector environment disabled", change: (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" }) },
+		{ label: "connector config disabled", configured: true, change: (bridge) => bridge.setProvider({ enableConnectors: false }) },
+		{ label: "declarations disabled", change: (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_CONNECTOR_DECLARE: "off" }) },
+	];
+	for (const { label, change, configured, http, spawns } of [
+		...permissionChanges.map((row) => ({ ...row, http: 200 })),
+		...permissionChanges.map((row) => ({ ...row, http: 401 })),
+		{ label: "scope set to none", http: 401, spawns: true, change: (_bridge, id) => setSessionConnectorScope(id, "none") },
 	]) {
-		await t.test(label, async (t) => {
+		await t.test(`HTTP ${http}: ${label}`, async (t) => {
 			const gate = gatedInventory(t);
 			const bridge = fixture(t, undefined, gate.live);
-			if (label === "connector config disabled") {
+			if (configured) {
 				bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: undefined });
 				bridge.setProvider({ enableConnectors: true });
 			}
@@ -541,7 +557,7 @@ test("a fresh child uses the scope and permission at launch after a live read", 
 			await gate.entered;
 			assert.deepEqual(bridge.queries, []);
 			change(bridge, id);
-			gate.release(rejectedInventory(false));
+			gate.release(http === 401 ? rejectedInventory(false) : Response.json({ results: [calendar] }));
 			if (spawns) {
 				assert.equal((await result)?.type, "done");
 				assert.deepEqual(Object.keys(bridge.queries[0].mcpServers), ["custom-tools"]);
@@ -736,17 +752,19 @@ test("an aborted Calendar lookup does not start a late SDK child", { timeout: 50
 	assert.deepEqual(queries, []);
 });
 
-test("required Calendar renewal lasts only while a required caller is waiting", { timeout: 5000 }, async (t) => {
+test("a required Calendar request owns its credential renewal", { timeout: 5000 }, async (t) => {
 	for (const row of [
 		{ name: "the only caller aborts before HTTP 401" },
 		{ name: "the only caller aborts an active renewal", active: true },
-		{ name: "a shared renewal keeps its remaining caller", active: true, shared: true },
+		{ name: "a second required session renews independently after the first aborts", active: true, secondScope: "required-google-calendar" },
+		{ name: "a revoked session cannot keep the first caller's renewal alive", active: true, secondScope: "none" },
+		{ name: "an already renewed token needs no child", alreadyRenewed: true },
 	]) {
 		await t.test(row.name, async (t) => {
 			const entered = Promise.withResolvers();
 			const response = Promise.withResolvers();
 			const bodyRead = Promise.withResolvers();
-			const { root, start } = fixture(t, undefined, (_url, { headers }) => {
+			const { root, start, fetch } = fixture(t, undefined, (_url, { headers }) => {
 				if (headers.Authorization === "Bearer renewed-fixture") return Response.json({ results: [calendar] });
 				entered.resolve();
 				return response.promise;
@@ -754,25 +772,41 @@ test("required Calendar renewal lasts only while a required caller is waiting", 
 			const rejected = rejectedInventory(false);
 			t.mock.method(rejected, "text", async () => { bodyRead.resolve(); return ""; });
 			t.after(() => response.resolve(rejected));
-			const usage = heldSdkQuery();
-			t.after(() => usage.release());
 			const children = [];
+			const renewals = [heldSdkQuery(), heldSdkQuery()];
+			t.after(() => renewals.forEach((usage) => usage.release()));
+			let renewalsStarted = 0;
 			__testSetSdkQueryFactory(({ prompt, options }) => {
 				children.push(prompt === "/usage");
-				return prompt === "/usage" ? usage.query : answerWithConnectorStatus("[]", options.resume ?? randomUUID(), "connected");
+				return prompt === "/usage"
+					? renewals[renewalsStarted++].query
+					: answerWithConnectorStatus("[]", options.resume ?? randomUUID(), "connected");
 			});
+			const writeRenewedToken = () => writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
 			const controller = new AbortController();
 			setSessionConnectorScope("first", "required-google-calendar");
 			const first = terminal(start("first", undefined, { signal: controller.signal }));
 			await entered.promise;
 			let second;
-			if (row.shared) {
+			if (row.secondScope) {
 				setSessionConnectorScope("second", "required-google-calendar");
 				second = terminal(start("second"));
+				setSessionConnectorScope("second", row.secondScope);
+				if (row.secondScope === "none") renewals[1].release();
+			}
+			if (row.alreadyRenewed) {
+				writeRenewedToken();
+				// Let an unexpected renewal finish so the child count detects it.
+				renewals[0].release();
+				response.resolve(rejected);
+				assert.equal((await first)?.type, "done");
+				assert.deepEqual(children, [false]);
+				assert.equal(fetch.mock.callCount(), 2);
+				return;
 			}
 			if (row.active) {
 				response.resolve(rejected);
-				await usage.record.entered;
+				await renewals[0].record.entered;
 			}
 			controller.abort();
 			assert.equal((await first)?.reason, "aborted");
@@ -780,15 +814,23 @@ test("required Calendar renewal lasts only while a required caller is waiting", 
 			await bodyRead.promise;
 			// Run the continuations of the controlled response and cancellation.
 			await new Promise(setImmediate);
-			if (row.shared) {
-				assert.equal(usage.record.closed, false);
-				writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
-				usage.release();
+			assert.equal(renewals[0].record.closed, Boolean(row.active), "the first request closes only its own renewal child");
+			if (row.secondScope === "required-google-calendar") {
+				assert.equal(renewalsStarted, 2, "the second request has its own renewal child");
+				await renewals[1].record.entered;
+				assert.equal(renewals[1].record.closed, false);
+				writeRenewedToken();
+				renewals[1].release();
+				assert.equal((await second)?.type, "done");
+				assert.deepEqual(children, [true, true, false]);
+				assert.equal(fetch.mock.callCount(), 2, "the requests shared the initial 401 read");
+			} else if (row.secondScope === "none") {
 				assert.equal((await second)?.type, "done");
 				assert.deepEqual(children, [true, false]);
+				assert.equal(fetch.mock.callCount(), 1);
 			} else {
 				assert.deepEqual(children, row.active ? [true] : []);
-				assert.equal(usage.record.closed, Boolean(row.active));
+				assert.equal(fetch.mock.callCount(), 1);
 			}
 		});
 	}

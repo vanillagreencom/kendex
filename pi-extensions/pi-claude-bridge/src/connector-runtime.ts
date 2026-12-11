@@ -11,7 +11,7 @@ import { readFileSync as nodeReadFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { type CredentialRefreshOutcome } from "./account-host.js";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, listAccountConnectors, resolveClaudeOAuthSource, type ClaudeOAuthCredentials, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorServerName, listAccountConnectors, resolveClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
@@ -102,26 +102,34 @@ export function prepareConnectorInventory(
 	scope: () => SessionConnectorScope,
 	connectorsEnabled: () => boolean,
 	source: ConnectorInventorySource,
-	refresh: RenewalCaller["refresh"],
+	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>,
 ): PreparedConnectorInventory | undefined {
 	const eligible = () => scope() === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined;
 	if (!eligible()) return undefined;
-	const key = connectorMemoryKey(source.env);
-	const entry = loadConnectorServers(source);
-	const caller: RenewalCaller = { eligible, refresh };
-	entry.callers.add(caller);
-	return {
-		result: entry.result,
-		release() {
-			entry.callers.delete(caller);
-			if (entry.callers.size === 0 && entry.renewal) {
-				entry.renewal.abort();
-				// A later caller gets a fresh attempt, independent of the child
-				// we just stopped. A background read alone is never cancelled.
-				if (connectorServerPending.get(key) === entry) connectorServerPending.delete(key);
+	const renewal = new AbortController();
+	const { signal } = renewal;
+	const result = loadConnectorServers(source).then(async (inventory): Promise<ConnectorInventoryRead> => {
+		if (!("renewal" in inventory)) return inventory;
+		if (signal.aborted || !eligible()) return authenticationFailure;
+		const { credentialPath, accessToken } = inventory.renewal;
+		const tokenChanged = () => {
+			const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
+			return latest?.credentialPath === credentialPath && latest.accessToken !== accessToken;
+		};
+		if (!tokenChanged()) {
+			// Requests may each start a child. Claude Code locks OAuth refresh
+			// across processes, so the bridge does not add another lock.
+			const outcome = await refresh(dirname(resolve(credentialPath)), signal);
+			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
+			if (!tokenChanged()) {
+				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
+				return { ok: false, cause };
 			}
-		},
-	};
+		}
+		const retried = await loadConnectorServers(source);
+		return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
+	});
+	return { result, release: () => renewal.abort() };
 }
 
 export function resolveConnectorQueryScope(
@@ -166,21 +174,18 @@ export function readCredentialFile(path: string): string | undefined {
 }
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
-type InventoryFailure = "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout";
-export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | { ok: false; cause: InventoryFailure };
+type InventoryFailure = { ok: false; cause: "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout" };
+export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | InventoryFailure;
+const authenticationFailure = { ok: false, cause: "authentication" } as const;
+type RenewableInventoryFailure = typeof authenticationFailure & { renewal: { credentialPath: string; accessToken: string } };
+type SharedInventoryRead = ConnectorInventoryRead | RenewableInventoryFailure;
 type PreparedConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
 	release(): void;
 };
-type RenewalCaller = {
-	eligible: () => boolean;
-	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>;
-};
 type PendingConnectorInventory = {
-	result: Promise<ConnectorInventoryRead>;
+	result: Promise<SharedInventoryRead>;
 	piDirs: Set<string>;
-	callers: Set<RenewalCaller>;
-	renewal?: AbortController;
 };
 const connectorServerCache = new Map<string, CompleteInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
@@ -256,17 +261,17 @@ function joinPendingConnectorRead(key: string, piDir: string): PendingConnectorI
 	return pending;
 }
 
-function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): PendingConnectorInventory {
+function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): Promise<SharedInventoryRead> {
 	const key = connectorMemoryKey(env);
 	const pending = joinPendingConnectorRead(key, piDir);
-	if (pending) return pending;
+	if (pending) return pending.result;
 	const cacheKey = connectorCacheScopeKey(env);
 	const piDirs = new Set([piDir]);
-	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
-		const fail = (reason: string, cause: InventoryFailure = "inventory"): ConnectorInventoryRead => {
+	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
+		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
 			debug(`connectors: ${reason}`);
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
-			return { ok: false, cause };
+			return failure;
 		};
 		try {
 			const credentials = resolveClaudeOAuthSource(readCredentialFile, env);
@@ -274,42 +279,15 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 				debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
 				return { ok: false, cause: "credentials" };
 			}
-			const readInventory = (credentials: ClaudeOAuthCredentials) => listAccountConnectors({
+			const { credentialPath, accessToken } = credentials;
+			const inventory = await listAccountConnectors({
 				credentials,
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
 			});
-			const credentialPath = credentials.credentialPath;
-			const credentialDir = dirname(resolve(credentialPath));
-			let inventory = await readInventory(credentials);
-			const caller = inventory.ok === false && inventory.httpStatus === 401
-				? Array.from(entry.callers).find((caller) => caller.eligible())
-				: undefined;
-			if (caller) {
-				const readRenewal = () => {
-					const latest = resolveClaudeOAuthSource(readCredentialFile, env);
-					return latest?.credentialPath === credentialPath && latest.accessToken !== credentials.accessToken ? latest : undefined;
-				};
-				let renewed = readRenewal();
-				let outcome: CredentialRefreshOutcome = "complete";
-				if (!renewed) {
-					const renewal = new AbortController();
-					entry.renewal = renewal;
-					try {
-						outcome = await caller.refresh(credentialDir, renewal.signal);
-					} finally {
-						entry.renewal = undefined;
-					}
-					if (renewal.signal.aborted || outcome === "cancelled") return { ok: false, cause: "authentication" };
-					renewed = readRenewal();
-				}
-				if (!renewed) {
-					const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
-					return fail(`Claude credential renewal ended with ${cause}`, cause);
-				}
-				inventory = await readInventory(renewed);
-			}
 			if (inventory.ok === false) {
-				return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? "authentication" : "inventory");
+				return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401
+					? { ...authenticationFailure, renewal: { credentialPath, accessToken } }
+					: undefined);
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
@@ -320,16 +298,15 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
-			return { ...inventory, credentialDir };
+			return { ...inventory, credentialDir: dirname(resolve(credentialPath)) };
 		} catch {
 			return fail("declaration lookup threw");
 		} finally {
-			if (connectorServerPending.get(key) === entry) connectorServerPending.delete(key);
+			connectorServerPending.delete(key);
 		}
 	});
-	const entry: PendingConnectorInventory = { result: attempt, piDirs, callers: new Set() };
-	connectorServerPending.set(key, entry);
-	return entry;
+	connectorServerPending.set(key, { result, piDirs });
+	return result;
 }
 
 /** Synchronous snapshot for the query path; `{}` until priming resolves. */
