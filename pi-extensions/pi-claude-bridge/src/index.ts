@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { type AssistantMessage, type AssistantMessageEventStream, type Context, type Model, type Provider, type SimpleStreamOptions, type Tool } from "@earendil-works/pi-ai";
 import * as piAi from "@earendil-works/pi-ai";
@@ -40,7 +41,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, retainSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getRequestOwner, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordRequestOwner, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -533,7 +534,7 @@ interface ProviderRegistration {
 		projectTrusted: boolean;
 		modelRegistry?: WeakRef<ExtensionContext["modelRegistry"]>;
 		lifetime: AbortController;
-		releaseOwner: () => void;
+		owner: ReturnType<typeof retainSessionOwner>;
 		unregisterCleanup?: () => void;
 	};
 }
@@ -576,7 +577,8 @@ function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegis
 			_piAi,
 			MODELS,
 			((model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
-				streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)) as (...args: unknown[]) => unknown,
+				runWithSessionOwner(getRequestOwner(options?.headers), () =>
+					streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels))) as (...args: unknown[]) => unknown,
 			process.env,
 			// Availability includes a companion account pool: the router owns
 			// credentials the direct existence probes cannot see.
@@ -718,7 +720,6 @@ function streamClaudeAgentSdkInLane(
 	readModels?: () => readonly BridgeModelMetadata[],
 ): AssistantMessageEventStream {
 	const stream = newAssistantMessageEventStream();
-	// Abort listeners run in the aborter's async context, not the request's.
 	const laneId = currentRequestLaneId();
 
 	// DEBUG: trace followUp message triggering
@@ -1111,7 +1112,6 @@ function startClaudeQuery({
 	prepareConnectors: () => Promise<ConnectorInventoryRead> | undefined;
 	resolveReplayConnectors: (inventory: ConnectorInventoryRead | undefined, allowedAtStart: boolean) => ConnectorQueryScope;
 }): AssistantMessageEventStream {
-	const laneId = currentRequestLaneId();
 	// 1. Determine reentrancy and push parent context if needed.
 	const isReentrant = ctx().activeQuery !== null;
 	if (isReentrant) pushContext();
@@ -1463,10 +1463,9 @@ function startClaudeQuery({
 			activeStreamIdleWatchdogs.delete(abortCtx);
 		}
 	};
-	// Runs in the ABORTER's async context (AbortSignal listeners do not inherit
-	// AsyncLocalStorage), so re-enter this request's lane explicitly: the
-	// mismatch report marks the shared record of whatever lane is current.
-	const onAbort = () => runInRequestLane(laneId, () => {
+	// AbortSignal listeners run in the aborter's context. Keep this request's
+	// lane and transcript owner when handling its interruption.
+	const onAbort = AsyncResource.bind(() => {
 		wasAborted = true;
 		abortCtx.abortedQueryTeardown = teardownDone;
 		// Prevent stale deferred messages from being replayed by parent on pop
@@ -1836,7 +1835,7 @@ export default function (pi: ExtensionAPI) {
 		if (!session) return;
 		registration.session = undefined;
 		session.unregisterCleanup?.();
-		session.releaseOwner();
+		session.owner.release();
 		liveRegistrations -= 1;
 		session.lifetime.abort();
 	};
@@ -1859,6 +1858,7 @@ export default function (pi: ExtensionAPI) {
 		recordProjectTrust(ctx);
 		closeCatalogSession();
 		const lifetime = new AbortController();
+		const owner = retainSessionOwner(sessionId, pi, ctx.ui);
 		registration.session = {
 			id: sessionId,
 			cwd: ctx.cwd,
@@ -1866,7 +1866,7 @@ export default function (pi: ExtensionAPI) {
 			projectTrusted: ctx.isProjectTrusted?.() === true,
 			modelRegistry: ctx.modelRegistry && new WeakRef(ctx.modelRegistry),
 			lifetime,
-			releaseOwner: retainSessionOwner(sessionId, pi, ctx.ui),
+			owner,
 		};
 		liveRegistrations += 1;
 		recordStartedLane(sessionManager, sessionId, () => {
@@ -1894,10 +1894,11 @@ export default function (pi: ExtensionAPI) {
 		// copies the parent's persisted bridge entries into the fork; restoring from
 		// them would --resume the parent's Claude jsonl and leak conversation past the
 		// fork point. Letting the first fork turn rebuild is the correct path.
-		if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx);
-		// Live availability flip: re-evaluate credential presence every
-		// session_start so login/logout since load is reflected without /reload.
-		applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
+		runWithSessionOwner(owner, () => {
+			if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx);
+			// Recheck credentials after login/logout, without waiting for /reload.
+			applyProviderRegistration(pi, registration, `session_start:${event.reason}`);
+		});
 	}));
 	function disposeSession(sessionManager: ExtensionContext["sessionManager"]): void {
 		const startedLane = takeStartedLane(sessionManager);
@@ -1911,18 +1912,24 @@ export default function (pi: ExtensionAPI) {
 		setSessionConnectorScope(sessionId, "account-default");
 	}
 	pi.on("session_shutdown", (_event, ctx) => disposeSession(ctx.sessionManager));
+	pi.on("before_provider_headers", ({ headers }) => {
+		const owner = registration.session?.owner;
+		if (owner) recordRequestOwner(headers, owner);
+	});
 	pi.on("model_select", ({ model }) => {
 		if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
 	});
-	pi.on("message_end", (event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => {
+	const inSession = <T>(ctx: ExtensionContext, callback: () => T): T =>
+		runWithSessionOwner(registration.session?.owner, () => runInRequestLane(ctx.sessionManager.getSessionId(), callback));
+	pi.on("message_end", (event, ctx) => inSession(ctx, () => {
 		const message = (event as { message?: AssistantMessage }).message;
 		if (message?.role === "assistant" && message.provider === PROVIDER_ID) schedulePersistSharedSession(ctx);
 	}));
 
 	// Both events replace pi's messages array out from under the bridge; see
 	// onPiHistoryReplaced for what that forces.
-	pi.on("session_compact", (_event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_compact")));
-	pi.on("session_tree", (_event, ctx) => runInRequestLane(ctx.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_tree")));
+	pi.on("session_compact", (_event, ctx) => inSession(ctx, () => onPiHistoryReplaced("session_compact")));
+	pi.on("session_tree", (_event, ctx) => inSession(ctx, () => onPiHistoryReplaced("session_tree")));
 
 	// --- Provider ---
 	//

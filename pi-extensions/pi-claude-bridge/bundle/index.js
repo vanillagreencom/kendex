@@ -34976,6 +34976,7 @@ var init_core_m9ncxr5j = __esm({
 });
 
 // src/index.ts
+import { AsyncResource } from "node:async_hooks";
 import { randomUUID as randomUUID2 } from "node:crypto";
 import * as piAi2 from "@earendil-works/pi-ai";
 
@@ -46671,6 +46672,9 @@ function deleteQueryLane(sessionId) {
   } else store.sessionLanes.delete(sessionId);
 }
 
+// src/bridge-state.ts
+import { AsyncLocalStorage as AsyncLocalStorage3 } from "node:async_hooks";
+
 // src/tool-pairing-audit.ts
 function contentBlocks(content) {
   return Array.isArray(content) ? content.filter((block) => Boolean(block && typeof block === "object")) : [];
@@ -46780,8 +46784,25 @@ function sharedSessionLaneStore() {
   }
   return store;
 }
-var extensionApi;
-var piUI;
+var SESSION_OWNER_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.session-owner.v1");
+var sessionOwner = globalThis[SESSION_OWNER_SYMBOL] ??= new AsyncLocalStorage3();
+var REQUEST_OWNERS_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.request-owners.v1");
+var requestOwners = globalThis[REQUEST_OWNERS_SYMBOL] ??= /* @__PURE__ */ new WeakMap();
+var testExtensionApi;
+var testPiUI;
+function recordRequestOwner(headers, owner) {
+  requestOwners.set(headers, owner);
+}
+function getRequestOwner(headers) {
+  return headers && requestOwners.get(headers);
+}
+function runWithSessionOwner(owner, callback) {
+  return sessionOwner.run(owner, callback);
+}
+function getExtensionApi() {
+  const owner = sessionOwner.getStore();
+  return owner ? owner.api : testExtensionApi;
+}
 function getSharedSession() {
   const store = sharedSessionLaneStore();
   const sessionId = currentRequestLaneId();
@@ -46840,20 +46861,23 @@ function hasLiveLaneOwner(sessionId) {
 function retainSessionOwner(sessionId, api, ui2) {
   const owners = sharedSessionLaneStore().liveOwners ??= /* @__PURE__ */ new Map();
   owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
-  extensionApi = api;
-  piUI = ui2;
-  return () => {
-    const count = owners.get(sessionId) - 1;
-    if (count === 0) owners.delete(sessionId);
-    else owners.set(sessionId, count);
-    if (extensionApi !== api) return;
-    extensionApi = void 0;
-    piUI = void 0;
+  const owner = {
+    api,
+    ui: ui2,
+    release() {
+      const count = owners.get(sessionId) - 1;
+      if (count === 0) owners.delete(sessionId);
+      else owners.set(sessionId, count);
+      owner.api = void 0;
+      owner.ui = void 0;
+    }
   };
+  return owner;
 }
 function safeNotify(message, level = "warning") {
+  const owner = sessionOwner.getStore();
   try {
-    piUI?.notify(message, level);
+    (owner ? owner.ui : testPiUI)?.notify(message, level);
   } catch (error62) {
     debug("notify failed:", error62);
   }
@@ -46867,8 +46891,9 @@ function safeToolCallSummary(calls) {
 var INTEGRITY_CUSTOM_TYPE = "claude-bridge-integrity";
 function appendIntegrityEntry(label, data) {
   try {
-    if (!extensionApi) return false;
-    extensionApi.appendEntry(INTEGRITY_CUSTOM_TYPE, { label, at: (/* @__PURE__ */ new Date()).toISOString(), ...data });
+    const api = getExtensionApi();
+    if (!api) return false;
+    api.appendEntry(INTEGRITY_CUSTOM_TYPE, { label, at: (/* @__PURE__ */ new Date()).toISOString(), ...data });
     return true;
   } catch (error62) {
     debug("appendIntegrityEntry failed:", error62);
@@ -46957,7 +46982,7 @@ Claude bridge: tool result delivery interrupted during ${reason}; delivered ${pr
   }
 }
 function __testSetBridgeIntegrityState(state) {
-  if ("ui" in state) piUI = state.ui;
+  if ("ui" in state) testPiUI = state.ui ?? void 0;
   if ("sharedSession" in state) {
     if (currentRequestLaneId() !== void 0) setSharedSession(state.sharedSession ?? null);
     else {
@@ -46988,9 +47013,10 @@ function setConnectorCallAuditSink(sink) {
 }
 function appendConnectorCallAudit(data) {
   let delivered = false;
-  if (extensionApi) {
+  const api = getExtensionApi();
+  if (api) {
     try {
-      extensionApi.appendEntry(CONNECTOR_CALL_CUSTOM_TYPE, data);
+      api.appendEntry(CONNECTOR_CALL_CUSTOM_TYPE, data);
       delivered = true;
     } catch (error62) {
       debug("appendConnectorCallAudit failed:", error62);
@@ -51128,7 +51154,7 @@ function cancelScheduledSessionPersistence(sessionManager) {
 }
 function schedulePersistSharedSession(ctxLike) {
   const sharedSession = getSharedSession();
-  if (!extensionApi || !sharedSession || !ctxLike?.sessionManager) return;
+  if (!getExtensionApi() || !sharedSession || !ctxLike?.sessionManager) return;
   const sessionManager = ctxLike.sessionManager;
   const { claudeConfigDir: _omitted, ...snapshot } = sharedSession;
   const timers = scheduledPersistenceTimers();
@@ -51136,6 +51162,8 @@ function schedulePersistSharedSession(ctxLike) {
   if (superseded !== void 0) clearTimeout(superseded);
   const timer = setTimeout(() => {
     if (timers.get(sessionManager) === timer) timers.delete(sessionManager);
+    const api = getExtensionApi();
+    if (!api) return;
     try {
       const built = readBuiltSessionContext(sessionManager);
       if (!built) return;
@@ -51147,7 +51175,7 @@ function schedulePersistSharedSession(ctxLike) {
         piSessionId: typeof sessionManager?.getSessionId === "function" ? sessionManager.getSessionId() : void 0,
         updatedAt: (/* @__PURE__ */ new Date()).toISOString()
       };
-      extensionApi?.appendEntry(BRIDGE_SESSION_CUSTOM_TYPE, data);
+      api.appendEntry(BRIDGE_SESSION_CUSTOM_TYPE, data);
       debug(`persistSharedSession: saved ${data.sessionId.slice(0, 8)}, cursor=${data.cursor}`);
     } catch (error62) {
       diagDump("persist_shared_session_failed", {
@@ -52236,7 +52264,7 @@ function registerBridgeCommands(pi4) {
 // src/consume-query.ts
 function emitRateLimitEvent(payload) {
   try {
-    extensionApi?.events?.emit?.(RATE_LIMIT_AUTO_RESUME_EVENT, payload);
+    getExtensionApi()?.events?.emit?.(RATE_LIMIT_AUTO_RESUME_EVENT, payload);
   } catch {
   }
 }
@@ -52948,7 +52976,7 @@ function applyProviderRegistration(pi4, registration, trigger) {
     registration.provider ??= buildNativeProvider(
       _piAi,
       MODELS,
-      ((model, context, options) => streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels)),
+      ((model, context, options) => runWithSessionOwner(getRequestOwner(options?.headers), () => streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels))),
       process.env,
       // Availability includes a companion account pool: the router owns
       // credentials the direct existence probes cannot see.
@@ -53316,7 +53344,6 @@ function startClaudeQuery({
   prepareConnectors,
   resolveReplayConnectors
 }) {
-  const laneId = currentRequestLaneId();
   const isReentrant = ctx().activeQuery !== null;
   if (isReentrant) pushContext();
   debug(`provider: fresh query setup, isReentrant=${isReentrant}, stackDepth=${stackDepth()}`);
@@ -53547,7 +53574,7 @@ function startClaudeQuery({
       activeStreamIdleWatchdogs.delete(abortCtx);
     }
   };
-  const onAbort = () => runInRequestLane(laneId, () => {
+  const onAbort = AsyncResource.bind(() => {
     wasAborted = true;
     abortCtx.abortedQueryTeardown = teardownDone;
     dropDeferredUserMessages("abort");
@@ -53792,7 +53819,7 @@ function index_default(pi4) {
     if (!session) return;
     registration.session = void 0;
     session.unregisterCleanup?.();
-    session.releaseOwner();
+    session.owner.release();
     liveRegistrations -= 1;
     session.lifetime.abort();
   };
@@ -53808,6 +53835,7 @@ function index_default(pi4) {
     recordProjectTrust2(ctx2);
     closeCatalogSession();
     const lifetime = new AbortController();
+    const owner = retainSessionOwner(sessionId, pi4, ctx2.ui);
     registration.session = {
       id: sessionId,
       cwd: ctx2.cwd,
@@ -53815,7 +53843,7 @@ function index_default(pi4) {
       projectTrusted: ctx2.isProjectTrusted?.() === true,
       modelRegistry: ctx2.modelRegistry && new WeakRef(ctx2.modelRegistry),
       lifetime,
-      releaseOwner: retainSessionOwner(sessionId, pi4, ctx2.ui)
+      owner
     };
     liveRegistrations += 1;
     recordStartedLane(sessionManager, sessionId, () => {
@@ -53836,8 +53864,10 @@ function index_default(pi4) {
       debug(`session_start:${event.reason}: clearing session ${activeSession?.sessionId?.slice(0, 8) ?? "none"}`);
       setSharedSession(null);
     }
-    if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx2);
-    applyProviderRegistration(pi4, registration, `session_start:${event.reason}`);
+    runWithSessionOwner(owner, () => {
+      if (event.reason === "startup" || event.reason === "resume") restoreSharedSessionFromPi(ctx2);
+      applyProviderRegistration(pi4, registration, `session_start:${event.reason}`);
+    });
   }));
   function disposeSession(sessionManager) {
     const startedLane = takeStartedLane(sessionManager);
@@ -53851,15 +53881,20 @@ function index_default(pi4) {
     setSessionConnectorScope(sessionId, "account-default");
   }
   pi4.on("session_shutdown", (_event, ctx2) => disposeSession(ctx2.sessionManager));
+  pi4.on("before_provider_headers", ({ headers }) => {
+    const owner = registration.session?.owner;
+    if (owner) recordRequestOwner(headers, owner);
+  });
   pi4.on("model_select", ({ model }) => {
     if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
   });
-  pi4.on("message_end", (event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => {
+  const inSession = (ctx2, callback) => runWithSessionOwner(registration.session?.owner, () => runInRequestLane(ctx2.sessionManager.getSessionId(), callback));
+  pi4.on("message_end", (event, ctx2) => inSession(ctx2, () => {
     const message = event.message;
     if (message?.role === "assistant" && message.provider === PROVIDER_ID) schedulePersistSharedSession(ctx2);
   }));
-  pi4.on("session_compact", (_event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_compact")));
-  pi4.on("session_tree", (_event, ctx2) => runInRequestLane(ctx2.sessionManager.getSessionId(), () => onPiHistoryReplaced("session_tree")));
+  pi4.on("session_compact", (_event, ctx2) => inSession(ctx2, () => onPiHistoryReplaced("session_compact")));
+  pi4.on("session_tree", (_event, ctx2) => inSession(ctx2, () => onPiHistoryReplaced("session_tree")));
   applyProviderRegistration(pi4, registration, "load");
 }
 export {
