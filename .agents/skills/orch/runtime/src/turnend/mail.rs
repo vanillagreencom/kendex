@@ -226,8 +226,15 @@ pub(super) fn check(
     ))
 }
 
+/// An envelope that holds a question for the owner: an ask, a notice with
+/// choices, or a batch forwarding either.
 fn takes_advisory(envelope: &Envelope) -> bool {
-    envelope.kind() == "ask"
+    let question = |kind: &str, options: bool| kind == "ask" || (kind == "notice" && options);
+    question(envelope.kind(), !envelope.options.is_empty())
+        || envelope
+            .forwarded
+            .iter()
+            .any(|row| question(&row.kind, row.options))
 }
 
 fn overseer_advisory(turn: &mut Turn, vars: &Vars, lane: &Lane) -> Option<String> {

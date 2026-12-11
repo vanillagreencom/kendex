@@ -425,6 +425,14 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               collapsed), and envelope only for a relay-posted parent.
               inbox prints both fields as part of the envelope. A top-level
               directive and an ask's answer carry neither
+  send --item overseer --directive ... --forwarded JSON
+              Jarvis's watch supplies JSON on a batch directive that forwards
+              other mailboxes' rows: an array with one object per forwarded
+              row, kind (the row's own kind) and options (true where the row
+              carries choices). It lands as the envelope's `forwarded` field,
+              never in its text, so the overseer's turn-end hook can judge
+              the batch without reading the text. Any other shape refuses
+              `forwarded-invalid`
   send --item overseer --data SOURCE --file PATH [--delivery-id KEY]
               a data notice: text a program wrote into the overseer's own
               mailbox, such as a mail watch's summary of an email. Its kind
@@ -578,6 +586,9 @@ Options:
                 for this delivery
   --thread-ts TS --parent PATH
                 send --item overseer --directive only: the thread pointer
+  --forwarded JSON
+                send --item overseer --directive only: the forwarded rows'
+                kinds and whether each carries options
   --timeout S   seconds before `wait` exits 124; 0 never times out
   --interval S  seconds between `wait` and `watch` polls (default 5)
   --once        watch only: exit after the first announcement
@@ -612,6 +623,7 @@ choices), and the owner-channel fields each verb above writes: to, ref, progress
 attach, recommend, wait, deadline (UTC, at plus wait minutes), delivery_id,
 re_delivery_id (an ask's or notice's copy of its --ref envelope's
 delivery_id), thread_ts and parent (threaded owner directives only),
+forwarded (a batch directive's forwarded rows, each its kind and options),
 closes (false on new owner answers; absent on pre-1.3 answers, which read as
 owner answers),
 answer_source (`send` or `resolve` on new owner answers; absent on older
@@ -737,7 +749,7 @@ seconds-invalid, minutes-invalid, to-invalid, ref-invalid, ref-unknown, progress
 recommend-invalid, recommend-missing, recommend-required, effect-required, ask-reserved-effect, draft-field,
 draft-medium, attach-outside, attach-repeated,
 ask-unknown, ask-reserved, answer-present, resolved-already, delivery-repeated, owner-notice-repeated,
-open-invalid, source-invalid, sender-invalid, purpose-invalid, memory-too-long,
+open-invalid, source-invalid, forwarded-invalid, sender-invalid, purpose-invalid, memory-too-long,
 owner-action-missing,
 overseer-only, not-owner-ask, overseer-unreadable, no-reader, reader-unjudged,
 command-missing, orch-missing, file-unreadable, root-unresolved, repo-unresolved, repo-self,
@@ -863,6 +875,7 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     memory-too-long) text='A memory proposal takes at most 256 UTF-8 bytes of text.' ;;
     open-invalid) text='--open takes exactly one https URL.' ;;
     sender-invalid) text='--sender takes owner or jarvis: who wrote the answer. Leave it out where the route does not prove either.' ;;
+    forwarded-invalid) text='--forwarded takes a JSON array of objects, each holding exactly kind, a string, and options, true or false, one per forwarded row.' ;;
     source-invalid) text='--data names the source of a data notice as one word of printable ASCII, with no space or control character, so the watch reports it as one field.' ;;
     progress-needs-ref) text='A progress notice requires --ref to bind the step report to its request.' ;;
     ref-unknown) text='No message this reply may answer carries exactly that id, so nothing here can be answered by it. A --ref names an owner note in to-lane.jsonl or an owner ask in to-overseer.jsonl; a line a peer overseer sent and a resolution there are neither. A peer send --re names a line a peer overseer sent to this overseer'"'"'s own to-lane.jsonl. Read the message again and pass the whole id it carries.' ;;
@@ -980,6 +993,8 @@ DRAFT_RECORD=/dev/null
 THREAD_TS=""
 PARENT=""
 PARENT_JSON=null
+FORWARDED=""
+FORWARDED_JSON=""
 ONCE=0
 SESSION=""
 SESSION_GIVEN=0
@@ -1073,6 +1088,7 @@ while [ "$#" -gt 0 ]; do
     --sender) need_val "$@"; SENDER="$2"; shift 2 ;;
     --thread-ts) need_val "$@"; THREAD_TS="$2"; shift 2 ;;
     --parent) need_val "$@"; PARENT="$2"; shift 2 ;;
+    --forwarded) need_val "$@"; FORWARDED="$2"; shift 2 ;;
     --once) ONCE=1; shift ;;
     # A route carries a lane record's fields as they stand: an empty one is
     # judged below as an unrecorded session, not as a missing option value.
@@ -1255,6 +1271,14 @@ for given in $OPTS_GIVEN; do
         continue
       fi
       [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown "$given" ;;
+    --forwarded)
+      [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown --forwarded
+      FORWARDED_JSON="$(jq -cen --arg forwarded "$FORWARDED" '
+        $forwarded | fromjson
+        | select(type == "array" and length > 0
+            and all(.[]; type == "object" and (keys == ["kind", "options"])
+              and (.kind | type) == "string" and (.options | type) == "boolean"))' 2>/dev/null)" ||
+        refuse forwarded-invalid "$FORWARDED" ;;
     # The sender rides the answer envelope alone: a send that answers an
     # owner ask, or a resolve that records one.
     --sender)
@@ -2728,6 +2752,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
     --arg wait "$WAIT" --arg delivery "$DELIVERY_ID" --arg re_delivery "$RE_DELIVERY_ID" --arg by "$BY" --arg verb "$VERB" \
     --arg re_owner_notice "$RE_OWNER_NOTICE" --slurpfile question "$OWNER_QUESTION_RECORD" \
     --arg thread "$THREAD_TS" --arg source "$DATA_SOURCE" --arg sender "$SENDER" --slurpfile parent "$WORK_DIR/parent.json" \
+    --arg forwarded "$FORWARDED_JSON" \
     --argjson replaces "$REPLACES_FIELD" --argjson blocks "$BLOCKS_FIELD" --arg type "$ASK_TYPE" \
     --arg evidence "$EVIDENCE" --arg source_ref "$SOURCE_REF" --arg origin "$ORIGIN" \
     --arg projection_requested "$PROJECTION_REQUESTED" \
@@ -2759,6 +2784,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
       + (if $wait == "" then {} else {wait: ($wait | tonumber), deadline: (($now + ($wait | tonumber) * 60) | todate)} end)
       + (if $delivery == "" then {} else {delivery_id: $delivery} end)
       + (if $thread == "" then {} else {thread_ts: $thread, parent: $parent} end)
+      + (if $forwarded == "" then {} else {forwarded: ($forwarded | fromjson)} end)
       + (if ($kind == "ask" or $kind == "notice") and $re_delivery != "" then {re_delivery_id: $re_delivery} else {} end)
       + (if $re_owner_notice == "1" then {re_owner_notice: true} else {} end)
       + (if $by == "" then {} else {by: $by} end)

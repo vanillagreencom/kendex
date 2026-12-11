@@ -492,6 +492,19 @@ def event(header, **fields):
     return "EVENT " + header + "".join(" %s=%s" % (key, line_value(value, True)) for key, value in fields.items()) + "\n"
 
 
+def forwarded_row(block):
+    """The kind and choices of the mail row an `EVENT mail` block forwards, None for any other block.
+
+    The block's second line is this producer's own metadata, its row's id and
+    kind first and, on an owner row, an `options=` field naming its choices.
+    """
+    header, _, rest = block.partition(b"\n")
+    fields = rest.partition(b"\n")[0].decode().split(" ")
+    if not header.startswith(b"EVENT mail ") or len(fields) < 2:
+        return None
+    return {"kind": fields[1], "options": any(field.startswith("options=") and field != "options=" for field in fields[2:])}
+
+
 def report_key(text):
     match = re.fullmatch(r"EVENT report-due reason=(minutes|issues) since=(\S+)( landed=\d+)?\n", text)
     if not match:
@@ -1556,13 +1569,17 @@ class Watch:
                 return
             owner = ["local", str(self.home.resolve())]
             ordered = sorted(eligible, key=lambda span: len(span) < 3 or span[2] != owner)
-            selected, retained, body = [], [], b""
+            selected, retained, body, forwarded = [], [], b"", []
             full = False
             for span in ordered:
                 size = span[1] - span[0]
                 if not full and len(body) + size <= CAP:
                     selected.append(span)
-                    body += block(span)
+                    text = block(span)
+                    body += text
+                    row = forwarded_row(text)
+                    if row is not None:
+                        forwarded.append(row)
                 else:
                     full = True
                     retained.append(span)
@@ -1587,7 +1604,8 @@ class Watch:
                                     for root, record in roots.items()
                                     if "to-overseer" in record and record.get("mailbox") not in held}
             self.state["pending"] = {"key": BATCH_KEY + hashlib.sha256(identity).hexdigest(),
-                                     "body": body.decode(), "retained": retained, "end": end, "counts": counts}
+                                     "body": body.decode(), "retained": retained, "end": end, "counts": counts,
+                                     "forwarded": forwarded}
             # Selection is durable before the mailbox append. A retry uses
             # these bytes even if the event log gained complete new blocks.
             self.save()
@@ -1598,8 +1616,12 @@ class Watch:
             payload.write(pending["body"])
             payload.flush()
             try:
+                # The rows' kinds ride the envelope, so the overseer's hook
+                # judges the batch without reading its text.
+                forwarded = pending.get("forwarded") or []
                 result = run([self.bash, lane_mail(), "send", "--item", "overseer",
-                              "--directive", "--file", payload.name, "--delivery-id", pending["key"]], self.home)
+                              "--directive", "--file", payload.name, "--delivery-id", pending["key"],
+                              *(["--forwarded", json.dumps(forwarded)] if forwarded else [])], self.home)
                 receipt = send_receipt(result, pending["key"])
                 error = None if receipt else child_failure("mailbox-send", result)
             except (OSError, RuntimeError, subprocess.SubprocessError) as raised:

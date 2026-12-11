@@ -881,6 +881,31 @@ lm notice --item KEN-1 --file "$(text n 'fyi')"
 lm pending --item KEN-1 --root "$LANE"
 assert_eq "$(jq -rs 'map(.kind) | unique | join(",")' <<<"$OUT")" "ask" "pending lists asks alone"
 
+# The watch's batch directive records its forwarded rows' kinds and options
+# in the envelope, apart from its text. The option on any other send, and
+# any other shape, is refused before an append.
+new_lane forwarded
+FORWARDED='[{"kind":"ask","options":false},{"kind":"notice","options":true}]'
+lm send --item overseer --directive --forwarded "$FORWARDED" --file "$(text d 'Batch.')"
+assert_eq "$RC $(jq -c '[.kind, .forwarded, .text]' < "$LANE/tmp/lane-mail/overseer/to-lane.jsonl")" \
+  "0 [\"directive\",$FORWARDED,\"Batch.\"]" \
+  "a batch directive carries its forwarded rows in the envelope and its text alone in text"
+while IFS='|' read -r refusal value args; do
+  # shellcheck disable=SC2086 # the row's own option words
+  lm send $args --forwarded "$value" --file "$(text d 'Batch.')"
+  assert_eq "$RC ${ERR%%=*} $(wc -l < "$LANE/tmp/lane-mail/overseer/to-lane.jsonl" | tr -d ' ')" \
+    "2 lane-mail: $refusal 1" "--forwarded $value with [$args] is refused $refusal before an append"
+done <<'ROWS'
+option-unknown|[{"kind":"ask","options":true}]|--item KEN-1 --directive
+option-unknown|[{"kind":"ask","options":true}]|--item overseer --data watch
+forwarded-invalid|[]|--item overseer --directive
+forwarded-invalid|[{"kind":"ask"}]|--item overseer --directive
+forwarded-invalid|[{"kind":"ask","options":"yes"}]|--item overseer --directive
+forwarded-invalid|[{"kind":"ask","options":true,"text":"Ship?"}]|--item overseer --directive
+forwarded-invalid|{"kind":"ask","options":true}|--item overseer --directive
+forwarded-invalid|ask|--item overseer --directive
+ROWS
+
 # The peer channel: two repositories, each an overseer of its own. `new_lane`
 # builds a checkout under TMP_ROOT, so a peer named by its bare name is the
 # sibling layout the resolution assumes.
