@@ -813,6 +813,7 @@ struct Narrowed {
     requires_pass: bool,
     /// The comparison commit, in the repository's own store.
     comparison: String,
+    unchanged_tree: bool,
     class: Classified,
 }
 
@@ -1025,6 +1026,7 @@ fn comparison(
     Ok(Narrowed {
         source,
         requires_pass,
+        unchanged_tree: trial.tree == branch.tree,
         class: Classified {
             empty_diff: paths.is_empty(),
             paths,
@@ -1060,6 +1062,7 @@ fn trial_paths(
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-only",
             "-z",
             comparison,
@@ -1712,8 +1715,7 @@ struct Resolved {
     ran_nothing: Option<RanNothing>,
 }
 
-/// A start that launches no command: required CI pending, or an earlier
-/// row that answers it.
+/// A start that launches no command and records its result immediately.
 struct RanNothing {
     log: String,
     sentinel: String,
@@ -1743,6 +1745,7 @@ struct Settled {
     base_sha: String,
     conflict_base: Option<String>,
     conflict_source: Option<String>,
+    empty_narrowed_conflict: bool,
     class: Classified,
     class_base: String,
     scoped: bool,
@@ -1873,6 +1876,7 @@ fn settle(
     let mut preview = Preview::default();
     let mut merge_group = None;
     let mut conflict_source = None;
+    let mut empty_narrowed_conflict = false;
     let paths_file = scratch.0.join("paths");
     let preview_context = scratch.0.join(MERGE_GROUP_CONTEXT_FILE);
     // CI admission decides where the published head's required checks run.
@@ -1929,6 +1933,8 @@ fn settle(
                     {
                         base_sha.clone_from(&narrowed.comparison);
                         class_base = narrowed.comparison;
+                        empty_narrowed_conflict =
+                            narrowed.unchanged_tree && narrowed.class.empty_diff;
                         class = narrowed.class;
                         conflict_source = narrowed.requires_pass.then_some(narrowed.source);
                     }
@@ -2117,6 +2123,7 @@ fn settle(
         base_sha,
         conflict_base,
         conflict_source,
+        empty_narrowed_conflict,
         class,
         class_base,
         scoped,
@@ -2213,6 +2220,7 @@ fn resolve(
         base_sha,
         conflict_base,
         conflict_source,
+        empty_narrowed_conflict,
         class,
         class_base,
         scoped,
@@ -2292,6 +2300,12 @@ fn resolve(
         (_, Some(reason)) => Some(RanNothing {
             log: format!("runner=none merge-group-context: cause={reason}\n"),
             sentinel: format!("guard-exit=1 at={at}\n"),
+        }),
+        // An empty paths file can also mean classification fell back;
+        // only a successful narrowing proves there are no paths to check.
+        (None, None) if scoped && empty_narrowed_conflict => Some(RanNothing {
+            log: "runner=none restack-conflict: no changed paths after narrowing\n".to_owned(),
+            sentinel: format!("guard-exit=0 at={at}\n"),
         }),
         (None, None) if mode == ValidateMode::Ci && !scoped => Some(RanNothing {
             log: format!(
