@@ -1272,7 +1272,7 @@ for given in $OPTS_GIVEN; do
       fi
       [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown "$given" ;;
     --forwarded)
-      [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown "$given"
+      [ "$VERB:$ITEM:$DIRECTIVE" = send:overseer:1 ] || refuse option-unknown --forwarded
       FORWARDED_JSON="$(jq -cen --arg forwarded "$FORWARDED" '
         $forwarded | fromjson
         | select(type == "array" and length > 0
