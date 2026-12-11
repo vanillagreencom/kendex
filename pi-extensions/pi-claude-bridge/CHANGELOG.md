@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.8
+
+- A Pi turn with an empty tool list no longer sends Claude Code's built-in tools, such as Read, to Pi. These calls used to fail with "Tool read not found".
+
 ### 5.2.7
 
 - Required connector errors include a `requiredConnectorCause` field so callers can distinguish a rejected sign-in from a failed Calendar read or a temporary inventory failure.
