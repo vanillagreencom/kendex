@@ -329,22 +329,25 @@ Report a capacity refusal and retry the relaunch when capacity is available.
 
 `EVENT lane-closed [ITEM]`: the watch ran the runtime close under [lane-reach.md § Lane close](lane-reach.md#lane-close), for a hosted lane, or for a parked or stopped record the tracker reads ended. Record a hosted close's line under it in the fleet log; [lane-host.md](../schemas/lane-host.md) `close` holds its forms.
 
-A merged delivery with missing evidence adds a `boxes-unticked` detail line with the affected box numbers and a `boxes-comment=` detail line with the tracker comment's result. The detail lines follow the provider's line, including when the tracker comment failed or its result is unknown.
+A named pull request delivery can close with partial, absent or invalid evidence, or with numbered proofs that need manual matching. A resumed close with a `boxes` disposal can also report an unsettled box check, such as an unread pull request. Read `boxes-unticked` for the gap and any affected box numbers. When the close attempts a tracker comment, `boxes-comment=` gives its result, including `failed` or `unknown`. When the event carries a provider line, the box details follow it. Use them to follow up on the tracker item.
 
 ### `lane-close-refused`
 
 `EVENT lane-close-refused [ITEM]`: the watch's close refused.
 
-- A parked or stopped record's close: read `lane-close-refused item=[ITEM] cause=[CAUSE]` on the watch's stderr. The watch asks no more until the record or the verdict moves.
+- A parked or stopped record's close: read `lane-close-refused item=[ITEM] cause=[CAUSE]` on the watch's stderr. The watch retries an open close intent. A refusal of a new close waits for a change in the launch attempt or tracker verdict.
+  - On a new close, `boxes-unsettled` for partial, absent or invalid evidence occurs before the provider's close runs. The sandbox stays and the event has no `path=` detail. Run `close-lane` with a `boxes` landing disposal through [lane-reach.md § Lane close](lane-reach.md#lane-close).
 - A hosted close the provider refused: the sandbox stays.
   - Tell the owner the `path=` line under the event, the checkout the close stopped on.
   - Inspect that directory, and never force the close.
 
 ### `lane-close-failed`, `lane-close-unanswered`, `lane-close-unconfirmed`
 
-The watch's own closes print these lines on its stderr, under a `watch-step-failed` line, with no `EVENT` line.
+The terminal close's `step=cycle` and `step=landing` holds appear only on stderr. A hosted close failure appears under `watch-step-failed` on stderr and can also raise the duty's [watch-step-failed event](#watch-step-failed).
 
-- `lane-close-failed item=[ITEM] [CAUSE]`: the watch's close of that lane failed, with the close's own cause. `lane-close-failed item=[ITEM] step=cycle cause=[CAUSE]` is a cycle the close could not record (§ `merged`). Correct the named cause.
+- `lane-close-failed item=[ITEM] step=cycle cause=[CAUSE]`: the watch could not record the cycle (§ `merged`). A failed merge read gives `merged-unread`. Wait for the next pass.
+- `lane-close-failed item=[ITEM] step=landing cause=[CAUSE]`: a read needed to check the boxes failed. Wait for the watch to retry on its next pass.
+- `lane-close-failed item=[ITEM] [CAUSE]`: for other close failures, correct the named cause.
 - `lane-close-unanswered item=[ITEM] [CAUSE]`: the provider's close gave no answer within its bound, so the sandbox may still stand. Read the host with `orch-runtime host list` before closing again.
 - `lane-close-unconfirmed item=[ITEM] marker=[PATH]`: no one read an earlier close's end. § `cloud-stall-closed` says what the operator does.
 
