@@ -52,9 +52,10 @@ if ! _LINEAR_COMMON_DIR="$(git rev-parse --path-format=absolute --git-common-dir
     exit 1
 fi
 # Every Linear credential this package reads, and the workers' token Fleet
-# publishes beside them. A hosted clone takes none from its environment, and
-# agent-runtime's confinement unsets each in a lane: its LINEAR_CREDENTIALS
-# test reads this list.
+# publishes beside them. A hosted clone takes none from its environment,
+# agent-runtime's confinement unsets each in a lane, and the static SSH
+# provider strips each from what it hands a lane: a test of each reads this
+# list.
 linear_credential_names=(
     LINEAR_API_KEY LINEAR_API_KEY_OVERRIDE LINEAR_APP_ASSIGNABLE_CLIENT_ID
     LINEAR_APP_TOKEN LINEAR_CLIENT_ID LINEAR_CLIENT_SECRET LINEAR_WORKER_APP_TOKEN

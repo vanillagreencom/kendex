@@ -32,6 +32,9 @@ CAPABILITIES = "\t".join(("kind=ssh", "launch=ssh", "channel=mailbox", "files=ve
                           "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb",
                           "preserve-branch=verb"))
 
+# The linear package's `linear_credential_names` (its lib/common.sh), which a
+# test holds this copy to: create drops each one's line from the settings it
+# projects and SSH carries none from this process.
 LINEAR_CREDENTIALS = (
     "LINEAR_API_KEY", "LINEAR_API_KEY_OVERRIDE", "LINEAR_APP_TOKEN",
     "LINEAR_APP_ASSIGNABLE_CLIENT_ID", "LINEAR_CLIENT_ID", "LINEAR_CLIENT_SECRET",

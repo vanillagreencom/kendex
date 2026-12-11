@@ -1826,7 +1826,7 @@ const UNSET_VARS: [&str; 3] = ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"];
 /// signs in to Linear only with what the settings its launch grants hold; a
 /// launcher that projects a private file for a lane removes each one's
 /// lines. The static SSH provider keeps its own copy (lane-host-ssh
-/// `LINEAR_CREDENTIALS`).
+/// `LINEAR_CREDENTIALS`), which its own test holds to the same list.
 pub const LINEAR_CREDENTIALS: [&str; 7] = [
     "LINEAR_API_KEY",
     "LINEAR_API_KEY_OVERRIDE",
@@ -2270,17 +2270,23 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn confinement_hides_each_credential_and_token_store_the_linear_package_declares() {
-        const DECLARED: &str = r#"source "$1/common.sh"
+        const DECLARED: &str = r#"source "$1"
 printf 'name %s\n' "${linear_credential_names[@]}"
 linear_private_paths
 printf 'store %s\n' "${_LINEAR_PRIVATE_PATHS[@]}"
 "#;
-        let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/lib");
-        assert!(
-            lib.join("common.sh").is_file(),
-            "the linear package beside this one: {}",
-            lib.display()
-        );
+        // Each declaring file named whole: the suite reach selects this row
+        // by the paths its code names, and common.sh sources auth.sh.
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let common = manifest.join("../../linear/scripts/lib/common.sh");
+        let auth = manifest.join("../../linear/scripts/lib/auth.sh");
+        for file in [&common, &auth] {
+            assert!(
+                file.is_file(),
+                "the linear package beside this one: {}",
+                file.display()
+            );
+        }
         let path = std::env::var_os("PATH").unwrap();
         let bash = std::env::split_paths(&path)
             .map(|dir| dir.join("bash"))
@@ -2328,7 +2334,7 @@ printf 'store %s\n' "${_LINEAR_PRIVATE_PATHS[@]}"
         for (name, cache, home, tmp) in rows {
             let mut read = std::process::Command::new(&bash);
             read.args(["-c", DECLARED, "linear-declaration"])
-                .arg(&lib)
+                .arg(&common)
                 .current_dir(&root)
                 .env_clear()
                 .env("PATH", &path)

@@ -383,19 +383,7 @@ fn lane_settings(
     } else {
         None
     };
-    let data = std::fs::read(&private).map_err(|e| settings_unread(&path, &e.to_string()))?;
-    if data.starts_with(b"\xEF\xBB\xBF") || data.contains(&0) {
-        return Err(refused(
-            "lane-settings-invalid",
-            &[
-                ("path", &shown),
-                (
-                    "fix",
-                    "remove the byte order mark or NUL bytes before launching",
-                ),
-            ],
-        ));
-    }
+    let data = private_file_bytes(&path, &private)?;
     let mut destinations = vec![(private.clone(), identity)];
     for target in [lane_target, common_lane_target].into_iter().flatten() {
         if !destinations.iter().any(|(path, _)| path == &target.0) {
@@ -443,6 +431,27 @@ fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
     Ok(Some((target, [meta.dev(), meta.ino()])))
 }
 
+/// The bytes of the private file at `path`, read from `target`, the regular
+/// file [`private_file_target`] resolved it to. A BOM or NUL refuses
+/// `lane-settings-invalid`. Both lane routes read their private file through
+/// it, the confined launch and [`hosted_worker_token`].
+fn private_file_bytes(path: &Path, target: &Path) -> Result<Vec<u8>> {
+    let data = std::fs::read(target).map_err(|e| settings_unread(path, &e.to_string()))?;
+    if data.starts_with(b"\xEF\xBB\xBF") || data.contains(&0) {
+        return Err(refused(
+            "lane-settings-invalid",
+            &[
+                ("path", &path.display().to_string()),
+                (
+                    "fix",
+                    "remove the byte order mark or NUL bytes before launching",
+                ),
+            ],
+        ));
+    }
+    Ok(data)
+}
+
 fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
     refused(
         "lane-settings-unread",
@@ -469,7 +478,9 @@ fn linear_lines() -> &'static regex::bytes::Regex {
 /// controller checkout `project` by the reader a confined local launch
 /// uses: the private file `project`'s settings select, the caller's
 /// `KENDEX_ENV_FILE` (`named`) first. lane-host-ssh `create` reads it through
-/// `orch-runtime lane worker-token`. An absent file refuses
+/// `orch-runtime lane worker-token`. The file is admitted as that launch
+/// admits it ([`private_file_target`], [`private_file_bytes`]), so one file
+/// gets one verdict on either route; an absent file refuses
 /// `linear-worker-credential-missing` with `cause=absent`.
 pub fn hosted_worker_token(
     project: &Path,
@@ -477,18 +488,14 @@ pub fn hosted_worker_token(
     home: Option<&str>,
 ) -> Result<String> {
     let path = agent_runtime::settings::local_private_env_name(project, named)?.at(project)?;
-    let shown = path.display().to_string();
-    let data = match std::fs::read(&path) {
-        Ok(data) => data,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(worker_refusal(
-                &shown,
-                "linear-worker-credential-missing",
-                "absent",
-            ));
-        }
-        Err(e) => return Err(settings_unread(&path, &e.to_string())),
+    let Some((target, _)) = private_file_target(&path)? else {
+        return Err(worker_refusal(
+            &path.display().to_string(),
+            "linear-worker-credential-missing",
+            "absent",
+        ));
     };
+    let data = private_file_bytes(&path, &target)?;
     worker_token(
         &path,
         &data,
@@ -642,7 +649,7 @@ impl SecretUnread {
 /// line ends a shell's command substitution drops removed.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch reads the worker's Linear token reference through 1Password's CLI before the window, as the static SSH provider does"
+    reason = "the one reader of the worker's Linear token reference, through 1Password's CLI: a confined launch reads it before the window, and the static SSH provider through orch-runtime lane worker-token"
 )]
 fn read_secret(
     reader: Option<&Path>,
@@ -2618,6 +2625,115 @@ mod tests {
             .iter()
             .find_map(|(name, value)| (name == "cause").then_some(value.as_str()));
         (key, cause)
+    }
+
+    /// One private file gets one verdict on either lane route: the static SSH
+    /// provider's read (`hosted_worker_token`) admits the file as the confined
+    /// launch (`lane_settings`) does, before it reads a token from it.
+    #[test]
+    #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant each row's private file and the lane's link to it"
+    )]
+    fn one_private_file_gets_one_verdict_on_either_lane_route() {
+        use crate::settings::{Flags, load};
+        use agent_runtime::settings::Roots;
+
+        enum Plant {
+            Text(&'static [u8]),
+            DanglingLink,
+            Directory,
+            Absent,
+        }
+        let invalid = Err(("lane-settings-invalid", None));
+        let rows = [
+            (
+                "plain token",
+                Plant::Text(b"LINEAR_WORKER_APP_TOKEN=worker\n"),
+                Ok("worker"),
+            ),
+            (
+                "dangling link",
+                Plant::DanglingLink,
+                Err(("lane-settings-unread", Some("unresolved-link"))),
+            ),
+            (
+                "directory",
+                Plant::Directory,
+                Err(("lane-settings-unread", Some("not-file"))),
+            ),
+            (
+                "byte order mark",
+                Plant::Text(b"\xEF\xBB\xBFLINEAR_WORKER_APP_TOKEN=worker\n"),
+                invalid,
+            ),
+            (
+                "NUL byte",
+                Plant::Text(b"A=1\0\nLINEAR_WORKER_APP_TOKEN=worker\n"),
+                invalid,
+            ),
+            (
+                "absent",
+                Plant::Absent,
+                Err(("linear-worker-credential-missing", Some("absent"))),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (n, (name, plant, expected)) in rows.into_iter().enumerate() {
+            let [overseer, lane, home, runtime_dir] = ["overseer", "lane", "home", "runtime"]
+                .map(|dir| root.join(n.to_string()).join(dir));
+            for dir in [&overseer, &lane, &home, &runtime_dir] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let private = overseer.join(".env.local");
+            match plant {
+                Plant::Text(text) => std::fs::write(&private, text).unwrap(),
+                Plant::DanglingLink => {
+                    std::os::unix::fs::symlink(overseer.join("gone.env"), &private).unwrap();
+                }
+                Plant::Directory => std::fs::create_dir(&private).unwrap(),
+                Plant::Absent => {}
+            }
+            if !matches!(plant, Plant::Absent) {
+                std::os::unix::fs::symlink(&private, lane.join(".env.local")).unwrap();
+            }
+            let home_text = home.to_str().unwrap();
+            let hosted = hosted_worker_token(&overseer, None, Some(home_text));
+            let settings = load(
+                &Roots {
+                    project: overseer.clone(),
+                    common: overseer.clone(),
+                },
+                &[("HOME".into(), home.as_os_str().to_owned())],
+                &Flags {
+                    state_dir: Some(root.join("state")),
+                    private_env: false,
+                },
+            )
+            .unwrap();
+            let local = lane_settings(&settings, &runtime_dir, true, &lane, None);
+            match (expected, hosted, local) {
+                (Ok(token), Ok(hosted), Ok(Some(local))) => {
+                    assert_eq!(hosted, token, "{name}");
+                    assert_eq!(
+                        local.text,
+                        format!("LINEAR_APP_TOKEN='{token}'\n").into_bytes(),
+                        "{name}"
+                    );
+                }
+                (Err(expected), Err(hosted), Err(local)) => {
+                    assert_eq!(refusal(&hosted), expected, "{name}: hosted");
+                    assert_eq!(refusal(&local), expected, "{name}: local");
+                }
+                (_, hosted, local) => panic!(
+                    "{name}: hosted {:?}, local {:?}",
+                    hosted.map_err(|e| e.to_string()),
+                    local.map(|_| ()).map_err(|e| e.to_string())
+                ),
+            }
+        }
     }
 
     /// Each launch uses the common file's sanitized bytes at every checked

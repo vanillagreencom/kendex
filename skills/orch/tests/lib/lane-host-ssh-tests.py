@@ -538,6 +538,35 @@ exit 2
                     self.assertIn("cleanup=unit-stop-unconfirmed", str(error.exception))
 
 
+class HostedLinearCredentialTests(unittest.TestCase):
+    def test_hosted_route_strips_each_credential_the_linear_package_declares(self):
+        """The linear package declares the Linear credentials it reads
+        (`linear_credential_names`, its lib/common.sh). Create's projection of
+        the controller's private file drops each one's line, and SSH is
+        handed none of them from the controller's environment."""
+        common = PACKAGE.parent / "linear/scripts/lib/common.sh"
+        scratch = Path.cwd() / "tmp"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as directory:
+            env = {"PATH": os.environ["PATH"], "HOME": directory, "LINEAR_SKIP_API_KEY_RESOLUTION": "1"}
+            # The package resolves its project from the git checkout it runs in.
+            for args in (("init", "-q"), ("config", "gc.auto", "0"), ("config", "maintenance.auto", "false")):
+                subprocess.run(["git", *args], cwd=directory, env=env, check=True, capture_output=True)
+            declared = subprocess.run(
+                ["bash", "-c", 'source "$1"\nprintf "%s\\n" "${linear_credential_names[@]}"', "linear-declaration",
+                 str(common)], cwd=directory, env=env, capture_output=True)
+        self.assertEqual(declared.returncode, 0, declared.stderr)
+        names = declared.stdout.decode().split()
+        # A read that lost the list: Fleet's worker token is one it declares.
+        self.assertIn("LINEAR_WORKER_APP_TOKEN", names)
+        provider = runpy.run_path(str(PACKAGE / "scripts/lane-host-ssh"))
+        private = b"".join(f"{name}=controller-fixture\n".encode() for name in names) + b"KEEP=1\n"
+        self.assertEqual(provider["project_hosted_settings"](private, "fixture.env", None), b"KEEP=1\n")
+        with mock.patch.dict(os.environ, {name: "controller-fixture" for name in names}):
+            handed = provider["ssh_environment"]()
+        self.assertEqual(sorted(set(names) & set(handed)), [])
+
+
 def item_record(state_dir, item="TEST-1"):
     """The item's state file under a state directory, as orch-runtime places it."""
     return Path(state_dir) / "items" / item / f"workflow-state-{item}.json"
@@ -1342,6 +1371,26 @@ print(json.dumps(reply) + "___HTTP_CODE___" + str(status), end="")
         self.assertIn(b"cause=reader-exit", fields[-1])
         self.assertIn(b"status=3", fields[-1])
         self.assertEqual(log.stat().st_size if log.exists() else 0, offset)
+
+    def test_static_create_refuses_an_unusable_selected_publication_before_ssh(self):
+        """The publication the controller's settings select, beside its
+        .env.local, is admitted as a confined launch admits its private file:
+        a byte order mark refuses, and so does a link to no file."""
+        for name, plant in (("byte order mark", lambda: self.publication.write_bytes(
+                                b"\xef\xbb\xbfLINEAR_WORKER_APP_TOKEN=" + WORKER_TOKEN.encode() + b"\n")),
+                            ("dangling link", lambda: self.publication.symlink_to(self.controller / "gone.env"))):
+            with self.subTest(name=name):
+                self.publication.unlink()
+                plant()
+                log = self.root / "calls"
+                offset = log.stat().st_size if log.exists() else 0
+                refused = self.create()
+                self.assertNotEqual(refused.returncode, 0)
+                fields = refusals(refused.stderr, "linear-worker-credential-unreadable")
+                self.assertTrue(fields, refused.stderr)
+                self.assertIn(b"lane-settings-invalid" if name == "byte order mark" else b"cause=unresolved-link",
+                              b" ".join(fields[-1]))
+                self.assertEqual(log.stat().st_size if log.exists() else 0, offset)
 
     def test_static_github_create_needs_no_linear_publication(self):
         self.publication.unlink()
