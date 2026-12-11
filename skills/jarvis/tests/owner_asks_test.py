@@ -435,12 +435,12 @@ class OwnerAsksContract(unittest.TestCase):
         collecting, waiting = threading.Event(), threading.Event()
         collect = self.source.collect
 
-        def slow_collect(requests=(), *, partial=False):
+        def slow_collect(requests=(), *, partial=False, answers=False):
             collecting.set()
             # The second first page waits on the home's lock before this collection ends.
             if not waiting.wait(timeout=10):
                 raise AssertionError("second-page-not-waiting")
-            return collect(requests, partial=partial)
+            return collect(requests, partial=partial, answers=answers)
 
         class LockClock:
             def __getattr__(self, name):
@@ -935,7 +935,7 @@ class OwnerAsksContract(unittest.TestCase):
                  "PublicOwnerAsks.test_satellite_returns_the_main_answer_given_inside_its_budget", None),
                 # A fresh delivery identity on every send: a retry after a
                 # lost acknowledgement appends the answer twice.
-                ("jarvis/scripts/lib/owner_asks.py", 'delivery = "owner-ask-" + key', 'delivery = "owner-ask-" + str(uuid.uuid4())',
+                ("jarvis/scripts/lib/owner_asks.py", 'delivery = CONSOLE_DELIVERY + key', 'delivery = CONSOLE_DELIVERY + str(uuid.uuid4())',
                  "PublicOwnerAsks.test_mailbox_answers_land_once_in_the_asks_own_mailbox", "(destination='ssh:fixture')"),
                 ("jarvis/scripts/lib/owner_asks.py", 'self.answer(route, reply["text"], None, delivery)',
                  'self.answer(route, reply["text"], None, str(uuid.uuid4()))',
@@ -3859,7 +3859,7 @@ def render_fixture(home, mode_file):
     args = argparse.Namespace(action="render", home=home)
     if mode == "blocked":
         class BlockedDestination(owner_asks.Sources):
-            def collect(self, requests=(), *, partial=False):
+            def collect(self, requests=(), *, partial=False, answers=False):
                 self.registered(owner_asks.watch.Destination("ssh:fixture", "fixture", None))
                 raise AssertionError("the blocking registry returned")
 
