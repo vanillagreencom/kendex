@@ -281,6 +281,48 @@ class WorkerNetworkTests(unittest.TestCase):
                 launcher.gate_proof(read.fileno(), -1, {}, time.monotonic_ns() + 4_000_000_000)
             self.assertEqual(error.exception.key, "checkout-missing")
 
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_only_a_frameless_usage_exit_names_a_gate_contract_mismatch(self):
+        launcher = self.entry["WorkerNetwork"].__new__(self.entry["WorkerNetwork"])
+        oversized = b"{" + b" " * self.entry["STARTUP_REPLY_LIMIT"] + b"}\n"
+        # A stand-in for the worker child: it writes FRAME to the proof pipe,
+        # then exits with a status or dies by a signal.
+        for frame, ending, number, cause in [
+            (b"", "exit", 2, "gate-contract"),
+            (b"", "exit", 1, "view-unconfirmed"),
+            (b"", "exit", 0, "view-unconfirmed"),
+            (b"", "signal", signal.SIGINT, "view-unconfirmed"),
+            (b"not a frame\n", "exit", 2, "view-unconfirmed"),
+            (oversized, "exit", 2, "view-unconfirmed"),
+            (b'{"protocol":"worker-view-refusal-v1","refusal":'
+             b'{"key":"worker-network-unavailable","cause":"gate-contract"}}\n', "exit", 1, "gate-contract"),
+        ]:
+            with self.subTest(frame=frame[:32], ending=ending, number=number):
+                reader, writer = os.pipe()
+                child = os.fork()
+                if child == 0:
+                    try:
+                        os.close(reader)
+                        os.write(writer, frame)
+                        os.close(writer)
+                        if ending == "signal":
+                            signal.signal(number, signal.SIG_DFL)
+                            os.kill(os.getpid(), number)
+                    finally:
+                        os._exit(number if ending == "exit" else 70)
+                os.close(writer)
+                child_fd = os.pidfd_open(child)
+                try:
+                    with self.assertRaises(self.entry["Refusal"]) as error:
+                        launcher.gate_proof(reader, child_fd, {}, time.monotonic_ns() + 4_000_000_000)
+                finally:
+                    os.close(child_fd)
+                    os.close(reader)
+                    _, status = os.waitpid(child, 0)
+                self.assertEqual(status, number << 8 if ending == "exit" else number)
+                self.assertEqual((error.exception.key, error.exception.cause),
+                                 ("worker-network-unavailable", cause))
+
     def test_worker_seat_reports_runtime_usage_without_retrying(self):
         scratch = Path.cwd() / "tmp"
         scratch.mkdir(exist_ok=True)
@@ -5615,6 +5657,34 @@ echo 'fixture raw diagnostic' >&2
         self.assertFalse(probe.exists())
         self.assertFalse(Path(assignment["process"]).exists())
         self.assertEqual(self.worker_answer("status")["state"], "prepared")
+
+    @unittest.skipUnless(hasattr(os, "pidfd_open"), "Linux process handles required")
+    def test_a_gate_reports_a_contract_it_cannot_read_on_its_proof_pipe(self):
+        entry = runpy.run_path(str(PACKAGE / "scripts/lane-host-worker"))
+        launcher = entry["WorkerNetwork"].__new__(entry["WorkerNetwork"])
+        reader, writer = os.pipe()
+        try:
+            contract = {"proof": {"fd": writer, "object": entry["object_identity"](os.fstat(writer))},
+                        "field_from_a_newer_host": True}
+            gate = subprocess.Popen([str(self.agent_runtime_binary()), "process", "worker-gate",
+                                     json.dumps(contract), "--", "/bin/true"],
+                                    pass_fds=(writer,), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        finally:
+            os.close(writer)
+        child_fd = os.pidfd_open(gate.pid)
+        try:
+            with self.assertRaises(entry["Refusal"]) as error:
+                launcher.gate_proof(reader, child_fd, {}, time.monotonic_ns() + 30_000_000_000)
+        finally:
+            os.close(child_fd)
+            os.close(reader)
+            _, stderr = gate.communicate(timeout=30)
+        # A refusal exit, not the usage exit the host would itself read as a
+        # contract mismatch: the cause came from the gate's frame.
+        self.assertEqual(gate.returncode, 1, stderr)
+        self.assertEqual((error.exception.key, error.exception.cause),
+                         ("worker-network-unavailable", "gate-contract"))
 
     def worker_image(self, extra=()):
         # A program lands under its path's own file name, so pass the path a name lookup gives, never its
