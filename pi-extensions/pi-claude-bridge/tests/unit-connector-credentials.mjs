@@ -41,8 +41,13 @@ describe("credential resolution", () => {
 			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }),
 			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "org" } }),
 		};
-		const got = resolveFileOAuth((p) => files[p], { HOME: "/h" });
-		assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" });
+		for (const env of [
+			{ HOME: "/h" },
+			{ HOME: "/h", CLAUDE_CONFIG_DIR: "/separate", CLAUDE_SECURESTORAGE_CONFIG_DIR: "" },
+		]) {
+			const got = resolveFileOAuth((p) => files[p], env);
+			assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" }, JSON.stringify(env));
+		}
 	});
 
 	it("prefers CLAUDE_CONFIG_DIR over HOME so per-account sidecars stay isolated", () => {

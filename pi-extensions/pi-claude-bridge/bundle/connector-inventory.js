@@ -26,15 +26,15 @@ function selectClaudeCredentialStore(env = process.env) {
     keychainSelector,
     fileDir: resolve(keychainSelector || defaultDir),
     configDir,
-    legacyMetadataPath: env.CLAUDE_CONFIG_DIR ? void 0 : resolve(home, ".claude.json")
+    legacyMetadataPath: keychainSelector === "" ? resolve(home, ".claude.json") : void 0
   };
 }
 function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
   return [.../* @__PURE__ */ new Set([
     join(fileDir, ".credentials.json"),
     join(fileDir, ".claude.json"),
-    join(configDir, ".claude.json"),
-    ...legacyMetadataPath ? [legacyMetadataPath] : []
+    ...legacyMetadataPath ? [legacyMetadataPath] : [],
+    join(configDir, ".claude.json")
   ])];
 }
 function credentialCandidatePaths(env = process.env) {

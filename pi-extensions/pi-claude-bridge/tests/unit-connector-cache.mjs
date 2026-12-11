@@ -92,11 +92,11 @@ test("malformed entries are not returned", () => {
 	});
 });
 
-test("scope key follows the selected secure-storage override or config directory", () => {
+test("version-2 scope key follows only the config directory", () => {
 	for (const [configDir, secureDir, expected] of [
 		["/scope/acct-one", undefined, "/scope/acct-one"],
-		["/scope/acct-one", "/scope/acct-two", "/scope/acct-two"],
-		["/scope/acct-one", "", "<default>"],
+		["/scope/acct-one", "/scope/acct-two", "/scope/acct-one"],
+		["/scope/acct-one", "", "/scope/acct-one"],
 		[undefined, undefined, "<default>"],
 	]) {
 		assert.equal(connectorCacheScopeKey({ CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir }), expected);

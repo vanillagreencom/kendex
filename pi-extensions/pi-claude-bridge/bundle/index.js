@@ -45264,15 +45264,15 @@ function selectClaudeCredentialStore(env = process.env) {
     keychainSelector,
     fileDir: resolve2(keychainSelector || defaultDir),
     configDir,
-    legacyMetadataPath: env.CLAUDE_CONFIG_DIR ? void 0 : resolve2(home, ".claude.json")
+    legacyMetadataPath: keychainSelector === "" ? resolve2(home, ".claude.json") : void 0
   };
 }
 function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
   return [.../* @__PURE__ */ new Set([
     join4(fileDir, ".credentials.json"),
     join4(fileDir, ".claude.json"),
-    join4(configDir, ".claude.json"),
-    ...legacyMetadataPath ? [legacyMetadataPath] : []
+    ...legacyMetadataPath ? [legacyMetadataPath] : [],
+    join4(configDir, ".claude.json")
   ])];
 }
 function credentialCandidatePaths(env = process.env) {
@@ -47329,10 +47329,10 @@ import { dirname as dirname5, join as join6 } from "node:path";
 var CACHE_VERSION = 2;
 var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 function scopeKeyFor(claudeConfigDir) {
-  return claudeConfigDir || "<default>";
+  return claudeConfigDir?.trim() || "<default>";
 }
 function connectorCacheScopeKey(env = process.env) {
-  return scopeKeyFor(selectClaudeCredentialStore(env).keychainSelector);
+  return scopeKeyFor(env.CLAUDE_CONFIG_DIR);
 }
 function connectorCacheScopeDigest(scopeKey) {
   return createHash2("sha256").update(scopeKey).digest("hex");
@@ -47528,6 +47528,11 @@ var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
 function connectorMemoryKey({ store }) {
   return JSON.stringify([store.keychainSelector, store.fileDir]);
 }
+function connectorDiskKey({ env, store }) {
+  const configDir = env.CLAUDE_CONFIG_DIR ?? "";
+  if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return void 0;
+  return connectorCacheScopeKey(env);
+}
 function connectorCredentialEnv(claudeConfigDir, base = process.env) {
   return {
     CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
@@ -47578,11 +47583,11 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
   const credentials = read.source;
-  const { piDir, store } = source;
+  const { piDir } = source;
   const key = connectorMemoryKey(source);
   const pending = joinPendingConnectorRead(key, piDir, credentials);
   if (pending) return pending.result;
-  const cacheKey = scopeKeyFor(store.keychainSelector);
+  const cacheKey = connectorDiskKey(source);
   const piDirs = /* @__PURE__ */ new Set([piDir]);
   const result = Promise.resolve().then(async () => {
     const fail = (reason, failure2 = { ok: false, cause: "inventory" }) => {
@@ -47604,7 +47609,7 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
       for (const dir of piDirs) {
-        if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
+        if (cacheKey !== void 0 && writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
           debug(`connectors: cached ${inventory.connectors.length} entries`);
         }
       }
@@ -47625,7 +47630,8 @@ function snapshotForSource(source) {
   const ready = connectorServerCache.get(connectorMemoryKey(source));
   if (ready) return connectorMcpServers(ready);
   primeForSource(source);
-  const cached2 = readCachedConnectors(scopeKeyFor(source.store.keychainSelector), void 0, source.piDir);
+  const cacheKey = connectorDiskKey(source);
+  const cached2 = cacheKey === void 0 ? void 0 : readCachedConnectors(cacheKey, void 0, source.piDir);
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -51010,6 +51016,7 @@ function subscriberProfileEnv(profile, base = process.env) {
     if (key === "CLAUDE_CODE_OAUTH_TOKEN" && (profile.configDir || void 0) === (base.CLAUDE_CONFIG_DIR || void 0)) continue;
     if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
   }
+  delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
   if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
   else delete env.CLAUDE_CONFIG_DIR;
   return env;

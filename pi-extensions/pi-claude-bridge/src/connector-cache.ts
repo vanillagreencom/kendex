@@ -20,7 +20,7 @@
 // The ON-DISK FORMAT HAS AN EXTERNAL READER. drovr quarantines this
 // bundle to its sidecar process, so rather than calling `listAccountConnectors`
 // in-process it re-implements the reader half — path
-// `<piUserDir()>/connector-cache/<sha256(store-selector).hex[0..16]>.json`,
+// `<piUserDir()>/connector-cache/<sha256(CLAUDE_CONFIG_DIR).hex[0..16]>.json`,
 // payload `{version, scope, savedAt, connectors}` where `scope` is the FULL
 // sha256 hex of the scope key (version 2; version 1 stored the raw
 // CLAUDE_CONFIG_DIR path, which is account-identifying and does not belong in
@@ -37,7 +37,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { piUserDir } from "./package-config.js";
 import { debug } from "./debug.js";
-import { selectClaudeCredentialStore, type ConnectorEntry } from "./connector-inventory.js";
+import type { ConnectorEntry } from "./connector-inventory.js";
 
 const CACHE_VERSION = 2;
 /** Long enough to be useful across a machine's lifetime, short enough that a
@@ -53,11 +53,11 @@ const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
  * credentials a read probes, so it also includes the resolved file-store path.
  */
 export function scopeKeyFor(claudeConfigDir?: string): string {
-	return claudeConfigDir || "<default>";
+	return claudeConfigDir?.trim() || "<default>";
 }
 
 export function connectorCacheScopeKey(env: NodeJS.ProcessEnv = process.env): string {
-	return scopeKeyFor(selectClaudeCredentialStore(env).keychainSelector);
+	return scopeKeyFor(env.CLAUDE_CONFIG_DIR);
 }
 
 // Full sha256 hex of a scope key. The filename keeps only the first 16 chars;

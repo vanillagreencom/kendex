@@ -9,7 +9,7 @@
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
 import { type CredentialRefreshOutcome } from "./account-host.js";
-import { scopeKeyFor, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
+import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
 import { CLAUDE_KEYCHAIN_UNAVAILABLE, connectorServerName, connectorServerNamespace, listAccountConnectors, readClaudeOAuthSource, selectClaudeCredentialStore, type ClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
@@ -233,6 +233,14 @@ function connectorMemoryKey({ store }: ConnectorInventorySource): string {
 	return JSON.stringify([store.keychainSelector, store.fileDir]);
 }
 
+function connectorDiskKey({ env, store }: ConnectorInventorySource): string | undefined {
+	const configDir = env.CLAUDE_CONFIG_DIR ?? "";
+	// The version-2 disk key is shared with readers that know only the config
+	// directory. A different credential store must not read or write that key.
+	if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return undefined;
+	return connectorCacheScopeKey(env);
+}
+
 // The child environment, not the resolved transcript directory, distinguishes
 // an implicit login from an explicitly selected default path.
 export function connectorCredentialEnv(claudeConfigDir?: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -308,11 +316,11 @@ function loadConnectorServers(
 		return Promise.resolve({ ok: false, cause: "credentials" });
 	}
 	const credentials = read.source;
-	const { piDir, store } = source;
+	const { piDir } = source;
 	const key = connectorMemoryKey(source);
 	const pending = joinPendingConnectorRead(key, piDir, credentials);
 	if (pending) return pending.result;
-	const cacheKey = scopeKeyFor(store.keychainSelector);
+	const cacheKey = connectorDiskKey(source);
 	const piDirs = new Set([piDir]);
 	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
 		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
@@ -340,7 +348,7 @@ function loadConnectorServers(
 			// The credential scope shares a fetch across Pi directories, but each
 			// participating directory needs the completed snapshot for cold starts.
 			for (const dir of piDirs) {
-				if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
+				if (cacheKey !== undefined && writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
@@ -370,7 +378,8 @@ function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
 	// Fall back to the previous run's inventory, read synchronously. This is the
 	// only thing that can populate turn 1 of a cold process, because priming
 	// cannot finish before the first query is built.
-	const cached = readCachedConnectors(scopeKeyFor(source.store.keychainSelector), undefined, source.piDir);
+	const cacheKey = connectorDiskKey(source);
+	const cached = cacheKey === undefined ? undefined : readCachedConnectors(cacheKey, undefined, source.piDir);
 	if (!cached) return {};
 	const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached });
 	if (Object.keys(servers).length === 0) return {};

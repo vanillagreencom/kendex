@@ -160,7 +160,7 @@ export function selectClaudeCredentialStore(env: NodeJS.ProcessEnv = process.env
 		keychainSelector,
 		fileDir: resolve(keychainSelector || defaultDir),
 		configDir,
-		legacyMetadataPath: env.CLAUDE_CONFIG_DIR ? undefined : resolve(home, ".claude.json"),
+		legacyMetadataPath: keychainSelector === "" ? resolve(home, ".claude.json") : undefined,
 	};
 }
 
@@ -172,8 +172,8 @@ function pathsForStore({ fileDir, configDir, legacyMetadataPath }: ClaudeCredent
 	return [...new Set([
 		join(fileDir, ".credentials.json"),
 		join(fileDir, ".claude.json"),
-		join(configDir, ".claude.json"),
 		...(legacyMetadataPath ? [legacyMetadataPath] : []),
+		join(configDir, ".claude.json"),
 	])];
 }
 

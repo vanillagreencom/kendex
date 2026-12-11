@@ -252,7 +252,7 @@ function rejectedInventory(unreadable) {
 test("required Calendar renews a rejected Claude token before resolving the inventory", { timeout: 5000 }, async (t) => {
 	for (const row of [
 		{ name: "renewal joins a background inventory read", prime: true, renew: true, calendar: true },
-		{ name: "fresh read renews with unreadable 401 body and an inherited token", unreadable: true, renew: true, calendar: true, retainedOverride: true },
+		{ name: "managed renewal ignores the previous account’s secure-store override", unreadable: true, renew: true, calendar: true, retainedOverride: true },
 		{ name: "the credential owner rejects the login", sdkRejection: true, cause: "authentication" },
 		{ name: "the renewed login has no Calendar", renew: true, cause: "calendar" },
 		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, cause: "authentication" },
@@ -263,7 +263,7 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 			const entered = Promise.withResolvers();
 			const rejected = Promise.withResolvers();
 			const { root, turn, fetch, setEnv, setProvider } = fixture(t, [calendar], (_url, { headers }) => {
-				if (headers.Authorization === "Bearer offline-fixture") {
+				if (headers.Authorization === "Bearer offline-fixture" || headers.Authorization === "Bearer alternate-fixture") {
 					entered.resolve();
 					return rejected.promise;
 				}
@@ -273,6 +273,16 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 			const other = join(root, "different-profile");
 			mkdirSync(other);
 			setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture" });
+			let restoreRouter;
+			if (row.retainedOverride) {
+				writeFileSync(join(other, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "alternate-fixture" } }));
+				setEnv({ CLAUDE_CONFIG_DIR: other, CLAUDE_SECURESTORAGE_CONFIG_DIR: other });
+				restoreRouter = installRouter(t, {
+					acquire: () => ({ profileId: "managed", label: "Managed", configDir: root }),
+					recordIdentity() {},
+					recordUsage() {},
+				});
+			}
 			if (row.missingExecutable) setProvider({ pathToClaudeCodeExecutable: join(root, "missing-claude") });
 			const requests = [];
 			const usage = heldSdkQuery();
@@ -295,7 +305,11 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 						},
 					};
 				}
-				return answerWithConnectorStatus("fixture calendar read", randomUUID(), "connected");
+				return {
+					...answerWithConnectorStatus("fixture calendar read", randomUUID(), "connected"),
+					async accountInfo() { return {}; },
+					async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() { return {}; },
+				};
 			});
 			t.after(() => rejected.resolve(rejectedInventory(false)));
 			if (row.prime) {
@@ -313,6 +327,7 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 				t.mock.timers.tick(10_000);
 			}
 			const outcome = await result;
+			if (row.retainedOverride) assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, "Bearer offline-fixture");
 			if (row.cause) assertRequiredRefusal(outcome, row.cause);
 			else assert.equal(outcome?.type, "done");
 			assert.deepEqual(requests.map(({ usage }) => usage), row.calendar ? [true, false] : row.missingExecutable ? [] : [true]);
@@ -336,7 +351,7 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 				assert.equal(requests[2].usage, false);
 				assert.equal(requests[2].options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
 				setSessionConnectorScope(id, "none");
-				setEnv({ CLAUDE_SECURESTORAGE_CONFIG_DIR: other });
+				restoreRouter();
 				await turn(id);
 				assert.equal(requests[3].options.env.CLAUDE_CODE_OAUTH_TOKEN, "offline-fixture");
 				assert.equal(requests[3].options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, other);
@@ -484,10 +499,12 @@ function keychainLogin(accessToken) {
 function installRouter(t, router) {
 	const previous = globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
 	globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = { version: 1, ...router };
-	t.after(() => {
+	const restore = () => {
 		if (previous === undefined) delete globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
 		else globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = previous;
-	});
+	};
+	t.after(restore);
+	return restore;
 }
 
 test("managed required Calendar selects the child’s implicit or explicit default Keychain login", async (t) => {
@@ -593,12 +610,11 @@ test("inventory command and ordinary query follow the secure store instead of th
 	for (const caller of ["inventory command", "ordinary query"]) {
 		await t.test(caller, async (t) => {
 			simulateKeychain(t, { platform: "linux" });
-			const response = () => caller === "inventory command" ? Response.json({ results: [calendar] }) : new Response(null, { status: 503 });
+			const response = () => Response.json({ results: [calendar] });
 			const { root, fetch, setEnv, turn, queries } = fixture(t, [gmail], response);
 			const secureDir = join(root, "secure");
 			mkdirSync(secureDir);
 			writeFileSync(join(secureDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "secure-fixture" } }));
-			assert.equal(writeCachedConnectors([calendar], secureDir), true);
 			setEnv({ CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir });
 			if (caller === "inventory command") {
 				await inventoryCommand(t)();
@@ -607,8 +623,13 @@ test("inventory command and ordinary query follow the secure store instead of th
 				assert.equal((await turn("secure-store-query"))?.type, "done");
 				assert.equal(queries[0].env.CLAUDE_CONFIG_DIR, root);
 				assert.equal(queries[0].env.CLAUDE_SECURESTORAGE_CONFIG_DIR, secureDir);
-				assert.equal(queries[0].mcpServers[calendarServer]?.id, calendar.installedServerId);
 				assert.equal(queries[0].mcpServers[gmailServer], undefined);
+				assert.ok(await waitFor(() => connectorServersSnapshot(root)[calendarServer]?.id === calendar.installedServerId));
+				assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, "Bearer secure-fixture");
+				assert.equal((await turn("secure-store-query"))?.type, "done");
+				assert.equal(queries[1].mcpServers[calendarServer]?.id, calendar.installedServerId);
+				assert.deepEqual(readCachedConnectors(root).map(({ name }) => name), [gmail.name]);
+				assert.equal(readCachedConnectors(secureDir), undefined);
 			}
 		});
 	}
