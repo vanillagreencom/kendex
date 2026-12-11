@@ -440,11 +440,13 @@ class SuccessionContract(SessionContract):
         self.assertEqual([row["account"] for row in self.started()], [str(self.account)] * 2)
         self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
-    def hand_started_harness(self, name, session_id, *, cwd=None):
+    def hand_started_harness(self, name, session_id, *, cwd=None, prompt=None):
         """The fixture harness a person started by hand on the home's
-        account: the terminal, its caller's environment, and its launch row."""
+        account, with `prompt` as its first turn where one is named: the
+        terminal, its caller's environment, and its launch row."""
         launched = len(self.started())
         argv = ["env", "CLAUDE_CONFIG_DIR=" + str(self.account), "PATH=" + self.env["PATH"],
+                *(["FIXTURE_FIRST_PROMPT=" + prompt] if prompt is not None else []),
                 "claude", "--session-id", session_id]
         if cwd is not None:
             argv = ["/bin/sh", "-c", 'cd "$1" && shift && exec "$@"', "fixture-cwd", str(cwd), *argv]
@@ -468,19 +470,47 @@ class SuccessionContract(SessionContract):
     def test_an_adopted_session_is_handed_to_a_managed_successor_on_the_private_server(self):
         # A session a person runs by hand becomes the home's controller: its
         # terminal is bound, the managed successor opens where a fresh start
-        # opens, under the posture the adopted session was started under,
-        # never the runtime's bypass default, or unattended where the home
-        # names its harness, and the person keeps every other terminal.
+        # opens, under the mode its first prompt stated before any turn
+        # ended, never the runtime's bypass default, or unattended where the
+        # home names its harness, and the person keeps every other terminal.
+        # A session that stated no mode yet is refused and keeps running.
+        (self.home / "tmp/lane-mail/overseer").mkdir(parents=True)
+        if self.STAND_IN_WRITES_ROWS:
+            hooks = self.root / "install/.claude/hooks"
+            hooks.mkdir(parents=True)
+            self.fixture["turn_end"] = [str(session_test.SKILLS / "orch/scripts/orch-runtime"), "turn-end",
+                                        "--hook-dir", str(hooks)]
+            self.write_fixture()
         settings = self.home / "kendex.settings.toml"
         base = settings.read_text()
-        rows = (("", "native", set()),
-                ('JARVIS_UNATTENDED_HARNESSES = "claude"\n', "bypass", session_test.PERMISSION_WORDS["claude"]))
-        for setting, permission, words in rows:
-            with self.subTest(setting=setting):
+        unattended = 'JARVIS_UNATTENDED_HARNESSES = "claude"\n'
+        rows = (("", "native", set(), True),
+                (unattended, "bypass", session_test.PERMISSION_WORDS["claude"], True),
+                ("", "unread", None, False),
+                (unattended, "unread", None, False))
+        for setting, permission, words, prompted in rows:
+            with self.subTest(setting=setting, prompted=prompted):
                 settings.write_text(base + setting)
                 try:
-                    hand, adopted = self.hand_started_harness("owner-" + permission, "adopted-" + permission)
-                    answer, _ = self.adopt(hand, adopted["pid"], withhold_cwd=True)
+                    case = permission + ("-unattended" if setting else "")
+                    hand, adopted = self.hand_started_harness("owner-" + case, "adopted-" + case,
+                                                              prompt="first turn" if prompted else None)
+                    if prompted:
+                        # The stand-in writes its prompt row after the hook returned.
+                        deadline = time.monotonic() + 60
+                        while "first turn" not in self.prompts() and time.monotonic() < deadline:
+                            time.sleep(0.1)
+                        self.assertIn("first turn", self.prompts(), self.diagnostics())
+                    if not self.STAND_IN_WRITES_ROWS:
+                        self.plant_rows(hand, adopted["id"], prompted)
+                    answer, code = self.adopt(hand, adopted["pid"], withhold_cwd=True)
+                    if not prompted:
+                        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1),
+                                         self.stderr + json.dumps(answer))
+                        self.assertIn("permission-unread", answer["detail"])
+                        os.kill(adopted["pid"], 0)
+                        self.assertTrue(hand.unrelated())
+                        continue
                     self.assertEqual(answer["state"], "running", self.stderr + json.dumps(answer) + self.diagnostics())
                     deadline = time.monotonic() + 120
                     while time.monotonic() < deadline:
@@ -506,6 +536,24 @@ class SuccessionContract(SessionContract):
                     # Each row adopts into a home with no running controller.
                     self.call("stop")
                     self.settled()
+
+    # The stand-in's turn ends write its session rows where the host keys
+    # them by terminal. A tmux row is written only under one harness process
+    # in the pane, and the stand-in is two: the native launcher and its
+    # python3 child.
+    STAND_IN_WRITES_ROWS = False
+
+    def plant_rows(self, hand, session_id, prompted):
+        """The rows the writer keeps for HAND's tmux pane, under their
+        documented name: the start, and the first prompt's stated mode."""
+        server = self.tmux_read(hand.server, "display-message", "-p", "-t", hand.terminal, "#{pid}").stdout.strip()
+        rows = [{"at": 1, "event": "SessionStart", "harness": "claude", "session_id": session_id,
+                 "cwd": str(self.home), "source": "startup"}]
+        if prompted:
+            rows.append({"at": 2, "event": "UserPromptSubmit", "harness": "claude", "session_id": session_id,
+                         "permission_mode": "default"})
+        file = self.home / "tmp/lane-mail/overseer" / ("session-" + server + "-" + hand.terminal.lstrip("%") + ".jsonl")
+        file.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
 
     def refusal_candidate(self, case):
         return self.hand_started_harness("owner-" + case, "adopted-" + case)
@@ -544,6 +592,8 @@ class SuccessionContract(SessionContract):
 
 @herdr_row_class
 class HerdrSuccessionContract(HerdrWorld, SuccessionContract):
+    STAND_IN_WRITES_ROWS = True
+
     @contextmanager
     def without_foreground_cwd(self, terminal):
         # Relay the real private core's JSON-RPC replies, omitting just the

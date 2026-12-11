@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
-use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, TurnEvent, Unwritten};
+use agent_runtime::rows::{self, Fields, LaneRow, SessionRow, Stated, TurnEvent, Unwritten};
 use serde_json::Value;
 
 use super::answer::{Harness, Said};
@@ -21,9 +21,11 @@ use super::{Arm, Flow, Turn, Vars};
 /// A session with no lane item writes its own event row into the overseer
 /// mailbox directory of its checkout, keyed by its pane: the row arm under
 /// the event its payload or its row hook names, the overseer's turn end as
-/// a Stop. A session the record keys no pane for writes none; a named pane
-/// whose server did not answer is told, ahead of the box, the top-level
-/// and the subagent checks, so those checks cannot hide an unavailable key.
+/// a Stop, and every prompt as a UserPromptSubmit, which states the
+/// permission mode a long first turn runs under before any Stop. A session
+/// the record keys no pane for writes none; a named pane whose server did
+/// not answer is told, ahead of the box, the top-level and the subagent
+/// checks, so those checks cannot hide an unavailable key.
 pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &Payload) -> Flow {
     let role = Rc::clone(&turn.role);
     let key = match (&role.identity, role.managed_herdr.as_ref()) {
@@ -40,6 +42,11 @@ pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &P
     let event = match &turn.arm {
         Some(Arm::Row { event }) => event.clone(),
         Some(Arm::Stop) => "Stop".to_owned(),
+        // A prompt row exists for the mode alone: one per prompt, never
+        // where the payload states none, as Copilot's does not.
+        Some(Arm::Prompt) if text(payload, "permission_mode").is_some() => {
+            rows::PROMPT_EVENT.to_owned()
+        }
         Some(
             Arm::ModelSwitch
             | Arm::Halt
@@ -147,10 +154,13 @@ impl Written<'_> {
                 }
             }
         };
-        let at_ms = (turn.harness == Harness::Copilot && event == "Stop")
-            .then(|| payload.copilot_stop_time())
-            .flatten();
-        if let Err(e) = rows::write_session_with_time(&file, &row, at_ms, rows::WAIT) {
+        let stated = Stated {
+            at_ms: (turn.harness == Harness::Copilot && event == "Stop")
+                .then(|| payload.copilot_stop_time())
+                .flatten(),
+            permission_mode: text(payload, "permission_mode"),
+        };
+        if let Err(e) = rows::write_session_stated(&file, &row, stated, rows::WAIT) {
             turn.note(&unwritten, &e.to_string());
         }
     }

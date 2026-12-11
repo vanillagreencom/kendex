@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::transition::OverseerExpected;
-use super::views::{AccountState, Caller, MarkKind, Record, RecordHost};
+use super::views::{AccountState, Caller, MarkKind, PermissionUnread, Posture, Record, RecordHost};
 use super::{MEMBER, Overseer, Pending};
 use crate::accounts::walk::{Preference, Scope, Source, WalkAnswer, WalkRequest, Walked};
 use crate::accounts::wall::canon;
@@ -240,22 +240,38 @@ pub struct Ground<'g> {
 /// The recorded controller a succession or a stop is chosen for: its
 /// session, its harness, and the compare-and-swap set naming its pane.
 struct Recorded {
+    /// The session under the posture its harness last stated, or, where
+    /// `unread` is set, as its record stores it, which only its own account
+    /// is read from.
     caller: Caller,
+    unread: Option<PermissionUnread>,
     harness: Harness,
     expected: OverseerExpected,
+}
+
+impl Recorded {
+    /// Refused where no walk may run for it: its permission is unread.
+    fn walkable(&self) -> Result<()> {
+        self.unread.map_or(Ok(()), |unread| Err(unread.refusal()))
+    }
 }
 
 /// The controller recorded at `path` whose pane `pane` names.
 fn recorded(path: &Path, pane: &str) -> Result<Recorded> {
     let record = controller_record(path)?
         .ok_or_else(|| refused("record-missing", &[("path", &path.display().to_string())]))?;
-    let caller = Caller::of(&record);
+    let (posture, unread) = match record.posture() {
+        Ok(posture) => (posture, None),
+        Err(unread) => (Posture::Stored, Some(unread)),
+    };
+    let caller = Caller::of(&record, posture);
     let harness = caller
         .harness
         .ok_or_else(|| refused("harness-unnamed", &[("pane", pane)]))?;
     let expected = record.expected_predecessor(pane)?;
     Ok(Recorded {
         caller,
+        unread,
         harness,
         expected,
     })
@@ -294,6 +310,7 @@ pub fn successor(
         ));
     }
     let recorded = predecessor.map(|pane| recorded(path, pane)).transpose()?;
+    recorded.as_ref().map_or(Ok(()), Recorded::walkable)?;
     let request = match (recorded.as_ref(), mark) {
         (Some(recorded), Some(mark)) => {
             let mut pick = |request: &PickRequest| (ground.pick)(request, None);
@@ -489,7 +506,10 @@ pub fn stopped(
         .and_then(|leaving| stop_walk(&recorded.caller, recorded.harness, leaving));
     let Ground { walk, pick } = ground;
     let found = match request {
-        Some(request) => Some(walk(&held(path, request, now)?)),
+        Some(request) => Some(match recorded.walkable() {
+            Ok(()) => walk(&held(path, request, now)?),
+            Err(unread) => Err(unread),
+        }),
         None => None,
     };
     let (walked, walk_refused) = match found {
@@ -620,8 +640,9 @@ pub fn recovery(launch: &LaunchSettings, path: &Path, predecessor: &str) -> Resu
     let overseer = record::field::<Overseer>(path, &doc, MEMBER)?.ok_or_else(missing)?;
     overseer.herdr()?;
     let record = Record::read(Some(&overseer)).ok_or_else(missing)?;
+    let stated = record.posture().map_err(PermissionUnread::refusal)?;
     let mut successor = record
-        .own_successor()
+        .own_successor(&stated)
         .ok_or_else(|| refused("harness-unnamed", &[("pane", predecessor)]))?;
     posture(&mut successor, launch)?;
     let expected = record.expected_predecessor(predecessor)?;
@@ -655,8 +676,9 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
         RecordHost::Tmux { .. } => "pane",
         RecordHost::Herdr(_) => "terminal",
     };
+    let stated = record.posture().map_err(PermissionUnread::refusal)?;
     let mut successor = record
-        .own_successor()
+        .own_successor(&stated)
         .ok_or_else(|| refused("harness-unnamed", &[(field, &target)]))?;
     posture(&mut successor, launch)?;
     let id = overseer
@@ -676,7 +698,7 @@ pub fn resumed(launch: &LaunchSettings, path: &Path) -> Result<Value> {
     // is that same path, the account a registration derives for a session
     // naming no config dir, resumes on that default too, its account still
     // billed and measured.
-    if let Some(home) = Caller::of(&record).home {
+    if let Some(home) = Caller::of(&record, Posture::Stored).home {
         let mode = record.raw.get("home_implicit").and_then(Value::as_bool);
         match (record.harness, successor.account.as_deref(), mode) {
             (Some(Harness::Codex), None, _) => successor.home = Some(home),

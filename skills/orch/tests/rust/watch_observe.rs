@@ -4124,6 +4124,215 @@ fn a_dead_overseer_is_said_and_transferred_once_with_cause_dead() {
     );
 }
 
+/// The native id of the conversation the recorded Claude rows below name.
+const STATED_SESSION: &str = "11111111-1111-4111-8111-111111111111";
+
+/// One row of a Claude overseer's rows file, as the rows writer writes the
+/// hook payloads Claude Code 2.1.345 sent when recorded against a local
+/// endpoint: SessionStart (`source` startup, resume or clear), Stop and
+/// SessionEnd. Only Stop carried `permission_mode`; a SessionStart, a
+/// SessionEnd and a StopFailure carry none.
+fn stated(event: &str, session: &str, extra: Value) -> Value {
+    let mut row = json!({"at": 1_799_999_000, "event": event, "harness": "claude",
+                         "session_id": session});
+    for (key, value) in extra.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
+}
+
+/// A dead Claude overseer is recovered under the permission mode its harness
+/// last stated in its rows, whatever its record stored at registration: a
+/// session registered in bypass that switched to Plan, then ended, is
+/// replaced natively with Plan's own words, its bypass word gone, whether
+/// the record names its rows file or the watch finds it under the record's
+/// directory. The rows end on SessionEnd, which states no mode and clears
+/// none.
+#[test]
+fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() {
+    for named in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let fleet = Fleet::new(&server);
+        let pane = server.open_window("overseer", dir.path(), "bash --norc --noprofile");
+        let window = window_of(&server, &pane);
+        let mut record = overseer_at(&server, &pane, &window, dir.path());
+        record["session_id"] = json!(STATED_SESSION);
+        record["permission"] = json!("bypass");
+        record["extra_args"] = json!(["--dangerously-skip-permissions"]);
+        let rows_dir = dir.path().join(rows::OVERSEER_DIR);
+        std::fs::create_dir_all(&rows_dir).unwrap();
+        let rows_file = rows::session_file(&rows_dir, server.pid, &pane);
+        session_rows(
+            &rows_file,
+            &[
+                stated("SessionStart", STATED_SESSION, json!({"source": "startup"})),
+                stated(
+                    "Stop",
+                    STATED_SESSION,
+                    json!({"permission_mode": "bypassPermissions"}),
+                ),
+                stated("Stop", STATED_SESSION, json!({"permission_mode": "plan"})),
+                stated("SessionEnd", STATED_SESSION, json!({"reason": "other"})),
+            ],
+        );
+        if named {
+            record["session_rows"] = json!(rows_file.display().to_string());
+        }
+        fleet.set_overseer(record);
+        let state = fleet.read();
+        overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
+        driver.pass(&state);
+        driver.pass(&state);
+        let asked = transfers.borrow();
+        assert_eq!(asked.len(), 1, "named={named}");
+        assert_eq!(asked[0].cause, TransferCause::Dead);
+        assert_eq!(
+            asked[0].successor.permission,
+            Some(agent_runtime::launch::Permission::Native),
+            "named={named}"
+        );
+        assert_eq!(
+            asked[0].successor.extra_args,
+            ["--permission-mode", "plan"],
+            "named={named}"
+        );
+    }
+}
+
+/// How the watch finds a Claude overseer whose permission is unread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreadAt {
+    /// Walled, adopted with no row stating its mode.
+    Walled,
+    /// Stopped by its provider past the patience, its resumed conversation's
+    /// window stating no mode yet.
+    ProviderStop,
+    /// Dead, its conversation cleared since it was recorded.
+    Dead,
+}
+
+/// A Claude overseer whose permission mode is unread is replaced by
+/// nothing: walled, stopped by its provider past the patience, or dead, no
+/// pass invokes the account judge or the walk for its successor, asks a
+/// transfer or a provider move, and the cause is the pass's failure, read
+/// again on the next pass.
+#[test]
+fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
+    if !isolated_row("an_overseer_whose_permission_is_unread_is_replaced_by_nothing") {
+        return;
+    }
+    let now: u64 = 1_800_000_000;
+    let cases = [
+        (UnreadAt::Walled, "rows-unrecorded"),
+        (UnreadAt::ProviderStop, "mode-unreported"),
+        (UnreadAt::Dead, "conversation-mismatch"),
+    ];
+    for (at, cause) in cases {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let server = Server::start(&dir, "fleet");
+        let fleet = Fleet::new(&server);
+        let key = match at {
+            UnreadAt::Walled => {
+                let (pane, _) = walled_overseer(&dir, &server, &fleet);
+                format!("{} {pane}", server.pid)
+            }
+            UnreadAt::ProviderStop => provider_stopped_overseer(&dir, &server, &fleet),
+            UnreadAt::Dead => {
+                let pane = server.open_window("overseer", &dir, "bash --norc --noprofile");
+                let window = window_of(&server, &pane);
+                let mut record = overseer_at(&server, &pane, &window, &dir);
+                record["session_rows"] = json!(dir.join("session-rows.jsonl"));
+                fleet.set_overseer(record);
+                format!("{} {pane}", server.pid)
+            }
+        };
+        let mut doc = fleet.runner.fleet();
+        let overseer = &mut doc["controller"];
+        let rows_file = PathBuf::from(overseer["session_rows"].as_str().unwrap());
+        let failure = std::fs::read_to_string(&rows_file).unwrap_or_default();
+        let opened = match at {
+            UnreadAt::Walled => {
+                overseer["permission_unread"] = json!("rows-unrecorded");
+                Vec::new()
+            }
+            UnreadAt::ProviderStop => {
+                overseer["session_id"] = json!(STATED_SESSION);
+                vec![stated(
+                    "SessionStart",
+                    STATED_SESSION,
+                    json!({"source": "resume"}),
+                )]
+            }
+            UnreadAt::Dead => {
+                overseer["session_id"] = json!(STATED_SESSION);
+                vec![
+                    stated("SessionStart", STATED_SESSION, json!({"source": "startup"})),
+                    stated(
+                        "Stop",
+                        STATED_SESSION,
+                        json!({"permission_mode": "bypassPermissions"}),
+                    ),
+                    stated(
+                        "SessionStart",
+                        "22222222-2222-4222-8222-222222222222",
+                        json!({"source": "clear"}),
+                    ),
+                ]
+            }
+        };
+        fleet.runner.write_fleet(&doc);
+        let opened: String = opened.iter().map(|row| format!("{row}\n")).collect();
+        std::fs::write(&rows_file, format!("{opened}{failure}")).unwrap();
+        let state = fleet.read();
+        let judged = Cell::new(0);
+        let judge: fn(&Caller, Option<&str>) -> Result<Marks, String> = match at {
+            UnreadAt::Walled => reached,
+            UnreadAt::ProviderStop | UnreadAt::Dead => below,
+        };
+        let marks = |caller: &Caller, context: Option<&str>| {
+            judged.set(judged.get() + 1);
+            judge(caller, context)
+        };
+        overseer_driver!(server, fleet, marks, no_walk, readers, transfers, driver);
+        if at == UnreadAt::ProviderStop {
+            plant(
+                &mut driver.baseline,
+                "overseer-provider-stop",
+                &key,
+                format!("{}|{}", now - 1900, now - 240),
+            );
+        }
+        let failed = format!("successor-unread cause=permission-unread cause={cause}");
+        let mut unread = 0;
+        for _ in 0..3 {
+            if at == UnreadAt::Dead {
+                judged.set(0);
+            }
+            let produced = driver.pass(&state);
+            if produced.failed.as_deref() == Some(failed.as_str()) {
+                unread += 1;
+            }
+            if at == UnreadAt::Dead {
+                assert_eq!(judged.get(), 0, "{at:?}: the account judge was asked");
+            }
+        }
+        assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
+        assert!(transfers.borrow().is_empty(), "{at:?}");
+        if at == UnreadAt::ProviderStop {
+            let resume = driver
+                .baseline
+                .get("resume", "overseer")
+                .unwrap_or_default();
+            assert!(
+                resume.starts_with(&format!("server_error|{key}|")),
+                "{resume}"
+            );
+        }
+    }
+}
+
 /// What a dead controller's recovery did with an account it may not start on.
 #[derive(Debug)]
 enum DeadOutcome {

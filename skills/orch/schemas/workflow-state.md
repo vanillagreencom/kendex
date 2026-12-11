@@ -322,6 +322,7 @@ A cloud lane's close writes one more `close` row: `cloud lane closed; session=ID
 `controller` is the overseer session's record. Agent-runtime's `controller` module owns the shape:
 
 - its launch identity: `harness`, `account`, `home`, `home_implicit`, `model`, `class`, `effort`, `cwd`, `permission`, `extra_args`;
+- `permission_unread`, in place of `permission`: the cause an adoption could not read a Claude or Codex permission mode by;
 - `home_implicit`, for a Claude home: `true` for the implicit default config dir, `false` for a named one, absent when unknown;
 - for tmux, `server`, `server_start`, `server_socket`, `pane` and `window`;
 - for Herdr, `runtime: "herdr"` and `herdr: {terminal, original, foreground}`. The terminal holds its core identity and local address. A new binding records the core socket. The original program and foreground each hold a process `{pid, start}`;
@@ -339,7 +340,12 @@ The writers:
   - A requested home the process does not run on is recorded as named.
   - Where the process environment is unread, the home a registration read for that process, or the record's home for that same process, stands with its mode where the request names no other home.
   - With neither, the adoption records the request's home, drops `home_implicit`, and reports `home-unread` with the cause.
+- A Claude or Codex adoption that names no posture records the mode its harness last stated in the pane's session rows for the conversation it names, in that harness's permission words.
+  - With no mode read, it records `permission_unread` with the cause and no `permission`: `rows-unrecorded`, `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` or `mode-unknown`.
+  - A posture read, an adoption into Copilot or Pi, and a confirmed succession drop `permission_unread`.
 - A succession carries no `watch` and leaves the member as it stands.
+
+A succession, a resume and the watch's recovery decide a Claude or Codex controller's posture on the mode its session rows last stated in the current conversation, mapped onto `extra_args`. A launch whose rows state no mode keeps its stored posture. A controller recorded with `permission_unread` and no mode stated since refuses `permission-unread` with the cause before any walk or account pick.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 

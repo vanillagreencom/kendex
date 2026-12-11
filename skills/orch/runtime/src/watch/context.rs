@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 
 use agent_runtime::clock;
 use agent_runtime::context::CLAUDE_DECLARED_WINDOW_SOURCE;
-use agent_runtime::controller::views::{Caller, Record};
+use agent_runtime::controller::views::{Caller, Posture, Record};
 use agent_runtime::harness::Harness;
 use agent_runtime::reading::Reading;
 use serde_json::{Map, Value};
@@ -462,7 +462,7 @@ fn copilot_turn_start(
     stop_ms: u64,
     readers: &Readers<'_>,
 ) -> Reading<u64> {
-    let caller = Caller::of(overseer);
+    let caller = Caller::of(overseer, Posture::Stored);
     let (Some(home), Some(id)) = (
         session_home(&caller, Harness::Copilot),
         reading.session_id.as_deref(),
