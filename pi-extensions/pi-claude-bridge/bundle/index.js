@@ -47341,8 +47341,7 @@ function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserD
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
   return join6(piDir, "connector-cache", `${digest}.json`);
 }
-function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
-  const path = connectorCachePath(scopeKey, piDir);
+function readSnapshot(path, scopeKey, now) {
   let raw;
   try {
     raw = readFileSync3(path, "utf8");
@@ -47359,21 +47358,31 @@ function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.no
   if (parsed?.version !== CACHE_VERSION) return void 0;
   if (parsed?.scope !== connectorCacheScopeDigest(scopeKey)) return void 0;
   const savedAt = typeof parsed?.savedAt === "number" ? parsed.savedAt : 0;
-  if (!savedAt || now - savedAt > MAX_AGE_MS || savedAt > now) return void 0;
+  if (!savedAt || savedAt > now) return void 0;
   if (!Array.isArray(parsed?.connectors)) return void 0;
-  const connectors = parsed.connectors.filter(
+  return { savedAt, connectors: parsed.connectors };
+}
+function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
+  const snapshot = readSnapshot(connectorCachePath(scopeKey, piDir), scopeKey, now);
+  if (!snapshot || now - snapshot.savedAt > MAX_AGE_MS) return void 0;
+  const connectors = snapshot.connectors.filter(
     (entry) => entry && typeof entry.name === "string" && entry.name.trim()
   );
   return connectors.length > 0 ? connectors : void 0;
 }
-function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
+function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), savedAt = Date.now(), piDir = piUserDir()) {
   if (!Array.isArray(connectors)) return false;
   const path = connectorCachePath(scopeKey, piDir);
+  const existing = readSnapshot(path, scopeKey, Date.now());
+  if (existing && existing.savedAt > savedAt) {
+    debug(`connector-cache: kept newer snapshot ${path}`);
+    return false;
+  }
   try {
     mkdirSync2(dirname5(path), { recursive: true, mode: 448 });
     writeFileSync(
       path,
-      JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt: now, connectors }),
+      JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt, connectors }),
       { mode: 384 }
     );
     return true;
@@ -47550,7 +47559,7 @@ function saveSnapshot(ready, target) {
   if (ready.saved.has(id2)) return;
   ready.saved.add(id2);
   const { connectors } = ready.inventory;
-  if (writeCachedConnectors(connectors, target.diskKey, void 0, target.piDir)) {
+  if (writeCachedConnectors(connectors, target.diskKey, ready.fetchedAt, target.piDir)) {
     debug(`connectors: cached ${connectors.length} entries`);
   }
 }
@@ -47622,6 +47631,7 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       return failure2;
     };
     try {
+      const fetchedAt = Date.now();
       const inventory = await listAccountConnectors({
         credentials,
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
@@ -47632,7 +47642,7 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === void 0 || installState === "unknown")) {
         return fail("inventory returned only unknown connector states");
       }
-      const ready = { inventory, saved: /* @__PURE__ */ new Set() };
+      const ready = { inventory, fetchedAt, saved: /* @__PURE__ */ new Set() };
       connectorServerCache.set(key, ready);
       connectorServerFailureAt.delete(key);
       for (const target of targets.values()) saveSnapshot(ready, target);

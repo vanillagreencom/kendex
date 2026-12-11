@@ -80,16 +80,11 @@ export function connectorCachePath(scopeKey: string = connectorCacheScopeKey(), 
 	return join(piDir, "connector-cache", `${digest}.json`);
 }
 
-/**
- * Account-default queries do not wait for the live prime. A single small
- * `readFileSync` can supply declarations on their first turn.
- */
-export function readCachedConnectors(
-	scopeKey: string = connectorCacheScopeKey(),
-	now: number = Date.now(),
-	piDir: string = piUserDir(),
-): ConnectorEntry[] | undefined {
-	const path = connectorCachePath(scopeKey, piDir);
+type Snapshot = { savedAt: number; connectors: unknown[] };
+
+// A snapshot this scope may trust, whatever its age or emptiness: the reader
+// and the writer apply the same version, scope and clock checks.
+function readSnapshot(path: string, scopeKey: string, now: number): Snapshot | undefined {
 	let raw: string;
 	try {
 		raw = readFileSync(path, "utf8");
@@ -114,28 +109,53 @@ export function readCachedConnectors(
 	// filename is already hashed for the same reason.
 	if (parsed?.scope !== connectorCacheScopeDigest(scopeKey)) return undefined;
 	const savedAt = typeof parsed?.savedAt === "number" ? parsed.savedAt : 0;
-	if (!savedAt || now - savedAt > MAX_AGE_MS || savedAt > now) return undefined;
+	if (!savedAt || savedAt > now) return undefined;
 	if (!Array.isArray(parsed?.connectors)) return undefined;
-	const connectors = parsed.connectors.filter(
+	return { savedAt, connectors: parsed.connectors };
+}
+
+/**
+ * Account-default queries do not wait for the live prime. A single small
+ * `readFileSync` can supply declarations on their first turn.
+ */
+export function readCachedConnectors(
+	scopeKey: string = connectorCacheScopeKey(),
+	now: number = Date.now(),
+	piDir: string = piUserDir(),
+): ConnectorEntry[] | undefined {
+	const snapshot = readSnapshot(connectorCachePath(scopeKey, piDir), scopeKey, now);
+	if (!snapshot || now - snapshot.savedAt > MAX_AGE_MS) return undefined;
+	const connectors = snapshot.connectors.filter(
 		(entry: any) => entry && typeof entry.name === "string" && entry.name.trim(),
 	);
 	return connectors.length > 0 ? (connectors as ConnectorEntry[]) : undefined;
 }
 
-/** Best-effort write; a failure here must never affect the turn. */
+/**
+ * Best-effort write; a failure here must never affect the turn. `savedAt` is
+ * when the inventory was read, not when it is written, and a newer valid
+ * snapshot, empty ones included, is kept: a long-running process holds its
+ * read in memory while another process may save a later one, such as the read
+ * after a connector was disconnected.
+ */
 export function writeCachedConnectors(
 	connectors: ConnectorEntry[],
 	scopeKey: string = connectorCacheScopeKey(),
-	now: number = Date.now(),
+	savedAt: number = Date.now(),
 	piDir: string = piUserDir(),
 ): boolean {
 	if (!Array.isArray(connectors)) return false;
 	const path = connectorCachePath(scopeKey, piDir);
+	const existing = readSnapshot(path, scopeKey, Date.now());
+	if (existing && existing.savedAt > savedAt) {
+		debug(`connector-cache: kept newer snapshot ${path}`);
+		return false;
+	}
 	try {
 		mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 		writeFileSync(
 			path,
-			JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt: now, connectors }),
+			JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt, connectors }),
 			{ mode: 0o600 },
 		);
 		return true;

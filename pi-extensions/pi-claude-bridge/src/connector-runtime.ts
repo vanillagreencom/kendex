@@ -203,7 +203,9 @@ function sameCredentialStore(a: ClaudeOAuthSource, b: ClaudeOAuthSource): boolea
 	return a.credentialDir === b.credentialDir && a.credentialPath === b.credentialPath;
 }
 // A consumer's own version-2 snapshot: where it lives and the key it is saved
-// under. Consumers that share one inventory read can differ in both.
+// under. Consumers that share one inventory read can differ in Pi directory and
+// in whether they have a version-2 key at all; every one with a key has the
+// same key.
 type SnapshotTarget = { piDir: string; diskKey: string };
 type PendingConnectorInventory = {
 	result: Promise<SharedInventoryRead>;
@@ -211,8 +213,10 @@ type PendingConnectorInventory = {
 	credentials: ClaudeOAuthSource;
 };
 // `saved` names the snapshots already written from this inventory, so a warm
-// consumer saves its own snapshot once rather than on every turn.
-type ReadyInventory = { inventory: CompleteInventory; saved: Set<string> };
+// consumer saves its own snapshot once rather than on every turn. `fetchedAt`
+// stamps every snapshot written from it, so a warm write neither renews the
+// snapshot's age nor replaces a later read another process saved.
+type ReadyInventory = { inventory: CompleteInventory; fetchedAt: number; saved: Set<string> };
 const connectorServerCache = new Map<string, ReadyInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
 // Epoch ms of the last FAILED inventory attempt per scope, so a persistently
@@ -249,7 +253,7 @@ function connectorDiskKey({ env, store }: ConnectorInventorySource): string | un
 
 // Disk eligibility belongs to each consumer, not to whichever one started the
 // shared read: a consumer that cannot use the version-2 key saves nothing, and
-// one that can saves only its own key.
+// one that can saves only into its own Pi directory.
 function snapshotTarget(source: ConnectorInventorySource): SnapshotTarget | undefined {
 	const diskKey = connectorDiskKey(source);
 	return diskKey === undefined ? undefined : { piDir: source.piDir, diskKey };
@@ -270,7 +274,7 @@ function saveSnapshot(ready: ReadyInventory, target: SnapshotTarget | undefined)
 	if (ready.saved.has(id)) return;
 	ready.saved.add(id);
 	const { connectors } = ready.inventory;
-	if (writeCachedConnectors(connectors, target.diskKey, undefined, target.piDir)) {
+	if (writeCachedConnectors(connectors, target.diskKey, ready.fetchedAt, target.piDir)) {
 		debug(`connectors: cached ${connectors.length} entries`);
 	}
 }
@@ -370,6 +374,9 @@ function loadConnectorServers(
 			return failure;
 		};
 		try {
+			// The wall clock, not `overrides.now`, which drives only the cooldown:
+			// the stamp is compared with snapshots other processes saved.
+			const fetchedAt = Date.now();
 			const inventory = await listAccountConnectors({
 				credentials,
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
@@ -384,7 +391,7 @@ function loadConnectorServers(
 			if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === undefined || installState === "unknown")) {
 				return fail("inventory returned only unknown connector states");
 			}
-			const ready = { inventory, saved: new Set<string>() };
+			const ready = { inventory, fetchedAt, saved: new Set<string>() };
 			connectorServerCache.set(key, ready);
 			connectorServerFailureAt.delete(key);
 			// The credential scope shares a fetch across Pi directories, but each
