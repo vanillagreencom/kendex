@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import secrets
 import select
 import shlex
 from pathlib import Path
@@ -260,6 +261,141 @@ class Producer(unittest.TestCase):
         roots = json.loads(output.splitlines()[-1][8:])["roots"]
         self.assertEqual(roots[str(self.peer)]["to-lane"]["last_id"], foreign)
         self.assertEqual(roots[str(target)]["to-lane"]["last_id"], late[0])
+
+    def test_recorded_own_answers_pass_with_no_event(self):
+        # The home records an answer's delivery id before Jarvis sends it. Only
+        # that record makes an answer Jarvis's own: no sender, kind or key form does.
+        records = self.home / "tmp/jarvis-own-sends"
+        records.mkdir(parents=True)
+        escape = self.home / "tmp/escape"
+        escape.write_text("")
+
+        def ask(text):
+            result = self.mail(self.peer, "ask", text, "--to", "owner", "--recommend", "yes",
+                               "--effect", "none", "--options", "yes,no")
+            return result.stdout.split("id=", 1)[1].split()[0]
+
+        def answer(ask_id, words, key, verb="resolve", sender="owner"):
+            payload = self.root / "answer"
+            payload.write_text(words)
+            form = ["--id", ask_id, "--text", payload] if verb == "resolve" else ["--re", ask_id, "--file", payload]
+            result = self.command([REPO / "skills/mailbox/scripts/lane-mail", verb, "--item", "overseer", *form,
+                                   "--sender", sender, "--delivery-id", key], self.peer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def own(ask_id, words, verb="resolve", sender="owner"):
+            key = "jarvis-answer-%s-%s" % (ask_id, secrets.token_hex(6))
+            records.joinpath(key).write_text("")
+            answer(ask_id, words, key, verb, sender)
+            return key
+
+        answered_by_jarvis, ruled = ask("question Jarvis answers three times"), ask("question Jarvis rules on")
+        delivered = {}
+        for label in ("unrecorded", "relay", "console", "path"):
+            delivered[label] = ask(label + " question")
+        # Each reply takes its own key, so the owner's return to an earlier
+        # answer still lands, as a late reply to the closed ask; the ruling is
+        # Jarvis's own words.
+        own_keys = [own(answered_by_jarvis, words) for words in ("yes", "no", "yes")]
+        # A retry of one reply reuses its key and lands nothing new.
+        answer(answered_by_jarvis, "yes", own_keys[2])
+        own_keys.append(own(ruled, "no", "send", "jarvis"))
+        _, lane = self.native_events(self.peer, "to-lane")
+        self.assertEqual([(row["delivery_id"], row["text"]) for row in lane
+                          if row["kind"] == "answer" and row["re"] == answered_by_jarvis],
+                         list(zip(own_keys[:3], ("yes", "no", "yes"))))
+        answer(delivered["unrecorded"], "yes", "jarvis-answer-" + delivered["unrecorded"])
+        answer(delivered["relay"], "yes", "C1:relay", "send")
+        answer(delivered["console"], "yes", "owner-ask-console", "send")
+        answer(delivered["path"], "yes", "../escape")
+        self.mail(self.peer, "notice", "a peer notice", "--to", "owner")
+        self.mail(self.peer, "send", "an unacknowledged directive", "--directive")
+        directive = self.owner_note("an owner directive")
+        self.clock(1800)
+
+        def answered(output):
+            return re.findall(r"^\S+ answer re (\S+)$", output, re.M)
+
+        # A pass whose cursor never commits leaves every record, so its replay
+        # from the same cursor passes the same answers.
+        for output, cursor in (self.read_pass(), self.read_pass()):
+            self.assertEqual(answered(output), list(delivered.values()))
+            self.assertEqual(output.count("a peer notice\n"), 1)
+            self.assertEqual(len(re.findall(r"^EVENT overseer-unread repo=peer ", output, re.M)), 1)
+            self.assertEqual(re.findall(r"^EVENT owner-unread id=(\S+) ", output, re.M), [directive])
+            self.assertEqual(cursor[str(self.peer)]["own_sends"], own_keys)
+            self.assertEqual(sorted(path.name for path in records.iterdir()), sorted(own_keys))
+
+        # A failed read from the committed cursor keeps that cursor's own_sends
+        # while it removes the spent records; the recovered pass, as a
+        # restarted loop reads, delivers nothing twice.
+        self.intercept_mail('if [ "$PWD" = '+shlex.quote(str(self.peer))+' ] && [ "$1" = drain ]; then\nexit 1\nfi')
+        _, failed = self.read_pass(cursor)
+        self.assertEqual(failed[str(self.peer)]["cause"]["key"][0], "mailbox-receipts")
+        self.assertEqual(failed[str(self.peer)]["own_sends"], own_keys)
+        shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+        output, recovered = self.read_pass(failed)
+        self.assertEqual(answered(output), [])
+        self.assertNotIn("own_sends", recovered[str(self.peer)])
+        self.assertEqual(list(records.iterdir()), [])
+        self.assertTrue(escape.exists())
+
+    def test_ssh_destination_passes_answers_the_main_home_recorded(self):
+        # The SSH pass reads the mailbox on its host; the records stay in the
+        # main home, which judges the candidates the host returns.
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+        records = self.home / "tmp/jarvis-own-sends"
+        records.mkdir(parents=True)
+        asks = []
+        for text in ("question Jarvis answers", "question another overseer settles"):
+            result = self.mail(self.peer, "ask", text, "--to", "owner", "--recommend", "yes",
+                               "--effect", "none", "--options", "yes,no")
+            asks.append(result.stdout.split("id=", 1)[1].split()[0])
+        key = "jarvis-answer-%s-%s" % (asks[0], secrets.token_hex(6))
+        records.joinpath(key).write_text("")
+        for ask_id, delivery in ((asks[0], key), (asks[1], "C1:relay")):
+            self.mail(self.peer, "send", "yes", "--re", ask_id, "--sender", "owner", "--delivery-id", delivery)
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            self.assertIsNone(error)
+            watch.append(output)
+            self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [asks[1]])
+            self.assertEqual(watch.cursors["ssh:fixture"][str(self.peer)]["own_sends"], [key])
+            self.assertTrue(records.joinpath(key).exists())
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            self.assertIsNone(error)
+            watch.append(output)
+            self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [])
+            self.assertNotIn("own_sends", watch.cursors["ssh:fixture"][str(self.peer)])
+            self.assertEqual(list(records.iterdir()), [])
+
+    def test_ssh_host_cannot_name_an_own_send_record(self):
+        # A host's reply is data: an own_sends entry it returns names no file
+        # the main home removes, however its path reads.
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        forge = ("import json, sys\nstate, rows = json.load(sys.stdin)\n"
+                 "for record in state.values():\n    record['own_sends'] = ['../sentinel']\n"
+                 "print(json.dumps([state, rows]))\n")
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\n'
+                        + shlex.quote(BASH)+' -s | python3 -c '+shlex.quote(forge)+'\n')
+        # The record folder exists, as it does once Jarvis has answered, so
+        # a ../ entry resolves beside it.
+        (self.home / "tmp/jarvis-own-sends").mkdir(parents=True)
+        sentinel = self.home / "tmp/sentinel"
+        sentinel.write_text("")
+        self.mail(self.peer, "notice", "a peer notice", "--to", "owner")
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            for _ in range(2):
+                [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+                self.assertIsNone(error)
+                watch.append(output)
+                self.assertTrue(sentinel.exists())
+                self.assertFalse(any("own_sends" in record for record in watch.cursors["ssh:fixture"].values()))
 
     def test_initial_pass_boundary_uses_logical_positions(self):
         self.clock(-100 * 86400)

@@ -235,6 +235,11 @@ TRIGGER = re.compile(r"[0-9A-Za-z._-]{1,255}")
 COMMAND_KEY = "command:"
 OVERDUE_HISTORY_UNKNOWN = "overdue-history-unknown"
 OVERDUE_ASK_TITLE = "Overdue, no default. Question from "
+# Jarvis keys each answer its session sends, the owner's words or its own
+# ruling, with this prefix so its watch can pass over its own sends. Those
+# words are a chat answer, as an unkeyed answer's are, never a program's
+# record, so the ask's thread shows them.
+JARVIS_ANSWER_KEY = "jarvis-answer-"
 # A forwarded owner directive: a satellite Jarvis's `jarvis-session forward`
 # sends the request under this delivery key, its text ending in one
 # provenance line of these fields in this order. The relay reads this shape,
@@ -2137,7 +2142,7 @@ class RootRelay:
         thread_ts = self.state.post_thread(ask_id)
         if envelope.get("by") == "default":
             text = f"No answer by the deadline: {envelope.get('text', '')} stands."
-        elif envelope.get("delivery_id"):
+        elif envelope.get("delivery_id") and not str(envelope["delivery_id"]).startswith(JARVIS_ANSWER_KEY):
             # The writer's record belongs in lane-mail; the ask owns the choices.
             option = next((line for line in envelope.get("text", "").splitlines()
                            if line in ask.get("options", [])), None)

@@ -3,7 +3,7 @@ import argparse
 import base64
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import datetime
 import fcntl
 import hashlib
@@ -38,6 +38,12 @@ WATCH_WORKER = threading.local()
 CAP = 60 * 1024
 # This loop's own batch directives carry this delivery-key prefix.
 BATCH_KEY = "jarvis-"
+# Before it sends an answer to an overseer's ask, the session records the
+# answer here as one empty file named by its delivery id, under
+# ../../references/agent-reach.md § Answer an ask. A key names a file only as
+# one plain path component, since any overseer writes the delivery ids read.
+OWN_SENDS = "tmp/jarvis-own-sends"
+OWN_SEND_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # The owner's note fixes both numbers; no consumer has asked to tune them.
 OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
@@ -1008,7 +1014,14 @@ def mailbox_cursor(state, key, mailbox, own_lane):
     return record
 
 
-MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref")
+# delivery_id is a to-lane answer's, which finalize_mail_pass judges against
+# the home's own-send records where those records live.
+MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref delivery_id", defaults=(None, None))
+
+
+def own_send(home, key):
+    """Whether key, a to-lane envelope's delivery id, names an answer this home's session recorded sending."""
+    return isinstance(key, str) and OWN_SEND_KEY.fullmatch(key) is not None and (home / OWN_SENDS / key).is_file()
 
 
 def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
@@ -1020,6 +1033,9 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
     reads, recorded as its `seen`, where its read still holds that file. The
     home's record names as `drained` the latest of batches, the loop's
     directive ids in send order, that its drain cursor passed.
+
+    Each to-lane answer candidate carries its delivery id for
+    finalize_mail_pass, which owns the own-send decision.
     """
     state = json.loads(json.dumps(cursor))
     events = []
@@ -1060,6 +1076,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
         if isinstance(common, Path) and len(boxes) > 1:
             prior = mailbox_cursor(state, key, str(common), side == "local" and root == home)
         next_root = json.loads(json.dumps(prior))
+        # finalize_mail_pass lists this pass's own sends afresh.
+        next_root.pop("own_sends", None)
         cause = None
         root_events, root_delivered = [], []
         deadlines = []
@@ -1127,7 +1145,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                             ",".join(envelope.get("options") or []), envelope.get("recommend") or "", envelope.get("deadline") or ""))
                     text = line_value(envelope.get("text", ""), limit=4000)
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
-                    root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
+                    root_events.append((root, block, peer_ref, envelope.get("delivery_id") if box == "to-lane" else None))
             if len(boxes) > 1 or home_read:
                 after = (next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1
                          else prior.get("receipts_after", 0))
@@ -1200,8 +1218,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                 next_root.pop("cause", None)
             else:
                 next_root["cause"] = unmarked
-            events.extend(MailCandidate(key, block, str(binding), peer_ref[0] if peer_ref else None)
-                          for binding, block, *peer_ref in root_events)
+            events.extend(MailCandidate(key, block, str(binding), *rest) for binding, block, *rest in root_events)
             if delivered is not None:
                 delivered.extend(root_delivered)
             if check is not None and unmarked is None:
@@ -1219,19 +1236,40 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
     return state, events
 
 
-def finalize_mail_pass(bash, home, side, states_and_events):
+def finalize_mail_pass(bash, home, side, states_and_events, cursor):
+    """The pass output, judged in home, where the session's own-send records live, for an SSH destination too.
+
+    A to-lane answer whose delivery id names a record is the session's own
+    text: its candidate emits no event, and its root's record lists the key
+    as `own_sends`. cursor is the committed record this pass read from, so
+    the answers its `own_sends` name are passed for good and their records spent.
+    """
     state, candidates = states_and_events
+    # A record left behind names a delivery id no other reply carries, so a
+    # failed removal suppresses nothing new.
+    # Only keys own_send matched name a record: a cursor holds data, never a path.
+    for record in cursor.values():
+        for spent in record.get("own_sends", []):
+            if isinstance(spent, str) and OWN_SEND_KEY.fullmatch(spent):
+                with suppress(OSError):
+                    (home / OWN_SENDS / spent).unlink()
+    mail = []
+    for row in candidates:
+        if own_send(home, row.delivery_id):
+            state[row.root].setdefault("own_sends", []).append(row.delivery_id)
+        else:
+            mail.append(row)
     # A committed ask can arrive while any root is being acquired. Use its
     # sender-side record only after every candidate and position is known.
-    peer_asks = mailbox_peer_asks(bash, home) if any(row.peer_ref is not None for row in candidates) else set()
+    peer_asks = mailbox_peer_asks(bash, home) if any(row.peer_ref is not None for row in mail) else set()
     events = [(row.root, row.block, row.binding)
-              for row in candidates if row.peer_ref is None or row.peer_ref in peer_asks]
+              for row in mail if row.peer_ref is None or row.peer_ref in peer_asks]
     return pass_output(side, state, events)
 
 
 def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
     candidates = mail_candidates(bash, home, side, cursor, delivered, satellite, marks, batches, checks=checks)
-    return finalize_mail_pass(bash, home, side, candidates)
+    return finalize_mail_pass(bash, home, side, candidates, cursor)
 
 
 def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
@@ -1246,9 +1284,13 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
         if not isinstance(state, dict) or not isinstance(rows, list):
             raise ValueError("expected mailbox positions and candidates")
         candidates = [MailCandidate(*row) for row in rows]
-    except (TypeError, ValueError) as error:
+        # own_sends is the main home's bookkeeping, which finalize_mail_pass
+        # writes from keys it matched here; a host supplies none of it.
+        for record in state.values():
+            record.pop("own_sends", None)
+    except (AttributeError, TypeError, ValueError) as error:
         raise Failure("host-pass", "protocol", "mail-candidates-unread", error) from error
-    return finalize_mail_pass(bash, home, destination.key, (state, candidates))
+    return finalize_mail_pass(bash, home, destination.key, (state, candidates), cursor)
 
 
 def decode_log(data, offset):
