@@ -36,7 +36,7 @@ Jarvis verifies Slack approval links against the relay's ask or notice, presente
 
 A successful page contains `v`, `homeId`, `revision`, `observedAt`, `activeCount` and `snoozedCount`, `rows`, `nextCursor` and `complete`. A row's `askedBy.name` is `Jarvis` for an ask from the main's own home. For any other ask it is `<repository> overseer`, the repository being the last segment of its mailbox root, with each non-printable character shown as its Python escape, such as `\r`. The main keeps the first name it reads for an ask until the ask closes, including after its checkout moves. A home copy of an overseer's ask takes the original's name while the original is in the read. An ask with its own recorded origin uses that origin and the ask ID for its row identity. Older envelopes keep the identity based on destination, root and ask ID. A row that previews a confirmed ask issue links to that issue for the full request.
 
-On a request without a cursor, the main reads each destination in full unless its last collection is less than `COLLECTION_SECONDS`, 60 seconds, old. The rows and counts cover the mailboxes the main could read. A partial page adds bounded destination, step and cause summaries in `unread`. The page replaces summaries with an omitted-source count as needed to fit the byte limit. A full-length ask can leave too little space for even that count, in which case the page omits `unread`. Check `unread` before treating an empty page as an empty list. `list` and `render` report read failures in `owner-asks-failure` records on stderr. Continuation pages reuse the saved rows, revision, counts and source diagnostics. When every destination fails or a single row exceeds the page limit, the command returns a cause without counts.
+On a request without a cursor, the main reads each destination in full unless its last collection is less than `COLLECTION_SECONDS`, 60 seconds, old and the [change record](#change-record) has not moved since that collection began. The rows and counts cover the mailboxes the main could read. A partial page adds bounded destination, step and cause summaries in `unread`. The page replaces summaries with an omitted-source count as needed to fit the byte limit. A full-length ask can leave too little space for even that count, in which case the page omits `unread`. Check `unread` before treating an empty page as an empty list. `list` and `render` report read failures in `owner-asks-failure` records on stderr. Continuation pages reuse the saved rows, revision, counts and source diagnostics. When every destination fails or a single row exceeds the page limit, the command returns a cause without counts.
 
 When a read spans multiple destinations and the local destination fails, the main tries to read its own mailbox separately. An open home copy suppresses its original. When the main cannot read its own mailbox, its last confirmed open copies still suppress their originals and remote actions wait until the home can confirm its copy state.
 
@@ -51,6 +51,20 @@ Active and snoozed rows sort by original asked-at time, then identity. A cursor 
 - Refresh from the first pages after a stale-cursor result.
 
 Next replaces the visible page; final pages alone have `complete=true` and a null next cursor. All views share the same metadata when their source and action evidence match.
+
+## Change record
+
+The main's watch loop rewrites `owner-asks.changed` beside `owner-asks.json` ([home layout](home-layout.md)) after a pass reads an owner ask's change in a mailbox it reads, on any destination. A change is a new owner ask, an owner answer, a close, or a record lane-mail folds into an ask without a public envelope, such as a reservation, a presentation or an issue projection.
+
+- The record holds one line, `at=EPOCH revision=TOKEN`: the write time in seconds and an opaque token that is new on each write. It holds no ask content.
+- The watch replaces the file by rename. Follow it with a watch on its directory, or rearm a file watch after each replacement.
+- On a change, run the first-page `list`.
+- A close names no audience, so a peer ask's close also moves the record.
+- The home's own mailbox counts when the project registry omits the home.
+- A satellite's watch writes no record.
+- Until the first change the record is absent.
+- A failed write stays owed to the next pass that reads its sources, and the watch loop names the cause once on stderr.
+- Keep a timed `list` as the fallback for a missed or failed write.
 
 ## Slack rendering
 

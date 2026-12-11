@@ -44,6 +44,10 @@ BATCH_KEY = "jarvis-"
 # one plain path component, since any overseer writes the delivery ids read.
 OWN_SENDS = "tmp/jarvis-own-sends"
 OWN_SEND_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+# The main's watch rewrites this record, beside the home's owner-asks.json,
+# after a pass reads an owner ask's change (owner_ask_read); owner_asks.py
+# reads it back. ../../references/owner-asks.md § Change record states its contract.
+OWNER_ASKS_CHANGED = "owner-asks.changed"
 # The owner's note fixes both numbers; no consumer has asked to tune them.
 OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
@@ -450,6 +454,24 @@ def owner_row(envelope):
             and isinstance(key, str) and bool(key) and not key.startswith(BATCH_KEY))
 
 
+def owner_ask_read(box, count, saved, envelopes):
+    """Whether a read of box in an overseer mailbox, count lines against the saved count, changed an owner ask.
+
+    A new public envelope counts when it adds, answers or closes one. A close
+    names no audience, so a peer ask's close counts too: a console then reads
+    its list once more and finds no change. In to-overseer, lane-mail folds
+    its private records, such as a reservation, a presentation or an issue
+    projection, into their ask with no public envelope, yet each counts
+    toward the header: lines past the saved count beyond the new public
+    envelopes are those records.
+    """
+    fresh = [envelope for envelope in envelopes if envelope["line"] > saved]
+    if box == "to-overseer":
+        return count - saved > len(fresh) or any(
+            envelope.get("kind") == "ask" and envelope.get("to") == "owner" for envelope in fresh)
+    return any(envelope.get("mail_class") in ("resolution", "stray", "close") for envelope in fresh)
+
+
 def voice_request(row):
     """An owner-unanswered row the relay forwarded from a voice call: an owner note opening `voice-request: caller=`."""
     return row["kind"] != "answer" and row.get("text", "").split("\n", 1)[0].startswith("voice-request: caller=")
@@ -617,7 +639,8 @@ def presence_roots(permitted):
     return results
 
 
-def pass_output(side, roots, events):
+def pass_output(side, roots, events, owner_asks=False):
+    """The pass's events and footer. owner_asks marks a pass that read an owner ask's change for Watch.accept."""
     body, origins, size = [], [], 0
     for root, block, *binding in events:
         if root is not None:
@@ -628,6 +651,8 @@ def pass_output(side, roots, events):
         body.append(block)
         size = end
     record = {"side": side, "roots": roots, "event_bytes": size, "origins": origins}
+    if owner_asks:
+        record["owner_asks"] = True
     return "".join(body) + "cursor: " + json.dumps(record, separators=(",", ":")) + "\n"
 
 
@@ -1035,10 +1060,12 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
     directive ids in send order, that its drain cursor passed.
 
     Each to-lane answer candidate carries its delivery id for
-    finalize_mail_pass, which owns the own-send decision.
+    finalize_mail_pass, which owns the own-send decision. The third result
+    says whether a root read that stands read an owner ask's change.
     """
     state = json.loads(json.dumps(cursor))
     events = []
+    owner_asks = False
     now = epoch()
     listed = [(home, None)] if satellite else project_roots()
     roots = [root for root, _ in listed]
@@ -1080,6 +1107,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
         next_root.pop("own_sends", None)
         cause = None
         root_events, root_delivered = [], []
+        root_owner_asks = False
         deadlines = []
         try:
             if not isinstance(common, Path):
@@ -1121,6 +1149,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     envelopes = [row for row in envelopes if row["line"] > after]
                 elif boundary:
                     envelopes = envelopes[1:]
+                root_owner_asks = root_owner_asks or owner_ask_read(box, count, before.get("count", 0), envelopes)
                 for envelope in envelopes:
                     peer_ref = None
                     if box == "to-lane":
@@ -1146,6 +1175,14 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     text = line_value(envelope.get("text", ""), limit=4000)
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block, peer_ref, envelope.get("delivery_id") if box == "to-lane" else None))
+            if len(boxes) == 1:
+                # An unlisted home's to-overseer holds Jarvis's own asks. It is
+                # read for the change record alone: no event, and a position
+                # apart from the cursor a listed read of that box takes.
+                seen = prior.get("owner_asks_count", 0)
+                (count, _), envelopes = mailbox_events(bash, root, "to-overseer", seen)
+                root_owner_asks = root_owner_asks or owner_ask_read("to-overseer", count, seen, envelopes)
+                next_root["owner_asks_count"] = count
             if len(boxes) > 1 or home_read:
                 after = (next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1
                          else prior.get("receipts_after", 0))
@@ -1219,6 +1256,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
             else:
                 next_root["cause"] = unmarked
             events.extend(MailCandidate(key, block, str(binding), *rest) for binding, block, *rest in root_events)
+            owner_asks = owner_asks or root_owner_asks
             if delivered is not None:
                 delivered.extend(root_delivered)
             if check is not None and unmarked is None:
@@ -1233,7 +1271,7 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
             record = {"cause": read["cause"]} if "cause" in read else {}
             if record or str(root) in state:
                 state[str(root)] = record
-    return state, events
+    return state, events, owner_asks
 
 
 def finalize_mail_pass(bash, home, side, states_and_events, cursor):
@@ -1244,7 +1282,7 @@ def finalize_mail_pass(bash, home, side, states_and_events, cursor):
     as `own_sends`. cursor is the committed record this pass read from, so
     the answers its `own_sends` name are passed for good and their records spent.
     """
-    state, candidates = states_and_events
+    state, candidates, owner_asks = states_and_events
     # A record left behind names a delivery id no other reply carries, so a
     # failed removal suppresses nothing new.
     # Only keys own_send matched name a record: a cursor holds data, never a path.
@@ -1264,7 +1302,7 @@ def finalize_mail_pass(bash, home, side, states_and_events, cursor):
     peer_asks = mailbox_peer_asks(bash, home) if any(row.peer_ref is not None for row in mail) else set()
     events = [(row.root, row.block, row.binding)
               for row in mail if row.peer_ref is None or row.peer_ref in peer_asks]
-    return pass_output(side, state, events)
+    return pass_output(side, state, events, owner_asks)
 
 
 def mail_pass(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
@@ -1280,9 +1318,9 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
     if result.returncode:
         raise child_failure("host-pass", result)
     try:
-        state, rows = json.loads(result.stdout)
-        if not isinstance(state, dict) or not isinstance(rows, list):
-            raise ValueError("expected mailbox positions and candidates")
+        state, rows, owner_asks = json.loads(result.stdout)
+        if not isinstance(state, dict) or not isinstance(rows, list) or not isinstance(owner_asks, bool):
+            raise ValueError("expected mailbox positions, candidates and the owner-ask change")
         candidates = [MailCandidate(*row) for row in rows]
         # own_sends is the main home's bookkeeping, which finalize_mail_pass
         # writes from keys it matched here; a host supplies none of it.
@@ -1290,7 +1328,7 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
             record.pop("own_sends", None)
     except (AttributeError, TypeError, ValueError) as error:
         raise Failure("host-pass", "protocol", "mail-candidates-unread", error) from error
-    return finalize_mail_pass(bash, home, destination.key, (state, candidates), cursor)
+    return finalize_mail_pass(bash, home, destination.key, (state, candidates, owner_asks), cursor)
 
 
 def decode_log(data, offset):
@@ -1406,6 +1444,13 @@ class Watch:
         self.relay_pending = None
         self.next_relay = 0
         self.satellite = role(settings).kind != "main"
+        # Only the main serves owner asks, so only its watch records their changes.
+        self.owner_asks_changed = None
+        if not self.satellite:
+            from home import home_state
+            self.owner_asks_changed = home_state(str(home)) / OWNER_ASKS_CHANGED
+        # A change whose record write failed stays owed to the next pass that stands.
+        self.owner_asks_owed = False
         self.forward_pending = None
         self.forward_inherited = False
         self.next_forward = 0
@@ -2558,6 +2603,20 @@ class Watch:
             line += "".join(" %s=%s" % pair for pair in (("cause", cause), ("checked_at", at)) if pair[1])
         self.reported("forward", outcome, line)
 
+    def publish_owner_asks(self):
+        """Rewrite the change record a console follows, with no ask content."""
+        try:
+            from home import replace
+            self.owner_asks_changed.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            replace(self.owner_asks_changed, "at=%d revision=%s\n" % (epoch(), uuid.uuid4().hex))
+        except OSError as error:
+            # Consoles keep their timed reads, so a failed write costs only latency.
+            self.reported("owner-asks-changed", str(error),
+                          "owner-asks-changed=unwritten cause=" + line_value(error, True, 200))
+            return
+        self.owner_asks_owed = False
+        self.outcomes.pop("owner-asks-changed", None)
+
     def accept(self, outputs):
         for side, output, failure, delivered in outputs:
             if failure is not None:
@@ -2572,6 +2631,13 @@ class Watch:
                     known = {row["id"] for row in waiting}
                     waiting.extend(row for row in delivered if row["id"] not in known)
                     self.save()
+                if self.owner_asks_changed is not None:
+                    # Before the cursor moves past the change: a pass that
+                    # stops between the two reads it again and rewrites.
+                    _, _, records = decode_log(output.encode(), 0)
+                    self.owner_asks_owed = self.owner_asks_owed or bool(records and records[-1][1].get("owner_asks"))
+                    if self.owner_asks_owed:
+                        self.publish_owner_asks()
                 self.append(output)
                 self.state.pop(side + "_failure", None)
                 self.settle(side)

@@ -103,6 +103,9 @@ CONSOLE_DELIVERY = "owner-ask-"
 SLACK_DELIVERY = re.compile(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+")
 # Both first pages reuse one collection, including when it is partial.
 COLLECTION_SECONDS = 60
+# The watch's change record could not be read, so no saved collection is
+# known to postdate the last change.
+CHANGES_UNREAD = object()
 # A Done click is the owner's claim. The delegate who reads it decides
 # completion, so the claim says so where the delegate reads it.
 DONE_CLAIM = "Done claim; delegate verification is still required."
@@ -2171,9 +2174,20 @@ class OwnerAsks:
             return "snoozed", until
         return "checking" if delta.get("checking") else "open", None
 
+    def changes(self):
+        """The watch's owner-ask change record as read now: its text, None where no watch wrote one, or CHANGES_UNREAD."""
+        try:
+            return self.session.path.with_name(watch.OWNER_ASKS_CHANGED).read_text()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError) as error:
+            diagnostic(error, "owner-asks-changes")
+            return CHANGES_UNREAD
+
     @staticmethod
-    def remember(state, source, at, *, older_complete=False):
-        collection = {"at": at, "source": source}
+    def remember(state, source, at, changes, *, older_complete=False):
+        """Save source, read at AT, as the last collection. changes is the change record read before that read began."""
+        collection = {"at": at, "source": source, "changes": None if changes is CHANGES_UNREAD else changes}
         if not source.get("homeUnread") and not older_complete:
             state["homeCopyRefs"] = sorted(home_copy_refs(source))
         if source.get("failedDestinations"):
@@ -2200,9 +2214,12 @@ class OwnerAsks:
         """The last published collection while it is young enough, else a new one.
 
         Every caller holds the home's lock, so a first page that waits on a
-        running collection takes its result here."""
+        running collection takes its result here. A change record that moved
+        after a collection began ends that collection's window."""
         saved = self.saved(state, "partialCollection") or self.saved(state)
-        if saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS:
+        changes = self.changes()
+        if (saved is not None and 0 <= self.clock() - saved["at"] < COLLECTION_SECONDS
+                and changes is not CHANGES_UNREAD and saved.get("changes") == changes):
             return saved
         source = self.sources.collect(state["requests"].values(), partial=True, answers=True)
         # The answers ride this read alone: the saved collection keeps none.
@@ -2214,7 +2231,7 @@ class OwnerAsks:
             previous = self.saved(state)
             source["knownHomeCopies"] = state.get("homeCopyRefs", sorted(home_copy_refs(previous["source"])) if previous else [])
         at = self.clock()
-        self.remember(state, source, at)
+        self.remember(state, source, at, changes)
         self.session.write(state)
         return {"source": source, "at": at}
 
@@ -2341,15 +2358,15 @@ class OwnerAsks:
         return document
 
     def observed(self, state, key):
-        """The observation an action on row KEY is judged at.
+        """The observation an action on row KEY is judged at, as (at, source, older_complete, changes).
 
         Each mailbox read costs its own time, so two reads of every registered
         root can outlast the action's deadline. The revision covers every row,
         so the row's own mailbox, read again twice alike, replaces its entry
-        in the last collection, which keeps its time: no other mailbox was
-        read again. Without a saved collection holding the row, or where no
-        registration resolves to the row's root any more, every source is
-        read. If a partial list omitted a destination, an action from an
+        in the last collection, which keeps its time and change record: no
+        other mailbox was read again. Without a saved collection holding the
+        row, or where no registration resolves to the row's root any more,
+        every source is read. If a partial list omitted a destination, an action from an
         earlier page can still prove its saved route there."""
         partial = self.saved(state, "partialCollection")
         latest = partial["source"] if partial else None
@@ -2383,9 +2400,10 @@ class OwnerAsks:
                         source["mailboxes"] = latest["mailboxes"] + old
                         if latest.get("homeUnread") and not mailbox["own"]:
                             source.update(homeUnread=True, knownHomeCopies=latest.get("knownHomeCopies", []))
-                    return saved["at"], source, older_complete
+                    return saved["at"], source, older_complete, saved.get("changes")
             break
-        return self.clock(), matching(lambda: self.sources.collect(state["requests"].values())), False
+        changes = self.changes()
+        return self.clock(), matching(lambda: self.sources.collect(state["requests"].values())), False, changes
 
     def receipt(self, request, kind, state, cause=""):
         return {"v": 1, "requestId": request["requestId"], "kind": kind, "state": state, "cause": cause}
@@ -2401,10 +2419,10 @@ class OwnerAsks:
             # A saved delivery whose outcome is unknown. Its own delivery
             # identity settles it; the revision it was sent at has moved on.
             return self.deliver(state, previous, retry=True)
-        at, source, older_complete = self.observed(state, key)
+        at, source, older_complete, changes = self.observed(state, key)
         # A current action reading can supply the next first page. A check
         # from an older page leaves the newer partial collection in place.
-        self.remember(state, source, at, older_complete=older_complete)
+        self.remember(state, source, at, changes, older_complete=older_complete)
         rows, routes, revision, now = self.current(state, source)
         row = rows.get(key)
 
