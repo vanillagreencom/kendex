@@ -1,12 +1,12 @@
 //! The standing scheduler: one long-lived `watch run` per fleet state,
-//! claimed by process identity, running every duty on its own due time
-//! from one clock and writing every event the controller session follows
+//! claimed by process identity, scheduling its duties from one clock and
+//! writing every event the controller session follows
 //! to one numbered log.
 //!
 //! Owner mail and lane mail each have their own thread. The other duties
 //! share a thread. A slow hosted read can delay the duties on its own
-//! thread while owner mail continues polling. Each duty's due time is
-//! its own (`schedule`). Scheduled duties with pass stamps resume from
+//! thread while owner mail continues polling. `schedule` sets the due times,
+//! including verification after GitHub. Scheduled duties resume from
 //! them after a restart. The heartbeat is due every `max-loops × interval` seconds
 //! from the last heartbeat, never moved by an event.
 //! Between heartbeats the shared thread also reads accounts and checks
@@ -983,8 +983,8 @@ fn commit(store: &Mutex<Store>, produced: Produced, stamp: Option<Change>) -> Re
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Status {
     pub claim: Option<ClaimStatus>,
-    /// The epoch second each stamped duty is next due at, from its row and
-    /// the recorded cadences; a duty with no row yet is absent.
+    /// The next due epoch second for each stamped duty whose cadence source
+    /// also has a stamp, using the recorded cadences.
     pub due: BTreeMap<Duty, u64>,
     pub events: u64,
     /// The event log beside the fleet state, the file a reader follows.
@@ -1032,7 +1032,11 @@ pub fn status(paths: &Paths) -> Result<Status> {
         Some(c) => baseline
             .passes
             .iter()
-            .map(|(duty, at)| {
+            .filter_map(|(duty, at)| {
+                let at = match duty.cadence_source() {
+                    Some(source) => baseline.passes.get(&source)?,
+                    None => at,
+                };
                 let every = match duty {
                     Duty::Mail | Duty::Wake => c.mail_secs,
                     Duty::GitHub | Duty::Retention => c.interval_secs,
@@ -1043,7 +1047,7 @@ pub fn status(paths: &Paths) -> Result<Status> {
                     | Duty::Report
                     | Duty::Reconcile => c.interval_secs,
                 };
-                (*duty, at + every)
+                Some((*duty, at + every))
             })
             .collect(),
         None => BTreeMap::new(),

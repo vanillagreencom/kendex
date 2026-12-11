@@ -122,6 +122,9 @@ pub struct Inventory {
     /// Items whose latest merge is unproved. Confirmed keys can coexist
     /// with this marker, and verification waits for the whole answer.
     pub merge_unread: BTreeSet<String>,
+    /// The Tracker pass already published when this GitHub pass read its items.
+    #[serde(skip)]
+    pub tracker_pass: Option<u64>,
     /// The repositories whose refresh workflow stands red, with the cause.
     pub refresh_failing: BTreeMap<String, String>,
     /// The `<repo>:<workflow>` rows standing red on main, with the failing
@@ -1761,6 +1764,11 @@ fn pass_reads(ctx: &Context, passes: u32, tick: &Tick) -> Result<Produced> {
         &mut read.closed,
         (tick.baseline, &mut read.produced),
     )?;
+    read.inventory.tracker_pass = tick
+        .baseline
+        .passes
+        .get(&crate::schedule::Duty::Tracker)
+        .copied();
     ctx.shared.lock().unwrap_or_else(|p| p.into_inner()).github = Some(read.inventory);
     Ok(read.produced)
 }
@@ -1828,6 +1836,11 @@ fn merge_row(value: &str) -> impl Iterator<Item = (&str, Option<u64>)> {
                 .split_once('@')
                 .map_or((entry, None), |(key, at)| (key, at.parse().ok()))
         })
+}
+
+/// An auth refusal earns a duty stamp for its alert, while keeping the old inventory.
+pub(super) fn sign_in_unread(baseline: &Baseline) -> bool {
+    baseline.get(SIGN_IN_ROW, SIGN_IN_KEY).is_some()
 }
 
 /// Select the repository, PR and epoch from one recent baseline entry for

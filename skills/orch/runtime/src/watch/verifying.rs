@@ -20,6 +20,7 @@ use serde_json::Value;
 use super::{hosted, lanes};
 use crate::error::Result;
 use crate::ops::boxes;
+use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
 use crate::verify::Answer;
@@ -1530,16 +1531,35 @@ fn issue_key(identity: &str) -> bool {
     identity.contains('#')
 }
 
+struct CloseOutPass<'a> {
+    baseline: &'a Baseline,
+    github_tracker_pass: Option<u64>,
+    merge_unread: bool,
+}
+
+#[cfg(test)]
+impl<'a> From<&'a Baseline> for CloseOutPass<'a> {
+    fn from(baseline: &'a Baseline) -> Self {
+        Self {
+            baseline,
+            github_tracker_pass: None,
+            merge_unread: false,
+        }
+    }
+}
+
 /// Allow one interval for GitHub to record a merge and one for verification to read it.
-fn close_out_owns_boxes(
+fn close_out_owns_boxes<'a>(
     evidence: Option<&str>,
     fleet: &Path,
-    baseline: &Baseline,
+    pass: impl Into<CloseOutPass<'a>>,
     id: &str,
     state_dir: &Path,
     project: &Path,
     now: u64,
 ) -> std::result::Result<bool, String> {
+    let pass = pass.into();
+    let baseline = pass.baseline;
     let parsed = evidence.and_then(|reply| serde_json::from_str::<Parsed>(reply).ok());
     if !parsed.is_some_and(|parsed| {
         !parsed.unmet_branch_boxes.is_empty()
@@ -1611,6 +1631,21 @@ fn close_out_owns_boxes(
                 })
             })
     };
+    // A shared-thread GitHub pass can see Tracker's inventory in the same
+    // wall-clock second. In that case its inventory proves the order.
+    if github::sign_in_unread(baseline)
+        || baseline.passes.get(&Duty::Tracker).is_some_and(|tracker| {
+            baseline.passes.get(&Duty::GitHub).is_none_or(|github| {
+                github < tracker
+                    || (github == tracker && pass.github_tracker_pass != Some(*tracker))
+            })
+        })
+    {
+        return Ok(true);
+    }
+    if pass.merge_unread {
+        return Err("merge-history-unread".to_owned());
+    }
     let Some(merges) = baseline.get(github::MERGED_ROW, id) else {
         return if held.is_some() {
             Err("bound-merge-unread".to_owned())
@@ -1676,7 +1711,7 @@ fn close_out_stands(
 }
 
 fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
-    let (items, merged_index, merge_unread, tracker_read, github_read) = {
+    let (items, merged_index, merge_unread, github_tracker_pass, tracker_read, github_read) = {
         let latest = ctx.shared.lock().unwrap_or_else(|p| p.into_inner());
         let mut items: Vec<(VerifyingItem, Option<IssueItem>)> = latest
             .tracker
@@ -1702,6 +1737,7 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 .as_ref()
                 .map(|g| g.merge_unread.clone())
                 .unwrap_or_default(),
+            latest.github.as_ref().and_then(|g| g.tracker_pass),
             latest.tracker.is_some(),
             latest.github.is_some(),
         )
@@ -1765,7 +1801,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
                 match close_out_owns_boxes(
                     issue.is_none().then_some(&evidence),
                     fleet,
-                    tick.baseline,
+                    CloseOutPass {
+                        baseline: tick.baseline,
+                        github_tracker_pass,
+                        merge_unread: merge_unread.contains(&item.id),
+                    },
                     &item.id,
                     &ctx.settings.state_dir,
                     &ctx.settings.roots.project,
@@ -1986,6 +2026,216 @@ mod close_out_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "writes test records and supplies the duty's instant"
+    )]
+    fn an_open_branch_box_waits_for_a_newer_github_pass() {
+        use serde_json::json;
+
+        const ID: &str = "KEN-1";
+        const TRACKER: u64 = 1_790_000_060;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let fleet = agent_runtime::record::fleet_path(&root);
+        let began = clock::iso_utc(TRACKER - 60);
+        std::fs::write(
+            &fleet,
+            json!({"lanes": [{"item": ID, "status": "running",
+            "mail_root": &root, "launched_at": &began, "session_since": &began}]})
+            .to_string(),
+        )
+        .unwrap();
+        let parser = root.join(crate::settings::TRACKER_CLI_DEFAULT);
+        std::fs::create_dir_all(parser.parent().unwrap()).unwrap();
+        let checklist = json!({"description": "", "ticked": 0, "errors": [],
+            "boxes": [{"number": 1, "checked": false, "post_merge": false, "text": "Branch proof"}],
+            "unmet_branch_boxes": [1], "missing_evidence_boxes": [], "outside_boxes": []});
+        crate::write_executable(&parser, format!("#!/bin/sh\nprintf '%s' '{checklist}'\n"));
+
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root),
+                private_env: true,
+            },
+        )
+        .unwrap();
+        let shared = Shared::default();
+        shared.lock().unwrap().tracker = Some(crate::watch::tracker::TrackerInventory {
+            verifying: vec![VerifyingItem {
+                id: ID.to_owned(),
+                description: "- [ ] Branch proof".to_owned(),
+                created_at: began,
+                priority: String::new(),
+                container: false,
+                blocked_by_open: vec![],
+            }],
+            ..Default::default()
+        });
+        let ctx = Context {
+            settings,
+            gh: PathBuf::from("gh-never-run"),
+            shared,
+            lines: Lines::default(),
+        };
+        let mut baseline: Baseline = serde_json::from_value(json!({"cadences": {
+            "mail_secs": 20, "interval_secs": 60, "max_loops": 5}}))
+        .unwrap();
+        baseline.apply(Change::Pass {
+            duty: Duty::Tracker,
+            at: TRACKER,
+        });
+        let first = std::time::Instant::now();
+        let github_saw_tracker = github::Inventory {
+            tracker_pass: Some(TRACKER),
+            ..Default::default()
+        };
+        let unread = github::Inventory {
+            merge_unread: [ID.to_owned()].into(),
+            ..Default::default()
+        };
+        let prior = github::Inventory::default();
+        for (case, github, inventory, merge, auth, events) in [
+            ("older", Some(TRACKER - 59), &prior, None, false, 0),
+            (
+                "older with a merge before the attempt",
+                Some(TRACKER - 59),
+                &prior,
+                Some(TRACKER - 61),
+                false,
+                0,
+            ),
+            (
+                "same second, order unknown",
+                Some(TRACKER),
+                &prior,
+                None,
+                false,
+                0,
+            ),
+            ("no GitHub pass", None, &prior, None, false, 0),
+            (
+                "newer but merge history unread",
+                Some(TRACKER + 1),
+                &unread,
+                None,
+                false,
+                0,
+            ),
+            (
+                "newer but sign-in failed",
+                Some(TRACKER + 1),
+                &prior,
+                None,
+                true,
+                0,
+            ),
+            (
+                "newer",
+                Some(TRACKER + 1),
+                &github_saw_tracker,
+                None,
+                false,
+                1,
+            ),
+        ] {
+            ctx.shared.lock().unwrap().github = Some(inventory.clone());
+            let mut baseline = baseline.clone();
+            if let Some(at) = github {
+                baseline.apply(Change::Pass {
+                    duty: Duty::GitHub,
+                    at,
+                });
+            }
+            if let Some(at) = merge {
+                baseline.apply(lanes::set(
+                    github::MERGED_ROW,
+                    ID,
+                    format!("owner/repo#1@{at}"),
+                ));
+            }
+            if auth {
+                baseline.apply(lanes::set(
+                    github::SIGN_IN_ROW,
+                    "github",
+                    "unrenewed|told".to_owned(),
+                ));
+            }
+            let tick = Tick {
+                duty: Duty::Verification,
+                now: first,
+                wall: TRACKER + 1,
+                baseline: &baseline,
+                clock: &clock::SystemClock,
+            };
+            let produced = run(&ctx, &tick, &fleet).unwrap();
+            assert_eq!(
+                produced
+                    .events
+                    .iter()
+                    .filter(|event| matches!(event,
+                Event::VerifyingInvalid { id } if id == ID))
+                    .count(),
+                events,
+                "{case}"
+            );
+            assert_eq!(
+                produced
+                    .changes
+                    .iter()
+                    .filter(|change| matches!(change,
+                Change::Set { kind, identity, .. } | Change::Clear { kind, identity }
+                if kind == DEADLINE_ROW && identity == ID))
+                    .count(),
+                events,
+                "{case}"
+            );
+            if events != 0 {
+                let mut next = baseline.clone();
+                for change in produced.changes {
+                    next.apply(change);
+                }
+                let repeat = run(
+                    &ctx,
+                    &Tick {
+                        baseline: &next,
+                        ..tick
+                    },
+                    &fleet,
+                )
+                .unwrap();
+                assert!(repeat.events.is_empty(), "{case}");
+                assert!(repeat.changes.is_empty(), "{case}");
+            }
+        }
+
+        let cadence = crate::schedule::Cadences::defaults();
+        let duties = [Duty::Tracker, Duty::Verification, Duty::GitHub];
+        let mut schedule = crate::schedule::Schedule::new(&cadence, first, &duties);
+        let github_due = first + Duration::from_secs(10);
+        schedule.set_due(Duty::GitHub, github_due);
+        assert_eq!(schedule.due_at(first), [Duty::Tracker]);
+        schedule.advance(Duty::Tracker, first);
+        assert_eq!(schedule.next_due(), Some((Duty::GitHub, github_due)));
+        assert_eq!(
+            schedule.due_at(github_due),
+            [Duty::GitHub, Duty::Verification]
+        );
+        schedule.advance(Duty::GitHub, github_due);
+        schedule.advance(Duty::Verification, github_due + Duration::from_secs(2));
+        assert_eq!(schedule.due_at(github_due), []);
+        assert_eq!(
+            schedule.due_at(github_due + cadence.long.every),
+            [Duty::Tracker, Duty::GitHub, Duty::Verification]
+        );
+    }
 
     #[test]
     #[allow(clippy::disallowed_methods, reason = "writes test records")]

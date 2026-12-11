@@ -3,11 +3,8 @@
 //! and a duty reads a snapshot of it and hands back the changes it wants
 //! made.
 //!
-//! The pass stamps the runner itself keeps are one row per duty, keyed by
-//! the duty: the end of the last mail turn, the start of the last run of
-//! each long duty (each duty resumes from its own) and the last heartbeat,
-//! each an epoch second, from which a restarted runner continues each
-//! cadence. Every other row is a duty's own, keyed by kind and identity.
+//! The runner keeps each duty's last recorded pass stamp.
+//! Every other row is a duty's own, keyed by kind and identity.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -40,8 +37,8 @@ pub struct Cadences {
 pub struct Baseline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cadences: Option<Cadences>,
-    /// The epoch second each duty's cadence counts from: the mail turn's
-    /// end, every other duty's start.
+    /// Each duty's last recorded pass time, in epoch seconds.
+    /// The scheduler chooses which stamp sets the next due time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub passes: BTreeMap<Duty, u64>,
     #[serde(default)]

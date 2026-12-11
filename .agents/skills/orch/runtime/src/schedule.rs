@@ -1,7 +1,6 @@
 //! The standing scheduler's due times and the one clock: every duty has its
-//! own cadence and its own due time. Running one duty, or an event that
-//! makes it due now, moves no other duty's deadline; in particular mail
-//! activity never resets the heartbeat.
+//! own cadence and due time, with verification following GitHub's slot
+//! where both duties run. Mail activity never resets the heartbeat.
 //!
 //! The logic reads no clock of its own. The runner (`watch`) passes the
 //! instant it is acting at, so a test drives a schedule with instants it
@@ -51,14 +50,18 @@ impl Duty {
         Duty::Mail,
         Duty::NativeObservation,
         Duty::Tracker,
+        Duty::GitHub,
         Duty::Verification,
         Duty::Report,
         Duty::Reconcile,
         Duty::Heartbeat,
         Duty::Wake,
-        Duty::GitHub,
         Duty::Retention,
     ];
+
+    pub(crate) fn cadence_source(self) -> Option<Self> {
+        (self == Self::Verification).then_some(Self::GitHub)
+    }
 
     /// The duty's word in a reply or a diagnostic.
     pub fn word(self) -> &'static str {
@@ -193,7 +196,17 @@ impl Schedule {
     }
 
     pub fn due(&self, duty: Duty) -> Instant {
-        self.entry(duty).due
+        self.due_for(self.entry(duty))
+    }
+
+    fn due_for(&self, entry: &Entry) -> Instant {
+        // A persisted verification stamp can predate GitHub's slot.
+        // Judge the combined inventory after its producer runs again.
+        entry
+            .duty
+            .cadence_source()
+            .and_then(|source| self.entries.iter().find(|e| e.duty == source))
+            .map_or(entry.due, |source| source.due)
     }
 
     /// Where `duty` counts its next run from once it ran: its anchor.
@@ -213,28 +226,28 @@ impl Schedule {
     pub fn next_due(&self) -> Option<(Duty, Instant)> {
         self.entries
             .iter()
-            .min_by_key(|e| e.due)
-            .map(|e| (e.duty, e.due))
+            .map(|e| (e.duty, self.due_for(e)))
+            .min_by_key(|(_, at)| *at)
     }
 
     /// The duties due at `now`, in [`Duty::ALL`] order.
     pub fn due_at(&self, now: Instant) -> Vec<Duty> {
         self.entries
             .iter()
-            .filter(|e| e.due <= now)
+            .filter(|e| self.due_for(e) <= now)
             .map(|e| e.duty)
             .collect()
     }
 
     /// The duty ran; its next due time counts from `ran_at`, the instant its
-    /// anchor names. No other duty moves.
+    /// anchor names. Verification follows GitHub's slot where both run.
     pub fn advance(&mut self, duty: Duty, ran_at: Instant) {
         let entry = self.entry_mut(duty);
         entry.due = ran_at + entry.cadence.every;
     }
 
     /// The duty asks for its next run at `at` (`Produced::next_due`): its
-    /// due time moves earlier to `at`, never later, and no other duty moves.
+    /// due time moves earlier to `at`, never later.
     pub fn wake(&mut self, duty: Duty, at: Instant) {
         let entry = self.entry_mut(duty);
         if at < entry.due {
