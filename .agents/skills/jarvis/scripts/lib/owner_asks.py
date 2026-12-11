@@ -76,11 +76,12 @@ PAGE_ROW_FIELDS = {
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
-    "answer": "The owner's last accepted Reply or Done: text, shortened past ANSWER_CHARS, and at, when the main accepted it",
+    "answer": ("The owner's last accepted Reply or Done: text and at, when the main accepted it. Text is shortened "
+               "past ANSWER_CHARS, and further, or the field left out, where the row cannot fit a page whole"),
 }
-# The row keeps a bounded copy of the owner's words, so one long answer cannot
-# push its row past PAGE_BYTES and leave the whole list unavailable. JSON
-# spends at most six bytes on a character, so the copy stays under half a page.
+# The row's copy of the owner's words is a preview, so one answer cannot fill
+# a page by itself. The page bound is kept in OwnerAsks.page, which shortens
+# or drops the copy of a row that cannot fit a page whole.
 ANSWER_CHARS = 1000
 # Both first pages reuse one collection, including when it is partial.
 COLLECTION_SECONDS = 60
@@ -2061,12 +2062,33 @@ class OwnerAsks:
                     "activeCount": snapshot["activeCount"], "snoozedCount": snapshot["snoozedCount"], "rows": selected[offset:end],
                     "nextCursor": next_cursor, "complete": next_cursor is None}
 
+        def fits(page):
+            return len(encoded(page).encode()) + 1 <= PAGE_BYTES
+
         end = min(offset + PAGE_ROWS, len(selected))
         page = result(end)
-        while len(encoded(page).encode()) + 1 > PAGE_BYTES and end > offset:
+        while not fits(page) and end > offset:
             end -= 1
             page = result(end)
-        if end == offset and offset < len(selected) or len(encoded(page).encode()) + 1 > PAGE_BYTES:
+        if end == offset < len(selected) and "answer" in selected[offset]:
+            # A row that cannot fit a page whole gives up its copy of the
+            # owner's answer, never its request text: the longest shortened
+            # copy that fits, else none.
+            row, kept = selected[offset], None
+            text = row["answer"]["text"]
+            low, high = 1, len(text) - 1
+            while low <= high:
+                limit = (low + high) // 2
+                selected[offset] = dict(row, answer=dict(row["answer"], text=fit(text, limit)))
+                if fits(result(offset + 1)):
+                    kept, low = selected[offset], limit + 1
+                else:
+                    high = limit - 1
+            selected[offset] = kept or {key: value for key, value in row.items() if key != "answer"}
+            if fits(result(offset + 1)):
+                end = offset + 1
+                page = result(end)
+        if end == offset and offset < len(selected) or not fits(page):
             raise Unavailable("An individual owner ask exceeds the page byte limit.")
         if failures:
             for limit in range(min(UNREAD_WARNINGS, len(failures)), -1, -1):
@@ -2234,8 +2256,9 @@ class OwnerAsks:
                                             "This ask is closed in its mailbox, so this request added nothing to it.")
         else:
             # A Reply or Done leaves the ask open in its mailbox. The answer
-            # replaces any snooze, and the row stays checking with the owner's
-            # words until a complete read omits it: the asker closed it.
+            # replaces any snooze, and the delta keeps checking and the owner's
+            # words until a complete read omits the row: the asker closed it.
+            # A Later meanwhile snoozes the row and keeps both.
             state["sequence"] += 1
             answer = {"text": fit(request.get("text", ""), ANSWER_CHARS), "at": iso(self.clock())}
             state["deltas"][key] = {"checking": True, "answer": answer}

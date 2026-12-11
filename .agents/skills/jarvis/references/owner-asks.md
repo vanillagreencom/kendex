@@ -60,12 +60,12 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
 
-An accepted Reply or Done replaces any snooze. The row then reads `checking` until the asker resolves the ask.
+An accepted Reply or Done replaces any snooze. The row then reads `checking` until the asker resolves the ask. A Later on an answered row snoozes it and keeps its answer, and the row reads `checking` again when the snooze ends.
 
 - `answer` holds the owner's text and `at`, the time the main accepted it. Done's text can be empty.
-- The row shortens text past `ANSWER_CHARS` in `scripts/lib/owner_asks.py`.
+- The row shortens text past `ANSWER_CHARS` in `scripts/lib/owner_asks.py`. Where the row still cannot fit a page whole, the page shortens the text further, or leaves `answer` out, and never trims the request text.
 - A later Reply or Done replaces the answer.
-- The main keeps the state and answer in its home record, so both survive a reread and a restart.
+- The main keeps the state and answer in its `owner-asks.json` record in its home runtime directory ([home layout](home-layout.md)), so both survive a reread and a restart.
 
 The main records the request before it sends. An unconfirmed send keeps that request available for retry. An identical retry uses the same delivery ID even when the revision changes. A pending delivery recorded by a prior version keeps its saved conversation.
 

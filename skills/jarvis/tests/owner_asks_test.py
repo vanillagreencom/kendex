@@ -472,8 +472,9 @@ class OwnerAsksContract(unittest.TestCase):
                    {"source": "mailbox", "destination": "local", "root": str(self.home), "ask": "ask-000"}),
                   ("mailbox", mailbox_projection,
                    {"source": "mailbox", "destination": "local", "root": "/canonical/repo", "ask": "mail-ask"})]
-        long = "x" * owner_asks.PAGE_BYTES
-        shortened = "x" * (owner_asks.ANSWER_CHARS - 1) + "…"
+        # The widest character JSON emits: six bytes as a \u escape.
+        long = "\x01" * owner_asks.PAGE_BYTES
+        shortened = "\x01" * (owner_asks.ANSWER_CHARS - 1) + "…"
         actions = [("reply", "Use the second option.\nThen merge.", "Use the second option.\nThen merge.",
                     "Use the second option.\nThen merge."),
                    ("reply", long, long, shortened),
@@ -513,6 +514,35 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual((receipt["kind"], receipt["state"]), ("refused", shown))
                 self.assertTrue(owner_asks.printable(receipt["cause"]))
                 self.assertEqual(len(self.source.deliveries), int(outcome is False))
+        # A row that cannot fit a page whole shortens its answer, never its
+        # request text, or leaves the answer out.
+        reply = "\x01" * owner_asks.ANSWER_CHARS
+        for room, kept in ((3000, True), (40, False)):
+            with self.subTest(room=room):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data, self.source.deliveries = mailbox_projection(str(self.home)), []
+                bare = len(owner_asks.encoded(self.page()).encode()) + 1
+                ask = self.source.data["mailboxes"][0]["asks"][0]
+                ask["text"] += "x" * (owner_asks.PAGE_BYTES - bare - room)
+                self.now += owner_asks.COLLECTION_SECONDS
+                row, = self.page()["rows"]
+                self.assertEqual(self.act("reply", row, "near-limit", text=reply)["state"], "checking")
+                for view in ("active", None):
+                    page = self.page() if view else None
+                    if page is None:
+                        with self.owner.session.locked():
+                            page = self.owner.render(self.owner.read())
+                    answered, = page["rows"]
+                    self.assertLessEqual(len(owner_asks.encoded(page).encode()) + 1,
+                                         owner_asks.PAGE_BYTES if view else owner_asks.RENDER_BYTES)
+                    self.assertEqual(answered["state"], "checking")
+                    if view:
+                        self.assertEqual(answered["what"], ask["text"])
+                        text = answered.get("answer", {}).get("text")
+                        if kept:
+                            self.assertTrue(text.endswith("…") and reply.startswith(text[:-1]) and len(text) < len(reply), text[:20])
+                        else:
+                            self.assertNotIn("answer", answered)
 
     def test_uncertain_delivery_settles_only_by_its_own_identity(self):
         for action in ("reply", "done"):
@@ -977,6 +1007,18 @@ class PublicOwnerAsks(MailWorld):
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
+                    # An answer leaves the near-limit row on the list: the
+                    # page has no room for its copy of the owner's words.
+                    row, = page["rows"]
+                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length), text="Yes, ship the second option.")
+                    self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"), result.stderr + result.stdout)
+                    result, page = self.run_cli()
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual([(row["what"], row["state"], "answer" in row) for row in page["rows"]],
+                                     [(question, "checking", False)])
+                    self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
+                    result, document = self.run_cli("render")
+                    self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
                 finally:
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
 
