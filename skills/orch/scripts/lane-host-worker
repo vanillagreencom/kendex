@@ -879,9 +879,10 @@ class WorkerNetwork:
 def silent_gate_refusal(child_fd, deadline_ns):
     """The refusal for a gate whose proof pipe ended with no frame.
 
-    A gate older than the host runtime fails in its argument parser on a
-    contract field it does not know: a usage exit before any frame.
-    Bubblewrap exits with its program's status (v0.9.0 bubblewrap.c
+    An agent-runtime older than the contract this provider sends fails in
+    its argument parser: a usage exit before any frame. That runtime is
+    either the host's, which the worker child execs as `process lead`, or an
+    image gate whose argument parser reads the contract. Bubblewrap exits with its program's status (v0.9.0 bubblewrap.c
     monitor_child), so the worker child carries the gate's.
     """
     remaining = max(0, deadline_ns - time.monotonic_ns()) / 1_000_000_000

@@ -1435,8 +1435,8 @@ enum ProcessOp {
     /// Enter an enrolled workload after its in-image proof and release.
     #[command(hide = true)]
     WorkerGate {
-        /// Read by the gate itself, so a contract it cannot read is
-        /// refused on the proof pipe, not as a usage error.
+        // Read by the gate itself, so a contract it cannot read is
+        // refused on the proof pipe, not as a usage error.
         contract: String,
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
