@@ -217,11 +217,12 @@ fn awaiting_reset(doc: &serde_json::Map<String, Value>, item: &str) -> Option<Va
 /// held nothing: the account its credential bills, judged by the one account
 /// judge, this binary's `lane pick`, asked as one child under the ceiling.
 /// The judge answers a read the provider refused with a 429 from its kept
-/// figure, room while that figure is young enough to vouch for it, and the
-/// turn end counts the refused read at the mark where the judge found the
-/// figure too old or walled. A hosted lane's account is the controller's to
-/// measure. An account at its mark is refused with the handoff; every other
-/// answer but room is told and passed, never read as room.
+/// window figures, room while they are young enough to vouch for it, and
+/// the turn end counts the refused read at the mark where the judge found
+/// the figure too old, a credit balance, or walled. A hosted lane's
+/// account is the controller's to measure. An account at its mark is
+/// refused with the handoff; every other answer but room is told and
+/// passed, never read as room.
 pub(super) fn account_mark(
     turn: &mut Turn,
     judge: &marks::Judge<'_>,
@@ -494,8 +495,9 @@ enum Told {
     },
     /// A usage read the provider refused with a 429, which the listing
     /// answers from its last kept figure for up to five hours, where the
-    /// judge found that figure walled or too old for the account's lanes
-    /// not to have drained it past the mark. The last figure's headroom, its
+    /// judge found that figure walled, too old for the account's spend not
+    /// to have drained it past the mark, or a credit balance or grant, which
+    /// no drain bounds. The last figure's headroom, its
     /// binding bucket and its age in seconds, where the record states one.
     Refused {
         last: String,

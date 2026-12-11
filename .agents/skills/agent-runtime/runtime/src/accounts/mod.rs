@@ -1727,6 +1727,15 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// Each seated controller also shares the measured rate. A running
 /// session's mark still uses the account's current reading.
 ///
+/// `drain` is the account's whole spend an hour on the window now, which a
+/// lane's running mark on a refused read charges against the kept figure:
+/// the measured rate once for the spenders live at the sample, plus `burn`,
+/// at least the setting, for each charged lane whose session began after
+/// it. A lane or recorded worker with no start counts at the sample, so
+/// its spend is in the rate. A model window's post-sample lane is charged
+/// that model's whole rate, whatever model it runs. With no rate measured
+/// on the window, every live lane and seat is charged `burn`.
+///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
 /// windows, of each window's room weighted by its own reset bonus
@@ -1739,10 +1748,7 @@ pub struct Projection {
     pub headroom: f64,
     pub window: Binding,
     pub burn: f64,
-    /// `burn` is the whole account's measured rate on its window, a model
-    /// window's, which no lane on another model spends; every other burn is
-    /// one spender's.
-    pub account_rate: bool,
+    drain: f64,
 }
 
 impl Projection {
@@ -1759,18 +1765,7 @@ impl Projection {
                 label: None,
             },
             burn: 0.0,
-            account_rate: false,
-        }
-    }
-
-    /// The account's spend on this window in an hour with `drainers`
-    /// spending on it: one spender's burn for each, or the account's own
-    /// measured rate once.
-    fn drain(&self, drainers: f64) -> f64 {
-        if self.account_rate {
-            self.burn
-        } else {
-            self.burn * drainers
+            drain: 0.0,
         }
     }
 }
@@ -1787,13 +1782,15 @@ fn same_window(row: &AccountRow, binding: &Binding) -> bool {
         && row.rated_label().map(norm) == binding.label.as_deref().map(norm)
 }
 
-/// Sessions charged by the projection and the occupancy at the sample.
+/// Sessions charged by the projection, the occupancy at the sample and
+/// the charged lanes whose session began after it.
 #[derive(Clone, Copy)]
 struct Spenders {
     spending: u64,
     lanes: u32,
     sampled: u32,
     seats: u32,
+    after: u32,
 }
 
 /// [`Projection`] of `row` on `binding`.
@@ -1808,30 +1805,34 @@ fn projection(
         lanes,
         sampled,
         seats,
+        after,
     } = *spenders;
     let seat = seats > 0;
-    let model = binding.bucket == "model";
-    let share = if model {
+    let share = if binding.bucket == "model" {
         1.0
     } else {
         (u64::from(sampled) + u64::from(seats)).max(1) as f64
     };
     let window = window_hours(&binding.bucket);
     let default = burn_default * 5.0 / window;
-    let measured = row
+    let rate = row
         .usage_rate_pct_per_min
         .filter(|_| same_window(row, binding))
-        .map(|rate| rate * 60.0 / share);
-    let (burn, account_rate) = match measured {
-        Some(share) if (lanes > 0 || seat) && sampled > 0 => (share, model),
-        Some(share) if (lanes > 0 || seat) && share >= default => (share, model),
-        Some(_) | None => (default, false),
+        .map(|rate| rate * 60.0);
+    let burn = match rate.map(|rate| rate / share) {
+        Some(share) if (lanes > 0 || seat) && sampled > 0 => share,
+        Some(share) if lanes > 0 || seat => share.max(default),
+        Some(_) | None => default,
+    };
+    let drain = match rate {
+        Some(rate) => rate + burn.max(default) * f64::from(after),
+        None => burn * (u64::from(lanes) + u64::from(seats)).max(1) as f64,
     };
     Projection {
         headroom: 100.0 - binding.pct - spending as f64 * burn,
         window: binding.clone(),
         burn,
-        account_rate,
+        drain,
     }
 }
 
@@ -2017,7 +2018,8 @@ pub struct Judged {
     /// named account's judgement counts none.
     pub qualifying: Option<u32>,
     /// A launch, or a lane's running mark on a refused read, found the
-    /// reading too old to vouch for the room it shows ([`judge`]): nothing
+    /// reading too old to vouch for the room it shows, or the mark found
+    /// that room in a kept credit balance or grant ([`judge`]): nothing
     /// measured the account, whatever figure it kept.
     pub usage_stale: bool,
 }
@@ -2498,15 +2500,19 @@ fn judge(
     // lanes beyond the local count. Those belong to other repositories and
     // carry no start, so they count at the sample (`projection` states the
     // limit this sets after another repository's burst). A reading with no
-    // sample age uses one lane where any is charged.
-    let sampled = match row.usage_age_s {
-        None => u32::from(claims > 0),
+    // sample age uses one lane where any is charged. The local lanes that
+    // began after the sample are the ones a refused mark charges beyond
+    // the measured rate.
+    let (sampled, after) = match row.usage_age_s {
+        None => (u32::from(claims > 0), 0),
         Some(age) => {
             let sample_at = now as f64 - age;
-            let local = facts.started.get(&row.canon).map_or(0, |starts| {
-                starts.iter().filter(|s| **s as f64 <= sample_at).count()
-            }) as u32;
-            local + provider_claims.saturating_sub(local_claims)
+            let starts = facts.started.get(&row.canon).map_or(&[][..], Vec::as_slice);
+            let local = starts.iter().filter(|s| **s as f64 <= sample_at).count() as u32;
+            (
+                local + provider_claims.saturating_sub(local_claims),
+                starts.len() as u32 - local,
+            )
         }
     };
     let bind_session = own_question(req)
@@ -2537,6 +2543,7 @@ fn judge(
         lanes: claims,
         sampled,
         seats,
+        after,
     };
     let burn = f64::from(settings.burn_pct_per_hour);
     let project = |b: &Binding| projection(row, b, &spenders, burn);
@@ -2582,21 +2589,15 @@ fn judge(
     // figures alone.
     //
     // A lane's running mark on a read the provider refused with a 429 is
-    // answered from the kept figure, which the account's live lanes, and
-    // the seats this request counts, drain behind it: that figure vouches
-    // for room only while their burn over its age leaves room above the
-    // mark on each window, a monthly pool's balance included. A measured
-    // model window's rate is already the account's, so it is charged once.
-    // A kept credit balance does not lift a window the age leaves stale. A
+    // answered from the kept window figures, which the account drains
+    // behind them ([`Projection`]'s `drain`): they vouch for room only
+    // while that drain over their age leaves room above the mark on each
+    // window, a monthly pool's balance included. No kept credit balance or
+    // grant vouches there, since nothing measures how fast it drains. A
     // reading the provider served is judged on its figures, and a
     // controller's read of its own account keeps its figures for the marks
     // and the succession it feeds.
     let refused_mark = running_mark && !req.for_overseer && row.status == "rate_limited";
-    let drainers = if launch {
-        1.0
-    } else {
-        (u64::from(claims) + u64::from(seats)).max(1) as f64
-    };
     let stale = if (launch || refused_mark) && binding.is_some() {
         plan_windows(row, req.model.as_deref(), req.binding_floor)
             .iter()
@@ -2609,8 +2610,13 @@ fn judge(
                     Some(monthly) if monthly.paced.is_some() || window.pct >= max => monthly.left,
                     Some(_) | None => max - window.pct,
                 };
-                (age / 3600.0 * project(window).drain(drainers) >= room)
-                    .then(|| (age, window.bucket.clone()))
+                let projected = project(window);
+                let spend = if launch {
+                    projected.burn
+                } else {
+                    projected.drain
+                };
+                (age / 3600.0 * spend >= room).then(|| (age, window.bucket.clone()))
             })
     } else {
         None
@@ -2671,10 +2677,24 @@ fn judge(
         Some(_) | None => verdict,
     };
     let refused_relaunch = facts.relaunch && row.status == "rate_limited";
-    let stale = stale.filter(|_| {
-        matches!(verdict, "room" | PACED)
-            && (reads == Reads::Wall(verdict) || (refused_mark && reads == Reads::Credits))
-    });
+    // Only a window wall's room is judged by its age. On a refused lane
+    // mark a credit balance or a grant answers room from a kept figure no
+    // drain bounds, so it vouches for none; a row that states no reading
+    // age is judged on its figures, as above.
+    let vouches = matches!(verdict, "room" | PACED);
+    let stale = match reads {
+        Reads::Wall(read) if vouches && read == verdict => stale,
+        Reads::Credits | Reads::Grant(_) if vouches && refused_mark => row.usage_age_s.map(|age| {
+            let bucket = binding.as_ref().map(|b| b.bucket.clone());
+            (
+                age,
+                bucket
+                    .or_else(|| row.binding_bucket.clone())
+                    .unwrap_or_default(),
+            )
+        }),
+        Reads::PlanEnded | Reads::Grant(_) | Reads::Credits | Reads::Wall(_) => None,
+    };
     let verdict = match verdict {
         "room" | PACED if refused_relaunch || stale.is_some() => "unmeasured",
         verdict => verdict,
