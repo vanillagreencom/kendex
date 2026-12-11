@@ -17,6 +17,14 @@ The runtime reads each key from the first of these that sets it:
 - Commit shared defaults in `kendex.settings.toml`.
 - Put a secret or a personal override in the private env file.
 
+A publication judges the candidate's validation keys (`DEV_VALIDATE_*`) from these layers instead, the later outranking:
+
+1. The settings files the candidate's commit tracks. An untracked settings file in its worktree is not read.
+2. The publisher's own private env file. `--no-private-env` skips it and the files.
+3. The caller's own environment.
+
+Delivery, order and every program the publication runs stay the publisher's.
+
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 
 - The runtime (`orch-runtime`, `agent-runtime`) reads a single-quoted string, a double-quoted string or a bare word.
@@ -53,7 +61,7 @@ The keys' rules, in the table's order:
 - `ORCH_POST_MERGE_CMD`: `ORCH_POST_MERGE_BEFORE` and `ORCH_POST_MERGE_AFTER` name the range.
 - `ORCH_POST_MERGE_CMD`: a failed command keeps the range for the next run.
 - `RECONCILE_STALE_HOURS`: `--stale-hours` wins.
-- `RECONCILE_GH_CLI`, `WORKTREE_CLI`, `ORCH_AGENT_RUNTIME`, `LANE_MAIL_CLI`, `CHANGE_SCOPE_PATHS_CLI`, `OVERSEE_WATCH_TRACKER`, `OVERSEE_WATCH_PR_WATCH`: a relative path holding a `/` is read under the checkout the runtime runs in, and a bare name is looked up on `PATH`.
+- `RECONCILE_GH_CLI`, `WORKTREE_CLI`, `ORCH_AGENT_RUNTIME`, `LANE_MAIL_CLI`, `CHANGE_SCOPE_PATHS_CLI`, `OVERSEE_WATCH_TRACKER`, `OVERSEE_WATCH_PR_WATCH`: a relative path holding a `/` is read under the checkout the runtime runs in. Any other value is used as given.
 - `LINEAR_TEAM`: unset, the tracker duties stay off.
 
 ## Review and CI

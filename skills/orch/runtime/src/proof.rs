@@ -1,7 +1,9 @@
 //! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
-//! under the declaration the candidate's commit holds, with the publisher's
-//! own programs (`validate::candidate_settings`). The read records
+//! under the judged declaration: the settings files the candidate's commit
+//! tracks, under the publisher's private env file and the caller's
+//! environment, with the publisher's own programs
+//! (`validate::candidate_settings`). The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
 //! with `git rev-parse`, and judges a docs pass under a read with a base by
 //! the validation start's docs reader. An unreadable tree or docs verdict
@@ -317,6 +319,7 @@ mod tests {
                 .env("HOME", &root)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("DEV_VALIDATE_RANGE_CMD", "echo range")
                 .env(CHILD_ROOT, &root)
                 .output()
                 .unwrap();
@@ -359,7 +362,9 @@ mod tests {
                 project: root.clone(),
                 common: root.clone(),
             },
-            &[("DEV_VALIDATE_RANGE_CMD".into(), "echo range".into())],
+            // The caller's environment, which the judged declaration reads
+            // too, declares the range command.
+            &std::env::vars_os().collect::<Vec<_>>(),
             &crate::settings::Flags {
                 state_dir: Some(root.join("state")),
                 private_env: false,

@@ -5496,12 +5496,12 @@ fn a_proof_read_runs_the_publishers_docs_classifier_never_the_candidates() {
     };
     let relative = "./tools/harness-only";
     let candidate = classifier("candidate", &w.worktree.join(relative), "false");
+    git(&w.worktree, &["add", relative]);
     let settings = fs::read_to_string(w.worktree.join("kendex.settings.toml")).unwrap();
-    fs::write(
-        w.worktree.join("kendex.settings.toml"),
-        format!("{settings}CHANGE_SCOPE_PATHS_CLI = \"{candidate}\"\n"),
-    )
-    .unwrap();
+    w.commit_files(&[(
+        "kendex.settings.toml",
+        &format!("{settings}CHANGE_SCOPE_PATHS_CLI = \"{candidate}\"\n"),
+    )]);
     classifier(
         "publisher",
         &w.root.join("publisher").join(relative),

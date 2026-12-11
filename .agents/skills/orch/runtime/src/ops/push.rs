@@ -2983,29 +2983,24 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 /// arguments become that head's candidate publication, which never
 /// rebases. A head behind the base's tip refuses before any read, so the
 /// worker validates the comparison the candidate push will send. Returns
-/// `None` where neither the publisher's declaration nor the one the
-/// candidate's head commits gates publication, or where the publisher
-/// delivers onto the base.
+/// `None` where the request's `judgement` leaves the gate open or delivers
+/// onto the base.
 ///
 /// The proof is read from the item's controller-owned record, never from a
 /// run directory the worker can write, by this publisher's executable, in
 /// a checkout apart from the candidate's: run in the candidate worktree,
-/// its settings and programs would be the worker's.
+/// its private env file and programs would be the worker's.
 fn worker_candidate(
     path: &Path,
     settings: &Settings,
+    judgement: &crate::validate::Judgement,
     item: &str,
     worktree: &Path,
     record: Option<&Document>,
     args: &[String],
 ) -> Result<Option<Vec<String>>> {
-    let candidate = head(worktree)?;
-    let judged = crate::validate::candidate_settings(settings, worktree, &candidate)?;
-    let gates =
-        |settings: &Settings| proof::Declaration::of(&settings.validate).gates_publication();
-    if !(gates(settings) || gates(&judged))
-        || settings.validate.delivery()? == crate::settings::Delivery::PushBase
-    {
+    use crate::validate::Gate;
+    if judgement.gate == Gate::Open || judgement.delivery == crate::settings::Delivery::PushBase {
         return Ok(None);
     }
     let unproved = |fields: &[(&str, &str)]| {
@@ -3017,6 +3012,13 @@ fn worker_candidate(
     if crate::validate::publisher_is(settings, worktree)? {
         return Err(unproved(&[("cause", "publisher-is-candidate")]));
     }
+    if judgement.gate == Gate::Conflict {
+        return Err(unproved(&[
+            ("cause", "declaration-conflict"),
+            ("head", &judgement.commit),
+        ]));
+    }
+    let candidate = judgement.commit.clone();
     let Some(doc) = record else {
         return Err(unproved(&[("cause", "unrecorded")]));
     };
@@ -3066,7 +3068,7 @@ fn worker_candidate(
         })
         .and_then(|stage| stage.exception);
     let read = crate::proof::run_at(
-        &judged,
+        &judgement.declaration,
         item,
         &proof::ReadProof {
             need,
@@ -3297,19 +3299,16 @@ fn run_resolved(
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
-    let bound_worktree = if preserve {
-        let at_worktree = crate::validate::entry::resolve_at(&worktree, flags)?;
-        if at_worktree.roots.common != settings.roots.common || worktree == at_worktree.roots.common
-        {
+    let worktree_roots = agent_runtime::settings::roots(&worktree)?;
+    if preserve {
+        let common = &worktree_roots.common;
+        if *common != settings.roots.common || worktree == *common {
             return Err(refuse(
                 "preserve-worktree-unowned",
                 &[("worktree", &worktree.display().to_string())],
             ));
         }
-        Some(at_worktree)
-    } else {
-        None
-    };
+    }
     let mut reply = Pushed {
         mode: r.word(),
         exit: 0,
@@ -3601,6 +3600,14 @@ fn run_resolved(
     {
         return Err(refuse("delivery-phase", &[("mode", "publish")]));
     }
+    let judgement = crate::validate::publication_judgement(
+        settings,
+        &worktree,
+        &match r {
+            RecordPush::Publish { head: prepared, .. } => prepared.clone(),
+            _ => head(&worktree)?,
+        },
+    )?;
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
     let conflict = match r {
@@ -3611,16 +3618,22 @@ fn run_resolved(
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
             if flag != "--publish-candidate"
-                || *candidate != head(&worktree)?
+                || *candidate != judgement.commit
                 || !full_base_oid(base)
                 || preserve
             {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
-            let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
-            let ConflictValidation::Passed(run) =
-                conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
+            let ConflictValidation::Passed(run) = conflict_candidate(
+                &worktree,
+                &runs,
+                &marker,
+                candidate,
+                base,
+                &judgement.declaration,
+                env,
+            )?
             else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
@@ -3650,9 +3663,15 @@ fn run_resolved(
             args,
             preserve: false,
             ..
-        } if conflict.is_none() => {
-            worker_candidate(path, settings, &item, &worktree, record.as_ref(), args)?
-        }
+        } if conflict.is_none() => worker_candidate(
+            path,
+            settings,
+            &judgement,
+            &item,
+            &worktree,
+            record.as_ref(),
+            args,
+        )?,
         _ => None,
     };
     // The hops a restack left are reconciled before the push, where nothing
@@ -3700,11 +3719,7 @@ fn run_resolved(
     } else {
         None
     };
-    let at_worktree = match bound_worktree {
-        Some(settings) => settings,
-        None => crate::validate::entry::resolve_at(&worktree, flags)?,
-    };
-    let base_delivery = at_worktree.validate.delivery()? == crate::settings::Delivery::PushBase;
+    let base_delivery = judgement.delivery == crate::settings::Delivery::PushBase;
     match r {
         RecordPush::Branch { .. } if base_delivery && !preserve => {
             return Err(refuse("delivery-phase", &[("phase", "missing")]));
@@ -3792,20 +3807,20 @@ fn run_resolved(
             // The micro cycle's proof is the armed commit chain, so a range
             // whose repository's committed policy runs no git hooks is
             // validated as every other tier's is.
-            let chain_proves = tier == "micro"
-                && Stages::read(&at_worktree.roots.common, flags.private_env)?
-                    .runs(Stage::GitHooks);
+            let common = &worktree_roots.common;
+            let chain_proves =
+                tier == "micro" && Stages::read(common, flags.private_env)?.runs(Stage::GitHooks);
             if !chain_proves
                 && !standing_validation(
                     path,
                     record.as_ref(),
                     &worktree,
-                    &crate::validate::candidate_settings(settings, &worktree, prepared)?,
+                    &judgement.declaration,
                     base,
                     prepared,
                 )?
             {
-                if confined && slot_queue_read_only(&at_worktree.roots.common)? {
+                if confined && slot_queue_read_only(common)? {
                     return Err(refuse(
                         "delivery-validate",
                         &[("cause", "confined"), ("route", "overseer-run-validation")],
@@ -3936,7 +3951,7 @@ fn run_resolved(
         }
         if let Some(send) = send {
             reply.hold_evidence_unread =
-                record_hold_evidence(&mut attempt, &at_worktree.roots.project, &worktree, send);
+                record_hold_evidence(&mut attempt, &worktree_roots.project, &worktree, send);
         }
         mark_attempt(
             store_path,

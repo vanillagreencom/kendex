@@ -584,31 +584,6 @@ impl ValidateSettings {
         }
     }
 
-    /// The declaration a commit's settings files make, under the caller's
-    /// `environment` as [`load`] layers it, with no private env file: none
-    /// is part of a commit. Under `--no-private-env` the files give `load`
-    /// only [`LOAD_KEYS`], none of them a validation key, so `files` then
-    /// gives nothing.
-    pub(crate) fn committed(
-        files: &BTreeMap<String, String>,
-        environment: &[(OsString, OsString)],
-        private_env: bool,
-    ) -> Self {
-        let mut values: BTreeMap<&str, &str> = BTreeMap::new();
-        if private_env {
-            values.extend(files.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        }
-        values.extend(
-            environment
-                .iter()
-                .filter_map(|(k, v)| Some((k.to_str()?, v.to_str()?))),
-        );
-        Self::read(
-            |key| values.get(key).copied().filter(|v| !v.is_empty()),
-            Vec::new(),
-        )
-    }
-
     /// `ORCH_DELIVERY` as every verb that reads it judges it: `pr` where
     /// unset; a value only a shell reads refuses `setting-unread` and any
     /// other word `setting-invalid`, in the verb that reads it, never the
@@ -786,6 +761,52 @@ impl Settings {
             pi_root: self.pi_root.as_deref(),
             setups: LAUNCH_SETUPS,
         }
+    }
+
+    /// The validation declaration a candidate commit's settings `files`
+    /// make under this publisher's private env file and the caller's
+    /// `environment`, the later outranking, as [`shared::layered`] orders
+    /// its rungs. The files are the commit's, never the candidate
+    /// checkout's on disk, and the private env file is the one this load
+    /// read, never the candidate's: both of those are the worker's to
+    /// write. Under `--no-private-env` the ladder takes only [`LOAD_KEYS`]
+    /// from files, none of them a validation key, so only the environment
+    /// declares.
+    pub(crate) fn judged_declaration(
+        &self,
+        files: BTreeMap<String, String>,
+        environment: &[(OsString, OsString)],
+    ) -> Result<ValidateSettings> {
+        let caller: BTreeMap<String, String> = environment
+            .iter()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+            .collect();
+        let mut values = BTreeMap::new();
+        if self.private_env {
+            let disk = |path: &Path| shared::read_text(path);
+            let named = |key: &str| caller.get(key).map(String::as_str);
+            let rung = shared::file_rung(
+                &self.roots.project,
+                &disk,
+                Some((named(shared::ENV_FILE_KEY), named(shared::HOME_KEY))),
+                true,
+                &KEYS,
+            )?;
+            values.extend(files);
+            if let Some((_, private)) = rung.private {
+                values.extend(private.values);
+            }
+        }
+        values.extend(caller);
+        Ok(ValidateSettings::read(
+            |key| {
+                values
+                    .get(key)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+            },
+            Vec::new(),
+        ))
     }
 
     /// Select this checkout's name for the confinement grant, even when
@@ -974,8 +995,8 @@ pub fn load(
     };
     // A set program path reads as its default does: a relative one with a
     // separator is under this checkout, never under the directory a call
-    // runs in, which can be a candidate worktree. A bare name keeps its
-    // PATH lookup.
+    // runs in, which can be a candidate worktree. Any other value is kept
+    // as given.
     let anchored = |path: &str| {
         if path.contains('/') {
             roots.project.join(path)
