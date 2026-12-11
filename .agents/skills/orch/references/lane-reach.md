@@ -166,7 +166,7 @@ The close reads those grounds this way:
 
 Before it acts, the close reads the merged pull request's evidence for the Linear item's branch-provable Done-when boxes wherever it holds proof of that merge: a named pull request delivery, this phase's own merge, or the delivery an earlier attempt of the same close checked. The ground the close ends the lane on does not change this. With all branch boxes proved, the completion sets the item Done, or Verifying where a post-merge box stays open.
 
-- This phase's own merge is the merge the lane record holds for the phase, the merge a direct request carries in its `cycle`, or the pull request the lane's park or `pending_pr` names once GitHub reads it merged in the phase.
+- The close accepts a merge cycle already bound to the lane's current phase. A direct close request can carry a `cycle`, and the tracker watch can carry a `delivery_proof`. For either, the close checks the exact repository and pull request through GitHub before using it for boxes. The merge must pass the same ownership and phase checks as a named parked delivery. A pull request inferred from a park or `pending_pr` also needs GitHub's merge read for the phase.
 - A lane that waits on a dependency's pull request alone proves no merge of its own.
 - A keep and a `no_landing` stop read no evidence.
 - An item the tracker reads canceled or Duplicate gets no completion, whatever ground the close took.
@@ -174,11 +174,11 @@ Before it acts, the close reads the merged pull request's evidence for the Linea
 - A direct `close-owned-resources` request, and the watch's terminal close, read the evidence the same way before their own transition.
 - A direct request with no stated ground refuses `lane-live` or `harness-unreadable` first, before any tracker write, while the lane's harness runs or cannot be read.
 - A direct request reports the box notes in `result.notes`.
-- The watch refuses its terminal close with `lane-close-refused` and cause `boxes-unsettled` when a completed item's evidence is partial or unreadable. The overseer then closes the lane with `close-lane` and a boxes disposal.
+- See [`lane-close-refused`](oversee-events.md#lane-close-refused) for watch refusals. If the close refuses with `boxes-unsettled` because numbered proof is missing, supply the proof or use `close-lane` with a boxes disposal.
 - A request the transition refuses after its landing reports no box notes. The Evidence lines on the item record what it ticked.
 - A direct request's `disposed` field gives up the boxes as `landing` does for `close-lane`, and it posts the gap comment at once.
 
-- A named pull request delivery uses numbered proof only when the complete Linear description history shows no edit at or after the PR opened and the description read for completion matches the verified snapshot. An edited or unread history, an unread opening time, or a mismatched snapshot leaves the published proof numbers for manual matching. A confirmed close names them in its result and gap report.
+- Every pull request delivery uses numbered proof only when the complete Linear description history shows no edit at or after the PR opened and completion still reads the verified snapshot. An edited or unread history, an unread opening time, or a mismatched snapshot leaves the published proof numbers for manual matching. A confirmed close names them in its result and gap report. A close that requires a boxes disposal reports the cause in its refusal.
 - A held checklist retry keeps the admitted delivery and its proof mode. A conclusive recheck clears that delivery's resolved gap. An unread recheck keeps the held gap.
 - For an approved mirror, the close reads the effective approved checklist and requires the PR's exact approval binding in place of description history. It records the attributed proof through the same state-only completion call used by the lane.
 - When evidence is incomplete, the close keeps the issue state and reports each box still missing proof. An automatic confirmation also attempts one comment on the issue. A box still missing proof may already be checked.

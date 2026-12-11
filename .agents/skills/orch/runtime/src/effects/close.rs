@@ -537,6 +537,7 @@ pub fn close_lane(
         locking,
         clock,
         gh: Path::new("gh"),
+        merge_repositories: None,
         scripts: &scripts,
         host: &host,
         caps,
@@ -707,6 +708,35 @@ pub fn owned_landing(
     clock: &dyn Clock,
     gh: &Path,
 ) -> Result<Vec<String>> {
+    owned_landing_with_github(
+        path,
+        r,
+        settings,
+        env,
+        locking,
+        clock,
+        LandingGithub {
+            program: gh,
+            repositories: None,
+        },
+    )
+}
+
+pub(crate) struct LandingGithub<'a> {
+    pub(crate) program: &'a Path,
+    /// The watch's inventory for lanes without a repository binding.
+    pub(crate) repositories: Option<&'a [String]>,
+}
+
+pub(crate) fn owned_landing_with_github(
+    path: &Path,
+    r: &CloseOwnedResources,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+    github: LandingGithub<'_>,
+) -> Result<Vec<String>> {
     // A no-landing stop reads no evidence, and a request that states two
     // grounds is the transition's to refuse.
     if r.no_landing.is_some() || r.terminal.is_some() && r.ended.is_some() {
@@ -769,7 +799,8 @@ pub fn owned_landing(
         env,
         locking,
         clock,
-        gh,
+        gh: github.program,
+        merge_repositories: github.repositories,
         scripts: &scripts,
         host: &host,
         caps,
@@ -788,10 +819,26 @@ pub fn owned_landing(
         phase,
         admitted_intent: RefCell::new(None),
         carried_merge: carried.as_ref().map(|proof| proof.key.clone()),
-        delivery_proof: RefCell::new(carried),
+        delivery_proof: RefCell::new(None),
         legacy_recovery: RefCell::new(None),
         admits: false,
     };
+    if let Some(proof) = carried {
+        let proof = match proof.key.identity {
+            state::DeliveryIdentity::Pr { pr } => {
+                let checked = close.proved_delivery(Some(&proof.key.repo), pr, false)?;
+                if proof.phase != checked.phase || proof.at.is_some() && proof.at != checked.at {
+                    return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
+                }
+                if checked.phase.needs_attempt_proof() {
+                    return Err(refused("delivery-phase-unproved", &[("item", &r.item)]));
+                }
+                checked
+            }
+            state::DeliveryIdentity::Commit { .. } => proof,
+        };
+        close.delivery_proof.replace(Some(proof));
+    }
     // A stated `ended` ground ends the lane as an exited one does: the
     // landing reads no source from it.
     let ground = r.terminal.clone().map_or(Ground::Exited, Ground::Terminal);
@@ -804,9 +851,8 @@ pub fn owned_landing(
     Ok(landing.notes)
 }
 
-/// The merge of this phase a direct request carries: the delivery proof the
-/// watch read beside its cycle, else the request's cycle where its merge
-/// falls in this phase. A proof whose cycle names another delivery refuses.
+/// The delivery a direct request claims. Pull requests still need the
+/// close's GitHub read before they can authorize box completion.
 fn carried_merge(
     r: &CloseOwnedResources,
     repo: Option<&str>,
@@ -821,21 +867,27 @@ fn carried_merge(
         .as_ref()
         .and_then(|identity| identity.delivery_proof.clone());
     Ok(match (proof, cycle) {
-        (Some(proof), Some((key, _))) if proof.key != key => {
+        (Some(proof), Some((key, at)))
+            if proof.key != key || proof.at.zip(at).is_some_and(|(p, c)| p != c) =>
+        {
             return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
         }
-        (Some(proof), _) => Some(proof),
-        (None, Some((key, Some(at)))) => {
-            phase
-                .filter(|phase| phase.contains(at))
-                .map(|phase| state::DeliveryProof {
-                    key,
-                    phase,
-                    at: Some(at),
-                    named: Some(false),
-                })
+        (Some(mut proof), cycle) => {
+            proof.at = proof.at.or(cycle.and_then(|(_, at)| at));
+            Some(proof)
         }
-        (None, Some((_, None)) | None) => None,
+        (None, Some((key, at))) => {
+            let phase = phase.unwrap_or(ops::cycle::PhaseWindow::Unread);
+            (matches!(key.identity, state::DeliveryIdentity::Pr { .. })
+                || at.is_some_and(|at| phase.contains(at)))
+            .then_some(state::DeliveryProof {
+                key,
+                phase,
+                at,
+                named: Some(false),
+            })
+        }
+        (None, None) => None,
     })
 }
 
@@ -872,6 +924,7 @@ struct Close<'a> {
     /// The `gh` every GitHub read of the close runs: the watch's own for
     /// its terminal close.
     gh: &'a Path,
+    merge_repositories: Option<&'a [String]>,
     scripts: &'a Path,
     host: &'a str,
     /// The host kind's capability line, read before the close.
@@ -1394,14 +1447,13 @@ impl Close<'_> {
             })
         );
         let current_cycle = ops::cycle::current_cycle(self.lane, self.phase);
-        let recorded_pr = current_cycle.and_then(|cycle| cycle["pr"].as_u64());
         self.infer_delivery(ground, completed)?;
         if held.is_none()
             && self.parked_delivery_wait()
             && !matches!(ground, Ground::Keep(_) | Ground::DoneCleanup(_))
             && let Some(ops::Delivery::Pr { repo, pr }) = self.requested_delivery()
         {
-            let proof = self.parked_named_delivery(repo.as_deref(), pr)?;
+            let proof = self.proved_delivery(repo.as_deref(), pr, true)?;
             self.delivery_proof.replace(Some(proof));
         }
         let delivery = self.landing_delivery();
@@ -1445,7 +1497,7 @@ impl Close<'_> {
                 ground,
                 Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
             ),
-            None => recorded_pr.is_none() && completed,
+            None => completed,
         };
         if self.who.tracker == "linear" && direct_or_no_pr {
             let item = self.item();
@@ -1506,10 +1558,7 @@ impl Close<'_> {
         // or the delivery an earlier attempt of this close checked. A kept
         // sandbox ends no lane; a canceled item is judged by its tracker
         // state where the boxes are read ([`Self::boxes`]).
-        let merge_proved = match &delivery {
-            Some(_) => named || own_for_boxes || held_for_boxes,
-            None => recorded_pr.is_some() && !dependency_only,
-        };
+        let merge_proved = delivery.is_some() && (named || own_for_boxes || held_for_boxes);
         let ends_lane = !matches!(
             ground,
             Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
@@ -1531,7 +1580,7 @@ impl Close<'_> {
             ));
         }
         let box_work = box_work.filter(|_| mode.is_some());
-        if self.admits && (delivery.is_some() || box_work.is_some() && recorded_pr.is_some()) {
+        if self.admits && delivery.is_some() {
             self.admit_before_checklist(ground, &landing, box_work.is_some())?;
         }
         let mut refresh_primary = false;
@@ -1544,6 +1593,19 @@ impl Close<'_> {
         {
             refresh_primary = completion.may_have_written();
             let boxes_disposed = disposal.is_some_and(|d| d.of.boxes());
+            let record_disposed_gap =
+                |landing: &mut Landing, note: &str, comment: Option<String>| {
+                    if boxes_disposed
+                        && held.is_none_or(|held| held.box_gap.is_none())
+                        && let Some(comment) = comment
+                    {
+                        landing.box_gap = Some(note.to_owned());
+                        landing.comment = key.map(|item| state::BoxGapComment {
+                            item: item.to_owned(),
+                            body: comment,
+                        });
+                    }
+                };
             let checked = match completion {
                 boxes::Completion::Settled(note) => {
                     landing.notes.extend(note);
@@ -1565,8 +1627,8 @@ impl Close<'_> {
                     open = boxes_disposed;
                     true
                 }
-                boxes::Completion::NumberingUnread { note, comment } if held.is_none() => {
-                    // A first named close leaves its numbered proofs for manual matching.
+                boxes::Completion::NumberingUnread { note, comment } if named && held.is_none() => {
+                    // Leave the numbered proofs for manual matching.
                     landing.box_gap = Some(note.clone());
                     landing.notes.push(note);
                     landing.comment = key.map(|item| state::BoxGapComment {
@@ -1576,7 +1638,7 @@ impl Close<'_> {
                     open = boxes_disposed;
                     true
                 }
-                boxes::Completion::NumberingUnread { note, .. }
+                boxes::Completion::NumberingUnread { note, comment }
                     if boxes_disposed
                         || held.is_some_and(|prior| {
                             prior.checklist_pending != Some(true)
@@ -1584,6 +1646,7 @@ impl Close<'_> {
                                     || prior.box_gap.is_some())
                         }) =>
                 {
+                    record_disposed_gap(&mut landing, &note, Some(comment));
                     landing.notes.push(note);
                     open = boxes_disposed;
                     false
@@ -1595,15 +1658,7 @@ impl Close<'_> {
                     ));
                 }
                 boxes::Completion::Unsettled { note, comment, .. } if boxes_disposed => {
-                    if held.is_none_or(|held| held.box_gap.is_none())
-                        && let Some(comment) = comment
-                    {
-                        landing.box_gap = Some(note.clone());
-                        landing.comment = key.map(|item| state::BoxGapComment {
-                            item: item.to_owned(),
-                            body: comment,
-                        });
-                    }
+                    record_disposed_gap(&mut landing, &note, comment);
                     landing.notes.push(note);
                     open = true;
                     false
@@ -1672,15 +1727,7 @@ impl Close<'_> {
                 notes.push("boxes-unread cause=direct-delivery".to_owned());
                 return Ok(None);
             }
-            None => {
-                let Some(pr) = ops::cycle::current_cycle(self.lane, self.phase)
-                    .and_then(|c| c.get("pr"))
-                    .and_then(Value::as_u64)
-                else {
-                    return Ok(None);
-                };
-                (pr, None)
-            }
+            None => return Ok(None),
         };
         let item = match self.read.primary_key() {
             Ok(item) => item,
@@ -2000,7 +2047,12 @@ impl Close<'_> {
         ops::cycle::parked_pull_wait(self.lane)
     }
 
-    fn parked_named_delivery(&self, repo: Option<&str>, pr: u64) -> Result<state::DeliveryProof> {
+    fn proved_delivery(
+        &self,
+        repo: Option<&str>,
+        pr: u64,
+        named: bool,
+    ) -> Result<state::DeliveryProof> {
         let missing = || refused("merge-proof-missing", &[("item", self.item())]);
         let repo = repo.ok_or_else(missing)?;
         let phase = self
@@ -2008,12 +2060,13 @@ impl Close<'_> {
             .ok_or_else(|| refused("delivery-phase-unread", &[("item", self.item())]))?;
         let landing = self
             .terminal_landing(phase, Some((repo, pr)))?
+            .filter(|landing| phase.contains(landing.at))
             .ok_or_else(missing)?;
         Ok(state::DeliveryProof {
             key: state::DeliveryKey::pull(&landing.repo, landing.pr),
             phase,
             at: Some(landing.at),
-            named: Some(true),
+            named: Some(named),
         })
     }
 
@@ -2022,14 +2075,20 @@ impl Close<'_> {
         phase: ops::cycle::PhaseWindow,
         exact: Option<(&str, u64)>,
     ) -> Result<Option<ops::cycle::TerminalLanding>> {
-        let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
-        let mut repos = self.settings.reads.watched(primary.as_deref());
-        repos.retain(|repo| repo.contains('/'));
+        let mut defaults;
+        let repos = if let Some(repos) = self.merge_repositories {
+            repos
+        } else {
+            let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
+            defaults = self.settings.reads.watched(primary.as_deref());
+            defaults.retain(|repo| repo.contains('/'));
+            &defaults
+        };
         let gh = crate::watch::github::handle(self.gh);
         ops::cycle::terminal_landing(
             &gh,
             self.lane,
-            &repos,
+            repos,
             self.who.repo.as_deref(),
             phase,
             exact,

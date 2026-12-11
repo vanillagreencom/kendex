@@ -67,7 +67,7 @@ pub mod relaunch;
 mod stop;
 
 pub use close::{Closed, Word as CloseWord, close_lane, owned_landing};
-pub(crate) use close::{account_room, room_measured};
+pub(crate) use close::{LandingGithub, account_room, owned_landing_with_github, room_measured};
 pub(crate) use grants::{claude_credential_forked, linked_seats, writable_beside_checkout};
 pub use lane_operation::follow_base;
 pub(crate) use lane_operation::{

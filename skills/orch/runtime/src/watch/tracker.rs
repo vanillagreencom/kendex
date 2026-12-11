@@ -2022,6 +2022,7 @@ fn close_terminal_lanes(
     let mut carried: BTreeSet<String> = BTreeSet::new();
     let mut closed = github::ClosedPulls::default();
     let mut open = github::OpenPulls::default();
+    let repos = github::repositories(&ctx.repos, &fleet.lanes, &ctx.settings);
     for (i, lane) in fleet
         .lanes
         .iter()
@@ -2105,7 +2106,7 @@ fn close_terminal_lanes(
         let discovery = if held.is_some() {
             Ok(None)
         } else {
-            cycle_of(ctx, tick, fleet, lane, &mut closed, &mut open)
+            cycle_of(ctx, tick, fleet, lane, &repos, &mut closed, &mut open)
         };
         let cycle = match discovery {
             Ok(cycle) => cycle,
@@ -2132,7 +2133,11 @@ fn close_terminal_lanes(
             nonce: ctx.nonce,
             owner: ctx.owner.clone(),
         };
-        let closed = close_one(ctx, tick, &env, lane, verdict, held.is_some(), cycle).and_then(
+        let landing = held.is_none().then_some(FreshTerminalLanding {
+            cycle,
+            repos: &repos,
+        });
+        let closed = close_one(ctx, tick, &env, lane, verdict, landing).and_then(
             |(closed, observation, notes)| {
                 // The lane's last mail the close read before its sandbox
                 // went, said whatever the close's outcome.
@@ -2250,7 +2255,7 @@ fn landing_read_failed(error: &Error) -> bool {
     match *key {
         "boxes-unsettled" => matches!(
             field("cause"),
-            Some("item-unread" | "roles-unread" | "pr-unread")
+            Some("item-unread" | "roles-unread" | "pr-unread" | "evidence-history-unread")
         ),
         "tracker-item-unread" | "github-auth-failed" => true,
         "tracker-list-failed" | "tracker-list-invalid" => {
@@ -2278,6 +2283,7 @@ fn cycle_of(
     tick: &Tick,
     fleet: &FleetState,
     lane: &Lane,
+    repos: &[String],
     closed: &mut github::ClosedPulls,
     open: &mut github::OpenPulls,
 ) -> std::result::Result<Option<TerminalCycle>, String> {
@@ -2292,11 +2298,10 @@ fn cycle_of(
         return Err("delivery-phase-unproved".to_owned());
     }
     let gh = github::handle(&ctx.gh);
-    let repos = github::repositories(&ctx.repos, &fleet.lanes, &ctx.settings);
     let own = ops::cycle::terminal_landing(
         &gh,
         lane,
-        &repos,
+        repos,
         None,
         phase,
         None,
@@ -2350,6 +2355,11 @@ enum Closed {
 
 type CloseAnswer = (Closed, Option<serde_json::Value>, Vec<String>);
 
+struct FreshTerminalLanding<'a> {
+    cycle: Option<TerminalCycle>,
+    repos: &'a [String],
+}
+
 /// One close through the store and the effect module, as the `op` command
 /// runs it: its landing taken, the request persisted on the host's facts,
 /// then its effect run and recorded, read by the outcome it recorded.
@@ -2363,10 +2373,9 @@ fn close_one(
     env: &Env,
     lane: &Lane,
     verdict: TerminalVerdict,
-    held: bool,
-    cycle: Option<TerminalCycle>,
+    landing: Option<FreshTerminalLanding<'_>>,
 ) -> Result<CloseAnswer> {
-    if held {
+    let Some(FreshTerminalLanding { cycle, repos }) = landing else {
         let request = CloseLane {
             item: lane.item.clone(),
             mode: CloseMode::IfTerminal,
@@ -2393,7 +2402,7 @@ fn close_one(
             | crate::effects::CloseWord::State => Closed::Failed(format!("{:?}", close.word)),
         };
         return Ok((ended, close.observation, box_notes(close.notes)));
-    }
+    };
     let (cycle, delivery_proof) =
         cycle.map_or((None, None), |cycle| (Some(cycle.row), Some(cycle.proof)));
     let request = Request::CloseOwnedResources(Box::new(CloseOwnedResources {
@@ -2428,14 +2437,17 @@ fn close_one(
     };
     // The close's landing, as the `op` command takes it: the boxes the
     // carried merge proves, completed before the transition.
-    crate::effects::owned_landing(
+    crate::effects::owned_landing_with_github(
         &ctx.fleet,
         owned,
         &ctx.settings,
         env,
         ctx.locking,
         tick.clock,
-        &ctx.gh,
+        crate::effects::LandingGithub {
+            program: &ctx.gh,
+            repositories: Some(repos),
+        },
     )?;
     let host = ops::Host::kernel();
     let applied = ops::apply_on(&ctx.fleet, &request, env, ctx.locking, &host)?;
