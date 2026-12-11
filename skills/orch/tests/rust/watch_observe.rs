@@ -4233,23 +4233,28 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
 /// How the watch finds a Claude overseer whose permission is unread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnreadAt {
-    /// Walled, adopted with no row stating its mode.
+    /// Walled by its rows, adopted with no row stating its mode.
     Walled,
-    /// Live on its account's reserve, adopted with no row stating its mode.
+    /// Walled by a usage banner on its pane its account reading confirms.
+    Banner,
+    /// Live on its account's reserve.
     Reserve,
     /// Stopped by its provider past the patience, its resumed conversation's
     /// window stating no mode yet.
     ProviderStop,
     /// Dead, its conversation cleared since it was recorded.
     Dead,
+    /// A pending wall whose own account now reads room.
+    PendingRoom,
 }
 
 /// A Claude overseer whose permission mode is unread is replaced by
-/// nothing: walled, on its reserve, stopped by its provider past the
-/// patience, or dead, no pass invokes the account judge or the walk, asks a
-/// transfer or a provider move. Walled, stopped or dead, the cause is the
-/// pass's failure, read again on the next pass; its reserve, which only the
-/// account judge reads, is not read.
+/// nothing, while its own account is still judged: walled by its rows or
+/// by a banner its account confirms, on its reserve, stopped by its
+/// provider past the patience, or dead, no pass walks for a successor,
+/// asks a transfer or a provider move, and the cause is the pass's
+/// failure, read again on the next pass. A pending wall whose account reads
+/// room is resumed in the same session, which decides no posture.
 #[test]
 fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
     if !isolated_row("an_overseer_whose_permission_is_unread_is_replaced_by_nothing") {
@@ -4258,9 +4263,11 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
     let now: u64 = 1_800_000_000;
     let cases = [
         (UnreadAt::Walled, "rows-unrecorded"),
+        (UnreadAt::Banner, "rows-unrecorded"),
         (UnreadAt::Reserve, "rows-unrecorded"),
         (UnreadAt::ProviderStop, "mode-unreported"),
         (UnreadAt::Dead, "conversation-mismatch"),
+        (UnreadAt::PendingRoom, "rows-unrecorded"),
     ];
     for (at, cause) in cases {
         let temp = tempfile::tempdir().unwrap();
@@ -4268,8 +4275,17 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let server = Server::start(&dir, "fleet");
         let fleet = Fleet::new(&server);
         let key = match at {
-            UnreadAt::Walled => {
+            UnreadAt::Walled | UnreadAt::PendingRoom => {
                 let (pane, _) = walled_overseer(&dir, &server, &fleet);
+                format!("{} {pane}", server.pid)
+            }
+            UnreadAt::Banner => {
+                let (pane, _) = walled_overseer_drawing(
+                    &dir,
+                    &server,
+                    &fleet,
+                    wall_screen(BANNER).trim_end_matches("❯\u{a0}\n"),
+                );
                 format!("{} {pane}", server.pid)
             }
             UnreadAt::Reserve => live_overseer(&dir, &server, &fleet).2,
@@ -4286,9 +4302,13 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let mut doc = fleet.runner.fleet();
         let overseer = &mut doc["controller"];
         let rows_file = PathBuf::from(overseer["session_rows"].as_str().unwrap());
-        let failure = std::fs::read_to_string(&rows_file).unwrap_or_default();
+        // The banner alone shows its wall: its rows hold no failure.
+        let failure = match at {
+            UnreadAt::Banner => String::new(),
+            _ => std::fs::read_to_string(&rows_file).unwrap_or_default(),
+        };
         let opened = match at {
-            UnreadAt::Walled | UnreadAt::Reserve => {
+            UnreadAt::Walled | UnreadAt::Banner | UnreadAt::Reserve | UnreadAt::PendingRoom => {
                 overseer["permission_unread"] = json!("rows-unrecorded");
                 Vec::new()
             }
@@ -4321,9 +4341,8 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let opened: String = opened.iter().map(|row| format!("{row}\n")).collect();
         std::fs::write(&rows_file, format!("{opened}{failure}")).unwrap();
         let state = fleet.read();
-        let judged = Cell::new(0);
         let judge: fn(&Caller, Option<&str>) -> Result<Marks, String> = match at {
-            UnreadAt::Walled => reached,
+            UnreadAt::Walled | UnreadAt::Banner => reached,
             UnreadAt::Reserve => |_, _| {
                 let mut m = marks(
                     MarkKey::Reached(MarkKind::Headroom),
@@ -4335,45 +4354,55 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
                 m.reserve_only = true;
                 Ok(m)
             },
-            UnreadAt::ProviderStop | UnreadAt::Dead => below,
+            UnreadAt::ProviderStop | UnreadAt::Dead | UnreadAt::PendingRoom => below,
         };
-        let marks = |caller: &Caller, context: Option<&str>| {
-            judged.set(judged.get() + 1);
-            judge(caller, context)
-        };
-        overseer_driver!(server, fleet, marks, no_walk, readers, transfers, driver);
-        if at == UnreadAt::ProviderStop {
-            plant(
+        overseer_driver!(server, fleet, judge, no_walk, readers, transfers, driver);
+        match at {
+            UnreadAt::ProviderStop => plant(
                 &mut driver.baseline,
                 "overseer-provider-stop",
                 &key,
                 format!("{}|{}", now - 1900, now - 240),
-            );
+            ),
+            UnreadAt::PendingRoom => plant(
+                &mut driver.baseline,
+                "overseer-walled",
+                &key,
+                "pending".to_owned(),
+            ),
+            UnreadAt::Walled | UnreadAt::Banner | UnreadAt::Reserve | UnreadAt::Dead => {}
         }
         let failed = format!("successor-unread cause=permission-unread cause={cause}");
         let mut unread = 0;
-        for _ in 0..3 {
+        for _ in 0..4 {
             let produced = driver.pass(&state);
             if produced.failed.as_deref() == Some(failed.as_str()) {
                 unread += 1;
             }
         }
-        assert_eq!(judged.get(), 0, "{at:?}: the account judge was asked");
-        if at == UnreadAt::Reserve {
-            assert_eq!(unread, 0, "{at:?}: a reserve no judge read");
-        } else {
-            assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
-        }
         assert!(transfers.borrow().is_empty(), "{at:?}");
-        if at == UnreadAt::ProviderStop {
-            let resume = driver
-                .baseline
-                .get("resume", "overseer")
-                .unwrap_or_default();
-            assert!(
-                resume.starts_with(&format!("server_error|{key}|")),
-                "{resume}"
-            );
+        let resume = driver
+            .baseline
+            .get("resume", "overseer")
+            .unwrap_or_default();
+        match at {
+            UnreadAt::PendingRoom => {
+                assert_eq!(unread, 0, "{at:?}: a resume decides no posture");
+                assert!(
+                    resume.starts_with(&format!("usage-limit|{key}|")),
+                    "{at:?}: {resume}"
+                );
+            }
+            UnreadAt::ProviderStop => {
+                assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
+                assert!(
+                    resume.starts_with(&format!("server_error|{key}|")),
+                    "{resume}"
+                );
+            }
+            UnreadAt::Walled | UnreadAt::Banner | UnreadAt::Reserve | UnreadAt::Dead => {
+                assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
+            }
         }
     }
 }

@@ -3194,7 +3194,7 @@ fn adoption_plan(
         };
         r = &located;
     }
-    let (posture, permission_unread) = match adopted_posture(
+    let posture = adopted_posture(
         harness,
         stated_posture(harness, r),
         unnamed,
@@ -3204,10 +3204,13 @@ fn adoption_plan(
         overseer.as_ref(),
         &identity,
         r.session_id.as_deref(),
-    ) {
-        Ok(posture) => (posture, None),
-        Err(cause) => (None, Some(cause)),
-    };
+    );
+    let (posture, permission_unread) = recorded_or_refused(
+        posture,
+        rows.as_deref().map_err(|cause| *cause),
+        matches!(mode, AdoptionMode::Apply),
+    )
+    .map_err(|cause| Error::refused(cause, &[("pane", &pane)]))?;
     let adopted;
     let r = match posture {
         Some((permission, words)) => {
@@ -3905,6 +3908,25 @@ fn adoption_rows(
         ),
         AdoptionHostRead::Herdr(binding) => crate::rows::herdr_session_file(&dir, binding),
     })
+}
+
+/// The posture an adoption's write records, or the cause it records in its
+/// place, from what [`adopted_posture`] read; refused with the cause the
+/// rows file could not be located by (`cwd-unreadable`,
+/// `checkout-unresolved`) where the permission is unread, since the record
+/// would then name no file a later row could state the mode in. A check
+/// writes nothing and is never refused here.
+#[allow(clippy::type_complexity)]
+fn recorded_or_refused(
+    posture: std::result::Result<Option<(Permission, Vec<String>)>, &'static str>,
+    rows: std::result::Result<&Path, &'static str>,
+    apply: bool,
+) -> std::result::Result<(Option<(Permission, Vec<String>)>, Option<&'static str>), &'static str> {
+    match (posture, rows) {
+        (Ok(posture), _) => Ok((posture, None)),
+        (Err(_), Err(unlocated)) if apply => Err(unlocated),
+        (Err(cause), _) => Ok((None, Some(cause))),
+    }
 }
 
 /// The posture and words an adoption records, `Ok(None)` keeping the
@@ -4835,6 +4857,83 @@ mod tests {
                 ),
                 expected,
                 "{harness:?} {case}"
+            );
+        }
+    }
+
+    /// An adoption's write records the posture it read, or the unread cause
+    /// where its rows file is located; an unread permission whose rows file
+    /// could not be located, as a tmux adoption naming no directory on a
+    /// host whose `/proc` gives none, refuses by that cause, since nothing
+    /// could clear it. A check records nothing and refuses nothing here.
+    /// Linux keeps every process's `/proc` cwd readable to its owner, so no
+    /// test process reaches the failed read itself.
+    #[test]
+    fn an_unread_adoption_with_no_rows_file_to_read_is_refused() {
+        let file = Path::new("/r/tmp/lane-mail/overseer/session-1-2.jsonl");
+        let plan = Some((
+            Permission::Native,
+            vec!["--permission-mode".to_owned(), "plan".to_owned()],
+        ));
+        type Row = (
+            &'static str,
+            std::result::Result<Option<(Permission, Vec<String>)>, &'static str>,
+            std::result::Result<&'static Path, &'static str>,
+            bool,
+            std::result::Result<
+                (Option<(Permission, Vec<String>)>, Option<&'static str>),
+                &'static str,
+            >,
+        );
+        let rows: [Row; 6] = [
+            (
+                "read, located",
+                Ok(plan.clone()),
+                Ok(file),
+                true,
+                Ok((plan.clone(), None)),
+            ),
+            (
+                "read, cwd unread",
+                Ok(plan.clone()),
+                Err("cwd-unreadable"),
+                true,
+                Ok((plan.clone(), None)),
+            ),
+            (
+                "unread, located",
+                Err("mode-unreported"),
+                Ok(file),
+                true,
+                Ok((None, Some("mode-unreported"))),
+            ),
+            (
+                "unread, cwd unread",
+                Err("cwd-unreadable"),
+                Err("cwd-unreadable"),
+                true,
+                Err("cwd-unreadable"),
+            ),
+            (
+                "unread, checkout unread",
+                Err("checkout-unresolved"),
+                Err("checkout-unresolved"),
+                true,
+                Err("checkout-unresolved"),
+            ),
+            (
+                "unread, cwd unread, a check",
+                Err("cwd-unreadable"),
+                Err("cwd-unreadable"),
+                false,
+                Ok((None, Some("cwd-unreadable"))),
+            ),
+        ];
+        for (case, posture, located, apply, expected) in rows {
+            assert_eq!(
+                recorded_or_refused(posture, located, apply),
+                expected,
+                "{case}"
             );
         }
     }

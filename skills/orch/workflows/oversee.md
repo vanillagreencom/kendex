@@ -54,7 +54,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    - Registration reads the launch identity from the harness's SessionStart row or the running foreground process.
    - On Herdr, install and configure the guarded entry for the selected core before registering or adopting. See the agent-runtime README's Herdr host setup. The runtime proves the `kendex.launch` label before it publishes the binding.
    - It then reads the account, model and effort of the running harness process, and records the controller.
-   - For Claude, it records the permission mode the session rows last stated, in Claude's permission words. With no mode stated, it records `permission_unread` with the cause and reports a `permission-unread pane=[PANE] cause=[CAUSE]` notice. Every succession then refuses `permission-unread` until a prompt or a turn end states a mode.
+   - For Claude, it records the permission mode the session rows last stated, in Claude's permission words. With no mode stated, it records `permission_unread` with the cause and reports a `permission-unread pane=[PANE] cause=[CAUSE]` notice. Every succession then refuses `permission-unread`. A prompt or a turn end that states a mode clears every cause but `conversation-mismatch`, which needs the session registered again.
    - For Codex, Copilot and Pi, it records the permission words of the running harness process.
    - It creates an absent fleet state first.
    - Add `--account [DIR]` where neither the rows nor the environment name the account, as for a Copilot controller whose pane hides it.

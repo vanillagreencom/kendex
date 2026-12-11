@@ -1688,17 +1688,11 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     // The account judgement, read at most once per pass and only where a
     // reading asks for it; a failed read keeps its cause for the walled
-    // episode's reset (`own_reset`). A controller whose permission is
-    // unread is judged by nothing, since every replacement refuses on that
-    // cause first: a wall only its account reading or its pane shows, and
-    // its reserve, are not read, and a wall its rows show fails its
-    // recovery on that cause.
+    // episode's reset (`own_reset`). It is read whatever the controller's
+    // permission: it finds a wall and lifts one, which decide no posture;
+    // only the replacement refuses on an unread permission.
     let caller = Caller::of(&record, Posture::Stored);
-    let unread = record.posture().err();
-    let read_marks = || match unread {
-        Some(unread) => Err(unread.line()),
-        None => (pass.judges.marks)(&caller, context_arg.as_deref()),
-    };
+    let read_marks = || (pass.judges.marks)(&caller, context_arg.as_deref());
     let mut marks_read: Option<Result<Marks, String>> = None;
     let mut marks = || -> Option<Marks> { marks_read.get_or_insert_with(read_marks).clone().ok() };
     let pane = reads.as_ref().and_then(|reads| {
