@@ -4,12 +4,22 @@
 # Copilot CLI records a session: `$COPILOT_HOME/session-state/<id>/workspace.yaml`
 # with plain `id:` and `cwd:` lines, then `events.jsonl` beside it at the
 # first turn its `-i` prompt makes, the shape agent-runtime's session module
-# reads. It stands until its stdin closes.
+# reads, `<id>` being the `--session-id` it is given or one it mints. It
+# stands until its stdin closes.
 # Copilot's model-list read starts this program as its SDK server
 # (`--headless`): it answers at once with no list, so a launch's read
 # never waits out its bound.
 [ "$1" = --headless ] && exit 1
+# A launch's token-route read (`help environment`) gets no environment
+# text, so it opens no session and the launch keeps Copilot's own answer.
+[ "$1" = help ] && exit 0
 id="0199c001-0000-7000-8000-$(printf '%012d' "$$")"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session-id) id="${2:-$id}"; shift ;;
+  esac
+  shift
+done
 state="$COPILOT_HOME/session-state/$id"
 printf '\xe2\x9d\xaf \n'
 printf '\xe2\x94\x80%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20

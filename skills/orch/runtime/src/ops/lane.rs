@@ -35,7 +35,7 @@ use super::{
     string_or_null,
 };
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
-use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
+use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY, Settings};
 use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
@@ -205,23 +205,27 @@ impl LaunchLane {
 
     /// Why the launch's harness runs outside this machine's confinement,
     /// `None` where it runs inside: a hosted or cloud lane runs under its
-    /// host's, and a local one under agent-runtime's answer for its harness
-    /// here.
-    pub(crate) fn unconfined_cause(&self) -> Result<Option<String>> {
+    /// host's, and a local one under the launch's answer for its harness
+    /// here ([`crate::ready::launch_answer`]), or the harness's own answer
+    /// where no `settings` name the programs a launch runs.
+    pub(crate) fn unconfined_cause(&self, settings: Option<&Settings>) -> Result<Option<String>> {
         if self.host().is_some() {
             return Ok(Some("hosted".to_owned()));
         }
-        Ok(
-            match confine::answer(confine::Host::this(), Harness::named(&self.harness)?) {
-                confine::Answer::Confined => None,
-                confine::Answer::Unconfined { cause } => Some(
-                    serde_json::to_value(cause)?
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                ),
-            },
-        )
+        let harness = Harness::named(&self.harness)?;
+        let answer = match settings {
+            Some(settings) => crate::ready::launch_answer(settings, harness)?,
+            None => confine::answer(confine::Host::this(), harness),
+        };
+        Ok(match answer {
+            confine::Answer::Confined => None,
+            confine::Answer::Unconfined { cause } => Some(
+                serde_json::to_value(cause)?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        })
     }
 
     /// Why nothing holds a read-only launch to shipping no repository
@@ -230,13 +234,13 @@ impl LaunchLane {
     /// `record-push` refuses its publishing modes, an advisory hold a
     /// direct `git push` passes, and a local one is held by this machine's
     /// confinement.
-    fn read_only_unheld_cause(&self) -> Result<Option<String>> {
+    fn read_only_unheld_cause(&self, settings: Option<&Settings>) -> Result<Option<String>> {
         if self.kind() == CLOUD_KIND {
             return Ok(Some("cloud".to_owned()));
         }
         match self.host() {
             Some(_) => Ok(None),
-            None => self.unconfined_cause(),
+            None => self.unconfined_cause(settings),
         }
     }
 
@@ -1801,7 +1805,7 @@ pub(super) fn launch_lane(
         Some(index) => lanes[index].read_only,
         None => r.read_only,
     };
-    if read_only && let Some(cause) = r.read_only_unheld_cause()? {
+    if read_only && let Some(cause) = r.read_only_unheld_cause(host.accounts)? {
         return Err(Error::from(agent_runtime::Error::refused(
             "read-only-unconfined",
             &[

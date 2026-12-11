@@ -476,20 +476,43 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         "#!/bin/sh\necho 'uid map refused' >&2\nexit 1\n",
     );
     let path = tool_path(&[&bin]);
+    // A Copilot launch confines where its CLI names a token route.
+    let copilot = |name: &str, help: &str| {
+        let cli = fleet.dir.path().join(name);
+        write_executable(&cli, format!("#!/bin/sh\necho '{help}'\n"));
+        format!("copilot={}", cli.display())
+    };
+    let unrouted = copilot("copilot-unrouted", "`GH_TOKEN`, `GITHUB_TOKEN`");
+    let routed = copilot("copilot-routed", "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`");
     let before = std::fs::read(fleet.fleet_path()).unwrap();
-    for (harness, host, permission, expected) in [
-        ("claude", None, "--dangerously-skip-permissions", "unready"),
-        ("copilot", None, "--allow-all", "launch-class-missing"),
+    for (harness, host, permission, binaries, expected) in [
+        (
+            "claude",
+            None,
+            "--dangerously-skip-permissions",
+            &unrouted,
+            "unready",
+        ),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &unrouted,
+            "launch-class-missing",
+        ),
+        ("copilot", None, "--allow-all", &routed, "unready"),
         (
             "claude",
             Some("/fixture/provider"),
             "--dangerously-skip-permissions",
+            &unrouted,
             "launch-class-missing",
         ),
         (
             "claude",
             Some("claude-cloud"),
             "--dangerously-skip-permissions",
+            &unrouted,
             "launch-class-missing",
         ),
     ] {
@@ -499,7 +522,13 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         request["host"] = json!(host);
         request.as_object_mut().unwrap().remove("class");
         request.as_object_mut().unwrap().remove("class_reason");
-        let (key, fields) = refusal(&fleet.op_with(&request, &[("PATH", &path)]));
+        let (key, fields) = refusal(&fleet.op_with(
+            &request,
+            &[
+                ("PATH", &path),
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries),
+            ],
+        ));
         assert_eq!(key, expected, "harness={harness} host={host:?}: {fields:?}");
         if expected == "unready" {
             assert!(
@@ -3593,8 +3622,8 @@ fn a_hosted_holder_refuses_a_shared_path_naming_its_head_verdict() {
 /// records a writing lane. The tier still classifies the Location paths: a
 /// read-only brief requesting `micro` over a workflow file is refused
 /// `tier-narrower`. A read-only lane nothing holds to changing no file, on
-/// a Copilot harness here or in a cloud session, is refused
-/// `read-only-unconfined`. Each refusal writes nothing.
+/// a Copilot harness whose CLI names no token route here or in a cloud
+/// session, is refused `read-only-unconfined`. Each refusal writes nothing.
 #[test]
 fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refused() {
     let fleet = Fleet::new();
@@ -3619,6 +3648,9 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
     assert_eq!(key, "join-unreachable", "{fields:?}");
     assert_eq!(fleet.fleet(), before, "nothing written");
 
+    let unrouted = fleet.dir.path().join("copilot-unrouted");
+    write_executable(&unrouted, "#!/bin/sh\necho '`GH_TOKEN`, `GITHUB_TOKEN`'\n");
+    let binaries = format!("copilot={}", unrouted.display());
     for (fields, harness, cause) in [
         (
             json!({"harness": "copilot", "permission": "--allow-all"}),
@@ -3627,7 +3659,10 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
         ),
         (json!({"host": "claude-cloud"}), "claude", "cloud"),
     ] {
-        let (key, refused) = refusal(&fleet.op(&read_only(fields)));
+        let (key, refused) = refusal(&fleet.op_with(
+            &read_only(fields),
+            &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)],
+        ));
         assert_eq!(key, "read-only-unconfined", "{harness}: {refused:?}");
         assert_eq!(
             refused,

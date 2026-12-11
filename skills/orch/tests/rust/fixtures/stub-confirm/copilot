@@ -3,7 +3,8 @@
 # prompt: it opens its session, `$COPILOT_HOME/session-state/<id>/workspace.yaml`
 # with plain `id:` and `cwd:` lines, draws Copilot's composer (the marker
 # line with a rule under it) and writes no `events.jsonl` until its first
-# turn. Each line it reads is a turn, appended to `events.jsonl` as a
+# turn, `<id>` being the `--session-id` it is given or one it mints. Each
+# line it reads is a turn, appended to `events.jsonl` as a
 # `user.message` row whose `data.content` is the line, the shape
 # agent-runtime's session module reads, so a delivery to it is confirmed
 # the way the runtime confirms one to the real harness. It stands until its
@@ -12,7 +13,16 @@
 # (`--headless`): it answers at once with no list, so a launch's read
 # never waits out its bound.
 [ "$1" = --headless ] && exit 1
+# A launch's token-route read (`help environment`) gets no environment
+# text, so it opens no session and the launch keeps Copilot's own answer.
+[ "$1" = help ] && exit 0
 id="0199c002-0000-7000-8000-$(printf '%012d' "$$")"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session-id) id="${2:-$id}"; shift ;;
+  esac
+  shift
+done
 state="$COPILOT_HOME/session-state/$id"
 mkdir -p "$state"
 printf 'id: %s\ncwd: %s\n' "$id" "$PWD" > "$state/workspace.yaml"

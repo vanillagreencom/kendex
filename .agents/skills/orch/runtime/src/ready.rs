@@ -23,7 +23,7 @@
 
 use std::path::{Path, PathBuf};
 
-use agent_runtime::confine::{Answer, Host, WRAPPER, answer};
+use agent_runtime::confine::{Answer, Host, WRAPPER};
 use agent_runtime::harness::Harness;
 use agent_runtime::host;
 use agent_runtime::reading::Reading;
@@ -380,7 +380,7 @@ pub fn admit_watch(settings: &Settings, controller: &WatchController) -> Result<
 }
 
 pub(crate) fn admit_launch(request: &crate::ops::LaunchLane, settings: &Settings) -> Result<()> {
-    let confined = request.unconfined_cause()?.is_none();
+    let confined = request.unconfined_cause(Some(settings))?.is_none();
     match judge_needs(Duty::Launch, settings, confined, None)?.first() {
         Some(unready) => Err(unready.refusal()),
         None => Ok(()),
@@ -405,7 +405,7 @@ pub fn report(
         ready &= lacking.is_empty();
         lines.extend(lacking.iter().map(Unready::line));
         if duty == Duty::Launch {
-            lines.extend(unconfined_lines());
+            lines.extend(unconfined_lines(settings)?);
             if agent_runtime::confine::Host::this() == agent_runtime::confine::Host::Linux {
                 // Seat lines describe the configured grants. The launch duty
                 // reports whether the host can run the wrapper.
@@ -492,22 +492,42 @@ fn confinement_lacking() -> Option<(&'static str, &'static str, String)> {
 
 /// The lanes a launch runs unconfined by name, said beside the launch
 /// duty's readiness, refusing nothing: `confinement=off harness=H cause=C`
-/// for each harness agent-runtime's answer leaves unconfined on this host.
-fn unconfined_lines() -> Vec<String> {
-    Harness::ALL
-        .into_iter()
-        .filter_map(|harness| match answer(Host::this(), harness) {
-            Answer::Confined => None,
-            Answer::Unconfined { cause } => Some(format!(
+/// for each harness [`launch_answer`] leaves unconfined on this host.
+fn unconfined_lines(settings: &Settings) -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for harness in Harness::ALL {
+        if let Answer::Unconfined { cause } = launch_answer(settings, harness)? {
+            lines.push(format!(
                 "confinement=off harness={} cause={}",
                 harness.name(),
                 serde_json::to_value(cause)
                     .ok()
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default()
-            )),
-        })
-        .collect()
+            ));
+        }
+    }
+    Ok(lines)
+}
+
+/// agent-runtime's answer for a local launch of `harness` on this host,
+/// judged on the Copilot CLI that launch runs: the configured executable,
+/// else `copilot` on this process's `PATH`.
+pub(crate) fn launch_answer(settings: &Settings, harness: Harness) -> Result<Answer> {
+    let copilot = match harness {
+        Harness::Copilot => settings
+            .engine
+            .harness_binaries
+            .get()?
+            .remove(&harness)
+            .or_else(|| on_path(harness.binary())),
+        Harness::Claude | Harness::Codex | Harness::Pi => None,
+    };
+    Ok(agent_runtime::confine::launch_answer(
+        Host::this(),
+        harness,
+        copilot.as_deref(),
+    ))
 }
 
 /// The line naming a configured Codex seat whose lanes run unconfined,
