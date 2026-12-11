@@ -6004,14 +6004,157 @@ impl World {
     }
 }
 
-/// A conflict run with no earlier pass selects the whole branch. A later
-/// conflict after a standing pass selects only what its resolution changed
+#[test]
+fn first_conflict_restack_narrows_only_with_merge_group_admission() {
+    for (case, paths, verdict, narrowed) in [
+        ("admitted", "queue.rs\n", "pending", true),
+        ("fallback", "own.rs\nqueue.rs\n", "pass", false),
+        ("all-dropped", "queue.rs\n", "pending", true),
+        ("tip-out-of-order", "queue.rs\n", "pending", true),
+        ("retry", "queue.rs\n", "pending", true),
+        ("commit-between-rewrites", "queue.rs\n", "pending", true),
+    ] {
+        let w = World::new();
+        let ci = ci_world(&w, "queue-required");
+        let mut fork = w.commit_files(&[
+            ("kendex.settings.toml", QUEUE_ONLY_SETTINGS),
+            ("queue.rs", "original\n"),
+        ]);
+        let own = [("own.rs", "own\n")];
+        let first = (case != "all-dropped").then(|| w.commit_files(&own));
+        let prior_clean = if case == "commit-between-rewrites" {
+            git(&w.worktree, &["checkout", "-qb", "clean-base", &fork]);
+            fork = w.commit_files(&[("upstream-only.rs", "pub fn on_base() {}\n")]);
+            git(&w.worktree, &["checkout", "-q", "main"]);
+            git(&w.worktree, &["rebase", &fork]);
+            Some(w.head())
+        } else {
+            None
+        };
+        let second = w.commit_files(&[("queue.rs", "mine\n")]);
+        if case == "tip-out-of-order" {
+            git(&w.worktree, &["commit", "-qm", "dropped", "--allow-empty"]);
+            let mut item = w.state();
+            item["dev_round_id"] = Value::Null;
+            fs::write(&w.item, item.to_string()).unwrap();
+            ok(&w.op(
+                &json!({"op":"record-push","mode":"check-live-round","landing":true,
+                            "worktree":w.worktree}),
+                &[],
+            ));
+        }
+        let original = w.head();
+        git(&w.worktree, &["checkout", "-qb", "upstream", &fork]);
+        let mut base = w.commit_files(&[
+            ("queue.rs", "upstream\n"),
+            ("upstream-only.rs", "pub fn on_base() {}\n"),
+        ]);
+        let map = if case == "all-dropped" {
+            git(&w.worktree, &["checkout", "-q", "main"]);
+            let conflict = program("git")
+                .arg("-C")
+                .arg(&w.worktree)
+                .args(["rebase", &base])
+                .output()
+                .unwrap();
+            assert_eq!(conflict.status.code(), Some(1), "{}", stderr(&conflict));
+            git(&w.worktree, &["rebase", "--skip"]);
+            assert_eq!(w.head(), base);
+            format!("rebase-hop:\nrebase-map: {original} dropped\n")
+        } else {
+            git(&w.worktree, &["checkout", "-q", "-B", "main", &base]);
+            let intermediate = w.commit_files(&own);
+            let resolved = [("own.rs", "own\n"), ("queue.rs", "resolved\n")];
+            let first_head = w.commit_files(&resolved);
+            match case {
+                "tip-out-of-order" => format!(
+                    "rebase-hop:\nrebase-map: {} {first_head}\nrebase-map: {second} {intermediate}\nrebase-map: {original} dropped\n",
+                    first.unwrap()
+                ),
+                "retry" => {
+                    base =
+                        w.move_base(&[("upstream-only.rs", "pub fn advanced() {}\n")], &resolved);
+                    format!(
+                        "rebase-hop:\nrebase-map: {original} {first_head}\nrebase-hop:\nrebase-map: {first_head} {}\n",
+                        w.head()
+                    )
+                }
+                "commit-between-rewrites" => format!(
+                    "rebase-hop:\nrebase-map: {} {}\nrebase-hop:\nrebase-map: {original} {first_head}\n",
+                    first.unwrap(),
+                    prior_clean.unwrap()
+                ),
+                _ => format!("rebase-hop:\nrebase-map: {original} {first_head}\n"),
+            }
+        };
+        let head = w.head();
+        fs::write(
+            w.worktree.join(git(
+                &w.worktree,
+                &["rev-parse", "--git-path", "kendex-rebase-map"],
+            )),
+            map,
+        )
+        .unwrap();
+        if case == "tip-out-of-order" {
+            ok(&w.op(
+                &json!({"op":"record-push","mode":"check-live-round","landing":true,
+                            "worktree":w.worktree}),
+                &[],
+            ));
+            assert_eq!(w.state()["restack_landing"]["original"], original);
+        }
+
+        let ci = if case == "fallback" {
+            rules_unread(&ci)
+        } else {
+            ci
+        };
+        let selected = w.root.join("selected");
+        let out = w.conflict_run(&ci, &base, "0", &selected);
+        assert!(
+            out.status.success(),
+            "{case}: {} {}",
+            text(&out),
+            stderr(&out)
+        );
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        let class_log = run_file(&dir, "class.log");
+        assert_eq!(field(&record, "verdict"), verdict, "{case}: {record}");
+        assert_eq!(run_file(&dir, "paths"), paths, "{case}: {class_log}");
+        let comparison = field(&record, "class-base");
+        if narrowed {
+            assert_eq!(field(&record, "ci-event"), "merge_group");
+            assert!(class_log.lines().any(|line| line == format!(
+                "restack-conflict-source: head={original} narrowed=true comparison={comparison}"
+            )), "{class_log}");
+            assert_eq!(fs::read_to_string(&selected).unwrap(), paths);
+            assert_eq!(
+                git(&w.worktree, &["rev-parse", &format!("{comparison}^")]),
+                base
+            );
+            assert!(
+                !class_log
+                    .lines()
+                    .any(|line| line == format!("base-rev: {comparison}"))
+            );
+            assert_eq!(w.conflict_publication(&head, &head, &base, &[]), "exact");
+        } else {
+            assert_eq!(comparison, base);
+            assert_eq!(field(&record, "ci-fallback"), "rules-unread");
+            assert!(!selected.exists());
+        }
+    }
+}
+
+/// A later conflict after a standing pass selects only what its resolution changed
 /// from that pass's head merged onto the new base as `git merge-tree`
 /// writes it, and its start names that head. A conflicted path counts as
 /// changed wherever the resolution differs from the conflict, so taking the
 /// base's side of a text conflict or the base's deletion is selected. A
-/// failed source, or a start that falls back to local validation, keeps the
-/// whole branch.
+/// failed source with no guarded rewrite map, or a start that falls back to
+/// local validation, keeps the whole branch.
 #[test]
 fn a_later_conflict_selects_from_its_standing_conflict_pass_else_the_whole_branch() {
     // (the first run's worker exit, the second run's CI world, the second
@@ -6121,6 +6264,11 @@ fn a_later_conflict_selects_from_its_standing_conflict_pass_else_the_whole_branc
             );
             let selector_base = fs::read_to_string(second_selected.with_extension("base")).unwrap();
             assert_eq!(selector_base.trim(), class_base, "{row}");
+            assert!(
+                !run_file(&dir, "class.log")
+                    .lines()
+                    .any(|line| line == format!("base-rev: {class_base}"))
+            );
         } else {
             assert_eq!(field(&start, "restack-conflict-source"), "", "{row}");
             assert_eq!(class_base, second_base, "{row}");

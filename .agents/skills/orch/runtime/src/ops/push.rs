@@ -1382,6 +1382,56 @@ fn map_file(worktree: &Path) -> Result<PathBuf> {
     })
 }
 
+fn restack_hops(map: &Path) -> Result<Option<Vec<Hop>>> {
+    match fs::read_to_string(map) {
+        Ok(text) => match proof::hops(&text) {
+            Ok(hops) => Ok(Some(hops)),
+            Err(e) if e.cause == "rebase-unmapped" => Ok(None),
+            Err(e) => Err(refuse(
+                "rebase-map-unreadable",
+                &[("cause", e.cause), ("line", &e.line.to_string())],
+            )),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Some(Vec::new())),
+        Err(error) => Err(refuse(
+            "rebase-map-unreadable",
+            &[
+                ("path", &map.display().to_string()),
+                ("cause", &error.to_string()),
+            ],
+        )),
+    }
+}
+
+/// The emitter orders old commits oldest first, even when rebase orders
+/// the rewritten commits differently. An all-dropped hop has no new side
+/// to compare, so only the guarded branch move can bind its candidate.
+fn hop_source<'a>(worktree: &Path, hop: &'a Hop, candidate: &str) -> Result<Option<&'a str>> {
+    let Some((original, _)) = hop.last() else {
+        return Ok(None);
+    };
+    let reaches = hop.iter().any(|(_, new)| new == candidate)
+        || (hop.iter().all(|(_, new)| new == "dropped")
+            && base_move(worktree, original, candidate)?);
+    Ok(reaches.then_some(original.as_str()))
+}
+
+/// A clean retry may follow the unvalidated conflict. Walk back to the
+/// oldest linked rewrite; an ordinary commit can separate earlier hops.
+pub(crate) fn pre_restack_head(worktree: &Path, head: &str) -> Result<Option<String>> {
+    let Some(hops) = restack_hops(&map_file(worktree)?)? else {
+        return Ok(None);
+    };
+    let mut source = None;
+    for hop in hops.iter().rev() {
+        let Some(original) = hop_source(worktree, hop, source.unwrap_or(head))? else {
+            break;
+        };
+        source = Some(original);
+    }
+    Ok(source.map(str::to_owned))
+}
+
 /// The guarded restack workflow's admission, before it runs worktree.
 /// The map binds the admission's original head to the rewritten head.
 /// Keep that head when consuming the map, until publication is confirmed.
@@ -1434,53 +1484,30 @@ impl RestackLanding {
     }
 
     fn reaches_head(&self, worktree: &Path, map: &Path, head: &str) -> Result<bool> {
-        let hops = match fs::read_to_string(map) {
-            Ok(text) => match proof::hops(&text) {
-                Ok(hops) => hops,
-                Err(e) if e.cause == "rebase-unmapped" => return Ok(false),
-                Err(e) => {
-                    return Err(refuse(
-                        "rebase-map-unreadable",
-                        &[("cause", e.cause), ("line", &e.line.to_string())],
-                    ));
-                }
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(refuse(
-                    "rebase-map-unreadable",
-                    &[
-                        ("path", &map.display().to_string()),
-                        ("cause", &error.to_string()),
-                    ],
-                ));
-            }
+        let Some(hops) = restack_hops(map)? else {
+            return Ok(false);
         };
         let start = self.head.as_deref().unwrap_or(&self.original);
-        let mut tip = start;
-        for hop in &hops {
-            match hop.iter().find(|(old, _)| old == tip) {
-                Some((_, new)) if new == "dropped" => {
-                    if let Some((_, kept)) = hop.iter().rfind(|(_, new)| new != "dropped") {
-                        tip = kept;
-                    } else {
-                        return base_move(worktree, tip, head);
-                    }
-                }
-                Some((_, new)) => tip = new,
-                None => {}
-            }
+        if head == start {
+            return Ok(self.head.is_some());
         }
-        if tip == head {
-            return Ok(tip != start || self.head.is_some());
+        let mut candidate = head;
+        for hop in hops.iter().rev() {
+            let Some(original) = hop_source(worktree, hop, candidate)? else {
+                break;
+            };
+            if original == start {
+                return Ok(true);
+            }
+            candidate = original;
         }
         // A renewed landing can move again with zero commits in the
         // replay range. The worktree emits no hop for that fast-forward.
         Ok(self.head.is_some()
-            && base_move(worktree, tip, head)?
-            && git(worktree, "restack-base", &["merge-base", tip, head])
+            && base_move(worktree, start, head)?
+            && git(worktree, "restack-base", &["merge-base", start, head])
                 .map_err(|cause| refuse("restack-base", &[("cause", &cause)]))?
-                == tip)
+                == start)
     }
 
     /// The last validation for this head must have an acceptable native

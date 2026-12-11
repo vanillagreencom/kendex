@@ -78,10 +78,10 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
    ```
 
-   - A run that CI admits with a declared selector narrows when a head other than `[RESTACK_HEAD]` has a standing conflict pass in this worktree. The start takes the newest such head as its source and records it as `restack-conflict-source=` in the run's start record.
+   - A run that CI admits with a declared selector can narrow from the newest other head with a standing conflict pass in this worktree. The start records that dependency as `restack-conflict-source=`. When no earlier pass stands and merge-group CI admits the run, the start traces the candidate back through the guarded rewrite map until a hop does not link. The source is the head before the oldest linked rewrite. With no linked hop, the run keeps the whole-branch selection.
    - The narrowed run compares the resolved tree with the tree `git merge-tree --write-tree` writes for that source merged onto `[RESTACK_BASE]`, committed on `[RESTACK_BASE]`. It selects the paths that differ and what the selector reaches from them. The run records that comparison as `class-base` and gives it to the selector as `DEV_VALIDATE_BASE`. The class and docs verdict stay the whole branch's against `[RESTACK_BASE]`.
-   - The run keeps the whole-branch selection when no other head has a standing pass, when a read the narrowing makes fails, or when a path the trial merge conflicts on is not among the changed paths. A run that falls back to local validation keeps it too.
-   - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it. Publication accepts a narrowed pass only while its source's own conflict pass still stands.
+   - The run keeps the whole-branch selection when neither source is available, when a read the narrowing makes fails, or when a path the trial merge conflicts on is not among the changed paths. A run that falls back to local validation keeps it too.
+   - The selected checks still run on the combined tree, and required CI and the merge queue still prove the whole of it. When a narrowed pass cites an earlier conflict pass, publication requires that earlier pass to still stand.
 
    Without a selector, when required merge-group CI admits the pinned base and the project declares a range command, the entry runs that command over the whole branch against `[RESTACK_BASE]`. The worker pass covers the exact candidate and leaves the merge group's checks pending. The entry uses the project's local validation route when CI cannot cover the candidate or no worker command is declared.
 
