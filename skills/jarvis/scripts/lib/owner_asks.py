@@ -197,10 +197,20 @@ except FileNotFoundError:
   if contains_root "$common" ${skip_roots[@]+"${skip_roots[@]}"} ${probed[@]+"${probed[@]}"}; then
     continue
   fi
+  slot=0 shared=false
   for known in ${seen[@]+"${seen[@]}"}; do
-    [ "$known" != "$common" ] || continue 2
+    if [ "$known" = "$common" ]; then
+      shared=true
+      break
+    fi
+    slot=$((slot + 1))
   done
-  seen+=("$common")
+  if [ "${save_events:-false}" = true ]; then
+    event_wanted "$root" >>"$work/$slot.wanted"
+  fi
+  if [ "$shared" = false ]; then
+    seen+=("$common")
+  fi
 done
 # The reads are process starts, CPU work, so the host's online CPUs bound
 # how many run at once. A host that cannot count them reads one at a time.
@@ -245,6 +255,30 @@ read_mail() {
   fi
   return "$status"
 }
+# The events header reports the whole snapshot even for an --after read.
+# Check the mailbox identity before using a suffix as continuation evidence.
+read_event_box() {
+  local box=$1 output=$2 count=$3 first=$4
+  local args=(events --item overseer --root "$common" --box "$box")
+  event_after=$count
+  if [ -n "$event_after" ]; then
+    args+=(--after "$event_after")
+  fi
+  read_mail "${args[@]}" >"$output"
+  IFS= read -r event_header <"$output"
+  if [ -n "$event_after" ] && [[ "$event_header" =~ ^count=([0-9]+)\ first=([^[:space:]]*)$ ]] &&
+    { [ "${BASH_REMATCH[1]}" -lt "$event_after" ] ||
+      { [ "$event_after" -gt 0 ] && [ "${BASH_REMATCH[2]}" != "$first" ]; }; }; then
+    read_mail events --item overseer --root "$common" --box "$box" >"$output"
+    IFS= read -r event_header <"$output"
+    event_after=
+  fi
+}
+read_inward_events() {
+  inward="$job.inward"
+  read_event_box to-lane "$inward" "$1" "$2"
+  inward_after=$event_after inward_header=$event_header
+}
 started=0
 for common in ${seen[@]+"${seen[@]}"}; do
   if [ "$((started - joined))" -ge "$limit" ]; then
@@ -253,27 +287,65 @@ for common in ${seen[@]+"${seen[@]}"}; do
   job="$work/$started"
   (
     read_mail pending --item overseer --root "$common" --to owner >"$job.pending"
-    read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
-    inward=/dev/null
-    if [ "${include_closes:-false}" = true ]; then
-      inward="$job.inward"
-      read_mail events --item overseer --root "$common" --box to-lane >"$inward"
+    inward=/dev/null inward_after= inward_header= outward_after=
+    if [ "${save_events:-false}" = true ]; then
+      event_cursor to-overseer
+      outward_count=$saved_count outward_first=$saved_first
+      if [ "${include_closes:-false}" = true ]; then
+        event_cursor to-lane
+        # Compaction preserves the header. If an owed ask is no longer
+        # pending, reprove its retained ask and close before sending.
+        if [ -s "$job.wanted" ] && [ -n "$outward_count$saved_count" ]; then
+          missing="$(jq -Rn --rawfile pending "$job.pending" '
+            [$pending | split("\n")[] | select(length > 0) | fromjson | .id] as $live
+            | any(inputs; . as $ask | ($live | index($ask)) == null)' "$job.wanted")"
+          if [ "$missing" = true ]; then
+            outward_count= outward_first= saved_count= saved_first=
+          fi
+        fi
+        # A close removes the ask from pending. Only a whole outward read
+        # can recover private updates folded onto an older, now-closed ask.
+        if [ "${outward_count:-0}" -gt 0 ]; then
+          read_inward_events "$saved_count" "$saved_first"
+          closed="$(jq -Rn 'any(inputs | select(input_line_number > 1) | fromjson; .mail_class == "close")' "$inward")"
+          if [ "$closed" = true ]; then
+            outward_count= outward_first=
+          fi
+        fi
+      fi
+      read_event_box to-overseer "$job.outward" "$outward_count" "$outward_first"
+      outward_after=$event_after
+      if [ "${include_closes:-false}" = true ] && [ "$inward" = /dev/null ]; then
+        read_inward_events "$saved_count" "$saved_first"
+      fi
+    else
+      read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"
+      if [ "${include_closes:-false}" = true ]; then
+        inward="$job.inward"
+        read_mail events --item overseer --root "$common" --box to-lane >"$inward"
+      fi
     fi
     jq -cn --arg root "$common" --rawfile pending "$job.pending" --rawfile outward "$job.outward" --rawfile inward "$inward" \
-      --argjson include_closes "${include_closes:-false}" \
-      '{root: $root, pending: $pending,
+      --argjson include_closes "${include_closes:-false}" --argjson save_events "${save_events:-false}" \
+      --arg outward_after "$outward_after" --arg inward_after "$inward_after" --arg inward_header "$inward_header" \
+      'def owner_row:
+          select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
+          | with_entries(select((.key | IN("id", "kind", "origin", "presentation"))
+              or (($include_closes or $save_events) and (.key | IN("projection", "clarification")))))
+          | if .presentation then del(.presentation.question) else . end;
+       {root: $root, pending: $pending,
         outward: ($outward | split("\n")
-          | [.[0], (.[1:][] | select(length > 0) | fromjson
-              | select(.to == "owner" and (.kind == "ask" or (.kind == "notice" and .presentation.route != null)))
-              | with_entries(select((.key | IN("id", "kind", "origin", "presentation"))
-                  or ($include_closes and (.key | IN("projection", "clarification")))))
-              | if .presentation then del(.presentation.question) else . end
-              | tojson), ""]
+          | [.[0], (.[1:][] | select(length > 0) | fromjson | owner_row | tojson), ""]
           | join("\n"))}
        | if $include_closes then
            .closes = (reduce ($inward | split("\n") | .[1:][] | select(length > 0) | fromjson
                               | select(.mail_class == "close")) as $close
                             ({}; .[$close.re] = ($close | {id, replaced_by, by, answer_id})))
+         else . end
+       | if $save_events then
+           .eventRead = {outwardAfter: $outward_after, inwardAfter: $inward_after, inwardHeader: $inward_header,
+             open: (if $outward_after == "" then []
+                    else [$pending | split("\n")[] | select(length > 0) | fromjson | owner_row] end)}
          else . end'
   ) >"$job.out" 2>"$job.err" &
   pids+=("$!")
@@ -650,6 +722,7 @@ class Sources:
         self.session, self.settings = session, settings
         self.origin_deadline = None
         self.trace = None
+        self.control_events = None
         # Each file set is encoded at its first host read; a host read sends it once per destination and collect.
         self.closures = {}
 
@@ -759,14 +832,48 @@ class Sources:
             raise source_failure("project-list", target.key, error) from error
         return roots
 
+    @staticmethod
+    def event_cursors(history, wanted):
+        cases = []
+        for root, boxes in history.items():
+            for box, field in (("to-overseer", "outward"), ("to-lane", "inward")):
+                if field in boxes:
+                    count, first = watch.mailbox_header(boxes[field]["header"])
+                    cases.append(f'{shlex.quote(box + ":" + root)}) saved_count={count} saved_first={shlex.quote(first)} ;;')
+        asks = [f"{shlex.quote(root)}) printf '%s\\n' {shlex.join(ids)} ;;" for root, ids in (wanted or {}).items()]
+        return ('save_events=true\nevent_cursor() {\n  saved_count= saved_first=\n  case "$1:$common" in\n'
+                + "\n".join(cases) + '\n  esac\n}\nevent_wanted() {\n  case "$1" in\n'
+                + "\n".join(asks) + "\n  esac\n}\n")
+
+    @staticmethod
+    def resume_events(read, previous):
+        evidence = read.pop("eventRead")
+        outward = read["outward"]
+        if evidence["outwardAfter"]:
+            rows = {row["id"]: row for row in previous["outward"]["rows"]}
+            # Pending includes private updates folded onto earlier ask lines.
+            rows.update((row["id"], row) for row in evidence["open"])
+            rows.update((row["id"], row) for row in outward["rows"])
+            outward["rows"] = list(rows.values())
+        history = dict(previous, outward=outward)
+        if "closes" in read:
+            if watch.mailbox_header(evidence["inwardHeader"]) is None:
+                raise ValueError("mailbox-inward-header")
+            if evidence["inwardAfter"]:
+                read["closes"] = {**previous["inward"]["closes"], **read["closes"]}
+            history["inward"] = {"header": evidence["inwardHeader"], "closes": read["closes"]}
+        return history
+
     def mailboxes(self, target, roots, *, include_closes=False, selected_root=None, allow_missing=None,
-                  canonical_only=(), saved=None, partial=False, pending=None):
+                  canonical_only=(), saved=None, partial=False, pending=None, wanted=None):
         """Owner-ask evidence from each distinct overseer mailbox, in one call per destination."""
         if not roots:
             return []
         saved = saved or {}
         future, probe_roots, probe_canonical_only = pending if pending is not None else (None, (), ())
         paths = [*probe_roots, *roots]
+        history = self.control_events if target.host and target.host == self.settings.get("JARVIS_CONTROL_HOST") else None
+        prior = history.copy() if history is not None else None
         with self.bounded("prepare-mailboxes", target.key, "mailbox/lane-mail", target.key) as remaining:
             if target.host:
                 script = read_marker("mailbox-read") + "\n" + MAILBOX_READS
@@ -788,6 +895,8 @@ class Sources:
                       f"probe_count={len(probe_roots)}\n"
                       f"probe_canonical_only=({shlex.join(probe_canonical_only)})\n"
                       f"skip_roots=({shlex.join(saved)})\n" + script)
+            if prior is not None:
+                script = self.event_cursors(prior, wanted) + script
         timeout = None
         try:
             result = self.call(target, None, "mailbox", "lane-mail", [deadline_ns, clock, *paths],
@@ -822,6 +931,21 @@ class Sources:
             expected = [root for root in aliases if root not in saved and root not in overlap]
             if [read["root"] for read in reads] != (expected[:len(reads)] if timeout else expected):
                 raise ValueError("mailbox-reads")
+            updates = {}
+            for read in reads:
+                if "failure" in read:
+                    continue
+                root = read["root"]
+                try:
+                    read["outward"] = self.events(read["outward"])
+                    if prior is not None:
+                        updates[root] = self.resume_events(read, prior.get(root, {}))
+                except (ValueError, TypeError, KeyError) as error:
+                    failure = source_failure("mailbox/lane-mail", target.key, error)
+                    failure.diagnostic["root"] = root
+                    if not partial:
+                        raise failure from error
+                    read["failure"] = failure
             if overlap:
                 _, direct, direct_failure = future.result()
                 if direct_failure is not None:
@@ -860,6 +984,8 @@ class Sources:
                     detail = "\n".join(filter(None, ((stderr or "").strip(), error.record["detail"])))
                     refusal.diagnostic.update(root=read["root"], detail=detail)
                     read["failure"] = refusal
+            if history is not None:
+                history.update(updates)
         except Unavailable:
             raise
         except (ValueError, TypeError, KeyError) as error:
@@ -911,7 +1037,7 @@ class Sources:
         try:
             mailbox = {"destination": target.key, "root": record["root"],
                        "asks": [json.loads(line) for line in record["pending"].split("\n") if line],
-                       "own": own, "outward": self.events(record["outward"])}
+                       "own": own, "outward": record["outward"]}
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             raise source_failure("mailbox/lane-mail", target.key, error) from error
         if "closes" in record:
@@ -1237,6 +1363,7 @@ class Sources:
         origins = Sources(self.session, self.settings)
         origins.origin_deadline = self.session.deadline - DELIVERY_WRITE_MARGIN
         origins.trace = self.trace
+        origins.control_events = self.control_events
         if self.trace is not None:
             self.trace.origin_deadline = origins.origin_deadline
         verified, refused, remaining, undelivered = {}, set(), replies, []
@@ -1390,10 +1517,12 @@ class Sources:
         target = self.declared(destination)
         records, failure = [], None
         if target is not None:
+            wanted = {root: [presentation["route"]["ask"] for _, presentation in group]
+                      for root, group in roots.items()}
             try:
                 with self.step("locate-mailbox", destination):
                     records = self.mailboxes(target, list(roots), include_closes=True, allow_missing=stable_roots,
-                                             canonical_only=canonical_only, partial=True)
+                                             canonical_only=canonical_only, partial=True, wanted=wanted)
             except Unavailable as error:
                 failure = error
         by_path = {path: record for record in records for path in record["aliases"]}
@@ -1420,7 +1549,7 @@ class Sources:
         if "failure" in record:
             return None, record["failure"]
         try:
-            return presentation_mailbox(destination, record, self.events(record["outward"])), None
+            return presentation_mailbox(destination, record, record["outward"]), None
         except (ValueError, TypeError, KeyError, AttributeError) as error:
             return None, source_failure("mailbox/lane-mail", destination, error)
 
@@ -2163,6 +2292,20 @@ def main(args, session_type, refusal_type):
         with ExitStack() as stack:
             with trace.step("session-lock", "local", session.deadline) if trace else nullcontext():
                 stack.enter_context(session.locked())
+            state = None
+            control = settings.get("JARVIS_CONTROL_HOST")
+            resume = bool(control and args.action in ("list", "render", "deliver"))
+            if resume:
+                with owner.sources.step("read-owner-state", "local"):
+                    state = owner.read()
+                target = [control, settings.get("JARVIS_CONTROL_USER") or None]
+                cached = state.get("controlMailboxEvents", {})
+                previous = cached.get("boxes") if isinstance(cached, dict) and cached.get("target") == target else None
+                if not isinstance(previous, dict):
+                    previous = {}
+                owner.sources.control_events = previous.copy()
+                # A refreshed page's usual write saves its mailbox evidence.
+                state["controlMailboxEvents"] = {"target": target, "boxes": owner.sources.control_events}
             if args.action == "present":
                 result = owner.sources.present(args.destination, args.root, args.id, args.reserved)
                 state = owner.read()
@@ -2171,16 +2314,20 @@ def main(args, session_type, refusal_type):
             elif args.action == "deliver":
                 with owner.sources.step("deliver-presented", "local"):
                     result = owner.sources.deliver_presented()
-                if result["delivered"] or result["followups"] or result["bindings"]:
+                changed = result["delivered"] or result["followups"] or result["bindings"]
+                if changed or (resume and previous != owner.sources.control_events):
                     with owner.sources.step("update-owner-state", "local"):
-                        state = owner.read()
-                        owner.forget(state)
+                        if state is None:
+                            state = owner.read()
+                        if changed:
+                            owner.forget(state)
                         session.write(state)
             elif args.action == "list":
-                state = owner.read()
+                if state is None:
+                    state = owner.read()
                 result = owner.page(state, args.view, args.cursor)
             elif args.action == "render":
-                result = owner.render(owner.read())
+                result = owner.render(state if state is not None else owner.read())
             else:
                 state = owner.read()
                 request = json.loads(data)

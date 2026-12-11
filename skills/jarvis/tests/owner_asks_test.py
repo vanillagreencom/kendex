@@ -1587,7 +1587,7 @@ os.execvp(argv[0], argv)
             record, = reader.mailboxes(owner_asks.watch.Destination("local", None, None), [str(self.home)])
         self.assertEqual([(ask["id"], ask["text"]) for ask in map(json.loads, record["pending"].splitlines())],
                          [(active, "Question still open")])
-        outward = reader.events(record["outward"])
+        outward = record["outward"]
         self.assertEqual(outward["header"], full.stdout.partition("\n")[0])
         self.assertEqual([ask["id"] for ask in outward["rows"]], [active, closed])
         self.assertTrue(all("text" not in ask for ask in outward["rows"]))
@@ -2090,6 +2090,99 @@ sys.exit(result.returncode)
         phases = [row for row in trace["steps"] if row["destination"] == "ssh:fixture" and "subprocess_deadline_s" in row]
         self.assertEqual([row["step"] for row in phases], ["ssh-start", "login-shell", "package-start", "mailbox-read"])
         self.assertGreaterEqual(phases[0]["duration_s"], 3)
+
+    def test_control_mailbox_reads_resume_for_delivery_and_console_and_reset_when_shortened(self):
+        origin, ask, notice = self.owner_presentation(stable=True, destination="ssh:fixture")
+        self.register(self.registry, self.home)
+        later = self.mail(origin, "ask", "May the second change ship?", "--to", "owner", "--options", "a,b",
+                          "--recommend", "a", "--effect", "none")
+        box = origin / "tmp/lane-mail/overseer"
+        paths = {name: box / (name + ".jsonl") for name in ("to-overseer", "to-lane")}
+        # The real reader must cross a large history even though only the
+        # original questions and their receipts matter to Jarvis.
+        counts = {}
+        for name, path in paths.items():
+            prefix = path.read_text() if path.exists() else ""
+            with path.open("a") as stream:
+                for index in range(256):
+                    stream.write(json.dumps({"id": f"history-{index}", "kind": "notice",
+                                             "from": "overseer", "to": "owner", "at": "2026-01-01T00:00:00Z",
+                                             "text": "h" * 4096}) + "\n")
+            self.assertGreaterEqual(path.stat().st_size, 1024 * 1024)
+            counts[name] = prefix.count("\n") + 256
+
+        account = self.root / "control-account"
+        control_account(self.executable, self.bin, account, [origin])
+        (self.home / "kendex.settings.toml").write_text(
+            '[env]\nJARVIS_CONTROL_HOST="fixture"\nJARVIS_CONTROL_USER="overseer"\n')
+        self.ssh('#!/bin/sh\ncase "$2" in\n'
+                 '  *"owner-asks: phase=login-shell"*) printf "%s\\n" "$1" >> "$CONTROL_READS" ;;\n'
+                 'esac\nexec sh -c "$2"\n')
+        startup, event_log, control_log = (self.root / name for name in ("startup", "event-calls", "control-calls"))
+        startup.write_text('''(
+if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ] && [ "$PWD" = "$CONTROL_ORIGIN" ]; then
+    box= after=whole
+    while [ "$#" -gt 1 ]; do
+        case "$1" in
+            --box) box=$2 ;;
+            --after) after=$2 ;;
+        esac
+        shift
+    done
+    printf '%s %s\\n' "$box" "$after" >> "$EVENT_READS"
+fi
+)
+''')
+        self.env.update(ACCOUNT=str(account), JARVIS_OWNER_ASK_BUDGET="12", BASH_ENV=str(startup),
+                        EVENT_READS=str(event_log), CONTROL_READS=str(control_log), CONTROL_ORIGIN=str(origin),
+                        XDG_CONFIG_HOME=str(self.root / "config"), XDG_DATA_HOME=str(self.root / "data"),
+                        XDG_CACHE_HOME=str(self.root / "cache"))
+
+        def read(action, expected):
+            event_log.write_text("")
+            control_log.write_text("")
+            result, body = self.run_cli(action)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertEqual(control_log.read_text().splitlines(), ["fixture"])
+            self.assertCountEqual(event_log.read_text().splitlines(), expected)
+            return body
+
+        def delivered(expected, reply, sequence):
+            body = read("deliver", expected)
+            self.assertEqual((body["delivered"], body["undelivered"]), ([reply], []))
+            answer, = [row for row in self.box(origin, "to-lane") if row.get("delivery_id") == f"C123:1.{sequence:06d}"]
+            self.assertEqual((answer["kind"], answer["re"], answer["text"]), ("answer", ask, "Choose a."))
+            self.assertIn(reply, [row["re"] for row in self.box(self.home, "to-lane") if row["kind"] == "owner-delivered"])
+
+        body = read("deliver", [f"{name} whole" for name in paths])
+        self.assertEqual((body["delivered"], body["undelivered"]), ([], []))
+        reply = self.queue_notice_reply(notice, 2)
+        delivered([f"{name} {count}" for name, count in counts.items()], reply, 2)
+
+        # A later private presentation changes an older question without
+        # adding a public event at the new line. Fresh pending sees the fold.
+        self.command([LANE_MAIL, "present", "--item", "overseer", "--id", later, "--presenter", "slack:second"],
+                     origin).check_returncode()
+        page = read("list", [f"to-overseer {counts['to-overseer']}"])
+        self.assertEqual(page.get("unread", []), [])
+        self.assertCountEqual([row["what"] for row in page["rows"]], ["Which option?", "May the second change ship?"])
+
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", later], origin).check_returncode()
+        reply = self.queue_notice_reply(notice, 3)
+        delivered([f"to-lane {counts['to-lane']}", "to-overseer whole"], reply, 3)
+
+        for name, path in paths.items():
+            path.write_text("".join(json.dumps(row) + "\n" for row in self.box(origin, name)
+                                    if not row["id"].startswith("history-") and later not in (row["id"], row.get("re"))))
+        reply = self.queue_notice_reply(notice, 4)
+        delivered([f"to-overseer {counts['to-overseer'] + 1}", f"to-lane {counts['to-lane'] + 2}",
+                   "to-overseer whole", "to-lane whole"], reply, 4)
+
+        answer, = [row["id"] for row in self.box(origin, "to-lane") if row.get("delivery_id") == "C123:1.000004"]
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask, "--answer-id", answer],
+                     origin).check_returncode()
+        reply = self.queue_notice_reply(notice, 5)
+        delivered([f"{name} whole" for name in paths], reply, 5)
 
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
