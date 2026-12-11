@@ -70,6 +70,7 @@ pub enum Dialog {
     BypassConsent,
     AutoModeMigration,
     AutocompactDefault,
+    AccountSwitch,
     #[default]
     Other,
 }
@@ -77,14 +78,16 @@ pub enum Dialog {
 impl Dialog {
     /// The step a person takes in the account, as a refusal's `step=` names
     /// it; a dialog no recorded drawing names gives the person no step, so
-    /// it is the launch's failure, never a step to wait for.
+    /// it is the launch's failure, never a step to wait for. The account
+    /// question is asked of one session, never of the account, so it has
+    /// no step either: the launch environment turns it off.
     pub fn step(self) -> Option<&'static str> {
         match self {
             Dialog::FolderTrust => Some("folder-trust"),
             Dialog::BypassConsent => Some("bypass-consent"),
             Dialog::AutoModeMigration => Some("auto-mode-migration"),
             Dialog::AutocompactDefault => Some("autocompact-default"),
-            Dialog::Other => None,
+            Dialog::AccountSwitch | Dialog::Other => None,
         }
     }
 }
@@ -159,6 +162,84 @@ fn claude_autocompact_default(slice: &str) -> bool {
         })
         && choices.next() == Some("Apply (all models)")
         && rows.any(|row| row == "Autocompact now defaults to 400k tokens")
+}
+
+/// A row of a drawn dialog: the whole row, or a row between a fixed start
+/// and end around a value such as an account.
+#[derive(Clone, Copy)]
+enum Drawn {
+    Is(&'static str),
+    Around(&'static str, &'static str),
+}
+
+impl Drawn {
+    fn matches(self, row: &str) -> bool {
+        match self {
+            Drawn::Is(text) => row == text,
+            Drawn::Around(start, end) => {
+                row.len() > start.len() + end.len() && row.starts_with(start) && row.ends_with(end)
+            }
+        }
+    }
+}
+
+/// Claude Code's question before it continues a session another account
+/// started, and the confirmation behind its copy choice: each as its
+/// question rows, then its choices in drawn order, from two lane panes
+/// resumed on another account.
+const ACCOUNT_SWITCH: &[(&[Drawn], &[Drawn])] = &[
+    (
+        &[
+            Drawn::Around("Started as ", ""),
+            Drawn::Around("Logged in as ", ""),
+        ],
+        &[
+            Drawn::Is("Exit Claude Code"),
+            Drawn::Is("Change login"),
+            Drawn::Around("Copy to ", " and continue"),
+        ],
+    ),
+    (
+        &[Drawn::Around("Copy this session to ", "?")],
+        &[Drawn::Is("Continue"), Drawn::Is("Go Back")],
+    ),
+];
+
+/// Whether [`ACCOUNT_SWITCH`] holds the pane: a dialog's rows end the
+/// slice, blank rows aside, and one choice carries the chooser's `❯`, so a
+/// reply that quotes the dialog above the composer is not read as one. No
+/// hook event reports either question, their choices are unnumbered and no
+/// footer under them was recorded, so the `ASKING` rule cannot be relied
+/// on: the rows are read here, before that rule, as the other startup
+/// questions are.
+///
+/// Claude Code 2.1.339 added the question and
+/// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`, which the launch sets. This reader
+/// guards a Claude Code that draws the question without honoring the
+/// variable, so such a launch ends unconfirmed naming `account-switch`.
+/// Remove it when the fleet's reading shows the variable suppresses the
+/// question on every supported Claude Code, or when the question's drawing
+/// changes.
+fn claude_account_switch(slice: &str) -> bool {
+    let rows: Vec<&str> = slice
+        .lines()
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
+        .collect();
+    ACCOUNT_SWITCH.iter().any(|&(question, choices)| {
+        let Some(at) = rows.len().checked_sub(question.len() + choices.len()) else {
+            return false;
+        };
+        let (asked, offered) = rows[at..].split_at(question.len());
+        asked
+            .iter()
+            .zip(question)
+            .all(|(row, want)| want.matches(row))
+            && offered.iter().zip(choices).all(|(row, want)| {
+                want.matches(row.strip_prefix('❯').map_or(*row, str::trim_start))
+            })
+            && offered.iter().filter(|row| row.starts_with('❯')).count() == 1
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1068,6 +1149,11 @@ fn judge_slice(
             dialog: Dialog::AutocompactDefault,
         };
     }
+    if harness == Harness::Claude && claude_account_switch(slice) {
+        return State::Asking {
+            dialog: Dialog::AccountSwitch,
+        };
+    }
     if is_asking(slice, harness) {
         if slice.lines().any(|l| RATE_LIMIT_SWITCH.is_match(l))
             && slice.lines().any(|l| DIALOG_ROW.is_match(l))
@@ -1178,6 +1264,77 @@ mod tests {
                 judge(&input, harness, &ProcessReading::HarnessUp, None) == expected,
                 named,
                 "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_account_switch_reads_its_question_and_its_copy_confirmation() {
+        // The rows read in two lane panes resumed on another account, under
+        // the resumed transcript; the address stands in for the elided one.
+        let question = "❯ fix the build
+
+● The build passes.
+
+  Started as another account
+  Logged in as ai6@example.com
+
+  ❯ Exit Claude Code
+    Change login
+    Copy to ai6@example.com and continue";
+        let confirmation = "❯ fix the build
+
+● The build passes.
+
+  Copy this session to ai6@example.com?
+
+    Continue
+  ❯ Go Back";
+        // The idle composer and footer the `claude-tmux-idle` capture draws,
+        // its rules shortened, under a reply that quotes the dialog.
+        let composer = "\n\n─────────────────────────────────────────────\n❯\u{a0}\n─────────────────────────────────────────────\n  claude (🌳 master*) Sonnet 5.5\n  ⏸ manual mode on\n";
+        let named = State::Asking {
+            dialog: Dialog::AccountSwitch,
+        };
+        assert_eq!(Dialog::AccountSwitch.step(), None);
+        for (input, harness, want_named) in [
+            (question.to_owned(), Harness::Claude, true),
+            (confirmation.to_owned(), Harness::Claude, true),
+            (format!("{question}\n\n"), Harness::Claude, true),
+            (
+                question.replace("    Change login\n", ""),
+                Harness::Claude,
+                false,
+            ),
+            (
+                confirmation.replace("  ❯ Go Back", "  ❯ Yes, copy and exit"),
+                Harness::Claude,
+                false,
+            ),
+            (
+                question.replace("  ❯ Exit Claude Code\n", ""),
+                Harness::Claude,
+                false,
+            ),
+            (
+                question.replace("  ❯ Exit", "    Exit"),
+                Harness::Claude,
+                false,
+            ),
+            (question.to_owned(), Harness::Codex, false),
+        ] {
+            assert_eq!(
+                judge(&input, harness, &ProcessReading::HarnessUp, None) == named,
+                want_named,
+                "{harness} {input}"
+            );
+        }
+        for quoted in [question, confirmation] {
+            let screen = format!("{quoted}{composer}");
+            assert_eq!(
+                judge(&screen, Harness::Claude, &ProcessReading::HarnessUp, None),
+                State::Idle,
+                "{screen}"
             );
         }
     }

@@ -556,6 +556,7 @@ Tell the owner of a second failure.
 
 - `reason=relaunch-pending`: the watch's wall relaunch is still out.
   - Its job owns completion while it runs. Once the job ends with its launch unconfirmed, the reconcile duty owns it.
+  - Once its launch ends unconfirmed and `ORCH_WATCH_START_STALL_SECS` passes from the attempt's start, § `start-stalled` reports it, and the overseer reads the pane as that section says.
   - Read the log, keep the window, and start no second recovery.
 - A launch the runtime holds open over an unanswered preparation step follows [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 - A record with `prepare.log` belongs to a background job.
@@ -567,7 +568,7 @@ Tell the owner of a second stuck preparation.
 
 ### `start-stalled`
 
-`EVENT start-stalled [ITEM] age=[SECONDS]`: the lane never started its workflow. `ORCH_WATCH_START_STALL_SECS` passed since the record's `running_at` with no status file under its `mail_root`. For a host kind that declares `files=none`, it passed with no open pull request and no push on the item branch. The line repeats every `ORCH_OVERSEER_MARK_REPEAT` passes while it stands, so a line already acted on needs nothing more.
+`EVENT start-stalled [ITEM] age=[SECONDS]`: the lane never started its workflow. `ORCH_WATCH_START_STALL_SECS` passed since the record's `running_at` with no status file under its `mail_root`, or since its attempt's start (`session_since`, else `launched_at`) for a local or `files=verb` lane left `preparing` with no `running_at` after its launch ended. For a host kind that declares `files=none`, it passed with no open pull request and no push on the item branch. The line repeats every `ORCH_OVERSEER_MARK_REPEAT` passes while it stands, so a line already acted on needs nothing more.
 
 - A cloud lane (`files=none`): send it one directive. The watch bounds it as § `lane-stalled` says.
 - A host kind that declares `files=verb`: the watch reads its status file through the provider. A failed read is `start-stall-unread` on the duty's `watch-step-failed` line, with no event.

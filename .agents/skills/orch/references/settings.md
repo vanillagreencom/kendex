@@ -328,7 +328,7 @@ The keys' rules, in the table's order:
 | `ORCH_WATCH_TAIL_LINES` | Pane lines a lane event carries. |
 | `ORCH_WATCH_PREPARE_SECS` | Seconds a lane may read `preparing` before `lane-prepare-stuck`. |
 | `ORCH_DIRECTIVE_UNREAD_SECS` | Seconds a sent directive may stay unread before `directive-unread`. |
-| `ORCH_WATCH_START_STALL_SECS` | Seconds since `running_at` with no status file before `start-stalled`. |
+| `ORCH_WATCH_START_STALL_SECS` | Seconds since `running_at` with no status file before `start-stalled`, or since the attempt's start (`session_since`, else `launched_at`) for a lane left `preparing` with no `running_at` after its launch ended. |
 | `ORCH_WATCH_LANE_STALL_SECS` | Seconds a cloud lane's head and status may stand before `lane-stalled`. |
 | `ORCH_CLOUD_STALL_MINUTES` | Minutes a stalled cloud lane's directive may stay unanswered before the watch closes the lane. |
 | `ORCH_WATCH_LANE_AGE_SECS` | Seconds past `launched_at` before `lane-long`. |

@@ -181,7 +181,9 @@ pub enum Event {
         id: String,
         age: u64,
     },
-    /// `age` in seconds.
+    /// A lane that never started its workflow: `age` is seconds since its
+    /// `running_at`, or since its attempt's start (`session_since`, else
+    /// `launched_at`) for a lane left `preparing` after its launch ended.
     StartStalled {
         item: String,
         age: u64,
