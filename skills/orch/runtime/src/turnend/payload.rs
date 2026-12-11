@@ -55,8 +55,20 @@ pub struct Payload {
     value: Value,
 }
 
-/// The cause a payload is refused with.
-pub struct Invalid(pub String);
+/// The cause a payload is refused with, and whether that payload still set
+/// `stop_hook_active`: a payload that parses as an object says its turn end
+/// was continued even where another field it carries is refused.
+pub struct Invalid(pub String, bool);
+
+impl Invalid {
+    fn of(cause: String) -> Invalid {
+        Invalid(cause, false)
+    }
+
+    pub fn continued(&self) -> bool {
+        self.1
+    }
+}
 
 impl Payload {
     /// The payload `bytes` hold, decoded for `usage` where that arm reads
@@ -69,26 +81,33 @@ impl Payload {
         let value = match values.next() {
             None => Value::Null,
             Some(Ok(value)) => value,
-            Some(Err(e)) => return Err(Invalid(e.to_string())),
+            Some(Err(e)) => return Err(Invalid::of(e.to_string())),
         };
         if let Some(next) = values.next() {
-            return Err(Invalid(match next {
+            return Err(Invalid::of(match next {
                 Ok(_) => "the payload holds more than one JSON document".to_owned(),
                 Err(e) => e.to_string(),
             }));
         }
         if !matches!(value, Value::Object(_) | Value::Null) {
-            return Err(Invalid(format!(
+            return Err(Invalid::of(format!(
                 "the payload is a {}, not an object",
                 kind(&value)
             )));
         }
+        let active = value.get("stop_hook_active") == Some(&Value::Bool(true));
+        Payload::fields(value, active, usage).map_err(|Invalid(cause, _)| Invalid(cause, active))
+    }
+
+    /// The fields of the object `value`, whose `stop_hook_active` read
+    /// `active`.
+    fn fields(value: Value, active: bool, usage: bool) -> Result<Payload, Invalid> {
         let field = |name: &str| value.get(name).filter(|v| !v.is_null());
         let text_of = |name: &str| -> Result<String, Invalid> {
             match field(name) {
                 None => Ok(String::new()),
                 Some(Value::String(s)) => Ok(s.clone()),
-                Some(other) => Err(Invalid(format!(
+                Some(other) => Err(Invalid::of(format!(
                     "{name} is a {}, not a string",
                     kind(other)
                 ))),
@@ -101,7 +120,6 @@ impl Payload {
                 text_of(second)
             }
         };
-        let active = value.get("stop_hook_active") == Some(&Value::Bool(true));
         let subagent = value.get("hook_event_name").and_then(Value::as_str) == Some("SubagentStop")
             || !(text_of("agent_id")? + &text_of("agent_type")?).is_empty();
         let transcript = either("transcript_path", "transcriptPath")?;
@@ -112,7 +130,7 @@ impl Payload {
             Some(window) => {
                 let size = window.get("context_window_size").unwrap_or(window);
                 Some(whole(size).ok_or_else(|| {
-                    Invalid(format!(
+                    Invalid::of(format!(
                         "context_window {window} must be a positive whole number or an object with a positive whole-number context_window_size"
                     ))
                 })?)
@@ -184,7 +202,7 @@ impl Payload {
         let args = match self.value.get("toolArgs") {
             None | Some(Value::Null) => return Ok(String::new()),
             Some(Value::String(encoded)) => serde_json::from_str::<Value>(encoded)
-                .map_err(|e| Invalid(format!("toolArgs: {e}")))?,
+                .map_err(|e| Invalid::of(format!("toolArgs: {e}")))?,
             Some(args) => args.clone(),
         };
         Ok(args

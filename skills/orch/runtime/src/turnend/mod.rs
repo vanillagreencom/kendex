@@ -207,10 +207,8 @@ struct Turn {
     /// Whether a launched lane's call is its lead, asked once at the head
     /// of the judgement; the lead's for any other call.
     seat: Seat,
-    /// A continued turn, a tool call, a row and the lane arm report what the
-    /// lane cannot clear and pass: holding a continued turn is the loop
-    /// `stop_hook_active` exists to end, and a halt the lane could clear only
-    /// with the tool call it refuses.
+    /// Whether a gap the lane cannot clear is reported and passed rather
+    /// than held: [`reported`].
     reported: bool,
     stderr: String,
     /// The cursor move a refusal carrying mail makes once written.
@@ -408,12 +406,18 @@ fn judge(
 ) -> Flow {
     let mut arm = Arm::parse(arm, event).map_err(|word| turn.refuse(Said::Arm(word), ""))?;
     turn.arm = Some(arm.clone());
+    // A payload this install cannot read is a gap like any other the lane
+    // cannot clear here, since the remedy is a newer install: refusing the
+    // tool calls would refuse the restack that brings one.
     let mut bytes = Vec::new();
     if let Err(e) = stdin.read_to_end(&mut bytes) {
-        return Err(turn.refuse(Said::PayloadUnreadable, &e.to_string()));
+        turn.reported = reported(&arm, false);
+        return Err(turn.stall(Said::PayloadUnreadable, &e.to_string()));
     }
-    let payload = Payload::decode(&bytes, arm == Arm::Usage)
-        .map_err(|invalid| turn.refuse(Said::PayloadInvalid, &invalid.0))?;
+    let payload = Payload::decode(&bytes, arm == Arm::Usage).map_err(|invalid| {
+        turn.reported = reported(&arm, arm == Arm::Stop && invalid.continued());
+        turn.stall(Said::PayloadInvalid, &invalid.0)
+    })?;
     if payload.model_switch && arm == Arm::Stop {
         arm = Arm::ModelSwitch;
         turn.arm = Some(arm.clone());
@@ -425,7 +429,7 @@ fn judge(
     }
     turn.caller = caller(turn, &arm, vars, &payload);
     let continued = arm == Arm::Stop && payload.active;
-    turn.reported = continued || matches!(arm, Arm::Halt | Arm::Row { .. } | Arm::Lane);
+    turn.reported = reported(&arm, continued);
     // Lane mail belongs to the lane lead: a subagent's finished call,
     // session start or prompt is handed none and acknowledges none, so the
     // lead's own run still finds it unread.
@@ -463,6 +467,15 @@ fn judge(
         answer.stderr.push_str(&std::mem::take(&mut turn.stderr));
     }
     result
+}
+
+/// Whether `arm`, a continued turn end where `continued`, reports what the
+/// lane cannot clear and passes: a continued turn, a tool call, a row and
+/// the lane arm do. Holding a continued turn is the loop `stop_hook_active`
+/// exists to end, and a halt the lane could clear only with the tool call
+/// it refuses.
+fn reported(arm: &Arm, continued: bool) -> bool {
+    continued || matches!(arm, Arm::Halt | Arm::Row { .. } | Arm::Lane)
 }
 
 /// Who made the call: the payload names a subagent on every harness, and
