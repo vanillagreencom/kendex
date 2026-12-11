@@ -216,10 +216,13 @@ fn awaiting_reset(doc: &serde_json::Map<String, Value>, item: &str) -> Option<Va
 /// A launched lane's account mark at its turn end, once its context mark
 /// held nothing: the account its credential bills, judged by the one account
 /// judge, this binary's `lane pick`, asked as one child under the ceiling.
-/// The turn end reads the judge's reply and counts a `rate_limited` record
-/// it judged room or walled as at the mark. A hosted lane's account is the controller's to measure. An
-/// account at its mark is refused with the handoff; every other answer but
-/// room is told and passed, never read as room.
+/// The judge answers a read the provider refused with a 429 from its kept
+/// window figures, room while they are young enough to vouch for it, and
+/// the turn end counts the refused read at the mark where the judge found
+/// the figure too old, a credit balance, or walled. A hosted lane's
+/// account is the controller's to measure. An account at its mark is
+/// refused with the handoff; every other answer but room is told and
+/// passed, never read as room.
 pub(super) fn account_mark(
     turn: &mut Turn,
     judge: &marks::Judge<'_>,
@@ -491,12 +494,11 @@ enum Told {
         bucket: String,
     },
     /// A usage read the provider refused with a 429, which the listing
-    /// answers from its last kept figure for up to five hours: counted at
-    /// the mark whatever that figure's room, since the account can drain
-    /// past the mark behind it, a missed handoff stops every lane on the
-    /// account, and an unneeded one costs a relaunch. The last figure's
-    /// headroom, its binding bucket and its age in seconds, where the
-    /// record states one.
+    /// answers from its last kept figure for up to five hours, where the
+    /// judge found that figure walled, too old for the account's spend not
+    /// to have drained it past the mark, or a credit balance or grant, which
+    /// no drain bounds. The last figure's headroom, its
+    /// binding bucket and its age in seconds, where the record states one.
     Refused {
         last: String,
         bucket: String,
@@ -509,9 +511,10 @@ enum Told {
 /// The pick's run read as the mark's answer. The verb answers every
 /// judgement at status 0, the judge's exit inside its reply: 0 room; 3 a
 /// mark reached, or the owner's word refusing the account; 4 no account
-/// of the inventory; 7 a cloud account no repository rule gives this
-/// checkout. A record whose `status` is `rate_limited` at 0 or walled at 3
-/// is [`Told::Refused`]. A run killed at the ceiling is a timeout; any other status,
+/// of the inventory; 5 unmeasured; 7 a cloud account no repository rule
+/// gives this checkout. A walled record whose `status` is `rate_limited`,
+/// and an unmeasured one whose `detail` leads with the judge's
+/// `usage-stale` key, are [`Told::Refused`]. A run killed at the ceiling is a timeout; any other status,
 /// exit or reply nobody can read is an account nothing measured.
 fn told(read: agent_runtime::Result<Output>) -> Told {
     let out = match read {
@@ -557,7 +560,6 @@ fn told(read: agent_runtime::Result<Output>) -> Told {
     };
     let rate_limited = record["status"] == "rate_limited";
     match exit {
-        0 if rate_limited => refused(),
         0 => Told::Room,
         3 => {
             let bucket = text("binding_bucket");
@@ -577,6 +579,7 @@ fn told(read: agent_runtime::Result<Output>) -> Told {
             }
         }
         4 => Told::Gap("unlisted", stderr),
+        5 if detail.starts_with("usage-stale ") => refused(),
         7 => Told::Gap("cloud-repo-unset", detail),
         _ => Told::Gap("unmeasured", stderr),
     }

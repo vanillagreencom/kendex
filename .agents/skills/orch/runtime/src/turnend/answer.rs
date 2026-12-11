@@ -1006,7 +1006,7 @@ impl Said {
                 mark,
                 instruction,
             } => format!(
-                "The provider refused this account's usage read with HTTP 429. Its last figure, {last} percent headroom on the binding bucket {bucket}, {}, is not the account now. A refused read counts as at the ORCH_HANDOFF_HEADROOM_PCT mark of {mark}, whatever that figure says. No handoff record stands. Hand this lane off at the next safe point before the account reaches its limit.\n{instruction}",
+                "The provider refused this account's usage read with HTTP 429. Its last figure, {last} percent headroom on the binding bucket {bucket}, {}, is not the account now: it is too old for the account's spend, too near the ORCH_HANDOFF_HEADROOM_PCT mark of {mark}, or a credit balance, none of which vouches for room, so the refused read counts as at that mark. No handoff record stands. Hand this lane off at the next safe point before the account reaches its limit.\n{instruction}",
                 age.map_or_else(
                     || "of unknown age".to_owned(),
                     |age| format!("taken {age} seconds ago")
