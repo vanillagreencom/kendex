@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import secrets
 import select
 import shlex
 from pathlib import Path
@@ -283,19 +284,26 @@ class Producer(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
 
         def own(ask_id, words, verb="resolve", sender="owner"):
-            key = "jarvis-answer-%s-%s" % (ask_id, hashlib.sha256(words.encode()).hexdigest()[:12])
+            key = "jarvis-answer-%s-%s" % (ask_id, secrets.token_hex(6))
             records.joinpath(key).write_text("")
             answer(ask_id, words, key, verb, sender)
             return key
 
-        answered_by_jarvis, ruled = ask("question Jarvis answers twice"), ask("question Jarvis rules on")
+        answered_by_jarvis, ruled = ask("question Jarvis answers three times"), ask("question Jarvis rules on")
         delivered = {}
         for label in ("unrecorded", "relay", "console", "path"):
             delivered[label] = ask(label + " question")
-        # A second, different answer to the closed ask lands as a late reply
-        # under its own key; the ruling is Jarvis's own words.
-        own_keys = [own(answered_by_jarvis, "yes"), own(answered_by_jarvis, "no, after review"),
-                    own(ruled, "no", "send", "jarvis")]
+        # Each reply takes its own key, so the owner's return to an earlier
+        # answer still lands, as a late reply to the closed ask; the ruling is
+        # Jarvis's own words.
+        own_keys = [own(answered_by_jarvis, words) for words in ("yes", "no", "yes")]
+        # A retry of one reply reuses its key and lands nothing new.
+        answer(answered_by_jarvis, "yes", own_keys[2])
+        own_keys.append(own(ruled, "no", "send", "jarvis"))
+        _, lane = self.native_events(self.peer, "to-lane")
+        self.assertEqual([(row["delivery_id"], row["text"]) for row in lane
+                          if row["kind"] == "answer" and row["re"] == answered_by_jarvis],
+                         list(zip(own_keys[:3], ("yes", "no", "yes"))))
         answer(delivered["unrecorded"], "yes", "jarvis-answer-" + delivered["unrecorded"])
         answer(delivered["relay"], "yes", "C1:relay", "send")
         answer(delivered["console"], "yes", "owner-ask-console", "send")
