@@ -1500,6 +1500,7 @@ fn close_leaves_approved_shared_boxes_open_and_completes_ordinary_items() {
 case "$1 $2" in
   'graphql --query') printf '%s\n' '{"issue":{"description":"## Done when\n- [ ] Branch proof","state":{"name":"In Progress","type":"started"}}}' ;;
   'issues get') printf '%s\n' '{"description":"## Done when\n- [ ] Mirror proof"}' ;;
+  'issues description-history') printf '%s\n' '{"issue":{"createdAt":"2026-09-20T00:00:00Z","description":"## Done when\n- [ ] Branch proof","history":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}' ;;
   'done-when parse') printf '%s\n' '{"description":"","ticked":0,"errors":[],"boxes":[{"number":1,"checked":false,"post_merge":false,"text":"Branch proof"}],"unmet_branch_boxes":[1],"missing_evidence_boxes":[]}' ;;
   'issues complete')
     trail="${0%/*}/writes"
@@ -1524,7 +1525,8 @@ esac
     let pull = |number, body| {
         json!({
             "number": number, "state": "closed", "title": "Delivery", "body": body,
-            "merged_at": "2026-10-01T00:00:00Z", "merge_commit_sha": null,
+            "created_at": "2026-09-30T00:00:00Z", "merged_at": "2026-10-01T00:00:00Z",
+            "merge_commit_sha": null,
             "author_association": "OWNER", "user": null,
             "head": {"ref": "ken-1", "sha": "0", "repo": null},
             "base": {"ref": "main", "sha": "0"}
