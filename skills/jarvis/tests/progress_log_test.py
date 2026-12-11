@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from mail_world import BASH, REPO, SCRIPTS, MailWorld, make_project
@@ -1699,6 +1700,30 @@ class ProgressLog(ProgressLogCommands):
                                "state/archive/h.md"], self.home)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stderr.split("=", 1)[0], "progress-log: index-unwritable")
+
+    def test_linked_archive_prunes_only_inside_the_home(self):
+        # Each row: where state/archive links to, then whether an expired
+        # unindexed succession copy there is removed once FILE is indexed.
+        copy = "handoff-" + "a" * 32 + ".md"
+        rows = (("inside the home", "jarvis/archive", True),
+                ("outside the home", self.root / "outside/archive", False))
+        for name, target, removed in rows:
+            with self.subTest(row=name):
+                shutil.rmtree(self.home / "state")
+                shutil.rmtree(self.root / "outside", ignore_errors=True)
+                link = self.home / "state/archive"
+                archive = link.parent / target
+                archive.mkdir(parents=True)
+                link.parent.mkdir(exist_ok=True)
+                link.symlink_to(target, target_is_directory=True)
+                archive.joinpath("h.md").write_text("# Handoff\n")
+                expired = time.time() - 73 * 3600
+                archive.joinpath(copy).write_text("# Handoff\n")
+                os.utime(archive / copy, (expired, expired))
+                result = self.progress("--archived", "state/archive/h.md")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(sorted(path.name for path in archive.iterdir()),
+                                 sorted(["INDEX.md", "h.md"] + ([] if removed else [copy])))
 
     def test_archive_facts_and_import(self):
         # Retained facts are expected independently of the parser; the index

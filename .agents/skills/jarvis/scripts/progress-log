@@ -77,7 +77,8 @@ See workflows/tasks.md.
 the selected handoff, adds or enriches FILE's line in that archive's INDEX.md in the
 form of references/long-session.md § Handoff. New rows are dated by FILE's
 records; retained rows keep their dates and provenance fields. Once FILE is
-indexed, expired unindexed succession copies are removed. Keys: archive-outside,
+indexed, expired unindexed succession copies are removed from an archive that
+resolves inside the home. Keys: archive-outside,
 archive-missing, archive-unreadable, index-unwritable, archive-cleanup-failed.
 Success prints the line after `progress-log: indexed `.
 
@@ -600,10 +601,9 @@ def retire_action(home, item, comment_id):
         raise Refusal("tracker-comment-unconfirmed", comment_id)
 
 
-def index(handoff, archived):
+def index(home, handoff, archived):
     """Index archived in place, or import its retained row from the source archive."""
-    selected_archive = archive_dir(handoff)
-    archive = selected_archive.resolve()
+    archive = archive_dir(handoff).resolve()
     archived = archived.resolve()
     if archive not in archived.parents:
         raise Refusal("archive-outside", archived)
@@ -628,7 +628,8 @@ def index(handoff, archived):
             out.write(updated.encode("utf-8"))
             out.flush()
             os.fsync(out.fileno())
-            if not selected_archive.is_symlink():
+            # A link can carry the archive out of the home; delete only where it resolves inside.
+            if home in archive.parents:
                 indexed, now = index_ends(updated), time.time()
                 target = archive
                 try:
@@ -1003,7 +1004,7 @@ def main():
         if given:
             parser.error("--archived takes no record field: " + ", ".join(given))
         try:
-            line = index(handoff_path(home, args.handoff), handoff_path(home, args.archived))
+            line = index(home, handoff_path(home, args.handoff), handoff_path(home, args.archived))
         except Refusal as refusal:
             print("progress-log: %s=%s %s" % (refusal.args[0], refusal.args[1], FIX_HANDOFF), file=sys.stderr)
             if len(refusal.args) > 2:
