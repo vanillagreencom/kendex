@@ -6004,6 +6004,63 @@ impl World {
     }
 }
 
+#[test]
+fn first_conflict_restack_narrows_only_with_merge_group_admission() {
+    for (admitted, paths, verdict) in [
+        (true, "queue.rs\n", "pending"),
+        (false, "own.rs\nqueue.rs\n", "pass"),
+    ] {
+        let w = World::new();
+        let ci = ci_world(&w, "queue-required");
+        let fork = w.commit_files(&[
+            ("kendex.settings.toml", QUEUE_ONLY_SETTINGS),
+            ("queue.rs", "original\n"),
+        ]);
+        let original = w.commit_files(&[("own.rs", "own\n"), ("queue.rs", "mine\n")]);
+        let base = w.restack_onto(
+            &fork,
+            &[("queue.rs", "upstream\n")],
+            &[("own.rs", "own\n"), ("queue.rs", "resolved\n")],
+        );
+        let head = w.head();
+        let map = git(
+            &w.worktree,
+            &["rev-parse", "--git-path", "kendex-rebase-map"],
+        );
+        fs::write(
+            w.worktree.join(map),
+            format!("rebase-hop:\nrebase-map: {original} {head}\n"),
+        )
+        .unwrap();
+        let ci = if admitted { ci } else { rules_unread(&ci) };
+        let selected = w.root.join("selected");
+        let out = w.conflict_run(&ci, &base, "0", &selected);
+        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        let class_log = run_file(&dir, "class.log");
+        assert_eq!(field(&record, "verdict"), verdict, "{record}");
+        assert_eq!(run_file(&dir, "paths"), paths, "{class_log}");
+        let comparison = field(&record, "class-base");
+        if admitted {
+            assert_eq!(field(&record, "ci-event"), "merge_group");
+            assert!(class_log.lines().any(|line| line == format!(
+                "restack-conflict-source: head={original} narrowed=true comparison={comparison}"
+            )), "{class_log}");
+            assert_eq!(fs::read_to_string(&selected).unwrap(), paths);
+            assert_eq!(
+                git(&w.worktree, &["rev-parse", &format!("{comparison}^")]),
+                base
+            );
+            assert_eq!(w.conflict_publication(&head, &head, &base, &[]), "exact");
+        } else {
+            assert_eq!(field(&record, "ci-fallback"), "rules-unread");
+            assert_eq!(comparison, base);
+            assert!(!selected.exists());
+        }
+    }
+}
+
 /// A conflict run with no earlier pass selects the whole branch. A later
 /// conflict after a standing pass selects only what its resolution changed
 /// from that pass's head merged onto the new base as `git merge-tree`

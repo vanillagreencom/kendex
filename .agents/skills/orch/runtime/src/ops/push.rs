@@ -1382,6 +1382,41 @@ fn map_file(worktree: &Path) -> Result<PathBuf> {
     })
 }
 
+fn restack_hops(map: &Path) -> Result<Option<Vec<Hop>>> {
+    match fs::read_to_string(map) {
+        Ok(text) => match proof::hops(&text) {
+            Ok(hops) => Ok(Some(hops)),
+            Err(e) if e.cause == "rebase-unmapped" => Ok(None),
+            Err(e) => Err(refuse(
+                "rebase-map-unreadable",
+                &[("cause", e.cause), ("line", &e.line.to_string())],
+            )),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Some(Vec::new())),
+        Err(error) => Err(refuse(
+            "rebase-map-unreadable",
+            &[
+                ("path", &map.display().to_string()),
+                ("cause", &error.to_string()),
+            ],
+        )),
+    }
+}
+
+/// The guarded rewrite's map survives both rebase and cherry-pick replay.
+/// The last old commit is the pre-restack tip, even if its patch dropped.
+pub(crate) fn pre_restack_head(worktree: &Path, head: &str) -> Result<Option<String>> {
+    let Some(hop) = restack_hops(&map_file(worktree)?)?.and_then(|mut hops| hops.pop()) else {
+        return Ok(None);
+    };
+    Ok(hop
+        .iter()
+        .rfind(|(_, new)| new != "dropped")
+        .filter(|(_, new)| new == head)
+        .and(hop.last())
+        .map(|(old, _)| old.clone()))
+}
+
 /// The guarded restack workflow's admission, before it runs worktree.
 /// The map binds the admission's original head to the rewritten head.
 /// Keep that head when consuming the map, until publication is confirmed.
@@ -1434,27 +1469,8 @@ impl RestackLanding {
     }
 
     fn reaches_head(&self, worktree: &Path, map: &Path, head: &str) -> Result<bool> {
-        let hops = match fs::read_to_string(map) {
-            Ok(text) => match proof::hops(&text) {
-                Ok(hops) => hops,
-                Err(e) if e.cause == "rebase-unmapped" => return Ok(false),
-                Err(e) => {
-                    return Err(refuse(
-                        "rebase-map-unreadable",
-                        &[("cause", e.cause), ("line", &e.line.to_string())],
-                    ));
-                }
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => {
-                return Err(refuse(
-                    "rebase-map-unreadable",
-                    &[
-                        ("path", &map.display().to_string()),
-                        ("cause", &error.to_string()),
-                    ],
-                ));
-            }
+        let Some(hops) = restack_hops(map)? else {
+            return Ok(false);
         };
         let start = self.head.as_deref().unwrap_or(&self.original);
         let mut tip = start;

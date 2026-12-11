@@ -804,8 +804,9 @@ pub(crate) fn committed_gates(settings: &Settings, worktree: &Path, commit: &str
 
 /// A conflict restack's selection narrowed to what its resolution changed.
 struct Narrowed {
-    /// The head whose standing conflict pass covers the rest.
     source: String,
+    /// Only a comparison borrowed from a prior run depends on its pass.
+    requires_pass: bool,
     /// The comparison commit, in the repository's own store.
     comparison: String,
     class: Classified,
@@ -854,9 +855,10 @@ fn narrow_conflict(
     worktree: &Path,
     base: &str,
     branch: &Classified,
+    ci_event: &str,
     log: &mut String,
 ) -> Option<Narrowed> {
-    match comparison(settings, scratch, worktree, base, branch, log) {
+    match comparison(settings, scratch, worktree, base, branch, ci_event, log) {
         Ok(narrowed) => {
             log.push_str(&format!(
                 "restack-conflict-source: head={} narrowed=true comparison={}\n",
@@ -873,7 +875,7 @@ fn narrow_conflict(
     }
 }
 
-/// The comparison a later conflict narrows from: the tree `git merge-tree
+/// The comparison a conflict narrows from: the tree `git merge-tree
 /// --write-tree` writes for the conflict source merged onto the restack
 /// base `base`, unchanged, committed on `base` into the repository's own
 /// store, since the selector reads it as `DEV_VALIDATE_BASE` once the
@@ -903,6 +905,7 @@ fn comparison(
     worktree: &Path,
     base: &str,
     branch: &Classified,
+    ci_event: &str,
     log: &mut String,
 ) -> std::result::Result<Narrowed, Whole> {
     let whole = |source: &str, cause: String| Whole {
@@ -928,8 +931,17 @@ fn comparison(
         Err(error) => return Err(unread(log, "", "head", error)),
     };
     let declaration = crate::ops::proof::Declaration::of(&settings.validate);
-    let source = match conflict_source(worktree, &head, &declaration) {
-        Ok(Some(source)) => source,
+    let (source, requires_pass) = match conflict_source(worktree, &head, &declaration) {
+        Ok(Some(source)) => (source, true),
+        // The queue checks the whole tree even when the pre-restack head
+        // has no worker pass.
+        Ok(None) if ci_event == "merge_group" => {
+            match crate::ops::push::pre_restack_head(worktree, &head) {
+                Ok(Some(source)) => (source, false),
+                Ok(None) => return Err(whole("", "no-source".to_owned())),
+                Err(error) => return Err(unread(log, "", "pre-restack-head", error)),
+            }
+        }
         Ok(None) => return Err(whole("", "no-source".to_owned())),
         Err(error) => return Err(unread(log, "", "source", error)),
     };
@@ -1030,6 +1042,7 @@ fn comparison(
     }
     Ok(Narrowed {
         source,
+        requires_pass,
         comparison,
         class: Classified {
             paths: read.paths,
@@ -1869,13 +1882,14 @@ fn settle(
                             worktree,
                             &round_class_base,
                             &class,
+                            &ci_event,
                             &mut log,
                         )
                     {
                         base_sha.clone_from(&narrowed.comparison);
                         class_base = narrowed.comparison;
                         class = narrowed.class;
-                        conflict_source = Some(narrowed.source);
+                        conflict_source = narrowed.requires_pass.then_some(narrowed.source);
                     }
                     if req.restack_conflict && ci_event == "merge_group" {
                         merge_group = Some(MergeGroupContext::from_class(&class));
