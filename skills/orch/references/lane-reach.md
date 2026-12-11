@@ -174,7 +174,7 @@ Before it acts, the close reads the merged pull request's evidence for the Linea
 - A direct `close-owned-resources` request, and the watch's terminal close, read the evidence the same way before their own transition.
 - A direct request with no stated ground refuses `lane-live` or `harness-unreadable` first, before any tracker write, while the lane's harness runs or cannot be read.
 - A direct request reports the box notes in `result.notes`.
-- The watch refuses its terminal close with `lane-close-refused` and cause `boxes-unsettled` when a completed item's evidence is partial or unreadable. The overseer then closes the lane with `close-lane` and a boxes disposal.
+- See [`lane-close-refused`](oversee-events.md#lane-close-refused) for watch refusals. If the close refuses with `boxes-unsettled` because numbered proof is missing, supply the proof or use `close-lane` with a boxes disposal.
 - A request the transition refuses after its landing reports no box notes. The Evidence lines on the item record what it ticked.
 - A direct request's `disposed` field gives up the boxes as `landing` does for `close-lane`, and it posts the gap comment at once.
 
