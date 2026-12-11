@@ -654,19 +654,13 @@ For manual recovery, use the close and launch requests in steps 2 and 3 of [Reco
 
 #### A banner the watch could not date
 
-A `usage-limit` line with `wall-unjudged` under it leaves the whole recovery to the overseer. While the banner stays unjudged, the watch walks no account, records no wall on the account, and schedules no wake and no `usage-limit-passed` line. A `resets=` on the line is advisory.
+A `usage-limit` line with `wall-unjudged` under it leaves the whole recovery to the overseer, under `ORCH_WALL_RELAUNCH=auto` as under `ask`. While the banner stays unjudged, the watch walks no account, records no wall on the account, and schedules no wake and no `usage-limit-passed` line.
 
 1. Judge the banner by step 1 of § `usage-limit`. A banner an earlier process or attempt drew needs nothing.
-2. Once the wall is confirmed, run the walk with the spent account left out ([lane-directive.md § Lane preference](lane-directive.md#lane-preference)). `[ACCOUNT]` is the line's account.
-
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime lane walk --fleet --replaces [ITEM_KEY] --exclude-lane [ACCOUNT]
-   ```
-
-3. Take only an entry the walk judges on the lane's own host, and on a hosted lane only one of its own harness ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)).
-4. Apply steps 2 and 3 of § `usage-limit` to that entry in place of the `pick` line.
-5. When none qualifies and the line carries `resets=`, keep the window. After that time, judge the lane again by step 1; a lane still at the banner takes this recovery again.
-6. When none qualifies and the line carries no `resets=`, apply step 5 of § `usage-limit`.
+2. The spent account is the lane record's `account`, else its `home`. A record that names neither leaves it unknown: move nothing, and tell the owner the recovery is blocked.
+3. Relaunch the lane by [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch), with `usage-limit` as the close's `no_landing.reason`. Take its `account` from that section's walk, with `--exclude-lane [SPENT_ACCOUNT]` added.
+4. When the walk answers `none` and the line carries `resets=`, keep the window. Once that time passes and the spent account's roster line reads `verdict=room`, resume the lane on it as § `usage-limit-passed` says for `resume unreached`.
+5. When the walk answers `none` and the line carries no `resets=`, apply step 5 of § `usage-limit`.
 
 ### `lane-relaunched`
 
