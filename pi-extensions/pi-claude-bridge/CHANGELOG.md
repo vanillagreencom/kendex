@@ -4,7 +4,7 @@
 
 ### 5.2.4
 
-- When two Pi sessions open the same saved transcript and hold different conversations, each saves and later resumes only its own Claude session.
+- When two Pi sessions open the same saved transcript and hold different conversations, each saves a session marker that names only its own Claude session.
 
 ### 5.2.3
 
