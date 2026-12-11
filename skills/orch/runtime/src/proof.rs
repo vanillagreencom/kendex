@@ -1,16 +1,14 @@
 //! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
-//! under the judged declaration: the settings files the candidate's commit
-//! tracks, under the publisher's private env file and the caller's
-//! environment, with the publisher's own programs
-//! (`validate::candidate_settings`). The read records
+//! under the declaration the item's worktree holds, with the publisher's
+//! own programs (`validate::candidate_settings`). The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
 //! with `git rev-parse`, and judges a docs pass under a read with a base by
 //! the validation start's docs reader. An unreadable tree or docs verdict
 //! supplies no coverage.
 use agent_runtime::record;
 use std::cell::{OnceCell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use agent_runtime::host::{self, Place};
@@ -19,19 +17,28 @@ use crate::error::{Error, Result};
 use crate::ops::proof::{
     self, Declaration, ProofRead, ReadProof, RestackEvidence, RestackSkip, RestackTrees, Verdict,
 };
-use crate::settings::Settings;
+use crate::settings::{Flags, Settings};
 use crate::state::{self, ItemState};
 use crate::validate;
 
 /// The bound on one tree read.
 const READ_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Read the proof of `item` for `request`, in the worktree the item's record
-/// names.
+/// Read the proof of `item` for `request`.
 pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<ProofRead> {
-    let (path, snapshot) = item_record(settings, item)?;
+    let path = state::item_path(&settings.state_dir, item);
+    let snapshot = validate::load(&path)?.ok_or_else(|| {
+        Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
+    })?;
+    let stages = snapshot.view::<ItemState>(&path)?.stages;
+    let skips: Vec<RestackSkip> =
+        record::field(&path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
     let worktree: Option<String> = record::field(&path, &snapshot.doc, "worktree")?;
     let worktree = worktree.as_deref().filter(|w| !w.is_empty()).map(Path::new);
+    let skip = skips
+        .iter()
+        .rev()
+        .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
     // The candidate's own declaration, the one its worker's runs read: a
     // candidate that changes its selector or commands is judged by what
     // its rows ran, not by the publisher's checkout. The rows, the state
@@ -41,55 +48,14 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
             validate::candidate_settings(
                 settings,
                 worktree,
-                request.head.as_deref().unwrap_or("HEAD"),
+                &Flags {
+                    state_dir: Some(settings.state_dir.clone()),
+                    private_env: settings.private_env,
+                },
             )
         })
         .transpose()?;
-    read(
-        judged.as_ref().unwrap_or(settings),
-        &path,
-        &snapshot,
-        request,
-        worktree,
-    )
-}
-
-/// The publication gate's read of `item` for `request`, in the gate's own
-/// `worktree` and under its own judgement of the candidate there, so the
-/// gate and the read answer which checkout judges alike, whatever the
-/// record names.
-pub(crate) fn run_at(
-    judged: &Settings,
-    item: &str,
-    request: &ReadProof,
-    worktree: &Path,
-) -> Result<ProofRead> {
-    let (path, snapshot) = item_record(judged, item)?;
-    read(judged, &path, &snapshot, request, Some(worktree))
-}
-
-fn item_record(settings: &Settings, item: &str) -> Result<(PathBuf, state::Snapshot)> {
-    let path = state::item_path(&settings.state_dir, item);
-    let snapshot = validate::load(&path)?.ok_or_else(|| {
-        Error::Runtime(agent_runtime::Error::RecordMissing { path: path.clone() })
-    })?;
-    Ok((path, snapshot))
-}
-
-fn read(
-    settings: &Settings,
-    path: &Path,
-    snapshot: &state::Snapshot,
-    request: &ReadProof,
-    worktree: Option<&Path>,
-) -> Result<ProofRead> {
-    let stages = snapshot.view::<ItemState>(path)?.stages;
-    let skips: Vec<RestackSkip> =
-        record::field(path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
-    let skip = skips
-        .iter()
-        .rev()
-        .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
+    let settings = judged.as_ref().unwrap_or(settings);
     let declaration = Declaration::of(&settings.validate);
     let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
     let mut docs_only =
@@ -319,7 +285,6 @@ mod tests {
                 .env("HOME", &root)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("DEV_VALIDATE_RANGE_CMD", "echo range")
                 .env(CHILD_ROOT, &root)
                 .output()
                 .unwrap();
@@ -362,9 +327,7 @@ mod tests {
                 project: root.clone(),
                 common: root.clone(),
             },
-            // The caller's environment, which the judged declaration reads
-            // too, declares the range command.
-            &std::env::vars_os().collect::<Vec<_>>(),
+            &[("DEV_VALIDATE_RANGE_CMD".into(), "echo range".into())],
             &crate::settings::Flags {
                 state_dir: Some(root.join("state")),
                 private_env: false,

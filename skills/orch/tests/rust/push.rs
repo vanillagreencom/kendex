@@ -1669,110 +1669,28 @@ esac
         assert_eq!(repo.remote("ken-1"), head);
     }
 
-    /// One request's publication judgement: whether the gate holds, which
-    /// declaration judges the candidate and how the change is delivered.
-    /// The runtime reads settings files (no `--no-private-env`, no
-    /// declaration in its environment), as an installed publisher does.
-    /// Each row plants what the worker can write, an untracked settings file
-    /// in the candidate worktree or the candidate's own commit, against one
-    /// defence of the judgement.
+    /// Sent from the candidate's own worktree, the settings judging the
+    /// candidate are the worker's to write. Where the candidate's commit
+    /// declares the selector gate, nothing written there without a commit
+    /// lifts it. The runtime reads settings files (no `--no-private-env`,
+    /// no declaration in its environment), as an installed publisher does.
     #[test]
-    fn the_publication_judgement_holds_against_what_the_worker_writes() {
-        struct Row {
-            name: &'static str,
-            /// The publisher's committed `[env]` pairs.
-            publisher: &'static [(&'static str, &'static str)],
-            /// The publisher's private env file.
-            private_env: &'static str,
-            /// The candidate worktree's untracked `.kendex/settings.toml`.
-            untracked: &'static str,
-            /// Selector lines the candidate's own commit drops from the
-            /// committed settings file.
-            commit_drops: &'static [&'static str],
-            /// Sent from the candidate worktree rather than the main checkout.
-            from_candidate: bool,
-            /// The admitted worker's selector pass at the head, by its `cmd`.
-            worker_pass: Option<&'static str>,
-            /// `None` sends the head; else the refusal's key and cause.
-            refused: Option<(&'static str, &'static str)>,
-        }
+    fn a_send_from_the_candidate_checkout_never_lifts_its_committed_gate() {
         const GATED: &[(&str, &str)] = &[
             ("ORCH_DELIVERY", "pr"),
             ("DEV_VALIDATE_CI_CONTEXT", "CI"),
             ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
         ];
+        // Each blanks the selector the commit declares: (file, contents).
         let rows = [
-            // The worker's own judge: an untracked selector its pass ran.
-            Row {
-                name: "substituted-judge",
-                publisher: GATED,
-                private_env: "",
-                untracked: "DEV_VALIDATE_SELECTION_CMD = \"true\"\n",
-                commit_drops: &[],
-                from_candidate: false,
-                worker_pass: Some("true"),
-                refused: Some(("selector-worker-unproved", "unproved")),
-            },
-            Row {
-                name: "commit-retires-the-selector",
-                publisher: GATED,
-                private_env: "",
-                untracked: "",
-                commit_drops: &["DEV_VALIDATE_SELECTION_CMD"],
-                from_candidate: false,
-                worker_pass: Some("sh selector.sh"),
-                refused: Some(("selector-worker-unproved", "declaration-conflict")),
-            },
-            Row {
-                name: "sent-from-the-candidate",
-                publisher: GATED,
-                private_env: "",
-                untracked: "DEV_VALIDATE_SELECTION_CMD = \"\"\n",
-                commit_drops: &[],
-                from_candidate: true,
-                worker_pass: Some("sh selector.sh"),
-                refused: Some(("selector-worker-unproved", "publisher-is-candidate")),
-            },
-            Row {
-                name: "selector-in-the-publishers-private-env",
-                publisher: &[("ORCH_DELIVERY", "pr"), ("DEV_VALIDATE_CI_CONTEXT", "CI")],
-                private_env: "DEV_VALIDATE_SELECTION_CMD='sh selector.sh'\n",
-                untracked: "",
-                commit_drops: &[],
-                from_candidate: false,
-                worker_pass: Some("sh selector.sh"),
-                refused: None,
-            },
-            // The gate's push-base exemption is the publisher's to grant.
-            Row {
-                name: "candidate-claims-push-base",
-                publisher: GATED,
-                private_env: "",
-                untracked: "ORCH_DELIVERY = \"push-base\"\n",
-                commit_drops: &[],
-                from_candidate: false,
-                worker_pass: None,
-                refused: Some(("selector-worker-unproved", "unproved")),
-            },
-            // The delivery phase is the publisher's to say.
-            Row {
-                name: "candidate-claims-pr-delivery",
-                publisher: &[
-                    ("ORCH_DELIVERY", "push-base"),
-                    ("DEV_VALIDATE_CI_CONTEXT", "CI"),
-                    ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
-                ],
-                private_env: "",
-                untracked: "ORCH_DELIVERY = \"pr\"\n",
-                commit_drops: &[],
-                from_candidate: false,
-                worker_pass: None,
-                refused: Some(("delivery-phase", "")),
-            },
+            (
+                ".kendex/settings.toml",
+                "[env]\nDEV_VALIDATE_SELECTION_CMD = \"\"\n",
+            ),
+            (".env.local", "DEV_VALIDATE_SELECTION_CMD=\n"),
         ];
-        for row in rows {
-            let settings: String = row
-                .publisher
+        for (planted, text) in rows {
+            let settings: String = GATED
                 .iter()
                 .map(|(key, value)| format!("{key} = \"{value}\"\n"))
                 .collect();
@@ -1782,57 +1700,13 @@ esac
             let mut excluded = fs::read_to_string(&exclude).unwrap();
             excluded.push_str(".kendex/\n.env.local\n");
             fs::write(&exclude, excluded).unwrap();
-            if !row.private_env.is_empty() {
-                fs::write(repo.main.join(".env.local"), row.private_env).unwrap();
-            }
-            if !row.untracked.is_empty() {
-                fs::create_dir_all(repo.wt.join(".kendex")).unwrap();
-                fs::write(
-                    repo.wt.join(".kendex/settings.toml"),
-                    format!("[env]\n{}", row.untracked),
-                )
-                .unwrap();
-            }
-            if !row.commit_drops.is_empty() {
-                let text = fs::read_to_string(repo.wt.join("kendex.settings.toml")).unwrap();
-                let kept: String = text
-                    .lines()
-                    .filter(|line| !row.commit_drops.iter().any(|key| line.starts_with(key)))
-                    .map(|line| format!("{line}\n"))
-                    .collect();
-                assert_ne!(kept, text, "{}: nothing dropped", row.name);
-                commit(
-                    &repo.wt,
-                    "kendex.settings.toml",
-                    &kept,
-                    "retire the selector",
-                );
-            }
-            let head = repo.head();
-            let stages: Vec<Value> = row
-                .worker_pass
-                .iter()
-                .map(|cmd| {
-                    let tree = git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
-                    let base = git(&repo.wt, &["merge-base", &head, "origin/main"]);
-                    json!({
-                        "kind": "validate", "round_id": "r1", "start": 10, "end": 11,
-                        "outcome": "pass",
-                        "run_dir": repo.wt.join("tmp/dev-validate-1").display().to_string(),
-                        "proof": {
-                            "tree": tree, "head": head, "base": base, "mode": "ci",
-                            "caller": "dev", "cmd": cmd, "class": "standard",
-                            "docs_only": false, "paths_hash": "", "scoped": true,
-                            "selection": "subset", "finding_prefix": "", "poll_secs": 1,
-                            "class_base": base, "ci_event": "pull_request",
-                        },
-                    })
-                })
-                .collect();
-            repo.record(json!({"stages": stages}));
-            let file = repo.root.join("request.json");
+            let file = repo.wt.join(planted);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, text).unwrap();
+            repo.record(json!({}));
+            let request = repo.root.join("request.json");
             fs::write(
-                &file,
+                &request,
                 json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]})
                     .to_string(),
             )
@@ -1840,51 +1714,36 @@ esac
             let mut command = program(support::binary());
             command
                 .args(["--state-dir", repo.state.to_str().unwrap()])
-                .args(["op", "--item", "KEN-1", "--request", file.to_str().unwrap()])
+                .args([
+                    "op",
+                    "--item",
+                    "KEN-1",
+                    "--request",
+                    request.to_str().unwrap(),
+                ])
                 .env("WORKTREE_CLI", worktree_cli())
                 .env("PATH", tool_path(&[&repo.root.join("bin")]))
                 .env("XDG_RUNTIME_DIR", support::isolated_runtime())
                 .env_remove("KENDEX_ENV_FILE")
-                .current_dir(if row.from_candidate {
-                    &repo.wt
-                } else {
-                    &repo.main
-                });
+                .current_dir(&repo.wt);
             for (key, _) in GATED {
                 command.env_remove(key);
             }
             let out = command.output().unwrap();
-            match row.refused {
-                None => {
-                    let sent = support::reply(&out);
-                    assert_eq!(
-                        sent["result"]["attempt"]["outcome"],
-                        "confirmed",
-                        "{}: {}",
-                        row.name,
-                        stderr(&out)
-                    );
-                    assert_eq!(repo.remote("ken-1"), head, "{}", row.name);
-                }
-                Some((key, cause)) => {
-                    assert!(
-                        !out.status.success(),
-                        "{}: answered: {}",
-                        row.name,
-                        String::from_utf8_lossy(&out.stdout)
-                    );
-                    let line = refusal(&out);
-                    let fields: Vec<&str> = line.split_whitespace().collect();
-                    assert!(
-                        fields.contains(&key)
-                            && (cause.is_empty() || fields.contains(&&*format!("cause={cause}"))),
-                        "{}: {}",
-                        row.name,
-                        stderr(&out)
-                    );
-                    assert_eq!(repo.remote("ken-1"), "", "{}", row.name);
-                }
-            }
+            assert!(
+                !out.status.success(),
+                "{planted}: answered: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let line = refusal(&out);
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert!(
+                fields.contains(&"selector-worker-unproved")
+                    && fields.contains(&"cause=publisher-is-candidate"),
+                "{planted}: {}",
+                stderr(&out)
+            );
+            assert_eq!(repo.remote("ken-1"), "", "{planted}");
         }
     }
 

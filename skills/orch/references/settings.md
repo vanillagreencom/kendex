@@ -17,13 +17,9 @@ The runtime reads each key from the first of these that sets it:
 - Commit shared defaults in `kendex.settings.toml`.
 - Put a secret or a personal override in the private env file.
 
-A publication judges the candidate's validation keys (`DEV_VALIDATE_*`) from these layers instead, the later outranking:
+A publication judges the candidate's validation keys (`DEV_VALIDATE_*`) and its delivery from these layers as the candidate's worktree holds them. Every program the publication runs stays the publisher's.
 
-1. The settings files the candidate's commit tracks. An untracked settings file in its worktree is not read.
-2. The publisher's own private env file. `--no-private-env` skips it and the files.
-3. The caller's own environment.
-
-Delivery, order and every program the publication runs stay the publisher's.
+A branch publication sent from the candidate's own worktree first reads only the settings files the candidate's commit tracks, under the caller's own environment, with `--no-private-env` reading only the environment. Where they declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, it refuses `selector-worker-unproved` with `cause=publisher-is-candidate`, whatever the worktree's private env file or untracked settings files say.
 
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 

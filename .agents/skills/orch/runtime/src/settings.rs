@@ -584,6 +584,32 @@ impl ValidateSettings {
         }
     }
 
+    /// The validation declaration a commit's settings `files` make under
+    /// the caller's `environment`, the later outranking, as
+    /// [`shared::layered`] orders those rungs. No private env file and no
+    /// untracked settings file counts: a worker writes either in its
+    /// checkout without a commit.
+    pub(crate) fn committed(
+        files: BTreeMap<String, String>,
+        environment: &[(OsString, OsString)],
+    ) -> ValidateSettings {
+        let mut values = files;
+        values.extend(
+            environment
+                .iter()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned()))),
+        );
+        ValidateSettings::read(
+            |key| {
+                values
+                    .get(key)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+            },
+            Vec::new(),
+        )
+    }
+
     /// `ORCH_DELIVERY` as every verb that reads it judges it: `pr` where
     /// unset; a value only a shell reads refuses `setting-unread` and any
     /// other word `setting-invalid`, in the verb that reads it, never the
@@ -761,52 +787,6 @@ impl Settings {
             pi_root: self.pi_root.as_deref(),
             setups: LAUNCH_SETUPS,
         }
-    }
-
-    /// The validation declaration a candidate commit's settings `files`
-    /// make under this publisher's private env file and the caller's
-    /// `environment`, the later outranking, as [`shared::layered`] orders
-    /// its rungs. The files are the commit's, never the candidate
-    /// checkout's on disk, and the private env file is the one this load
-    /// read, never the candidate's: both of those are the worker's to
-    /// write. Under `--no-private-env` the ladder takes only [`LOAD_KEYS`]
-    /// from files, none of them a validation key, so only the environment
-    /// declares.
-    pub(crate) fn judged_declaration(
-        &self,
-        files: BTreeMap<String, String>,
-        environment: &[(OsString, OsString)],
-    ) -> Result<ValidateSettings> {
-        let caller: BTreeMap<String, String> = environment
-            .iter()
-            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
-            .collect();
-        let mut values = BTreeMap::new();
-        if self.private_env {
-            let disk = |path: &Path| shared::read_text(path);
-            let named = |key: &str| caller.get(key).map(String::as_str);
-            let rung = shared::file_rung(
-                &self.roots.project,
-                &disk,
-                Some((named(shared::ENV_FILE_KEY), named(shared::HOME_KEY))),
-                true,
-                &KEYS,
-            )?;
-            values.extend(files);
-            if let Some((_, private)) = rung.private {
-                values.extend(private.values);
-            }
-        }
-        values.extend(caller);
-        Ok(ValidateSettings::read(
-            |key| {
-                values
-                    .get(key)
-                    .map(String::as_str)
-                    .filter(|v| !v.is_empty())
-            },
-            Vec::new(),
-        ))
     }
 
     /// Select this checkout's name for the confinement grant, even when

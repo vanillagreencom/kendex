@@ -62,15 +62,12 @@ make_worktree() { # NAME
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m base
   git -C "$wt" update-ref refs/remotes/origin/main HEAD
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m branch
-  printf '[env]\n' > "$wt/kendex.settings.toml"
-  # The validation keys sit in the private env file: a publication judges
-  # the candidate by its commit's settings files and the publisher's private
-  # env file, never by an untracked settings file.
   {
-    printf "DEV_VALIDATE_CMD='touch %s'\n" "$TMP_ROOT/$1-full-ran"
-    printf "DEV_VALIDATE_RANGE_CMD='printf %%s \$DEV_VALIDATE_BASE > %s'\n" "$TMP_ROOT/$1-range-ran"
-  } > "$wt/.env.local"
-  printf 'kendex.settings.toml\n.env.local\ntmp/\n' >> "$(git -C "$wt" rev-parse --path-format=absolute --git-path info/exclude)"
+    printf '[env]\n'
+    printf 'DEV_VALIDATE_CMD = "touch %s"\n' "$TMP_ROOT/$1-full-ran"
+    printf 'DEV_VALIDATE_RANGE_CMD = "printf %%s $DEV_VALIDATE_BASE > %s"\n' "$TMP_ROOT/$1-range-ran"
+  } > "$wt/kendex.settings.toml"
+  printf 'kendex.settings.toml\ntmp/\n' >> "$(git -C "$wt" rev-parse --path-format=absolute --git-path info/exclude)"
   install_skills "$wt"
   printf '%s\n' "$wt"
 }
@@ -269,7 +266,7 @@ git -C "$CI_WT" update-index --skip-worktree kendex.settings.toml
 printf '#!/bin/sh\nprintf changed\\n\n' > "$CI_WT/check.sh"
 git -C "$CI_WT" add check.sh
 git -C "$CI_WT" -c user.name=t -c user.email=t@example.com commit -q -m source
-printf "DEV_VALIDATE_CI_CONTEXT='CI'\n" >> "$CI_WT/.env.local"
+printf 'DEV_VALIDATE_CI_CONTEXT = "CI"\n' >> "$CI_WT/kendex.settings.toml"
 mkdir -p "$TMP_ROOT/ci-bin"
 cat > "$TMP_ROOT/ci-bin/gh" <<'SH'
 #!/usr/bin/env bash
@@ -320,9 +317,9 @@ echo '=== conflict validation gates the shipped publication request ==='
 CI_BASE="$(git -C "$CONFLICT_WT" rev-parse origin/main)"
 "$RUNTIME" --state-dir "$CONFLICT_WT/tmp" state init --item KEN-1 --worktree "$CONFLICT_WT" >/dev/null || fixture_failed conflict-state
 printf 'conflict\n' > "$CONFLICT_WT/tmp/restack-conflict-KEN-1"
-cat >> "$CONFLICT_WT/.env.local" <<'ENV'
-DEV_VALIDATE_SELECTION_CMD='if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; test -f tmp/worker-clean; else echo selection=subset; fi'
-ENV
+cat >> "$CONFLICT_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; test -f tmp/worker-clean; else echo selection=subset; fi'
+TOML
 # Bind the arguments from the conflict command and request in the workflow.
 # The needle omits the last flag so the row still executes if that flag drops.
 CONFLICT_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack'
@@ -418,7 +415,6 @@ for expected_proof in pending complete; do
   if [[ "$expected_proof" == pending ]]; then
     expected_mode=ci
     cat >> "$REUSE_WT/kendex.settings.toml" <<'TOML'
-DEV_VALIDATE_CI_CONTEXT = "CI"
 DEV_VALIDATE_SELECTION_CMD = 'if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; else echo selection=subset; fi'
 TOML
   fi
@@ -467,9 +463,9 @@ TOML
     reuse_exact="$(RESTACK_HEAD_PIN="$PRIOR_HEAD" RESTACK_BASE_PIN="$PRIOR_BASE" op_live "$RESTACK_DOC" restack-conflict-check "$REUSE_WT" -)" || fixture_failed fallback-exact
     assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$reuse_exact")" \
       "$(printf 'exact\t%s' "$PRIOR_DIR")" 'a fresh exact range fallback is available with CI declared'
-    reuse_settings="$REUSE_WT/.env.local"
+    reuse_settings="$REUSE_WT/kendex.settings.toml"
     cp -- "$reuse_settings" "$REUSE_WT/tmp/exact-settings"
-    printf "DEV_VALIDATE_FINDING_PREFIX='new-guard: '\n" >> "$reuse_settings"
+    printf 'DEV_VALIDATE_FINDING_PREFIX = "new-guard: "\n' >> "$reuse_settings"
     stale_exact="$(RESTACK_HEAD_PIN="$PRIOR_HEAD" RESTACK_BASE_PIN="$PRIOR_BASE" op_live "$RESTACK_DOC" restack-conflict-check "$REUSE_WT" -)" || fixture_failed stale-exact
     assert_eq "$(jq -r '.result.validation.status' <<<"$stale_exact")" owed \
       'an exact fallback owes validation after its finding prefix changes'
@@ -519,7 +515,7 @@ TOML
     done
     assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo absent)" absent 'no refused candidate attempted a send'
   else
-    reuse_settings="$REUSE_WT/.env.local"
+    reuse_settings="$REUSE_WT/kendex.settings.toml"
     ci_probe="$(candidate_op restack-conflict-check)" || fixture_failed fallback-ci-probe
     assert_eq "$(jq -r '.result.validation.status' <<<"$ci_probe")" owed 'range reuse with declared CI owes fresh validation'
     candidate_rc=0
@@ -527,10 +523,10 @@ TOML
     assert_eq "$candidate_rc $(jq -r '.refusal.key' <<<"$candidate_out")" \
       '1 restack-conflict-validation' 'range reuse with declared CI cannot publish the rewritten head'
     cp -- "$reuse_settings" "$REUSE_WT/tmp/declared-ci-settings"
-    awk '!/^DEV_VALIDATE_CI_CONTEXT=/' "$reuse_settings" > "$REUSE_WT/tmp/local-range-settings"
+    awk '!/^DEV_VALIDATE_CI_CONTEXT = /' "$reuse_settings" > "$REUSE_WT/tmp/local-range-settings"
     mv -- "$REUSE_WT/tmp/local-range-settings" "$reuse_settings"
     cp -- "$reuse_settings" "$REUSE_WT/tmp/validated-range-settings"
-    awk '/^DEV_VALIDATE_RANGE_CMD=/ {print "DEV_VALIDATE_RANGE_CMD=true"; n++; next}
+    awk '/^DEV_VALIDATE_RANGE_CMD = / {print "DEV_VALIDATE_RANGE_CMD = \"true\""; n++; next}
       {print} END {if (n != 1) exit 1}' "$reuse_settings" > "$REUSE_WT/tmp/changed-range-settings"
     mv -- "$REUSE_WT/tmp/changed-range-settings" "$reuse_settings"
     candidate_rc=0
@@ -589,14 +585,14 @@ TOML
     continue
   fi
 
-  cp -- "$REUSE_WT/.env.local" "$REUSE_WT/tmp/local-range-settings"
-  cp -- "$REUSE_WT/tmp/declared-ci-settings" "$REUSE_WT/.env.local"
+  cp -- "$REUSE_WT/kendex.settings.toml" "$REUSE_WT/tmp/local-range-settings"
+  cp -- "$REUSE_WT/tmp/declared-ci-settings" "$REUSE_WT/kendex.settings.toml"
   for need in restack submit; do
     ci_proof="$(cd "$REUSE_WT" && "$RUNTIME" --state-dir "$REUSE_WT/tmp" read-proof --item KEN-1 --need "$need" --head "$REUSE_HEAD" --tree "$reuse_tree" --base "$REUSE_BASE")" || fixture_failed fallback-ci-proof
     assert_eq "$(jq -r '.result | [.proof, .lacks.mode] | @tsv' <<<"$ci_proof")" \
       "$(printf 'missing\tci')" "$need cannot complete from a range skip with declared CI"
   done
-  mv -- "$REUSE_WT/tmp/local-range-settings" "$REUSE_WT/.env.local"
+  mv -- "$REUSE_WT/tmp/local-range-settings" "$REUSE_WT/kendex.settings.toml"
 
   git -C "$REUSE_WT" checkout -q unrelated
   printf '%s- base\n' "$CHANGELOG_HEADER" > "$REUSE_WT/CHANGELOG.md"
@@ -628,9 +624,9 @@ done
 
 echo '=== conflict reuse requires the current full command ==='
 REUSE_WT="$(make_worktree conflict-full-command)" || fixture_failed reuse-full-worktree
-full_settings="$REUSE_WT/.env.local"
+full_settings="$REUSE_WT/kendex.settings.toml"
 mkdir -p "$REUSE_WT/tmp"
-awk '!/^DEV_VALIDATE_RANGE_CMD=/' "$full_settings" > "$REUSE_WT/tmp/full-settings"
+awk '!/^DEV_VALIDATE_RANGE_CMD = /' "$full_settings" > "$REUSE_WT/tmp/full-settings"
 mv -- "$REUSE_WT/tmp/full-settings" "$full_settings"
 git -C "$REUSE_WT" config user.name t
 git -C "$REUSE_WT" config user.email t@example.com
@@ -660,7 +656,7 @@ REUSE_BASE="$(git -C "$REUSE_WT" rev-parse origin/main)"
 full_probe="$(candidate_op restack-conflict-check)" || fixture_failed reuse-full-probe
 assert_eq "$(jq -r '.result.validation | [.status, .run_dir] | @tsv' <<<"$full_probe")" \
   "$(printf 'reused\t%s' "$PRIOR_DIR")" 'the clean candidate can reuse the current full command'
-awk '/^DEV_VALIDATE_CMD=/ {print "DEV_VALIDATE_CMD=false"; n++; next}
+awk '/^DEV_VALIDATE_CMD = / {print "DEV_VALIDATE_CMD = \"false\""; n++; next}
   {print} END {if (n != 1) exit 1}' "$full_settings" > "$REUSE_WT/tmp/changed-full-settings"
 mv -- "$REUSE_WT/tmp/changed-full-settings" "$full_settings"
 full_probe="$(candidate_op restack-conflict-check)" || fixture_failed changed-full-probe
@@ -673,9 +669,9 @@ assert_eq "$([[ -d "$REUSE_WT/tmp/fixture-origin.git" ]] && echo sent || echo ab
 
 echo '=== direct proof covers the committed snapshot from a staged docs run ==='
 STAGED_DOCS_WT="$(make_worktree staged-docs)" || fixture_failed staged-docs-worktree
-cat >> "$STAGED_DOCS_WT/.env.local" <<'ENV'
-DEV_VALIDATE_SELECTION_CMD='echo "validate: lanes=docs-worker selection=subset"'
-ENV
+cat >> "$STAGED_DOCS_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'echo "validate: lanes=docs-worker selection=subset"'
+TOML
 git -C "$STAGED_DOCS_WT" config user.name t
 git -C "$STAGED_DOCS_WT" config user.email t@example.com
 git -C "$STAGED_DOCS_WT" config commit.gpgsign false
@@ -706,11 +702,11 @@ echo '=== a rewritten candidate can carry ordinary docs evidence ==='
 for docs_case in code ordinary scoped; do
   REUSE_WT="$(make_worktree "conflict-docs-$docs_case")" || fixture_failed reuse-docs-worktree
   if [[ "$docs_case" == scoped ]]; then
-    cat >> "$REUSE_WT/.env.local" <<'ENV'
-DEV_VALIDATE_SELECTION_CMD='if [ "$DEV_VALIDATE_SCOPED" = true ] && grep -Fxq "docs/restack-replay-fixture.md" "$DEV_VALIDATE_PATHS"; then echo "fixture: selector rejects the renamed Markdown path"; exit 1; fi; echo "validate: lanes=docs-worker selection=subset"'
-ENV
+    cat >> "$REUSE_WT/kendex.settings.toml" <<'TOML'
+DEV_VALIDATE_SELECTION_CMD = 'if [ "$DEV_VALIDATE_SCOPED" = true ] && grep -Fxq "docs/restack-replay-fixture.md" "$DEV_VALIDATE_PATHS"; then echo "fixture: selector rejects the renamed Markdown path"; exit 1; fi; echo "validate: lanes=docs-worker selection=subset"'
+TOML
   else
-    printf "DEV_VALIDATE_TEXT_CMD='true'\n" >> "$REUSE_WT/.env.local"
+    printf 'DEV_VALIDATE_TEXT_CMD = "true"\n' >> "$REUSE_WT/kendex.settings.toml"
   fi
   git -C "$REUSE_WT" config user.name t
   git -C "$REUSE_WT" config user.email t@example.com
@@ -882,7 +878,7 @@ DOCS_WT="$(make_worktree docs-restack)" || fixture_failed docs-worktree
 printf 'note\n' > "$DOCS_WT/note.md"
 git -C "$DOCS_WT" add note.md
 git -C "$DOCS_WT" -c user.name=t -c user.email=t@example.com commit -q -m note
-printf "DEV_VALIDATE_SELECTION_CMD='echo selection=subset'\n" >> "$DOCS_WT/.env.local"
+printf 'DEV_VALIDATE_SELECTION_CMD = "echo selection=subset"\n' >> "$DOCS_WT/kendex.settings.toml"
 DOCS_RESOLVED="$(live "$RESTACK_DOC" "$RESOLVE" "$DOCS_WT" main -)" || fixture_failed docs-resolve
 assert_eq "$DOCS_RESOLVED" validate-mode=docs 'a docs-only restack resolves docs'
 DOCS_OUT="$(live "$RESTACK_DOC" "$RANGE" "$DOCS_WT" main -)" || true
@@ -1090,8 +1086,8 @@ git -C "$PROOF_WT" add branch.txt
 git -C "$PROOF_WT" -c user.name=t -c user.email=t@example.com commit -q -m branch
 # A full battery that fails while the marker stands, so one declaration
 # records both a pass and a later failure.
-printf "DEV_VALIDATE_CMD='test ! -e %s'\nDEV_VALIDATE_TIMEOUT_SECS=20\n" "$TMP_ROOT/proof-fail" > "$PROOF_WT/.env.local"
-printf '.env.local\ntmp/\n' >> "$(git -C "$PROOF_WT" rev-parse --path-format=absolute --git-path info/exclude)"
+printf '[env]\nDEV_VALIDATE_CMD = "test ! -e %s"\nDEV_VALIDATE_TIMEOUT_SECS = "20"\n' "$TMP_ROOT/proof-fail" > "$PROOF_WT/kendex.settings.toml"
+printf 'kendex.settings.toml\ntmp/\n' >> "$(git -C "$PROOF_WT" rev-parse --path-format=absolute --git-path info/exclude)"
 install_skills "$PROOF_WT"
 "$RUNTIME" --state-dir "$PROOF_WT/tmp" state init --item KEN-1 --worktree "$PROOF_WT" >/dev/null || fixture_failed proof-state
 OUT="$(cd "$PROOF_WT" && env -u DEV_VALIDATE_CI_CONTEXT -u ORCH_PR_ORDER "${INSTALL[@]}" "$RUNTIME" validate entry --worktree "$PROOF_WT" --poll 1)" || fixture_failed proof-pass
