@@ -460,8 +460,8 @@ fn unreadable_account() -> AccountRead {
 /// from what its harness stated ([`Record::posture`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Posture {
-    /// The record's own fields: a Copilot or Pi controller's, whose hooks
-    /// state no mode, or a launch no statement since contradicts.
+    /// The record's own fields: a Codex, Copilot or Pi controller's, or a
+    /// launch no statement since contradicts.
     Stored,
     /// The mode its harness last stated, in the record's words
     /// ([`Harness::reported_posture`]).
@@ -655,7 +655,7 @@ impl Record {
     }
 
     /// The permission the recorded controller runs under now: what its
-    /// Claude or Codex harness last stated in the rows of its current window
+    /// Claude harness last stated in the rows of its current window
     /// ([`crate::rows::mode_window`]) on its record's conversation, mapped
     /// onto the record's words. Where no row of that window states a mode,
     /// and the window is the launch's own first start or no window is
@@ -663,12 +663,15 @@ impl Record {
     /// stored posture stands: nothing the harness said contradicts the
     /// posture it was launched under. An adoption records no posture it did
     /// not read (`permission_unread`), so its controller reads unread until
-    /// a row states a mode. A Copilot or Pi controller's hooks state no
-    /// mode: its stored posture stands.
+    /// a row states a mode. A Codex, Copilot or Pi controller keeps its
+    /// stored posture: Codex documents no launch word for a stated mode, and
+    /// the others' hooks state none.
     pub fn posture(&self) -> Result<Posture, PermissionUnread> {
         let harness = match self.harness {
-            Some(harness @ (Harness::Claude | Harness::Codex)) => harness,
-            Some(Harness::Copilot | Harness::Pi) | None => return Ok(Posture::Stored),
+            Some(harness @ Harness::Claude) => harness,
+            Some(Harness::Codex | Harness::Copilot | Harness::Pi) | None => {
+                return Ok(Posture::Stored);
+            }
         };
         let id = self.session_id.as_deref().filter(|id| !id.is_empty());
         let window = self
@@ -701,10 +704,12 @@ impl Record {
         }
     }
 
-    /// The rows file the record's harness writes: the one it names, else
-    /// the one the hook keeps for its tmux pane in the overseer mailbox of
-    /// its directory's checkout, as a launch reads its start row
-    /// (`effect::start_record`). A Herdr record names its own.
+    /// The rows file the record's harness writes: the one it names, as a
+    /// registration, an adoption and a Herdr successor's confirmation
+    /// record it, else, for a tmux successor kendex launched, whose
+    /// confirmation records none, the one the hook keeps for its pane in
+    /// the overseer mailbox of its directory's checkout, as its launch
+    /// reads its start row (`effect::start_record`).
     fn rows_file(&self) -> Result<PathBuf, &'static str> {
         if let Some(file) = &self.session_rows {
             return Ok(file.clone());
@@ -715,11 +720,8 @@ impl Record {
             return Err("rows-unrecorded");
         };
         let server = u32::try_from(*server).map_err(|_| "rows-unrecorded")?;
-        let common = crate::settings::roots(Path::new(&cwd))
-            .map_err(|_| "rows-file-unreadable")?
-            .common;
         Ok(crate::rows::session_file(
-            &common.join(crate::rows::OVERSEER_DIR),
+            &crate::rows::overseer_dir(Path::new(&cwd))?,
             server,
             pane,
         ))

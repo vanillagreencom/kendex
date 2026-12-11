@@ -4147,10 +4147,32 @@ fn stated(event: &str, session: &str, extra: Value) -> Value {
 /// replaced natively with Plan's own words, its bypass word gone, whether
 /// the record names its rows file or the watch finds it under the record's
 /// directory. The rows end on SessionEnd, which states no mode and clears
-/// none.
+/// none. A successor the fleet held from before the switch, chosen under
+/// the bypass, yields to the record's own; one held under the stated mode
+/// is the one recovered.
 #[test]
 fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() {
-    for named in [true, false] {
+    let held = |permission: &str, words: Value| {
+        json!({"harness": "claude", "account": "/home/me/.bclaude", "model": "opus",
+               "permission": permission, "extra_args": words})
+    };
+    // whether the record names its rows file, the successor it holds, and
+    // the account its recovery starts on
+    let cases = [
+        (true, None, "/home/me/.eclaude"),
+        (false, None, "/home/me/.eclaude"),
+        (
+            true,
+            Some(held("bypass", json!(["--dangerously-skip-permissions"]))),
+            "/home/me/.eclaude",
+        ),
+        (
+            true,
+            Some(held("native", json!(["--permission-mode", "plan"]))),
+            "/home/me/.bclaude",
+        ),
+    ];
+    for (named, pending, account) in cases {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
         let fleet = Fleet::new(&server);
@@ -4179,14 +4201,22 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
         if named {
             record["session_rows"] = json!(rows_file.display().to_string());
         }
+        if let Some(pending) = &pending {
+            record["pending"] = pending.clone();
+        }
         fleet.set_overseer(record);
         let state = fleet.read();
         overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
         driver.pass(&state);
         driver.pass(&state);
         let asked = transfers.borrow();
-        assert_eq!(asked.len(), 1, "named={named}");
+        assert_eq!(asked.len(), 1, "named={named} {pending:?}");
         assert_eq!(asked[0].cause, TransferCause::Dead);
+        assert_eq!(
+            asked[0].successor.account.as_deref(),
+            Some(account),
+            "named={named} {pending:?}"
+        );
         assert_eq!(
             asked[0].successor.permission,
             Some(agent_runtime::launch::Permission::Native),
@@ -4205,6 +4235,8 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
 enum UnreadAt {
     /// Walled, adopted with no row stating its mode.
     Walled,
+    /// Live on its account's reserve, adopted with no row stating its mode.
+    Reserve,
     /// Stopped by its provider past the patience, its resumed conversation's
     /// window stating no mode yet.
     ProviderStop,
@@ -4213,10 +4245,11 @@ enum UnreadAt {
 }
 
 /// A Claude overseer whose permission mode is unread is replaced by
-/// nothing: walled, stopped by its provider past the patience, or dead, no
-/// pass invokes the account judge or the walk for its successor, asks a
-/// transfer or a provider move, and the cause is the pass's failure, read
-/// again on the next pass.
+/// nothing: walled, on its reserve, stopped by its provider past the
+/// patience, or dead, no pass invokes the account judge or the walk, asks a
+/// transfer or a provider move. Walled, stopped or dead, the cause is the
+/// pass's failure, read again on the next pass; its reserve, which only the
+/// account judge reads, is not read.
 #[test]
 fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
     if !isolated_row("an_overseer_whose_permission_is_unread_is_replaced_by_nothing") {
@@ -4225,6 +4258,7 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
     let now: u64 = 1_800_000_000;
     let cases = [
         (UnreadAt::Walled, "rows-unrecorded"),
+        (UnreadAt::Reserve, "rows-unrecorded"),
         (UnreadAt::ProviderStop, "mode-unreported"),
         (UnreadAt::Dead, "conversation-mismatch"),
     ];
@@ -4238,6 +4272,7 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
                 let (pane, _) = walled_overseer(&dir, &server, &fleet);
                 format!("{} {pane}", server.pid)
             }
+            UnreadAt::Reserve => live_overseer(&dir, &server, &fleet).2,
             UnreadAt::ProviderStop => provider_stopped_overseer(&dir, &server, &fleet),
             UnreadAt::Dead => {
                 let pane = server.open_window("overseer", &dir, "bash --norc --noprofile");
@@ -4253,7 +4288,7 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let rows_file = PathBuf::from(overseer["session_rows"].as_str().unwrap());
         let failure = std::fs::read_to_string(&rows_file).unwrap_or_default();
         let opened = match at {
-            UnreadAt::Walled => {
+            UnreadAt::Walled | UnreadAt::Reserve => {
                 overseer["permission_unread"] = json!("rows-unrecorded");
                 Vec::new()
             }
@@ -4289,6 +4324,17 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let judged = Cell::new(0);
         let judge: fn(&Caller, Option<&str>) -> Result<Marks, String> = match at {
             UnreadAt::Walled => reached,
+            UnreadAt::Reserve => |_, _| {
+                let mut m = marks(
+                    MarkKey::Reached(MarkKind::Headroom),
+                    "0",
+                    "5",
+                    Succession::On,
+                    "/home/me/.eclaude",
+                );
+                m.reserve_only = true;
+                Ok(m)
+            },
             UnreadAt::ProviderStop | UnreadAt::Dead => below,
         };
         let marks = |caller: &Caller, context: Option<&str>| {
@@ -4307,18 +4353,17 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
         let failed = format!("successor-unread cause=permission-unread cause={cause}");
         let mut unread = 0;
         for _ in 0..3 {
-            if at == UnreadAt::Dead {
-                judged.set(0);
-            }
             let produced = driver.pass(&state);
             if produced.failed.as_deref() == Some(failed.as_str()) {
                 unread += 1;
             }
-            if at == UnreadAt::Dead {
-                assert_eq!(judged.get(), 0, "{at:?}: the account judge was asked");
-            }
         }
-        assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
+        assert_eq!(judged.get(), 0, "{at:?}: the account judge was asked");
+        if at == UnreadAt::Reserve {
+            assert_eq!(unread, 0, "{at:?}: a reserve no judge read");
+        } else {
+            assert!(unread >= 2, "{at:?}: the cause on each recovery pass");
+        }
         assert!(transfers.borrow().is_empty(), "{at:?}");
         if at == UnreadAt::ProviderStop {
             let resume = driver

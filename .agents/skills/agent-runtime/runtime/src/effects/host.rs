@@ -2984,9 +2984,9 @@ fn adopt_target(r: &AdoptController) -> Result<AdoptHost> {
 /// permission nor its words.
 #[derive(Clone, Copy)]
 enum Unnamed {
-    /// The one the harness in the pane runs under: the mode a Claude or
-    /// Codex harness last stated in its rows, the words a Copilot or Pi
-    /// harness was launched with.
+    /// The one the harness in the pane runs under: the mode a Claude
+    /// harness last stated in its rows, the words any other harness was
+    /// launched with.
     Launched,
     /// The one the record keeps: a heal of the pane it already names.
     Kept,
@@ -3024,6 +3024,15 @@ fn adopt_on(
     )?;
     if let AdoptionHostRead::Herdr(binding) = &plan.read.host {
         binding.label_for_adoption()?;
+    }
+    // The hook writes a session's rows only where their directory stands,
+    // which nothing else makes in a checkout with no fleet yet, so a
+    // controller adopted unread would never read its mode.
+    if Harness::parse(&plan.request.harness) == Some(Harness::Claude)
+        && let Some(dir) = plan.request.session_rows.as_deref().and_then(Path::parent)
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| Error::io("create session rows directory", dir, e))?;
     }
     let read = Recorded { value: plan.read };
     let mut adopted = super::adoption::apply_adoption(
@@ -3170,12 +3179,26 @@ fn adoption_plan(
             },
         }
     }
-    let rows = || adoption_rows(r, &host, &pane, identity.pid);
+    // A Claude controller's posture is read from its rows on every later
+    // succession, so the record names the file this read resolved, the
+    // decision of which file is its own made once here.
+    let rows = match harness {
+        Harness::Claude => adoption_rows(r, &host, &pane, identity.pid),
+        Harness::Codex | Harness::Copilot | Harness::Pi => Err("rows-unrecorded"),
+    };
+    let located;
+    if let (Ok(file), None) = (&rows, &r.session_rows) {
+        located = AdoptController {
+            session_rows: Some(file.clone()),
+            ..r.clone()
+        };
+        r = &located;
+    }
     let (posture, permission_unread) = match adopted_posture(
         harness,
         stated_posture(harness, r),
         unnamed,
-        rows,
+        rows.as_deref().map_err(|cause| *cause),
         || launched_posture(harness, identity.pid),
         same,
         overseer.as_ref(),
@@ -3858,7 +3881,8 @@ fn launched_posture(harness: Harness, pid: u32) -> Option<(Permission, Vec<Strin
 /// else the one the hook keeps for its terminal in the overseer mailbox of
 /// the checkout of the request's directory, or, where the request names
 /// none, as a Jarvis pane adoption does, of the directory the harness
-/// process `pid` runs in.
+/// process `pid` runs in, `cwd-unreadable` where the host keeps no
+/// `/proc` to read it from.
 fn adoption_rows(
     r: &AdoptController,
     host: &AdoptionHostRead,
@@ -3870,12 +3894,9 @@ fn adoption_rows(
     }
     let cwd = match r.cwd.as_deref() {
         Some(cwd) => PathBuf::from(cwd),
-        None => std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| "rows-unrecorded")?,
+        None => std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| "cwd-unreadable")?,
     };
-    let dir = crate::settings::roots(&cwd)
-        .map_err(|_| "rows-file-unreadable")?
-        .common
-        .join(crate::rows::OVERSEER_DIR);
+    let dir = crate::rows::overseer_dir(&cwd)?;
     Ok(match host {
         AdoptionHostRead::Tmux { server, .. } => crate::rows::session_file(
             &dir,
@@ -3890,8 +3911,8 @@ fn adoption_rows(
 /// record's: the pair its request states, else under [`Unnamed::Launched`]
 /// what the harness itself says.
 ///
-/// - A Claude or Codex harness: the mode it last stated in the window of
-///   `rows` for the conversation `session_id` names
+/// - A Claude harness: the mode it last stated in the window of the rows
+///   file `rows` resolved to for the conversation `session_id` names
 ///   ([`crate::rows::mode_window`]), mapped onto the words of the record
 ///   already naming the pane (`same`). With no mode stated, a `recorded`
 ///   record naming the pane, whose harness pid and start are `identity`,
@@ -3900,7 +3921,8 @@ fn adoption_rows(
 ///   every reading's own cause, which the record carries in place of a
 ///   posture, since no launch words say what a session runs under after a
 ///   mode change.
-/// - A Copilot or Pi harness: the pair `launched` reads off its launch.
+/// - A Codex, Copilot or Pi harness: the pair `launched` reads off its
+///   launch.
 ///   Where those words cannot be read, the recorded process keeps its
 ///   posture as above; any other takes the harness's native defaults with
 ///   no words, since nobody chose the launch setting's posture, a full
@@ -3911,7 +3933,7 @@ fn adopted_posture(
     harness: Harness,
     stated: Option<(Permission, Vec<String>)>,
     unnamed: Unnamed,
-    rows: impl FnOnce() -> std::result::Result<PathBuf, &'static str>,
+    rows: std::result::Result<&Path, &'static str>,
     launched: impl FnOnce() -> Option<(Permission, Vec<String>)>,
     same: bool,
     recorded: Option<&Overseer>,
@@ -3929,8 +3951,8 @@ fn adopted_posture(
         (Some(pair), _) => Ok(Some(pair)),
         (None, Unnamed::Kept) => Ok(None),
         (None, Unnamed::Launched) => match harness {
-            Harness::Claude | Harness::Codex => {
-                let window = crate::rows::mode_window(&rows()?, harness.name(), session_id)?;
+            Harness::Claude => {
+                let window = crate::rows::mode_window(rows?, harness.name(), session_id)?;
                 match window.mode {
                     crate::rows::WindowMode::Reported(mode) => {
                         let words: Vec<String> = recorded
@@ -3944,7 +3966,7 @@ fn adopted_posture(
                     crate::rows::WindowMode::Launched => Err("mode-unreported"),
                 }
             }
-            Harness::Copilot | Harness::Pi => Ok(match launched() {
+            Harness::Codex | Harness::Copilot | Harness::Pi => Ok(match launched() {
                 Some(pair) => Some(pair),
                 None if recorded_process() => None,
                 None => Some((Permission::Native, Vec::new())),
@@ -4679,14 +4701,17 @@ mod tests {
         }
     }
 
-    /// A Copilot or Pi adoption naming no posture whose harness's launch
-    /// words cannot be read keeps the posture recorded for that same pane
-    /// and process,
-    /// a full bypass included, and gives any other process its harness's
-    /// native defaults with no words: a respawn in the pane, another pane,
-    /// a record with no harness identity, a record with no permission.
+    /// An adoption naming no posture whose harness says nothing of it keeps
+    /// the posture recorded for that same pane and process, a full bypass
+    /// included: a Codex, Copilot or Pi harness whose launch words cannot
+    /// be read, which gives any other process its native defaults with no
+    /// words, and a Claude harness whose rows hold only its launch's first
+    /// start, which gives any other process, or a record whose permission
+    /// is already unread, `mode-unreported`. The other processes: a respawn
+    /// in the pane, another pane, a record with no harness identity, a
+    /// record with no permission.
     #[test]
-    fn unreadable_launch_words_keep_the_recorded_process_posture_and_default_any_other() {
+    fn an_unstated_posture_keeps_the_recorded_process_posture_and_no_other() {
         let read = Identity {
             pid: 4242,
             start: "ticks:100".to_owned(),
@@ -4708,60 +4733,108 @@ mod tests {
             }
             serde_json::from_value(fields).unwrap()
         };
-        let native = Some((Permission::Native, Vec::new()));
-        let rows = [
+        let dir = tempfile::tempdir().unwrap();
+        let launched_only = dir.path().join("session-rows.jsonl");
+        std::fs::write(
+            &launched_only,
+            "{\"at\":1,\"event\":\"SessionStart\",\"harness\":\"claude\",\"session_id\":\"s1\",\"source\":\"startup\"}\n",
+        )
+        .unwrap();
+        let same_process = json!({"harness_pid": 4242, "harness_start": "ticks:100"});
+        let respawned = json!({"harness_pid": 4242, "harness_start": "ticks:200"});
+        let native = Ok(Some((Permission::Native, Vec::new())));
+        let unreported = Err("mode-unreported");
+        let mut rows = vec![
             (
-                "same pane, pid and start",
+                "claude, same pane, pid and start",
+                Harness::Claude,
                 true,
-                json!({"harness_pid": 4242, "harness_start": "ticks:100"}),
-                None,
+                same_process.clone(),
+                Ok(None),
             ),
             (
-                "same pane and pid, respawned start",
+                "claude, same pane, pid and start, its permission unread",
+                Harness::Claude,
                 true,
-                json!({"harness_pid": 4242, "harness_start": "ticks:200"}),
-                native.clone(),
+                json!({"harness_pid": 4242, "harness_start": "ticks:100",
+                       "permission_unread": "rows-unrecorded"}),
+                unreported.clone(),
             ),
             (
-                "another pane, same pid and start",
-                false,
-                json!({"harness_pid": 4242, "harness_start": "ticks:100"}),
-                native.clone(),
+                "claude, same pane and pid, respawned start",
+                Harness::Claude,
+                true,
+                respawned.clone(),
+                unreported,
             ),
             (
-                "same pane, no harness pid",
+                "codex, same pane and pid, respawned start",
+                Harness::Codex,
                 true,
-                json!({"harness_start": "ticks:100"}),
-                native.clone(),
-            ),
-            (
-                "same pane, pid and start, record with no permission",
-                true,
-                json!({
-                    "harness_pid": 4242,
-                    "harness_start": "ticks:100",
-                    "permission": null,
-                    "extra_args": null,
-                }),
+                respawned.clone(),
                 native.clone(),
             ),
         ];
-        for (case, same, extra, expected) in rows {
+        for harness in [Harness::Copilot, Harness::Pi] {
+            rows.extend([
+                (
+                    "same pane, pid and start",
+                    harness,
+                    true,
+                    same_process.clone(),
+                    Ok(None),
+                ),
+                (
+                    "same pane and pid, respawned start",
+                    harness,
+                    true,
+                    respawned.clone(),
+                    native.clone(),
+                ),
+                (
+                    "another pane, same pid and start",
+                    harness,
+                    false,
+                    same_process.clone(),
+                    native.clone(),
+                ),
+                (
+                    "same pane, no harness pid",
+                    harness,
+                    true,
+                    json!({"harness_start": "ticks:100"}),
+                    native.clone(),
+                ),
+                (
+                    "same pane, pid and start, record with no permission",
+                    harness,
+                    true,
+                    json!({
+                        "harness_pid": 4242,
+                        "harness_start": "ticks:100",
+                        "permission": null,
+                        "extra_args": null,
+                    }),
+                    native.clone(),
+                ),
+            ]);
+        }
+        for (case, harness, same, extra, expected) in rows {
             let recorded = record(extra);
             assert_eq!(
                 adopted_posture(
-                    Harness::Copilot,
+                    harness,
                     None,
                     Unnamed::Launched,
-                    || Err("rows-unrecorded"),
+                    Ok(launched_only.as_path()),
                     || None,
                     same,
                     Some(&recorded),
                     &read,
-                    None,
+                    Some("s1"),
                 ),
-                Ok(expected),
-                "{case}"
+                expected,
+                "{harness:?} {case}"
             );
         }
     }

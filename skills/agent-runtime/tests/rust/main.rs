@@ -6585,7 +6585,9 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     std::fs::write(&record, r#"{"intents": []}"#).unwrap();
     let cwd = dir.path().display().to_string();
     let socket = pane.socket.display().to_string();
-    let adopt = |target: &str| -> (Option<i32>, serde_json::Value) {
+    // An adoption naming no directory, as a Jarvis pane adoption, reads
+    // the one its harness runs in where the host keeps `/proc`.
+    let adopt_in = |target: &str, named_cwd: bool| -> (Option<i32>, serde_json::Value) {
         let out = Command::new(binary())
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -6595,20 +6597,19 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
             .args(["controller", "adopt", "--record"])
             .arg(&record)
             .args(["--pane", target, "--socket", &socket, "--harness", "claude"])
-            .args([
-                "--session-id",
-                "by-hand-1",
-                "--account",
-                &cwd,
-                "--cwd",
-                &cwd,
-            ])
+            .args(["--session-id", "by-hand-1", "--account", &cwd])
+            .args(if named_cwd {
+                vec!["--cwd", &cwd]
+            } else {
+                vec![]
+            })
             .output()
             .unwrap();
         let reply = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|_| panic!("no reply: {}", String::from_utf8_lossy(&out.stderr)));
         (out.status.code(), reply)
     };
+    let adopt = |target: &str| adopt_in(target, true);
     // The same adoption by a request file naming the posture's words alone.
     let adopt_naming_words = |words: serde_json::Value| -> (Option<i32>, serde_json::Value) {
         let request = dir.path().join("adopt-request.json");
@@ -6657,7 +6658,6 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         u32::try_from(pane.server_pid).unwrap(),
         &pane.pane,
     );
-    std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
     // Rows the pane's Claude harness writes: a conversation it opened from
     // `source`, then the mode a turn end stated.
     let say = |session: &str, source: &str, mode: &str| {
@@ -6676,13 +6676,54 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         )])
     };
 
-    let (code, answer) = adopt(&pane.pane);
+    let (code, answer) = adopt_in(&pane.pane, !cfg!(target_os = "linux"));
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(
         answer["result"],
         json!({"generation": 1, "healed": false, "notices": unread("rows-unrecorded")})
     );
     let overseer = fleet()["controller"].clone();
+    // The record names the rows file the adoption read, made ready for its
+    // hook, so a row its harness states later, its session's opening row
+    // written before that directory stood or not, is read: the record need
+    // name no directory.
+    let named = std::path::PathBuf::from(overseer["session_rows"].as_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(named.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(rows.parent().unwrap()).unwrap(),
+        "{overseer}"
+    );
+    assert_eq!(named.file_name(), rows.file_name(), "{overseer}");
+    let posture = || {
+        let overseer: agent_runtime::controller::Overseer =
+            serde_json::from_value(fleet()["controller"].clone()).unwrap();
+        agent_runtime::controller::views::Record::read(Some(&overseer))
+            .unwrap()
+            .posture()
+    };
+    assert_eq!(
+        posture(),
+        Err(agent_runtime::controller::views::PermissionUnread {
+            cause: "rows-unrecorded"
+        })
+    );
+    std::fs::write(
+        &named,
+        format!(
+            "{}\n",
+            json!({"at": 1, "event": "UserPromptSubmit", "harness": "claude",
+                   "session_id": "by-hand-1", "permission_mode": "plan"})
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        posture(),
+        Ok(agent_runtime::controller::views::Posture::Reported {
+            permission: agent_runtime::launch::Permission::Native,
+            extra_args: vec!["--permission-mode".to_owned(), "plan".to_owned()],
+        })
+    );
+    std::fs::remove_file(&named).unwrap();
     assert_eq!(overseer["pane"], pane.pane);
     assert_eq!(overseer["server"], pane.server_pid.to_string());
     assert_eq!(overseer["server_start"], pane.server_start);

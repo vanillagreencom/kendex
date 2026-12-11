@@ -91,7 +91,8 @@ pub(super) fn refuse_open(intents: &[Intent]) -> Result<()> {
 /// request's home with none, so a mode never outlives the process it was
 /// read for. A permission the adoption could not read is recorded as its
 /// cause, `permission_unread`, with no posture; a posture it read, or an
-/// adoption into a harness whose hooks state no mode, drops that cause.
+/// adoption into a harness whose posture no stated mode decides, drops that
+/// cause.
 fn adopt_controller(
     path: &Path,
     doc: &mut Document,
@@ -227,12 +228,12 @@ fn adopt_controller(
     })
 }
 
-/// Whether the harness `name` names states its permission mode in its
-/// rows ([`crate::controller::views::Record::posture`]).
+/// Whether the harness `name` names has its posture read from the mode its
+/// rows state ([`crate::controller::views::Record::posture`]).
 fn states_mode(name: &str) -> bool {
     match Harness::parse(name) {
-        Some(Harness::Claude | Harness::Codex) => true,
-        Some(Harness::Copilot | Harness::Pi) | None => false,
+        Some(Harness::Claude) => true,
+        Some(Harness::Codex | Harness::Copilot | Harness::Pi) | None => false,
     }
 }
 
@@ -462,7 +463,7 @@ mod tests {
 
     /// An adoption records the permission it could not read as its cause,
     /// with no posture, and drops a standing cause where it reads a posture
-    /// or adopts a harness whose hooks state no mode. Each row is the
+    /// or adopts a harness whose posture no stated mode decides. Each row is the
     /// adopted harness, the posture it read, the cause it could not read
     /// by, whether the pane is the one recorded, and the record's
     /// `permission` and `permission_unread` after.
@@ -500,7 +501,7 @@ mod tests {
             Value,
             Value,
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 7] = [
             (
                 "unread heal",
                 "claude",
@@ -540,6 +541,15 @@ mod tests {
             (
                 "into copilot",
                 "copilot",
+                None,
+                None,
+                true,
+                json!("bypass"),
+                Value::Null,
+            ),
+            (
+                "into codex",
+                "codex",
                 None,
                 None,
                 true,

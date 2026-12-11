@@ -353,8 +353,8 @@ pub struct AdoptController {
     /// words, which the next succession launches with. Either one alone
     /// states the other: words spell their posture, a posture carries no
     /// words. Both left out, the adoption reads them from the mode a Claude
-    /// or Codex session's rows last stated, else records why none was read,
-    /// and off a Copilot or Pi session's own launch.
+    /// session's rows last stated, else records why none was read, and off
+    /// any other session's own launch.
     #[serde(default)]
     pub permission: Option<Permission>,
     #[serde(default)]
