@@ -815,7 +815,9 @@ class Producer(unittest.TestCase):
         # Run the real CLI dispatcher in a child with a parent-process deadline.
         # Any continuing work fails at the existing executor/acquisition boundary.
         probe = '''import importlib.util,sys
+from pathlib import Path
 from unittest.mock import patch
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
 spec=importlib.util.spec_from_file_location("watch",sys.argv[1])
 module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
 sys.argv=[sys.argv[1],"loop","--bash",sys.argv[2],"--home",sys.argv[3],"--initial-pass",sys.argv[4]]
