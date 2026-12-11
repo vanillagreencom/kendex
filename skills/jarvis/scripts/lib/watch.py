@@ -1034,8 +1034,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
 
     A to-lane answer whose delivery id the home's session recorded as its own
     send moves the cursor with no event: the session wrote that text. The
-    root's record lists those keys as `own_sends`, and the next pass, which
-    reads from the committed record, removes their spent records.
+    root's record lists those keys as `own_sends`, and the next pass that
+    reads the root from the committed record removes their spent records.
     """
     state = json.loads(json.dumps(cursor))
     events = []

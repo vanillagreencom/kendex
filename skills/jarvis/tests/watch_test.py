@@ -268,31 +268,38 @@ class Producer(unittest.TestCase):
         records.mkdir(parents=True)
         escape = self.home / "tmp/escape"
         escape.write_text("")
-        payload = self.root / "answer"
-        payload.write_text("the owner's answer")
 
         def ask(text):
             result = self.mail(self.peer, "ask", text, "--to", "owner", "--recommend", "yes",
                                "--effect", "none", "--options", "yes,no")
             return result.stdout.split("id=", 1)[1].split()[0]
 
-        def answer(ask_id, key, verb="resolve"):
+        def answer(ask_id, words, key, verb="resolve", sender="owner"):
+            payload = self.root / "answer"
+            payload.write_text(words)
             form = ["--id", ask_id, "--text", payload] if verb == "resolve" else ["--re", ask_id, "--file", payload]
             result = self.command([REPO / "skills/mailbox/scripts/lane-mail", verb, "--item", "overseer", *form,
-                                   "--sender", "owner", "--delivery-id", key], self.peer)
+                                   "--sender", sender, "--delivery-id", key], self.peer)
             self.assertEqual(result.returncode, 0, result.stderr)
 
-        own = [ask("first question Jarvis answers"), ask("second question Jarvis answers")]
+        def own(ask_id, words, verb="resolve", sender="owner"):
+            key = "jarvis-answer-%s-%s" % (ask_id, hashlib.sha256(words.encode()).hexdigest()[:12])
+            records.joinpath(key).write_text("")
+            answer(ask_id, words, key, verb, sender)
+            return key
+
+        answered_by_jarvis, ruled = ask("question Jarvis answers twice"), ask("question Jarvis rules on")
         delivered = {}
         for label in ("unrecorded", "relay", "console", "path"):
             delivered[label] = ask(label + " question")
-        for ask_id in own:
-            records.joinpath("jarvis-answer-" + ask_id).write_text("")
-            answer(ask_id, "jarvis-answer-" + ask_id)
-        answer(delivered["unrecorded"], "jarvis-answer-" + delivered["unrecorded"])
-        answer(delivered["relay"], "C1:relay", "send")
-        answer(delivered["console"], "owner-ask-console", "send")
-        answer(delivered["path"], "../escape")
+        # A second, different answer to the closed ask lands as a late reply
+        # under its own key; the ruling is Jarvis's own words.
+        own_keys = [own(answered_by_jarvis, "yes"), own(answered_by_jarvis, "no, after review"),
+                    own(ruled, "no", "send", "jarvis")]
+        answer(delivered["unrecorded"], "yes", "jarvis-answer-" + delivered["unrecorded"])
+        answer(delivered["relay"], "yes", "C1:relay", "send")
+        answer(delivered["console"], "yes", "owner-ask-console", "send")
+        answer(delivered["path"], "yes", "../escape")
         self.mail(self.peer, "notice", "a peer notice", "--to", "owner")
         self.mail(self.peer, "send", "an unacknowledged directive", "--directive")
         directive = self.owner_note("an owner directive")
@@ -308,17 +315,21 @@ class Producer(unittest.TestCase):
             self.assertEqual(output.count("a peer notice\n"), 1)
             self.assertEqual(len(re.findall(r"^EVENT overseer-unread repo=peer ", output, re.M)), 1)
             self.assertEqual(re.findall(r"^EVENT owner-unread id=(\S+) ", output, re.M), [directive])
-            self.assertEqual(cursor[str(self.peer)]["own_sends"], ["jarvis-answer-" + ask_id for ask_id in own])
-            self.assertEqual(sorted(path.name for path in records.iterdir()),
-                             sorted("jarvis-answer-" + ask_id for ask_id in own))
+            self.assertEqual(cursor[str(self.peer)]["own_sends"], own_keys)
+            self.assertEqual(sorted(path.name for path in records.iterdir()), sorted(own_keys))
 
-        # The pass after a commit, as a restarted loop reads, removes the spent
-        # records and delivers nothing twice.
-        for _ in range(2):
-            output, cursor = self.read_pass(cursor)
-            self.assertNotIn("EVENT ", output)
-            self.assertNotIn("own_sends", cursor[str(self.peer)])
-            self.assertEqual(list(records.iterdir()), [])
+        # A failed read from the committed cursor keeps that cursor's own_sends
+        # while it removes the spent records; the recovered pass, as a
+        # restarted loop reads, delivers nothing twice.
+        self.intercept_mail('if [ "$PWD" = '+shlex.quote(str(self.peer))+' ] && [ "$1" = drain ]; then\nexit 1\nfi')
+        _, failed = self.read_pass(cursor)
+        self.assertEqual(failed[str(self.peer)]["cause"]["key"][0], "mailbox-receipts")
+        self.assertEqual(failed[str(self.peer)]["own_sends"], own_keys)
+        shutil.copyfile(REPO / "skills/mailbox/scripts/lane-mail", self.mail_command)
+        output, recovered = self.read_pass(failed)
+        self.assertEqual(answered(output), [])
+        self.assertNotIn("own_sends", recovered[str(self.peer)])
+        self.assertEqual(list(records.iterdir()), [])
         self.assertTrue(escape.exists())
 
     def test_initial_pass_boundary_uses_logical_positions(self):

@@ -196,6 +196,14 @@ ASK2_TS="$(sk_state '.messages.C001[] | select(.text | contains("Merge now?")) |
 sk_lm "$ROOT" resolve --item overseer --id "$ASK2" --text "$(sk_text a2 'yes, after lunch')" >/dev/null
 sk_poll "$ROOT"
 assert_has "$(posts C001)" "$ASK2_TS | Answered in the chat: yes, after lunch" "an answer typed in the chat is shown in the ask's thread"
+# Jarvis keys the owner's chat answer for its own watch; the words still show.
+sk_lm "$ROOT" ask --item overseer --to owner --file "$(sk_text q2j 'Ship the fix?')" --options yes,no --recommend no --effect none >"$SK_TMP/ask2j.out"
+ASK2J="$(sed 's/^id=//' "$SK_TMP/ask2j.out")"
+sk_poll "$ROOT"
+ASK2J_TS="$(sk_state '.messages.C001[] | select(.text | contains("Ship the fix?")) | .ts')"
+sk_lm "$ROOT" resolve --item overseer --id "$ASK2J" --text "$(sk_text a2j 'yes')" --sender owner --delivery-id "jarvis-answer-$ASK2J-0123456789ab" >/dev/null
+sk_poll "$ROOT"
+assert_has "$(posts C001)" "$ASK2J_TS | Answered in the chat: yes" "an answer Jarvis keys for its watch is shown as a chat answer"
 
 # Slack-thread output distinguishes each send answer from a resolve note,
 # including independent revisions while a Slack-answered ask is still open.
@@ -1438,7 +1446,7 @@ sk_bind "$REVISION_CONTROL"
 answer_origins sk_assert_red "$REVISION_CONTROL" "$(sk_channel "$REVISION_CONTROL")" control-revision slack-chat-note || exit 1
 sk_bin_reset
 
-sk_mutant program-answer relay.py '        elif envelope.get\("delivery_id"\):\n[\s\S]*?\n        else:' '        else:'
+sk_mutant program-answer relay.py '        elif envelope.get\("delivery_id"\) and [^\n]*:\n[\s\S]*?\n        else:' '        else:'
 PROGRAM_CONTROL="$(sk_new_root program-control)"
 sk_bind "$PROGRAM_CONTROL"
 program_answers sk_assert_red "$PROGRAM_CONTROL" "$(sk_channel "$PROGRAM_CONTROL")" control

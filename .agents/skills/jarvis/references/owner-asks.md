@@ -58,7 +58,7 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Reply and Done
 
-Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
+Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`, and with the own-send record and `--delivery-id` of [agent-reach.md § Answer an ask](agent-reach.md#answer-an-ask).
 
 An accepted Reply or Done replaces any snooze. The row then reads `checking` until the asker resolves the ask. A Later on an answered row snoozes it and keeps its answer, and the row reads `checking` again when the snooze ends.
 
