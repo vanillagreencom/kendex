@@ -85,8 +85,21 @@ interface SessionOwner {
 const SESSION_OWNER_SYMBOL = Symbol.for("kendex.pi.claude-bridge.session-owner.v1");
 const sessionOwner = ((globalThis as Record<symbol, unknown>)[SESSION_OWNER_SYMBOL] ??=
 	new AsyncLocalStorage<SessionOwner | undefined>()) as AsyncLocalStorage<SessionOwner | undefined>;
+const REQUEST_OWNERS_SYMBOL = Symbol.for("kendex.pi.claude-bridge.request-owners.v1");
+const requestOwners = ((globalThis as Record<symbol, unknown>)[REQUEST_OWNERS_SYMBOL] ??=
+	new WeakMap<object, SessionOwner>()) as WeakMap<object, SessionOwner>;
 let testExtensionApi: ExtensionAPI | undefined;
 let testPiUI: Pick<ExtensionUIContext, "notify"> | undefined;
+
+// Pi's ModelRuntime gives the runner and the provider the same per-request
+// headers object. Its identity carries ownership without sending any metadata.
+export function recordRequestOwner(headers: object, owner: SessionOwner): void {
+	requestOwners.set(headers, owner);
+}
+
+export function getRequestOwner(headers: object | undefined): SessionOwner | undefined {
+	return headers && requestOwners.get(headers);
+}
 
 export function runWithSessionOwner<T>(owner: SessionOwner | undefined, callback: () => T): T {
 	return sessionOwner.run(owner, callback);

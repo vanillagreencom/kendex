@@ -41,7 +41,7 @@ export { connectorCachePath, connectorCacheScopeKey, readCachedConnectors, scope
 export { connectorServersSnapshot, primeConnectorServers, setSessionConnectorScope, type SessionConnectorScope } from "./connector-runtime.js";
 import { debug, describeBlocks, describePrompt, diagDump, makeCliDebugOptions, moduleInstanceId } from "./debug.js";
 import { preflightClaudeExecutable, resolveClaudeExecutable } from "./claude-executable.js";
-import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
+import { appendIntegrityEntry, argKeys, deleteSharedSessionLane, getRequestOwner, getSharedSession, hasLiveLaneOwner, markSessionForRebuild, recordRequestOwner, recordStartedLane, reportToolResultMismatch, retainSessionOwner, runWithSessionOwner, safeNotify, safeToolCallSummary, setSharedSession, takeStartedLane, type SessionState } from "./bridge-state.js";
 import { connectorsEnabledFor, isChildExecutedTool } from "./connectors.js";
 import { captureConnectorInventorySource, prepareConnectorInventory, primeConnectorServers, RequiredConnectorUnavailable, resolveConnectorQueryScope, sessionConnectorScope, setSessionConnectorScope, type ConnectorInventoryRead, type ConnectorQueryScope } from "./connector-runtime.js";
 import { cancelScheduledSessionPersistence, conversationFingerprint, restoreSharedSessionFromPi, schedulePersistSharedSession, syncSharedSession, trailingUserRunStart } from "./session-persistence.js";
@@ -577,7 +577,7 @@ function applyProviderRegistration(pi: ExtensionAPI, registration: ProviderRegis
 			_piAi,
 			MODELS,
 			((model: Model<any>, context: Context, options?: SimpleStreamOptions) =>
-				runWithSessionOwner(registration.session?.owner, () =>
+				runWithSessionOwner(getRequestOwner(options?.headers), () =>
 					streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels))) as (...args: unknown[]) => unknown,
 			process.env,
 			// Availability includes a companion account pool: the router owns
@@ -1912,6 +1912,10 @@ export default function (pi: ExtensionAPI) {
 		setSessionConnectorScope(sessionId, "account-default");
 	}
 	pi.on("session_shutdown", (_event, ctx) => disposeSession(ctx.sessionManager));
+	pi.on("before_provider_headers", ({ headers }) => {
+		const owner = registration.session?.owner;
+		if (owner) recordRequestOwner(headers, owner);
+	});
 	pi.on("model_select", ({ model }) => {
 		if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
 	});

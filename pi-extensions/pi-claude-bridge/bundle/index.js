@@ -46786,8 +46786,16 @@ function sharedSessionLaneStore() {
 }
 var SESSION_OWNER_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.session-owner.v1");
 var sessionOwner = globalThis[SESSION_OWNER_SYMBOL] ??= new AsyncLocalStorage3();
+var REQUEST_OWNERS_SYMBOL = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.request-owners.v1");
+var requestOwners = globalThis[REQUEST_OWNERS_SYMBOL] ??= /* @__PURE__ */ new WeakMap();
 var testExtensionApi;
 var testPiUI;
+function recordRequestOwner(headers, owner) {
+  requestOwners.set(headers, owner);
+}
+function getRequestOwner(headers) {
+  return headers && requestOwners.get(headers);
+}
 function runWithSessionOwner(owner, callback) {
   return sessionOwner.run(owner, callback);
 }
@@ -52968,7 +52976,7 @@ function applyProviderRegistration(pi4, registration, trigger) {
     registration.provider ??= buildNativeProvider(
       _piAi,
       MODELS,
-      ((model, context, options) => runWithSessionOwner(registration.session?.owner, () => streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels))),
+      ((model, context, options) => runWithSessionOwner(getRequestOwner(options?.headers), () => streamClaudeAgentSdk(model, context, options, refreshAvailability, readModels))),
       process.env,
       // Availability includes a companion account pool: the router owns
       // credentials the direct existence probes cannot see.
@@ -53873,6 +53881,10 @@ function index_default(pi4) {
     setSessionConnectorScope(sessionId, "account-default");
   }
   pi4.on("session_shutdown", (_event, ctx2) => disposeSession(ctx2.sessionManager));
+  pi4.on("before_provider_headers", ({ headers }) => {
+    const owner = registration.session?.owner;
+    if (owner) recordRequestOwner(headers, owner);
+  });
   pi4.on("model_select", ({ model }) => {
     if (registration.session) registration.session.modelId = model.provider === PROVIDER_ID ? model.id : "default";
   });
