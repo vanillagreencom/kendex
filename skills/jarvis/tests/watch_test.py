@@ -2122,6 +2122,31 @@ with patch.object(module,"ThreadPoolExecutor",side_effect=AssertionError("execut
             watch.batch(31)
             self.assertEqual(len(self.inbox()), 2)
 
+    def test_batch_envelope_records_each_forwarded_rows_kind_and_choices(self):
+        # The overseer's turn-end hook reads these kinds from the envelope
+        # to print its advisory beside a forwarded owner question.
+        self.settings["JARVIS_WAKE_SETTLE_SECS"] = "0"
+        self.mail(self.peer, "ask", "Ship it?", "--to", "owner", "--options", "yes,no",
+                  "--recommend", "yes", "--effect", "none")
+        self.mail(self.peer, "notice", "Shipped.", "--to", "owner")
+        output, _ = self.read_pass()
+        # The first send fails, so a restarted loop sends the batch it saved.
+        flag = self.root / "send-failed"
+        self.intercept_mail('[ -e %s ] || { : >%s; exit 1; }' % (shlex.quote(str(flag)), shlex.quote(str(flag))))
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            watch.append(output)
+            self.append(watch, "EVENT relay-down\nno mail row\n")
+            watch.batch(0)
+            self.assertTrue(flag.exists())
+            self.assertEqual(self.inbox(), [])
+            self.watch().batch(1)
+        delivered = self.inbox()
+        self.assertEqual([row["kind"] for row in delivered], ["directive"])
+        self.assertEqual(delivered[0]["forwarded"],
+                         [{"kind": "ask", "options": True}, {"kind": "notice", "options": False}])
+        self.assertNotIn('"forwarded"', delivered[0]["text"])
+
     def test_priority_cap_boundaries_and_timeout(self):
         self.settings["JARVIS_WAKE_SETTLE_SECS"] = "0"
         with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):

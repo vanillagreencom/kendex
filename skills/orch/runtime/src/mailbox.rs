@@ -503,10 +503,21 @@ pub struct Envelope {
     /// A directive that halts the lane until it is read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub halt: Option<bool>,
+    /// A Jarvis watch batch alone: each row it forwards from another
+    /// mailbox, which its text holds and no field of its own names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwarded: Vec<Forwarded>,
     /// `events` alone: the box the envelope came from, `to-lane` or
     /// `to-overseer`.
     #[serde(default, skip_serializing_if = "Option::is_none", rename = "box")]
     pub mailbox: Option<String>,
+}
+
+/// One row a batch forwards: its own kind, and whether it carries choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Forwarded {
+    pub kind: String,
+    pub options: bool,
 }
 
 /// A reserved projection now in reconciliation, with its confirmed binding

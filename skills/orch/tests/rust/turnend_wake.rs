@@ -1218,6 +1218,102 @@ fn overseer_mail_advisory_is_printed_beneath_each_ask_and_mail_is_acknowledged()
     }
 }
 
+/// A question for the owner takes the advisory however it reaches the
+/// overseer: an ask, a notice with choices, or a watch batch whose envelope
+/// records that it forwards either. Other mail takes none, at a turn end
+/// and after a tool call alike.
+#[test]
+fn overseer_mail_advisory_follows_each_owner_question_forwarded_or_native() {
+    let batch = |forwarded: Value| {
+        json!({"id": "b1", "kind": "directive", "at": "2026-12-11T00:00:00Z", "from": "owner",
+            "delivery_id": "jarvis-0", "forwarded": forwarded, "text": "EVENT mail repo=vsys file=to-overseer"})
+    };
+    let rows = [
+        (
+            "forwarded owner ask",
+            batch(json!([{"kind": "answer", "options": false}, {"kind": "ask", "options": false}])),
+            true,
+        ),
+        (
+            "forwarded choice notice",
+            batch(json!([{"kind": "notice", "options": true}])),
+            true,
+        ),
+        (
+            "native choice notice",
+            json!({"id": "n1", "kind": "notice", "options": ["yes", "no"], "text": "Ship?"}),
+            true,
+        ),
+        (
+            "plain notice",
+            json!({"id": "n2", "kind": "notice", "text": "Shipped."}),
+            false,
+        ),
+        (
+            "forwarded plain rows",
+            batch(
+                json!([{"kind": "notice", "options": false}, {"kind": "answer", "options": false}]),
+            ),
+            false,
+        ),
+        (
+            "home's own directive",
+            json!({"id": "d1", "kind": "directive", "from": "owner", "text": "Review the peer's PR."}),
+            false,
+        ),
+    ];
+    let advisory = "Is this rule the owner's own?\n";
+    for (name, line, advised) in rows {
+        for arm in ["stop", "deliver"] {
+            let world = TurnWorld::new();
+            let (mut env, account) = claude_on(&world, PANE);
+            env.push((
+                "LANE_MAIL_CLI".to_owned(),
+                lane_mail().display().to_string(),
+            ));
+            world.plant_fleet(world.controller(PANE, "claude", &account, SESSION));
+            fs::write(
+                world.checkout.join("kendex.settings.toml"),
+                "[env]\nORCH_OVERSEER_MAIL_ADVISORY_FILE = 'advisory.txt'\n",
+            )
+            .unwrap();
+            fs::write(world.checkout.join("advisory.txt"), advisory).unwrap();
+            plant_overseer(&world, &line);
+
+            let args: &[&str] = if arm == "stop" { &[] } else { &["deliver"] };
+            let out = world.turn_with(
+                program(binary()),
+                &world.checkout,
+                "claude",
+                args,
+                &json!({"session_id": SESSION}).to_string(),
+                &env,
+            );
+            let text = if arm == "stop" {
+                assert_eq!(out.code, 2, "{name} {arm}: {}", out.stderr);
+                out.stderr.clone()
+            } else {
+                assert_eq!(out.code, 0, "{name} {arm}: {}", out.stderr);
+                let answer: Value = serde_json::from_str(&out.stdout).unwrap();
+                answer["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{name} {arm}: no context: {}", out.stdout))
+                    .to_owned()
+            };
+            let delivered = if advised {
+                format!("{line}\n{advisory}")
+            } else {
+                line.to_string()
+            };
+            assert!(
+                text.trim_end().ends_with(delivered.trim_end()),
+                "{name} {arm}: {text}"
+            );
+            assert_eq!(overseer_cursor(&world), "1", "{name} {arm}");
+        }
+    }
+}
+
 /// The overseer's finished tool call that hands its mailbox over carries
 /// the call's own notice ahead of the mail, once: the gap is recorded told,
 /// so the next call hands the mail alone.
