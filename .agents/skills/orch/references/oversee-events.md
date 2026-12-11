@@ -632,7 +632,7 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 - `recovery-stopped cause=no-room-no-reset` or `cause=no-other-account`: no account has room, and no reset or no other account can recover the lane. Tell the owner the recovery is blocked, once. The watch keeps walking.
 - `wall-relaunch-refused lane=[LANE] reason=[REASON]`: the step that stopped the watch's relaunch. Under `stop-failed` or `stop-unanswered`, the harness may still run: start nothing beside it.
 - `account-wall: record-unwritten config_dir=[DIR] cause=[CAUSE]`: the wall's record for that account did not write. Until it writes, launch nothing on that account before the reset.
-- `wall-unjudged cause=[CAUSE]`: the watch could not tell whether the banner was drawn by the lane's current process or attempt or is an earlier one's screen, so it walked nothing and recorded no wall on the account. The line prints once per banner and cause. Judge the banner by step 1, then recover the lane by hand as the steps below say.
+- `wall-unjudged cause=[CAUSE]`: the watch could not tell whether the banner was drawn by the lane's current process or attempt or is an earlier one's screen. The line prints once per banner, lane process and cause. Recover the lane by [A banner the watch could not date](#a-banner-the-watch-could-not-date), not by the steps below.
 
 1. Read the banner and the screen around it. Confirm the banner is the harness's own, not a limit phrase the lane printed. Leave a lane that is still working alone.
 2. Before any stop by hand, apply [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
@@ -651,6 +651,22 @@ A marker beside a lane whose record still reads open is a close the watch cannot
 `wall_kind=auth` marks a login failure with no reset. The watch walks for another account, the spent one excluded. Under `ORCH_WALL_RELAUNCH=auto`, it relaunches the lane there, and § `lane-relaunched` follows the line. The line is the one notice of the ended sign-in: ask the operator to sign in to the account it names again. It names the record's account, else the home whose inherited credentials the lane ran on. If the replacement hits an auth wall before a completed turn can be confirmed, `auth-recovery-unconfirmed` leaves the pane running for the overseer.
 
 For manual recovery, use the close and launch requests in steps 2 and 3 of [Recovery relaunch](lane-directive.md#recovery-relaunch). Set `no_landing.reason` to `auth-wall` to preserve the lane's model class. Launch on another account.
+
+#### A banner the watch could not date
+
+A `usage-limit` line with `wall-unjudged` under it leaves the whole recovery to the overseer. While the banner stays unjudged, the watch walks no account, records no wall on the account, and schedules no wake and no `usage-limit-passed` line. A `resets=` on the line is advisory.
+
+1. Judge the banner by step 1 of § `usage-limit`. A banner an earlier process or attempt drew needs nothing.
+2. Once the wall is confirmed, run the walk with the spent account left out ([lane-directive.md § Lane preference](lane-directive.md#lane-preference)). `[ACCOUNT]` is the line's account.
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime lane walk --fleet --replaces [ITEM_KEY] --exclude-lane [ACCOUNT]
+   ```
+
+3. Take only an entry the walk judges on the lane's own host, and on a hosted lane only one of its own harness ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)).
+4. Apply steps 2 and 3 of § `usage-limit` to that entry in place of the `pick` line.
+5. When none qualifies and the line carries `resets=`, keep the window. After that time, judge the lane again by step 1; a lane still at the banner takes this recovery again.
+6. When none qualifies and the line carries no `resets=`, apply step 5 of § `usage-limit`.
 
 ### `lane-relaunched`
 
