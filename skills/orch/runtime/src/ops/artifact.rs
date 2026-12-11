@@ -2046,6 +2046,14 @@ fn failing_names(receipt: &Value) -> Option<BTreeSet<&str>> {
     }
 }
 
+/// The `FAILING:` line a receipt with a `failing` list carries: the writer
+/// composes it and the check refuses any other, so a reader of either form
+/// reads the same failures.
+fn failing_line<S: AsRef<str>>(names: &[S]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    format!("FAILING: {}", names.join(", "))
+}
+
 /// The receipt of `--validate FAILING` with its `--failing` names, whose
 /// `FAILING:` line lists them for a reader; the names themselves stay whole
 /// in the receipt's `failing` list.
@@ -2055,7 +2063,7 @@ fn listed_failure(r: &WriteReturn) -> Result<WriteReturn> {
             .map_err(|name| refuse("invalid-validate", format!("failing={name}")))?;
     }
     Ok(WriteReturn {
-        validate: format!("FAILING: {}", r.failing.join(", ")),
+        validate: failing_line(&r.failing),
         ..r.clone()
     })
 }
@@ -2303,12 +2311,13 @@ fn scalars(v: &Value) -> bool {
         && (v["validate_note"].is_null() || v["validate_note"].as_str().is_some_and(nonempty))
         && (validate != "no-verdict" || v["validate_note"].as_str().is_some_and(nonempty))
         && v.get("failing").is_none_or(|names| {
-            validate.starts_with("FAILING:")
-                && names.as_array().is_some_and(|names| {
+            names
+                .as_array()
+                .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .is_some_and(|names| {
                     !names.is_empty()
-                        && names
-                            .iter()
-                            .all(|n| n.as_str().is_some_and(|n| state::check_name(n).is_ok()))
+                        && names.iter().all(|n| state::check_name(n).is_ok())
+                        && validate == failing_line(&names)
                 })
         })
         && (!not_run
@@ -2816,6 +2825,7 @@ fn check_answer(
         "near_ceiling_error",
         "screenshots",
         "no_change",
+        "failing",
         "exception",
     ] {
         let raw = &v[k];

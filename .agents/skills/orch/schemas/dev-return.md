@@ -137,10 +137,10 @@ Field rules:
 - `summary`: every single implement round embeds it, so a consumer can read its `### Proposed Rules`.
 - `recovered_from` is `"transcript"` where `orch-runtime round --text recover` wrote the receipt from a stalled agent's transcript, with that report as `summary`. It is `null` otherwise.
 - `no_change` is absent on every other receipt.
-- `failing` is absent on a receipt whose `FAILING:` text names its checks. The check answers `invalid` for a `failing` list beside another word, empty, or holding a name an exception could not hold.
+- `failing` is absent on a receipt whose `FAILING:` text names its checks. The check answers `invalid` for a `failing` list that is empty, holds a name an exception could not hold, or sits beside a `validate` other than the `FAILING:` line the writer composes from it.
 - `exception` is cited beside a `FAILING` run. It is absent otherwise.
 
-The check echoes the `validate` and `validate_*` fields, `near_ceiling`, `near_ceiling_error`, `screenshots` (`[]` where absent), `no_change` and `exception`, each `null` where the receipt lacks it.
+The check echoes the `validate` and `validate_*` fields, `near_ceiling`, `near_ceiling_error`, `screenshots` (`[]` where absent), `no_change`, `failing` and `exception`, each `null` where the receipt lacks it.
 
 ## Kind rules
 
@@ -255,9 +255,9 @@ Beside a `FAILING` run, `--exception-file FILE` cites the exception the round be
 - FILE must hold an exception with a non-empty `id` and at least one check, each name non-empty and unpadded; otherwise `exception-invalid`.
 - FILE must equal the exception the round's stage recorded; otherwise `exception-unbegun`.
 
-The check answers `accept-excused` where the exception excuses every failing check: each name of the receipt's `failing` list, or of its `FAILING:` text split on commas.
+The check answers `accept-excused` where the exception excuses every failing check: each name of the receipt's `failing` list, or of its `FAILING:` text split on commas. It answers `exception_unbegun` where the cited exception is not the round's.
 
-The validation command of a round begun with an exception receives the excused names in `DEV_VALIDATE_EXCUSED`, joined with commas. A name holding commas reads back as its parts there. It answers `exception_unbegun` where the cited exception is not the round's.
+The validation command of a round begun with an exception receives the excused names in `DEV_VALIDATE_EXCUSED`, joined with commas. A name holding commas reads back as its parts there.
 
 ## Foreground validation record
 

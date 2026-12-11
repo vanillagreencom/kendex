@@ -81,7 +81,7 @@ Check the round's base before stamping or delegating the round:
 
 ### Finding occurrences
 
-Before stamping any group's round, apply [Finding occurrences § Query and admission](../schemas/workflow-state.md#query-and-admission) to the proposed fix set. Write `[WORKTREE_PATH]/tmp/finding-requests-[ISSUE_ID].json` from the source review items, or from a failed receipt's exact check tokens. Then read:
+Before stamping any group's round, apply [Finding occurrences § Query and admission](../schemas/workflow-state.md#query-and-admission) to the proposed fix set. Write `[WORKTREE_PATH]/tmp/finding-requests-[ISSUE_ID].json` from the source review items, or from a failed receipt's exact check names: its `failing` list where it carries one, otherwise its `FAILING:` text split on commas. Then read:
 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state findings query --item [ISSUE_ID] [WORKTREE_PATH]/tmp/finding-requests-[ISSUE_ID].json

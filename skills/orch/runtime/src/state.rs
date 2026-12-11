@@ -291,17 +291,15 @@ impl ExcusedChecks {
         self.0.iter().any(|check| check == name)
     }
 
-    /// The names as the validation command's `DEV_VALIDATE_EXCUSED` carries
-    /// them, joined with commas. Commands split that value on commas, so a
-    /// name holding commas reads back as its parts and a command matches a
-    /// check by its parts.
+    /// The names joined with commas, as `DEV_VALIDATE_EXCUSED` carries them:
+    /// a reader that splits on commas sees a name holding commas as its parts.
     pub(crate) fn csv(&self) -> String {
         self.0.join(",")
     }
 }
 
-/// Why `name` is not a check name as a `FAILING:` list prints it: empty or
-/// padded with whitespace.
+/// A check name is non-empty and unpadded; the error carries the offending
+/// name quoted.
 pub fn check_name(name: &str) -> std::result::Result<(), String> {
     if name.is_empty() || name.trim() != name {
         return Err(format!("{name:?}"));

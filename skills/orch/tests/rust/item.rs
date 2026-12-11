@@ -698,6 +698,14 @@ mod dev_artifacts {
                 ("validate_time", second.clone()),
             ],
             vec![("kind", json!("implement")), ("baseline_lines", json!(0))],
+            vec![("failing", json!([]))],
+            vec![("failing", json!([" lint"]))],
+            vec![
+                ("validate", json!("pass")),
+                ("validate_mode", json!("full")),
+                ("validate_time", second.clone()),
+                ("failing", json!(["lint"])),
+            ],
         ] {
             let mut bad = receipt.clone();
             for (key, value) in &patch {
@@ -6994,8 +7002,8 @@ esac
     /// An exception excuses a check whose name holds commas, as a CI step's
     /// name can: the round begins with it, the receipt names each failing
     /// check whole in its list form, and the check answers `accept-excused`
-    /// and records each check as one finding. The defect: `begin-round`
-    /// refused such a name, and a `FAILING:` text splits it at its commas.
+    /// and records each check as one finding. A receipt whose `FAILING:`
+    /// text names a failure its list leaves out is not accepted.
     #[test]
     fn an_exception_excuses_a_check_whose_name_holds_commas() {
         let w = World::new();
@@ -7028,6 +7036,7 @@ esac
         assert_eq!(receipt["failing"], json!([gate, "unit"]), "{receipt}");
         let answer = result(&w.call(&["dev-return", "check"], &round, &[]));
         assert_eq!(answer["verdict"], "accept-excused", "{answer}");
+        assert_eq!(answer["failing"], json!([gate, "unit"]), "{answer}");
         let recorded: Vec<_> = w.doc()["finding_occurrences"]["records"]
             .as_array()
             .unwrap()
@@ -7035,6 +7044,13 @@ esac
             .filter_map(|r| r["check"].as_str().map(str::to_owned))
             .collect();
         assert_eq!(recorded, [gate, "unit"], "{recorded:?}");
+        let mut wider = receipt.clone();
+        wider["validate"] = json!(format!("FAILING: {gate}, unit, docs"));
+        let path = w.wt.join("tmp/wider.json");
+        fs::write(&path, wider.to_string()).unwrap();
+        let answer = result(&w.run(&["dev-return", "check", "--file", path.to_str().unwrap()]));
+        assert_eq!(answer["verdict"], "retry", "{answer}");
+        assert_eq!(answer["reason"], "invalid", "{answer}");
     }
 
     /// The worker never grants an exception: a receipt cites only the one
