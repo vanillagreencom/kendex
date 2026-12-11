@@ -147,7 +147,7 @@ See [orch-env](../scripts/orch-env) for the mode and its composed defaults, [age
 | `PM_CREATE_AUTONOMY` | Audit creation and cancellation: project-management's README. |
 | `AGENT_RUNTIME_QUESTION_TOOL` | `off` or `overseer`: whether a launched controller keeps the harness's question dialog. |
 | `ORCH_ASK_WAIT_MINUTES` | Minutes an owner ask waits when `lane-mail` gets no `--wait`. |
-| `ORCH_OVERSEER_MAIL_ADVISORY_FILE` | Text file the hook reads when it delivers asks from the overseer mailbox. It prints the file's lines in order beneath each `ask` envelope, including asks without choices. |
+| `ORCH_OVERSEER_MAIL_ADVISORY_FILE` | Text file the hook reads when it delivers owner questions from the overseer mailbox. It prints the file's lines in order beneath each `ask` envelope, with or without choices, each notice with choices, and each watch batch directive whose `forwarded` record names either. |
 | `LINEAR_OWNER_ASK_TEAM` | Destination team for ask issues. |
 | `LINEAR_OWNER_ASK_PROJECT` | Destination project for ask issues. |
 | `ORCH_OWNER_EMAIL` | The Linear account assigned to ask issues. |
