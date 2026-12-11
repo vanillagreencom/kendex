@@ -461,7 +461,9 @@ Rewritten commits:
   A completed --reuse/--restack rebase reports one 'rebase-map: <old-sha>
   <new-sha|dropped>' line per rewritten commit on stderr (stdout is the
   worktree path) and appends the same lines, under a 'rebase-hop:' line of
-  their own, to 'kendex-rebase-map' in the worktree's git dir.
+  their own, to 'kendex-rebase-map' in the worktree's git dir. A restack that
+  replays no branch commit can instead carry an earlier hop that dropped the
+  branch's tip (push --help).
   orch's 'record-push' applies each hop there in order to reconcile
   SHAs recorded before the restack, so restacking twice before pushing carries
   a recorded SHA through both rewrites (push --help). A base the branch already
@@ -874,13 +876,16 @@ again; there is no flag that skips it. A rewrite whose record cannot be
 written does not start, and one whose record cannot be cleared afterwards does
 not publish.
 
-Every path that rewrites branch commits reports the same map from the same
-emitter: this auto-rebase, and a completed restack through 'create --reuse',
-'create --restack' or 'restack continue|skip'. A restack reports its lines on
-stderr, because create's stdout is the worktree path it hands its caller, and
-records them the same way this auto-rebase does. Each rewrite appends its own
-hop to 'kendex-rebase-map', a 'rebase-hop:' line followed by that rewrite's
-map lines, and orch's 'record-push' applies the hops in order, one
+Every path that rewrites branch commits maps them with the same emitter: this
+auto-rebase, and a completed restack through 'create --reuse',
+'create --restack' or 'restack continue|skip'. A restack that replays no
+branch commit can instead carry an earlier hop that dropped the branch's tip:
+one line mapping the move's start to the new head, then that hop's dropped
+lines again. This auto-rebase never writes that hop. A restack reports its
+lines on stderr, because create's stdout is the worktree path it hands its
+caller, and records them the same way this auto-rebase does. Each rewrite
+appends its own hop to 'kendex-rebase-map', a 'rebase-hop:' line followed by
+that rewrite's map lines, and orch's 'record-push' applies the hops in order, one
 reconciliation each: those standing before it pushes, then the one its own
 push writes. It deletes the file only once every hop it read is recorded. The
 hops stay separate because each reconciliation compares a record against the
