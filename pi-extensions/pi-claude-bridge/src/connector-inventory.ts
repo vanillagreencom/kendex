@@ -64,7 +64,7 @@ export type ConnectorEntry = {
 // without depending on strictNullChecks-era narrowing.
 export type ConnectorInventory =
 	| { ok: true; complete: true; connectors: ConnectorEntry[]; reason?: undefined }
-	| { ok: false; complete: false; connectors?: undefined; reason: string };
+	| { ok: false; complete: false; connectors?: undefined; reason: string; httpStatus?: number };
 
 // SCOPING IS BY TOKEN, NOT BY ORG. Verified live: the org UUID in the path is
 // ignored — an all-zero UUID and the literal string "not-a-uuid" both returned
@@ -180,7 +180,15 @@ export function resolveClaudeOAuth(
 	readFile: (path: string) => string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
 ): ClaudeOAuthCredentials | undefined {
-	let accessToken: string | undefined;
+	const source = resolveClaudeOAuthSource(readFile, env);
+	return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
+}
+
+export function resolveClaudeOAuthSource(
+	readFile: (path: string) => string | undefined,
+	env: NodeJS.ProcessEnv,
+): (ClaudeOAuthCredentials & { credentialPath: string }) | undefined {
+	let token: { accessToken: string; credentialPath: string } | undefined;
 	let organizationUuid: string | undefined;
 
 	for (const path of credentialCandidatePaths(env)) {
@@ -192,13 +200,14 @@ export function resolveClaudeOAuth(
 		} catch {
 			continue;
 		}
-		accessToken ??= nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+		if (!token) {
+			const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+			if (accessToken) token = { accessToken, credentialPath: path };
+		}
 		organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-		if (accessToken && organizationUuid) break;
+		if (token && organizationUuid) return { ...token, organizationUuid };
 	}
-
-	if (!accessToken || !organizationUuid) return undefined;
-	return { accessToken, organizationUuid };
+	return undefined;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -244,7 +253,7 @@ export async function listAccountConnectors(deps: ListConnectorsDeps): Promise<C
 	// fetch/proxy layer is free to put the request headers — and therefore the
 	// bearer token — into the message it throws, and that message would otherwise
 	// land in a reason string that callers log.
-	const fail = (key: string, value: string | number, reason: string): ConnectorInventory =>
+	const fail = (key: string, value: string | number, reason: string): Extract<ConnectorInventory, { ok: false }> =>
 		({ ok: false, complete: false, reason: redactSecret(`${key}=${JSON.stringify(value)}\n${reason}`, credentials.accessToken) });
 
 	let response: Response;
@@ -267,11 +276,13 @@ export async function listAccountConnectors(deps: ListConnectorsDeps): Promise<C
 	try {
 		bodyText = await response.text();
 	} catch (error) {
-		return fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+		const failure = fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+		return response.ok ? failure : { ...failure, httpStatus: response.status };
 	}
 
 	if (!response.ok) {
-		return fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+		const failure = fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+		return { ...failure, httpStatus: response.status };
 	}
 
 	let parsed: Json;

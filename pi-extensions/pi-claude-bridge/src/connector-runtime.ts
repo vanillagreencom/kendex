@@ -8,8 +8,10 @@
 // the org UUID in the request path does not select the account.
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { type CredentialRefreshOutcome } from "./account-host.js";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, listAccountConnectors, resolveClaudeOAuth, type ConnectorInventory } from "./connector-inventory.js";
+import { connectorServerName, listAccountConnectors, resolveClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
@@ -52,6 +54,8 @@ const requiredConnectorMessages = {
 	disabled: "Account connectors are off. Enable them and retry.",
 	declarations: "Connector declarations are off. Turn them on and retry.",
 	authentication: "Claude is not connected. Sign in to Claude and retry.",
+	refreshLaunch: "Claude Code could not run to renew the sign-in. Check the configured Claude executable and retry.",
+	refreshTimeout: "Claude Code timed out renewing the sign-in. Retry the turn.",
 	credentials: "The bridge could not read the connector list. Retry the turn.",
 	inventory: "The connector list is unavailable. Retry the turn.",
 	calendar: "Google Calendar is not available. Check its connection and retry.",
@@ -71,6 +75,7 @@ export type ConnectorQueryScope = {
 	enableCloudMcp: boolean;
 	nativeCloudDiscovery: boolean;
 	connectorServers: ConnectorServers;
+	requiredServer?: { name: string; credentialDir: string };
 };
 
 export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
@@ -94,14 +99,37 @@ function requiredConnectorRefusal(enabled: boolean): "disabled" | "declarations"
 // This check only avoids an unnecessary network request. It does not authorize
 // a child; the caller must resolve its scope synchronously after any wait.
 export function prepareConnectorInventory(
-	scope: SessionConnectorScope,
+	scope: () => SessionConnectorScope,
 	connectorsEnabled: () => boolean,
 	source: ConnectorInventorySource,
-): Promise<ConnectorInventoryRead> | undefined {
-	if (scope === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined) {
-		return loadConnectorServers(source);
-	}
-	return undefined;
+	refresh: (credentialDir: string, signal: AbortSignal) => Promise<CredentialRefreshOutcome>,
+): PreparedConnectorInventory | undefined {
+	const eligible = () => scope() === "required-google-calendar" && requiredConnectorRefusal(connectorsEnabled()) === undefined;
+	if (!eligible()) return undefined;
+	const renewal = new AbortController();
+	const { signal } = renewal;
+	const result = loadConnectorServers(source).then(async (inventory): Promise<ConnectorInventoryRead> => {
+		if (!("renewal" in inventory)) return inventory;
+		if (signal.aborted || !eligible()) return authenticationFailure;
+		const { credentialPath, accessToken } = inventory.renewal;
+		const tokenChanged = () => {
+			const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
+			return latest?.credentialPath === credentialPath && latest.accessToken !== accessToken;
+		};
+		if (!tokenChanged()) {
+			// Requests may each start a child. Claude Code locks OAuth refresh
+			// across processes, so the bridge does not add another lock.
+			const outcome = await refresh(dirname(resolve(credentialPath)), signal);
+			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
+			if (!tokenChanged()) {
+				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
+				return { ok: false, cause };
+			}
+		}
+		const retried = await loadConnectorServers(source);
+		return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
+	});
+	return { result, release: () => renewal.abort() };
 }
 
 export function resolveConnectorQueryScope(
@@ -125,6 +153,7 @@ export function resolveConnectorQueryScope(
 			if (!calendar) throw new RequiredConnectorUnavailable("calendar");
 			return {
 				enableCloudMcp: true, nativeCloudDiscovery: false, connectorServers: { [name]: calendar },
+				requiredServer: { name, credentialDir: inventory.credentialDir },
 			};
 		}
 		default: {
@@ -145,10 +174,20 @@ export function readCredentialFile(path: string): string | undefined {
 }
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
-export type ConnectorInventoryRead = CompleteInventory | { ok: false; cause: "credentials" | "inventory" };
-type PendingConnectorInventory = {
+type InventoryFailure = { ok: false; cause: "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout" };
+export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | InventoryFailure;
+const authenticationFailure = { ok: false, cause: "authentication" } as const;
+type RenewableInventoryFailure = typeof authenticationFailure & { renewal: { credentialPath: string; accessToken: string } };
+type SharedInventoryRead = ConnectorInventoryRead | RenewableInventoryFailure;
+type PreparedConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
+	release(): void;
+};
+type CredentialSnapshot = NonNullable<ReturnType<typeof resolveClaudeOAuthSource>>;
+type PendingConnectorInventory = {
+	result: Promise<SharedInventoryRead>;
 	piDirs: Set<string>;
+	credentials: CredentialSnapshot;
 };
 const connectorServerCache = new Map<string, CompleteInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
@@ -207,7 +246,8 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
 	const key = connectorMemoryKey(source.env);
-	if (joinPendingConnectorRead(key, source.piDir) || connectorServerCache.has(key)) return;
+	const credentials = resolveClaudeOAuthSource(readCredentialFile, source.env);
+	if (joinPendingConnectorRead(key, source.piDir, credentials) || connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -215,43 +255,52 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
-	void loadConnectorServers(source, overrides);
+	void loadConnectorServers(source, overrides, credentials);
 }
 
-function joinPendingConnectorRead(key: string, piDir: string): Promise<ConnectorInventoryRead> | undefined {
+// A read's outcome answers only for the token it sent: a request that renewed
+// while another session's expired-token read was in flight would otherwise take
+// that read's HTTP 401 as rejection of the replacement token.
+function joinPendingConnectorRead(key: string, piDir: string, credentials: CredentialSnapshot | undefined): PendingConnectorInventory | undefined {
 	const pending = connectorServerPending.get(key);
-	pending?.piDirs.add(piDir);
-	return pending?.result;
+	if (!pending || !credentials) return undefined;
+	const sent = pending.credentials;
+	if (sent.credentialPath !== credentials.credentialPath || sent.accessToken !== credentials.accessToken
+		|| sent.organizationUuid !== credentials.organizationUuid) return undefined;
+	pending.piDirs.add(piDir);
+	return pending;
 }
 
-function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): Promise<ConnectorInventoryRead> {
+function loadConnectorServers(
+	{ env, piDir }: ConnectorInventorySource,
+	overrides: PrimeConnectorOverrides = {},
+	credentials = resolveClaudeOAuthSource(readCredentialFile, env),
+): Promise<SharedInventoryRead> {
+	if (!credentials) {
+		debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+		return Promise.resolve({ ok: false, cause: "credentials" });
+	}
 	const key = connectorMemoryKey(env);
-	const pending = joinPendingConnectorRead(key, piDir);
-	if (pending) return pending;
+	const pending = joinPendingConnectorRead(key, piDir, credentials);
+	if (pending) return pending.result;
 	const cacheKey = connectorCacheScopeKey(env);
 	const piDirs = new Set([piDir]);
-	const attempt = Promise.resolve().then(async (): Promise<ConnectorInventoryRead> => {
-		const fail = (reason: string, error?: unknown): ConnectorInventoryRead => {
-			const message = `connectors: ${reason}; required Calendar refuses this child without retry; account-default keeps any last good snapshot or declares no connectors`;
-			if (error === undefined) debug(message);
-			else debug(message, error);
+	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
+		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
+			debug(`connectors: ${reason}`);
 			connectorServerFailureAt.set(key, (overrides.now ?? Date.now)());
-			return { ok: false, cause: "inventory" };
+			return failure;
 		};
 		try {
-			const credentials = resolveClaudeOAuth(readCredentialFile, env);
-			if (!credentials) {
-				debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
-				return { ok: false, cause: "credentials" };
-			}
+			const { credentialPath, accessToken } = credentials;
 			const inventory = await listAccountConnectors({
 				credentials,
-				// A hung inventory request must not outlive the deadline: the abort
-				// surfaces as `ok: false` and starts the background prime cooldown.
 				signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS),
 			});
-			if (!inventory.ok) {
-				return fail(`inventory failed (${inventory.reason})`);
+			if (inventory.ok === false) {
+				return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401
+					? { ...authenticationFailure, renewal: { credentialPath, accessToken } }
+					: undefined);
 			}
 			connectorServerCache.set(key, inventory);
 			connectorServerFailureAt.delete(key);
@@ -262,15 +311,16 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
-			return inventory;
-		} catch (error) {
-			return fail("declaration lookup threw", error);
+			return { ...inventory, credentialDir: dirname(resolve(credentialPath)) };
+		} catch {
+			return fail("declaration lookup threw");
 		} finally {
-			connectorServerPending.delete(key);
+			// A read under other credentials may have replaced this entry.
+			if (connectorServerPending.get(key)?.result === result) connectorServerPending.delete(key);
 		}
 	});
-	connectorServerPending.set(key, { result: attempt, piDirs });
-	return attempt;
+	connectorServerPending.set(key, { result, piDirs, credentials });
+	return result;
 }
 
 /** Synchronous snapshot for the query path; `{}` until priming resolves. */

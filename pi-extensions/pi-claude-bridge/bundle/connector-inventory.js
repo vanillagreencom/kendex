@@ -35,7 +35,11 @@ function credentialCandidatePaths(env = process.env) {
   return paths;
 }
 function resolveClaudeOAuth(readFile, env = process.env) {
-  let accessToken;
+  const source = resolveClaudeOAuthSource(readFile, env);
+  return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
+}
+function resolveClaudeOAuthSource(readFile, env) {
+  let token;
   let organizationUuid;
   for (const path of credentialCandidatePaths(env)) {
     const raw = readFile(path);
@@ -46,12 +50,14 @@ function resolveClaudeOAuth(readFile, env = process.env) {
     } catch {
       continue;
     }
-    accessToken ??= nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+    if (!token) {
+      const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+      if (accessToken) token = { accessToken, credentialPath: path };
+    }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (accessToken && organizationUuid) break;
+    if (token && organizationUuid) return { ...token, organizationUuid };
   }
-  if (!accessToken || !organizationUuid) return void 0;
-  return { accessToken, organizationUuid };
+  return void 0;
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -89,10 +95,12 @@ ${reason}`, credentials.accessToken) });
   try {
     bodyText = await response.text();
   } catch (error) {
-    return fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+    const failure = fail("connector-response", "unreadable", `connector list response unreadable: ${errorText(error)}`);
+    return response.ok ? failure : { ...failure, httpStatus: response.status };
   }
   if (!response.ok) {
-    return fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+    const failure = fail("connector-http", response.status, `connector list returned HTTP ${response.status}${apiErrorSuffix(bodyText)}`);
+    return { ...failure, httpStatus: response.status };
   }
   let parsed;
   try {
@@ -147,5 +155,6 @@ export {
   connectorsListUrl,
   credentialCandidatePaths,
   listAccountConnectors,
-  resolveClaudeOAuth
+  resolveClaudeOAuth,
+  resolveClaudeOAuthSource
 };

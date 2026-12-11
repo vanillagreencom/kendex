@@ -18,6 +18,7 @@ import claudeBridge, {
 } from "../src/index.ts";
 import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
 import { DEBUG_LOG_PATH } from "../src/debug.ts";
+import { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/account-router.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
 import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
 import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
@@ -38,6 +39,24 @@ const gmail = { name: "Gmail", installState: "connected", installedServerId: "fi
 const calendarServer = "claude.ai Google Calendar";
 const gmailServer = "claude.ai Gmail";
 
+function answerWithConnectorStatus(text, sessionId, status) {
+	const query = answerSdkQuery(text, sessionId);
+	return {
+		...query,
+		async *[Symbol.asyncIterator]() {
+			for await (const message of query) {
+				yield message.type === "system" ? {
+					...message,
+					mcp_servers: [
+						{ name: gmailServer, status: "connected" },
+						...(status ? [{ name: calendarServer, status }] : []),
+					],
+				} : message;
+			}
+		},
+	};
+}
+
 function fixture(t, inventory, live = () => inventory ? Response.json({ results: inventory }) : new Response(null, { status: 503 })) {
 	const root = mkdtempSync(join(tmpdir(), "bridge-connector-scope-"));
 	const env = {
@@ -50,6 +69,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 		XDG_CACHE_HOME: join(root, "cache"),
 		PI_CODING_AGENT_DIR: root,
 		CLAUDE_CODE_OAUTH_TOKEN: undefined,
+		CLAUDE_SECURESTORAGE_CONFIG_DIR: undefined,
 		CLAUDE_BRIDGE_ISOLATED: "1",
 		CLAUDE_BRIDGE_ENABLE_CONNECTORS: "1",
 		CLAUDE_BRIDGE_CONNECTOR_DECLARE: "on",
@@ -92,7 +112,7 @@ function fixture(t, inventory, live = () => inventory ? Response.json({ results:
 	const queries = [];
 	__testSetSdkQueryFactory(({ options }) => {
 		queries.push(options);
-		return answerSdkQuery("fixture reply", options.resume ?? randomUUID());
+		return answerWithConnectorStatus("fixture reply", options.resume ?? randomUUID(), options.mcpServers?.[calendarServer] ? "connected" : undefined);
 	});
 	const start = (id, messages = [user("fixture prompt")], options = {}) => {
 		sessions.add(id);
@@ -117,6 +137,12 @@ function assertRequiredRefusal(result) {
 		{ type: result?.type, reason: result?.error?.rawStopReason },
 		{ type: "error", reason: "required_connector_unavailable" },
 	);
+}
+
+function assertFixturePrompt(first) {
+	assert.equal(first?.done, false, "the SDK receives a streamed prompt");
+	assert.equal(first.value.message.role, "user");
+	assert.equal(first.value.message.content, "fixture prompt");
 }
 
 async function bridgedTools(server) {
@@ -196,6 +222,187 @@ test("required Calendar fails before the SDK when its declaration is unavailable
 	}
 });
 
+function rejectedInventory(unreadable) {
+	const stream = unreadable ? new ReadableStream({ start: (controller) => controller.error(new Error("fixture body disconnected")) }) : null;
+	return new Response(stream, { status: 401 });
+}
+
+test("required Calendar renews a rejected Claude token before resolving the inventory", { timeout: 5000 }, async (t) => {
+	for (const row of [
+		{ name: "renewal joins a background inventory read", prime: true, renew: true, calendar: true },
+		{ name: "fresh read renews with unreadable 401 body and an inherited token", unreadable: true, renew: true, calendar: true, retainedOverride: true },
+		{ name: "the credential owner rejects the login", sdkRejection: true, error: /sign in to Claude/i },
+		{ name: "the renewed login has no Calendar", renew: true, error: /Google Calendar.*not available/i },
+		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, error: /sign in to Claude/i },
+		{ name: "the configured Claude executable is missing", missingExecutable: true, error: /configured Claude executable/i },
+		{ name: "the Claude renewal command reaches its deadline", deadline: true, error: /timed out renewing/i },
+	]) {
+		await t.test(row.name, async (t) => {
+			const entered = Promise.withResolvers();
+			const rejected = Promise.withResolvers();
+			const { root, turn, fetch, setEnv, setProvider } = fixture(t, [calendar], (_url, { headers }) => {
+				if (headers.Authorization === "Bearer offline-fixture") {
+					entered.resolve();
+					return rejected.promise;
+				}
+				assert.equal(headers.Authorization, "Bearer renewed-fixture");
+				return row.rejectReplacement ? rejectedInventory(row.unreadable) : Response.json({ results: row.calendar ? [calendar] : [gmail] });
+			});
+			const other = join(root, "different-profile");
+			mkdirSync(other);
+			setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture", CLAUDE_SECURESTORAGE_CONFIG_DIR: other });
+			if (row.missingExecutable) setProvider({ pathToClaudeCodeExecutable: join(root, "missing-claude") });
+			const requests = [];
+			const usage = heldSdkQuery();
+			t.after(() => usage.release());
+			if (row.deadline) t.mock.timers.enable({ apis: ["setTimeout"] });
+			__testSetSdkQueryFactory(({ prompt, options }) => {
+				const firstInput = typeof prompt === "string" ? undefined : prompt[Symbol.asyncIterator]().next();
+				requests.push({ usage: prompt === "/usage", options, firstInput });
+				if (prompt === "/usage") {
+					if (row.deadline) return usage.query;
+					return {
+						...answerSdkQuery("usage", randomUUID()),
+						async *[Symbol.asyncIterator]() {
+							if (row.sdkRejection) {
+								yield { type: "assistant", error: "authentication_failed" };
+								throw new Error("fixture renewal process exited");
+							}
+							yield { type: "result", subtype: "success" };
+							if (row.renew) writeFileSync(join(options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+						},
+					};
+				}
+				return answerWithConnectorStatus("fixture calendar read", randomUUID(), "connected");
+			});
+			t.after(() => rejected.resolve(rejectedInventory(false)));
+			if (row.prime) {
+				primeConnectorServers(root);
+				await entered.promise;
+			}
+			const id = "expired-calendar";
+			setSessionConnectorScope(id, "required-google-calendar");
+			const result = turn(id);
+			await entered.promise;
+			if (row.prime) setEnv({ CLAUDE_CONFIG_DIR: other });
+			rejected.resolve(rejectedInventory(row.unreadable));
+			if (row.deadline) {
+				await usage.record.entered;
+				t.mock.timers.tick(10_000);
+			}
+			const outcome = await result;
+			if (row.error) {
+				assertRequiredRefusal(outcome);
+				assert.match(outcome.error.errorMessage, row.error);
+			} else assert.equal(outcome?.type, "done");
+			assert.deepEqual(requests.map(({ usage }) => usage), row.calendar ? [true, false] : row.missingExecutable ? [] : [true]);
+			if (!row.missingExecutable) {
+				assert.equal(requests[0].options.env.CLAUDE_CONFIG_DIR, root);
+				assert.equal(requests[0].options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, root);
+				assert.equal(requests[0].options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+				assert.equal(requests[0].options.env.ENABLE_CLAUDEAI_MCP_SERVERS, "0");
+				assert.equal(requests[0].options.persistSession, false);
+			}
+			if (row.deadline) assert.equal(usage.record.closed, true);
+			assert.equal(fetch.mock.callCount(), row.renew ? 2 : 1);
+			if (row.calendar) {
+				assertFixturePrompt(await requests[1].firstInput);
+				assert.ok(requests[1].options.mcpServers[calendarServer]);
+				assert.equal(requests[1].options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, root);
+				assert.equal(requests[1].options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+			}
+			if (row.retainedOverride) {
+				assert.equal((await turn(id))?.type, "done");
+				assert.equal(requests[2].usage, false);
+				assert.equal(requests[2].options.env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
+				setSessionConnectorScope(id, "none");
+				await turn(id);
+				assert.equal(requests[3].options.env.CLAUDE_CODE_OAUTH_TOKEN, "offline-fixture");
+				assert.equal(requests[3].options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, other);
+			}
+		});
+	}
+});
+
+test("required Calendar fails when the SDK cannot attach the declared server", async (t) => {
+	for (const { status, later, fallback, name = status } of [
+		{ status: "needs-auth" }, { status: "failed" }, { name: "missing status" },
+		{ status: "pending", later: "connected", name: "pending resolves before the result is accepted" },
+		{ status: "pending", later: "failed", name: "pending fails before the result is accepted" },
+		{ status: "pending", later: "failed", fallback: true, name: "managed fallback cannot succeed when pending Calendar fails" },
+	]) {
+		await t.test(name, async (t) => {
+			const { root, turn } = fixture(t, [calendar]);
+			const router = globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+			const restoreRouter = () => {
+				if (router === undefined) delete globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+				else globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = router;
+			};
+			let rejected = 0;
+			if (fallback) {
+				globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = {
+					version: 1,
+					acquire: () => ({ profileId: "calendar", label: "Calendar", configDir: root }),
+					recordRateLimit: () => { rejected++; },
+					recordIdentity() {},
+					recordUsage() {},
+				};
+				t.after(restoreRouter);
+			}
+			const declarations = [];
+			let statusReads = 0;
+			let firstInput;
+			let inputClosedAtStatus;
+			__testSetSdkQueryFactory(({ options, prompt }) => {
+				declarations.push(options.mcpServers[calendarServer]);
+				const answer = answerWithConnectorStatus("[]", randomUUID(), status);
+				if (!later || typeof prompt === "string") return answer;
+				const stream = prompt[Symbol.asyncIterator]();
+				const first = stream.next();
+				firstInput = first;
+				let inputClosed = false;
+				const end = first.then(() => stream.next()).then(({ done }) => { inputClosed = done; });
+				return {
+					...answer,
+					async accountInfo() { return {}; },
+					async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() { return {}; },
+					async *[Symbol.asyncIterator]() {
+						for await (const message of answer) {
+							yield message;
+							if (fallback && message.type === "system") {
+								yield { type: "rate_limit_event", rate_limit_info: { status: "rejected", rateLimitType: "five_hour" } };
+							}
+						}
+						await end;
+					},
+					async mcpServerStatus() {
+						statusReads++;
+						inputClosedAtStatus = inputClosed;
+						return [{ name: calendarServer, status: later }];
+					},
+				};
+			});
+			const id = "unattached-calendar";
+			setSessionConnectorScope(id, "required-google-calendar");
+			const outcome = await turn(id);
+			if (later === "connected") assert.equal(outcome?.type, "done");
+			else assertRequiredRefusal(outcome);
+			assert.equal(statusReads, later ? 1 : 0);
+			if (later) {
+				assertFixturePrompt(await firstInput);
+				assert.equal(inputClosedAtStatus, false, "the SDK input is still open during the MCP status check");
+			}
+			if (fallback) {
+				assert.equal(rejected, 1);
+				restoreRouter();
+			}
+			assert.equal(declarations[0]?.id, calendar.installedServerId);
+			setSessionConnectorScope(id, "account-default");
+			assert.equal((await turn(id))?.type, "done");
+		});
+	}
+});
+
 test("required Calendar refuses an environment-only Claude login without connector credentials", async (t) => {
 	const { root, queries, turn, fetch, setEnv } = fixture(t, [calendar]);
 	rmSync(join(root, ".credentials.json"));
@@ -261,7 +468,7 @@ function gatedInventory(t) {
 			entered.resolve();
 			return inventory.promise;
 		},
-		release: () => inventory.resolve(Response.json({ results: [gmail, calendar] })),
+		release: (result = Response.json({ results: [gmail, calendar] })) => inventory.resolve(result),
 	};
 }
 
@@ -327,16 +534,20 @@ test("a Calendar wait keeps the scheduled default Pi connector cache directory",
 });
 
 test("a fresh child uses the scope and permission at launch after a live read", { timeout: 5000 }, async (t) => {
-	for (const [label, change, spawns] of [
-		["connector environment disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" }), false],
-		["connector config disabled", (bridge) => bridge.setProvider({ enableConnectors: false }), false],
-		["declarations disabled", (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_CONNECTOR_DECLARE: "off" }), false],
-		["scope set to none", (_bridge, id) => setSessionConnectorScope(id, "none"), true],
+	const permissionChanges = [
+		{ label: "connector environment disabled", change: (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" }) },
+		{ label: "connector config disabled", configured: true, change: (bridge) => bridge.setProvider({ enableConnectors: false }) },
+		{ label: "declarations disabled", change: (bridge) => bridge.setEnv({ CLAUDE_BRIDGE_CONNECTOR_DECLARE: "off" }) },
+	];
+	for (const { label, change, configured, http, spawns } of [
+		...permissionChanges.map((row) => ({ ...row, http: 200 })),
+		...permissionChanges.map((row) => ({ ...row, http: 401 })),
+		{ label: "scope set to none", http: 401, spawns: true, change: (_bridge, id) => setSessionConnectorScope(id, "none") },
 	]) {
-		await t.test(label, async (t) => {
+		await t.test(`HTTP ${http}: ${label}`, async (t) => {
 			const gate = gatedInventory(t);
 			const bridge = fixture(t, undefined, gate.live);
-			if (label === "connector config disabled") {
+			if (configured) {
 				bridge.setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: undefined });
 				bridge.setProvider({ enableConnectors: true });
 			}
@@ -346,7 +557,7 @@ test("a fresh child uses the scope and permission at launch after a live read", 
 			await gate.entered;
 			assert.deepEqual(bridge.queries, []);
 			change(bridge, id);
-			gate.release();
+			gate.release(http === 401 ? rejectedInventory(false) : Response.json({ results: [calendar] }));
 			if (spawns) {
 				assert.equal((await result)?.type, "done");
 				assert.deepEqual(Object.keys(bridge.queries[0].mcpServers), ["custom-tools"]);
@@ -376,7 +587,7 @@ async function deferredSteer(t, change) {
 	t.after(() => held.release());
 	__testSetSdkQueryFactory(({ options }) => {
 		queries.push(options);
-		return queries.length === 1 ? held.query : answerSdkQuery("replayed steer", sessionId);
+		return queries.length === 1 ? held.query : answerWithConnectorStatus("replayed steer", sessionId, "connected");
 	});
 	const first = user("start query");
 	const opening = terminal(start(id, [first]));
@@ -399,7 +610,7 @@ async function deferredSteer(t, change) {
 		assert.equal(queries.length, 1);
 		if (change === "disable") setEnv({ CLAUDE_BRIDGE_ENABLE_CONNECTORS: "off" });
 		else setSessionConnectorScope(id, "none");
-		gate.release();
+		gate.release(rejectedInventory(false));
 	}
 	if (change === "disable" || requiresCalendarAfterEnable) {
 		assertRequiredRefusal(await replay);
@@ -539,6 +750,128 @@ test("an aborted Calendar lookup does not start a late SDK child", { timeout: 50
 	inventory.resolve(Response.json({ results: [calendar] }));
 	assert.equal(await waitFor(() => readCachedConnectors(root)?.at(0)?.name === calendar.name), true);
 	assert.deepEqual(queries, []);
+});
+
+test("a required Calendar request owns its credential renewal", { timeout: 5000 }, async (t) => {
+	for (const row of [
+		{ name: "the only caller aborts before HTTP 401" },
+		{ name: "the only caller aborts an active renewal", active: true },
+		{ name: "a second required session renews independently after the first aborts", active: true, secondScope: "required-google-calendar" },
+		{ name: "a revoked session cannot keep the first caller's renewal alive", active: true, secondScope: "none" },
+		{ name: "an already renewed token needs no child", alreadyRenewed: true },
+	]) {
+		await t.test(row.name, async (t) => {
+			const entered = Promise.withResolvers();
+			const response = Promise.withResolvers();
+			const bodyRead = Promise.withResolvers();
+			const { root, start, fetch } = fixture(t, undefined, (_url, { headers }) => {
+				if (headers.Authorization === "Bearer renewed-fixture") return Response.json({ results: [calendar] });
+				entered.resolve();
+				return response.promise;
+			});
+			const rejected = rejectedInventory(false);
+			t.mock.method(rejected, "text", async () => { bodyRead.resolve(); return ""; });
+			t.after(() => response.resolve(rejected));
+			const children = [];
+			const renewals = [heldSdkQuery(), heldSdkQuery()];
+			t.after(() => renewals.forEach((usage) => usage.release()));
+			let renewalsStarted = 0;
+			__testSetSdkQueryFactory(({ prompt, options }) => {
+				children.push(prompt === "/usage");
+				return prompt === "/usage"
+					? renewals[renewalsStarted++].query
+					: answerWithConnectorStatus("[]", options.resume ?? randomUUID(), "connected");
+			});
+			const writeRenewedToken = () => writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+			const controller = new AbortController();
+			setSessionConnectorScope("first", "required-google-calendar");
+			const first = terminal(start("first", undefined, { signal: controller.signal }));
+			await entered.promise;
+			let second;
+			if (row.secondScope) {
+				setSessionConnectorScope("second", "required-google-calendar");
+				second = terminal(start("second"));
+				setSessionConnectorScope("second", row.secondScope);
+				if (row.secondScope === "none") renewals[1].release();
+			}
+			if (row.alreadyRenewed) {
+				writeRenewedToken();
+				// Let an unexpected renewal finish so the child count detects it.
+				renewals[0].release();
+				response.resolve(rejected);
+				assert.equal((await first)?.type, "done");
+				assert.deepEqual(children, [false]);
+				assert.equal(fetch.mock.callCount(), 2);
+				return;
+			}
+			if (row.active) {
+				response.resolve(rejected);
+				await renewals[0].record.entered;
+			}
+			controller.abort();
+			assert.equal((await first)?.reason, "aborted");
+			response.resolve(rejected);
+			await bodyRead.promise;
+			// Run the continuations of the controlled response and cancellation.
+			await new Promise(setImmediate);
+			assert.equal(renewals[0].record.closed, Boolean(row.active), "the first request closes only its own renewal child");
+			if (row.secondScope === "required-google-calendar") {
+				assert.equal(renewalsStarted, 2, "the second request has its own renewal child");
+				await renewals[1].record.entered;
+				assert.equal(renewals[1].record.closed, false);
+				writeRenewedToken();
+				renewals[1].release();
+				assert.equal((await second)?.type, "done");
+				assert.deepEqual(children, [true, true, false]);
+				assert.equal(fetch.mock.callCount(), 2, "the requests shared the initial 401 read");
+			} else if (row.secondScope === "none") {
+				assert.equal((await second)?.type, "done");
+				assert.deepEqual(children, [true, false]);
+				assert.equal(fetch.mock.callCount(), 1);
+			} else {
+				assert.deepEqual(children, row.active ? [true] : []);
+				assert.equal(fetch.mock.callCount(), 1);
+			}
+		});
+	}
+});
+
+test("a renewed Calendar request reads with its replacement token while another session's expired-token read is in flight", { timeout: 5000 }, async (t) => {
+	const secondEntered = Promise.withResolvers();
+	const secondResponse = Promise.withResolvers();
+	let expiredReads = 0;
+	const { root, start } = fixture(t, undefined, (_url, { headers }) => {
+		if (headers.Authorization === "Bearer renewed-fixture") return Response.json({ results: [calendar] });
+		if (++expiredReads === 1) return rejectedInventory(false);
+		secondEntered.resolve();
+		return secondResponse.promise;
+	});
+	t.after(() => secondResponse.resolve(rejectedInventory(false)));
+	const renewal = heldSdkQuery();
+	t.after(() => renewal.release());
+	const children = [];
+	__testSetSdkQueryFactory(({ prompt, options }) => {
+		children.push(prompt === "/usage");
+		if (prompt === "/usage") return renewal.query;
+		assert.ok(options.mcpServers[calendarServer]);
+		return answerWithConnectorStatus("fixture calendar read", options.resume ?? randomUUID(), "connected");
+	});
+	setSessionConnectorScope("first", "required-google-calendar");
+	const first = terminal(start("first"));
+	await renewal.record.entered;
+	setSessionConnectorScope("second", "required-google-calendar");
+	const second = terminal(start("second"));
+	await secondEntered.promise;
+	writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+	renewal.release();
+	assert.equal(await waitFor(() => renewal.record.closed), true);
+	// Let the first request issue its retry before the expired read answers.
+	await new Promise(setImmediate);
+	secondResponse.resolve(rejectedInventory(false));
+	const outcome = await first;
+	assert.equal(outcome?.type, "done", outcome?.error?.errorMessage);
+	assert.equal((await second)?.type, "done");
+	assert.deepEqual(children.filter(Boolean), [true], "the replacement token needs no second renewal");
 });
 
 test("required Calendar refuses a disabled connector route before fetching or spawning", async (t) => {
