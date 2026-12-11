@@ -16,7 +16,7 @@ Read when setting up a Jarvis home, adding an agent, skill or workstream, choosi
 | `state/archive/INDEX.md` | Committed | One dated line for each file the handoff replacement step archives |
 | Other files under `state/` | Committed | The work a consumer's file and shell tools write |
 | `${XDG_STATE_HOME:-$HOME/.local/state}/kendex/jarvis/<canonical-home-key>/jarvis-session.json` | Outside the home | The local controller record |
-| `owner-asks.json`, beside the controller record on the main | Outside the home | Owner-ask action deltas, retry receipts, saved page snapshots and complete and partial source observations |
+| `owner-asks.json`, beside the controller record on the main | Outside the home | Owner-ask action deltas, retry receipts, kept answered questions, saved page snapshots and complete and partial source observations |
 | `.agents/skills/` and each harness's skill and agent directories, such as `.claude/skills/`, `.claude/agents/` and `.codex/agents/` | Committed | Installed skills and agents, so a clone has them |
 | `tmp/` | Local | Scratch files, which stay on this machine |
 | `.env.local`, or the private env file selected by `KENDEX_ENV_FILE` | Local | Secrets, which stay on this machine |

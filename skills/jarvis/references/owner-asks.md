@@ -1,9 +1,9 @@
 # Owner asks
 
-Read when a console lists owner asks or sends Reply, Done or Later through `jarvis-session`. These operations need no running controller session.
+Read when a console lists owner asks or answered questions, or sends Reply, Done or Later through `jarvis-session`. These operations need no running controller session.
 
 ```bash
-.agents/skills/jarvis/scripts/jarvis-session owner-asks list --home HOME --view active|snoozed [--cursor CURSOR]
+.agents/skills/jarvis/scripts/jarvis-session owner-asks list --home HOME --view active|snoozed|answered [--cursor CURSOR]
 .agents/skills/jarvis/scripts/jarvis-session owner-asks render --home HOME
 .agents/skills/jarvis/scripts/jarvis-session owner-asks reply|done|later --home HOME --id ID
 .agents/skills/jarvis/scripts/jarvis-session owner-asks present --home HOME --destination KEY --root ROOT --id ASK
@@ -46,11 +46,11 @@ A change outside the owner's console can appear on the next complete read.
 - An action's read normally becomes the last collection. A read of the ask's own mailbox keeps that collection's time, and a read of every source takes the action's time. When an action uses a complete collection that predates the current partial collection, the partial collection remains available to first-page readers. After the collection window, the list reads the sources again.
 - A Reply or Done ends the window once its send settles, so the next request reads the sources.
 
-Rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in either view. An accepted Reply, Done or Later invalidates cursors in both views.
+Active and snoozed rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row and every [answered](#answered) row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in every view. An accepted Reply, Done or Later invalidates cursors in every view.
 
 - Refresh from the first pages after a stale-cursor result.
 
-Next replaces the visible page; final pages alone have `complete=true` and a null next cursor. Both views share the same metadata when their source and action evidence match.
+Next replaces the visible page; final pages alone have `complete=true` and a null next cursor. All views share the same metadata when their source and action evidence match.
 
 ## Slack rendering
 
@@ -70,6 +70,34 @@ An accepted Reply or Done replaces any snooze. The row then reads `checking` unt
 The main records the request before it sends. An unconfirmed send keeps that request available for retry. An identical retry uses the same delivery ID even when the revision changes. A pending delivery recorded by a prior version keeps its saved conversation.
 
 A Slack reply in an already bound thread can arrive after closure. The mailbox includes the original question with the reply. A new console action on a closed row cannot proceed.
+
+## Answered
+
+The `answered` view lists the questions the owner answered, newest answer first, in pages like the other views. `render` leaves it out.
+
+- A row keeps the `id`, `kind`, `what`, `askedBy`, `askedAt` and `link` its question showed while open, with `state` `answered`.
+- Its `answer` holds the owner's `text`, `at`, when the answer landed, and `channel`.
+- The row shortens the question and the answer text past `ANSWER_CHARS`.
+
+The answer's delivery identity names `channel`, except for a console answer. For a console answer, the main records whether the console is on the main or on a satellite when it accepts the request:
+
+| `channel` | Route |
+|---|---|
+| `slack` | A Slack thread reply, from the home relay or the ask's own repository relay |
+| `console` | Reply or Done in a console on the main |
+| `another-computer` | Reply or Done in a console on a satellite |
+| `linear` | An answer comment that owner-answers imported |
+| `other` | Any other owner answer |
+
+Every channel's answer lands in the ask's own mailbox. A `list` or `render` that collects its sources also reads the answers in each mailbox that holds an owner ask, closed asks included. Only an answer the mailbox records as the owner's counts. On the control host this read resumes from a cursor of its own, apart from the `deliver` pass's cursor, and a new answer makes it read that mailbox's asks whole.
+
+- One answer stands per ask. A later answer to the same ask replaces it.
+- A console Reply or Done enters the view when the main accepts it. The read that later finds it in the mailbox keeps that row and its channel, so the answer appears once.
+- The answer recorded on an original from its home copy repeats the copy's answer and adds no row.
+
+The main keeps the answers in its `owner-asks.json` record ([home layout](home-layout.md)), so they survive a restart and the ask's closing. It keeps the newest `ANSWERED_ROWS`, 100, and none older than `ANSWERED_SECONDS`, 30 days, both set in `scripts/lib/owner_asks.py`. Every list and action reads that record whole and rewrites it whole whenever it changes, so its size costs each call. An older decision stays in its own conversation.
+
+An answer that no `list` or `render` reads before mailbox compaction archives it is not kept. Compaction keeps a closed exchange at least seven days by default.
 
 ## Presenting an overseer's ask
 

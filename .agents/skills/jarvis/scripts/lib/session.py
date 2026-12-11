@@ -2011,7 +2011,7 @@ def main():
         operation = operations.add_parser(action, **help_text)
         operation.add_argument("--home", required=True)
         if action == "list":
-            operation.add_argument("--view", choices=("active", "snoozed"), required=True)
+            operation.add_argument("--view", choices=("active", "snoozed", "answered"), required=True)
             operation.add_argument("--cursor")
         elif action not in ("deliver", "render"):
             operation.add_argument("--id", required=True)
