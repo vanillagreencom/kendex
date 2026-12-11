@@ -10,7 +10,7 @@
 import { readFileSync as nodeReadFileSync } from "node:fs";
 import { type CredentialRefreshOutcome } from "./account-host.js";
 import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { connectorServerName, connectorServerNamespace, listAccountConnectors, resolveClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
+import { CLAUDE_KEYCHAIN_UNAVAILABLE, connectorServerName, connectorServerNamespace, listAccountConnectors, readClaudeOAuthSource, type ClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
@@ -56,6 +56,7 @@ const requiredConnectorMessages = {
 	refreshLaunch: "Claude Code could not run to renew the sign-in. Check the configured Claude executable and retry.",
 	refreshTimeout: "Claude Code timed out renewing the sign-in. Retry the turn.",
 	credentials: "The bridge could not read the connector list. Retry the turn.",
+	keychain: CLAUDE_KEYCHAIN_UNAVAILABLE,
 	inventory: "The connector list is unavailable. Retry the turn.",
 	calendar: "Google Calendar is not available. Check its connection and retry.",
 } as const;
@@ -85,8 +86,8 @@ export type ConnectorQueryScope = {
 	requiredServer?: { name: string; toolNamespace: string; credentialDir: string };
 };
 
-export function accountDefaultConnectorQueryScope(enabled: boolean, claudeConfigDir?: string): ConnectorQueryScope {
-	return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(claudeConfigDir));
+export function accountDefaultConnectorQueryScope(enabled: boolean, childEnv: NodeJS.ProcessEnv): ConnectorQueryScope {
+	return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(undefined, childEnv));
 }
 
 function accountDefaultScopeForSource(enabled: boolean, source: ConnectorInventorySource): ConnectorQueryScope {
@@ -119,21 +120,27 @@ export function prepareConnectorInventory(
 		if (!("renewal" in inventory)) return inventory;
 		if (signal.aborted || !eligible()) return authenticationFailure;
 		const { renewal: rejected } = inventory;
-		const tokenChanged = () => {
-			const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
-			return latest && sameCredentialStore(latest, rejected) && latest.accessToken !== rejected.accessToken;
+		const readReplacement = (): ReturnType<typeof readClaudeOAuthSource> => {
+			const read = readClaudeOAuthSource(readCredentialFile, source.env);
+			if (read.kind !== "found") return read;
+			return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken
+				? read : { kind: "missing" };
 		};
-		if (!tokenChanged()) {
+		let replacement = readReplacement();
+		if (replacement.kind === "keychain") return keychainFailure;
+		if (replacement.kind !== "found") {
 			// Requests may each start a child. Claude Code locks OAuth refresh
 			// across processes, so the bridge does not add another lock.
 			const outcome = await refresh(rejected.credentialDir, signal);
 			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-			if (!tokenChanged()) {
+			replacement = readReplacement();
+			if (replacement.kind === "keychain") return keychainFailure;
+			if (replacement.kind !== "found") {
 				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
 				return { ok: false, cause };
 			}
 		}
-		const retried = await loadConnectorServers(source);
+		const retried = await loadConnectorServers(source, {}, replacement);
 		return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
 	});
 	return { result, release: () => renewal.abort() };
@@ -182,23 +189,23 @@ export function readCredentialFile(path: string): string | undefined {
 }
 
 type CompleteInventory = Extract<ConnectorInventory, { ok: true }>;
-type InventoryFailure = { ok: false; cause: "authentication" | "credentials" | "inventory" | "refreshLaunch" | "refreshTimeout" };
+type InventoryFailure = { ok: false; cause: "authentication" | "credentials" | "inventory" | "keychain" | "refreshLaunch" | "refreshTimeout" };
 export type ConnectorInventoryRead = (CompleteInventory & { credentialDir: string }) | InventoryFailure;
 const authenticationFailure = { ok: false, cause: "authentication" } as const;
-type RenewableInventoryFailure = typeof authenticationFailure & { renewal: CredentialSnapshot };
+const keychainFailure = { ok: false, cause: "keychain" } as const;
+type RenewableInventoryFailure = typeof authenticationFailure & { renewal: ClaudeOAuthSource };
 type SharedInventoryRead = ConnectorInventoryRead | RenewableInventoryFailure;
 type PreparedConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
 	release(): void;
 };
-type CredentialSnapshot = NonNullable<ReturnType<typeof resolveClaudeOAuthSource>>;
-function sameCredentialStore(a: CredentialSnapshot, b: CredentialSnapshot): boolean {
+function sameCredentialStore(a: ClaudeOAuthSource, b: ClaudeOAuthSource): boolean {
 	return a.credentialDir === b.credentialDir && a.credentialPath === b.credentialPath;
 }
 type PendingConnectorInventory = {
 	result: Promise<SharedInventoryRead>;
 	piDirs: Set<string>;
-	credentials: CredentialSnapshot;
+	credentials: ClaudeOAuthSource;
 };
 const connectorServerCache = new Map<string, CompleteInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
@@ -223,18 +230,20 @@ export type PrimeConnectorOverrides = {
 };
 
 function connectorMemoryKey(env: NodeJS.ProcessEnv): string {
-	// Disk keeps its published default key; a pending live read may only
-	// be shared by children that probe the same credential paths.
-	return JSON.stringify([connectorCacheScopeKey(env), env.CLAUDE_CONFIG_DIR === undefined ? env.HOME?.trim() : undefined]);
+	return JSON.stringify([env.CLAUDE_CONFIG_DIR || undefined, !env.CLAUDE_CONFIG_DIR ? env.HOME?.trim() : undefined]);
 }
 
-// Credential resolution env for a selected scope: managed requests always pass
-// their RESOLVED dir (accountSessionScope), so the parent's CLAUDE_CONFIG_DIR
-// never leaks into another profile's lookup; legacy passes undefined and keeps
-// the process-env rule.
+function connectorDiskKey(env: NodeJS.ProcessEnv): string | undefined {
+	// The published disk key trims whitespace; do not share it with a literal
+	// Keychain selector whose item name hashes those bytes.
+	return env.CLAUDE_CONFIG_DIR?.trim() === env.CLAUDE_CONFIG_DIR ? connectorCacheScopeKey(env) : undefined;
+}
+
+// The child environment, not the resolved transcript directory, distinguishes
+// an implicit login from an explicitly selected default path.
 export function connectorCredentialEnv(claudeConfigDir?: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	return {
-		CLAUDE_CONFIG_DIR: (claudeConfigDir ?? base.CLAUDE_CONFIG_DIR)?.trim() || undefined,
+		CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
 		HOME: base.HOME,
 	};
 }
@@ -257,8 +266,7 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
 	const key = connectorMemoryKey(source.env);
-	const credentials = resolveClaudeOAuthSource(readCredentialFile, source.env);
-	if (joinPendingConnectorRead(key, source.piDir, credentials) || connectorServerCache.has(key)) return;
+	if (connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -266,15 +274,17 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
-	void loadConnectorServers(source, overrides, credentials);
+	const read = readClaudeOAuthSource(readCredentialFile, source.env);
+	if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
+	void loadConnectorServers(source, overrides, read);
 }
 
 // A read's outcome answers only for the token it sent: a request that renewed
 // while another session's expired-token read was in flight would otherwise take
 // that read's HTTP 401 as rejection of the replacement token.
-function joinPendingConnectorRead(key: string, piDir: string, credentials: CredentialSnapshot | undefined): PendingConnectorInventory | undefined {
+function joinPendingConnectorRead(key: string, piDir: string, credentials: ClaudeOAuthSource): PendingConnectorInventory | undefined {
 	const pending = connectorServerPending.get(key);
-	if (!pending || !credentials) return undefined;
+	if (!pending) return undefined;
 	const sent = pending.credentials;
 	if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken
 		|| sent.organizationUuid !== credentials.organizationUuid) return undefined;
@@ -285,16 +295,21 @@ function joinPendingConnectorRead(key: string, piDir: string, credentials: Crede
 function loadConnectorServers(
 	{ env, piDir }: ConnectorInventorySource,
 	overrides: PrimeConnectorOverrides = {},
-	credentials = resolveClaudeOAuthSource(readCredentialFile, env),
+	read = readClaudeOAuthSource(readCredentialFile, env),
 ): Promise<SharedInventoryRead> {
-	if (!credentials) {
+	if (read.kind === "keychain") {
+		debug("connectors: Keychain read unavailable; no inventory read");
+		return Promise.resolve(keychainFailure);
+	}
+	if (read.kind === "missing") {
 		debug("connectors: no usable OAuth credentials; no inventory read");
 		return Promise.resolve({ ok: false, cause: "credentials" });
 	}
+	const credentials = read.source;
 	const key = connectorMemoryKey(env);
 	const pending = joinPendingConnectorRead(key, piDir, credentials);
 	if (pending) return pending.result;
-	const cacheKey = connectorCacheScopeKey(env);
+	const cacheKey = connectorDiskKey(env);
 	const piDirs = new Set([piDir]);
 	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
 		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
@@ -314,7 +329,7 @@ function loadConnectorServers(
 			}
 			// A nonempty response with no known install states cannot replace
 			// declarations from a usable read. A genuine empty account still can.
-			if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === "unknown")) {
+			if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === undefined || installState === "unknown")) {
 				return fail("inventory returned only unknown connector states");
 			}
 			connectorServerCache.set(key, inventory);
@@ -322,7 +337,7 @@ function loadConnectorServers(
 			// The credential scope shares a fetch across Pi directories, but each
 			// participating directory needs the completed snapshot for cold starts.
 			for (const dir of piDirs) {
-				if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
+				if (cacheKey !== undefined && writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
@@ -352,7 +367,8 @@ function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
 	// Fall back to the previous run's inventory, read synchronously. This is the
 	// only thing that can populate turn 1 of a cold process, because priming
 	// cannot finish before the first query is built.
-	const cached = readCachedConnectors(connectorCacheScopeKey(source.env), undefined, source.piDir);
+	const cacheKey = connectorDiskKey(source.env);
+	const cached = cacheKey === undefined ? undefined : readCachedConnectors(cacheKey, undefined, source.piDir);
 	if (!cached) return {};
 	const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached });
 	if (Object.keys(servers).length === 0) return {};

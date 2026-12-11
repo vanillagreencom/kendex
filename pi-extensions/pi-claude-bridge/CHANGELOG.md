@@ -5,9 +5,9 @@
 ### 5.2.6
 
 - Required connector errors include a `requiredConnectorCause` field so callers can distinguish a rejected sign-in from a failed Calendar read or a temporary inventory failure.
-- Connector inventory can use a Claude Code sign-in stored in the macOS Keychain when credential files are absent.
+- Connector inventory uses only the selected Claude Code sign-in on macOS. It reports a Keychain read failure separately from a missing sign-in.
 - Required Calendar turns fail when all Calendar tool results report errors, instead of returning a successful empty answer.
-- An inventory response with only unknown connector states leaves the saved connector declarations intact.
+- A nonempty inventory response with only unknown or omitted connector states leaves the saved connector declarations intact.
 
 ### 5.2.5
 

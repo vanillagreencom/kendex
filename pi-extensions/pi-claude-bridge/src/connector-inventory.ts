@@ -87,7 +87,11 @@ export type ClaudeOAuthCredentials = {
 	organizationUuid: string;
 };
 
-type ClaudeOAuthSource = ClaudeOAuthCredentials & { credentialDir: string; credentialPath?: string };
+export type ClaudeOAuthSource = ClaudeOAuthCredentials & { credentialDir: string; credentialPath?: string };
+type KeychainRead = { kind: "found"; raw: string } | { kind: "missing" } | { kind: "unavailable" };
+type ClaudeOAuthRead = { kind: "found"; source: ClaudeOAuthSource } | { kind: "missing" } | { kind: "keychain" };
+type ClaudeOAuthReadOptions = { platform?: NodeJS.Platform; readKeychain?: (service: string) => KeychainRead };
+export const CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 
 type Json = Record<string, any>;
 
@@ -187,20 +191,31 @@ export function credentialCandidatePaths(env: NodeJS.ProcessEnv = process.env): 
 export function resolveClaudeOAuth(
 	readFile: (path: string) => string | undefined,
 	env: NodeJS.ProcessEnv = process.env,
+	options?: ClaudeOAuthReadOptions,
 ): ClaudeOAuthCredentials | undefined {
-	const source = resolveClaudeOAuthSource(readFile, env);
+	const source = resolveClaudeOAuthSource(readFile, env, options);
 	return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
 
-function readClaudeKeychain(service: string): string | undefined {
+// `claude auth status` reports sign-in metadata, not the saved bearer token
+// the inventory endpoint needs. `claude setup-token` creates a new login
+// interactively instead of reading the current one.
+// https://code.claude.com/docs/en/cli-reference
+// The private service naming is recorded against Claude Code 2.1.332 here:
+// https://github.com/realiti4/claude-swap/blob/968186b92bd5b7d01bdb27bdad757827de9359ea/src/claude_swap/session.py#L326-L338
+function readClaudeKeychain(service: string): KeychainRead {
 	try {
 		const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
 			encoding: "utf8", timeout: 2_000, killSignal: "SIGKILL",
 		});
-		return result.status === 0 ? result.stdout : undefined;
+		if (result.error) return { kind: "unavailable" };
+		if (result.status === 0) return { kind: "found", raw: result.stdout };
+		// The security CLI's errSecItemNotFound (-25300) exits as 44.
+		if (result.status === 44) return { kind: "missing" };
 	} catch {
-		return undefined;
+		// Do not expose process output or errors from the credential read.
 	}
+	return { kind: "unavailable" };
 }
 
 function parseCredential(raw: string | undefined): Json | undefined {
@@ -215,45 +230,62 @@ function parseCredential(raw: string | undefined): Json | undefined {
 export function resolveClaudeOAuthSource(
 	readFile: (path: string) => string | undefined,
 	env: NodeJS.ProcessEnv,
-	{ platform = process.platform, readKeychain = readClaudeKeychain } = {},
+	options?: ClaudeOAuthReadOptions,
 ): ClaudeOAuthSource | undefined {
+	const result = readClaudeOAuthSource(readFile, env, options);
+	return result.kind === "found" ? result.source : undefined;
+}
+
+export function readClaudeOAuthSource(
+	readFile: (path: string) => string | undefined,
+	env: NodeJS.ProcessEnv,
+	{ platform = process.platform, readKeychain = readClaudeKeychain }: ClaudeOAuthReadOptions = {},
+): ClaudeOAuthRead {
 	let token: { accessToken: string; credentialPath: string } | undefined;
 	let organizationUuid: string | undefined;
+	const credentialDir = env.CLAUDE_CONFIG_DIR ?? "";
+	const defaultHome = env.HOME?.trim();
+	const macFileDir = credentialDir || (defaultHome && resolve(defaultHome, ".claude"));
+	if (platform === "darwin") {
+		// An unset dir selects the unsuffixed service. An explicit default path
+		// is still a separate store. Hash the literal NFC-normalized selector.
+		const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+		const result = readKeychain(`Claude Code-credentials${suffix}`);
+		if (result.kind === "unavailable") return { kind: "keychain" };
+		if (result.kind === "found") {
+			const parsed = parseCredential(result.raw);
+			if (!parsed) return { kind: "keychain" };
+			const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
+			if (accessToken) token = { accessToken, credentialPath: undefined };
+			organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
+		}
+	}
 
 	for (const path of credentialCandidatePaths(env)) {
+		if (token && organizationUuid) break;
 		const parsed = parseCredential(readFile(path));
-		if (!token) {
+		// HOME can supply default-account metadata, but Claude Code reads the
+		// macOS fallback token only from the selected credential directory.
+		if (!token && (platform !== "darwin" || (macFileDir && resolve(dirname(path)) === resolve(macFileDir)))) {
 			const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
 			if (accessToken) token = { accessToken, credentialPath: path };
 		}
 		organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-		if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname(resolve(token.credentialPath)) };
 	}
 
-	if (platform !== "darwin") return undefined;
-	const configDir = env.CLAUDE_CONFIG_DIR;
-	const home = env.HOME?.trim();
-	const stores = [configDir ?? ""];
-	// Managed routing can pass the actual default dir explicitly. Its login may
-	// predate that override; never read the default item for another directory.
-	if (configDir && home && resolve(configDir) === resolve(home, ".claude")) stores.push("");
-	for (const credentialDir of stores) {
-		// Claude Code hashes the NFC-normalized directory string, not its realpath:
-		// https://github.com/realiti4/claude-swap/blob/968186b92bd5b7d01bdb27bdad757827de9359ea/src/claude_swap/session.py#L326-L338
-		const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
-		const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
-		const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
-		if (accessToken) {
-			return {
-				accessToken, credentialDir,
-				// The Keychain can hold only the token. The connector endpoint
-				// routes by that token even with an all-zero UUID (see above).
-				organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid)
-					?? organizationUuid ?? "00000000-0000-0000-0000-000000000000",
-			};
-		}
+	if (!token) return { kind: "missing" };
+	if (token.credentialPath === undefined) {
+		return { kind: "found", source: {
+			accessToken: token.accessToken, credentialDir,
+			// A Keychain login can lack org metadata. The endpoint routes by token.
+			organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000",
+		} };
 	}
-	return undefined;
+	if (!organizationUuid) return { kind: "missing" };
+	return { kind: "found", source: {
+		...token, organizationUuid,
+		credentialDir: platform === "darwin" ? credentialDir : dirname(resolve(token.credentialPath)),
+	} };
 }
 
 function nonEmptyString(value: unknown): string | undefined {

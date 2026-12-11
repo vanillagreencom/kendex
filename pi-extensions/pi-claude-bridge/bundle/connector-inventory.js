@@ -7,6 +7,7 @@ var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
 var OAUTH_BETA_HEADER = "oauth-2025-04-20";
+var CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 function connectorServerName(connectorName) {
   return `claude.ai ${connectorName.trim()}`;
 }
@@ -38,8 +39,8 @@ function credentialCandidatePaths(env = process.env) {
   }
   return paths;
 }
-function resolveClaudeOAuth(readFile, env = process.env) {
-  const source = resolveClaudeOAuthSource(readFile, env);
+function resolveClaudeOAuth(readFile, env = process.env, options) {
+  const source = resolveClaudeOAuthSource(readFile, env, options);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
 function readClaudeKeychain(service) {
@@ -49,10 +50,12 @@ function readClaudeKeychain(service) {
       timeout: 2e3,
       killSignal: "SIGKILL"
     });
-    return result.status === 0 ? result.stdout : void 0;
+    if (result.error) return { kind: "unavailable" };
+    if (result.status === 0) return { kind: "found", raw: result.stdout };
+    if (result.status === 44) return { kind: "missing" };
   } catch {
-    return void 0;
   }
+  return { kind: "unavailable" };
 }
 function parseCredential(raw) {
   if (!raw) return void 0;
@@ -62,38 +65,52 @@ function parseCredential(raw) {
     return void 0;
   }
 }
-function resolveClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
+function resolveClaudeOAuthSource(readFile, env, options) {
+  const result = readClaudeOAuthSource(readFile, env, options);
+  return result.kind === "found" ? result.source : void 0;
+}
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
   let token;
   let organizationUuid;
+  const credentialDir = env.CLAUDE_CONFIG_DIR ?? "";
+  const defaultHome = env.HOME?.trim();
+  const macFileDir = credentialDir || defaultHome && resolve(defaultHome, ".claude");
+  if (platform === "darwin") {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const result = readKeychain(`Claude Code-credentials${suffix}`);
+    if (result.kind === "unavailable") return { kind: "keychain" };
+    if (result.kind === "found") {
+      const parsed = parseCredential(result.raw);
+      if (!parsed) return { kind: "keychain" };
+      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
+      if (accessToken) token = { accessToken, credentialPath: void 0 };
+      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
+    }
+  }
   for (const path of credentialCandidatePaths(env)) {
+    if (token && organizationUuid) break;
     const parsed = parseCredential(readFile(path));
-    if (!token) {
+    if (!token && (platform !== "darwin" || macFileDir && resolve(dirname(path)) === resolve(macFileDir))) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname(resolve(token.credentialPath)) };
   }
-  if (platform !== "darwin") return void 0;
-  const configDir = env.CLAUDE_CONFIG_DIR;
-  const home = env.HOME?.trim();
-  const stores = [configDir ?? ""];
-  if (configDir && home && resolve(configDir) === resolve(home, ".claude")) stores.push("");
-  for (const credentialDir of stores) {
-    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
-    const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
-    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
-    if (accessToken) {
-      return {
-        accessToken,
-        credentialDir,
-        // The Keychain can hold only the token. The connector endpoint
-        // routes by that token even with an all-zero UUID (see above).
-        organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid) ?? organizationUuid ?? "00000000-0000-0000-0000-000000000000"
-      };
-    }
+  if (!token) return { kind: "missing" };
+  if (token.credentialPath === void 0) {
+    return { kind: "found", source: {
+      accessToken: token.accessToken,
+      credentialDir,
+      // A Keychain login can lack org metadata. The endpoint routes by token.
+      organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+    } };
   }
-  return void 0;
+  if (!organizationUuid) return { kind: "missing" };
+  return { kind: "found", source: {
+    ...token,
+    organizationUuid,
+    credentialDir: platform === "darwin" ? credentialDir : dirname(resolve(token.credentialPath))
+  } };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -185,12 +202,14 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 export {
+  CLAUDE_KEYCHAIN_UNAVAILABLE,
   connectorProxyUrl,
   connectorServerName,
   connectorServerNamespace,
   connectorsListUrl,
   credentialCandidatePaths,
   listAccountConnectors,
+  readClaudeOAuthSource,
   resolveClaudeOAuth,
   resolveClaudeOAuthSource
 };

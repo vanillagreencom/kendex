@@ -3,9 +3,9 @@
 
 import { type Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { accountSessionScope, resolveClaudeAccountRouter } from "./account-router.js";
+import { resolveClaudeAccountRouter, subscriberProfileEnv } from "./account-router.js";
 import { loadConfig } from "./config.js";
-import { listAccountConnectors, resolveClaudeOAuth } from "./connector-inventory.js";
+import { CLAUDE_KEYCHAIN_UNAVAILABLE, listAccountConnectors, readClaudeOAuthSource } from "./connector-inventory.js";
 import { connectorCredentialEnv, readCredentialFile } from "./connector-runtime.js";
 
 const COMMANDS_REGISTERED_KEY = Symbol.for("claude-bridge:commandsRegistered");
@@ -48,12 +48,17 @@ async function reportConnectorInventory(ctx: {
 	const account = ctx.model
 		? resolveClaudeAccountRouter()?.current(ctx.model.id, ctx.sessionManager?.getSessionId?.())
 		: undefined;
-	const credentials = resolveClaudeOAuth(readCredentialFile, connectorCredentialEnv(account ? accountSessionScope(account).claudeConfigDir : undefined));
-	if (!credentials) {
+	const env = connectorCredentialEnv(undefined, account ? subscriberProfileEnv(account) : process.env);
+	const credentials = readClaudeOAuthSource(readCredentialFile, env);
+	if (credentials.kind === "keychain") {
+		ctx.ui.notify(CLAUDE_KEYCHAIN_UNAVAILABLE, "error");
+		return;
+	}
+	if (credentials.kind === "missing") {
 		ctx.ui.notify("Pi Claude: no Claude OAuth credentials found — cannot enumerate connectors.", "error");
 		return;
 	}
-	const inventory = await listAccountConnectors({ credentials });
+	const inventory = await listAccountConnectors({ credentials: credentials.source });
 	if (!inventory.ok) {
 		ctx.ui.notify(`Pi Claude: connector enumeration failed — ${inventory.reason}`, "error");
 		return;

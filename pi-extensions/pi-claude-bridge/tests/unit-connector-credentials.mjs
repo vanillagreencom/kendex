@@ -1,30 +1,36 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { credentialCandidatePaths, resolveClaudeOAuth, resolveClaudeOAuthSource } from "../src/connector-inventory.ts";
+import { credentialCandidatePaths, readClaudeOAuthSource, resolveClaudeOAuth } from "../src/connector-inventory.ts";
+
+const resolveFileOAuth = (read, env) => resolveClaudeOAuth(read, env, { platform: "linux" });
 
 describe("credential resolution", () => {
 	it("reads only the selected macOS Keychain login when the credential files are absent", () => {
-		const token = JSON.stringify({ claudeAiOauth: { accessToken: "keychain-fixture" } });
-		for (const { platform, configDir, service, useKeychain = true, found = true } of [
-			{ platform: "darwin", service: "Claude Code-credentials" },
-			{ platform: "darwin", configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f" },
-			{ platform: "darwin", configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f", found: false },
-			{ platform: "linux", configDir: "/acct-b", useKeychain: false, found: false },
+		const defaultService = "Claude Code-credentials";
+		const explicitDefaultService = "Claude Code-credentials-73482090";
+		for (const { platform = "darwin", configDir, service, token, readKind = "missing", outcome } of [
+			{ service: defaultService, token: "implicit-login", outcome: "found" },
+			{ configDir: "/h/.claude", service: explicitDefaultService, token: "explicit-login", outcome: "found" },
+			{ configDir: "/h/.claude", service: explicitDefaultService, outcome: "missing" },
+			{ configDir: "/h/.claude", service: explicitDefaultService, readKind: "unavailable", outcome: "keychain" },
+			{ configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f", token: "profile-login", outcome: "found" },
+			{ platform: "linux", configDir: "/acct-b", outcome: "missing" },
 		]) {
 			const reads = [];
-			const resolved = resolveClaudeOAuthSource(() => undefined, { HOME: "/h", CLAUDE_CONFIG_DIR: configDir }, {
+			const resolved = readClaudeOAuthSource(() => undefined, { HOME: "/h", CLAUDE_CONFIG_DIR: configDir }, {
 				platform,
 				readKeychain: (name) => {
 					reads.push(name);
-					return found && name === service ? token : undefined;
+					// The unsuffixed login exists even when an explicit lookup misses.
+					const accessToken = name === defaultService ? "implicit-login" : name === service ? token : undefined;
+					return accessToken ? { kind: "found", raw: JSON.stringify({ claudeAiOauth: { accessToken } }) } : { kind: readKind };
 				},
 			});
-			assert.deepEqual(reads, useKeychain ? [service] : []);
-			assert.deepEqual(resolved, found ? {
-				accessToken: "keychain-fixture",
-				credentialDir: configDir ?? "",
+			assert.deepEqual(reads, service ? [service] : []);
+			assert.deepEqual(resolved, token ? { kind: outcome, source: {
+				accessToken: token, credentialDir: configDir ?? "",
 				organizationUuid: "00000000-0000-0000-0000-000000000000",
-			} : undefined);
+			} } : { kind: outcome });
 		}
 	});
 
@@ -33,7 +39,7 @@ describe("credential resolution", () => {
 			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }),
 			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "org" } }),
 		};
-		const got = resolveClaudeOAuth((p) => files[p], { HOME: "/h" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: "/h" });
 		assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" });
 	});
 
@@ -44,7 +50,7 @@ describe("credential resolution", () => {
 			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "a-tok" } }),
 			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "a-org" } }),
 		};
-		const got = resolveClaudeOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/acct-b" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/acct-b" });
 		assert.deepEqual(got, { accessToken: "b-tok", organizationUuid: "b-org" });
 	});
 
@@ -56,7 +62,7 @@ describe("credential resolution", () => {
 				oauthAccount: { organizationUuid: "org" },
 			}),
 		};
-		const got = resolveClaudeOAuth((p) => files[p], { HOME: "/h" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: "/h" });
 		assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" });
 	});
 
@@ -66,7 +72,7 @@ describe("credential resolution", () => {
 			["organization only", { "/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "org" } }) }],
 			["empty", {}],
 		]) {
-			assert.equal(resolveClaudeOAuth((p) => files[p], { HOME: "/h" }), undefined, name);
+			assert.equal(resolveFileOAuth((p) => files[p], { HOME: "/h" }), undefined, name);
 		}
 	});
 
@@ -95,7 +101,7 @@ describe("credential resolution", () => {
 			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "default-org" } }),
 		};
 		// …but the selected profile dir is empty: no borrowing.
-		const got = resolveClaudeOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/profiles/b" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/profiles/b" });
 		assert.equal(got, undefined);
 	});
 });

@@ -1,7 +1,9 @@
 import "./lib/debug-env.mjs";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -18,7 +20,9 @@ import claudeBridge, {
 } from "../src/index.ts";
 import { connectorCachePath, readCachedConnectors, writeCachedConnectors } from "../src/connector-cache.ts";
 import { CLAUDE_ACCOUNT_ROUTER_SYMBOL } from "../src/account-router.ts";
+import { registerBridgeCommands } from "../src/bridge-commands.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
+import { buildClaudeQueryOptions } from "../src/query-options.ts";
 import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.ts";
 import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { deleteBillingIdentityLane } from "../src/billing-identity.ts";
@@ -56,7 +60,24 @@ function answerWithConnectorStatus(text, sessionId, status) {
 	};
 }
 
-function fixture(t, inventory, live = () => inventory ? Response.json({ results: inventory }) : new Response(null, { status: 503 })) {
+function mockKeychain(t, lookup) {
+	const platform = Object.getOwnPropertyDescriptor(process, "platform");
+	const spawn = childProcess.spawnSync;
+	const mock = t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+		if (command !== "/usr/bin/security") return spawn(command, args, options);
+		return lookup(args[args.indexOf("-s") + 1]);
+	});
+	Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+	syncBuiltinESMExports();
+	t.after(() => {
+		mock.mock.restore();
+		syncBuiltinESMExports();
+		Object.defineProperty(process, "platform", platform);
+	});
+}
+
+function fixture(t, inventory, live = () => inventory ? Response.json({ results: inventory }) : new Response(null, { status: 503 }), keychain) {
+	if (keychain || process.platform === "darwin") mockKeychain(t, keychain ?? (() => ({ status: 44 })));
 	const root = mkdtempSync(join(tmpdir(), "bridge-connector-scope-"));
 	const env = {
 		CLAUDE_CONFIG_DIR: root,
@@ -224,7 +245,7 @@ test("required Calendar fails before the SDK when its declaration is unavailable
 
 test("an all-unknown required inventory leaves the account-default declaration cache intact", async (t) => {
 	const { root, queries, turn } = fixture(t, [calendar, gmail], () => Response.json({
-		results: [{ ...calendar, installState: "unknown" }, { ...gmail, installState: "unknown" }],
+		results: [{ ...calendar, installState: undefined }, { ...gmail, installState: "unknown" }],
 	}));
 	const id = "unknown-inventory";
 	const cachePath = connectorCachePath(root);
@@ -423,6 +444,7 @@ test("a successful SDK result cannot hide failed required Calendar calls", async
 	for (const [name, results, refusal] of [
 		["all Calendar results failed, even with a ToolSearch success", [["ToolSearch", false], ["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", true]], true],
 		["a later Calendar call succeeds", [["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", false]], false],
+		["a later Calendar call fails after a successful read", [["mcp__claude_ai_Google_Calendar__list_events", false], ["mcp__claude_ai_Google_Calendar__list_events", true]], false],
 	]) {
 		await t.test(name, async (t) => {
 			const { turn } = fixture(t, [calendar]);
@@ -459,7 +481,7 @@ test("a successful SDK result cannot hide failed required Calendar calls", async
 });
 
 test("required Calendar refuses an environment-only Claude login without connector credentials", async (t) => {
-	const { root, queries, turn, fetch, setEnv } = fixture(t, [calendar]);
+	const { root, queries, turn, fetch, setEnv } = fixture(t, [calendar], undefined, () => ({ status: 44 }));
 	rmSync(join(root, ".credentials.json"));
 	rmSync(join(root, ".claude.json"));
 	setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture" });
@@ -469,6 +491,110 @@ test("required Calendar refuses an environment-only Claude login without connect
 	assertRequiredRefusal(await turn(id), "credentials");
 	assert.equal(fetch.mock.callCount(), 0);
 	assert.equal(queries.length, 1);
+});
+
+function keychainLogin(accessToken) {
+	return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { accessToken } }) };
+}
+
+function installRouter(t, router) {
+	const previous = globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+	globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = { version: 1, ...router };
+	t.after(() => {
+		if (previous === undefined) delete globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL];
+		else globalThis[CLAUDE_ACCOUNT_ROUTER_SYMBOL] = previous;
+	});
+}
+
+test("managed required Calendar selects the child’s implicit or explicit default Keychain login", async (t) => {
+	for (const explicit of [false, true]) {
+		await t.test(explicit ? "explicit choice" : "implicit choice", async (t) => {
+			const reads = [];
+			const { root, fetch, turn } = fixture(t, [calendar], undefined, (service) => {
+				reads.push(service);
+				return keychainLogin(service === "Claude Code-credentials" ? "implicit-fixture" : "explicit-fixture");
+			});
+			const configDir = explicit ? join(root, ".claude") : undefined;
+			installRouter(t, {
+				acquire: () => ({ profileId: "managed", label: "Managed", configDir }),
+				recordIdentity() {},
+				recordUsage() {},
+			});
+			const children = [];
+			__testSetSdkQueryFactory(({ options }) => {
+				children.push(options.env);
+				return {
+					...answerWithConnectorStatus("[]", randomUUID(), "connected"),
+					async accountInfo() { return {}; },
+					async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET() { return {}; },
+				};
+			});
+			const id = "managed-calendar-keychain";
+			setSessionConnectorScope(id, "required-google-calendar");
+			assert.equal((await turn(id))?.type, "done");
+			assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, `Bearer ${explicit ? "explicit" : "implicit"}-fixture`);
+			assert.equal(reads.length, 1);
+			assert.equal(reads[0] === "Claude Code-credentials", !explicit);
+			assert.equal(children[0].CLAUDE_SECURESTORAGE_CONFIG_DIR, configDir ?? "");
+		});
+	}
+});
+
+test("connector inventory command uses the managed implicit Keychain login", async (t) => {
+	const { fetch } = fixture(t, [calendar], undefined, (service) =>
+		keychainLogin(service === "Claude Code-credentials" ? "implicit-fixture" : "explicit-fixture"));
+	installRouter(t, { current: () => ({ profileId: "managed-default", label: "Managed default" }) });
+	const registered = Symbol.for("claude-bridge:commandsRegistered");
+	const previous = globalThis[registered];
+	delete globalThis[registered];
+	t.after(() => {
+		if (previous === undefined) delete globalThis[registered];
+		else globalThis[registered] = previous;
+	});
+	const commands = new Map();
+	registerBridgeCommands({ registerCommand: (name, command) => commands.set(name, command) });
+	await commands.get("pi-claude:connectors").handler("", { model, ui: { notify() {} } });
+	assert.equal(fetch.mock.callCount(), 1);
+	assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, "Bearer implicit-fixture");
+});
+
+test("query builder fallback uses the managed implicit inventory cache", (t) => {
+	const { root } = fixture(t, undefined, undefined, () => ({ status: 44 }));
+	assert.equal(writeCachedConnectors([calendar], "<default>"), true);
+	assert.equal(writeCachedConnectors([gmail], join(root, ".claude")), true);
+	const { queryOptions } = buildClaudeQueryOptions({
+		cwd: root, queryModel: model, bridgeConfig: {}, account: { profileId: "managed-default", label: "Managed default" },
+	});
+	assert.equal(queryOptions.env.CLAUDE_CONFIG_DIR, undefined);
+	assert.equal(queryOptions.mcpServers?.[calendarServer]?.id, calendar.installedServerId);
+	assert.equal(queryOptions.mcpServers?.[gmailServer], undefined);
+});
+
+test("required Calendar signals an unavailable Keychain before inventory or after renewal", async (t) => {
+	for (const renewal of [false, true]) {
+		await t.test(renewal ? "readback after renewal" : "initial read", async (t) => {
+			let renewed = false;
+			const { root, fetch, turn } = fixture(t, undefined, () => rejectedInventory(false), () =>
+				renewal && !renewed ? keychainLogin("expired-fixture") : { error: Object.assign(new Error(), { code: "ETIMEDOUT" }), status: null });
+			rmSync(join(root, ".claude.json"));
+			const requests = [];
+			__testSetSdkQueryFactory(({ prompt }) => {
+				requests.push(prompt);
+				return {
+					...answerSdkQuery("usage", randomUUID()),
+					async *[Symbol.asyncIterator]() {
+						renewed = true;
+						yield { type: "result", subtype: "success" };
+					},
+				};
+			});
+			const id = "keychain-unavailable";
+			setSessionConnectorScope(id, "required-google-calendar");
+			assertRequiredRefusal(await turn(id), "keychain");
+			assert.deepEqual(requests, renewal ? ["/usage"] : []);
+			assert.equal(fetch.mock.callCount(), renewal ? 1 : 0);
+		});
+	}
 });
 
 test("Pi one-shot summaries use no account connectors and leave the live scope alone", async (t) => {

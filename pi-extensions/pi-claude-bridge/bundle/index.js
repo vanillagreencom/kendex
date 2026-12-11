@@ -45245,6 +45245,7 @@ var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
 var OAUTH_BETA_HEADER = "oauth-2025-04-20";
+var CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 function connectorServerName(connectorName) {
   return `claude.ai ${connectorName.trim()}`;
 }
@@ -45276,8 +45277,8 @@ function credentialCandidatePaths(env = process.env) {
   }
   return paths;
 }
-function resolveClaudeOAuth(readFile, env = process.env) {
-  const source = resolveClaudeOAuthSource(readFile, env);
+function resolveClaudeOAuth(readFile, env = process.env, options) {
+  const source = resolveClaudeOAuthSource(readFile, env, options);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
 function readClaudeKeychain(service) {
@@ -45287,10 +45288,12 @@ function readClaudeKeychain(service) {
       timeout: 2e3,
       killSignal: "SIGKILL"
     });
-    return result.status === 0 ? result.stdout : void 0;
+    if (result.error) return { kind: "unavailable" };
+    if (result.status === 0) return { kind: "found", raw: result.stdout };
+    if (result.status === 44) return { kind: "missing" };
   } catch {
-    return void 0;
   }
+  return { kind: "unavailable" };
 }
 function parseCredential(raw) {
   if (!raw) return void 0;
@@ -45300,38 +45303,52 @@ function parseCredential(raw) {
     return void 0;
   }
 }
-function resolveClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
+function resolveClaudeOAuthSource(readFile, env, options) {
+  const result = readClaudeOAuthSource(readFile, env, options);
+  return result.kind === "found" ? result.source : void 0;
+}
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
   let token;
   let organizationUuid;
+  const credentialDir = env.CLAUDE_CONFIG_DIR ?? "";
+  const defaultHome = env.HOME?.trim();
+  const macFileDir = credentialDir || defaultHome && resolve2(defaultHome, ".claude");
+  if (platform === "darwin") {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const result = readKeychain(`Claude Code-credentials${suffix}`);
+    if (result.kind === "unavailable") return { kind: "keychain" };
+    if (result.kind === "found") {
+      const parsed = parseCredential(result.raw);
+      if (!parsed) return { kind: "keychain" };
+      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
+      if (accessToken) token = { accessToken, credentialPath: void 0 };
+      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
+    }
+  }
   for (const path of credentialCandidatePaths(env)) {
+    if (token && organizationUuid) break;
     const parsed = parseCredential(readFile(path));
-    if (!token) {
+    if (!token && (platform !== "darwin" || macFileDir && resolve2(dirname4(path)) === resolve2(macFileDir))) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid, credentialDir: dirname4(resolve2(token.credentialPath)) };
   }
-  if (platform !== "darwin") return void 0;
-  const configDir = env.CLAUDE_CONFIG_DIR;
-  const home = env.HOME?.trim();
-  const stores = [configDir ?? ""];
-  if (configDir && home && resolve2(configDir) === resolve2(home, ".claude")) stores.push("");
-  for (const credentialDir of stores) {
-    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
-    const parsed = parseCredential(readKeychain(`Claude Code-credentials${suffix}`));
-    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
-    if (accessToken) {
-      return {
-        accessToken,
-        credentialDir,
-        // The Keychain can hold only the token. The connector endpoint
-        // routes by that token even with an all-zero UUID (see above).
-        organizationUuid: nonEmptyString(parsed?.oauthAccount?.organizationUuid) ?? organizationUuid ?? "00000000-0000-0000-0000-000000000000"
-      };
-    }
+  if (!token) return { kind: "missing" };
+  if (token.credentialPath === void 0) {
+    return { kind: "found", source: {
+      accessToken: token.accessToken,
+      credentialDir,
+      // A Keychain login can lack org metadata. The endpoint routes by token.
+      organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+    } };
   }
-  return void 0;
+  if (!organizationUuid) return { kind: "missing" };
+  return { kind: "found", source: {
+    ...token,
+    organizationUuid,
+    credentialDir: platform === "darwin" ? credentialDir : dirname4(resolve2(token.credentialPath))
+  } };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -47403,6 +47420,7 @@ var requiredConnectorMessages = {
   refreshLaunch: "Claude Code could not run to renew the sign-in. Check the configured Claude executable and retry.",
   refreshTimeout: "Claude Code timed out renewing the sign-in. Retry the turn.",
   credentials: "The bridge could not read the connector list. Retry the turn.",
+  keychain: CLAUDE_KEYCHAIN_UNAVAILABLE,
   inventory: "The connector list is unavailable. Retry the turn.",
   calendar: "Google Calendar is not available. Check its connection and retry."
 };
@@ -47418,8 +47436,8 @@ var RequiredConnectorUnavailable = class extends Error {
     return { rawStopReason: this.code, requiredConnectorCause: this.cause };
   }
 };
-function accountDefaultConnectorQueryScope(enabled, claudeConfigDir) {
-  return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(claudeConfigDir));
+function accountDefaultConnectorQueryScope(enabled, childEnv) {
+  return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(void 0, childEnv));
 }
 function accountDefaultScopeForSource(enabled, source) {
   return {
@@ -47442,19 +47460,24 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
     if (!("renewal" in inventory)) return inventory;
     if (signal.aborted || !eligible()) return authenticationFailure;
     const { renewal: rejected } = inventory;
-    const tokenChanged = () => {
-      const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
-      return latest && sameCredentialStore(latest, rejected) && latest.accessToken !== rejected.accessToken;
+    const readReplacement = () => {
+      const read = readClaudeOAuthSource(readCredentialFile, source.env);
+      if (read.kind !== "found") return read;
+      return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken ? read : { kind: "missing" };
     };
-    if (!tokenChanged()) {
+    let replacement = readReplacement();
+    if (replacement.kind === "keychain") return keychainFailure;
+    if (replacement.kind !== "found") {
       const outcome = await refresh(rejected.credentialDir, signal);
       if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-      if (!tokenChanged()) {
+      replacement = readReplacement();
+      if (replacement.kind === "keychain") return keychainFailure;
+      if (replacement.kind !== "found") {
         const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
         return { ok: false, cause };
       }
     }
-    const retried = await loadConnectorServers(source);
+    const retried = await loadConnectorServers(source, {}, replacement);
     return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
   });
   return { result, release: () => renewal.abort() };
@@ -47495,6 +47518,7 @@ function readCredentialFile(path) {
   }
 }
 var authenticationFailure = { ok: false, cause: "authentication" };
+var keychainFailure = { ok: false, cause: "keychain" };
 function sameCredentialStore(a3, b4) {
   return a3.credentialDir === b4.credentialDir && a3.credentialPath === b4.credentialPath;
 }
@@ -47504,11 +47528,14 @@ var connectorServerFailureAt = /* @__PURE__ */ new Map();
 var CONNECTOR_PRIME_TIMEOUT_MS = 1e4;
 var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
 function connectorMemoryKey(env) {
-  return JSON.stringify([connectorCacheScopeKey(env), env.CLAUDE_CONFIG_DIR === void 0 ? env.HOME?.trim() : void 0]);
+  return JSON.stringify([env.CLAUDE_CONFIG_DIR || void 0, !env.CLAUDE_CONFIG_DIR ? env.HOME?.trim() : void 0]);
+}
+function connectorDiskKey(env) {
+  return env.CLAUDE_CONFIG_DIR?.trim() === env.CLAUDE_CONFIG_DIR ? connectorCacheScopeKey(env) : void 0;
 }
 function connectorCredentialEnv(claudeConfigDir, base = process.env) {
   return {
-    CLAUDE_CONFIG_DIR: (claudeConfigDir ?? base.CLAUDE_CONFIG_DIR)?.trim() || void 0,
+    CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
     HOME: base.HOME
   };
 }
@@ -47520,8 +47547,7 @@ function primeConnectorServers(claudeConfigDir, overrides = {}) {
 }
 function primeForSource(source, overrides = {}) {
   const key = connectorMemoryKey(source.env);
-  const credentials = resolveClaudeOAuthSource(readCredentialFile, source.env);
-  if (joinPendingConnectorRead(key, source.piDir, credentials) || connectorServerCache.has(key)) return;
+  if (connectorServerCache.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
@@ -47529,25 +47555,32 @@ function primeForSource(source, overrides = {}) {
     debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
-  void loadConnectorServers(source, overrides, credentials);
+  const read = readClaudeOAuthSource(readCredentialFile, source.env);
+  if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
+  void loadConnectorServers(source, overrides, read);
 }
 function joinPendingConnectorRead(key, piDir, credentials) {
   const pending = connectorServerPending.get(key);
-  if (!pending || !credentials) return void 0;
+  if (!pending) return void 0;
   const sent = pending.credentials;
   if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
   pending.piDirs.add(piDir);
   return pending;
 }
-function loadConnectorServers({ env, piDir }, overrides = {}, credentials = resolveClaudeOAuthSource(readCredentialFile, env)) {
-  if (!credentials) {
+function loadConnectorServers({ env, piDir }, overrides = {}, read = readClaudeOAuthSource(readCredentialFile, env)) {
+  if (read.kind === "keychain") {
+    debug("connectors: Keychain read unavailable; no inventory read");
+    return Promise.resolve(keychainFailure);
+  }
+  if (read.kind === "missing") {
     debug("connectors: no usable OAuth credentials; no inventory read");
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
+  const credentials = read.source;
   const key = connectorMemoryKey(env);
   const pending = joinPendingConnectorRead(key, piDir, credentials);
   if (pending) return pending.result;
-  const cacheKey = connectorCacheScopeKey(env);
+  const cacheKey = connectorDiskKey(env);
   const piDirs = /* @__PURE__ */ new Set([piDir]);
   const result = Promise.resolve().then(async () => {
     const fail = (reason, failure2 = { ok: false, cause: "inventory" }) => {
@@ -47563,13 +47596,13 @@ function loadConnectorServers({ env, piDir }, overrides = {}, credentials = reso
       if (inventory.ok === false) {
         return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? { ...authenticationFailure, renewal: credentials } : void 0);
       }
-      if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === "unknown")) {
+      if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === void 0 || installState === "unknown")) {
         return fail("inventory returned only unknown connector states");
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
       for (const dir of piDirs) {
-        if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
+        if (cacheKey !== void 0 && writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
           debug(`connectors: cached ${inventory.connectors.length} entries`);
         }
       }
@@ -47590,7 +47623,8 @@ function snapshotForSource(source) {
   const ready = connectorServerCache.get(connectorMemoryKey(source.env));
   if (ready) return connectorMcpServers(ready);
   primeForSource(source);
-  const cached2 = readCachedConnectors(connectorCacheScopeKey(source.env), void 0, source.piDir);
+  const cacheKey = connectorDiskKey(source.env);
+  const cached2 = cacheKey === void 0 ? void 0 : readCachedConnectors(cacheKey, void 0, source.piDir);
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -52338,12 +52372,17 @@ function showBridgeStatus(ctx2) {
 }
 async function reportConnectorInventory(ctx2) {
   const account = ctx2.model ? resolveClaudeAccountRouter()?.current(ctx2.model.id, ctx2.sessionManager?.getSessionId?.()) : void 0;
-  const credentials = resolveClaudeOAuth(readCredentialFile, connectorCredentialEnv(account ? accountSessionScope(account).claudeConfigDir : void 0));
-  if (!credentials) {
+  const env = connectorCredentialEnv(void 0, account ? subscriberProfileEnv(account) : process.env);
+  const credentials = readClaudeOAuthSource(readCredentialFile, env);
+  if (credentials.kind === "keychain") {
+    ctx2.ui.notify(CLAUDE_KEYCHAIN_UNAVAILABLE, "error");
+    return;
+  }
+  if (credentials.kind === "missing") {
     ctx2.ui.notify("Pi Claude: no Claude OAuth credentials found \u2014 cannot enumerate connectors.", "error");
     return;
   }
-  const inventory = await listAccountConnectors({ credentials });
+  const inventory = await listAccountConnectors({ credentials: credentials.source });
   if (!inventory.ok) {
     ctx2.ui.notify(`Pi Claude: connector enumeration failed \u2014 ${inventory.reason}`, "error");
     return;
@@ -52893,7 +52932,7 @@ function buildClaudeQueryOptions(input2) {
     };
   };
   return {
-    ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
+    ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, childEnv)),
     // Only a fresh turn can enable connectors after settings sources were
     // selected with connectors off.
     ...connectorsEnabled ? { withConnectorScope } : {},
@@ -53419,7 +53458,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   const accountScope = accountSessionScope(account);
   const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
   const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
-  const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
+  const inventorySource = captureConnectorInventorySource(void 0, childEnv);
   const prepareConnectors = (config2) => prepareConnectorInventory(
     scopeForChild,
     () => {

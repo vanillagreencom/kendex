@@ -1039,7 +1039,7 @@ function streamClaudeAgentSdkInLane(
 	// the host changes profiles while an inventory read is pending.
 	const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
 	const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
-	const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
+	const inventorySource = captureConnectorInventorySource(undefined, childEnv);
 	const prepareConnectors = (config?: Config) => prepareConnectorInventory(
 		scopeForChild, () => {
 			const current = loadConfig(cwd);
