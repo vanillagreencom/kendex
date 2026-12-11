@@ -726,7 +726,7 @@ Outside dry-run, record it:
 
 `orch-runtime dev-return check` records a schema-valid receipt's validation refusals the same way, a failed original and its recovery separately:
 
-- It writes one `{kind: "validation", check, source: {round_id, receipt, identity: ["receipt", round_id, receipt, check]}}` per distinct name in the receipt's `FAILING:` list.
+- It writes one `{kind: "validation", check, source: {round_id, receipt, identity: ["receipt", round_id, receipt, check]}}` per distinct name in the receipt's `failing` list, or, where the receipt has none, in its `FAILING:` text split on commas.
 - An empty name leaves coverage unknown.
 - A pass, a pending CI, a no-verdict, a missing or invalid receipt, and a live run supply no refusal.
 

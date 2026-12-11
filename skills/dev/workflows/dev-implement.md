@@ -462,7 +462,7 @@ With every applicable section above complete, write the artifact per [dev SKILL.
 `[BASE_BRANCH]` is what § 1's `resolve-base-branch` reported; `--near-ceiling-base` takes it as `origin/[BASE_BRANCH]` because § 1 fetched that remote ref and left the local branch where it was.
 
 ```bash
-.agents/skills/orch/scripts/orch-runtime dev-return --text write --worktree [WORKTREE_PATH] --kind implement --issue [ARTIFACT_KEY] --round-id [DEV_ROUND_ID] --branch [BRANCH] --commit [HEAD_SHA_AFTER_COMMIT] --validate [pass|no-verdict|handed-over|"FAILING: check1,check2"] [--validate-run-dir [RUN_DIR] | --validate-record [FILE]] [--exception-file [FILE]] [--validate-note [TEXT]] [--label [LABEL]]... [--no-labels] [--qa-label [LABEL]]... [--screenshot [PATH]]... --near-ceiling-base origin/[BASE_BRANCH]
+.agents/skills/orch/scripts/orch-runtime dev-return --text write --worktree [WORKTREE_PATH] --kind implement --issue [ARTIFACT_KEY] --round-id [DEV_ROUND_ID] --branch [BRANCH] --commit [HEAD_SHA_AFTER_COMMIT] --validate [pass|no-verdict|handed-over|"FAILING: check1,check2"|FAILING --failing [CHECK]...] [--validate-run-dir [RUN_DIR] | --validate-record [FILE]] [--exception-file [FILE]] [--validate-note [TEXT]] [--label [LABEL]]... [--no-labels] [--qa-label [LABEL]]... [--screenshot [PATH]]... --near-ceiling-base origin/[BASE_BRANCH]
 ```
 
 On § 2.3's no-change route, write this receipt in its place, `[HEAD_SHA]` being the HEAD the round started at and `[ITEM_SENTENCE]` the item's sentence that permits the route, quoted as the description holds it:
@@ -478,6 +478,7 @@ The writer refuses it where the item's description does not hold the sentence, H
 - A project whose own policy forbids orch's validation runner and runs its validation entry point in the foreground passes `--validate-record [FILE]` in place of `--validate-run-dir`, `[FILE]` being the original or recovery record [validation.md § Foreground route](../references/validation.md#foreground-route) wrote for this attempt.
 - `--validate handed-over`, with no run flag, passes a group's committed work to the group after it, which validates: the writer takes it only where the round began with a group that is not the last, the commit moved past the round's base and the receipt names its items.
 - `--exception-file [FILE]` cites, beside a `FAILING` run, the exception `{by, id, excused}` the round began with; the receipt keeps its `FAILING` line.
+- A failing check whose name holds a comma takes `--validate FAILING` with one `--failing [CHECK]` per failing check, each name whole.
 
 - One `--qa-label` per § 8 signal, none if nothing triggered.
 - One `--label` per entry of the delegation's `Labels:` line, or `--no-labels` when it reads `none`.

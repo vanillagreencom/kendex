@@ -71,6 +71,7 @@ A fix round also has an input record bound by the same token, `[WORKTREE_PATH]/t
 | `commit` | Yes | `--commit` | The full 40-hex name of the commit `--commit` names |
 | `baseline_lines` | `implement` | measured by the writer | The branch's churn at `commit` |
 | `validate` | Yes | `--validate` | The final run's verdict |
+| `failing` | Beside `--failing` | `--failing`, repeatable | The failing checks, each name whole ([§ `validate` and its note](#validate-and-its-note)) |
 | `validate_mode` | Yes | read from `--validate-run-dir` or `--validate-record` | The mode of the named run |
 | `validate_time` | Yes | read from `--validate-run-dir` or `--validate-record` | The run's wall time |
 | `validate_lanes` | Optional | read from the run | Comma-separated lane names from the command's [output contract](../references/artifact-checks.md#validation-command-output) |
@@ -101,7 +102,7 @@ Field rules:
   - change-scope's `branch_baseline_lines` measures it (`skills/change-scope/scripts/lib/branch-growth.sh`), floored at 1.
   - It authorizes no fix round.
   - It is absent on a `fix` receipt.
-- `validate` is `pass`, `no-verdict`, `not-run`, `handed-over` or `FAILING: check1,check2`, a closed set. § [`validate` and its note](#validate-and-its-note) gives each word's evidence rule.
+- `validate` is `pass`, `no-verdict`, `not-run`, `handed-over` or `FAILING: check1,check2`, a closed set. The writer composes the `FAILING:` line of a receipt with a `failing` list. § [`validate` and its note](#validate-and-its-note) gives each word's evidence rule.
 - `validate_mode`:
   - `full` is the whole battery, which may run scoped suites.
   - `range` describes the changes from the run's comparison commit to the validated tree. A run directory records the comparison commit as `validate-base`.
@@ -136,9 +137,10 @@ Field rules:
 - `summary`: every single implement round embeds it, so a consumer can read its `### Proposed Rules`.
 - `recovered_from` is `"transcript"` where `orch-runtime round --text recover` wrote the receipt from a stalled agent's transcript, with that report as `summary`. It is `null` otherwise.
 - `no_change` is absent on every other receipt.
+- `failing` is absent on a receipt whose `FAILING:` text names its checks. The check answers `invalid` for a `failing` list that is empty, holds a name an exception could not hold, or sits beside a `validate` other than the `FAILING:` line the writer composes from it.
 - `exception` is cited beside a `FAILING` run. It is absent otherwise.
 
-The check echoes the `validate` and `validate_*` fields, `near_ceiling`, `near_ceiling_error`, `screenshots` (`[]` where absent), `no_change` and `exception`, each `null` where the receipt lacks it.
+The check echoes the `validate` and `validate_*` fields, `near_ceiling`, `near_ceiling_error`, `screenshots` (`[]` where absent), `no_change`, `failing` and `exception`, each `null` where the receipt lacks it.
 
 ## Kind rules
 
@@ -173,6 +175,9 @@ Each `items[]` element is `{n: number, decision: "Applied"|"Skipped"|"Blocked", 
   - It is neither a pass nor a failure ([artifact-checks.md § Validation command output](../references/artifact-checks.md#validation-command-output)).
   - Only a `no-verdict` in the `ci` mode leaves its proof to required CI; any other is unproved.
 - `FAILING: …`: the names are the failing checks, comma-separated.
+- A check name holding a comma takes the list form, `--validate FAILING` with one `--failing CHECK` per failing check. The receipt keeps the names whole in `failing` and lists them in its `FAILING:` line for a reader.
+  - Each name is non-empty and unpadded.
+  - The writer refuses `--failing` beside any other `--validate`, a bare `FAILING` without `--failing`, and a semicolon in the text form, each as `invalid-validate`.
 
 The writer reports `validate-disagrees` when `--validate` differs from the named run's verdict. It accepts a `FAILING: …` receipt or `pass` against a `ci` run recorded as `pending`. A `pass` or `no-verdict` without recorded timing returns `timing-unreadable`. An empty or whitespace-only note or summary returns `empty-text`.
 
@@ -242,15 +247,17 @@ The check answers `hand-over` for a valid receipt. The runtime does not judge th
 
 ## Exception
 
-A round may begin with an exception: `{"by": "overseer"|"owner-directive", "id": ID, "excused": [CHECK, …]}`. It lists the known failing checks the delegating side grants, each named as a `FAILING:` list names it. A worker never grants one.
+A round may begin with an exception: `{"by": "overseer"|"owner-directive", "id": ID, "excused": [CHECK, …]}`. It lists the known failing checks the delegating side grants, each named as the receipt's failing checks name it. A worker never grants one.
 
 Beside a `FAILING` run, `--exception-file FILE` cites the exception the round began with, and the receipt keeps its `FAILING` line:
 
 - The receipt's `validate` must be `FAILING: …` and name a run or a record; otherwise `exception-run`.
-- FILE must hold an exception with a non-empty `id` and at least one check, each name trimmed and holding no comma; otherwise `exception-invalid`.
+- FILE must hold an exception with a non-empty `id` and at least one check, each name non-empty and unpadded; otherwise `exception-invalid`.
 - FILE must equal the exception the round's stage recorded; otherwise `exception-unbegun`.
 
-The check answers `accept-excused` where the exception excuses every failing check. It answers `exception_unbegun` where the cited exception is not the round's.
+The check answers `accept-excused` where the exception excuses every failing check: each name of the receipt's `failing` list, or of its `FAILING:` text split on commas. It answers `exception_unbegun` where the cited exception is not the round's.
+
+The validation command of a round begun with an exception receives the excused names in `DEV_VALIDATE_EXCUSED`, joined with commas. A name holding commas reads back as its parts there.
 
 ## Foreground validation record
 

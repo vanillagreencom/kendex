@@ -114,7 +114,7 @@ Run the steps below for every delegation: once for a single issue, once per grou
    - `"group": {"n": [N], "of": [GROUPS]}` for a bundled group: group `N` of `GROUPS`, counted from 1, `N` no greater than `GROUPS`.
    - `"exception": {"by": "overseer", "id": "[ENVELOPE_ID]", "excused": ["[CHECK]"]}`, only where the overseer's answer to this lane's question grants the round known failing checks.
      - With `"by": "owner-directive"`, the owner's directive grants them.
-     - Name each check as a receipt's `FAILING:` list names it.
+     - Name each check whole, as a receipt's `failing` list names it, or its `FAILING:` text split on commas where it has no list.
      - Write the same JSON to `[WORKTREE_PATH]/tmp/round-exception-[ISSUE_ID].json` with the harness file tool, for the brief's `Exception:` line.
      - The exception needs a non-empty `id` and at least one check.
 

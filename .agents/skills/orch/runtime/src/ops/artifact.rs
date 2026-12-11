@@ -59,7 +59,7 @@ pub enum Round {
     Recover(RecoverRound),
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Identity {
     #[arg(long)]
     pub worktree: PathBuf,
@@ -90,9 +90,9 @@ pub struct StampRound {
     pub validation_only_from: Vec<String>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 #[command(
-    after_help = "A foreground record has validate-mode=full|range, head=40-hex, started-at=UTC, ended-at=UTC, exit=0..999 and selection=all|subset|battery|unreported. A reported selection also has lanes=NAME,...; an unreported selection has none. verdict=no-verdict records a run that reached no verdict.\nThe Apple gate reads ORCH_APPLE_WORKFLOW (.github/workflows/mac-run.yml) on the base branch. Declare the item's labels with --label or --no-labels. ios/macOS paths, Xcode projects, Apple Package.swift platforms or labels ios/macos require a validate-note line: mac run test: pass run=ID.\n--validate not-run ends a round whose item permits ending with no change: --no-change TEXT quotes the item's sentence that permits it, and the round names a summary, no run and no record, at the HEAD it was delegated at with a clean tree.\n--validate handed-over passes a group's committed work to the group after it, which validates: the round began with a group that is not the last, the commit moved past the round's base, the receipt is a fix or names its items, and it names no run. A fix receipt must come from an ordinary fix round.\n--exception-file cites, beside a FAILING run, the exception {by, id, excused} the round began with; the receipt keeps its FAILING line."
+    after_help = "A foreground record has validate-mode=full|range, head=40-hex, started-at=UTC, ended-at=UTC, exit=0..999 and selection=all|subset|battery|unreported. A reported selection also has lanes=NAME,...; an unreported selection has none. verdict=no-verdict records a run that reached no verdict.\nThe Apple gate reads ORCH_APPLE_WORKFLOW (.github/workflows/mac-run.yml) on the base branch. Declare the item's labels with --label or --no-labels. ios/macOS paths, Xcode projects, Apple Package.swift platforms or labels ios/macos require a validate-note line: mac run test: pass run=ID.\n--validate not-run ends a round whose item permits ending with no change: --no-change TEXT quotes the item's sentence that permits it, and the round names a summary, no run and no record, at the HEAD it was delegated at with a clean tree.\n--validate handed-over passes a group's committed work to the group after it, which validates: the round began with a group that is not the last, the commit moved past the round's base, the receipt is a fix or names its items, and it names no run. A fix receipt must come from an ordinary fix round.\n--exception-file cites, beside a FAILING run, the exception {by, id, excused} the round began with; the receipt keeps its FAILING line.\n--validate FAILING with one --failing NAME per failing check names each check whole, a comma included: a name is nonempty and unpadded. --validate 'FAILING: a,b' splits its text on commas."
 )]
 pub struct WriteReturn {
     #[command(flatten)]
@@ -105,6 +105,8 @@ pub struct WriteReturn {
     pub commit: String,
     #[arg(long)]
     pub validate: String,
+    #[arg(long, allow_hyphen_values = true)]
+    pub failing: Vec<String>,
     #[arg(long, allow_hyphen_values = true)]
     pub validate_note: Option<String>,
     #[arg(long, conflicts_with = "validate_record")]
@@ -2029,12 +2031,41 @@ fn cited_exception(settings: &Settings, r: &WriteReturn) -> Result<Option<Except
     Ok(Some(cited))
 }
 
-/// The check names a `FAILING:` value lists; an empty name is a failure
-/// the receipt could not name.
-fn failing_names(validate: &str) -> Option<BTreeSet<&str>> {
-    validate
-        .strip_prefix("FAILING:")
-        .map(|names| names.split(',').map(str::trim).collect())
+/// The checks a FAILING receipt names: its `failing` list where it was
+/// written with one, otherwise its `FAILING:` text split on commas. An empty
+/// name is a failure the receipt could not name.
+fn failing_names(receipt: &Value) -> Option<BTreeSet<&str>> {
+    match receipt.get("failing") {
+        Some(list) => list
+            .as_array()
+            .map(|names| names.iter().filter_map(Value::as_str).collect()),
+        None => receipt["validate"]
+            .as_str()?
+            .strip_prefix("FAILING:")
+            .map(|names| names.split(',').map(str::trim).collect()),
+    }
+}
+
+/// The `FAILING:` line a receipt with a `failing` list carries: the writer
+/// composes it and the check refuses any other, so a reader of either form
+/// reads the same failures.
+fn failing_line<S: AsRef<str>>(names: &[S]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    format!("FAILING: {}", names.join(", "))
+}
+
+/// The receipt of `--validate FAILING` with its `--failing` names, whose
+/// `FAILING:` line lists them for a reader; the names themselves stay whole
+/// in the receipt's `failing` list.
+fn listed_failure(r: &WriteReturn) -> Result<WriteReturn> {
+    for name in &r.failing {
+        state::check_name(name)
+            .map_err(|name| refuse("invalid-validate", format!("failing={name}")))?;
+    }
+    Ok(WriteReturn {
+        validate: failing_line(&r.failing),
+        ..r.clone()
+    })
 }
 
 pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
@@ -2057,14 +2088,28 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
         } => refuse("commit-unresolvable", format!("commit={}", r.commit)),
         other => other,
     })?;
+    let listed;
+    let r = match (r.validate.as_str(), r.failing.is_empty()) {
+        (_, true) => r,
+        ("FAILING", false) => {
+            listed = listed_failure(r)?;
+            &listed
+        }
+        (validate, false) => {
+            return Err(refuse(
+                "invalid-validate",
+                format!("validate={validate} beside --failing, which takes --validate FAILING"),
+            ));
+        }
+    };
     if !["pass", "no-verdict", "not-run", "handed-over"].contains(&r.validate.as_str())
         && !r.validate.starts_with("FAILING:")
     {
         return Err(refuse("invalid-validate", &r.validate));
     }
-    // `failing_names` splits the list on commas alone: a semicolon would
+    // `failing_names` splits the text on commas alone: a semicolon would
     // store two failed checks as one name.
-    if r.validate.starts_with("FAILING:") && r.validate.contains(';') {
+    if r.failing.is_empty() && r.validate.starts_with("FAILING:") && r.validate.contains(';') {
         return Err(refuse(
             "invalid-validate",
             "separator=; a FAILING: list separates its checks with commas",
@@ -2191,6 +2236,9 @@ pub fn write(settings: &Settings, r: &WriteReturn) -> Result<Answer> {
     if let Some(clause) = no_change {
         record["no_change"] = json!(clause);
     }
+    if !r.failing.is_empty() {
+        record["failing"] = json!(r.failing);
+    }
     if let Some(exception) = &exception {
         record["exception"] = serde_json::to_value(exception)?;
     }
@@ -2262,6 +2310,16 @@ fn scalars(v: &Value) -> bool {
             || (unrun && v.get("validate_mode") == Some(&Value::Null)))
         && (v["validate_note"].is_null() || v["validate_note"].as_str().is_some_and(nonempty))
         && (validate != "no-verdict" || v["validate_note"].as_str().is_some_and(nonempty))
+        && v.get("failing").is_none_or(|names| {
+            names
+                .as_array()
+                .and_then(|names| names.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+                .is_some_and(|names| {
+                    !names.is_empty()
+                        && names.iter().all(|n| state::check_name(n).is_ok())
+                        && validate == failing_line(&names)
+                })
+        })
         && (!not_run
             || (kind == "implement"
                 && v["validate_mode"].is_null()
@@ -2735,7 +2793,7 @@ fn check_answer(
     // not name keeps the failure a failure.
     let excused = serde_json::from_value::<Exception>(v["exception"].clone())
         .ok()
-        .zip(v["validate"].as_str().and_then(failing_names))
+        .zip(failing_names(v))
         .is_some_and(|(exception, failing)| {
             failing.iter().all(|name| exception.excused.contains(*name))
         });
@@ -2767,6 +2825,7 @@ fn check_answer(
         "near_ceiling_error",
         "screenshots",
         "no_change",
+        "failing",
         "exception",
     ] {
         let raw = &v[k];
@@ -2913,7 +2972,7 @@ fn record_check(
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| refuse("artifact-unreadable", file.display()))?;
             let mut batch = json!({"records":[]});
-            if let Some(checks) = receipt["validate"].as_str().and_then(failing_names) {
+            if let Some(checks) = failing_names(receipt) {
                 if checks.contains("") {
                     batch["unknown"] = json!(true);
                 } else {
@@ -3700,6 +3759,7 @@ pub fn recover(settings: &Settings, r: &RecoverRound, env: &Env) -> Result<Answe
         branch,
         commit: head,
         validate,
+        failing: Vec::new(),
         validate_note: note,
         validate_run_dir: run.map(|(dir, _)| dir),
         validate_record: None,
