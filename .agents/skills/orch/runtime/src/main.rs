@@ -898,7 +898,7 @@ enum LaneOp {
     /// `harness-unreadable`, `harness-unrecorded`, `relaunch-unprepared
     /// cause=CAUSE`, the launch's account refusals (`account-walled`,
     /// `account-reserved`, `account-retired`, `account-unmeasured`,
-    /// `account-unjudged`), its admission refusals and, where its close is
+    /// `account-excluded`, `account-unjudged`), its admission refusals and, where its close is
     /// still to send, its tmux server and session refusals (the lane
     /// directive's § Tmux session).
     Relaunch {
