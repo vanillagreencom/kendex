@@ -6,7 +6,9 @@
 # or requests auto-merge. review-gate references/adoption.md, Publication, defines the arm outcomes. A render this
 # run committed first goes to the default branch itself where the landing
 # token, KENDEX_LAND_TOKEN, is set, the run is not held, the classifier
-# measures the commit as class render, every path the commit removes or
+# measures the commit as class render, the commit changes no code (every
+# changed path is Markdown, a kendex manifest, a JSON settings file, a
+# kendex lock file or a generated-file inventory), every path the commit removes or
 # renames against the base the run fetched lies at or below a path the
 # commit's root .kendex-lock.json still emits, every project takes its
 # packages from the default catalog at main alone, and that branch's merge
@@ -36,7 +38,9 @@
 # refresh-land=skipped value=verify|class|path-removed|sources-uncovered|queued
 # (the run is held, the class is not render, the render removes or renames
 # a path no emitted path of the root lock covers, a project takes packages
-# from another catalog or revision, or the merge queue holds an entry). An
+# from another catalog or revision, or the merge queue holds an entry), or
+# refresh-land=skipped value=code path=PATH (the render changes code, PATH
+# the first such path in git's order). An
 # unread source answer also writes refresh-sources=unread value=PROJECT to
 # stderr, and an unread lock the md-refs lock reader's refresh-lock line.
 # A consumer whose render did not run also gets
@@ -706,6 +710,25 @@ refresh_emitted_paths() { # FILE
       GG_TMP="$TMP" && gg_md_lock_paths "$1"
   )
 }
+# Prints the first path in FILE, git's -z --name-status records, that is
+# code: anything but Markdown, a kendex lock file or generated-file
+# inventory, or a kendex manifest or JSON settings file as change-scope's
+# quick path names them, which leaves out the harness registries that run
+# hooks and servers. The render proof shows a rendered script equals its
+# source and runs no code. The lock and the
+# inventory are kendex bookkeeping no consumer runs, and every render
+# rewrites the lock, so neither counts. Prints nothing where no path is
+# code; fails where the path rules do not load.
+refresh_first_code_path() { # FILE
+  (
+    shopt -s extglob
+    source "$SCRIPT_DIR/../skills/change-scope/scripts/lib/change-scope.sh" || exit 1
+    while IFS= read -r -d '' _ && IFS= read -r -d '' path; do
+      case "${path##*/}" in *.md | *.markdown | .kendex-lock.json | .kendex-generated.json) continue ;; esac
+      change_class_quick_path "$path" || { printf '%s\n' "$path"; exit 0; }
+    done <"$1"
+  )
+}
 # Only a commit this run made lands on the default branch: the retained head
 # above may be one a failed merge group left, and this run proved only its
 # own commit, on the base it fetched. land_token is the landing app's
@@ -719,7 +742,10 @@ refresh_emitted_paths() { # FILE
 # package or a removed or renamed per-file agent, can break a file the
 # consumer still cites, which the render proof does not read, so it keeps
 # the pull request too; a removal inside a position the lock still emits
-# lands. No token, a held run, a class other than render, such a removal,
+# lands. A render that changes code keeps the pull request as well: the
+# render proof does not run that code, and a landed commit enters no
+# consumer pull request or merge group. No token, a held run, a class other
+# than render, a code change, such a removal,
 # an unread lock, that coverage, and an unread or busy default-branch merge
 # queue keep the rolling pull request route.
 # Sets land_check to try, to unconfigured where the caller set neither
@@ -728,8 +754,9 @@ refresh_emitted_paths() { # FILE
 # CAUSE, and refuses an answer it does not know, so no precondition keeps
 # the pull request route unsaid.
 refresh_land_check() {
-  local queued path position
+  local queued status path position code_path emitted_read
   land_check=""
+  land_detail=""
   if [ -z "$land_token" ]; then
     # A half pair, or a mint that failed, leaves the token empty.
     if [ "$land_configured" = true ]; then land_check=unavailable:token; else land_check=unconfigured; fi
@@ -737,24 +764,32 @@ refresh_land_check() {
   fi
   if [ -n "$verify_report" ]; then land_check=skipped:verify; return 0; fi
   if [ "$class" != render ]; then land_check=skipped:class; return 0; fi
-  # --no-renames reports a renamed path as removed.
-  if ! git diff -z --no-renames --diff-filter=D --name-only "$base" "$head" >"$TMP/removed-paths"; then
-    printf 'refresh-error=read value=removed-paths\n' >&2
+  # --no-renames reports a renamed path as removed and added.
+  if ! git diff -z --no-renames --name-status "$base" "$head" >"$TMP/changed-paths"; then
+    printf 'refresh-error=read value=changed-paths\n' >&2
     exit 1
   fi
-  if [ -s "$TMP/removed-paths" ]; then
-    # md-refs reads only the head lock, so it cannot skip a citation into a position the render dropped.
-    if ! refresh_emitted_paths "$TMP/emitted-paths"; then land_check=unavailable:lock-read; return 0; fi
-    while IFS= read -r -d '' path; do
-      position="$path"
-      until grep -qxF -- "$position" "$TMP/emitted-paths"; do
-        case "$position" in
-          */*) position="${position%/*}" ;;
-          *) land_check=skipped:path-removed; return 0 ;;
-        esac
-      done
-    done <"$TMP/removed-paths"
+  if ! code_path="$(refresh_first_code_path "$TMP/changed-paths")"; then
+    printf 'refresh-error=read value=path-rules\n' >&2
+    exit 1
   fi
+  if [ -n "$code_path" ]; then land_check=skipped:code; land_detail=" path=$code_path"; return 0; fi
+  emitted_read=false
+  while IFS= read -r -d '' status && IFS= read -r -d '' path; do
+    [ "$status" = D ] || continue
+    # md-refs reads only the head lock, so it cannot skip a citation into a position the render dropped.
+    if [ "$emitted_read" = false ]; then
+      if ! refresh_emitted_paths "$TMP/emitted-paths"; then land_check=unavailable:lock-read; return 0; fi
+      emitted_read=true
+    fi
+    position="$path"
+    until grep -qxF -- "$position" "$TMP/emitted-paths"; do
+      case "$position" in
+        */*) position="${position%/*}" ;;
+        *) land_check=skipped:path-removed; return 0 ;;
+      esac
+    done
+  done <"$TMP/changed-paths"
   case "$(refresh_source_coverage)" in
     sources=covered) ;;
     sources=uncovered) land_check=skipped:sources-uncovered; return 0 ;;
@@ -771,7 +806,7 @@ refresh_land_check() {
 refresh_land_check
 case "$land_check" in
   try | unconfigured) ;;
-  unavailable:?* | skipped:?*) printf 'refresh-land=%s value=%s\n' "${land_check%%:*}" "${land_check#*:}" ;;
+  unavailable:?* | skipped:?*) printf 'refresh-land=%s value=%s%s\n' "${land_check%%:*}" "${land_check#*:}" "$land_detail" ;;
   *) printf 'refresh-error=land-check value=%s\n' "${land_check:-unset}" >&2; exit 1 ;;
 esac
 if [ "$land_check" = try ]; then

@@ -164,12 +164,11 @@ jobs:
       # The landing app's token, which pushes a render the refresh committed
       # to the default branch, where the rulesets there let that app
       # through, and which refresh-consumer.sh uses for nothing else. It
-      # holds contents: write and workflows: write: GitHub refuses an app's
-      # push that changes a file under .github/workflows without the
-      # second, and a render can rewrite the adopted caller there. A caller
-      # without the pair, a failed mint, or an installation that has not
-      # accepted both permissions leaves the token empty and every update on
-      # the rolling pull request.
+      # holds contents: write alone: a render that changes a file under
+      # .github/workflows changes code and keeps the rolling pull request,
+      # and GitHub refuses an app's push that changes such a file without
+      # workflows: write. A caller without the pair or a failed mint leaves
+      # the token empty and every update on the rolling pull request.
       - name: Mint the landing token
         if: env.KENDEX_LAND_PAIR == 'true'
         id: land-token
@@ -181,7 +180,6 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ github.event.repository.name }}
           permission-contents: write
-          permission-workflows: write
       - name: Refresh and arm the rolling pull request
         id: refresh
         working-directory: consumer

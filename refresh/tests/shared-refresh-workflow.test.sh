@@ -153,8 +153,8 @@ def check(job):
     tokens = [s for s in steps if s.get('uses', '').startswith('actions/create-github-app-token@')]
     assert len(tokens) == 3
     repository, land, upstream = tokens
-    # The landing token: the consumer repository alone, contents: write and
-    # workflows: write alone, minted only from a complete landing pair, a
+    # The landing token: the consumer repository alone, contents: write
+    # alone, minted only from a complete landing pair, a
     # failed mint leaving it empty, and read by the refresh step alone. The
     # job also says whether either name is set, so the refresh step reports
     # a token that did not arrive.
@@ -166,7 +166,7 @@ def check(job):
     assert land['with']['repositories'] == '${{ github.event.repository.name }}'
     assert land['with']['app-id'] == '${{ secrets.KENDEX_LAND_APP_ID }}'
     assert land['with']['private-key'] == '${{ secrets.KENDEX_LAND_APP_PRIVATE_KEY }}'
-    assert {k: v for k, v in land['with'].items() if k.startswith('permission-')} == {'permission-contents': 'write', 'permission-workflows': 'write'}
+    assert {k: v for k, v in land['with'].items() if k.startswith('permission-')} == {'permission-contents': 'write'}
     landing = [s for s in steps if 'steps.land-token.outputs.token' in json.dumps(s)]
     assert len(landing) == 1 and landing[0]['env']['KENDEX_LAND_TOKEN'] == '${{ steps.land-token.outputs.token }}'
     assert 'refresh-consumer.sh' in landing[0]['run']
