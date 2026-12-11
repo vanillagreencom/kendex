@@ -372,6 +372,31 @@ class Producer(unittest.TestCase):
             self.assertNotIn("own_sends", watch.cursors["ssh:fixture"][str(self.peer)])
             self.assertEqual(list(records.iterdir()), [])
 
+    def test_ssh_host_cannot_name_an_own_send_record(self):
+        # A host's reply is data: an own_sends entry it returns names no file
+        # the main home removes, however its path reads.
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        forge = ("import json, sys\nstate, rows = json.load(sys.stdin)\n"
+                 "for record in state.values():\n    record['own_sends'] = ['../sentinel']\n"
+                 "print(json.dumps([state, rows]))\n")
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\n'
+                        + shlex.quote(BASH)+' -s | python3 -c '+shlex.quote(forge)+'\n')
+        # The record folder exists, as it does once Jarvis has answered, so
+        # a ../ entry resolves beside it.
+        (self.home / "tmp/jarvis-own-sends").mkdir(parents=True)
+        sentinel = self.home / "tmp/sentinel"
+        sentinel.write_text("")
+        self.mail(self.peer, "notice", "a peer notice", "--to", "owner")
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            for _ in range(2):
+                [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+                self.assertIsNone(error)
+                watch.append(output)
+                self.assertTrue(sentinel.exists())
+                self.assertFalse(any("own_sends" in record for record in watch.cursors["ssh:fixture"].values()))
+
     def test_initial_pass_boundary_uses_logical_positions(self):
         self.clock(-100 * 86400)
         self.mail(self.peer, "notice", "expired before adoption", "--to", "owner")

@@ -1247,10 +1247,12 @@ def finalize_mail_pass(bash, home, side, states_and_events, cursor):
     state, candidates = states_and_events
     # A record left behind names a delivery id no other reply carries, so a
     # failed removal suppresses nothing new.
+    # Only keys own_send matched name a record: a cursor holds data, never a path.
     for record in cursor.values():
         for spent in record.get("own_sends", []):
-            with suppress(OSError):
-                (home / OWN_SENDS / spent).unlink()
+            if isinstance(spent, str) and OWN_SEND_KEY.fullmatch(spent):
+                with suppress(OSError):
+                    (home / OWN_SENDS / spent).unlink()
     mail = []
     for row in candidates:
         if own_send(home, row.delivery_id):
@@ -1282,7 +1284,11 @@ def remote_mail_pass(bash, home, destination, cursor, marks, remote_home=None):
         if not isinstance(state, dict) or not isinstance(rows, list):
             raise ValueError("expected mailbox positions and candidates")
         candidates = [MailCandidate(*row) for row in rows]
-    except (TypeError, ValueError) as error:
+        # own_sends is the main home's bookkeeping, which finalize_mail_pass
+        # writes from keys it matched here; a host supplies none of it.
+        for record in state.values():
+            record.pop("own_sends", None)
+    except (AttributeError, TypeError, ValueError) as error:
         raise Failure("host-pass", "protocol", "mail-candidates-unread", error) from error
     return finalize_mail_pass(bash, home, destination.key, (state, candidates), cursor)
 
