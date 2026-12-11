@@ -1179,6 +1179,12 @@ fn produce(
                                                 item.harness,
                                                 window.resets_at.as_deref().unwrap_or("-")
                                             ),
+                                            Error::AccountExcluded { account, .. } => format!(
+                                                "verdict={} account={} harness={}",
+                                                error.key(),
+                                                account.escape_debug(),
+                                                item.harness
+                                            ),
                                             _ => {
                                                 format!("verdict=unjudged harness={}", item.harness)
                                             }

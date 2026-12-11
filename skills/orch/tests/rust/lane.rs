@@ -384,14 +384,11 @@ fn an_excluded_account_refuses_a_relaunch_from_the_record_and_admits_a_launch_na
     let answer = reply(&out);
     assert_eq!(
         answer["refusal"]["key"],
-        "account-unjudged",
+        "account-excluded",
         "{}",
         stderr(&out)
     );
-    assert_eq!(
-        refusal_fields(&answer)["cause"],
-        format!("account-excluded account={ACCOUNT}")
-    );
+    assert_eq!(refusal_fields(&answer)["account"], ACCOUNT);
     assert_eq!(
         fleet.lane("KEN-1"),
         before,
