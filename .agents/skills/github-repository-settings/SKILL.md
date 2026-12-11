@@ -71,7 +71,20 @@ Render and check review files using the shared doctrine below and the repository
 - Before wiring instructions for a vendored tree or a committed kendex render: [references/vendored-paths.md](references/vendored-paths.md).
 - Before configuring a new repository: [workflows/add-repository.md](workflows/add-repository.md).
 - Before checking the renderer's inputs, outputs or ownership: [schemas/renders.md](schemas/renders.md).
-- Before choosing a canary or interpreting a bot comment: [vendor limits and read semantics](references/limits.md#what-reads-what).
+- Before choosing a canary: [GitHub Copilot code review](references/limits.md#github-copilot-code-review).
+- Before checking what a bot reads: [What reads what](references/limits.md#what-reads-what).
+
+### Takeover and removal
+
+Read [the ownership and recovery rules](schemas/renders.md#takeover-and-removal) before removing the package or retrying cleanup.
+
+### Every rendered config excludes the render trees
+
+Read [the render tree exclusion rule](schemas/renders.md#every-rendered-config-excludes-the-render-trees) when configuring or validating exclusions.
+
+### The render inputs
+
+Read [the render inputs](schemas/renders.md#the-render-inputs) when checking which files the renderer reads.
 
 ## Doctrine
 

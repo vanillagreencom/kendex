@@ -266,7 +266,7 @@ A brief naming design and implementation runs both in one lane.
 
 - The launch admits a provider host only on a `launch=ssh` line.
 - Every create, a relaunch included, gets the account's config directory as `--account`.
-- The launch adds no variable to the remote line: the provider's `remote-prefix` carries every variable the harness needs on the host, its credential among them.
+- The provider's `remote-prefix` supplies the account variables and credentials. The harness command carries lane variables such as `KENDEX_LANE_ORIGIN`.
 
 After `create`, and after `wait` for an accepted create, the launch reads and writes these host files through `cat` and `put`:
 
@@ -312,7 +312,7 @@ Where the command runs:
 - On a `pane=verb` host, the command runs with `-T` on the control machine; `PREFIX` starts the harness in a session the provider owns, and returns.
   1. The launch then confirms the harness through `status` and `capture`.
   2. It asks `viewer-prefix`.
-  3. It opens the lane's window with its option `@lane-viewer-command` set to the viewer line.
+  3. It opens the lane's window. When the provider returns a viewer line, the launch sets `@lane-viewer-command` to that line. On exit `2` from `viewer-prefix`, the window opens without the option.
 
   Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) the launch stops after step 1: it asks no `viewer-prefix`, opens no window, and records the lane as a viewer (`viewer: true`) with no window or pane.
 

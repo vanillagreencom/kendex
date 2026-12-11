@@ -102,7 +102,7 @@ The first line, **or the first line after a leading prologue**:
 - A leading YAML frontmatter block is skipped, and so is the `yaml-language-server` line, at every path.
 - A rendered `.macroscope/correctness/<surface>.md` copied to `.macroscope/approvability.md` keeps its frontmatter, and that copy is `orphan`'s case.
 
-The marker is a comment in that file's syntax naming this package and its render inputs. SKILL.md § The render inputs states the set.
+The marker is a comment in that file's syntax naming this package and its [render inputs](#the-render-inputs).
 
 - The comment ends with the sentence `Edit [bot-instructions] in the effective manifest or the spec copy, then re-render.`
 - A markdown output uses an HTML comment on **one line**.

@@ -20,11 +20,11 @@ Vendor caps move. When a render fails on a limit that looks wrong, re-read the c
 | Copilot code review | `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, `AGENTS.md` | the pull request head |
 | CodeRabbit | `.coderabbit.yaml`, plus the `knowledge_base.code_guidelines.filePatterns` files | the pull request head |
 | Qodo | `.pr_agent.toml`, `best_practices.md`, `REVIEW.md` | the default branch root |
-| Macroscope | `.macroscope/ignore.md`, `.macroscope/correctness/*.md`, `.macroscope/check-run-agents/**`, `.macroscope/approvability.md` | the pull request's most recent commit |
+| Macroscope | `.macroscope/ignore.md`, `.macroscope/correctness/**/*.md`, `.macroscope/check-run-agents/**`, `.macroscope/approvability.md` | the pull request's most recent commit |
 
 - Codex reads the root `AGENTS.md` plus the nearest nested one.
 - CodeRabbit reads `.coderabbit.yaml` whole, beneath any organization or workspace global override.
-- Macroscope reads the default branch for a fork.
+- Macroscope reads the default branch for a fork. See [Macroscope](#macroscope) for the instruction file exception.
 - Codex and Copilot reach the doctrine through a pointer to the rendered `code-review.md`, and CodeRabbit through a file reference.
 - [Doctrine routing](../schemas/renders.md#doctrine-routing) lists the blocks each destination carries.
 
