@@ -274,6 +274,11 @@ read_event_box() {
     event_after=
   fi
 }
+read_inward_events() {
+  inward="$job.inward"
+  read_event_box to-lane "$inward" "$1" "$2"
+  inward_after=$event_after inward_header=$event_header
+}
 started=0
 for common in ${seen[@]+"${seen[@]}"}; do
   if [ "$((started - joined))" -ge "$limit" ]; then
@@ -298,22 +303,20 @@ for common in ${seen[@]+"${seen[@]}"}; do
             outward_count= outward_first= saved_count= saved_first=
           fi
         fi
+        # A close removes the ask from pending. Only a whole outward read
+        # can recover private updates folded onto an older, now-closed ask.
+        if [ "${outward_count:-0}" -gt 0 ]; then
+          read_inward_events "$saved_count" "$saved_first"
+          closed="$(jq -Rn 'any(inputs | select(input_line_number > 1) | fromjson; .mail_class == "close")' "$inward")"
+          if [ "$closed" = true ]; then
+            outward_count= outward_first=
+          fi
+        fi
       fi
       read_event_box to-overseer "$job.outward" "$outward_count" "$outward_first"
       outward_after=$event_after
-      if [ "${include_closes:-false}" = true ]; then
-        inward="$job.inward"
-        read_event_box to-lane "$inward" "$saved_count" "$saved_first"
-        inward_after=$event_after inward_header=$event_header
-        # A close removes the ask from pending. Only a whole outward read
-        # can recover private updates folded onto an older, now-closed ask.
-        if [ "${outward_after:-0}" -gt 0 ]; then
-          closed="$(jq -Rn 'any(inputs | select(input_line_number > 1) | fromjson; .mail_class == "close")' "$inward")"
-          if [ "$closed" = true ]; then
-            read_event_box to-overseer "$job.outward" "" ""
-            outward_after=
-          fi
-        fi
+      if [ "${include_closes:-false}" = true ] && [ "$inward" = /dev/null ]; then
+        read_inward_events "$saved_count" "$saved_first"
       fi
     else
       read_mail events --item overseer --root "$common" --box to-overseer >"$job.outward"

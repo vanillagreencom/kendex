@@ -2167,18 +2167,22 @@ fi
         self.assertEqual(page.get("unread", []), [])
         self.assertCountEqual([row["what"] for row in page["rows"]], ["Which option?", "May the second change ship?"])
 
+        self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", later], origin).check_returncode()
+        reply = self.queue_notice_reply(notice, 3)
+        delivered([f"to-lane {counts['to-lane']}", "to-overseer whole"], reply, 3)
+
         for name, path in paths.items():
             path.write_text("".join(json.dumps(row) + "\n" for row in self.box(origin, name)
-                                    if not row["id"].startswith("history-")))
-        reply = self.queue_notice_reply(notice, 3)
-        delivered([f"to-overseer {counts['to-overseer'] + 1}", f"to-lane {counts['to-lane']}",
-                   "to-overseer whole", "to-lane whole"], reply, 3)
+                                    if not row["id"].startswith("history-") and later not in (row["id"], row.get("re"))))
+        reply = self.queue_notice_reply(notice, 4)
+        delivered([f"to-overseer {counts['to-overseer'] + 1}", f"to-lane {counts['to-lane'] + 2}",
+                   "to-overseer whole", "to-lane whole"], reply, 4)
 
-        answer, = [row["id"] for row in self.box(origin, "to-lane") if row.get("delivery_id") == "C123:1.000003"]
+        answer, = [row["id"] for row in self.box(origin, "to-lane") if row.get("delivery_id") == "C123:1.000004"]
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask, "--answer-id", answer],
                      origin).check_returncode()
-        reply = self.queue_notice_reply(notice, 4)
-        delivered([f"{name} whole" for name in paths], reply, 4)
+        reply = self.queue_notice_reply(notice, 5)
+        delivered([f"{name} whole" for name in paths], reply, 5)
 
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
