@@ -1495,7 +1495,7 @@ function startClaudeQuery({
 				watchdog.refresh();
 			}
 			return await Promise.race([
-				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut || abortCtx.restartRequest !== null, recordBillingIdentity, account, router, failureBox, required),
+				consumeQuery(child, abortCtx, customToolNameToPi, queryModel, bridgeConfig, () => wasAborted || streamIdleTimedOut, recordBillingIdentity, account, router, failureBox, required),
 				consumptionStopped,
 			]);
 		} finally {
