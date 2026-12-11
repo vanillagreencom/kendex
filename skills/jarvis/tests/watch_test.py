@@ -30,6 +30,10 @@ from mail_world import KENDEX, control_account, entry, listing, make_project, ma
 REPO = Path(__file__).resolve().parents[3]
 SCRIPTS = REPO / "skills/jarvis/scripts"
 BASH = os.environ["JARVIS_TEST_BASH"]
+# The main's watch imports home.py from beside watch.py, the path entry its
+# launcher puts first.
+sys.path.append(str(SCRIPTS / "lib"))
+import home
 
 
 def load(path=SCRIPTS / "lib/watch.py"):
@@ -262,6 +266,80 @@ class Producer(unittest.TestCase):
         self.assertEqual(roots[str(self.peer)]["to-lane"]["last_id"], foreign)
         self.assertEqual(roots[str(target)]["to-lane"]["last_id"], late[0])
 
+    def test_owner_ask_changes_rewrite_the_change_record(self):
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+        self.env["XDG_STATE_HOME"] = str(self.root / "state")
+        lane_mail = REPO / "skills/mailbox/scripts/lane-mail"
+        asked = []
+
+        def ask():
+            result = self.mail(self.peer, "ask", "Question %d for the owner" % len(asked), "--to", "owner",
+                               "--recommend", "yes", "--effect", "none", "--options", "yes,no")
+            asked.append(result.stdout.split("id=", 1)[1].split()[0])
+
+        def unrelated():
+            self.mail(self.peer, "notice", "A note for the owner", "--to", "owner")
+            self.peer_mail(self.peer, self.home, "send", "A peer reply",
+                           "--re", self.peer_mail(self.home, self.peer, "ask", "A peer question"))
+
+        def close():
+            result = self.command([lane_mail, "resolve", "--item", "overseer", "--id", asked[0]], self.peer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+        def unwritable(record):
+            record.unlink()
+            record.parent.rmdir()
+            record.parent.write_text("")
+
+        # (step, mail it sends, destinations whose passes are accepted, whether
+        # the record moves). Both destinations read the same mailboxes.
+        steps = [
+            ("first-pass", None, ("local", "ssh:fixture"), False),
+            ("unrelated-mail", unrelated, ("local", "ssh:fixture"), False),
+            ("owner-ask", ask, ("local",), True),
+            ("no-mail", None, ("local",), False),
+            ("owner-answer", lambda: self.mail(self.peer, "send", "Yes", "--re", asked[0]), ("local",), True),
+            ("close", close, ("local",), True),
+            ("ssh-destination", None, ("ssh:fixture",), True),
+            ("failed-write", ask, ("local",), False),
+            ("owed-write", None, ("local",), True),
+        ]
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            record = home.home_state(str(self.home)) / self.module.OWNER_ASKS_CHANGED
+            watch = self.watch()
+            previous = None
+            for step, send, sides, moves in steps:
+                with self.subTest(step=step):
+                    if send is not None:
+                        send()
+                    if step == "failed-write":
+                        unwritable(record)
+                    if step == "owed-write":
+                        record.parent.unlink()
+                    outputs = [row for side in sides for row in watch.acquire(0, side)]
+                    self.assertEqual([error for _, _, error, _ in outputs], [None] * len(sides))
+                    watch.accept(outputs)
+                    current = record.read_text() if record.is_file() else None
+                    self.assertEqual(current is not None and current != previous, moves, (previous, current))
+                    if moves:
+                        self.assertRegex(current, r"\Aat=[0-9]+ revision=[0-9a-f]{32}\n\Z")
+                        previous = current
+            self.assertEqual(previous.count("Question"), 0)
+
+            # A satellite serves no owner asks, so its watch writes no record.
+            self.settings.update(JARVIS_MAIN_HOST="main.example:/srv/home", JARVIS_LOG_DIR=str(self.root / "satellite"))
+            satellite = self.watch()
+            self.mail(self.home, "ask", "Question for the owner", "--to", "owner",
+                      "--recommend", "yes", "--effect", "none", "--options", "yes,no")
+            [(_, output, error, _)] = satellite.acquire(0)
+            self.assertIsNone(error)
+            self.assertTrue(json.loads(output.splitlines()[-1][8:])["owner_asks"])
+            satellite.accept([("local", output, None, [])])
+            self.assertEqual(record.read_text(), previous)
+
     def test_recorded_own_answers_pass_with_no_event(self):
         # The home records an answer's delivery id before Jarvis sends it. Only
         # that record makes an answer Jarvis's own: no sender, kind or key form does.
@@ -377,9 +455,9 @@ class Producer(unittest.TestCase):
         # the main home removes, however its path reads.
         remote = self.project("remote")
         self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
-        forge = ("import json, sys\nstate, rows = json.load(sys.stdin)\n"
+        forge = ("import json, sys\nstate, rows, owner_asks = json.load(sys.stdin)\n"
                  "for record in state.values():\n    record['own_sends'] = ['../sentinel']\n"
-                 "print(json.dumps([state, rows]))\n")
+                 "print(json.dumps([state, rows, owner_asks]))\n")
         self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\n'
                         + shlex.quote(BASH)+' -s | python3 -c '+shlex.quote(forge)+'\n')
         # The record folder exists, as it does once Jarvis has answered, so

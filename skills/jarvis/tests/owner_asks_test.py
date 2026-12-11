@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -26,6 +27,7 @@ from mail_world import BASH, LANE_MAIL, MailWorld, REPO, control_account, entry,
 LIB = Path(os.environ.get("JARVIS_TEST_SKILLS", str(REPO / "skills"))) / "jarvis/scripts/lib"
 os.environ["JARVIS_BASH"] = BASH
 sys.path.insert(0, str(LIB))
+import home
 import owner_asks
 import session as session_module
 from session import Refusal, Session
@@ -416,6 +418,44 @@ class OwnerAsksContract(unittest.TestCase):
         self.assertEqual((self.source.collections, self.source.rereads), (4, 6))
         self.page()
         self.assertEqual(self.source.collections, 4)
+
+    def test_a_moved_change_record_ends_the_collection_window(self):
+        # The main's watch, with only the fields its record writer reads.
+        main_watch = SimpleNamespace(owner_asks_changed=home.home_state(str(self.home)) / owner_asks.watch.OWNER_ASKS_CHANGED,
+                                     owner_asks_owed=True, outcomes={}, reported=None)
+
+        def publish():
+            owner_asks.watch.Watch.publish_owner_asks(main_watch)
+
+        def unreadable():
+            main_watch.owner_asks_changed.unlink()
+            main_watch.owner_asks_changed.mkdir()
+
+        def page_and_act():
+            row, = self.page()["rows"]
+            publish()
+            # An action rereads its own mailbox alone, so its collection keeps
+            # the change record of the reading it updates.
+            self.assertEqual(self.later(row, "set-aside", until=owner_asks.iso(self.now + 3600))["kind"], "accepted")
+
+        # (step, what happens before the first page, collections after it)
+        steps = [
+            ("first-page", None, 1),
+            ("same-window", None, 1),
+            ("record-moved", publish, 2),
+            ("record-unchanged", None, 2),
+            ("action-after-move", page_and_act, 3),
+            ("record-unreadable", unreadable, 4),
+            ("still-unreadable", None, 5),
+            ("record-removed", main_watch.owner_asks_changed.rmdir, 5),
+        ]
+        with redirect_stderr(io.StringIO()):
+            for step, before, collections in steps:
+                with self.subTest(step=step):
+                    if before is not None:
+                        before()
+                    self.page(owner=self.new_owner())
+                    self.assertEqual(self.source.collections, collections)
 
     def test_partial_collection_warnings_survive_a_page_walk(self):
         self.source.data = projection(str(self.home), 40)
