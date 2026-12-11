@@ -15127,8 +15127,9 @@ fn refused_field(answer: &Value, field: &str) -> String {
 /// header and, in its State section, every open ask a running lane's own
 /// mailbox holds, read through the shipped reader: a parked lane's mailbox
 /// is not read, and a body's own spelling of the line is replaced. The
-/// takeover's read of the same asks answers them. Every body the writer
-/// refuses leaves the installed snapshot as it stood.
+/// takeover reads an own-regression blocker ask until the overseer's
+/// matching Pause answer. Every body the writer refuses leaves the
+/// installed snapshot as it stood.
 #[test]
 fn the_handoff_snapshot_carries_the_generation_and_every_open_lane_ask_from_the_mailboxes() {
     let world = MarksWorld::new();
@@ -15147,7 +15148,8 @@ fn the_handoff_snapshot_carries_the_generation_and_every_open_lane_ask_from_the_
         serde_json::to_string(&fleet).unwrap(),
     )
     .unwrap();
-    for (item, text) in [("KEN-6", "Which schema?"), ("KEN-8", "Parked question")] {
+    let blocker = "Own regression at HEAD 0123456. Retry drops state. Send the Pause directive.";
+    let [id, _] = [("KEN-6", blocker), ("KEN-8", "Parked question")].map(|(item, text)| {
         let file = world.path().join(format!("{item}.txt"));
         std::fs::write(&file, text).unwrap();
         let asked = program(&mail)
@@ -15157,19 +15159,23 @@ fn the_handoff_snapshot_carries_the_generation_and_every_open_lane_ask_from_the_
             .output()
             .unwrap();
         assert!(asked.status.success(), "{}", stderr(&asked));
-    }
+        String::from_utf8(asked.stdout)
+            .unwrap()
+            .trim_end()
+            .strip_prefix("id=")
+            .unwrap()
+            .to_owned()
+    });
     let lane_mail = mail.display().to_string();
     let extra = [("LANE_MAIL_CLI", lane_mail.as_str())];
-    let listed = world.run(&["handoff", "--fleet", "--asks"], &extra);
-    let listed = reply(&listed)["result"]["asks"].clone();
-    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
-    assert_eq!(listed[0]["lane"], json!("KEN-6"), "{listed}");
+    let open_lane_asks = || {
+        let out = world.run(&["handoff", "--fleet", "--asks"], &extra);
+        reply(&out)["result"]["asks"].clone()
+    };
     assert_eq!(
-        listed[0]["asks"][0]["text"],
-        json!("Which schema?"),
-        "{listed}"
+        open_lane_asks(),
+        json!([{"read": "read", "lane": "KEN-6", "asks": [{"id": id, "text": blocker}]}])
     );
-    let id = listed[0]["asks"][0]["id"].as_str().unwrap().to_owned();
     let body = world.path().join("body.md");
     std::fs::write(
         &body,
@@ -15286,6 +15292,23 @@ fn the_handoff_snapshot_carries_the_generation_and_every_open_lane_ask_from_the_
     assert!(
         after.contains("Session: live") && after.ends_with("The predecessor changed models.\n"),
         "{after}"
+    );
+    let pause = world.path().join("pause.md");
+    std::fs::write(
+        &pause,
+        "Pause. Hold further fixes and review the retry design.\n",
+    )
+    .unwrap();
+    let answered = program(&mail)
+        .current_dir(world.path())
+        .args(["send", "--item", "KEN-6", "--re", &id, "--file"])
+        .arg(&pause)
+        .output()
+        .unwrap();
+    assert!(answered.status.success(), "{}", stderr(&answered));
+    assert_eq!(
+        open_lane_asks(),
+        json!([{"read": "read", "lane": "KEN-6", "asks": []}])
     );
     let mut stale = fleet.clone();
     stale["controller"]
