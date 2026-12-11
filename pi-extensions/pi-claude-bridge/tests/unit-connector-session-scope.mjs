@@ -836,6 +836,44 @@ test("a required Calendar request owns its credential renewal", { timeout: 5000 
 	}
 });
 
+test("a renewed Calendar request reads with its replacement token while another session's expired-token read is in flight", { timeout: 5000 }, async (t) => {
+	const secondEntered = Promise.withResolvers();
+	const secondResponse = Promise.withResolvers();
+	let expiredReads = 0;
+	const { root, start } = fixture(t, undefined, (_url, { headers }) => {
+		if (headers.Authorization === "Bearer renewed-fixture") return Response.json({ results: [calendar] });
+		if (++expiredReads === 1) return rejectedInventory(false);
+		secondEntered.resolve();
+		return secondResponse.promise;
+	});
+	t.after(() => secondResponse.resolve(rejectedInventory(false)));
+	const renewal = heldSdkQuery();
+	t.after(() => renewal.release());
+	const children = [];
+	__testSetSdkQueryFactory(({ prompt, options }) => {
+		children.push(prompt === "/usage");
+		if (prompt === "/usage") return renewal.query;
+		assert.ok(options.mcpServers[calendarServer]);
+		return answerWithConnectorStatus("fixture calendar read", options.resume ?? randomUUID(), "connected");
+	});
+	setSessionConnectorScope("first", "required-google-calendar");
+	const first = terminal(start("first"));
+	await renewal.record.entered;
+	setSessionConnectorScope("second", "required-google-calendar");
+	const second = terminal(start("second"));
+	await secondEntered.promise;
+	writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+	renewal.release();
+	assert.equal(await waitFor(() => renewal.record.closed), true);
+	// Let the first request issue its retry before the expired read answers.
+	await new Promise(setImmediate);
+	secondResponse.resolve(rejectedInventory(false));
+	const outcome = await first;
+	assert.equal(outcome?.type, "done", outcome?.error?.errorMessage);
+	assert.equal((await second)?.type, "done");
+	assert.deepEqual(children.filter(Boolean), [true], "the replacement token needs no second renewal");
+});
+
 test("required Calendar refuses a disabled connector route before fetching or spawning", async (t) => {
 	for (const setting of ["CLAUDE_BRIDGE_ENABLE_CONNECTORS", "CLAUDE_BRIDGE_CONNECTOR_DECLARE"]) {
 		await t.test(setting, async (t) => {

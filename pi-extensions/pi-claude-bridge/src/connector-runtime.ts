@@ -183,9 +183,11 @@ type PreparedConnectorInventory = {
 	result: Promise<ConnectorInventoryRead>;
 	release(): void;
 };
+type CredentialSnapshot = NonNullable<ReturnType<typeof resolveClaudeOAuthSource>>;
 type PendingConnectorInventory = {
 	result: Promise<SharedInventoryRead>;
 	piDirs: Set<string>;
+	credentials: CredentialSnapshot;
 };
 const connectorServerCache = new Map<string, CompleteInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
@@ -244,7 +246,8 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
 	const key = connectorMemoryKey(source.env);
-	if (joinPendingConnectorRead(key, source.piDir) || connectorServerCache.has(key)) return;
+	const credentials = resolveClaudeOAuthSource(readCredentialFile, source.env);
+	if (joinPendingConnectorRead(key, source.piDir, credentials) || connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -252,18 +255,33 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
-	void loadConnectorServers(source, overrides);
+	void loadConnectorServers(source, overrides, credentials);
 }
 
-function joinPendingConnectorRead(key: string, piDir: string): PendingConnectorInventory | undefined {
+// A read's outcome answers only for the token it sent: a request that renewed
+// while another session's expired-token read was in flight would otherwise take
+// that read's HTTP 401 as rejection of the replacement token.
+function joinPendingConnectorRead(key: string, piDir: string, credentials: CredentialSnapshot | undefined): PendingConnectorInventory | undefined {
 	const pending = connectorServerPending.get(key);
-	pending?.piDirs.add(piDir);
+	if (!pending || !credentials) return undefined;
+	const sent = pending.credentials;
+	if (sent.credentialPath !== credentials.credentialPath || sent.accessToken !== credentials.accessToken
+		|| sent.organizationUuid !== credentials.organizationUuid) return undefined;
+	pending.piDirs.add(piDir);
 	return pending;
 }
 
-function loadConnectorServers({ env, piDir }: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): Promise<SharedInventoryRead> {
+function loadConnectorServers(
+	{ env, piDir }: ConnectorInventorySource,
+	overrides: PrimeConnectorOverrides = {},
+	credentials = resolveClaudeOAuthSource(readCredentialFile, env),
+): Promise<SharedInventoryRead> {
+	if (!credentials) {
+		debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+		return Promise.resolve({ ok: false, cause: "credentials" });
+	}
 	const key = connectorMemoryKey(env);
-	const pending = joinPendingConnectorRead(key, piDir);
+	const pending = joinPendingConnectorRead(key, piDir, credentials);
 	if (pending) return pending.result;
 	const cacheKey = connectorCacheScopeKey(env);
 	const piDirs = new Set([piDir]);
@@ -274,11 +292,6 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 			return failure;
 		};
 		try {
-			const credentials = resolveClaudeOAuthSource(readCredentialFile, env);
-			if (!credentials) {
-				debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
-				return { ok: false, cause: "credentials" };
-			}
 			const { credentialPath, accessToken } = credentials;
 			const inventory = await listAccountConnectors({
 				credentials,
@@ -302,10 +315,11 @@ function loadConnectorServers({ env, piDir }: ConnectorInventorySource, override
 		} catch {
 			return fail("declaration lookup threw");
 		} finally {
-			connectorServerPending.delete(key);
+			// A read under other credentials may have replaced this entry.
+			if (connectorServerPending.get(key)?.result === result) connectorServerPending.delete(key);
 		}
 	});
-	connectorServerPending.set(key, { result, piDirs });
+	connectorServerPending.set(key, { result, piDirs, credentials });
 	return result;
 }
 
