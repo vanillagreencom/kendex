@@ -48,7 +48,7 @@ An agent writes a notice only when its workflow or the user directs it. With no 
    - A retry of the same reply uses that reply's key, the name of its record. A new reply gets a new key, even when its words repeat an earlier reply.
 4. Run `[LANE_MAIL] resolve --item overseer --id [ASK_ID] --text [PATH] --sender owner --delivery-id [KEY]`. If it refuses `option-unknown=--sender`, follow orch's [communication-modes.md § Answers](../../orch/references/communication-modes.md#answers) with the same `--delivery-id`.
 
-The watch reads the delivery id of each answer in a local repository's mailbox. When a step 3 record names that id, the watch passes the answer with no wake and then removes the record. An answer with no record arrives as mail.
+The watch reads the delivery id of each answer in the mailboxes it reads, locally and on declared SSH hosts. When a step 3 record names that id, the watch passes the answer with no wake and then removes the record. An answer with no record arrives as mail.
 
 Answering needs no registered session.
 

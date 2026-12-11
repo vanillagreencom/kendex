@@ -340,6 +340,38 @@ class Producer(unittest.TestCase):
         self.assertEqual(list(records.iterdir()), [])
         self.assertTrue(escape.exists())
 
+    def test_ssh_destination_passes_answers_the_main_home_recorded(self):
+        # The SSH pass reads the mailbox on its host; the records stay in the
+        # main home, which judges the candidates the host returns.
+        remote = self.project("remote")
+        self.settings["JARVIS_REMOTE_HOSTS"] = "fixture"
+        self.executable("ssh", '#!/bin/sh\ncd '+shlex.quote(str(remote))+' || exit\nexec '+shlex.quote(BASH)+' -s\n')
+        records = self.home / "tmp/jarvis-own-sends"
+        records.mkdir(parents=True)
+        asks = []
+        for text in ("question Jarvis answers", "question another overseer settles"):
+            result = self.mail(self.peer, "ask", text, "--to", "owner", "--recommend", "yes",
+                               "--effect", "none", "--options", "yes,no")
+            asks.append(result.stdout.split("id=", 1)[1].split()[0])
+        key = "jarvis-answer-%s-%s" % (asks[0], secrets.token_hex(6))
+        records.joinpath(key).write_text("")
+        for ask_id, delivery in ((asks[0], key), (asks[1], "C1:relay")):
+            self.mail(self.peer, "send", "yes", "--re", ask_id, "--sender", "owner", "--delivery-id", delivery)
+        with patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stdout(io.StringIO()):
+            watch = self.watch()
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            self.assertIsNone(error)
+            watch.append(output)
+            self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [asks[1]])
+            self.assertEqual(watch.cursors["ssh:fixture"][str(self.peer)]["own_sends"], [key])
+            self.assertTrue(records.joinpath(key).exists())
+            [(_, output, error, _)] = watch.acquire(0, "ssh:fixture")
+            self.assertIsNone(error)
+            watch.append(output)
+            self.assertEqual(re.findall(r"^\S+ answer re (\S+)$", output, re.M), [])
+            self.assertNotIn("own_sends", watch.cursors["ssh:fixture"][str(self.peer)])
+            self.assertEqual(list(records.iterdir()), [])
+
     def test_initial_pass_boundary_uses_logical_positions(self):
         self.clock(-100 * 86400)
         self.mail(self.peer, "notice", "expired before adoption", "--to", "owner")
