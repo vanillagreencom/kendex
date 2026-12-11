@@ -1818,13 +1818,14 @@ fn linux_words_with_masks(
 /// the SSH agent's socket.
 const UNSET_VARS: [&str; 3] = ["TMUX", "TMUX_PANE", "SSH_AUTH_SOCK"];
 
-/// Each Linear credential the linear package reads (its `lib/common.sh`),
-/// and the workers' token Fleet publishes beside them. The wrapper unsets
-/// each, since one in the pane's environment outranks a checkout's private
-/// settings file or stands in for one that names none, so a lane signs in
-/// to Linear only with what the settings its launch grants hold; a launcher
-/// that projects a private file for a lane removes each one's lines. The
-/// static SSH provider keeps its own copy (lane-host-ssh
+/// Each Linear credential the linear package reads, and the workers' token
+/// Fleet publishes beside them: the package's `lib/common.sh`
+/// `linear_credential_names`, which a test holds this list to. The wrapper
+/// unsets each, since one in the pane's environment outranks a checkout's
+/// private settings file or stands in for one that names none, so a lane
+/// signs in to Linear only with what the settings its launch grants hold; a
+/// launcher that projects a private file for a lane removes each one's
+/// lines. The static SSH provider keeps its own copy (lane-host-ssh
 /// `LINEAR_CREDENTIALS`).
 pub const LINEAR_CREDENTIALS: [&str; 7] = [
     "LINEAR_API_KEY",
@@ -1878,19 +1879,28 @@ fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<Credential
 /// signs in with the controller's full grant until it expires, so no lane
 /// reads it. Only absolute folders: a relative one names no folder this
 /// process and the operator's shell agree on.
+fn linear_token_stores() -> Vec<PathBuf> {
+    linear_token_stores_in(|name| std::env::var_os(name), std::env::home_dir())
+}
+
+/// [`linear_token_stores`] under the environment `var` reads and the
+/// user's `home`.
 #[allow(
     unsafe_code,
     reason = "read the real user id the linear package names its temporary store by"
 )]
-fn linear_token_stores() -> Vec<PathBuf> {
+fn linear_token_stores_in(
+    var: impl Fn(&str) -> Option<OsString>,
+    home: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let set = |name: &str| {
-        std::env::var_os(name)
+        var(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
     let cache = match set("XDG_CACHE_HOME") {
         Some(cache) => Some(cache),
-        None => std::env::home_dir()
+        None => home
             .filter(|home| !home.as_os_str().is_empty())
             .map(|home| home.join(".cache")),
     };
@@ -2250,5 +2260,131 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    /// The linear package declares the Linear credentials it reads
+    /// (`linear_credential_names`, its `lib/common.sh`) and the folders it
+    /// keeps a minted sign-in in (`linear_private_paths`, its `lib/auth.sh`).
+    /// The wrapper unsets each name and masks each folder, under each
+    /// environment the package picks its folders by.
+    #[test]
+    #[cfg(unix)]
+    fn confinement_hides_each_credential_and_token_store_the_linear_package_declares() {
+        const DECLARED: &str = r#"source "$1/common.sh"
+printf 'name %s\n' "${linear_credential_names[@]}"
+linear_private_paths
+printf 'store %s\n' "${_LINEAR_PRIVATE_PATHS[@]}"
+"#;
+        let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linear/scripts/lib");
+        assert!(
+            lib.join("common.sh").is_file(),
+            "the linear package beside this one: {}",
+            lib.display()
+        );
+        let path = std::env::var_os("PATH").unwrap();
+        let bash = std::env::split_paths(&path)
+            .map(|dir| dir.join("bash"))
+            .find(|bash| bash.is_file())
+            .expect("bash on PATH");
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        // The package resolves its project from the git checkout it runs in.
+        for args in [
+            &["init", "-q"][..],
+            &["config", "gc.auto", "0"],
+            &["config", "maintenance.auto", "false"],
+        ] {
+            let git = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &path)
+                .env("HOME", &root)
+                .output()
+                .unwrap();
+            assert!(
+                git.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&git.stderr)
+            );
+        }
+        let words = linux_words_with_masks(&grants("/w/tree"), []);
+        // XDG_CACHE_HOME, HOME and TMPDIR as the package reads them.
+        let rows = [
+            (
+                "cache folder named",
+                Some("/fixture/cache"),
+                Some("/fixture/home"),
+                Some("/fixture/tmp"),
+            ),
+            (
+                "empty cache folder, home's",
+                Some(""),
+                Some("/fixture/home"),
+                None,
+            ),
+            ("no cache folder, no home", None, None, Some("/fixture/tmp")),
+        ];
+        for (name, cache, home, tmp) in rows {
+            let mut read = std::process::Command::new(&bash);
+            read.args(["-c", DECLARED, "linear-declaration"])
+                .arg(&lib)
+                .current_dir(&root)
+                .env_clear()
+                .env("PATH", &path)
+                .env("LINEAR_SKIP_API_KEY_RESOLUTION", "1");
+            let env = |key: &str| match key {
+                "XDG_CACHE_HOME" => cache,
+                "HOME" => home,
+                "TMPDIR" => tmp,
+                _ => None,
+            };
+            for key in ["XDG_CACHE_HOME", "HOME", "TMPDIR"] {
+                if let Some(value) = env(key) {
+                    read.env(key, value);
+                }
+            }
+            let out = read.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            let names: Vec<&str> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("name "))
+                .collect();
+            let stores: Vec<PathBuf> = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("store "))
+                .map(PathBuf::from)
+                .collect();
+            // A read that lost the lists: the personal key the package
+            // documents and its temporary store stand in every environment.
+            assert!(names.contains(&"LINEAR_API_KEY"), "{name}: {names:?}");
+            assert!(
+                stores
+                    .iter()
+                    .any(|store| store.starts_with(tmp.unwrap_or("/tmp"))),
+                "{name}: {stores:?}"
+            );
+            for credential in names {
+                let unset = [plain("--unsetenv"), plain(credential)];
+                assert!(
+                    words.windows(2).any(|pair| pair == unset),
+                    "{name}: {credential} reaches the lane"
+                );
+            }
+            let masked =
+                linear_token_stores_in(|key| env(key).map(OsString::from), home.map(PathBuf::from));
+            for store in stores {
+                assert!(
+                    masked.contains(&store),
+                    "{name}: {} unmasked in {masked:?}",
+                    store.display()
+                );
+            }
+        }
     }
 }

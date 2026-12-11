@@ -1328,6 +1328,21 @@ print(json.dumps(reply) + "___HTTP_CODE___" + str(status), end="")
                     self.assertEqual(created.returncode, 0, created.stderr)
                     self.controller_settings.write_text(selected)
 
+    def test_static_create_names_a_failed_worker_token_read_before_ssh(self):
+        """A failed `op read` of the published reference refuses with the
+        reader's own cause and exit status."""
+        self.publication.write_text("LINEAR_WORKER_APP_TOKEN=op://fixture/worker/token\n")
+        self.executable(self.bin / "op", "#!/bin/sh\nexit 3\n")
+        log = self.root / "calls"
+        offset = log.stat().st_size if log.exists() else 0
+        refused = self.create()
+        self.assertNotEqual(refused.returncode, 0)
+        fields = refusals(refused.stderr, "linear-worker-credential-unreadable")
+        self.assertTrue(fields, refused.stderr)
+        self.assertIn(b"cause=reader-exit", fields[-1])
+        self.assertIn(b"status=3", fields[-1])
+        self.assertEqual(log.stat().st_size if log.exists() else 0, offset)
+
     def test_static_github_create_needs_no_linear_publication(self):
         self.publication.unlink()
         (self.source / ".env.local").write_text("SECRET=private-fixture\nLINEAR_APP_TOKEN=controller-only-fixture\n")

@@ -772,6 +772,19 @@ enum LaneOp {
     /// provider's rows beside this machine's, each row with its status
     /// word, and the roster lines the heartbeat prints.
     Roster,
+    /// The workers' Linear token a static SSH lane's clone takes, read from
+    /// a controller checkout as a confined local launch reads it: the
+    /// private file its settings select, the caller's `KENDEX_ENV_FILE`
+    /// first, an `op://` reference read through the `op` on the caller's
+    /// `PATH`. The reply is `{"token": ...}`; a refusal is
+    /// `linear-worker-credential-missing`, `-unreadable` or `-invalid`, or
+    /// the settings refusal that kept the file unread. lane-host-ssh
+    /// `create` is its caller.
+    WorkerToken {
+        /// The controller checkout.
+        #[arg(long)]
+        project: PathBuf,
+    },
     /// Which account a lane of this fleet launches on: the listing under
     /// the fleet's provider judged with the fleet's seats, its live charges
     /// and the host's repository rule.
@@ -3235,6 +3248,10 @@ fn pr_verb(op: PrOp, flags: &Flags) -> Result<serde_json::Value> {
     reason = "the command's one construction of the kernel host for the occupancy read; the judge acts on nothing"
 )]
 fn lane_verb(op: LaneOp, flags: &Flags, locking: Locking) -> Result<serde_json::Value> {
+    // The worker-token read runs in a controller checkout outside any fleet.
+    if let LaneOp::WorkerToken { project } = &op {
+        return lane_worker_token(project);
+    }
     let settings = resolve_settings(flags)?;
     let now = Env::system()?.now_secs;
     let host = ops::Host::kernel();
@@ -3393,7 +3410,28 @@ fn lane_verb(op: LaneOp, flags: &Flags, locking: Locking) -> Result<serde_json::
             )?
             .reply())
         }
+        LaneOp::WorkerToken { .. } => unreachable!("lane reads the worker token before settings"),
     }
+}
+
+/// `lane worker-token`: the token for the checkout `project`, with the
+/// caller's private-file selection and home.
+fn lane_worker_token(project: &Path) -> Result<serde_json::Value> {
+    let named = std::env::var_os(agent_runtime::settings::ENV_FILE_KEY);
+    let named = named
+        .as_deref()
+        .map(|named| {
+            named.to_str().ok_or_else(|| {
+                agent_runtime::Error::refused(
+                    "private-env-path",
+                    &[("path", &named.to_string_lossy())],
+                )
+            })
+        })
+        .transpose()?;
+    let home = std::env::var(agent_runtime::settings::HOME_KEY).ok();
+    let token = effects::hosted_worker_token(project, named, home.as_deref())?;
+    Ok(serde_json::json!({ "token": token }))
 }
 
 /// The baseline row kind holding each intent the reconcile last refused,
