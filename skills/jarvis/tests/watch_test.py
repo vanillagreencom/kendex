@@ -288,6 +288,17 @@ class Producer(unittest.TestCase):
             result = self.command([lane_mail, "resolve", "--item", "overseer", "--id", asked[0]], self.peer)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+        def reserve():
+            # A reservation is a private record: the ask's row changes with no public envelope.
+            public = self.native_events(self.peer, "to-overseer")[1]
+            result = self.command([lane_mail, "reserve", "--item", "overseer", "--id", asked[0]], self.peer)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(self.native_events(self.peer, "to-overseer")[1]), len(public))
+
+        def jarvis_ask():
+            self.mail(self.home, "ask", "Question from Jarvis for the owner", "--to", "owner",
+                      "--recommend", "yes", "--effect", "none", "--options", "yes,no")
+
         def unwritable(record):
             record.unlink()
             record.parent.rmdir()
@@ -300,9 +311,12 @@ class Producer(unittest.TestCase):
             ("unrelated-mail", unrelated, ("local", "ssh:fixture"), False),
             ("owner-ask", ask, ("local",), True),
             ("no-mail", None, ("local",), False),
+            ("reservation", reserve, ("local",), True),
             ("owner-answer", lambda: self.mail(self.peer, "send", "Yes", "--re", asked[0]), ("local",), True),
             ("close", close, ("local",), True),
             ("ssh-destination", None, ("ssh:fixture",), True),
+            ("home-unlisted", lambda: self.registry.write_text(listing(self.peer)), ("local",), False),
+            ("unlisted-home-ask", jarvis_ask, ("local",), True),
             ("failed-write", ask, ("local",), False),
             ("owed-write", None, ("local",), True),
         ]

@@ -45,8 +45,8 @@ BATCH_KEY = "jarvis-"
 OWN_SENDS = "tmp/jarvis-own-sends"
 OWN_SEND_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # The main's watch rewrites this record, beside the home's owner-asks.json,
-# after a pass reads an owner ask, answer or close; owner_asks.py reads it
-# back. ../../references/owner-asks.md § Change record states its contract.
+# after a pass reads an owner ask's change (owner_ask_read); owner_asks.py
+# reads it back. ../../references/owner-asks.md § Change record states its contract.
 OWNER_ASKS_CHANGED = "owner-asks.changed"
 # The owner's note fixes both numbers; no consumer has asked to tune them.
 OWNER_WAIT_SECS = 600
@@ -454,15 +454,22 @@ def owner_row(envelope):
             and isinstance(key, str) and bool(key) and not key.startswith(BATCH_KEY))
 
 
-def owner_ask_change(box, envelope):
-    """Whether envelope, new in box of an overseer mailbox, adds, answers or closes an owner ask.
+def owner_ask_read(box, count, saved, envelopes):
+    """Whether a read of box in an overseer mailbox, count lines against the saved count, changed an owner ask.
 
-    A close names no audience, so a peer ask's close counts too: a console
-    then reads its list once more and finds no change.
+    A new public envelope counts when it adds, answers or closes one. A close
+    names no audience, so a peer ask's close counts too: a console then reads
+    its list once more and finds no change. In to-overseer, lane-mail folds
+    its private records, such as a reservation, a presentation or an issue
+    projection, into their ask with no public envelope, yet each counts
+    toward the header: lines past the saved count beyond the new public
+    envelopes are those records.
     """
+    fresh = [envelope for envelope in envelopes if envelope["line"] > saved]
     if box == "to-overseer":
-        return envelope.get("kind") == "ask" and envelope.get("to") == "owner"
-    return envelope.get("mail_class") in ("resolution", "stray", "close")
+        return count - saved > len(fresh) or any(
+            envelope.get("kind") == "ask" and envelope.get("to") == "owner" for envelope in fresh)
+    return any(envelope.get("mail_class") in ("resolution", "stray", "close") for envelope in fresh)
 
 
 def voice_request(row):
@@ -1142,8 +1149,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     envelopes = [row for row in envelopes if row["line"] > after]
                 elif boundary:
                     envelopes = envelopes[1:]
+                root_owner_asks = root_owner_asks or owner_ask_read(box, count, before.get("count", 0), envelopes)
                 for envelope in envelopes:
-                    root_owner_asks = root_owner_asks or owner_ask_change(box, envelope)
                     peer_ref = None
                     if box == "to-lane":
                         if home_read:
@@ -1168,6 +1175,14 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     text = line_value(envelope.get("text", ""), limit=4000)
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block, peer_ref, envelope.get("delivery_id") if box == "to-lane" else None))
+            if len(boxes) == 1:
+                # An unlisted home's to-overseer holds Jarvis's own asks. It is
+                # read for the change record alone: no event, and a position
+                # apart from the cursor a listed read of that box takes.
+                seen = prior.get("owner_asks_count", 0)
+                (count, _), envelopes = mailbox_events(bash, root, "to-overseer", seen)
+                root_owner_asks = root_owner_asks or owner_ask_read("to-overseer", count, seen, envelopes)
+                next_root["owner_asks_count"] = count
             if len(boxes) > 1 or home_read:
                 after = (next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1
                          else prior.get("receipts_after", 0))

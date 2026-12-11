@@ -54,12 +54,13 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Change record
 
-The main's watch loop rewrites `owner-asks.changed` beside `owner-asks.json` ([home layout](home-layout.md)) after a pass reads a new owner ask, an owner answer or a close in a mailbox it reads, on any destination.
+The main's watch loop rewrites `owner-asks.changed` beside `owner-asks.json` ([home layout](home-layout.md)) after a pass reads an owner ask's change in a mailbox it reads, on any destination. A change is a new owner ask, an owner answer, a close, or a record lane-mail folds into an ask without a public envelope, such as a reservation, a presentation or an issue projection.
 
 - The record holds one line, `at=EPOCH revision=TOKEN`: the write time in seconds and an opaque token that is new on each write. It holds no ask content.
 - The watch replaces the file by rename. Follow it with a watch on its directory, or rearm a file watch after each replacement.
 - On a change, run the first-page `list`.
 - A close names no audience, so a peer ask's close also moves the record.
+- The home's own mailbox counts when the project registry omits the home.
 - A satellite's watch writes no record.
 - Until the first change the record is absent.
 - A failed write stays owed to the next pass that reads its sources, and the watch loop names the cause once on stderr.
