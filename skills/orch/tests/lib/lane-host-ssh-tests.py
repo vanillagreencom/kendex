@@ -3536,7 +3536,7 @@ cp package-lock.json node_modules/installed-lockfile
 
     def test_control_relaunch_without_the_keep_fails_the_create(self):
         original = self.script.read_text()
-        rule = 'REUSE_KEEPING = ["--reuse", "--keep-on-conflict"]'
+        rule = 'REUSE_KEEPING = ["--reuse", "--keep-on-conflict", "--keep-published"]'
         self.assertEqual(original.count(rule), 1)
         with tempfile.TemporaryDirectory() as control:
             self.script = Path(control) / "orch/scripts/lane-host-ssh"
@@ -3545,6 +3545,37 @@ cp package-lock.json node_modules/installed-lockfile
                 self.test_relaunch_over_a_conflicting_base_keeps_the_items_work()
             failed = self.create("--relaunch")
             self.assertEqual((failed.returncode, failed.stdout), (1, b""), failed.stderr)
+
+    def test_relaunch_at_a_clean_published_head_keeps_it_and_close_removes_the_tree(self):
+        """A relaunch over a clean tree at the head the lane pushed, after
+        the base moved another file, keeps that head with no rebase, so it
+        leaves no rebase map, answers no tree=unrebased, and once that head
+        lands the close removes the tree. A map there would hold the tree
+        past its close."""
+        self.real_worktree_source(".env.local")
+        first = self.create()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        path = Path(self.fields(first.stdout)["path"])
+        head = self.commit_in_tree(path, "item.txt", "item\n")
+        # An identity in the clone, so a rebase there could run to its end
+        # and leave its map, rather than stop on a missing committer.
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.org")):
+            self.git(path, "config", key, value)
+        branch = self.git(path, "branch", "--show-current").decode().strip()
+        self.git(path, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+        self.seed_source("base.txt", "moved base\n")
+        result = self.create("--relaunch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = self.fields(result.stdout)
+        self.assertEqual((fields["path"], fields.get("tree")), (str(path), None), result.stderr)
+        self.assertEqual(self.git(path, "rev-parse", "HEAD").decode().strip(), head)
+        rebase_map = path / self.git(path, "rev-parse", "--git-path", "kendex-rebase-map").decode().strip()
+        self.assertFalse(rebase_map.exists())
+        # The pushed head lands on the base, as its pull request's merge does.
+        self.git(self.source, "merge", "-q", "--no-edit", branch)
+        close = self.call("close", "--item", "TEST-1")
+        self.assertEqual(close.returncode, 0, close.stderr)
+        self.assertFalse(path.exists())
 
     def relaunch_over_staged_work(self, worktree_script=None):
         """A first launch, the item's commit, a change staged and left

@@ -483,11 +483,9 @@ fn route_of(
 /// marks the claim `checkoutMode checkout`, and every later launch in it
 /// asks the package again: the tree rebases onto the base where it can,
 /// and one still kept refuses again rather than start a session on it.
-/// Only a cloud lane's launch makes a claim, so a launch here is that
-/// item's landing lane, which merges the head the cloud session pushed:
-/// `--keep-published` keeps a clean tree at that head, since a rebase there
-/// leaves a map the merge never consumes and `remove` refuses on it. A
-/// directory the package never marked, a directory
+/// `--keep-published` keeps a clean tree at its published head, as every
+/// reuse does, since a rebase there leaves a map no merge of that head
+/// consumes and `remove` refuses on it. A directory the package never marked, a directory
 /// outside git included, stands as it is, `Ok(false)`.
 /// `Err` is the cause the launch fails with before any window: the mark
 /// unread, the item another session's, the package's refusal or no

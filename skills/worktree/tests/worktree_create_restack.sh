@@ -1063,9 +1063,9 @@ echo "=== a landing reuse over a cloud-pushed head leaves nothing that blocks it
 
 # A claude-cloud item's landing lane reuses the tree the cloud session pushed
 # to, merges that remote head and removes the tree; a relaunch before the
-# merge reuses it again, at that head. Each reuse is the one the launch asks
-# in the cloud claim. No reuse may leave a rebase map, which remove refuses
-# on, and the tree's tip must be the merged head, so the branch goes with it.
+# merge reuses it again, at that head. Each reuse is the one every launch and
+# relaunch asks. No reuse may leave a rebase map, which remove refuses on, and
+# the tree's tip must be the merged head, so the branch goes with it.
 build handoff cloud move-remote advance-main
 for handoff_reuse in first relaunch; do
   handoff_got="$(run "create topic --reuse --keep-on-conflict --keep-published")"

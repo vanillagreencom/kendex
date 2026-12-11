@@ -4707,7 +4707,8 @@ case "${1:-}" in
           # `remove` refuses on it. The next push rebases it; --restack and
           # --replay ask for the rebase now, and so does --keep-on-conflict,
           # whose caller starts a session in the tree that needs the base,
-          # unless --keep-published says that session merges this head.
+          # unless --keep-published keeps the published head as plain --reuse
+          # does.
           REUSE_KEPT_PUBLISHED=true
         else
           if [[ "$REPLAY" == true ]]; then
