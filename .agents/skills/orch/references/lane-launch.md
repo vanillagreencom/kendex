@@ -120,7 +120,11 @@ A local tmux launch or a provider-hosted launch takes these steps in order. A ho
    .agents/skills/orch/scripts/orch-runtime lane roster
    ```
 
-2. **Model.** Read the item's body once.
+2. **Model.** On a first launch, carry the item's scope comments into what the lane reads, then read the item's body once.
+   - Read the item's comments: `linear.sh comments list [ID]` for a Linear item, `gh issue view [N] --repo [OWNER/REPO] --json comments` for a GitHub item.
+   - Carry each scope change a comment made since filing into the item's description, and name the comment it came from.
+     - A GitHub-synced Linear item keeps its synced description. Carry the change into the brief instead, and have the brief tell the lane to state it in its pull request body.
+   - A comment the fleet wrote, such as a summary or a verification, carries nothing. § Item Tier reads a `Triage contract:` comment.
    - Judge the approach under the project-management skill's `references/filing.md` § Judge the approach.
      - Record go, change or drop, with the short cause-and-effect answer, in the launch `ruling` ([oversee-events.md § Judgement rules](oversee-events.md#judgement-rules)).
    - Judge whether the design choice is consequential or the approach uncertain, and record it in the same ruling.
