@@ -3760,31 +3760,88 @@ fn two_refreshers_under_the_lock_fetch_once() {
         &claude_body(json!(10), json!(20), &[]),
         None,
     );
+    world.plant_answer("token-aclaude", "usage-grants", &fable_grant_body(), None);
+    let curl = world.path().join("bin/curl");
+    std::fs::rename(&curl, curl.with_file_name("usage-curl")).unwrap();
+    write_executable(
+        &curl,
+        r#"#!/bin/sh
+case " $* " in
+  *' cedar_ember=1 '*) endpoint=usage-grants ;;
+  *) endpoint=usage ;;
+esac
+printf '%s %s %s\n' "$(date +%s)" "$REFRESH_READER" "$endpoint" >> "$USAGE_FIXTURE_DIR/request-times"
+exec "${0%/*}/usage-curl" "$@"
+"#,
+    );
     std::fs::write(world.path().join("fixtures/delay"), "1\n").unwrap();
     let mut first = world.command();
-    first.args(["accounts", "roster"]);
+    first
+        .args(["accounts", "roster"])
+        .env("REFRESH_READER", "1");
     let mut second = world.command();
-    second.args(["accounts", "roster"]);
+    second
+        .args(["accounts", "roster"])
+        .env("REFRESH_READER", "2");
     let first = first.stdout(std::process::Stdio::piped()).spawn().unwrap();
     let second = second.stdout(std::process::Stdio::piped()).spawn().unwrap();
     let outputs = [
         first.wait_with_output().unwrap(),
         second.wait_with_output().unwrap(),
     ];
-    for out in &outputs {
+    let rosters = outputs.each_ref().map(|out| {
         assert!(out.status.success(), "{}", stderr(out));
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(reply["result"]["rows"][0]["status"], json!("ok"), "{reply}");
-        assert_eq!(
-            reply["result"]["rows"][0]["record"]["headroom_pct"],
-            json!(80),
-            "{reply}"
-        );
-    }
+        reply["result"].clone()
+    });
+    let timed_requests = std::fs::read_to_string(world.path().join("fixtures/request-times"))
+        .unwrap_or_else(|cause| format!("unavailable: {cause}\n"));
+    let [first_lines, second_lines] = rosters.each_ref().map(|roster| &roster["lines"]);
+    let diagnostics = format!(
+        "request times (Unix seconds, reader, endpoint):\n{timed_requests}reader 1 roster lines: {first_lines}\nreader 2 roster lines: {second_lines}"
+    );
     assert_eq!(
         world.curl_log(),
         vec!["usage token-aclaude", "usage-grants token-aclaude"],
-        "the second reader took the first's figure inside the lock"
+        "the second reader took the first's figure inside the lock\n{diagnostics}"
+    );
+
+    let cache: Value =
+        serde_json::from_slice(&std::fs::read(world.record_path("claude", "aclaude")).unwrap())
+            .unwrap();
+    // The reader can start before the writer even when it reaches the cache second.
+    let earlier = cache["fetched_at"].as_u64().unwrap() - 1;
+    let mut settings = world.settings.accounts.get().unwrap();
+    // A cache miss must fail before starting curl with the test process's environment.
+    settings.claude_usage_url = "invalid\0fixture".to_owned();
+    let env = accounts::Env {
+        accounts: &Judged::of("accounts", Ok(settings)),
+        account_state: &world.settings.account_state,
+        home: None,
+        copilot_home: None,
+        controller_preference: "",
+        account_tokens: &Judged::of("tokens", Ok(Vec::new())),
+    };
+    let earlier_roster = accounts::roster(&env, None, earlier).unwrap();
+    let rows = rosters
+        .iter()
+        .map(|roster| &roster["rows"][0]["record"])
+        .chain([&earlier_roster.rows[0].raw]);
+    for row in rows {
+        assert_eq!(
+            (&row["status"], &row["headroom_pct"], &row["limit_resets"]),
+            (
+                &json!("ok"),
+                &json!(80),
+                &json!([{"kind":"fable","left":1}])
+            ),
+            "{row}\n{diagnostics}"
+        );
+    }
+    assert_eq!(
+        earlier_roster.rows[0].raw["usage_age_s"],
+        json!(0),
+        "a cached figure from after the roster snapshot has age zero\n{diagnostics}"
     );
 }
 
