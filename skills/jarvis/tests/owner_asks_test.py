@@ -99,15 +99,22 @@ class CanonicalFixture:
         self.collections = self.rereads = 0
         self.deliveries, self.outcomes = [], []
 
-    def collect(self, requests=(), *, partial=False):
+    def collect(self, requests=(), *, partial=False, answers=False):
         self.collections += 1
-        return copy.deepcopy(self.data)
+        data = copy.deepcopy(self.data)
+        if not answers:
+            for mailbox in data["mailboxes"]:
+                mailbox.pop("answered", None)
+        return data
 
     def reread(self, mailbox):
         self.rereads += 1
         place = mailbox["destination"], mailbox["root"]
-        return copy.deepcopy(next((entry for entry in self.data["mailboxes"]
-                                   if (entry["destination"], entry["root"]) == place), None))
+        found = copy.deepcopy(next((entry for entry in self.data["mailboxes"]
+                                    if (entry["destination"], entry["root"]) == place), None))
+        if found is not None:
+            found.pop("answered", None)
+        return found
 
     def deliver(self, route, body, key, retry):
         self.deliveries.append({"route": route, "body": body, "key": key, "retry": retry})
@@ -598,6 +605,72 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual(self.page()["rows"], [])
                 self.assertEqual(self.owner.read()["deltas"], {})
 
+    def test_answered_view_keeps_one_answer_per_ask_newest_first_within_its_bound(self):
+        self.source.data = data = mailbox_projection(str(self.home))
+        mailbox, = data["mailboxes"]
+        open_ask, = mailbox["asks"]
+
+        def asked(key):
+            return {"id": key, "kind": "ask", "to": "owner", "from": "overseer", "at": "2026-11-01T01:00:00Z",
+                    "text": "Question " + key}
+
+        def answered(ask, text, ago, delivery):
+            return {"ask": ask, "answer": {"text": text, "at": owner_asks.iso(self.now - ago), "delivery_id": delivery}}
+
+        def view():
+            self.now += owner_asks.COLLECTION_SECONDS
+            page = self.page("answered")
+            rows = page["rows"]
+            while not page["complete"]:
+                page = self.page("answered", page["nextCursor"])
+                rows += page["rows"]
+            return [(row["what"], row["answer"]["text"], row["answer"]["channel"]) for row in rows]
+
+        # Real delivery identities: the Slack relay's channel:ts, the
+        # console's, owner-answers' linear:<comment>, and an unnamed one.
+        # The ask still open and two the asker closed each keep one answer.
+        first = answered(open_ask, "Ship it", 30, "C0ABC123:1793494770.000100")
+        mailbox["answered"] = [first,
+                               answered(asked("closed-a"), "Use the second", 20, "linear:comment-1"),
+                               answered(asked("closed-b"), "Later", 10, None)]
+        expected = [("Question closed-b", "Later", "other"), ("Question closed-a", "Use the second", "linear"),
+                    ("Mailbox question", "Ship it", "slack")]
+        self.assertEqual(view(), expected)
+        # A second read of the same answers keeps each once.
+        self.assertEqual(view(), expected)
+        row, = self.page("answered", None)["rows"][-1:]
+        self.assertEqual((row["askedBy"]["name"], row["askedAt"], row["state"], row["answer"]["at"]),
+                         ("Jarvis", open_ask["at"], "answered", first["answer"]["at"]))
+
+        # A satellite's console Reply lands at once. The read that finds the
+        # same answer in the mailbox keeps the channel it was sent from.
+        active, = self.page()["rows"]
+        with patch.dict(os.environ, {"JARVIS_OWNER_ASK_MAIN": "1"}):
+            self.assertEqual(self.act("reply", active, "console-reply", text="Ship it today")["kind"], "accepted")
+        delivery = owner_asks.CONSOLE_DELIVERY + self.source.deliveries[-1]["key"]
+        console = ("Mailbox question", "Ship it today", "another-computer")
+        self.assertEqual(self.page("answered")["rows"][0]["answer"]["channel"], "another-computer")
+        mailbox["answered"][0] = answered(open_ask, "Ship it today", -1, delivery)
+        self.assertEqual(view(), [console, *expected[:2]])
+        # A later answer from another channel replaces it; the closed ask's
+        # answer stays once its mailbox no longer holds it.
+        mailbox["answered"][0] = answered(open_ask, "No, hold it", -2 * owner_asks.COLLECTION_SECONDS, "C0ABC123:1793494990.000100")
+        del mailbox["answered"][1:]
+        self.assertEqual(view(), [("Mailbox question", "No, hold it", "slack"), *expected[:2]])
+
+        # The bound: the newest ANSWERED_ROWS answers, none older than ANSWERED_SECONDS.
+        self.owner.session.path.unlink()
+        many = [answered(asked(f"bulk-{index:03d}"), f"Answer {index}", index, "C0ABC123:1.%06d" % index)
+                for index in range(owner_asks.ANSWERED_ROWS + 1)]
+        mailbox["answered"] = many
+        kept = view()
+        self.assertEqual(len(kept), owner_asks.ANSWERED_ROWS)
+        self.assertEqual((kept[0][1], kept[-1][1]), ("Answer 0", f"Answer {owner_asks.ANSWERED_ROWS - 1}"))
+        mailbox["answered"] = []
+        # The first answers were 60 seconds old; the next read is 60 later.
+        self.now += owner_asks.ANSWERED_SECONDS - 49 - 2 * owner_asks.COLLECTION_SECONDS
+        self.assertEqual([text for _, text, _ in view()], [f"Answer {index}" for index in range(50)])
+
     def test_snooze_restores_and_follows_complete_current_view_membership(self):
         row = self.page()["rows"][0]
         self.assertEqual(row["actions"], {name: {"allowed": True, "reason": ""} for name in ("reply", "done", "later")})
@@ -1031,6 +1104,31 @@ class PublicOwnerAsks(MailWorld):
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
                 finally:
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
+
+    def test_console_and_slack_answers_each_land_once_in_the_answered_view(self):
+        questions = {"console": "Ship the console build?", "slack": "Ship the Slack build?"}
+        asks = {channel: self.mail(self.home, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
+                for channel, question in questions.items()}
+        result, page = self.run_cli()
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        row, = [row for row in page["rows"] if row["what"] == questions["console"]]
+        result, receipt = self.act_cli("reply", row, "console-answer", text="yes")
+        self.assertEqual((result.returncode, receipt.get("kind")), (0, "accepted"), result.stderr + result.stdout)
+        # The Slack relay lands a thread reply as the ask's answer, as the
+        # owner's, under its channel:ts delivery identity.
+        self.mail(self.home, "send", "no", "--re", asks["slack"], "--sender", "owner",
+                  "--delivery-id", "C0ABC123:1793494770.000100")
+        for ask in asks.values():
+            self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
+        expected = sorted([(questions["console"], "Jarvis", "yes", "console"), (questions["slack"], "Jarvis", "no", "slack")])
+        for read in ("first", "again"):
+            with self.subTest(read=read):
+                result, page = self.run_cli(view="answered")
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(sorted((row["what"], row["askedBy"]["name"], row["answer"]["text"], row["answer"]["channel"])
+                                        for row in page["rows"]), expected)
+        result, page = self.run_cli()
+        self.assertEqual((result.returncode, page.get("rows")), (0, []), result.stderr + result.stdout)
 
     def test_older_page_actions_borrow_only_the_unread_root(self):
         for move, expected in ((True, "accepted"), (False, "refused")):
@@ -2240,9 +2338,20 @@ fi
         # adding a public event at the new line. Fresh pending sees the fold.
         self.command([LANE_MAIL, "present", "--item", "overseer", "--id", later, "--presenter", "slack:second"],
                      origin).check_returncode()
-        page = read("list", [f"to-overseer {counts['to-overseer']}"])
+        # The first answers read has no cursor of its own. The answer it finds
+        # names an ask that may have closed, so it reads the outward box whole.
+        page = read("list", ["to-lane whole", "to-overseer whole"])
         self.assertEqual(page.get("unread", []), [])
         self.assertCountEqual([row["what"] for row in page["rows"]], ["Which option?", "May the second change ship?"])
+        # The next list resumes both boxes. The Slack thread's answer, now
+        # behind the cursor, stays answered.
+        event_log.write_text("")
+        result, answered = self.run_cli(view="answered")
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assertEqual(sorted(line.split()[0] for line in event_log.read_text().splitlines()), ["to-lane", "to-overseer"])
+        self.assertNotIn("whole", event_log.read_text())
+        self.assertEqual([(row["what"], row["answer"]["text"], row["answer"]["channel"]) for row in answered["rows"]],
+                         [("Which option?", "Choose a.", "slack")])
 
         self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", later], origin).check_returncode()
         reply = self.queue_notice_reply(notice, 3)
