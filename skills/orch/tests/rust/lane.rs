@@ -7162,6 +7162,57 @@ fn a_hosted_harness_is_read_exited_after_its_provider_stop_within_the_bound() {
     }
 }
 
+/// A direct terminal close of a finished provider-hosted lane whose window
+/// is a viewer's, with no stop held from an earlier close, stops the
+/// harness its provider still reads running before the provider closes the
+/// sandbox, and ends the lane done; a stop that does not answer holds the
+/// close before that teardown, the lane still running.
+#[test]
+fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown() {
+    let idle = "❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n";
+    for answered in [true, false] {
+        let mut fleet = Fleet::verb_pane(idle);
+        fleet.answer(if answered { "STOP_ENDS" } else { "STOP_STATUS" }, "1");
+        let mut lane = hosted_lane("KEN-1");
+        lane.as_object_mut().unwrap().remove("cycle");
+        lane["viewer"] = json!(true);
+        fleet.write_lanes(vec![lane]);
+        fleet.plant_tracker("KEN-1", "completed");
+        let answer = fleet.close(json!({
+            "op": "close-owned-resources",
+            "item": "KEN-1",
+            "terminal": {"verdict": "completed",
+                "source": "https://github.com/o/r/pull/7#issuecomment-1"},
+        }));
+        let calls = fleet.provider_calls();
+        let intent = &answer["result"]["effect"]["report"]["intent"];
+        let stop = calls
+            .iter()
+            .position(|c| c == "stop --item KEN-1 --harness claude");
+        let close = calls
+            .iter()
+            .position(|c| c.starts_with("close --item KEN-1"));
+        if answered {
+            assert_eq!(intent["outcome"], "confirmed", "{answer}");
+            let (stop, close) = (
+                stop.expect("the provider's stop"),
+                close.expect("its close"),
+            );
+            assert!(stop < close, "the stop precedes teardown: {calls:?}");
+            assert_eq!(fleet.lane("KEN-1")["status"], "done");
+        } else {
+            assert_eq!(intent["outcome"], "unconfirmed", "{answer}");
+            assert!(stop.is_some(), "{calls:?}");
+            assert_eq!(
+                intent["observation"]["close_failures"]["stop"]["host_stop"], "stop-failed",
+                "{answer}"
+            );
+            assert!(close.is_none(), "no teardown past a held stop: {calls:?}");
+            assert_eq!(fleet.lane("KEN-1")["status"], "running");
+        }
+    }
+}
+
 /// Copilot writes its session totals on `/exit`: a hosted Copilot lane on a
 /// provider that captures its pane gets `C-c`, then `/exit` as the input
 /// file's text, through the provider's own input, and needs no provider
@@ -10602,6 +10653,11 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             original: Option<(&'static str, u64)>,
             exited: bool,
         },
+        /// Relaunched after its own queue merge to finish close-out, its
+        /// saved wait naming `wait`, closed on the merged event's request.
+        Relaunched {
+            wait: (&'static str, u64),
+        },
     }
     use CloseOut::*;
     use Merge::*;
@@ -10805,6 +10861,34 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             false,
         ),
         (
+            "a relaunch's own merged wait with its exact close-out",
+            false,
+            Receipt,
+            Relaunched { wait: ("o/r", 7) },
+            true,
+        ),
+        (
+            "a relaunch's own merged wait with another pull request's receipt",
+            false,
+            WrongReceipt("o/r#8"),
+            Relaunched { wait: ("o/r", 7) },
+            false,
+        ),
+        (
+            "a relaunch whose saved wait names another pull request",
+            false,
+            Receipt,
+            Relaunched { wait: ("o/r", 8) },
+            false,
+        ),
+        (
+            "a relaunch's own merged wait with the outgoing attempt's receipt",
+            false,
+            OutgoingReceipt("2026-01-29T16:25:00Z"),
+            Relaunched { wait: ("o/r", 7) },
+            false,
+        ),
+        (
             "merge proof read before a replacement",
             false,
             Receipt,
@@ -10851,7 +10935,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             };
             let attempt = match (close_out, &merge) {
                 (OutgoingReceipt(_), _) => Some(OUTGOING_ATTEMPT),
-                (_, Recovery { .. }) => Some(REPLACEMENT_ATTEMPT),
+                (_, Recovery { .. } | Relaunched { .. }) => Some(REPLACEMENT_ATTEMPT),
                 (_, LegacyNamed { .. }) => None,
                 _ => Some(OUTGOING_ATTEMPT),
             };
@@ -10898,7 +10982,10 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             request["require_merge"] = json!(true);
             request["delivery"] = json!({"pr": {"pr": 7}});
         }
-        if matches!(merge, PriorCycle | PriorPr | OrdinaryExit | Recovery { .. }) {
+        if matches!(
+            merge,
+            PriorCycle | PriorPr | OrdinaryExit | Recovery { .. } | Relaunched { .. }
+        ) {
             lane["session_since"] = json!(replacement);
         }
         if matches!(
@@ -10909,6 +10996,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 | Recovery { .. }
                 | Moved { .. }
                 | LegacyNamed { .. }
+                | Relaunched { .. }
         ) {
             lane.as_object_mut().unwrap().remove("cycle");
             let mut replies = json!({"graphql number=7 cursor=": merged_timeline()});
@@ -10934,9 +11022,14 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 }
                 replies["sign-in"] = json!({});
             }
+            if let Relaunched { wait: (repo, pr) } = merge {
+                lane["phase_since"] = json!(phase);
+                lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
+                lane["pending_pr"] = json!({"repo": repo, "pr": pr});
+            }
             if matches!(
                 merge,
-                PriorPr | CurrentPr(_) | Moved { .. } | LegacyNamed { .. }
+                PriorPr | CurrentPr(_) | Moved { .. } | LegacyNamed { .. } | Relaunched { .. }
             ) {
                 request["require_merge"] = json!(true);
             }
@@ -11004,9 +11097,12 @@ exec '{fixture}' "$@"
         if !closes {
             let key = match merge {
                 Moved { .. } => "lane-moved",
-                PriorPr | CurrentPr(_) | MissingRepo | Recovery { .. } | LegacyNamed { .. } => {
-                    "merge-proof-missing"
-                }
+                PriorPr
+                | CurrentPr(_)
+                | MissingRepo
+                | Recovery { .. }
+                | LegacyNamed { .. }
+                | Relaunched { .. } => "merge-proof-missing",
                 _ => "lane-live",
             };
             assert_eq!(answer["refusal"]["key"], key, "{case}: {answer}");

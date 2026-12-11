@@ -2161,10 +2161,10 @@ impl Close<'_> {
             {
                 return Err(self.cycle_unrecorded(cause));
             }
-            super::stop::attempt_landed(self.lane, &row.cycle)
+            self.attempt_landed(&delivery, &row.cycle)
         } else {
             ops::cycle::current_cycle(self.lane, self.phase)
-                .is_some_and(|cycle| super::stop::attempt_landed(self.lane, cycle))
+                .is_some_and(|cycle| self.attempt_landed(&delivery, cycle))
         };
         if !landed {
             return Ok(false);
@@ -2183,6 +2183,31 @@ impl Close<'_> {
             self.r.delivery.is_none() && self.retry_close.is_none(),
         )));
         Ok(true)
+    }
+
+    /// Whether `cycle`, the merge of `delivery`, is the current attempt's:
+    /// merged at or after the attempt began, or merged inside the phase
+    /// for a relaunch whose saved wait names that same pull request. Such a
+    /// relaunch was brought back to finish close-out of its own merge, and
+    /// the caller has already required close-out proof bound to the
+    /// current attempt and this pull request.
+    fn attempt_landed(&self, delivery: &ops::Delivery, cycle: &Value) -> bool {
+        if super::stop::attempt_landed(self.lane, cycle) {
+            return true;
+        }
+        let ops::Delivery::Pr {
+            repo: Some(repo),
+            pr,
+        } = delivery
+        else {
+            return false;
+        };
+        own_wait(self.lane, self.who.repo.as_deref()) == Some(state::DeliveryKey::pull(repo, *pr))
+            && self
+                .phase
+                .filter(|phase| !phase.needs_attempt_proof())
+                .zip(super::stop::merge_epoch(cycle))
+                .is_some_and(|(phase, at)| phase.contains(at))
     }
 
     fn confirmed_close_out(&self, proof: CloseOutProof<'_>) -> Result<bool> {
