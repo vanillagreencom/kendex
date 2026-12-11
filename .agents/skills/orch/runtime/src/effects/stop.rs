@@ -36,7 +36,7 @@ use crate::error::Result;
 use crate::ops::{LaneObligation, LaneObligationRecord};
 use crate::settings::Settings;
 use crate::state::{
-    CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, TerminalVerdict,
+    CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, LaneStatus, TerminalVerdict,
 };
 use crate::watch::hosted::{self, Asked, HostClosed, HostOwnership};
 use crate::watch::lanes::{self, LaneState};
@@ -145,9 +145,9 @@ pub(super) fn stop_effect(
     let Some(identity) = operation.engine_ref().harness_identity() else {
         // A viewer's window runs no harness, whatever its foreground shows
         // while a person watches: nothing in it is read or stopped, and the
-        // finish closes the window. Where the close keeps the sandbox, the
-        // harness it runs is the provider's to stop, after the guard its
-        // provider's reading of the lane answers; a close with no stated
+        // finish closes the window. Wherever `provider_stops` owes it, the
+        // harness its sandbox runs is the provider's to stop, after the guard
+        // its provider's reading of the lane answers; a close with no stated
         // ground goes on only where that reading is the harness gone.
         if lane.viewer() {
             let provider = close.provider_stops();
@@ -732,6 +732,14 @@ impl Close<'_> {
         }
     }
 
+    /// Whether the close needs a live harness idle before it is stopped: a
+    /// `no-landing` disposition that does not interrupt, whose item stays
+    /// open for the next attempt. A close on any other ground stops the
+    /// harness whatever its turn.
+    fn needs_idle(&self) -> bool {
+        self.no_landing() && !self.interrupts()
+    }
+
     /// Whether the disposition stops the harness mid-turn, asking no idle
     /// proof of it.
     fn interrupts(&self) -> bool {
@@ -784,7 +792,7 @@ impl Close<'_> {
         operation: &mut LaneOperation,
         identity: &Identity,
     ) -> Result<std::result::Result<(), (&'static str, Value)>> {
-        if self.no_landing() && !self.interrupts() {
+        if self.needs_idle() {
             let Some(target) = &self.target else {
                 return Ok(Err(("harness-unknown", json!({}))));
             };
@@ -835,9 +843,8 @@ impl Close<'_> {
     /// What must hold before a viewer's hosted harness is stopped through
     /// its provider, read as the close before its transition reads the lane:
     /// a harness read exited or gone needs nothing; a live one is asked for
-    /// its unanswered asks, and a disposition that does not interrupt needs
-    /// it idle by its provider's screen. The `Err` is the refusal's cause and
-    /// fields.
+    /// its unanswered asks, and one [`Self::needs_idle`] names needs it idle
+    /// by its provider's screen. The `Err` is the refusal's cause and fields.
     fn guard_hosted(
         &self,
         run: &Run,
@@ -859,7 +866,7 @@ impl Close<'_> {
             | LaneState::RateLimitSwitch
             | LaneState::Unreadable { .. }
             | LaneState::Unjudged { .. }
-                if self.interrupts() => {}
+                if !self.needs_idle() => {}
             // The state's own word, as `lane status` prints it.
             LaneState::Working | LaneState::Asking | LaneState::RateLimitSwitch => {
                 return Err((
@@ -1147,10 +1154,10 @@ impl Close<'_> {
         } else {
             None
         };
-        if self.close_attempt.is_some()
-            && self.provider_stops()
-            && !self.host_stopped(operation, observation)?
-        {
+        // The provider's stop settles before anything of the lane is
+        // removed: a stop refused or unanswered leaves the harness running,
+        // and a running lane keeps its files for the repeat.
+        if self.provider_stops() && !self.host_stopped(operation, observation)? {
             return Ok(false);
         }
         if !self.no_landing()
@@ -1193,12 +1200,6 @@ impl Close<'_> {
                     return Ok(false);
                 }
             }
-        }
-        if self.close_attempt.is_none()
-            && self.provider_stops()
-            && !self.host_stopped(operation, observation)?
-        {
-            return Ok(false);
         }
         if !provider_closes(self.ground, self.lane) || self.progress.close.is_some() {
             return Ok(true);
@@ -1439,14 +1440,20 @@ fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
 /// host-absent close, which has no host to ask. A hosted merge close also
 /// stops through the effect, after the transition binds the proven attempt.
 /// A hosted viewer's no-landing close stops the harness its window never
-/// ran, leaving the sandbox standing.
+/// ran, leaving the sandbox standing. Its terminal close stops that harness
+/// too, since no stop on this machine reaches it and a provider may refuse
+/// to close a sandbox whose harness runs (`close-harness-running`), unless
+/// the lane is parked: its park already stopped the harness and the sandbox.
 pub(super) fn provider_stops(ground: Option<&CloseGround>, lane: &Lane) -> bool {
-    let kept_viewer = lane.viewer()
+    let viewer = lane.viewer()
         && lane.provider_hosted()
-        && matches!(ground, Some(CloseGround::NoLanding { .. }));
+        && match ground {
+            Some(CloseGround::NoLanding { .. }) => true,
+            Some(CloseGround::Terminal { .. }) => lane.status != LaneStatus::Parked,
+            _ => false,
+        };
     let merged = lane.provider_hosted() && ground.is_some_and(CloseGround::merged);
-    (lane.exits_in_window() || kept_viewer || merged)
-        && !ground.is_some_and(CloseGround::host_absent)
+    (lane.exits_in_window() || viewer || merged) && !ground.is_some_and(CloseGround::host_absent)
 }
 
 /// Whether the close's effect needs a hosted viewer's harness read gone
