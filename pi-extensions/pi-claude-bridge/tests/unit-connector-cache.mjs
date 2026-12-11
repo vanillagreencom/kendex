@@ -1,14 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
+import { basename, join, dirname } from "node:path";
 import { clearPackageConfigCache } from "../src/package-config.js";
 import {
 	connectorCachePath, connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors,
-	connectorMcpServers,
+	connectorMcpServers, connectorServersSnapshot, primeConnectorServers,
 } from "../bundle/index.js";
+import { waitFor } from "./lib/wait-for.mjs";
 
 // The payload stores the FULL sha256 hex of the scope key (the filename keeps
 // only the first 16 chars), never the raw CLAUDE_CONFIG_DIR path — a config-dir
@@ -92,13 +93,101 @@ test("malformed entries are not returned", () => {
 	});
 });
 
-test("version-2 scope key follows only the config directory", () => {
-	for (const [configDir, secureDir, expected] of [
-		["/scope/acct-one", undefined, "/scope/acct-one"],
-		["/scope/acct-one", "/scope/acct-two", "/scope/acct-one"],
-		["/scope/acct-one", "", "/scope/acct-one"],
-		[undefined, undefined, "<default>"],
+// drovr derives the filename on its own from this rule, so the expected names
+// are literal: the first 16 hex of sha256("/scope/acct-one") and of
+// sha256("<default>").
+test("version-2 snapshot filename follows only the trimmed config directory", () => {
+	const explicit = "6ad5323ebaaec197.json";
+	const fallback = "b4c89bd2e70ca62d.json";
+	for (const [configDir, secureDir, expectedKey, expectedFile] of [
+		["/scope/acct-one", undefined, "/scope/acct-one", explicit],
+		["/scope/acct-one", "/scope/acct-two", "/scope/acct-one", explicit],
+		["/scope/acct-one", "", "/scope/acct-one", explicit],
+		["  /scope/acct-one\t ", undefined, "/scope/acct-one", explicit],
+		[undefined, undefined, "<default>", fallback],
+		["", undefined, "<default>", fallback],
+		["  ", "/scope/acct-two", "<default>", fallback],
 	]) {
-		assert.equal(connectorCacheScopeKey({ CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir }), expected);
+		const row = JSON.stringify(configDir);
+		const key = connectorCacheScopeKey({ CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir });
+		assert.equal(key, expectedKey, row);
+		assert.equal(connectorCachePath(key, "/pi"), join("/pi", "connector-cache", expectedFile), row);
+	}
+});
+
+// A Pi host started with CLAUDE_SECURESTORAGE_CONFIG_DIR primes the store that
+// variable names, with no CLAUDE_CONFIG_DIR, so its read has no version-2 key.
+// A managed turn for a profile whose config directory is that same store
+// shares the read and does have one. Each consumer has its own Pi directory so
+// a write lands where its owner can be told apart.
+test("each consumer of a shared inventory read saves only its own snapshot", async (t) => {
+	for (const [label, starter, joiner, warm] of [
+		["managed turn joins the startup read in flight", "startup", "managed", false],
+		["managed turn takes the startup read's warm result", "startup", "managed", true],
+		["startup prime joins the managed read in flight", "managed", "startup", false],
+		["startup prime takes the managed read's warm result", "managed", "startup", true],
+	]) {
+		await t.test(label, async (t) => {
+			const root = mkdtempSync(join(tmpdir(), "conn-cache-shared-"));
+			const store = join(root, "claude");
+			mkdirSync(store);
+			writeFileSync(join(store, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "shared-read" } }));
+			writeFileSync(join(store, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "shared-org" } }));
+			const keys = ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "PI_CODING_AGENT_DIR"];
+			const previous = Object.fromEntries(keys.map((key) => [key, process.env[key]]));
+			const setEnv = (values) => {
+				for (const [key, value] of Object.entries(values)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+				clearPackageConfigCache();
+			};
+			const consumers = {
+				startup: { eligible: false, piDir: join(root, "startup-pi"), env: { CLAUDE_CONFIG_DIR: undefined, CLAUDE_SECURESTORAGE_CONFIG_DIR: store } },
+				// subscriberProfileEnv drops the inherited secure store and sets the
+				// profile's config directory.
+				managed: { eligible: true, piDir: join(root, "managed-pi"), env: { CLAUDE_CONFIG_DIR: store, CLAUDE_SECURESTORAGE_CONFIG_DIR: undefined } },
+			};
+			const as = (name, call) => {
+				const { env, piDir } = consumers[name];
+				setEnv({ ...env, PI_CODING_AGENT_DIR: piDir });
+				return call();
+			};
+			const entered = Promise.withResolvers();
+			const response = Promise.withResolvers();
+			const fetch = t.mock.method(globalThis, "fetch", () => {
+				entered.resolve();
+				return response.promise;
+			});
+			t.after(() => {
+				response.resolve(Response.json({ results: [] }));
+				setEnv(previous);
+				rmSync(root, { recursive: true, force: true });
+			});
+			const ready = () => as(starter, () => Object.keys(connectorServersSnapshot()).length > 0);
+
+			as(starter, () => primeConnectorServers());
+			await entered.promise;
+			if (warm) {
+				response.resolve(Response.json({ results: [SLACK] }));
+				assert.equal(await waitFor(ready), true, "the starter's read completes");
+			}
+			as(joiner, () => connectorServersSnapshot());
+			if (!warm) {
+				response.resolve(Response.json({ results: [SLACK] }));
+				assert.equal(await waitFor(ready), true, "the shared read completes");
+			}
+
+			assert.equal(fetch.mock.callCount(), 1, "both consumers share one inventory read");
+			for (const [name, { eligible, piDir }] of Object.entries(consumers)) {
+				const cacheDir = join(piDir, "connector-cache");
+				if (eligible) {
+					assert.deepEqual(readdirSync(cacheDir), [basename(connectorCachePath(store, piDir))], `${name} saves only its own key`);
+					assert.deepEqual(readCachedConnectors(store, undefined, piDir), [SLACK], `${name} snapshot is readable cold`);
+				} else {
+					assert.equal(existsSync(cacheDir), false, `${name} saves no snapshot`);
+				}
+			}
+		});
 	}
 });

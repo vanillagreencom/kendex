@@ -202,12 +202,18 @@ type PreparedConnectorInventory = {
 function sameCredentialStore(a: ClaudeOAuthSource, b: ClaudeOAuthSource): boolean {
 	return a.credentialDir === b.credentialDir && a.credentialPath === b.credentialPath;
 }
+// A consumer's own version-2 snapshot: where it lives and the key it is saved
+// under. Consumers that share one inventory read can differ in both.
+type SnapshotTarget = { piDir: string; diskKey: string };
 type PendingConnectorInventory = {
 	result: Promise<SharedInventoryRead>;
-	piDirs: Set<string>;
+	targets: Map<string, SnapshotTarget>;
 	credentials: ClaudeOAuthSource;
 };
-const connectorServerCache = new Map<string, CompleteInventory>();
+// `saved` names the snapshots already written from this inventory, so a warm
+// consumer saves its own snapshot once rather than on every turn.
+type ReadyInventory = { inventory: CompleteInventory; saved: Set<string> };
+const connectorServerCache = new Map<string, ReadyInventory>();
 const connectorServerPending = new Map<string, PendingConnectorInventory>();
 // Epoch ms of the last FAILED inventory attempt per scope, so a persistently
 // failing account cools down instead of issuing one HTTPS request per turn
@@ -239,6 +245,42 @@ function connectorDiskKey({ env, store }: ConnectorInventorySource): string | un
 	// directory. A different credential store must not read or write that key.
 	if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return undefined;
 	return connectorCacheScopeKey(env);
+}
+
+// Disk eligibility belongs to each consumer, not to whichever one started the
+// shared read: a consumer that cannot use the version-2 key saves nothing, and
+// one that can saves only its own key.
+function snapshotTarget(source: ConnectorInventorySource): SnapshotTarget | undefined {
+	const diskKey = connectorDiskKey(source);
+	return diskKey === undefined ? undefined : { piDir: source.piDir, diskKey };
+}
+
+function snapshotTargetId({ piDir, diskKey }: SnapshotTarget): string {
+	return JSON.stringify([piDir, diskKey]);
+}
+
+function addSnapshotTarget(targets: Map<string, SnapshotTarget>, source: ConnectorInventorySource): void {
+	const target = snapshotTarget(source);
+	if (target) targets.set(snapshotTargetId(target), target);
+}
+
+function saveSnapshot(ready: ReadyInventory, target: SnapshotTarget | undefined): void {
+	if (target === undefined) return;
+	const id = snapshotTargetId(target);
+	if (ready.saved.has(id)) return;
+	ready.saved.add(id);
+	const { connectors } = ready.inventory;
+	if (writeCachedConnectors(connectors, target.diskKey, undefined, target.piDir)) {
+		debug(`connectors: cached ${connectors.length} entries`);
+	}
+}
+
+// A completed read in memory, after saving the consumer's own snapshot.
+function readyInventory(source: ConnectorInventorySource): CompleteInventory | undefined {
+	const ready = connectorServerCache.get(connectorMemoryKey(source));
+	if (ready === undefined) return undefined;
+	saveSnapshot(ready, snapshotTarget(source));
+	return ready.inventory;
 }
 
 // The child environment, not the resolved transcript directory, distinguishes
@@ -275,8 +317,8 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 }
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
+	if (readyInventory(source)) return;
 	const key = connectorMemoryKey(source);
-	if (connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
 	const failedAt = connectorServerFailureAt.get(key);
@@ -285,20 +327,20 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 		return;
 	}
 	const read = readCredentials(source);
-	if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
+	if (read.kind === "found" && joinPendingConnectorRead(key, source, read.source)) return;
 	void loadConnectorServers(source, overrides, read);
 }
 
 // A read's outcome answers only for the token it sent: a request that renewed
 // while another session's expired-token read was in flight would otherwise take
 // that read's HTTP 401 as rejection of the replacement token.
-function joinPendingConnectorRead(key: string, piDir: string, credentials: ClaudeOAuthSource): PendingConnectorInventory | undefined {
+function joinPendingConnectorRead(key: string, source: ConnectorInventorySource, credentials: ClaudeOAuthSource): PendingConnectorInventory | undefined {
 	const pending = connectorServerPending.get(key);
 	if (!pending) return undefined;
 	const sent = pending.credentials;
 	if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken
 		|| sent.organizationUuid !== credentials.organizationUuid) return undefined;
-	pending.piDirs.add(piDir);
+	addSnapshotTarget(pending.targets, source);
 	return pending;
 }
 
@@ -316,12 +358,11 @@ function loadConnectorServers(
 		return Promise.resolve({ ok: false, cause: "credentials" });
 	}
 	const credentials = read.source;
-	const { piDir } = source;
 	const key = connectorMemoryKey(source);
-	const pending = joinPendingConnectorRead(key, piDir, credentials);
+	const pending = joinPendingConnectorRead(key, source, credentials);
 	if (pending) return pending.result;
-	const cacheKey = connectorDiskKey(source);
-	const piDirs = new Set([piDir]);
+	const targets = new Map<string, SnapshotTarget>();
+	addSnapshotTarget(targets, source);
 	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
 		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
 			debug(`connectors: ${reason}`);
@@ -343,15 +384,12 @@ function loadConnectorServers(
 			if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === undefined || installState === "unknown")) {
 				return fail("inventory returned only unknown connector states");
 			}
-			connectorServerCache.set(key, inventory);
+			const ready = { inventory, saved: new Set<string>() };
+			connectorServerCache.set(key, ready);
 			connectorServerFailureAt.delete(key);
 			// The credential scope shares a fetch across Pi directories, but each
-			// participating directory needs the completed snapshot for cold starts.
-			for (const dir of piDirs) {
-				if (cacheKey !== undefined && writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
-					debug(`connectors: cached ${inventory.connectors.length} entries`);
-				}
-			}
+			// participating consumer needs its completed snapshot for cold starts.
+			for (const target of targets.values()) saveSnapshot(ready, target);
 			return { ...inventory, credentialDir: credentials.credentialDir };
 		} catch {
 			return fail("declaration lookup threw");
@@ -360,7 +398,7 @@ function loadConnectorServers(
 			if (connectorServerPending.get(key)?.result === result) connectorServerPending.delete(key);
 		}
 	});
-	connectorServerPending.set(key, { result, piDirs, credentials });
+	connectorServerPending.set(key, { result, targets, credentials });
 	return result;
 }
 
@@ -370,7 +408,7 @@ export function connectorServersSnapshot(claudeConfigDir?: string): Record<strin
 }
 
 function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
-	const ready = connectorServerCache.get(connectorMemoryKey(source));
+	const ready = readyInventory(source);
 	if (ready) return connectorMcpServers(ready);
 	// Always start (or continue) the live fetch — the cache is a head start, not
 	// a replacement, and the refresh keeps the next process current.

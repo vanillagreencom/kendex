@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.9
+
+- A Claude turn under a managed account saves that account's connector list even when it reused the list Pi read at startup, so the account's next Pi process starts with its connectors declared.
+
 ### 5.2.8
 
 - A Pi turn with an empty tool list no longer sends Claude Code's built-in tools, such as Read, to Pi. These calls used to fail with "Tool read not found".

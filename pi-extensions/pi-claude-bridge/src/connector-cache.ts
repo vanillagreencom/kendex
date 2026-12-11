@@ -20,7 +20,9 @@
 // The ON-DISK FORMAT HAS AN EXTERNAL READER. drovr quarantines this
 // bundle to its sidecar process, so rather than calling `listAccountConnectors`
 // in-process it re-implements the reader half — path
-// `<piUserDir()>/connector-cache/<sha256(CLAUDE_CONFIG_DIR).hex[0..16]>.json`,
+// `<piUserDir()>/connector-cache/<sha256(scopeKey).hex[0..16]>.json`, where the
+// scope key is CLAUDE_CONFIG_DIR with surrounding whitespace trimmed, or the
+// literal `<default>` when it is unset or blank (`scopeKeyFor`),
 // payload `{version, scope, savedAt, connectors}` where `scope` is the FULL
 // sha256 hex of the scope key (version 2; version 1 stored the raw
 // CLAUDE_CONFIG_DIR path, which is account-identifying and does not belong in
