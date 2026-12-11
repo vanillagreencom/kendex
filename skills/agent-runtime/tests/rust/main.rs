@@ -6537,10 +6537,13 @@ fn a_launch_naming_a_claude_home_signs_in_as_that_home_alone() {
 }
 
 /// An adoption records the harness identity read in the pane's foreground,
-/// never the caller's word for it, and the posture that harness was launched
-/// under, never the launch setting's; a record of another, live controller
-/// refuses `overseer-live`; a pane holding no harness refuses
-/// `pane-not-harness`; the same pane adopted again is healed in place.
+/// never the caller's word for it, and the permission mode that harness
+/// last stated in its pane's rows for the conversation the adoption names,
+/// never its launch words or the launch setting's: with no such statement,
+/// the exact cause it is unread by, and no posture; a record of another,
+/// live controller refuses `overseer-live`; a pane holding no harness
+/// refuses `pane-not-harness`; the same pane adopted again is healed in
+/// place.
 #[test]
 fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record_or_a_shell() {
     use serde_json::json;
@@ -6582,7 +6585,9 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
     std::fs::write(&record, r#"{"intents": []}"#).unwrap();
     let cwd = dir.path().display().to_string();
     let socket = pane.socket.display().to_string();
-    let adopt = |target: &str| -> (Option<i32>, serde_json::Value) {
+    // An adoption naming no directory, as a Jarvis pane adoption, reads
+    // the one its harness runs in where the host keeps `/proc`.
+    let adopt_in = |target: &str, named_cwd: bool| -> (Option<i32>, serde_json::Value) {
         let out = Command::new(binary())
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -6592,20 +6597,19 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
             .args(["controller", "adopt", "--record"])
             .arg(&record)
             .args(["--pane", target, "--socket", &socket, "--harness", "claude"])
-            .args([
-                "--session-id",
-                "by-hand-1",
-                "--account",
-                &cwd,
-                "--cwd",
-                &cwd,
-            ])
+            .args(["--session-id", "by-hand-1", "--account", &cwd])
+            .args(if named_cwd {
+                vec!["--cwd", &cwd]
+            } else {
+                vec![]
+            })
             .output()
             .unwrap();
         let reply = serde_json::from_slice(&out.stdout)
             .unwrap_or_else(|_| panic!("no reply: {}", String::from_utf8_lossy(&out.stderr)));
         (out.status.code(), reply)
     };
+    let adopt = |target: &str| adopt_in(target, true);
     // The same adoption by a request file naming the posture's words alone.
     let adopt_naming_words = |words: serde_json::Value| -> (Option<i32>, serde_json::Value) {
         let request = dir.path().join("adopt-request.json");
@@ -6649,11 +6653,77 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         .parse()
         .unwrap();
     assert_ne!(pane_pid, harness_pid, "the wrapper holds the pane");
+    let rows = agent_runtime::rows::session_file(
+        &dir.path().join(agent_runtime::rows::OVERSEER_DIR),
+        u32::try_from(pane.server_pid).unwrap(),
+        &pane.pane,
+    );
+    // Rows the pane's Claude harness writes: a conversation it opened from
+    // `source`, then the mode a turn end stated.
+    let say = |session: &str, source: &str, mode: &str| {
+        let start = json!({"at": 1, "event": "SessionStart", "harness": "claude",
+                           "session_id": session, "source": source});
+        let stop = json!({"at": 2, "event": "Stop", "harness": "claude",
+                          "session_id": session, "permission_mode": mode});
+        let mut text = std::fs::read_to_string(&rows).unwrap_or_default();
+        text.push_str(&format!("{start}\n{stop}\n"));
+        std::fs::write(&rows, text).unwrap();
+    };
+    let unread = |cause: &str| {
+        json!([format!(
+            "permission-unread pane={} cause={cause}",
+            pane.pane
+        )])
+    };
 
-    let (code, answer) = adopt(&pane.pane);
+    let (code, answer) = adopt_in(&pane.pane, !cfg!(target_os = "linux"));
     assert_eq!(code, Some(0), "{answer}");
-    assert_eq!(answer["result"], json!({"generation": 1, "healed": false}));
+    assert_eq!(
+        answer["result"],
+        json!({"generation": 1, "healed": false, "notices": unread("rows-unrecorded")})
+    );
     let overseer = fleet()["controller"].clone();
+    // The record names the rows file the adoption read, made ready for its
+    // hook, so a row its harness states later, its session's opening row
+    // written before that directory stood or not, is read: the record need
+    // name no directory.
+    let named = std::path::PathBuf::from(overseer["session_rows"].as_str().unwrap());
+    assert_eq!(
+        std::fs::canonicalize(named.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(rows.parent().unwrap()).unwrap(),
+        "{overseer}"
+    );
+    assert_eq!(named.file_name(), rows.file_name(), "{overseer}");
+    let posture = || {
+        let overseer: agent_runtime::controller::Overseer =
+            serde_json::from_value(fleet()["controller"].clone()).unwrap();
+        agent_runtime::controller::views::Record::read(Some(&overseer))
+            .unwrap()
+            .posture()
+    };
+    assert_eq!(
+        posture(),
+        Err(agent_runtime::controller::views::PermissionUnread {
+            cause: "rows-unrecorded"
+        })
+    );
+    std::fs::write(
+        &named,
+        format!(
+            "{}\n",
+            json!({"at": 1, "event": "UserPromptSubmit", "harness": "claude",
+                   "session_id": "by-hand-1", "permission_mode": "plan"})
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        posture(),
+        Ok(agent_runtime::controller::views::Posture::Reported {
+            permission: agent_runtime::launch::Permission::Native,
+            extra_args: vec!["--permission-mode".to_owned(), "plan".to_owned()],
+        })
+    );
+    std::fs::remove_file(&named).unwrap();
     assert_eq!(overseer["pane"], pane.pane);
     assert_eq!(overseer["server"], pane.server_pid.to_string());
     assert_eq!(overseer["server_start"], pane.server_start);
@@ -6664,10 +6734,10 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         identity_reading(harness_pid)["start"]
     );
     assert_eq!(overseer["session_id"], "by-hand-1");
-    // Started with no permission word: its native defaults, whatever the
-    // launch setting's posture, a full bypass when unset as here.
-    assert_eq!(overseer["permission"], "native");
-    assert_eq!(overseer["extra_args"], json!([]));
+    // No row states its mode: no posture, never its launch words' or the
+    // launch setting's, a full bypass when unset as here.
+    assert_eq!(overseer.get("permission"), None, "{overseer}");
+    assert_eq!(overseer["permission_unread"], "rows-unrecorded");
     // Named words alone spell the posture, whatever the harness was
     // launched under: never native beside a full-bypass word, which the
     // successor's launch refuses.
@@ -6680,24 +6750,38 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         overseer["extra_args"],
         json!(["--dangerously-skip-permissions"])
     );
-    // The same pane and process adopted again naming nothing: where the
-    // host keeps its launch words (`/proc`), the posture is read off them
-    // again, so the bypass the harness does not run under is dropped;
-    // elsewhere nothing read contradicts the recorded pair, which is kept.
+    assert_eq!(overseer.get("permission_unread"), None, "{overseer}");
+    // The same pane and process adopted again naming nothing, still no row
+    // stating its mode: the named bypass, which the harness may not run
+    // under, is dropped for the cause.
     let (code, answer) = adopt(&pane.pane);
     assert_eq!(code, Some(0), "{answer}");
     assert_eq!(answer["result"]["healed"], true, "{answer}");
+    assert_eq!(answer["result"]["notices"], unread("rows-unrecorded"));
     let overseer = fleet()["controller"].clone();
-    let (permission, words) = if cfg!(target_os = "linux") {
-        ("native", json!([]))
-    } else {
-        ("bypass", json!(["--dangerously-skip-permissions"]))
-    };
-    assert_eq!(overseer["permission"], permission);
-    assert_eq!(overseer["extra_args"], words);
-    // The same pane again, its harness now started under the full bypass:
-    // healed, the generation kept, the posture the one it runs under where
-    // the host keeps its words (`/proc`); elsewhere its native defaults.
+    assert_eq!(overseer.get("permission"), None, "{overseer}");
+    assert_eq!(overseer["permission_unread"], "rows-unrecorded");
+    // Its harness states Plan for the conversation adopted: that mode, in
+    // Claude's own words.
+    say("by-hand-1", "startup", "plan");
+    let (code, answer) = adopt(&pane.pane);
+    assert_eq!(code, Some(0), "{answer}");
+    assert_eq!(answer["result"].get("notices"), None, "{answer}");
+    let overseer = fleet()["controller"].clone();
+    assert_eq!(overseer["permission"], "native");
+    assert_eq!(overseer["extra_args"], json!(["--permission-mode", "plan"]));
+    assert_eq!(overseer.get("permission_unread"), None, "{overseer}");
+    // A cleared conversation's window, which the adoption does not name.
+    say("cleared-2", "clear", "bypassPermissions");
+    let (_, answer) = adopt(&pane.pane);
+    assert_eq!(answer["result"]["notices"], unread("conversation-mismatch"));
+    let overseer = fleet()["controller"].clone();
+    assert_eq!(overseer.get("permission"), None, "{overseer}");
+    assert_eq!(overseer["permission_unread"], "conversation-mismatch");
+    // The same pane again, its harness now started under the full bypass
+    // and resuming the conversation, its turn end stating that bypass:
+    // healed, the generation kept, the bypass with no word of its own,
+    // which the launch writes.
     std::fs::remove_file(&own_pid).unwrap();
     pane.tmux(&[
         "respawn-pane",
@@ -6714,17 +6798,14 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         );
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    say("by-hand-1", "resume", "bypassPermissions");
     let (_, answer) = adopt(&pane.pane);
     assert_eq!(answer["result"]["healed"], true, "{answer}");
     let overseer = fleet()["controller"].clone();
     assert_eq!(overseer["generation"], 1);
-    let (permission, words) = if cfg!(target_os = "linux") {
-        ("bypass", json!(["--dangerously-skip-permissions"]))
-    } else {
-        ("native", json!([]))
-    };
-    assert_eq!(overseer["permission"], permission);
-    assert_eq!(overseer["extra_args"], words);
+    assert_eq!(overseer["permission"], "bypass");
+    assert_eq!(overseer["extra_args"], json!([]));
+    assert_eq!(overseer.get("permission_unread"), None, "{overseer}");
     // A pane whose foreground is no harness.
     let idle = pane
         .tmux(&[

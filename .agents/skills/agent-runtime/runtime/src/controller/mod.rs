@@ -352,8 +352,9 @@ pub struct AdoptController {
     /// The permission posture the session runs under and its own permission
     /// words, which the next succession launches with. Either one alone
     /// states the other: words spell their posture, a posture carries no
-    /// words. Both left out, the adoption reads them off the session's own
-    /// launch.
+    /// words. Both left out, the adoption reads them from the mode a Claude
+    /// session's rows last stated, else records why none was read, and off
+    /// any other session's own launch.
     #[serde(default)]
     pub permission: Option<Permission>,
     #[serde(default)]

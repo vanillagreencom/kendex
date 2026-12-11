@@ -3,7 +3,7 @@
 //! own account through the judge ([`Caller::own_account`]) and the marks a
 //! succession is sent by ([`MarkKind`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -69,13 +69,28 @@ pub struct Caller {
 }
 
 impl Caller {
-    pub fn of(record: &Record) -> Caller {
-        Self::from_launch(
+    /// The recorded controller's launch fields under `posture`: the one its
+    /// [`Record::posture`] read, where a succession decides for it, or
+    /// [`Posture::Stored`], the record's snapshot, where only its account,
+    /// home or directory is read.
+    pub fn of(record: &Record, posture: Posture) -> Caller {
+        let mut caller = Self::from_launch(
             &record.raw,
             record.harness,
             record.account.clone(),
             record.identity.clone(),
-        )
+        );
+        match posture {
+            Posture::Stored => {}
+            Posture::Reported {
+                permission,
+                extra_args,
+            } => {
+                caller.permission = Some(permission);
+                caller.extra_args = extra_args;
+            }
+        }
+        caller
     }
 
     /// The caller already proved that the adopted foreground serves its hook.
@@ -441,6 +456,41 @@ fn unreadable_account() -> AccountRead {
     }
 }
 
+/// The posture a successor of the recorded controller launches under, read
+/// from what its harness stated ([`Record::posture`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Posture {
+    /// The record's own fields: a Codex, Copilot or Pi controller's, or a
+    /// launch no statement since contradicts.
+    Stored,
+    /// The mode its harness last stated, in the record's words
+    /// ([`Harness::reported_posture`]).
+    Reported {
+        permission: Permission,
+        extra_args: Vec<String>,
+    },
+}
+
+/// Why the recorded controller's permission could not be read: the word
+/// [`crate::rows::mode_window`] or the mode map fails with, or, for a
+/// controller whose adoption recorded its permission unread, why no row
+/// states one yet. A succession refuses on it before it walks or picks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PermissionUnread {
+    pub cause: &'static str,
+}
+
+impl PermissionUnread {
+    pub fn refusal(self) -> crate::Error {
+        crate::Error::refused("permission-unread", &[("cause", self.cause)])
+    }
+
+    /// The refusal as one line, in the form a walk's refusal is logged.
+    pub fn line(self) -> String {
+        format!("permission-unread cause={}", self.cause)
+    }
+}
+
 /// The terminal the controller record names. A tmux server start may be
 /// absent on older records. A Herdr binding carries both exact processes.
 #[derive(Debug, Clone, PartialEq)]
@@ -565,23 +615,123 @@ impl Record {
     }
 
     /// The successor a dead session's recovery replays: the pending the
-    /// fleet last chose, else this record's own launch fields, a fresh
-    /// session in the same place on the home its launch prepares, its own
-    /// root kept where its account is not its home. The dead session's
-    /// handoff is what its successor reads, so no held successor resumes the
-    /// dead session.
-    pub fn held_successor(&self) -> Option<Pending> {
-        if let Some(pending) = &self.pending {
+    /// fleet last chose where it launches under `posture`, else this
+    /// record's own launch fields, a fresh session in the same place on the
+    /// home its launch prepares, its own root kept where its account is not
+    /// its home. The dead session's handoff is what its successor reads, so
+    /// no held successor resumes the dead session.
+    pub fn held_successor(&self, posture: &Posture) -> Option<Pending> {
+        if let Some(pending) = &self.pending
+            && self.holds(pending, posture)
+        {
             return Some(pending.clone());
         }
-        self.own_successor()
+        self.own_successor(posture)
+    }
+
+    /// Whether [`Record::held_successor`] answers a successor, whatever the
+    /// posture.
+    pub fn names_successor(&self) -> bool {
+        self.pending.is_some() || self.harness.is_some()
+    }
+
+    /// Whether the held `pending` launches under `posture`: a same-harness
+    /// one in its words too. A pending chosen before the harness stated
+    /// another mode yields to the record's own successor.
+    fn holds(&self, pending: &Pending, posture: &Posture) -> bool {
+        match posture {
+            Posture::Stored => true,
+            Posture::Reported {
+                permission,
+                extra_args,
+            } => {
+                let same = self
+                    .harness
+                    .is_some_and(|h| pending.harness.as_deref() == Some(h.name()));
+                pending.permission == Some(*permission)
+                    && (!same || pending.extra_args == *extra_args)
+            }
+        }
+    }
+
+    /// The permission the recorded controller runs under now: what its
+    /// Claude harness last stated in the rows of its current window
+    /// ([`crate::rows::mode_window`]) on its record's conversation, mapped
+    /// onto the record's words. Where no row of that window states a mode,
+    /// and the window is the launch's own first start or no window is
+    /// recorded at all, as for a launch whose harness writes no rows, the
+    /// stored posture stands: nothing the harness said contradicts the
+    /// posture it was launched under. An adoption records no posture it did
+    /// not read (`permission_unread`), so its controller reads unread until
+    /// a row states a mode. A Codex, Copilot or Pi controller keeps its
+    /// stored posture: Codex documents no launch word for a stated mode, and
+    /// the others' hooks state none.
+    pub fn posture(&self) -> Result<Posture, PermissionUnread> {
+        let harness = match self.harness {
+            Some(harness @ Harness::Claude) => harness,
+            Some(Harness::Codex | Harness::Copilot | Harness::Pi) | None => {
+                return Ok(Posture::Stored);
+            }
+        };
+        let id = self.session_id.as_deref().filter(|id| !id.is_empty());
+        let window = self
+            .rows_file()
+            .and_then(|file| crate::rows::mode_window(&file, harness.name(), id));
+        let unrecorded = match window {
+            Ok(crate::rows::ModeWindow {
+                mode: crate::rows::WindowMode::Reported(mode),
+                ..
+            }) => {
+                let stored = Caller::of(self, Posture::Stored);
+                let (permission, extra_args) = harness
+                    .reported_posture(&mode, &stored.extra_args)
+                    .map_err(|cause| PermissionUnread { cause })?;
+                return Ok(Posture::Reported {
+                    permission,
+                    extra_args,
+                });
+            }
+            Ok(crate::rows::ModeWindow {
+                mode: crate::rows::WindowMode::Launched,
+                ..
+            }) => "mode-unreported",
+            Err(cause @ "rows-unrecorded") => cause,
+            Err(cause) => return Err(PermissionUnread { cause }),
+        };
+        match self.raw.get(PERMISSION_UNREAD) {
+            None => Ok(Posture::Stored),
+            Some(_) => Err(PermissionUnread { cause: unrecorded }),
+        }
+    }
+
+    /// The rows file the record's harness writes: the one it names, as a
+    /// registration, an adoption and a Herdr successor's confirmation
+    /// record it, else, for a tmux successor kendex launched, whose
+    /// confirmation records none, the one the hook keeps for its pane in
+    /// the overseer mailbox of its directory's checkout, as its launch
+    /// reads its start row (`effect::start_record`).
+    fn rows_file(&self) -> Result<PathBuf, &'static str> {
+        if let Some(file) = &self.session_rows {
+            return Ok(file.clone());
+        }
+        let (RecordHost::Tmux { server, pane, .. }, Some(cwd)) =
+            (&self.host, text(self.raw.get("cwd")))
+        else {
+            return Err("rows-unrecorded");
+        };
+        let server = u32::try_from(*server).map_err(|_| "rows-unrecorded")?;
+        Ok(crate::rows::session_file(
+            &crate::rows::overseer_dir(Path::new(&cwd))?,
+            server,
+            pane,
+        ))
     }
 
     /// This record's own launch fields as a fresh session's: the same
-    /// harness, account, model, effort, directory, posture and handoff, on
-    /// the home its launch prepares.
-    pub fn own_successor(&self) -> Option<Pending> {
-        let caller = Caller::of(self);
+    /// harness, account, model, effort, directory and handoff, on the home
+    /// its launch prepares, under `posture`.
+    pub fn own_successor(&self, posture: &Posture) -> Option<Pending> {
+        let caller = Caller::of(self, posture.clone());
         let harness = caller.harness?;
         Some(Pending {
             harness: Some(harness.name().to_owned()),
@@ -633,6 +783,10 @@ impl Record {
         }
     }
 }
+
+/// The record's key for the cause its adoption could not read its
+/// controller's permission by.
+pub const PERMISSION_UNREAD: &str = "permission_unread";
 
 fn herdr_name(binding: &crate::host::HerdrController) -> String {
     binding.terminal.local_name()

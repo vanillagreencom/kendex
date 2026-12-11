@@ -53,10 +53,12 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
 2. Register a session you open by hand from its own tmux pane or Herdr terminal.
    - Registration reads the launch identity from the harness's SessionStart row or the running foreground process.
    - On Herdr, install and configure the guarded entry for the selected core before registering or adopting. See the agent-runtime README's Herdr host setup. The runtime proves the `kendex.launch` label before it publishes the binding.
-   - It then reads the account, model, effort and permission words of the running harness process, and records the controller.
+   - It then reads the account, model and effort of the running harness process, and records the controller.
+   - For Claude, it records the permission mode the session rows last stated, in Claude's permission words. With no mode stated, it records `permission_unread` with the cause and reports a `permission-unread pane=[PANE] cause=[CAUSE]` notice. Every succession then refuses `permission-unread`. A prompt or a turn end that states a mode clears every cause but `conversation-mismatch`, which needs the session registered again.
+   - For Codex, Copilot and Pi, it records the permission words of the running harness process.
    - It creates an absent fleet state first.
    - Add `--account [DIR]` where neither the rows nor the environment name the account, as for a Copilot controller whose pane hides it.
-   - Before relying on the session's marks, read the reply's `notices`: the hook and context-reader coverage.
+   - Before relying on the session's marks, read the reply's `notices`: the hook and context-reader coverage, and any `permission-unread` notice.
 
    ```bash
    .agents/skills/orch/scripts/orch-runtime register --fleet
@@ -442,7 +444,7 @@ At a headroom mark, hold new work and run the successor command in step 4 with `
 
 5. Run `sync-base`.
    - For `[TRANSFER_CHOICE_FILE]`, use `[CHOICE_FILE]` for ordinary succession or `[ALT_CHOICE_FILE]` for a successor selected during a headroom wait. Compose and submit the transfer with the compare set and successor from that reply.
-   - A successor that keeps the predecessor's harness keeps the recorded permission words, so the transfer adds none.
+   - A successor that keeps the predecessor's harness adds no permission words of its own. A Claude successor takes the mode the session rows last stated, mapped onto the recorded words; the recorded posture stands only as [workflow-state.md § Controller](../schemas/workflow-state.md#controller) states. A Codex, Copilot or Pi successor keeps the recorded permission words.
 
    ```bash
    jq -n --slurpfile choice [TRANSFER_CHOICE_FILE] '{op:"request-transfer",cause:"live",expected:$choice[0].result.expected,successor:$choice[0].result.successor}' > [REQUEST_FILE]

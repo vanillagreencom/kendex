@@ -8,11 +8,13 @@ use serde_json::{Value, json};
 
 use super::Recorded;
 use crate::accounts::wall::canon;
+use crate::controller::views::PERMISSION_UNREAD;
 use crate::controller::{
     AdoptController, AdoptionHostRead, AdoptionRead, ControllerAdopted, HERDR_BINDING, MEMBER,
     Overseer, record_home_mode,
 };
 use crate::error::{Error, Result};
+use crate::harness::Harness;
 use crate::intent::Intent;
 use crate::journal;
 use crate::record::{self, Document, Locking};
@@ -25,10 +27,13 @@ use crate::settings::Judged;
 /// adoption evidence. The adopted controller's seat on the account its
 /// record names is recorded under `account_state` before the record is
 /// written, so a seat that cannot be recorded refuses the adoption.
+/// `permission_unread` is why the controller's permission could not be
+/// read, recorded in place of its posture.
 pub(super) fn apply_adoption(
     path: &Path,
     r: &AdoptController,
     read: &Recorded<AdoptionRead>,
+    permission_unread: Option<&str>,
     expected: Option<&Overseer>,
     account_state: &Judged<PathBuf>,
     locking: Locking,
@@ -43,7 +48,7 @@ pub(super) fn apply_adoption(
         return Err(Error::refused("hc-adoption-predecessor-moved", &[]));
     }
     let mut doc = read_doc.clone();
-    let adopted = adopt_controller(path, &mut doc, r, read.evidence())?;
+    let adopted = adopt_controller(path, &mut doc, r, read.evidence(), permission_unread)?;
     let adopted_record: Option<Overseer> = record::field(path, &doc, MEMBER)?;
     if let Some(account) = adopted_record
         .as_ref()
@@ -84,12 +89,16 @@ pub(super) fn refuse_open(intents: &[Intent]) -> Result<()> {
 /// next generation, with the fields of the session that ended left out. A
 /// Claude home the read settled is recorded with its mode; otherwise the
 /// request's home with none, so a mode never outlives the process it was
-/// read for.
+/// read for. A permission the adoption could not read is recorded as its
+/// cause, `permission_unread`, with no posture; a posture it read, or an
+/// adoption into a harness whose posture no stated mode decides, drops that
+/// cause.
 fn adopt_controller(
     path: &Path,
     doc: &mut Document,
     r: &AdoptController,
     read: &AdoptionRead,
+    permission_unread: Option<&str>,
 ) -> Result<ControllerAdopted> {
     refuse_open(&journal::intents_matching(path, doc, Intent::open)?)?;
     let current: Option<Overseer> = record::field(path, doc, MEMBER)?;
@@ -137,6 +146,16 @@ fn adopt_controller(
         record::set(record, "session_id", json!(r.session_id));
         for (key, value) in adopted_posture(path, r)? {
             record::set(record, key, value);
+        }
+        match permission_unread {
+            Some(cause) => {
+                record::delete(record, "permission");
+                record::set(record, PERMISSION_UNREAD, cause);
+            }
+            None if r.permission.is_some() || !states_mode(&r.harness) => {
+                record::delete(record, PERMISSION_UNREAD);
+            }
+            None => {}
         }
         for key in ["pending", "exit", "off"] {
             record::delete(record, key);
@@ -195,6 +214,9 @@ fn adopt_controller(
     for (key, value) in adopted_posture(path, r)? {
         record[key] = value;
     }
+    if let Some(cause) = permission_unread {
+        record[PERMISSION_UNREAD] = json!(cause);
+    }
     if let Some(implicit) = home_mode {
         record["home_implicit"] = json!(implicit);
     }
@@ -204,6 +226,15 @@ fn adopt_controller(
         healed: false,
         notices: Vec::new(),
     })
+}
+
+/// Whether the harness `name` names has its posture read from the mode its
+/// rows state ([`crate::controller::views::Record::posture`]).
+fn states_mode(name: &str) -> bool {
+    match Harness::parse(name) {
+        Some(Harness::Claude) => true,
+        Some(Harness::Codex | Harness::Copilot | Harness::Pi) | None => false,
+    }
 }
 
 /// The posture fields an adoption names, in the form a confirmed
@@ -286,7 +317,7 @@ mod tests {
         });
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
         assert!(
-            apply_adoption(&path, &request, &read, None, &seats, LOCK)
+            apply_adoption(&path, &request, &read, None, None, &seats, LOCK)
                 .unwrap()
                 .healed
         );
@@ -344,7 +375,7 @@ mod tests {
         );
         fs::write(&path, &healed_from).unwrap();
         let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
-        let a = apply_adoption(&path, &request, &read(true), None, &seats, LOCK).unwrap();
+        let a = apply_adoption(&path, &request, &read(true), None, None, &seats, LOCK).unwrap();
         assert!(a.healed);
         assert_eq!(a.generation, 3);
         // The adopted controller's seat is on the account its record names,
@@ -383,14 +414,14 @@ mod tests {
             model: None,
             ..request.clone()
         };
-        apply_adoption(&path, &bare, &read(true), None, &seats, LOCK).unwrap();
+        apply_adoption(&path, &bare, &read(true), None, None, &seats, LOCK).unwrap();
         let after = object(&path)[MEMBER].clone();
         assert_eq!(after["model"], json!("claude-opus-5-5"), "kept");
         assert_eq!(after["session_id"], Value::Null, "cleared");
         // Replace: another session's record goes, the new one is written
         // at the next generation with the request's identity.
         fs::write(&path, super::super::testing::FLEET).unwrap();
-        let a = apply_adoption(&path, &request, &read(false), None, &seats, LOCK).unwrap();
+        let a = apply_adoption(&path, &request, &read(false), None, None, &seats, LOCK).unwrap();
         assert!(!a.healed);
         assert_eq!(a.generation, 4);
         let after = object(&path)[MEMBER].clone();
@@ -425,7 +456,152 @@ mod tests {
             "obligations": {"standing": [{"kind": "tmux-transfer", "role": "runner", "progress": {"stop": {"state": "unsent"}}}]}
         }]);
         fs::write(&path, serde_json::to_vec(&fleet).unwrap()).unwrap();
-        let err = apply_adoption(&path, &request, &read(false), None, &seats, LOCK).unwrap_err();
+        let err =
+            apply_adoption(&path, &request, &read(false), None, None, &seats, LOCK).unwrap_err();
         assert_eq!(err.key(), "intent-open");
+    }
+
+    /// An adoption records the permission it could not read as its cause,
+    /// with no posture, and drops a standing cause where it reads a posture
+    /// or adopts a harness whose posture no stated mode decides. Each row is the
+    /// adopted harness, the posture it read, the cause it could not read
+    /// by, whether the pane is the one recorded, and the record's
+    /// `permission` and `permission_unread` after.
+    #[test]
+    fn an_adoption_records_the_unread_cause_and_drops_it_where_no_cause_stands() {
+        use crate::launch::Permission;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(record::FLEET_FILE_NAME);
+        let mut standing: Value = serde_json::from_str(super::super::testing::FLEET).unwrap();
+        standing[MEMBER]["permission"] = json!("bypass");
+        standing[MEMBER][PERMISSION_UNREAD] = json!("mode-unreported");
+        let read = |same: bool| {
+            Recorded::planted(AdoptionRead {
+                home: None,
+                identity: Identity {
+                    pid: 5151,
+                    start: "ticks:5151".into(),
+                },
+                host: AdoptionHostRead::Tmux {
+                    server: 41020,
+                    server_start: 1_769_590_000,
+                    socket: "/tmp/tmux-1000/default".into(),
+                    window: "@3".into(),
+                },
+                same,
+            })
+        };
+        let native = Some((Permission::Native, vec!["--permission-mode", "plan"]));
+        type Row<'a> = (
+            &'a str,
+            &'a str,
+            Option<(Permission, Vec<&'a str>)>,
+            Option<&'a str>,
+            bool,
+            Value,
+            Value,
+        );
+        let rows: [Row; 7] = [
+            (
+                "unread heal",
+                "claude",
+                None,
+                Some("rows-unrecorded"),
+                true,
+                Value::Null,
+                json!("rows-unrecorded"),
+            ),
+            (
+                "unread replace",
+                "claude",
+                None,
+                Some("conversation-mismatch"),
+                false,
+                Value::Null,
+                json!("conversation-mismatch"),
+            ),
+            (
+                "read heal",
+                "claude",
+                native.clone(),
+                None,
+                true,
+                json!("native"),
+                Value::Null,
+            ),
+            (
+                "read replace",
+                "claude",
+                native,
+                None,
+                false,
+                json!("native"),
+                Value::Null,
+            ),
+            (
+                "into copilot",
+                "copilot",
+                None,
+                None,
+                true,
+                json!("bypass"),
+                Value::Null,
+            ),
+            (
+                "into codex",
+                "codex",
+                None,
+                None,
+                true,
+                json!("bypass"),
+                Value::Null,
+            ),
+            (
+                "record kept",
+                "claude",
+                None,
+                None,
+                true,
+                json!("bypass"),
+                json!("mode-unreported"),
+            ),
+        ];
+        for (case, harness, posture, cause, same, permission, unread) in rows {
+            fs::write(&path, serde_json::to_vec(&standing).unwrap()).unwrap();
+            let (stated, words) = posture.map_or((None, None), |(permission, words)| {
+                (
+                    Some(permission),
+                    Some(words.into_iter().map(str::to_owned).collect()),
+                )
+            });
+            let request = AdoptController {
+                pane: "%7".into(),
+                terminal: None,
+                socket: None,
+                harness: harness.into(),
+                session_id: Some("s1".into()),
+                account: Some("/a/x".into()),
+                home: None,
+                model: None,
+                effort: None,
+                cwd: None,
+                session_rows: None,
+                permission: stated,
+                extra_args: words,
+            };
+            let seats = Judged::of("account-state", Ok(dir.path().join("accounts")));
+            apply_adoption(&path, &request, &read(same), cause, None, &seats, LOCK).unwrap();
+            let after = object(&path)[MEMBER].clone();
+            assert_eq!(
+                after.get("permission").cloned().unwrap_or(Value::Null),
+                permission,
+                "{case}: {after}"
+            );
+            assert_eq!(
+                after.get(PERMISSION_UNREAD).cloned().unwrap_or(Value::Null),
+                unread,
+                "{case}: {after}"
+            );
+        }
     }
 }

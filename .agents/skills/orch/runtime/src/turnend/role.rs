@@ -648,9 +648,11 @@ fn read_herdr(
     Ok(())
 }
 
-/// A turn end the record binds no controller to: a caller whose terminal
-/// socket is reachable is proven on it, so its rows are keyed by that
-/// proof.
+/// A turn end or prompt the record binds no controller to: a caller whose
+/// terminal socket is reachable is proven on it, so its rows are keyed by
+/// that proof. A prompt is proven too, since a session started by hand
+/// states its mode on its first prompt, before any record binds it, and an
+/// adoption reads that mode from the row the proof keys.
 fn unbound_stop(
     turn: &Turn,
     settings: &Settings,
@@ -658,7 +660,7 @@ fn unbound_stop(
     role: &mut Role,
 ) {
     if let Some(address) = address
-        && matches!(turn.arm, Some(Arm::Stop))
+        && matches!(turn.arm, Some(Arm::Stop | Arm::Prompt))
     {
         match prove_herdr(turn, settings, address, None) {
             Ok(binding) => role.identity = Some(Identity::Herdr(binding)),

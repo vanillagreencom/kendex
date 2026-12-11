@@ -469,6 +469,15 @@ pub const WAIT: Wait = Wait {
 /// session-start-row hook writes a session's rows and only where it stands.
 pub const OVERSEER_DIR: &str = "tmp/lane-mail/overseer";
 
+/// The overseer mailbox directory of the checkout `cwd` is in, or
+/// `checkout-unresolved` where its git roots cannot be read: the cause a
+/// permission reading carries ([`mode_window`]).
+pub fn overseer_dir(cwd: &Path) -> Result<PathBuf, &'static str> {
+    crate::settings::roots(cwd)
+        .map(|roots| roots.common.join(OVERSEER_DIR))
+        .map_err(|_| "checkout-unresolved")
+}
+
 /// The rows file of the session on `pane` of the tmux server `server`, in
 /// the overseer mailbox directory `dir`. The pane id's `%` is dropped, so
 /// the name holds no character a shell or a glob reads.
@@ -604,6 +613,144 @@ pub fn start_row(file: &Path) -> Reading<StartRow> {
             at: row.get("at").and_then(Value::as_u64),
         })
     })
+}
+
+/// The conversation a session's rows hold open now and the permission mode
+/// its harness last stated in it ([`mode_window`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeWindow {
+    /// The native id the window's opening row names.
+    pub session_id: String,
+    pub mode: WindowMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowMode {
+    /// The last mode a row of the window states.
+    Reported(String),
+    /// No row of the window states a mode, and the window is its
+    /// conversation's first start: the launch's own posture, which nothing
+    /// the harness said contradicts.
+    Launched,
+}
+
+/// The `SessionStart` sources that keep the process and its conversation:
+/// a compaction opens no window.
+const WINDOW_KEPT: [&str; 1] = ["compact"];
+
+/// The permission mode the session in `file` runs under, as its harness
+/// `harness` stated it in the window its last opening `SessionStart` row
+/// begins (any source but [`WINDOW_KEPT`]'s). That row must name the
+/// conversation `session_id` names, or, where that is `None`, names the
+/// window's. The mode is the last one a row of that window and conversation
+/// states; rows only append, so a later row that states none, an end
+/// included, never clears it. A file with no opening row is one whose hook
+/// started writing after its session began, its directory made since
+/// (`turnend::rows` writes only where it stands): every row in it is of
+/// that session's one conversation, so the window is the rows naming the
+/// conversation `session_id` names, or, where that is `None`, the one the
+/// last row stating a mode names. The causes a reading fails with, each a
+/// word the record and a refusal carry:
+///
+/// - `rows-unrecorded`: no file, or no opening row in it naming a
+///   conversation of `harness` and no row stating its mode;
+/// - `rows-file-unreadable`: the file could not be read;
+/// - `conversation-mismatch`: the window is another conversation's, or
+///   another harness's;
+/// - `mode-unreported`: no row of the window states a mode, and the window
+///   is no first start of its conversation (a resume or a clear), so no
+///   launch stands for it.
+///
+/// A line that is no object is skipped, as a killed writer's fragment.
+pub fn mode_window(
+    file: &Path,
+    harness: &str,
+    session_id: Option<&str>,
+) -> Result<ModeWindow, &'static str> {
+    match fs::read_to_string(file) {
+        Ok(text) => mode_window_in(&text, harness, session_id),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("rows-unrecorded"),
+        Err(_) => Err("rows-file-unreadable"),
+    }
+}
+
+/// [`mode_window`] over a rows file's text.
+pub fn mode_window_in(
+    text: &str,
+    harness: &str,
+    session_id: Option<&str>,
+) -> Result<ModeWindow, &'static str> {
+    let rows: Vec<Map<String, Value>> = text
+        .lines()
+        .filter(|line| {
+            line.contains("\"event\":\"SessionStart\"") || line.contains("\"permission_mode\"")
+        })
+        .filter_map(|line| match serde_json::from_str::<Value>(line) {
+            Ok(Value::Object(row)) => Some(row),
+            Ok(_) | Err(_) => None,
+        })
+        .collect();
+    let word = |row: &Map<String, Value>, key: &str| -> Option<String> {
+        row.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let start = |row: &Map<String, Value>| event_of(row) == "SessionStart";
+    let Some(opens) = rows.iter().rposition(|row| {
+        start(row)
+            && word(row, "source").is_none_or(|source| !WINDOW_KEPT.contains(&source.as_str()))
+    }) else {
+        return rows
+            .iter()
+            .rev()
+            .filter(|row| word(row, "harness").as_deref() == Some(harness))
+            .find_map(|row| {
+                let id = word(row, "session_id")?;
+                let mode = word(row, "permission_mode")?;
+                session_id
+                    .is_none_or(|named| named == id)
+                    .then_some(ModeWindow {
+                        session_id: id,
+                        mode: WindowMode::Reported(mode),
+                    })
+            })
+            .ok_or("rows-unrecorded");
+    };
+    let opening = &rows[opens];
+    let Some(window) = word(opening, "session_id") else {
+        return Err("rows-unrecorded");
+    };
+    if word(opening, "harness").as_deref() != Some(harness)
+        || session_id.is_some_and(|id| id != window)
+    {
+        return Err("conversation-mismatch");
+    }
+    let ours = |row: &Map<String, Value>| {
+        word(row, "session_id").as_deref() == Some(window.as_str())
+            && word(row, "harness").as_deref() == Some(harness)
+    };
+    if let Some(mode) = rows[opens..]
+        .iter()
+        .rev()
+        .filter(|row| ours(row))
+        .find_map(|row| word(row, "permission_mode"))
+    {
+        return Ok(ModeWindow {
+            session_id: window,
+            mode: WindowMode::Reported(mode),
+        });
+    }
+    let first_start = word(opening, "source").as_deref() == Some("startup")
+        && !rows[..opens].iter().any(|row| start(row) && ours(row));
+    if first_start {
+        Ok(ModeWindow {
+            session_id: window,
+            mode: WindowMode::Launched,
+        })
+    } else {
+        Err("mode-unreported")
+    }
 }
 
 /// Why a row or a stamp was not written. The text is the cause a hook's
@@ -758,6 +905,23 @@ pub struct Fields<'a> {
     pub message: Option<&'a str>,
 }
 
+/// The event a submitted prompt's row names, in a session's rows and a
+/// lane's.
+pub const PROMPT_EVENT: &str = "UserPromptSubmit";
+
+/// What a payload states of its session beside [`Fields`], each written
+/// where the payload carries it, a compact Stop row's included.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Stated<'a> {
+    /// The native event time in epoch milliseconds; the row's `at` still
+    /// dates its write in seconds.
+    pub at_ms: Option<u64>,
+    /// The permission mode the harness runs under, which [`mode_window`]
+    /// reads. Claude Code 2.1.345 states it on Stop and UserPromptSubmit
+    /// alone, so a long first turn states it at its prompt.
+    pub permission_mode: Option<&'a str>,
+}
+
 /// One session row: its event, the harness the hook's install names, the
 /// account the session runs on (none where empty), its epoch second and
 /// what the payload said.
@@ -778,32 +942,34 @@ fn put(row: &mut Map<String, Value>, key: &str, value: Option<&str>) {
 }
 
 /// Append one session row to `file`. A Stop row is compact, its time,
-/// event, harness and session alone, so the file takes one per turn,
-/// except over a standing StopFailure, which it lifts carrying the turn's
-/// last message.
+/// event, harness, session and permission mode alone, so the file takes one
+/// per turn, except over a standing StopFailure, which it lifts carrying the
+/// turn's last message. A UserPromptSubmit row is always compact: it is
+/// written at every prompt for the mode it states.
 pub fn write_session(file: &Path, row: &SessionRow, wait: Wait) -> Result<(), Unwritten> {
-    write_session_with_time(file, row, None, wait)
+    write_session_stated(file, row, Stated::default(), wait)
 }
 
-/// Append a row with its optional native event time in epoch milliseconds.
-/// The existing `at` still dates the row's write in seconds.
-pub fn write_session_with_time(
+/// Append a row with what its payload states beside its fields.
+pub fn write_session_stated(
     file: &Path,
     row: &SessionRow,
-    at_ms: Option<u64>,
+    stated: Stated,
     wait: Wait,
 ) -> Result<(), Unwritten> {
     let mut line = Map::new();
     line.insert("at".to_owned(), Value::from(row.at));
-    if let Some(at_ms) = at_ms {
+    if let Some(at_ms) = stated.at_ms {
         line.insert("at_ms".to_owned(), Value::from(at_ms));
     }
     line.insert("event".to_owned(), Value::from(row.event));
     line.insert("harness".to_owned(), Value::from(row.harness));
     let fields = &row.fields;
     put(&mut line, "session_id", fields.session_id);
-    let compact = row.event == "Stop"
-        && last_object(file)?.is_none_or(|last| event_of(&last) != "StopFailure");
+    put(&mut line, "permission_mode", stated.permission_mode);
+    let compact = row.event == PROMPT_EVENT
+        || (row.event == "Stop"
+            && last_object(file)?.is_none_or(|last| event_of(&last) != "StopFailure"));
     if !compact {
         put(&mut line, "transcript_path", fields.transcript_path);
         put(&mut line, "cwd", fields.cwd);
@@ -873,7 +1039,7 @@ pub fn write_lane(dir: &Path, row: &LaneRow, wait: Wait) -> Result<bool, Unwritt
     let event = match row.event {
         TurnEvent::Stop => "Stop",
         TurnEvent::PreToolUse => "PreToolUse",
-        TurnEvent::Prompt { .. } => "UserPromptSubmit",
+        TurnEvent::Prompt { .. } => PROMPT_EVENT,
         TurnEvent::StopFailure { .. } => "StopFailure",
     };
     line.insert("event".to_owned(), Value::from(event));
@@ -1641,6 +1807,43 @@ mod tests {
         );
     }
 
+    /// The permission mode a payload states rides its row, a compact Stop
+    /// row's included, which the window reader takes.
+    #[test]
+    fn a_stated_permission_mode_rides_a_compact_stop_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = session_file(dir.path(), 4242, "%7");
+        let row = |event, source| SessionRow {
+            event,
+            harness: "claude",
+            account: "/h/.claude",
+            at: 100,
+            fields: Fields {
+                session_id: Some("s1"),
+                cwd: Some("/w"),
+                source,
+                ..Fields::default()
+            },
+        };
+        let plan = Stated {
+            permission_mode: Some("plan"),
+            ..Stated::default()
+        };
+        write_session(&file, &row("SessionStart", Some("startup")), BOUND).unwrap();
+        write_session_stated(&file, &row("Stop", None), plan, BOUND).unwrap();
+        assert_eq!(
+            lines(&file)[1],
+            r#"{"at":100,"event":"Stop","harness":"claude","session_id":"s1","permission_mode":"plan"}"#
+        );
+        assert_eq!(
+            mode_window(&file, "claude", Some("s1")),
+            Ok(ModeWindow {
+                session_id: "s1".to_owned(),
+                mode: WindowMode::Reported("plan".to_owned()),
+            })
+        );
+    }
+
     /// The pane's own top-level harness alone writes a row: a harness under
     /// the pane's shell, through any shells between, counts one; a harness
     /// another harness's tool shell started counts two, under the pane's
@@ -2067,6 +2270,150 @@ mod tests {
             Reading::Unreadable {
                 cause: "rows-row-unparsed"
             }
+        );
+    }
+
+    /// The permission window: the last opening start of the record's
+    /// conversation and harness, the last mode a row of it states, or, in a
+    /// file whose hook began writing after its session started, the rows of
+    /// that one conversation. Each row is a rows file's text in the writer's
+    /// shape, the conversation the record names, and the reading.
+    #[test]
+    fn the_mode_window_is_the_last_opening_start_of_the_records_conversation() {
+        let start = |id: &str, source: &str| {
+            format!(
+                r#"{{"at":1,"event":"SessionStart","harness":"claude","session_id":"{id}","source":"{source}"}}"#
+            )
+        };
+        let stop = |id: &str, mode: &str| {
+            format!(
+                r#"{{"at":2,"event":"Stop","harness":"claude","session_id":"{id}","permission_mode":"{mode}"}}"#
+            )
+        };
+        let end = |id: &str| {
+            format!(
+                r#"{{"at":3,"event":"SessionEnd","harness":"claude","session_id":"{id}","reason":"other"}}"#
+            )
+        };
+        let prompt = |id: &str, mode: &str| {
+            format!(
+                r#"{{"at":2,"event":"UserPromptSubmit","harness":"claude","session_id":"{id}","permission_mode":"{mode}"}}"#
+            )
+        };
+        let bare_stop = |id: &str| {
+            format!(r#"{{"at":2,"event":"Stop","harness":"claude","session_id":"{id}"}}"#)
+        };
+        let reported = |id: &str, mode: &str| {
+            Ok(ModeWindow {
+                session_id: id.to_owned(),
+                mode: WindowMode::Reported(mode.to_owned()),
+            })
+        };
+        let launched = |id: &str| {
+            Ok(ModeWindow {
+                session_id: id.to_owned(),
+                mode: WindowMode::Launched,
+            })
+        };
+        type Case = (
+            &'static str,
+            Vec<String>,
+            Option<&'static str>,
+            Result<ModeWindow, &'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            ("no rows", vec![], Some("s1"), Err("rows-unrecorded")),
+            (
+                "no opening start: the named conversation's rows",
+                vec![prompt("s1", "default"), stop("s1", "plan"), stop("s2", "dontAsk")],
+                Some("s1"),
+                reported("s1", "plan"),
+            ),
+            (
+                "no opening start, no conversation named: the last stated",
+                vec![prompt("s1", "plan"), bare_stop("s1")],
+                None,
+                reported("s1", "plan"),
+            ),
+            (
+                "no opening start, no row of the named conversation stating one",
+                vec![bare_stop("s1"), stop("s2", "plan")],
+                Some("s1"),
+                Err("rows-unrecorded"),
+            ),
+            (
+                "the last mode, an end after it clearing none",
+                vec![start("s1", "startup"), stop("s1", "bypassPermissions"), stop("s1", "plan"), end("s1")],
+                Some("s1"),
+                reported("s1", "plan"),
+            ),
+            (
+                "a launch no row states a mode for",
+                vec![start("s1", "startup"), bare_stop("s1")],
+                Some("s1"),
+                launched("s1"),
+            ),
+            (
+                "a record naming no conversation takes the window's",
+                vec![start("s1", "startup"), stop("s1", "dontAsk")],
+                None,
+                reported("s1", "dontAsk"),
+            ),
+            (
+                "a compaction keeps the window",
+                vec![start("s1", "startup"), stop("s1", "plan"), start("s1", "compact")],
+                Some("s1"),
+                reported("s1", "plan"),
+            ),
+            (
+                "a clear opens another conversation's window",
+                vec![start("s1", "startup"), stop("s1", "plan"), start("s2", "clear"), stop("s2", "default")],
+                Some("s1"),
+                Err("conversation-mismatch"),
+            ),
+            (
+                "a resume states no mode until its first Stop",
+                vec![start("s1", "startup"), stop("s1", "bypassPermissions"), end("s1"), start("s1", "resume")],
+                Some("s1"),
+                Err("mode-unreported"),
+            ),
+            (
+                "a resume's own Stop",
+                vec![start("s1", "startup"), stop("s1", "bypassPermissions"), start("s1", "resume"), stop("s1", "plan")],
+                Some("s1"),
+                reported("s1", "plan"),
+            ),
+            (
+                "a second startup of one conversation is no launch",
+                vec![start("s1", "startup"), end("s1"), start("s1", "startup")],
+                Some("s1"),
+                Err("mode-unreported"),
+            ),
+            (
+                "another harness's window",
+                vec![start("s1", "startup"), stop("s1", "plan"), start("s1", "startup").replace("claude", "codex")],
+                Some("s1"),
+                Err("conversation-mismatch"),
+            ),
+            (
+                "a killed writer's fragment is skipped",
+                vec![start("s1", "startup"), stop("s1", "plan"), r#"{"at":4,"event":"Stop","harness":"claude","session_id":"s1","permission_mode":"bypa"#.to_owned()],
+                Some("s1"),
+                reported("s1", "plan"),
+            ),
+        ];
+        for (case, lines, id, expected) in cases {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            assert_eq!(mode_window_in(&text, "claude", id), expected, "{case}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            mode_window(&dir.path().join("absent.jsonl"), "claude", None),
+            Err("rows-unrecorded")
+        );
+        assert_eq!(
+            mode_window(dir.path(), "claude", None),
+            Err("rows-file-unreadable")
         );
     }
 }

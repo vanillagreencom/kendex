@@ -425,46 +425,59 @@ fn a_replacements_reset_that_cannot_read_bind_or_write_tells_its_cause() {
     }
 }
 
-/// A refused successor leaves the fleet check and pending reservation free.
+/// A refused successor leaves the fleet check and pending reservation free,
+/// so the next switch tries the recovery again: refused by a launch setting
+/// out of its form, or by a controller whose permission is unread.
 #[test]
 fn a_controllers_switch_reserves_nothing_when_successor_admission_refuses() {
-    let world = TurnWorld::new();
-    let account = world.root.join("accounts/claude-1");
-    let mut env = world.on_pane(PANE);
-    env.push((
-        "CLAUDE_CONFIG_DIR".to_owned(),
-        account.display().to_string(),
-    ));
-    env.push((
-        "AGENT_RUNTIME_LAUNCH_PERMISSION".to_owned(),
-        "no-such-posture".to_owned(),
-    ));
-    let mut member = world.controller(PANE, "claude", &account, SESSION);
-    member["model"] = json!("opus");
-    world.plant_fleet(member);
-    let payload = switched(SESSION, Some("claude-sonnet-4-5"));
-    let out = world.turn(&world.checkout, "claude", &[], &payload, &env);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(
-        handed(&out),
-        "lane-mail-check: model-unavailable=recovery-unstarted",
-        "{}",
-        out.stderr
-    );
-    let fleet = world.fleet();
-    assert!(fleet["controller"]["model_check"].is_null(), "{fleet}");
-    assert!(fleet["controller"]["pending"].is_null(), "{fleet}");
-    assert!(
-        fleet["intents"].as_array().is_none_or(Vec::is_empty),
-        "{fleet}"
-    );
-    let reads = "display-message -p #{pid} #{start_time}";
-    for call in world.tmux_calls() {
-        assert_eq!(call, reads, "a tmux call past the server read");
+    for case in ["setting refused", "permission unread"] {
+        let world = TurnWorld::new();
+        let account = world.root.join("accounts/claude-1");
+        let mut env = world.on_pane(PANE);
+        env.push((
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            account.display().to_string(),
+        ));
+        let mut member = world.controller(PANE, "claude", &account, SESSION);
+        member["model"] = json!("opus");
+        if case == "setting refused" {
+            env.push((
+                "AGENT_RUNTIME_LAUNCH_PERMISSION".to_owned(),
+                "no-such-posture".to_owned(),
+            ));
+        } else {
+            // An adoption no row has stated the mode for.
+            member["permission_unread"] = json!("rows-unrecorded");
+            member.as_object_mut().unwrap().remove("permission");
+        }
+        world.plant_fleet(member);
+        let payload = switched(SESSION, Some("claude-sonnet-4-5"));
+        let out = world.turn(&world.checkout, "claude", &[], &payload, &env);
+        assert_eq!(out.code, 0, "{case}: {}", out.stderr);
+        assert_eq!(
+            handed(&out),
+            "lane-mail-check: model-unavailable=recovery-unstarted",
+            "{case}: {}",
+            out.stderr
+        );
+        let fleet = world.fleet();
+        assert!(
+            fleet["controller"]["model_check"].is_null(),
+            "{case}: {fleet}"
+        );
+        assert!(fleet["controller"]["pending"].is_null(), "{case}: {fleet}");
+        assert!(
+            fleet["intents"].as_array().is_none_or(Vec::is_empty),
+            "{case}: {fleet}"
+        );
+        let reads = "display-message -p #{pid} #{start_time}";
+        for call in world.tmux_calls() {
+            assert_eq!(call, reads, "{case}: a tmux call past the server read");
+        }
+        let again = world.turn(&world.checkout, "claude", &[], &payload, &env);
+        assert_eq!(again.code, 0, "{case}: again: {}", again.stderr);
+        assert_eq!(handed(&again), "", "{case}: again: handed twice");
     }
-    let again = world.turn(&world.checkout, "claude", &[], &payload, &env);
-    assert_eq!(again.code, 0, "again: {}", again.stderr);
-    assert_eq!(handed(&again), "", "again: handed twice");
 }
 
 /// The planted account a lane's credential lives in, as the listing names it.

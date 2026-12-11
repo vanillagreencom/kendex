@@ -428,6 +428,73 @@ impl Harness {
         })
     }
 
+    /// The posture and launch words a Claude session that stated the
+    /// permission `mode` takes, from its recorded `words`: every permission
+    /// word of [`Harness::permission_spellings`] goes, a `FLAG=VALUE`
+    /// spelling's flag with whatever value it carries, and every other word
+    /// stays. The full bypass takes no word, since the builder writes its
+    /// own, and every other mode takes `--permission-mode` with the mode, as
+    /// Claude's CLI spells them. The modes are those Claude's hook input
+    /// documents (code.claude.com/docs/en/hooks) and its CLI accepts; any
+    /// other is `mode-unknown`, as is any mode of another harness, whose
+    /// successor keeps its recorded words.
+    pub fn reported_posture(
+        self,
+        mode: &str,
+        words: &[String],
+    ) -> std::result::Result<(crate::launch::Permission, Vec<String>), &'static str> {
+        use crate::launch::Permission::{Bypass, Native};
+        const BYPASS: &str = "bypassPermissions";
+        const MODES: [&str; 7] = [
+            "default",
+            "acceptEdits",
+            "plan",
+            "dontAsk",
+            "auto",
+            "manual",
+            BYPASS,
+        ];
+        if self != Harness::Claude || !MODES.contains(&mode) {
+            return Err("mode-unknown");
+        }
+        let mut kept = self.without_permission_words(words);
+        if mode == BYPASS {
+            return Ok((Bypass, kept));
+        }
+        kept.extend(["--permission-mode".to_owned(), mode.to_owned()]);
+        Ok((Native, kept))
+    }
+
+    /// `words` less every permission word this harness spells.
+    fn without_permission_words(self, words: &[String]) -> Vec<String> {
+        let spellings = self.permission_spellings();
+        let valued = |word: &str| {
+            spellings.iter().any(|(spelling, _)| {
+                spelling.split_once('=').is_some_and(|(flag, _)| {
+                    word == flag
+                        || word
+                            .strip_prefix(flag)
+                            .is_some_and(|rest| rest.starts_with('='))
+                })
+            })
+        };
+        let mut kept = Vec::new();
+        let mut rest = words.iter();
+        while let Some(word) = rest.next() {
+            if spellings.iter().any(|(spelling, _)| word == spelling) {
+                continue;
+            }
+            if valued(word) {
+                if !word.contains('=') {
+                    rest.next();
+                }
+                continue;
+            }
+            kept.push(word.clone());
+        }
+        kept
+    }
+
     /// The settings words every unattended launch carries.
     pub fn settings_words(self) -> Vec<&'static str> {
         match self {
@@ -1357,5 +1424,70 @@ mod tests {
         assert!(Harness::Pi.bypass_words().is_empty());
         assert!(Harness::Claude.compaction_off_words().is_some());
         assert!(Harness::Copilot.compaction_off_words().is_none());
+    }
+
+    /// A mode Claude stated replaces the posture and only its own
+    /// permission words, and no other harness's mode maps: each row is the
+    /// harness, the mode, the recorded words, and the posture and words a
+    /// successor takes.
+    #[test]
+    fn a_stated_mode_replaces_only_the_harness_permission_words() {
+        use crate::launch::Permission::{Bypass, Native};
+        let words = |w: &[&str]| w.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+        type Case<'a> = (
+            Harness,
+            &'a str,
+            &'a [&'a str],
+            std::result::Result<(crate::launch::Permission, Vec<String>), &'static str>,
+        );
+        let cases: [Case; 7] = [
+            (
+                Harness::Claude,
+                "plan",
+                &["--dangerously-skip-permissions"],
+                Ok((Native, words(&["--permission-mode", "plan"]))),
+            ),
+            (
+                Harness::Claude,
+                "bypassPermissions",
+                &["--permission-mode", "plan"],
+                Ok((Bypass, Vec::new())),
+            ),
+            (
+                Harness::Claude,
+                "default",
+                &["--permission-mode=dontAsk", "--verbose"],
+                Ok((
+                    Native,
+                    words(&["--verbose", "--permission-mode", "default"]),
+                )),
+            ),
+            (
+                Harness::Claude,
+                "acceptEdits",
+                &["--permission-mode=bypassPermissions"],
+                Ok((Native, words(&["--permission-mode", "acceptEdits"]))),
+            ),
+            (Harness::Claude, "yolo", &[], Err("mode-unknown")),
+            (
+                Harness::Copilot,
+                "bypassPermissions",
+                &["--allow-all"],
+                Err("mode-unknown"),
+            ),
+            (
+                Harness::Codex,
+                "bypassPermissions",
+                &["-a", "untrusted"],
+                Err("mode-unknown"),
+            ),
+        ];
+        for (harness, mode, recorded, expected) in cases {
+            assert_eq!(
+                harness.reported_posture(mode, &words(recorded)),
+                expected,
+                "{harness:?} {mode} {recorded:?}"
+            );
+        }
     }
 }

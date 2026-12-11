@@ -75,7 +75,7 @@ use agent_runtime::accounts::wall::canon;
 use agent_runtime::accounts::{PickRequest, ReadTime};
 use agent_runtime::controller::transition::{DeathCause, RequestTransfer};
 use agent_runtime::controller::views::{
-    AccountState, Caller, MarkKind, Record, RecordHost, Seat, near_binding_reset, text,
+    AccountState, Caller, MarkKind, Posture, Record, RecordHost, Seat, near_binding_reset, text,
 };
 use agent_runtime::effects::overseer_socket;
 use agent_runtime::settings::{
@@ -1440,14 +1440,21 @@ fn continue_overseer(
 /// entry with room on another provider, the accounts a failed attempt left
 /// unproved held out. A record naming no account does not move
 /// (`successor::stop_walk`); neither does a walk that chose none or left
-/// an entry unread, whose next pass walks again.
+/// an entry unread, whose next pass walks again, nor a controller whose
+/// permission is unread, which nothing walks for.
 fn provider_successor(
     record: &Record,
     harness: Harness,
     pass: &Pass,
     out: &mut Produced,
 ) -> Option<Pending> {
-    let caller = Caller::of(record);
+    let caller = match record.posture() {
+        Ok(posture) => Caller::of(record, posture),
+        Err(unread) => {
+            successor_unread(&unread.line(), out);
+            return None;
+        }
+    };
     let mut request = choice::stop_walk(
         &caller,
         harness,
@@ -1681,8 +1688,10 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     // The account judgement, read at most once per pass and only where a
     // reading asks for it; a failed read keeps its cause for the walled
-    // episode's reset (`own_reset`).
-    let caller = Caller::of(&record);
+    // episode's reset (`own_reset`). It is read whatever the controller's
+    // permission: it finds a wall and lifts one, which decide no posture;
+    // only the replacement refuses on an unread permission.
+    let caller = Caller::of(&record, Posture::Stored);
     let read_marks = || (pass.judges.marks)(&caller, context_arg.as_deref());
     let mut marks_read: Option<Result<Marks, String>> = None;
     let mut marks = || -> Option<Marks> { marks_read.get_or_insert_with(read_marks).clone().ok() };
@@ -1920,7 +1929,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     };
     let plan_relaunch = pass.succession == Succession::On
         && match case {
-            OverseerCase::Dead => record.held_successor().is_some(),
+            OverseerCase::Dead => record.names_successor(),
             OverseerCase::Walled | OverseerCase::Reserve => true,
         };
     if case == OverseerCase::Dead
@@ -1972,9 +1981,7 @@ fn pass_verdict(pass: &Pass, out: &mut Produced, reset_wait_secs: u64) -> Judged
     }
     // The line, with the wall's own words under it, before anything moves.
     let record_field = match case {
-        OverseerCase::Dead if record.held_successor().is_none() => {
-            Some(format!("{server}:{pane_id}"))
-        }
+        OverseerCase::Dead if !record.names_successor() => Some(format!("{server}:{pane_id}")),
         OverseerCase::Dead | OverseerCase::Walled | OverseerCase::Reserve => None,
     };
     // A new episode counts its own transfers, owes its own alerts and keeps
@@ -2081,7 +2088,7 @@ fn session_rows(record: &Record, pass: &Pass) -> (Option<Reading<SessionObservat
             .as_deref()
             .map(|path| (pass.readers.rows)(path).map(rows::observe_session))
     };
-    let caller = Caller::of(record);
+    let caller = Caller::of(record, Posture::Stored);
     let (Some(harness @ (Harness::Codex | Harness::Copilot)), Some(home), Some(cwd), Some(id)) = (
         record.harness,
         record
@@ -2598,17 +2605,22 @@ fn walled_recovery(
     out: &mut Produced,
 ) -> Option<(Pending, Option<String>)> {
     let (row, prefix) = ("overseer-walled", case_prefix(case));
-    let caller = Caller::of(record);
-    let found = match record
-        .harness
-        .map(|harness| choice::stop_walk(&caller, harness, Leaving::Account))
-    {
-        Some(Some(mut request)) => {
-            choice::hold_unproved(&mut request, unproved(pass), pass.now);
-            walk_successor(&caller, &request, pass, out)
-        }
-        None => Found::None("harness-unrecorded".to_owned()),
-        Some(None) => Found::None("account-unrecorded".to_owned()),
+    let deciding = record.posture().map(|posture| Caller::of(record, posture));
+    let found = match &deciding {
+        // Nothing walks or picks for a controller whose permission is
+        // unread.
+        Err(unread) => Found::Unread(unread.line()),
+        Ok(caller) => match record
+            .harness
+            .map(|harness| choice::stop_walk(caller, harness, Leaving::Account))
+        {
+            Some(Some(mut request)) => {
+                choice::hold_unproved(&mut request, unproved(pass), pass.now);
+                walk_successor(caller, &request, pass, out)
+            }
+            None => Found::None("harness-unrecorded".to_owned()),
+            Some(None) => Found::None("account-unrecorded".to_owned()),
+        },
     };
     let (successor, none, unread) = match found {
         Found::Successor(pending) => (Some(*pending), None, None),
@@ -2643,6 +2655,9 @@ fn walled_recovery(
             // room, so a reset only changes what the owner is told.
             Action::Notify { .. } | Action::WaitForReset | Action::NotifyReset { .. } => {
                 let found = match &unread {
+                    Some(line) if deciding.is_err() => {
+                        format!("the watch could not read the overseer's permission mode: {line}")
+                    }
                     Some(line) => format!("the walk could not read a provider: {line}"),
                     None => format!(
                         "the walk answered none: {}",
@@ -2670,12 +2685,17 @@ fn walled_recovery(
 
 /// A dead controller's successor ([`dead_successor`]), or `None` where
 /// this pass asks nothing, its row and notices written. A case no later
-/// reading can give a successor is `reported`, the owner told once.
+/// reading can give a successor is `reported`, the owner told once. A
+/// controller whose permission is unread decides nothing: its rows may
+/// still state a mode, as a hook that ran late does.
 fn dead_recovery(record: &Record, key: &str, pass: &Pass, out: &mut Produced) -> Option<Pending> {
     let (row, prefix) = ("overseer-dead", case_prefix(OverseerCase::Dead));
-    let found = match record.held_successor() {
-        Some(held) => dead_successor(held, pass, out),
-        None => DeadFound::Ends("successor-unrecorded".to_owned()),
+    let found = match record.posture() {
+        Err(unread) => DeadFound::Unread(unread.line()),
+        Ok(posture) => match record.held_successor(&posture) {
+            Some(held) => dead_successor(held, pass, out),
+            None => DeadFound::Ends("successor-unrecorded".to_owned()),
+        },
     };
     let (unread, found) = match found {
         DeadFound::Start(successor) => return Some(*successor),
@@ -3808,7 +3828,7 @@ pub(crate) fn record_marks(
     caller_marks(
         settings,
         path,
-        Caller::of(record),
+        Caller::of(record, Posture::Stored),
         context,
         harness,
         account,

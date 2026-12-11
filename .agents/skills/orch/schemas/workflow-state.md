@@ -322,6 +322,7 @@ A cloud lane's close writes one more `close` row: `cloud lane closed; session=ID
 `controller` is the overseer session's record. Agent-runtime's `controller` module owns the shape:
 
 - its launch identity: `harness`, `account`, `home`, `home_implicit`, `model`, `class`, `effort`, `cwd`, `permission`, `extra_args`;
+- `permission_unread`, in place of `permission`: the cause an adoption could not read a Claude permission mode by;
 - `home_implicit`, for a Claude home: `true` for the implicit default config dir, `false` for a named one, absent when unknown;
 - for tmux, `server`, `server_start`, `server_socket`, `pane` and `window`;
 - for Herdr, `runtime: "herdr"` and `herdr: {terminal, original, foreground}`. The terminal holds its core identity and local address. A new binding records the core socket. The original program and foreground each hold a process `{pid, start}`;
@@ -339,7 +340,32 @@ The writers:
   - A requested home the process does not run on is recorded as named.
   - Where the process environment is unread, the home a registration read for that process, or the record's home for that same process, stands with its mode where the request names no other home.
   - With neither, the adoption records the request's home, drops `home_implicit`, and reports `home-unread` with the cause.
+- A Claude adoption records the rows file it locates as `session_rows` and creates that file's directory, so the session's hook writes its rows from its next event.
+- A Claude adoption that names no posture records the mode its harness last stated in the pane's session rows for the conversation it names, in Claude's permission words.
+  - With no mode read, it records `permission_unread` with the cause and no `permission`.
+  - The causes are `rows-unrecorded` (no rows file, or no row in it opening a conversation or stating a mode), `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
+  - A later row stating a mode clears every cause but `conversation-mismatch`, whose conversation is no longer the session's: the session is adopted or registered again.
+  - With no mode read and no rows file located because the git roots of the harness's directory are unread, the adoption is refused with `checkout-unresolved` and writes nothing.
+- A Claude adoption whose host gives no directory to find the rows in, with no `/proc` and the request naming no `cwd`, records no rows file and takes the launch-words posture below, as before the mode was read.
+  - A posture read, an adoption into Codex, Copilot or Pi, and a confirmed succession drop `permission_unread`.
+- A Codex, Copilot or Pi adoption that names no posture records the posture its harness's launch words spell, or, where those words are unread, keeps the posture recorded for that same pane and process, else the harness's native defaults.
 - A succession carries no `watch` and leaves the member as it stands.
+
+A succession, a resume and the watch's recovery decide a Claude controller's posture on the mode its session rows last stated in the current conversation, mapped onto `extra_args`. A Codex, Copilot or Pi controller keeps its stored posture.
+
+A Claude controller whose rows state no mode keeps its stored posture in two cases, each only when the record carries no `permission_unread`:
+
+- no rows file is recorded or found, or its rows hold no opening row and no stated mode;
+- the window is the first `startup` of the record's conversation.
+
+Every other reading with no mode refuses `permission-unread` with its cause, before any walk or account pick, whatever the record holds:
+
+- `rows-unrecorded` or `mode-unreported` where the record carries `permission_unread`;
+- `mode-unreported` for a resume or clear window that states no mode;
+- `conversation-mismatch` for a window another conversation opened;
+- `rows-file-unreadable`, `mode-unknown` and `checkout-unresolved`.
+
+A conversation cleared with `/clear` reads `conversation-mismatch` until the controller is registered or adopted again, since only a confirmed transfer or an adoption rewrites the record's `session_id`. A rows file with no opening row, written by a hook whose directory appeared after its session started, reads the mode its rows last stated for the record's conversation.
 
 `watch` names the fleet watch a confirmed `start-controller` launched or found claimed. The watch's claim `oversee-watch.pid`, beside the fleet record, stays the watch's liveness record.
 
@@ -474,7 +500,7 @@ The retention is `ORCH_RECORD_RETENTION_DAYS` days past a record's stamp. [setti
 | Lane status file, `tmp/lane-status-[ISSUE_ID].md` under the lane's `mail_root` | The overseer, through [oversee-reads.md § Bounded lane reads](../references/oversee-reads.md#bounded-lane-reads), and the watch. | Leaves with the lane's worktree. |
 | Lane mailbox, `tmp/lane-mail/[ISSUE_ID]/` | The lane and the overseer, through `lane-mail`, whose `--help` defines the envelope. | No retention removes it. |
 | Overseer mailbox, `tmp/lane-mail/overseer/` | The overseer, the owner relay and peers, through `lane-mail`. | Each retention pass runs `lane-mail compact --item overseer` before its prune. |
-| Overseer session rows in the overseer mailbox: `session-[SERVER_PID]-[PANE].jsonl` for a tmux pane, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl` for an engine terminal | The watch, registration and succession. | [§ Prune](#prune). |
+| Overseer session rows in the overseer mailbox: `session-[SERVER_PID]-[PANE].jsonl` for a tmux pane, `session-hc-[HASH].jsonl` or `session-hc-managed-[HASH].jsonl` for an engine terminal | The watch, registration, adoption and succession. | [§ Prune](#prune). |
 | Context reading, `context.json` in a lane's mailbox and in the overseer mailbox | `orch-runtime turn-end`, which writes it, the watch, and the overseer. | Follows its mailbox. |
 | Lane session rows, `session-rows.jsonl` in a lane's mailbox | The watch and `orch-runtime lane status`. | Follows its mailbox. |
 | Lane report state, `sent-count` in a lane's mailbox | `orch-runtime turn-end`'s idle judge, its one writer and reader. | Follows its mailbox. |
