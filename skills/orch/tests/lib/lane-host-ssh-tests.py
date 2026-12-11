@@ -835,6 +835,12 @@ if [[ "${SSH_TEST_WORKTREE_REFUSAL:-}" == "$1:"* ]]; then
 fi
 case "$1" in
 create)
+  # The provider's option probe, `create ITEM --keep-published`, which the
+  # real parser refuses before any action for want of --keep-on-conflict.
+  if [[ " $* " == *" --keep-published "* && " $* " != *" --keep-on-conflict "* ]]; then
+    printf 'worktree-keep-mode-required: --keep-published\\n  Error: refused\\n' >&2
+    exit 1
+  fi
   if [[ -d "$path" ]]; then
     [[ " $* " == *" --reuse "* ]] || exit 75
     [[ -n "${SSH_TEST_TREE_KEEPS:-}" ]] || git -C "$path" checkout -q --detach "$(git rev-parse HEAD)"
