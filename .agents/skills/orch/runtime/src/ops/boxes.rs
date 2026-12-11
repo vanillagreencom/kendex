@@ -62,7 +62,19 @@ pub fn approved_checklist(
     settings: &Settings,
     item: &str,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, ChecklistCompletion::Manual)
+    approved_checklist_at(
+        &state::item_path(&settings.state_dir, state::FLEET_KEY),
+        item,
+        None,
+    )
+}
+
+pub(crate) fn approved_checklist_at(
+    path: &Path,
+    item: &str,
+    uuid: Option<&str>,
+) -> Result<Option<ApprovedChecklist>, String> {
+    checklist(path, item, uuid, ChecklistCompletion::Manual)
 }
 
 pub(crate) fn automatic_checklist(
@@ -70,7 +82,12 @@ pub(crate) fn automatic_checklist(
     item: &str,
     delivery: Option<&state::DeliveryKey>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(settings, item, ChecklistCompletion::Automatic(delivery))
+    checklist(
+        &state::item_path(&settings.state_dir, state::FLEET_KEY),
+        item,
+        None,
+        ChecklistCompletion::Automatic(delivery),
+    )
 }
 
 enum ChecklistCompletion<'a> {
@@ -83,12 +100,12 @@ enum ChecklistCompletion<'a> {
     reason = "read the same durable fleet Triage approval used by launch before resolving completion"
 )]
 fn checklist(
-    settings: &Settings,
+    path: &Path,
     item: &str,
+    uuid: Option<&str>,
     completion: ChecklistCompletion<'_>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    let path = state::item_path(&settings.state_dir, state::FLEET_KEY);
-    let snapshot = state::load(&path).map_err(|error| error.to_string())?;
+    let snapshot = state::load(path).map_err(|error| error.to_string())?;
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
@@ -102,7 +119,11 @@ fn checklist(
     let decisions = decisions
         .as_object()
         .ok_or_else(|| "triage-decisions-not-an-object".to_owned())?;
-    let Some(row) = decisions.get(item).filter(|v| !v.is_null()) else {
+    let row = decisions
+        .get(item)
+        .filter(|row| !row.is_null())
+        .or_else(|| uuid.and_then(|uuid| decisions.values().find(|row| row["uuid"] == uuid)));
+    let Some(row) = row else {
         return Ok(None);
     };
     if row["phase"] != "verified" {
@@ -141,9 +162,9 @@ fn checklist(
     if let ChecklistCompletion::Automatic(delivery) = completion {
         let delivery = delivery.ok_or(SHARED_MIRROR)?;
         let fleet = snapshot
-            .into_fleet(&path)
+            .into_fleet(path)
             .map_err(|error| error.to_string())?;
-        if !sole_delivery_item(&path, &fleet, delivery, item)? {
+        if !sole_delivery_item(path, &fleet, delivery, item)? {
             return Err(SHARED_MIRROR.to_owned());
         }
     }
@@ -301,6 +322,14 @@ impl ApprovedChecklist {
             return Err(CHECKLIST_OPEN.to_owned());
         }
         Ok(())
+    }
+
+    pub(crate) fn is_complete(&self, settings: &Settings, item: &str) -> Result<bool, String> {
+        match self.read(settings, item)?.get("completion_state") {
+            Some(state) if state == "Done" => Ok(true),
+            Some(state) if state.is_null() || state == "Verifying" => Ok(false),
+            _ => Err("approved-triage-checklist-unread".to_owned()),
+        }
     }
 }
 
