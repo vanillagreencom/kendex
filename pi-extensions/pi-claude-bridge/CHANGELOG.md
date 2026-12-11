@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.2.5
+
+- Turns that require Google Calendar ask Claude Code to renew a rejected sign-in token. If Claude cannot renew it, the turn reports a Claude sign-in failure.
+- Turns that require Google Calendar fail when its connector cannot start, so a connection failure cannot appear as an empty calendar.
+
 ### 5.2.4
 
 - When two Pi sessions open the same saved transcript and hold different conversations, each saves a session marker that names only its own Claude session.
