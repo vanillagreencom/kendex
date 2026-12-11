@@ -15,6 +15,8 @@
     reason = "the process tests hold owned children and wait on real time for them"
 )]
 
+#[path = "admission_tests/review.rs"]
+mod review_admission_tests;
 #[path = "support.rs"]
 mod support;
 
