@@ -164,6 +164,16 @@ These causes need more:
 - `home-relative`, `no-context-reader`: [copilot-runtime.md § Account setup](copilot-runtime.md#account-setup). Repair what `file` names.
 - `tmux-session-unresolved`, `tmux-session-missing`, `tmux-server-absent`, `tmux-server-unstarted`, `tmux-socket-dir-unsafe`, `tmux-socket-dir-unmade`: § Tmux session.
 - `session-owned-elsewhere`, `session-store-unreadable`: the same request meets the same refusal. Repair the store, or report the session to the operator.
+- `tree-unrebased`: the lane's reused tree came back on its own head, not rebased onto the base, so no harness started and no brief was written. `item` and `head` name the tree; `head` is `unread`, its cause in `detail`, where the launch could not read it.
+  - Every reuse asks the worktree package to rebase the tree onto the base: a hosted relaunch through its provider, and a local launch into a claim or a checkout the package materialized from one. A clean tree at its published head is kept there, not rebased, and launches, unless the consumer's worktree package predates `--keep-published`: that package hands it back unrebased, and the launch refuses it. A retry over a tree still kept refuses again.
+  - The cause is one of four. A hosted lane's `create_stderr` carries the package's `worktree-reuse-unrebased` line naming it. For a local lane, read `git -C [TREE] status`, `[TREE]` being the lane's `mail_root`. Repair the tree, on the lane's host for a hosted lane, then send the request again:
+
+    | Cause | Repair |
+    |---|---|
+    | The rebase conflicted | Run `.agents/skills/worktree/scripts/worktree create [ITEM_KEY] --restack`, which stops at the conflict. Resolve the files it lists, stage each, then run `.agents/skills/worktree/scripts/worktree restack continue [ITEM_KEY]`. |
+    | Uncommitted work | Commit or stash it in the tree. The next launch rebases the clean tree, or keeps it, not rebased, where it stands at its published head. |
+    | Detached HEAD | Check out the item's branch in the tree (`git -C [TREE] switch [BRANCH]`). The next launch rebases it, or keeps it, not rebased, where it stands at its published head. |
+    | A clean tree at its published head, under a consumer worktree package that predates `--keep-published` (its `worktree-reuse-unrebased` line names the published head) | Refresh the consumer's render so its worktree package takes `--keep-published`, then send the request again. Do not restack it: a restack rebases the published head and leaves a rebase map that blocks the tree's removal. |
 - `read-only-unconfined`: a Codex seat linked outside its grants (`linked-seat`) cannot hold a read-only lane. Repair the seat, or launch on another account.
 - `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, or, on a host that runs no renewer, to provide the renewer [README § Setup](../README.md#setup) requires. Then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `no-runtime-dir` instead names this launch's own runtime folder to repair.
 - `repo-unresolved`: the launch could not establish the lane's repository, as `detail` names.

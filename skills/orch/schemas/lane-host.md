@@ -100,7 +100,7 @@ Each verb, its arguments, and its answer:
   - Optional: `pi-home=DIR` for a Pi lane: the absolute Pi root Pi starts from, where it differs from `pi-root`. Without it, Pi starts from `pi-root`. With neither field, Pi starts from `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
   - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
-  - Optional: `tree=unrebased` where a reused worktree stands on the item's own head because its rebase onto the base was aborted.
+  - Optional: `tree=unrebased` where a reused worktree stands on the item's own head without the base: its rebase onto the base conflicted and was aborted, it holds uncommitted work, or its HEAD is detached. The launch refuses such a tree (`tree-unrebased`). A clean tree at its published head is kept there, not rebased, and carries no `tree=unrebased`, except where the clone's committed worktree command predates `--keep-published`: that command hands it back with `tree=unrebased`, and the launch refuses it.
   - On `--relaunch`, reuse the worktree the host holds for the item.
   - Hold the item under a durable repository and item identity, so a retry reaches the same host.
   - Exit `75` with `state=preparing` is an accepted preparation; exit `75` without it is an item another session owns.

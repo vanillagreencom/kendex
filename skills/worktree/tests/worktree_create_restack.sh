@@ -629,7 +629,7 @@ a local rewrite is not covered by prior authorization|clean restack local-rewrit
 clean reuse rebases onto the advanced main and prints the path|plain|create topic --reuse|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=1
 --keep-on-conflict over a clean rebase rebases as --reuse does|plain|create topic --reuse --keep-on-conflict|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=1
 --keep-on-conflict over uncommitted work on a head without the advanced main hands the tree back unrebased|plain dirty-other|create topic --reuse --keep-on-conflict|76|wt|reuse-dirty+unrebased|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,other.txt:orig restack=- remote=- map=-
---keep-on-conflict over a clean tree at its published head without the advanced main hands it back unrebased|clean|create topic --reuse --keep-on-conflict|76|wt|unrebased|engine=none branch=topic head=pre ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,other.txt:orig restack=- remote=pre map=-
+--keep-on-conflict over a clean tree at its published head rebases it onto the advanced main|clean|create topic --reuse --keep-on-conflict|0|wt|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=1
 --keep-on-conflict over uncommitted work on a head that contains main exits 0|contained dirty-other|create topic --reuse --keep-on-conflict|0|wt|reuse-dirty|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
 reuse over a clean tree behind its remote fast-forwards to the remote and keeps that head unrebased over the advanced main|cloud move-remote advance-main|create topic --reuse|0|wt|fast-forward|engine=none branch=topic head=external ahead=1 dirty=- tree=file.txt:orig,other.txt:orig restack=- remote=external map=-
 reuse over a clean tree at its published head keeps it unrebased over the advanced main|clean|create topic --reuse|0|wt|-|engine=none branch=topic head=pre ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,other.txt:orig restack=- remote=pre map=-
@@ -1063,10 +1063,15 @@ echo "=== a landing reuse over a cloud-pushed head leaves nothing that blocks it
 
 # A claude-cloud item's landing lane reuses the tree the cloud session pushed
 # to, merges that remote head and removes the tree; a relaunch before the
-# merge reuses it again, at that head. No reuse may leave a rebase map, which
-# remove refuses on, and the tree's tip must be the merged head, so the branch
-# goes with it.
-build handoff cloud move-remote advance-main reuse reuse merged-pr
+# merge reuses it again, at that head. Each reuse is the one every launch and
+# relaunch asks. No reuse may leave a rebase map, which remove refuses on, and
+# the tree's tip must be the merged head, so the branch goes with it.
+build handoff cloud move-remote advance-main
+for handoff_reuse in first relaunch; do
+  handoff_got="$(run "create topic --reuse --keep-on-conflict --keep-published")"
+  assert_eq "${handoff_got%% out=*}" "rc=0" "the landing $handoff_reuse reuse hands the tree back at 0"
+done
+step merged-pr
 handoff_rc=0
 (cd "$MAIN" && "$WORKTREE_SCRIPT" remove "$ISSUE" >"$ROOT/handoff.out" 2>"$ROOT/handoff.err") || handoff_rc=$?
 assert_eq "$handoff_rc" "0" "the landing removal succeeds"
@@ -1085,8 +1090,8 @@ echo "=== must-fail control: with the kept-head arm's state clause cut, a reuse 
 # fast-forward. The defect planted is the arm's state clause, on a private
 # package copy: the --reuse then rebases and leaves the map the landing
 # removal refuses on.
-kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]'
-kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "" ]]'
+kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && -n "$REUSE_EXPECTED_OID" && "$REUSE_HEAD_OID" == "$REUSE_EXPECTED_OID" ]]'
+kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && -n "$REUSE_EXPECTED_OID" && "$REUSE_HEAD_OID" == "" ]]'
 build kept-mutant cloud cloud-push advance-main reuse
 mkdir -p "$ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"
@@ -1110,10 +1115,10 @@ assert_eq "$(message_records <"$ROOT/kept-remove.err" | grep -c '^worktree-remov
 echo
 echo "=== must-fail control: with an exit's keep check cut, --keep-on-conflict hands a kept tree back at 0 ==="
 
-# The rows above pin exit 76 for a dirty tree and for one at its published
-# head, each without the base. The defect planted is that exit's call of the
-# check, on a private package copy: the tree comes back at 0 with no notice,
-# which a caller reading the exit takes for a rebased tree.
+# The rows above pin exit 76 for a dirty tree without the base. The defect
+# planted is that exit's call of the check, on a private package copy: the
+# tree comes back at 0 with no notice, which a caller reading the exit takes
+# for a rebased tree.
 keep_control() { # LABEL FIXTURE CHECK_CALL
   local label="$1" fixture="$2" call="$3" mutant got
   # shellcheck disable=SC2086
@@ -1131,8 +1136,6 @@ keep_control() { # LABEL FIXTURE CHECK_CALL
 }
 keep_control dirty "plain dirty-other" 'skipped the rebase." >&2
         report_reused_worktree'
-keep_control published clean 'setup_app_worktree "$WT_PATH" true true
-      report_reused_worktree'
 
 echo
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"

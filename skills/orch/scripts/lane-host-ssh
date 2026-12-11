@@ -620,7 +620,7 @@ def worktree(row, *args, preliminary=False, accept=(), capture_error=False):
     if preliminary:
         command = 'export WORKTREE_SETUP_CMD=\n' + command
     return remote(row, command, row["clone"], *args,
-                  accept=(75, REUSE_UNREBASED) if args[0] == "create" else accept,
+                  accept=(75, REUSE_UNREBASED) if args[0] == "create" and accept == () else accept,
                   capture_error=capture_error)
 
 
@@ -760,8 +760,30 @@ REUSE_UNREBASED = 76
 PATH_FIX = "run worktree path ITEM in the clone on the host and repair what it reports"
 RUNTIME_FIX = "repair what the clone's runtime reports in cause= on the host, then retry"
 # A standing tree is reused with the item's work kept: a tree the reuse cannot
-# rebase stays as it stands rather than failing the create.
-REUSE_KEEPING = ["--reuse", "--keep-on-conflict"]
+# rebase stays as it stands rather than failing the create, and a clean tree at
+# its published head is kept there, since a rebase would leave a map the
+# merge of that head never consumes and the close's removal refuses on.
+REUSE_KEEPING = ["--reuse", "--keep-on-conflict", "--keep-published"]
+
+
+def reuse_keeping(row, item):
+    """REUSE_KEEPING, less --keep-published where the clone's committed
+    worktree command predates that option: until the consumer's render
+    carries it, its reuse runs as it did before, and still answers 76 for a
+    tree it keeps. The command's parser refuses `create ITEM --keep-published`
+    before any action: with keep-mode-required where it knows the option,
+    with create-option-unknown where it does not. Only that old refusal
+    selects the older flags; any other answer stops the create."""
+    probe = worktree(row, "create", item, "--keep-published", accept=None, capture_error=True)
+    lines = probe.stderr.splitlines()
+    if probe.returncode == 1 and b"worktree-keep-mode-required: --keep-published" in lines:
+        return REUSE_KEEPING
+    if (probe.returncode == 1 and not probe.stdout and
+            lines.count(b"worktree-create-option-unknown: --keep-published") == 1):
+        return [flag for flag in REUSE_KEEPING if flag != "--keep-published"]
+    step_failed("worktree-probe-failed", probe.stderr, "repair the clone's worktree command on the host, then retry",
+                target=row["target"], exit=probe.returncode)
+    raise SystemExit(probe.returncode if probe.returncode > 0 else 1)
 
 
 def create_worktree(row, item, flags, preliminary=False):
@@ -863,7 +885,7 @@ def create_flags(row, item, reuse_requested):
     if not reuse_requested:
         return []
     if worktree_exists(row, item):
-        return REUSE_KEEPING
+        return reuse_keeping(row, item)
     branch = item.lower()
     existing = remote(row, '"$1/.agents/skills/github/scripts/git-https-auth" -C "$1" ls-remote --exit-code --heads origin "$2"',
                       row["clone"], "refs/heads/" + branch, accept=(2,))
@@ -1404,7 +1426,7 @@ exec "$1/.agents/skills/orch/scripts/sync-base" "$1" >&2''', row["clone"])
     # setup again after preparation so its links, copies and identity are current.
     # The install changes the shared node_modules, so it waits for that
     # ownership too, and precedes the final setup pass that links it.
-    flags = REUSE_KEEPING if prepared else create_flags(row, args.item, args.relaunch or args.reuse)
+    flags = reuse_keeping(row, args.item) if prepared else create_flags(row, args.item, args.relaunch or args.reuse)
     install_dependencies(row, args.item)
     unrebased = create_worktree(row, args.item, flags)
     if not prepared:
@@ -2015,11 +2037,14 @@ fields, and the row's account directory as pi-root for a Pi lane and as
 copilot-home for a Copilot lane. A Copilot lane's create also returns
 read-prefix, the remote-prefix's environment without process lead, which
 the launcher's read of the host's Copilot model list runs under. Existing
-ownership exits 75; --reuse and --relaunch pass --reuse --keep-on-conflict to
-the worktree command when the target exists: a tree that command hands back
+ownership exits 75; --reuse and --relaunch pass --reuse --keep-on-conflict
+--keep-published to the worktree command when the target exists, without
+--keep-published where the clone's committed worktree command predates it
+(worktree-probe-failed where its answer is neither): a clean tree at its
+published head is kept there, not rebased. A tree that command hands back
 without the base (a conflicting rebase aborted, uncommitted work, a detached
-head, a head at its published head) is kept on the item's own head, and the
-line adds tree=unrebased. Without a target, an origin item branch uses
+head, or, under a command that predates --keep-published, a clean published
+head) is kept on the item's own head, and the line adds tree=unrebased. Without a target, an origin item branch uses
 --base; no origin item branch uses plain create.
 Every create passes --hosted, so the item's worktree sits at the clone's one
 hosted lane path (worktree path --hosted), and path= names it.

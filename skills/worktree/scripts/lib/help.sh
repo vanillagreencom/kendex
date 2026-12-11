@@ -365,9 +365,11 @@ Options:
                   branch, whose commits another machine pushed, first
                   fast-forwards to it (worktree-reuse-fast-forward).
                   A clean tree at its remote branch's head stays there,
-                  unrebased, until the next push rebases it; --restack and
-                  --replay rebase it. Any other clean tree rebases onto
-                  origin/<default>. A clean tree also refreshes setup. With
+                  unrebased, until the next push rebases it; --restack,
+                  --replay and --keep-on-conflict without --keep-published
+                  rebase it. Any other clean
+                  tree rebases onto origin/<default>. A clean tree also
+                  refreshes setup. With
                   WORKTREE_SETUP_CMD set, a dirty tree refreshes setup and
                   runs that command before returning, without rebasing. The
                   target must be registered to this repository; incomplete
@@ -393,16 +395,24 @@ Options:
                   With --reuse, not --restack: when the rebase or replay
                   conflicts, abort it as --reuse does and hand the tree back
                   on its pre-rebase head, set up as a completed reuse would
-                  be. Every tree --reuse hands back whose head does not
-                  contain origin/<default> (a conflict, uncommitted work, a
-                  detached HEAD, a head at its remote branch's head) then
-                  exits 76: the path on stdout, a 'worktree-reuse-unrebased'
-                  notice naming the path and the cause on stderr, the
+                  be. A clean tree at its remote branch's head is rebased,
+                  unless --keep-published keeps it.
+                  Every tree --reuse hands back whose head does not contain
+                  origin/<default> (a conflict, uncommitted work, a detached
+                  HEAD) then exits 76: the path on stdout, a
+                  'worktree-reuse-unrebased' notice naming the path and the
+                  cause on stderr, the
                   conflicting files after it. A merged branch stays exit 0,
-                  so exit 0 means the head contains the base. For a caller
-                  that needs a session in the tree more than a rebased
-                  branch, such as a relaunch; a caller that needs the base
-                  omits it and keeps the failure
+                  so exit 0 means the head contains the base, or with
+                  --keep-published stands at its published head. For a
+                  caller that needs a session in the tree more than a
+                  rebased branch, such as a relaunch; a caller that needs
+                  the base omits it and keeps the failure
+  --keep-published
+                  With --keep-on-conflict: keep a clean tree at its remote
+                  branch's head on that head, exit 0, with no rebase and no
+                  rebase map, since no merge of that head would consume
+                  the map and remove refuses on one
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside
