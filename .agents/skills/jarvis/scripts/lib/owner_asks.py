@@ -1857,13 +1857,29 @@ def asker(mailbox):
     return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in segment) + " overseer"
 
 
+def asker_names(source, pinned=None):
+    """The asker name of each ask outside the home's own mailbox, by its
+    encoded identity. A name in PINNED stands: an ask with a recorded origin
+    keeps its identity when its checkout moves, and the page revision digests
+    the name, so the name the main first listed stays until the ask closes."""
+    pinned = pinned or {}
+    names = {}
+    for mailbox in source["mailboxes"]:
+        if not mailbox.get("own"):
+            for ask in mailbox["asks"]:
+                ref = encoded(ask_identity(mailbox["destination"], mailbox["root"], ask))
+                names[ref] = pinned.get(ref) or asker(mailbox)
+    return names
+
+
 def home_copy_refs(source):
     return {ask["source_ref"] for mailbox in source["mailboxes"] if mailbox.get("own")
             for ask in mailbox["asks"] if isinstance(ask.get("source_ref"), str)}
 
 
-def source_rows(source):
-    """The rows by identity, and the conversation each one's answer goes to."""
+def source_rows(source, names=None):
+    """The rows by identity, and the conversation each one's answer goes to.
+    NAMES, from asker_names, names each ask outside the home's own mailbox."""
     rows, routes = {}, {}
     def add(identity, kind, what, author, at, link, thread, route):
         instant(at)
@@ -1883,8 +1899,7 @@ def source_rows(source):
     copied = home_copy_refs(source) | set(source.get("knownHomeCopies", ()))
     # A copy in the home's own mailbox asks the original's question, so it
     # names the original's asker while that original is in the read.
-    originals = {encoded(ask_identity(mailbox["destination"], mailbox["root"], ask)): asker(mailbox)
-                 for mailbox in source["mailboxes"] if not mailbox.get("own") for ask in mailbox["asks"]}
+    names = asker_names(source) if names is None else names
     for mailbox in source["mailboxes"]:
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
@@ -1908,9 +1923,12 @@ def source_rows(source):
             title = (ask.get("do") or ask["text"]) if ask_type == "task" else ask["text"]
             evidence = ask.get("evidence") if ask_type == "task" else None
             what = title + ("\n\nRequired evidence: " + evidence if evidence else "")
-            name = asker(mailbox)
-            if mailbox.get("own") and isinstance(ask.get("source_ref"), str):
-                name = originals.get(ask["source_ref"], name)
+            if not mailbox.get("own"):
+                name = names[encoded(identity)]
+            elif isinstance(ask.get("source_ref"), str):
+                name = names.get(ask["source_ref"], "Jarvis")
+            else:
+                name = "Jarvis"
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
                 what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
             row = rows[digest(identity)]
@@ -1952,6 +1970,7 @@ class OwnerAsks:
         if (not isinstance(state, dict) or state.get("v") != 1 or state.get("home") != self.session.home or not printable(state.get("homeId"))
                 or type(state.get("sequence")) is not int or not isinstance(state.get("deltas"), dict)
                 or not isinstance(state.get("requests"), dict) or not isinstance(state.get("pageSnapshots", {}), dict)
+                or not isinstance(state.get("askers", {}), dict)
                 or not isinstance(state.get("collection", {}), dict) or not isinstance(state.get("partialCollection", {}), dict)):
             raise Unavailable("The main home's owner-action record could not be read.")
         if "tracker" in state.get("collection", {}).get("source", {}):
@@ -1964,17 +1983,26 @@ class OwnerAsks:
         return state
 
     def current(self, state, source):
-        rows, routes = source_rows(source)
+        pinned = state.get("askers", {})
+        names = asker_names(source, pinned)
+        rows, routes = source_rows(source, names)
         now = self.clock()
         # A complete read alone owns membership: an ask it no longer returns
         # was closed, compacted after closing, or sits in a root or on a host
         # no longer read.
+        changed = False
         if "partialCollection" not in state:
             closed_keys = [key for key in state["deltas"] if key not in rows]
-            if closed_keys:
-                for key in closed_keys:
-                    del state["deltas"][key]
-                self.session.write(state)
+            for key in closed_keys:
+                del state["deltas"][key]
+            changed = bool(closed_keys)
+        else:
+            names = {**pinned, **names}
+        if names != pinned:
+            state["askers"] = names
+            changed = True
+        if changed:
+            self.session.write(state)
         own_roots = {mailbox["root"] for mailbox in source["mailboxes"] if mailbox["own"]}
         for key, row in rows.items():
             delta = state["deltas"].get(key, {})

@@ -1979,7 +1979,10 @@ sys.exit(result.returncode)
                     result, receipt = self.act_cli(action, row, name, text=text)
                 self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, *outcome), result.stderr)
                 if name == "moved":
-                    self.assertEqual(listed(name + " question").get("answer", {}).get("text"), text)
+                    # The row keeps the name the list showed before the move.
+                    after = listed(name + " question")
+                    self.assertEqual((after.get("answer", {}).get("text"), after["askedBy"]["name"]),
+                                     (text, "origin overseer"))
         answers = [(envelope["re"], envelope["text"]) for envelope in self.box(moved, "to-lane") if envelope["kind"] == "answer"]
         self.assertEqual(answers, [(asks["reply"], "Second option"), (asks["done"], owner_asks.DONE_CLAIM + "\n\nMerged"),
                                    (asks["linked"], "Through the worktree"), (asks["moved"], "After the move")])
