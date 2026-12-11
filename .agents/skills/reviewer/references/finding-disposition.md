@@ -81,10 +81,11 @@ An `issue` verdict below files only where the finding clears § Filing bar. A fi
 - An omitted test the pull request body justifies: accept the omission, and `decline` a request that the judgement already answers.
 - Security vulnerability: `fix` if quick, else `issue`, never skipped.
 - Data validation gaps: `fix` if quick, else `issue`.
-- A finding about wording, naming or an index that claims no defect, in any tier: `decline`, replying `Declined:` with what the current text already states.
+- Editorial content is wording, naming, an index, formatting, or a test layout that keeps every input and assertion, such as cases folded into one table. An editorial finding asks only for editorial content and claims no defect. In any tier it is not blocking: `decline`, replying `Declined:` with what the current text already states.
   - It never starts a fix push.
   - A fix that rides a push another finding starts replies `Fixed in <sha>` instead.
-  - Text that changed code left stale takes Step 3's doc-update rule.
+  - Text that changed code left stale takes Step 3's doc-update rule. Its correction is editorial content in the fix diff.
+  - A change to what code runs, what a test checks, or what a skill, workflow or agent file directs an agent to do is not editorial.
 - A finding sharing a root cause with one a prior round patched, at any site (a drifting claim, a re-derived enumeration, a second copy): § Recurrence, which allows `structural-close` or `freeze` and no further patch.
 
 ### Cuts

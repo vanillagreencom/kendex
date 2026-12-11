@@ -569,7 +569,12 @@ Checkpoint every changed round before its close, including a QA fix or a group h
 | Round | Next |
 |-------|------|
 | No files changed | § 5 |
+| Every change is editorial content, by [finding-disposition.md § Signals](../../reviewer/references/finding-disposition.md#signals) | § 5, accepted on the round's validation |
 | Anything else | § 2 with caller context `agents` = the scoped panel below |
+
+- The editorial row records no `rereview` panel and raises no `rereview_cycles`.
+- Choose it only after reading every hunk of the round's diff. A diff not read whole takes the last row.
+- One change that is not editorial, such as a code, architecture or test-behaviour change, takes the last row for the whole round.
 
 The scoped panel is the reviewers whose domains the fix diff touches, the reviewers whose defect classes the round fixed (the blocker finders), and external review when available. A domain counts when the fix diff changes code or text that reviewer reads, not when the item's first diff did.
 
@@ -584,10 +589,10 @@ Record the panel through § 2.1 step 4's request file, with `external` set to th
 
 A panel holding every `first_panel` reviewer adds `"domain_reasons": {"[AGENT]": "[WHY THE FIX DIFF CONCERNS THIS DOMAIN]", ...}`, one entry per `first_panel` reviewer.
 
-**The loop ends** when two consecutive cycles surface no new blocker, at the cap-0 exit, or when the cap ends it.
+**The loop ends** when two consecutive cycles surface no new blocker, at the cap-0 exit, at the editorial row's exit, or when the cap ends it.
 
 - The cap bounds new cycles, never verification.
-- A fix diff no reviewer has seen gets one focused verification pass, scoped to that diff. Past the cap the rereview write records it as `verification_panel`, which the cap does not gate.
+- A fix diff no reviewer has seen, other than one this section's table routes as editorial, gets one focused verification pass, scoped to that diff. Past the cap the rereview write records it as `verification_panel`, which the cap does not gate.
 - That pass's items re-enter § 4, where the fix set decides what still delegates.
 - In wave mode the panel replaces `[AGENTS]` for the cycle, and the wave rules apply unchanged.
 
