@@ -305,6 +305,13 @@ step() {
     tamper-token) printf 'tampered\n' >"$(paused_state_dir)/kendex-restack-token" ;;
     wrong-branch) git -C "$WT" config --worktree kendex-restack.branch unrelated-branch ;;
     advance-main) commit_main main-advanced-twice.txt 'advanced twice' ;;
+    # Main takes the branch's commits as they stand, by fast-forward, so a
+    # later restack has no branch commit of its own to replay.
+    land)
+      git -C "$WT" push -q origin "HEAD:refs/heads/main"
+      git -C "$MAIN" fetch -q origin main
+      git -C "$MAIN" merge -q --ff-only origin/main
+      ;;
     dirty-other) printf 'edited after staging\n' >"$WT/other.txt" ;;
     raw-abort) git -C "$WT" rebase --abort ;;
     raw-quit) git -C "$WT" rebase --quit ;;
@@ -516,6 +523,8 @@ map_lines() {
     1d) printf 'rebase-map: <pre> dropped' ;;
     1e) printf 'rebase-map: <end> <head>' ;;
     1p) printf 'rebase-map: <pre> <end>' ;;
+    # The first hop after main took its head and advanced past it.
+    1l) printf 'rebase-map: <pre> <head~1>' ;;
     # Not a hop: the record a refusing restack leaves so a later push refuses
     # too, naming the head it rewrote from.
     unmapped) printf 'rebase-unmapped: <pre>' ;;
@@ -638,6 +647,8 @@ reuse over a clean tree at its published head keeps it unrebased over the advanc
 dirty reuse refreshes the worktree without rebasing its uncommitted work|plain dirty-other|create topic --reuse|0|wt|reuse-dirty|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,other.txt:orig restack=- remote=- map=-
 --restack with nothing to rebase is a no-op|plain reuse|create topic --restack|0|wt|-|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=1
 a restack over a base the branch already contains rewrites nothing and leaves no map|contained|create topic --restack|0|wt|-|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
+a restack of a branch with no commits onto an advanced main moves it and leaves no map|cloud advance-main|create topic --restack|0|wt|-|engine=none branch=topic head=base ahead=0 dirty=- tree=file.txt:orig,main-advanced-twice.txt:advanced twice,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:base remote=pre map=-
+a restack that replays no commit after a live hop adds no hop|clean restack land advance-main|create topic --restack|0|wt|-|engine=none branch=topic head=base ahead=0 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced-twice.txt:advanced twice,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:base remote=pre map=1l
 a restack whose map cannot be derived records the rewrite for a later push to refuse on|twins|create topic --restack|1|-|ambiguous+map-unreadable|engine=none branch=topic head=rebased ahead=1 dirty=- tree=file.txt:orig,other.txt:orig,twin-a.txt:a,twin-b.txt:b restack=- remote=- map=unmapped
 a second rewrite refuses while the first one is still unresolved|twins restack advance-main|create topic --reuse|1|-|pending-standing|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,other.txt:orig,twin-a.txt:a,twin-b.txt:b restack=- remote=- map=unmapped
 '
