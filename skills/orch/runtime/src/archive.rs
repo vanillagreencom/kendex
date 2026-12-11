@@ -1454,9 +1454,6 @@ mod checkpoint_tests {
                 .env("ORCH_GH_READ_TOKEN_FILE", root.join("read-credential"))
                 .env("ORCH_GH_PUSH_TOKEN_FILE", root.join("push-credential"))
                 .env("KENDEX_GITHUB_GIT_HTTPS_FALLBACK", "never")
-                // A run inside a lane must not route through its credentials.
-                .env_remove("ORCH_LANE_GH_TOKEN_FILE")
-                .env_remove("ORCH_LANE_GH_MODE")
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_COMMON_DIR")
                 .env_remove("GIT_WORK_TREE")

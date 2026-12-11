@@ -55,9 +55,6 @@
 # point of that suite, and moving it in here would bury it. Those suites read
 # `gh_stub_calls` and assert on the argv, or keep a bespoke fake.
 
-# A suite run inside a confined lane must not read the lane's token file.
-unset ORCH_LANE_GH_TOKEN_FILE ORCH_LANE_GH_MODE
-
 # _gh_stub_seed — stage the three identity answers. Install and reset both
 # start from them, so the seeded owner/repo is written in one place.
 #

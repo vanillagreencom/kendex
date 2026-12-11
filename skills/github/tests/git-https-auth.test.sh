@@ -46,8 +46,7 @@ set -euo pipefail
 # would configure the real repository; the caller's bound would alter every
 # row that sets none.
 unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE KENDEX_GITHUB_AUTH_TIMEOUT KENDEX_GITHUB_GIT_HTTPS_FALLBACK ORCH_GH_READ_TOKEN_FILE ORCH_GH_PUSH_TOKEN_FILE
-# A suite run inside a confined lane would read the lane's own token file.
-unset ORCH_LANE_GH_MODE ORCH_LANE_GH_TOKEN_FILE
+unset ORCH_LANE_GH_MODE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
