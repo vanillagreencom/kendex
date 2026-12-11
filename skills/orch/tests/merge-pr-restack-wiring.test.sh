@@ -888,12 +888,6 @@ assert_eq "$(sed -n 's/^state=done .*\(validate=[A-Za-z-]*\).*$/\1/p' <<<"$DOCS_
   'validate=pass validate-mode=docs' "the document's range start runs a docs-only head as docs to a pass"
 
 SUBMIT_DOC="$REPO_ROOT/skills/orch/workflows/submit-pr.md"
-# The publisher's trusted checkout, apart from every worker worktree: its
-# installed runtime reads the proof the worker's runs left in the item's
-# record.
-PUBLISHER="$TMP_ROOT/publisher"
-git init -q -b main "$PUBLISHER"
-install_skills "$PUBLISHER"
 submit_fence() { # NEEDLE
   awk -v needle="$1" '
     /^[[:space:]]*```bash/ {inside=1; block=""; next}
@@ -907,7 +901,6 @@ submit_ci_fence() { # NEEDLE
   local block
   block="$(submit_fence "$1")" || return 2
   block="${block//\[BASE_BRANCH_FROM_PREVIOUS_COMMAND\]/main}"
-  block="${block//\[PUBLISHER_ROOT\]/$PUBLISHER}"
   block="${block//\[WORKTREE_PATH\]/$CI_WT}"
   block="${block//\[PR_NUMBER\]/42}"
   block="${block//\[ISSUE_ID\]/KEN-1}"
@@ -1032,99 +1025,6 @@ REFRESH="$(submit_ci_fences 'SUBMIT_CANDIDATE_HEAD=' 'read-proof --item' '<<<"$S
 post_rc=0
 post_output="$(run_submit_ci "$REFRESH"$'\n'"$POSTWAIT" main "$REPLACEMENT_HEAD" '' "$SUBMIT_REPLY" full)" || post_rc=$?
 assert_eq "$post_rc $post_output" "0 merge-admitted $REPLACEMENT_HEAD ci" 'the accepted replacement proof updates both the head and validation mode'
-echo '=== a declared selector publishes only on a worker pass the installed reader answers ==='
-# A worker worktree whose candidate declares a selector; the publisher's
-# checkout declares none. A publisher whose reader predates worker_pass
-# answers every pending row without it.
-GATE_WT="$TMP_ROOT/worker-gate"
-cp -R "$CI_WT" "$GATE_WT"
-rm -rf -- "${GATE_WT:?}/tmp"
-"$RUNTIME" --state-dir "$GATE_WT/tmp" state init --item KEN-1 --worktree "$GATE_WT" >/dev/null || fixture_failed gate-state
-cat >> "$GATE_WT/kendex.settings.toml" <<'TOML'
-DEV_VALIDATE_SELECTION_CMD = 'if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; echo ran >> tmp/gate-selected; else echo selection=subset; fi'
-TOML
-STALE_PUBLISHER="$TMP_ROOT/stale-publisher"
-git init -q -b main "$STALE_PUBLISHER"
-mkdir -p "$STALE_PUBLISHER/.agents/skills/orch/scripts"
-printf '#!/usr/bin/env bash\nset -o pipefail\n"%s" "$@" | jq -c "del(.result.rows[]?.worker_pass)"\n' \
-  "$REPO_ROOT/skills/orch/scripts/orch-runtime" > "$STALE_PUBLISHER/.agents/skills/orch/scripts/orch-runtime"
-printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$REPO_ROOT/skills/orch/scripts/orch-env" > "$STALE_PUBLISHER/.agents/skills/orch/scripts/orch-env"
-chmod +x "$STALE_PUBLISHER/.agents/skills/orch/scripts/orch-runtime" "$STALE_PUBLISHER/.agents/skills/orch/scripts/orch-env"
-GATE_HEAD="$(git -C "$GATE_WT" rev-parse HEAD)"
-GATE_TREE="$(git -C "$GATE_WT" rev-parse 'HEAD^{tree}')"
-GATE_BASE="$(git -C "$GATE_WT" rev-parse origin/main)"
-gate_env() { # COMMAND... — run in the worker worktree with no caller DEV_VALIDATE_* settings
-  (cd "$GATE_WT" && env -u ORCH_PR_ORDER -u DEV_VALIDATE_CI_CONTEXT -u DEV_VALIDATE_SELECTION_CMD \
-    -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD "${INSTALL[@]}" PATH="$TMP_ROOT/ci-bin:$PATH" \
-    ORCH_STATE_DIR="$GATE_WT/tmp" "$@")
-}
-# submit_gate PUBLISHER — § 1.1's candidate, proof gate and mode binding as
-# submit-pr.md writes them, read by PUBLISHER's installed runtime.
-submit_gate() {
-  local block needle fence
-  block=
-  for needle in 'SUBMIT_CANDIDATE_HEAD=' 'read-proof --item' '<<<"$SUBMIT_PROOF")" || exit 1' 'SUBMIT_HEAD="$SUBMIT_CANDIDATE_HEAD"'; do
-    fence="$(submit_fence "$needle")" || return 2
-    block+="$fence"$'\n'
-  done
-  block="${block//\[BASE_BRANCH_FROM_PREVIOUS_COMMAND\]/main}"
-  block="${block//\[PUBLISHER_ROOT\]/$1}"
-  block="${block//\[WORKTREE_PATH\]/$GATE_WT}"
-  block="${block//\[ISSUE_ID\]/KEN-1}"
-  gate_env "$BASH" -euo pipefail -c "$block"$'\n''printf "admitted %s %s\n" "$SUBMIT_HEAD" "$SUBMIT_VALIDATE_MODE"'
-}
-# restack_gate PUBLISHER — merge-pr-restack.md's clean restack worker gate.
-restack_gate() {
-  local block
-  block="$(awk '
-    /^[[:space:]]*```bash/ {inside=1; block=""; next}
-    /^[[:space:]]*```/ && inside {if (index(block, "RESTACK_WORKER_PROOF=")) {printf "%s", block; found=1; exit} inside=0}
-    inside {block=block $0 ORS}
-    END {if (!found) exit 2}
-  ' "$RESTACK_DOC")" || return 2
-  block="${block//\[MAIN_REPO_ROOT\]/$1}"
-  block="${block//\[ISSUE\]/KEN-1}"
-  block="${block//\[RESTACK_TREE\]/$GATE_TREE}"
-  block="${block//\[RESTACK_HEAD\]/$GATE_HEAD}"
-  block="${block//\[RESTACK_BASE\]/$GATE_BASE}"
-  gate_env "$BASH" -euo pipefail -c "$block" >/dev/null
-}
-# A CI-only pending row at the exact tree: the clean restack record.
-GATE_PENDING="$(PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CI_COMMAND" "$GATE_WT" main -)" || fixture_failed gate-pending
-GATE_PENDING_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$GATE_PENDING")"
-op_live "$RESTACK_DOC" restack-stage "$GATE_WT" "$GATE_PENDING_DIR" >/dev/null || fixture_failed gate-pending-stage
-gate_rc=0
-submit_gate "$PUBLISHER" >/dev/null 2>&1 || gate_rc=$?
-assert_eq "$gate_rc" 1 'a CI-only pending row cannot publish a declared selector candidate'
-gate_rc=0
-restack_gate "$PUBLISHER" || gate_rc=$?
-assert_eq "$gate_rc" 1 'a CI-only pending row cannot publish a declared selector restack'
-# The worker's admitted run, started as the validation-only round's brief
-# names it.
-GATE_ROUND="$("$RUNTIME" --state-dir "$GATE_WT/tmp" op --item KEN-1 --request-json '{"op":"begin-round","kind":"dev"}' | jq -er '.result.report.round_id')" || fixture_failed gate-round
-GATE_RUN_ID="$("$RUNTIME" --state-dir "$GATE_WT/tmp" op --item KEN-1 --request-json "$(jq -cn --arg round "$GATE_ROUND" '{op:"record-validation-admission",round_id:$round}')" | jq -er '.result.report.run_id')" || fixture_failed gate-admission
-GATE_START="$(submit_fence 'validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [PUBLISH_BASE] --run-id [RUN_ID]')" || fixture_failed gate-start-fence
-GATE_START="${GATE_START//.agents\/skills\/orch\/scripts\//$REPO_ROOT/skills/orch/scripts/}"
-GATE_START="${GATE_START//\[WORKTREE_PATH\]/$GATE_WT}"
-GATE_START="${GATE_START//\[PUBLISH_BASE\]/$GATE_BASE}"
-GATE_START="${GATE_START//\[RUN_ID\]/$GATE_RUN_ID}"
-GATE_RUN="$(gate_env "$BASH" -euo pipefail -c "${GATE_START%$'\n'} --poll 1")" || fixture_failed gate-worker-run
-GATE_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$GATE_RUN")"
-assert_contains "$(live "$RESTACK_DOC" "$RECORD" "$GATE_WT" main "$GATE_DIR")" 'verdict=pending' 'the admitted worker run leaves required CI pending'
-assert_eq "$(cat "$GATE_WT/tmp/gate-selected")" ran 'the admitted worker run executes the candidate selector once'
-gate_rc=0
-GATE_OUT="$(submit_gate "$PUBLISHER")" || gate_rc=$?
-assert_eq "$gate_rc $GATE_OUT" "0 admitted $GATE_HEAD ci" "the installed reader's worker pass publishes the exact candidate"
-gate_rc=0
-restack_gate "$PUBLISHER" || gate_rc=$?
-assert_eq "$gate_rc" 0 "the installed reader's worker pass publishes the exact restacked tree"
-assert_eq "$(cat "$GATE_WT/tmp/gate-selected")" ran 'publication reads the pass without running the selector again'
-gate_rc=0
-submit_gate "$STALE_PUBLISHER" >/dev/null 2>&1 || gate_rc=$?
-assert_eq "$gate_rc" 1 'a publisher whose reader predates worker_pass holds the candidate'
-gate_rc=0
-restack_gate "$STALE_PUBLISHER" || gate_rc=$?
-assert_eq "$gate_rc" 1 'a publisher whose reader predates worker_pass holds the restack'
 echo '=== step 3 proof: the block prints the reader reply and holds a missing answer ==='
 # merge_proof DOC WT [merge|submit] — run DOC's restack proof block for the
 # pushed HEAD of WT, reached by the merge caller (steps 1-4) or by

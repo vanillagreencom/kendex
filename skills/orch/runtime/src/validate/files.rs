@@ -271,6 +271,7 @@ impl RunFile {
             ci_fallback: (!self.get("ci-fallback").is_empty())
                 .then(|| self.get("ci-fallback").into()),
             ci_event: None,
+            queue_deferred: None,
             class_fallback: None,
             reused: (!self.get("pass-run").is_empty()).then(|| Reused::PassRun {
                 run_dir: self.get("pass-run").into(),

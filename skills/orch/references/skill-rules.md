@@ -157,7 +157,7 @@ Spawn parameters for each Codex surface: [codex-runtime.md § Spawning Codex col
 
 ### Round Closure
 
-The orchestrator owns round closure. Every dev or QA delegation runs these steps. The delegating workflow (`dev-start.md` § 2, `dev-fix.md` § 2 step 4, `review-pr-comments.md` § 6.1) holds each command in its order.
+The orchestrator owns round closure. Every dev or QA delegation runs these steps. The delegating workflow (`dev-start.md` § 2, `dev-fix.md` § 2 step 4, `review-pr-comments.md` § 6.1, `submit-pr.md` § Validation-only publication round) holds each command in its order.
 
 1. **Mint the round token** through the workflow's `begin-round` request to `orch-runtime op`, immediately before delegating. Its id is the delegation's `Round ID:` line.
 2. **Stamp a fix round.**

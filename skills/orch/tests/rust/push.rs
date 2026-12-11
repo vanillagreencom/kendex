@@ -1586,6 +1586,89 @@ esac
         assert!(repo.read().get("restack_landing").is_none());
     }
 
+    /// Under a declaration naming a selector and a CI context, a branch
+    /// publication sends only the exact head the admitted worker's result
+    /// authorizes over the base it lands on. The publisher's runtime, run
+    /// from the main checkout, reads that result from the item's record,
+    /// and the request's own arguments never rebase the head.
+    #[test]
+    fn a_gated_branch_publication_sends_only_the_head_the_worker_authorized() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        repo.link_agents();
+        let gated = [
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
+        ];
+        let push = |args: &[&str]| {
+            repo.op_env(
+                &repo.item,
+                &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":args}),
+                &gated,
+            )
+        };
+        // The admitted worker's selector pass at the head's tree over the
+        // base it lands on, as the validation entry records it.
+        let worker_pass = |head: &str| {
+            let tree = git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
+            let base = git(&repo.wt, &["merge-base", head, "origin/main"]);
+            json!({
+                "kind": "validate", "round_id": "r1", "start": 10, "end": 11, "outcome": "pass",
+                "run_dir": repo.wt.join("tmp/dev-validate-1").display().to_string(),
+                "proof": {
+                    "tree": tree, "head": head, "base": base, "mode": "ci", "caller": "dev",
+                    "cmd": "sh selector.sh", "class": "standard", "docs_only": false,
+                    "paths_hash": "", "scoped": true, "selection": "subset",
+                    "finding_prefix": "", "poll_secs": 1, "class_base": base,
+                    "ci_event": "pull_request",
+                },
+            })
+        };
+        let unproved = |out: &Output, cause: &str| {
+            let line = refusal(out);
+            assert!(
+                line.contains("selector-worker-unproved")
+                    && line.contains(&format!("cause={cause}")),
+                "{cause}: {}",
+                stderr(out)
+            );
+        };
+
+        repo.record(json!({}));
+        unproved(&push(&["--no-rebase"]), "unproved");
+        assert_eq!(repo.remote("ken-1"), "");
+
+        let head = repo.head();
+        repo.record(json!({"stages": [worker_pass(&head)]}));
+        let sent = result(&push(&["--no-rebase"]));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], head, "{sent}");
+        assert_eq!(repo.remote("ken-1"), head);
+
+        // The base moved after the proof: the exact head is refused, never
+        // rebased into a tree no worker validated.
+        let revised = commit(&repo.wt, "feature", "revised\n", "revise");
+        repo.record(json!({"stages": [worker_pass(&revised)]}));
+        let read_base = git(&repo.wt, &["rev-parse", "origin/main"]);
+        repo.advance("base-moved");
+        // The checkout last read the base before it moved.
+        git(
+            &repo.wt,
+            &["update-ref", "refs/remotes/origin/main", &read_base],
+        );
+        let refused = result(&push(&[]));
+        assert_eq!(refused["push"]["status"], "failed", "{refused}");
+        assert!(
+            refused["push"]["stderr"]
+                .as_str()
+                .is_some_and(|text| text.contains("worktree-push-candidate-base-conflict")),
+            "{refused}"
+        );
+        assert_eq!(repo.remote("ken-1"), head);
+        git(&repo.wt, &["fetch", "-q", "origin"]);
+        unproved(&push(&[]), "base-behind");
+        assert_eq!(repo.remote("ken-1"), head);
+    }
+
     #[test]
     fn a_field_the_mode_cannot_honour_refuses_before_any_push() {
         let repo = Repo::new("KEN-1", "");

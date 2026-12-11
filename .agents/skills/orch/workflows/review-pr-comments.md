@@ -470,10 +470,8 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    .agents/skills/orch/scripts/orch-runtime pr view [WORKTREE_PATH] [PR_NUMBER] --json number,url,headRefName,state,autoMergeRequest
    ```
 
-   Bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Where the worktree declares `DEV_VALIDATE_SELECTION_CMD`, apply [submit-pr.md § 1.1](submit-pr.md#11-preflight) to `[FIX_HEAD]` as its candidate, from candidate binding through the proof gate, before either publication below. A held gate pushes nothing.
-
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
-   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}`, or as the candidate request [submit-pr.md § 2](submit-pr.md#2-push-and-submit) step 1 writes after a `worker_pass` proof, without `--set-upstream`. Run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
+   - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
    - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
 
    ```bash
@@ -485,13 +483,7 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    - Before § 6.3's `Fixed in` reply or § 8's `fix` entry uses one, resolve it through workflow state's `rebase_map`. Follow the chain until no key matches.
    - A chain that ends in `dropped` puts no SHA in the reply, and puts `dropped:[COMMIT_SHA]` in the entry.
 
-3. With any other `pr_order`, a caller with no admitted bound pushes the exact commit to origin:
-
-   ```bash
-   git -C "[WORKTREE_PATH]" push origin "[FIX_HEAD]:refs/heads/[PR_BRANCH]"
-   ```
-
-   A bounded lane confirms the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to the triage request file from step 2, or step 2's candidate request after a `worker_pass` proof. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
+3. With any other `pr_order`, bind the fix commit as `[FIX_HEAD]` and the pull request's head branch as `[PR_BRANCH]`. Confirm the checkout is on `[PR_BRANCH]` at `[FIX_HEAD]`. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to the triage request file from step 2. Run that step's command and any retry with `BOT_REMOTE_NAME=origin`, a caller with no admitted bound included, so the publication owner's gate holds every fix push. Use the same exact-identity checks with origin and `refs/heads/[PR_BRANCH]`.
 
    After the push, read the named pull request again:
 
