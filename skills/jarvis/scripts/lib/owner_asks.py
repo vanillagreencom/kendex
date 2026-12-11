@@ -1861,7 +1861,8 @@ def asker_names(source, pinned=None):
     """The asker name of each ask outside the home's own mailbox, by its
     encoded identity. A name in PINNED stands: an ask with a recorded origin
     keeps its identity when its checkout moves, and the page revision digests
-    the name, so the name the main first listed stays until the ask closes."""
+    the name, so the name the main first read for an ask stays until the ask
+    closes."""
     pinned = pinned or {}
     names = {}
     for mailbox in source["mailboxes"]:
@@ -1926,9 +1927,9 @@ def source_rows(source, names=None):
             if not mailbox.get("own"):
                 name = names[encoded(identity)]
             elif isinstance(ask.get("source_ref"), str):
-                name = names.get(ask["source_ref"], "Jarvis")
+                name = names.get(ask["source_ref"], asker(mailbox))
             else:
-                name = "Jarvis"
+                name = asker(mailbox)
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
                 what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
             row = rows[digest(identity)]

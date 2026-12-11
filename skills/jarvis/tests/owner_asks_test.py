@@ -1230,10 +1230,11 @@ class PublicOwnerAsks(MailWorld):
         # and so it does under a trailing line feed. A repository git cannot
         # read may hold asks, so it makes the list unavailable. Git's trace
         # output ahead of its die text leaves the outcome as it was.
-        cases = [("outside-git", "plain", False), ("outside-git-traced", "plain", False), ("git-metadata", "bare", False),
-                 ("carriage\rreturn", "project", True), ("trailing\n", "project", False),
-                 ("dangling-gitfile", "dangling", None)]
-        for name, kind, asked in cases:
+        cases = [("outside-git", "plain", False, None), ("outside-git-traced", "plain", False, None),
+                 ("git-metadata", "bare", False, None),
+                 ("carriage\rreturn", "project", True, "carriage\\rreturn overseer"),
+                 ("trailing\n", "project", False, None), ("dangling-gitfile", "dangling", None, None)]
+        for name, kind, asked, shown in cases:
             with self.subTest(folder=name):
                 folder = self.root / "registered" / name
                 if kind == "project":
@@ -1263,7 +1264,7 @@ class PublicOwnerAsks(MailWorld):
                 self.assertEqual([row["what"] for row in page["rows"]], expected)
                 # The name a page row shows escapes what it cannot carry.
                 self.assertEqual([row["askedBy"]["name"] for row in page["rows"]],
-                                 [ascii(name)[1:-1] + " overseer"] * len(expected))
+                                 [shown] * len(expected))
 
     def test_checkout_supplies_data_never_code_or_settings(self):
         # The folder ends like a plain-row worktree note; the registry's
