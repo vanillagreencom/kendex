@@ -62,6 +62,69 @@ impl World {
             &worktree,
             &["update-ref", "refs/remotes/origin/main", "HEAD"],
         );
+        World::holding(dir, state, worktree)
+    }
+
+    /// A world whose worktree is a lane the worktree skill's own `create`
+    /// made for the item from `main`, a checkout on the queue-only
+    /// settings with a bare origin, under `root`.
+    fn lane() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let state = root.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // gh's answer for a branch with no pull request.
+        support::write_executable(
+            &bin.join("gh"),
+            "#!/bin/sh\n[ \"$1 $2\" = 'pr list' ] || exit 4\n",
+        );
+        let origin = root.join("origin.git");
+        let main = root.join("main");
+        fs::create_dir_all(&main).unwrap();
+        git(&root, &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        git(&main, &["init", "-q", "-b", "main"]);
+        for repo in [&origin, &main] {
+            git(repo, &["config", "gc.auto", "0"]);
+            git(repo, &["config", "maintenance.auto", "false"]);
+        }
+        fs::write(
+            main.join("kendex.settings.toml"),
+            format!("{QUEUE_ONLY_SETTINGS}WORKTREE_DEFAULT_BRANCH = \"main\"\nWORKTREE_BASE_DIR = \"../trees\"\n"),
+        )
+        .unwrap();
+        fs::write(main.join(".gitignore"), "tmp\n.agents\n").unwrap();
+        fs::write(main.join("queue.rs"), "original\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "base"]);
+        git(
+            &main,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(&main, &["push", "-qu", "origin", "main"]);
+        let out = World::worktree_cli(&root, &["create", ITEM_ID]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let worktree = PathBuf::from(text(&out).lines().last().unwrap_or_default());
+        fs::create_dir_all(worktree.join("tmp")).unwrap();
+        support::install_orch_scripts(&worktree);
+        World::holding(dir, state, worktree)
+    }
+
+    /// The worktree skill run from the lane world's `main` under `root`.
+    fn worktree_cli(root: &Path, args: &[&str]) -> Output {
+        program(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../worktree/scripts/worktree"))
+            .args(args)
+            .env("ORCH_RUNTIME_BINARY", support::binary())
+            .env("PATH", tool_path(&[&root.join("bin")]))
+            .current_dir(root.join("main"))
+            .output()
+            .unwrap()
+    }
+
+    /// The world over `worktree`, the item's record naming it.
+    fn holding(dir: tempfile::TempDir, state: PathBuf, worktree: PathBuf) -> World {
+        let root = dir.path().canonicalize().unwrap();
         let item = support::item_record(&state, ITEM_ID);
         fs::write(
             &item,
@@ -6145,6 +6208,87 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
             assert_eq!(field(&record, "ci-fallback"), "rules-unread");
             assert!(!selected.exists());
         }
+    }
+}
+
+/// The worktree skill's own moves: a guarded restack stops on a conflict
+/// and `restack skip` drops the branch's only commit, then each clean
+/// guarded retry onto a moved base replays nothing. The landing admitted at
+/// the dropped tip still holds, the first conflict run narrows from that
+/// tip, and publication accepts the candidate.
+#[test]
+fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() {
+    for retries in [1, 2] {
+        let w = World::lane();
+        let main = w.root.join("main");
+        let ci = ci_world(&w, "queue-required");
+        git(&w.worktree, &["push", "-q", "origin", "HEAD:main"]);
+        git(&main, &["pull", "-q", "--ff-only", "origin", "main"]);
+        let original = w.commit_files(&[("queue.rs", "mine\n")]);
+        let upstream = |files: &[(&str, &str)]| {
+            for (name, text) in files {
+                fs::write(main.join(name), text).unwrap();
+                git(&main, &["add", name]);
+            }
+            git(&main, &["commit", "-q", "-m", "upstream"]);
+            git(&main, &["push", "-q", "origin", "main"]);
+            git(&main, &["rev-parse", "HEAD"])
+        };
+        let worktree = |args: &[&str]| World::worktree_cli(&w.root, args);
+        let landing = json!({"op":"record-push","mode":"check-live-round","landing":true,
+                             "worktree":w.worktree});
+        let mut item = w.state();
+        item["dev_round_id"] = Value::Null;
+        w.write_state(&item);
+        let mut base = upstream(&[
+            ("queue.rs", "upstream\n"),
+            ("upstream-only.rs", "pub fn on_base() {}\n"),
+        ]);
+        ok(&w.op(&landing, &[]));
+        let paused = worktree(&["create", ITEM_ID, "--restack"]);
+        assert_eq!(paused.status.code(), Some(1), "{}", stderr(&paused));
+        let skipped = worktree(&["restack", "skip", ITEM_ID]);
+        assert!(skipped.status.success(), "{}", stderr(&skipped));
+        for retry in 0..retries {
+            base = upstream(&[(
+                "upstream-only.rs",
+                &format!("pub fn advanced_{retry}() {{}}\n"),
+            )]);
+            let retried = worktree(&["create", ITEM_ID, "--restack"]);
+            assert!(retried.status.success(), "{}", stderr(&retried));
+            assert_eq!(w.head(), base);
+        }
+        // Retries run again without a new admission keep the landing only
+        // through the map.
+        ok(&w.op(&landing, &[]));
+        assert_eq!(
+            w.state()["restack_landing"]["original"],
+            original,
+            "{retries}"
+        );
+
+        let selected = w.root.join("selected");
+        let out = w.conflict_run(&ci, &base, "0", &selected);
+        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let dir = directory(&out);
+        let record = read_record(&w, &dir);
+        let class_log = run_file(&dir, "class.log");
+        let comparison = field(&record, "class-base");
+        assert!(
+            class_log.lines().any(|line| line
+                == format!(
+                    "restack-conflict-source: head={original} narrowed=true comparison={comparison}"
+                )),
+            "{retries}: {class_log}"
+        );
+        assert_eq!(field(&record, "verdict"), "pending", "{retries}: {record}");
+        assert_eq!(
+            run_file(&dir, "paths"),
+            "queue.rs\n",
+            "{retries}: {class_log}"
+        );
+        assert_eq!(fs::read_to_string(&selected).unwrap(), "queue.rs\n");
+        assert_eq!(w.conflict_publication(&base, &base, &base, &[]), "exact");
     }
 }
 
