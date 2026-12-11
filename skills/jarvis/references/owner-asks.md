@@ -79,7 +79,7 @@ The `answered` view lists the questions the owner answered, newest answer first,
 - Its `answer` holds the owner's `text`, `at`, when the answer landed, and `channel`.
 - The row shortens the question and the answer text past `ANSWER_CHARS`.
 
-`channel` names the route by the answer's delivery identity:
+The answer's delivery identity names `channel`, except for a console answer. For a console answer, the main records whether the console is on the main or on a satellite when it accepts the request:
 
 | `channel` | Route |
 |---|---|
@@ -95,7 +95,7 @@ Every channel's answer lands in the ask's own mailbox. A `list` or `render` that
 - A console Reply or Done enters the view when the main accepts it. The read that later finds it in the mailbox keeps that row and its channel, so the answer appears once.
 - The answer recorded on an original from its home copy repeats the copy's answer and adds no row.
 
-The main keeps the answers in its `owner-asks.json` record ([home layout](home-layout.md)), so they survive a restart and the ask's closing. It keeps the newest `ANSWERED_ROWS`, 100, and none older than `ANSWERED_SECONDS`, 30 days, both set in `scripts/lib/owner_asks.py`. Every list and action reads and rewrites that record whole, so its size costs each call. An older decision stays in its own conversation.
+The main keeps the answers in its `owner-asks.json` record ([home layout](home-layout.md)), so they survive a restart and the ask's closing. It keeps the newest `ANSWERED_ROWS`, 100, and none older than `ANSWERED_SECONDS`, 30 days, both set in `scripts/lib/owner_asks.py`. Every list and action reads that record whole and rewrites it whole whenever it changes, so its size costs each call. An older decision stays in its own conversation.
 
 An answer that no `list` or `render` reads before mailbox compaction archives it is not kept. Compaction keeps a closed exchange at least seven days by default.
 

@@ -57,7 +57,6 @@ RENDER_HEADER = "kendex-owner-asks-v1\n"
 READ_PHASES = {"ssh-start": "the SSH session startup", "login-shell": "sudo and the login shell",
                "package-start": "the mailbox reader startup", "mailbox-read": "the mailbox read"}
 READ_PHASE_PREFIX = "owner-asks: phase="
-VIEWS = ("active", "snoozed", "answered")
 # Slack /asks and Home show what still waits on the owner.
 RENDER_VIEWS = ("active", "snoozed")
 PAGE_READING = ("revision", "observedAt", "activeCount", "snoozedCount")
@@ -69,7 +68,7 @@ PAGE_ROW_FIELDS = {
     "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
-    "threadRef": "Opaque conversation reference",
+    "threadRef": "Opaque conversation reference. Not in the answered view",
     "state": "open, checking or snoozed; answered in the answered view",
     "snoozedUntil": "Snooze time, or null. Not in the answered view",
     "actions": "Available actions with allowed and reason for each. Not in the answered view",
@@ -87,17 +86,19 @@ PAGE_ROW_FIELDS = {
 # or drops the copy of a row that cannot fit a page whole.
 ANSWER_CHARS = 1000
 # The answered view's record lives in owner-asks.json, which every list and
-# action reads and rewrites whole under the home's lock, so its size is paid
-# on each call. Each kept answer holds at most ANSWER_CHARS of the question
-# and of the reply, so these bounds keep the record near a megabyte at worst;
-# an older decision stays in its own conversation.
+# action reads whole under the home's lock and rewrites whole whenever it
+# changes, so its size is paid on each call. Each kept answer holds at most
+# ANSWER_CHARS of the question and of the reply; an older decision stays in
+# its own conversation.
 ANSWERED_ROWS = 100
 ANSWERED_SECONDS = 30 * 24 * 60 * 60
 # The question fields an answered row keeps from the row it was asked in.
 ANSWERED_FIELDS = ("id", "kind", "what", "askedBy", "askedAt", "link", "askType", "title", "summary")
-# The delivery identity of an owner answer names its channel. The console's
-# answers carry this prefix (Sources.answer). The Slack relay keys each owner
-# message with its channel:ts, matched as the slack package's relay matches it.
+# The delivery identity of an owner answer names its channel, except whether
+# a console answer came from the main or a satellite, which the main records
+# when it accepts the request. The console's answers carry this prefix
+# (Sources.answer). The Slack relay keys each owner message with its
+# channel:ts, matched as the slack package's relay matches it.
 CONSOLE_DELIVERY = "owner-ask-"
 SLACK_DELIVERY = re.compile(r"[CDG][A-Z0-9]+:[0-9]+\.[0-9]+")
 # Both first pages reuse one collection, including when it is partial.
@@ -335,8 +336,10 @@ for common in ${seen[@]+"${seen[@]}"}; do
         fi
         # A close removes the ask from pending. Only a whole outward read
         # can recover private updates folded onto an older, now-closed ask,
-        # or the ask a new answer names when it is no longer pending.
-        if [ "${outward_count:-0}" -gt 0 ]; then
+        # or the ask a new answer names when it is no longer pending. The
+        # answers read takes the inward box first even with no outward
+        # cursor, so an ask that an answer it read names is in the outward read.
+        if [ "${outward_count:-0}" -gt 0 ] || [ "${read_answers:-false}" = true ]; then
           read_inward_events "$saved_count" "$saved_first"
           closed="$(jq -Rn --argjson answers "${read_answers:-false}" '
             any(inputs | select(input_line_number > 1) | fromjson; .mail_class == "close" or ($answers and .kind == "answer"))' \
@@ -2070,12 +2073,14 @@ def keep_answers(state, found, now):
 
     One answer stands per ask. An answer already kept under the same delivery
     identity stands, so a console answer a later read finds again keeps the
-    channel it was sent from. A later answer to the same ask replaces it."""
+    channel it was sent from. A later answer to the same ask replaces it,
+    keyless answers included: an answer sent with no delivery identity names
+    none to match."""
     kept = state.get("answered", {})
     before = encoded(kept)
     for key, delivery, row in found:
         held = kept.get(key)
-        if held is None or (held["delivery"] != delivery
+        if held is None or (not (held["delivery"] and held["delivery"] == delivery)
                             and instant(held["row"]["answer"]["at"]) <= instant(row["answer"]["at"])):
             kept[key] = {"delivery": delivery, "row": row}
     recent = sorted((item for item in kept.items() if now - instant(item[1]["row"]["answer"]["at"]) <= ANSWERED_SECONDS),
@@ -2442,6 +2447,9 @@ class OwnerAsks:
         delivered = self.sources.deliver(entry["route"], entry["body"], entry["key"], retry)
         # Only a new read shows what the delivery settled, or that the ask had closed.
         self.forget(state)
+        # The question waits beside an unconfirmed send alone; the settled
+        # entry stays only as the retry receipt.
+        question = entry.pop("question", None)
         if not delivered:
             entry["receipt"] = self.receipt(request, "refused", "closed",
                                             "This ask is closed in its mailbox, so this request added nothing to it.")
@@ -2455,11 +2463,11 @@ class OwnerAsks:
             state["deltas"][key] = {"checking": True, "answer": answer}
             # A delivery saved by an earlier version carries no question; the
             # next read with answers finds its answer in the mailbox.
-            if "question" in entry:
+            if question is not None:
                 # The main runs with this set only for a satellite's call.
                 channel = "another-computer" if os.environ.get("JARVIS_OWNER_ASK_MAIN") else "console"
                 keep_answers(state, [(key, CONSOLE_DELIVERY + entry["key"],
-                                      dict(entry["question"], answer=dict(answer, channel=channel)))], self.clock())
+                                      dict(question, answer=dict(answer, channel=channel)))], self.clock())
             entry["receipt"] = self.receipt(request, "accepted", "checking")
         self.session.write(state)
         return entry["receipt"]

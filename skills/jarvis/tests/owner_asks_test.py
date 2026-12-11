@@ -576,6 +576,9 @@ class OwnerAsksContract(unittest.TestCase):
                 self.source.data["mailboxes"][0]["asks"][0]["text"] += " edited"
                 receipt = self.act(action, row, "uncertain", text="Yes")
                 self.assertEqual(receipt["kind"], "accepted")
+                # The settled retry lands the question it was asked with.
+                self.assertEqual([(answered["what"], answered["answer"]["channel"]) for answered in self.page("answered")["rows"]],
+                                 [(row["what"], "console")])
                 first, retry = self.source.deliveries
                 self.assertEqual((retry["key"], retry["body"], retry["route"], retry["retry"]),
                                  (first["key"], first["body"], first["route"], True))
@@ -657,6 +660,11 @@ class OwnerAsksContract(unittest.TestCase):
         mailbox["answered"][0] = answered(open_ask, "No, hold it", -2 * owner_asks.COLLECTION_SECONDS, "C0ABC123:1793494990.000100")
         del mailbox["answered"][1:]
         self.assertEqual(view(), [("Mailbox question", "No, hold it", "slack"), *expected[:2]])
+        # A chat answer sent with --sender owner carries no delivery identity.
+        # A later keyless answer replaces an earlier keyless one.
+        mailbox["answered"].append(answered(asked("closed-b"), "No, use B", -3 * owner_asks.COLLECTION_SECONDS, None))
+        self.assertEqual(view(), [("Question closed-b", "No, use B", "other"),
+                                  ("Mailbox question", "No, hold it", "slack"), expected[1]])
 
         # The bound: the newest ANSWERED_ROWS answers, none older than ANSWERED_SECONDS.
         self.owner.session.path.unlink()
@@ -1106,7 +1114,8 @@ class PublicOwnerAsks(MailWorld):
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
 
     def test_console_and_slack_answers_each_land_once_in_the_answered_view(self):
-        questions = {"console": "Ship the console build?", "slack": "Ship the Slack build?"}
+        questions = {"console": "Ship the console build?", "slack": "Ship the Slack build?",
+                     "ruling": "Ship the delegated build?"}
         asks = {channel: self.mail(self.home, "ask", question, "--to", "owner", "--options", "yes,no", "--reserved")
                 for channel, question in questions.items()}
         result, page = self.run_cli()
@@ -1118,6 +1127,8 @@ class PublicOwnerAsks(MailWorld):
         # owner's, under its channel:ts delivery identity.
         self.mail(self.home, "send", "no", "--re", asks["slack"], "--sender", "owner",
                   "--delivery-id", "C0ABC123:1793494770.000100")
+        # A ruling Jarvis gives under delegated authority is not the owner's answer.
+        self.mail(self.home, "send", "yes", "--re", asks["ruling"], "--sender", "jarvis")
         for ask in asks.values():
             self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
         expected = sorted([(questions["console"], "Jarvis", "yes", "console"), (questions["slack"], "Jarvis", "no", "slack")])
@@ -2369,6 +2380,46 @@ fi
                      origin).check_returncode()
         reply = self.queue_notice_reply(notice, 5)
         delivered([f"{name} whole" for name in paths], reply, 5)
+
+    def test_control_answers_read_keeps_an_answer_that_lands_between_its_box_reads(self):
+        origin = make_project(self.root / "origin")
+        self.register(self.registry, self.home)
+        account = self.root / "control-account"
+        control_account(self.executable, self.bin, account, [origin])
+        (self.home / "kendex.settings.toml").write_text(
+            '[env]\nJARVIS_CONTROL_HOST="fixture"\nJARVIS_CONTROL_USER="overseer"\n')
+        self.ssh('#!/bin/sh\nexec sh -c "$2"\n')
+        box = origin / "tmp/lane-mail/overseer"
+        box.mkdir(parents=True)
+        at = owner_asks.iso(time.time())
+        question = {"id": "raced-ask", "kind": "ask", "at": at, "from": "overseer", "to": "owner",
+                    "ask_type": "decision", "reserved": True, "options": ["yes", "no"], "text": "Raced question?"}
+        answer = {"id": "raced-answer", "kind": "answer", "at": at, "from": "owner", "re": "raced-ask",
+                  "delivery_id": "C0ABC123:1793494770.000100", "by": "text", "sender": "owner", "text": "yes"}
+        # The first refresh has no cursor. A question and its answer land as
+        # its inward read begins; the answer must not pass with the cursor.
+        race, startup = self.root / "race", self.root / "startup"
+        race.touch()
+        startup.write_text('''(
+if [ "${0##*/}" = lane-mail ] && [ "${1:-}" = events ] && [ "$PWD" = "$CONTROL_ORIGIN" ] && [ -f "$RACE" ] &&
+    case " $* " in *" --box to-lane "*) true ;; *) false ;; esac; then
+    rm -f -- "$RACE"
+    printf '%s\\n' "$RACED_ASK" >> "$RACED_BOX/to-overseer.jsonl"
+    printf '%s\\n' "$RACED_ANSWER" >> "$RACED_BOX/to-lane.jsonl"
+fi
+)
+''')
+        self.env.update(ACCOUNT=str(account), BASH_ENV=str(startup), RACE=str(race), CONTROL_ORIGIN=str(origin),
+                        RACED_BOX=str(box), RACED_ASK=json.dumps(question), RACED_ANSWER=json.dumps(answer),
+                        XDG_CONFIG_HOME=str(self.root / "config"), XDG_DATA_HOME=str(self.root / "data"),
+                        XDG_CACHE_HOME=str(self.root / "cache"))
+        for read in ("raced", "next"):
+            with self.subTest(read=read):
+                result, page = self.run_cli(view="answered")
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertFalse(race.exists())
+                self.assertEqual([(row["what"], row["answer"]["text"]) for row in page["rows"]],
+                                 [("Raced question?", "yes")])
 
     def test_presented_delivery_continues_after_an_origin_read_times_out(self):
         remote, _, failed_notice = self.owner_presentation(stable=True, destination="ssh:fixture")
