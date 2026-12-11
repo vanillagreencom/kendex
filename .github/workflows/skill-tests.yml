@@ -1216,8 +1216,18 @@ jobs:
           if [ "$renewal" = "$renewal_suite" ]; then
             # Ordinary cargo runs ignore this row: it launches Bubblewrap
             # inside the fixture's namespaces, then renews the lane's token.
-            cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
-              --ignored --exact confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
+            # Cargo exits 0 when --exact matches nothing, so the step also
+            # requires the row's passed line.
+            renewal_test=confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
+            status=0
+            output="$(cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
+              --ignored --exact --format pretty --color never "$renewal_test")" || status=$?
+            printf '%s\n' "$output"
+            [ "$status" -eq 0 ] || exit "$status"
+            if ! grep -Fxq -- "test $renewal_test ... ok" <<<"$output"; then
+              printf 'Focused Cargo test did not pass: %s\n' "$renewal_test" >&2
+              exit 1
+            fi
           fi
 
       # ---- shards: orch-state, orch-rest ---------------------------------
