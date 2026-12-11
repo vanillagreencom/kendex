@@ -722,6 +722,15 @@ fn identity_of(lane: &Lane) -> Option<Identity> {
     })
 }
 
+/// The epoch second the lane's current attempt began: `session_since`,
+/// else `launched_at`, since a relaunch keeps the first `launched_at`.
+fn attempt_start(lane: &Lane) -> Option<u64> {
+    lane.session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(clock::epoch_secs)
+}
+
 fn identity_word(identity: Option<&Identity>) -> String {
     identity.map_or_else(|| "none".to_owned(), |i| format!("{}:{}", i.pid, i.start))
 }
@@ -2692,15 +2701,17 @@ fn copilot_note(lane: &Lane, pass: &Pass) -> Option<String> {
 }
 
 /// The wall: the `usage-limit` row keyed to the identity it was judged for,
-/// the screen's age against the live process's start, the reset the banner
+/// the screen's age against the live process's start, else the attempt's
+/// where no process is recorded, the reset the banner
 /// names, the account wall record, the route (the pick, and under `auto`
 /// the relaunch) while the reset is ahead and the wake's resume once it
 /// passed, then the line once per reported event with the banner window
 /// under it; the row keeps the screen's hash, so a resumed turn that ended
-/// at the same banner is told once. The state the lane takes for the kind
-/// loops: walled where the wall stands, unjudged where it is an older
-/// screen or could not be judged; and what the record's wall transition is
-/// told.
+/// at the same banner is told once. A screen whose age cannot be judged is
+/// told once with its cause and goes no further. The state the lane takes
+/// for the kind loops: walled where the wall stands, unjudged where it is an
+/// older screen or could not be judged; and what the record's wall
+/// transition is told.
 #[allow(
     clippy::too_many_arguments,
     reason = "the wall's inputs are the observation, the judge's three words, the slice, the pass, the cap and the sink"
@@ -2752,21 +2763,64 @@ fn wall(
     };
     let age = match source {
         WallSource::Rows => WallAge::Current,
-        WallSource::Pane => match &obs.identity {
-            Some(identity) => observe::wall_age(first_seen, &(pass.readers.start_epoch)(identity)),
-            None => WallAge::Unjudged {
-                cause: "identity-unrecorded",
-            },
-        },
+        WallSource::Pane => {
+            let started = match &obs.identity {
+                Some(identity) => (pass.readers.start_epoch)(identity),
+                // A hosted launch records no process on this machine; its
+                // attempt's start dates the screen instead, so a banner a
+                // resumed session redraws from before it stays history.
+                None => attempt_start(obs.lane).map_or(
+                    Reading::Unreadable {
+                        cause: "start-unrecorded",
+                    },
+                    Reading::Live,
+                ),
+            };
+            observe::wall_age(first_seen, &started)
+        }
     };
     let auth = kind == WallKind::Auth;
+    let identity = identity_word(obs.identity.as_ref());
+    // The reset the banner states decides which event this is: pinned to the
+    // first sighting, never to this pass, so a dayless clause names the day
+    // the wall was seen on; a login wall has no reset.
+    let reset_of = |channel| {
+        if auth {
+            None
+        } else {
+            let report = account_wall::harness_own_limit(text, channel);
+            reset::reported_epoch(text, report, first_seen, pass.readers.zone)
+        }
+    };
     let evidence = match age {
         WallAge::Current => source,
         WallAge::Older | WallAge::Unjudged { .. } if auth && obs.current_auth_row() => {
             WallSource::Rows
         }
         WallAge::Older => return unjudged("wall-predates-process"),
-        WallAge::Unjudged { cause } => return unjudged(cause),
+        WallAge::Unjudged { cause } => {
+            // A banner the watch cannot date may be an earlier process's
+            // screen: it is neither routed nor recorded on the account, but
+            // left to the overseer, told once per banner, identity and cause.
+            let mark = format!("unjudged:{cause}");
+            if !(same_banner && prior.get(2) == Some(&identity) && prior.get(3) == Some(&mark)) {
+                out.events.push(Event::UsageLimit {
+                    passed: false,
+                    line: wall_line(obs, auth, reset_of(WallChannel::Pane)),
+                });
+                out.events
+                    .push(Event::Tail(format!("wall-unjudged cause={cause}")));
+                out.events.extend(payload(
+                    banner_payload(slice, banner, cap).unwrap_or_default(),
+                ));
+                out.changes.push(set(
+                    "usage-limit",
+                    lane,
+                    format!("{first_seen}|{hash}|{identity}|{mark}"),
+                ));
+            }
+            return unjudged(cause);
+        }
     };
     // Keep the pane's original sighting and hash for its age check,
     // deduplication and standing pause.
@@ -2780,20 +2834,11 @@ fn wall(
         },
         source: evidence,
     };
-    let identity = identity_word(obs.identity.as_ref());
-    // The reset the banner states decides which event this is: pinned to the
-    // first sighting, never to this pass, so a dayless clause names the day
-    // the wall was seen on; a login wall has no reset.
     let channel = match evidence {
         WallSource::Pane => WallChannel::Pane,
         WallSource::Rows => WallChannel::Row,
     };
-    let reset_at = if auth {
-        None
-    } else {
-        let report = account_wall::harness_own_limit(text, channel);
-        reset::reported_epoch(text, report, first_seen, pass.readers.zone)
-    };
+    let reset_at = reset_of(channel);
     let passed = reset_at.is_some_and(|at| at <= pass.now);
     let reported = format!(
         "usage-limit{}{}",
@@ -2850,27 +2895,7 @@ fn wall(
         })
         .err()
         .map(|e| e.to_string());
-    // The line's body: the lane, the account it spends where one is
-    // named (an ended sign-in's the home its inherited credentials ran
-    // under where the record names none), `resets=` where read,
-    // `wall_kind=auth`.
-    let mut line = lane.clone();
-    let named = if auth {
-        spent_account(obs.lane)
-    } else {
-        Some(account.as_str()).filter(|a| !a.is_empty())
-    };
-    if let Some(named) = named {
-        line.push(' ');
-        line.push_str(named);
-    }
-    if let Some(at) = reset_at {
-        line.push_str(" resets=");
-        line.push_str(&clock::iso_utc(at));
-    }
-    if auth {
-        line.push_str(" wall_kind=auth");
-    }
+    let line = wall_line(obs, auth, reset_at);
     if quiet && !rewalled && held.is_none() {
         // A wall no relaunch took is walked again on each later pass under
         // the same banner, before its reset and after it while the lane
@@ -2999,6 +3024,30 @@ fn wall(
         format!("{first_seen}|{hash}|{identity}|{reported}|{screen}|{retry}|{said}"),
     ));
     (walled, observed)
+}
+
+/// A wall line's body: the lane, the account it spends where one is named
+/// (an ended sign-in's the home its inherited credentials ran under where
+/// the record names none), `resets=` where read, `wall_kind=auth`.
+fn wall_line(obs: &Observed, auth: bool, reset_at: Option<u64>) -> String {
+    let mut line = obs.name.clone();
+    let named = if auth {
+        spent_account(obs.lane)
+    } else {
+        obs.lane.account.as_deref().filter(|a| !a.is_empty())
+    };
+    if let Some(named) = named {
+        line.push(' ');
+        line.push_str(named);
+    }
+    if let Some(at) = reset_at {
+        line.push_str(" resets=");
+        line.push_str(&clock::iso_utc(at));
+    }
+    if auth {
+        line.push_str(" wall_kind=auth");
+    }
+    line
 }
 
 /// What the wall route did with a walled lane.
@@ -3964,12 +4013,7 @@ fn unstarted_stall(lane: &Lane, pass: &Pass, out: &mut Produced) {
             && intent.outcome == Outcome::NotStarted
             && intent.reconciled.is_none()
     });
-    let begun = lane
-        .session_since
-        .as_deref()
-        .or(lane.launched_at.as_deref())
-        .and_then(clock::epoch_secs);
-    let Some(begun) = begun.filter(|_| !launching) else {
+    let Some(begun) = attempt_start(lane).filter(|_| !launching) else {
         out.changes.push(clear("start-stalled", &name));
         return;
     };

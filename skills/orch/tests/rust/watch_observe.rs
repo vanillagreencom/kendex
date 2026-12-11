@@ -778,6 +778,50 @@ fn a_usage_limit_screen_is_reported_once_and_an_older_screen_is_not_a_wall() {
     }
 }
 
+/// A banner the watch cannot date, its process's start in a form this host
+/// cannot read (macOS's `lstart:`), is `usage-limit` once with the cause
+/// under it and the banner window, and is neither routed nor recorded on
+/// the account: it may be an earlier process's screen.
+#[test]
+fn an_undatable_usage_limit_screen_is_told_once_with_its_cause() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let (pane, identity) = walled_claude(&server, dir.path(), "gh-4", BANNER);
+    fleet.set_lanes(vec![relaunchable(lane_record(
+        "KEN-4",
+        "gh-4",
+        "claude",
+        &server,
+        &pane,
+        Some(&identity),
+        dir.path(),
+    ))]);
+    let state = fleet.read();
+    let undated = |_: &Identity| Reading::Unreadable {
+        cause: "start-form",
+    };
+    lane_driver!(server, fleet, readers, driver);
+    driver.readers.start_epoch = &undated;
+    driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
+    let first = driver.pass(&state);
+    assert_eq!(
+        lines(&first),
+        vec![
+            "EVENT usage-limit gh-4 /home/me/.eclaude resets=2027-10-04T18:00:00Z".to_owned(),
+            "wall-unjudged cause=start-form".to_owned(),
+            "⏺ Working through the queue.".to_owned(),
+            BANNER.to_owned(),
+            "Run /usage-credits to raise it".to_owned(),
+            "❯\u{a0}".to_owned(),
+        ]
+    );
+    let second = driver.pass(&state);
+    assert!(lines(&second).is_empty(), "{:?}", lines(&second));
+    assert!(driver.relaunches.borrow().is_empty());
+    assert!(wall_record(&driver.settings).is_none());
+}
+
 /// The account wall record the account walk reads for the rows' spent
 /// account: `walls/<cksum>.json`
 /// beside the claim store, or none.
@@ -9920,105 +9964,226 @@ fn a_walled_hosted_pane_local_lane_is_stopped_through_the_provider_before_its_re
 /// (`pane=verb`).
 const VERB_LINE: &str = "kind=ssh\tlaunch=ssh\tchannel=mailbox\tfiles=verb\tstatus=verb\tstop=verb\trelaunch=resume\tpark=none\taccounts=none\tpool=plan\tland=lane\tpane=verb";
 
-/// A lane on a provider that owns its harness's session (`pane=verb`),
-/// walled by its Pi session rows read through the provider, has its harness
-/// stopped through the provider's `stop --item --harness` before the relaunch
+/// A lane on a provider that owns its harness's session (`pane=verb`), with
+/// no process recorded here, as a hosted launch records none, walled by its
+/// Pi session rows read through the provider or by the Claude banner the
+/// provider's capture drew after the attempt began, has its harness stopped
+/// through the provider's `stop --item --harness` before the relaunch
 /// starts, as a `pane=local` lane's is: a relaunch beside the running
 /// harness would run two sessions for one item. A stop the provider refuses
-/// leaves the wall to the overseer with `reason=stop-failed` and nothing
-/// starts.
+/// leaves the wall to the overseer, `usage-limit` once with
+/// `reason=stop-failed` under it, and nothing starts.
 #[test]
 fn a_walled_pane_verb_lane_is_stopped_through_its_provider_before_its_relaunch() {
-    for (stop, refused) in [
-        (ok("stopped item=KEN-4 processes=1\n"), None),
+    let pi_rows = "{\"harness\":\"pi\",\"event\":\"Stop\",\"stop_reason\":\"error\",\"message\":\"429 Usage limit reached for this model\",\"at\":3}\n";
+    let walls = [
         (
-            json!({"exit": 4, "stderr": "lane-host: stop-worktree-removed item=KEN-4\n"}),
-            Some("stop-failed exit=4 stop-worktree-removed item=KEN-4"),
-        ),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let server = Server::start(dir.path(), "fleet");
-        let fleet = Fleet::new(&server);
-        let mut record = relaunchable(lane_record(
-            "KEN-4",
-            "gh-4",
             "pi",
-            &server,
-            "%0",
+            "pi drew this\n".to_owned(),
+            Some(pi_rows),
+            "EVENT usage-limit gh-4 /home/me/.eclaude",
+        ),
+        (
+            "claude",
+            walled_capture(BANNER),
             None,
-            dir.path(),
-        ));
-        record.as_object_mut().unwrap().remove("launch");
-        record["host"] = json!(provider(dir.path()));
-        record["kind"] = json!("ssh");
-        let remote_root = dir.path().join("only-on-the-remote-host");
-        record["mail_root"] = json!(remote_root.display().to_string());
-        record["checkout"] = json!(dir.path().display().to_string());
-        fleet.set_lanes(vec![record]);
-        let state = fleet.read();
-        let world = HostedWorld::new(dir.path(), &server, &fleet);
-        let status_file = format!(
-            "cat --item KEN-4 {}/tmp/lane-status-KEN-4.md",
-            remote_root.display()
-        );
-        // The running watch's own state directory, where the relaunch's
-        // marker is written.
-        std::fs::create_dir_all(fleet.runner.state_dir().join("tmp/oversee-watch")).unwrap();
-        let rows_file = format!(
-            "cat --item KEN-4 {}/tmp/lane-mail/KEN-4/session-rows.jsonl",
-            remote_root.display()
-        );
-        world.plant_host(&[
-            ("capabilities", ok(VERB_LINE)),
-            ("status --item KEN-4 --harness pi", ok("running\n")),
-            ("capture --item KEN-4", ok("pi drew this\n")),
+            "EVENT usage-limit gh-4 /home/me/.eclaude resets=2027-10-04T18:00:00Z",
+        ),
+    ];
+    for (harness, capture, rows, told) in walls {
+        for (stop, refused) in [
+            (ok("stopped item=KEN-4 processes=1\n"), None),
             (
-                rows_file.as_str(),
-                ok("{\"harness\":\"pi\",\"event\":\"Stop\",\"stop_reason\":\"error\",\"message\":\"429 Usage limit reached for this model\",\"at\":3}\n"),
+                json!({"exit": 4, "stderr": "lane-host: stop-worktree-removed item=KEN-4\n"}),
+                Some("stop-failed exit=4 stop-worktree-removed item=KEN-4"),
             ),
-            (status_file.as_str(), ok("Step: start\n")),
-            ("stop --item KEN-4 --harness pi", stop),
-        ]);
-        // The fleet's host is the lane's, where the walk judges the lane's
-        // own harness and model.
-        let host = provider(dir.path());
-        lane_driver!(
-            server,
-            fleet,
-            readers,
-            driver,
-            &[("ORCH_LANE_HOST", host.as_str())]
-        );
-        driver.scripts = world.scripts.clone();
-        driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
-        let produced = driver.pass(&state);
-        let stop_line = format!(
-            "ORCH_LANE_HOST={} stop --item KEN-4 --harness pi",
-            provider(dir.path())
-        );
-        assert!(
-            world.host_log().contains(&stop_line),
-            "{:?} {:?}",
-            world.host_log(),
-            lines(&produced)
-        );
-        let started = driver.relaunches.borrow();
-        match refused {
-            Some(status) => {
-                assert!(
-                    lines(&produced)
-                        .contains(&format!("wall-relaunch-refused lane=gh-4 reason={status}")),
-                    "{:?}",
-                    lines(&produced)
-                );
-                assert!(started.is_empty(), "nothing starts on a failed stop");
-            }
-            None => {
-                assert!(event_lines(&produced).is_empty(), "{:?}", lines(&produced));
-                assert_eq!(started.len(), 1);
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let server = Server::start(dir.path(), "fleet");
+            let fleet = Fleet::new(&server);
+            let remote_root = dir.path().join("only-on-the-remote-host");
+            fleet.set_lanes(vec![verb_lane(dir.path(), &server, harness, &remote_root)]);
+            let state = fleet.read();
+            let world = HostedWorld::new(dir.path(), &server, &fleet);
+            // The running watch's own state directory, where the relaunch's
+            // marker is written.
+            std::fs::create_dir_all(fleet.runner.state_dir().join("tmp/oversee-watch")).unwrap();
+            plant_verb_wall(&world, harness, &capture, rows, &remote_root, stop);
+            // The fleet's host is the lane's, where the walk judges the lane's
+            // own harness and model.
+            let host = provider(dir.path());
+            lane_driver!(
+                server,
+                fleet,
+                readers,
+                driver,
+                &[("ORCH_LANE_HOST", host.as_str())]
+            );
+            driver.scripts = world.scripts.clone();
+            driver.pick = Pick::Lane("/home/me/.bclaude".to_owned());
+            let produced = driver.pass(&state);
+            let stop_line = format!(
+                "ORCH_LANE_HOST={} stop --item KEN-4 --harness {harness}",
+                provider(dir.path())
+            );
+            assert!(
+                world.host_log().contains(&stop_line),
+                "{harness}: {:?} {:?}",
+                world.host_log(),
+                lines(&produced)
+            );
+            let started = driver.relaunches.borrow();
+            match refused {
+                Some(status) => {
+                    assert_eq!(event_lines(&produced), [told], "{harness}");
+                    assert!(
+                        lines(&produced)
+                            .contains(&format!("wall-relaunch-refused lane=gh-4 reason={status}")),
+                        "{harness}: {:?}",
+                        lines(&produced)
+                    );
+                    assert!(
+                        started.is_empty(),
+                        "{harness}: nothing starts on a failed stop"
+                    );
+                    drop(started);
+                    let again = driver.pass(&state);
+                    assert!(
+                        event_lines(&again).is_empty(),
+                        "{harness}: {:?}",
+                        lines(&again)
+                    );
+                }
+                None => {
+                    assert!(
+                        event_lines(&produced).is_empty(),
+                        "{harness}: {:?}",
+                        lines(&produced)
+                    );
+                    assert_eq!(started.len(), 1, "{harness}");
+                    let request: Value = serde_json::from_str(
+                        &std::fs::read_to_string(started[0].args.last().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        request["host"],
+                        provider(dir.path()),
+                        "{harness}: {request}"
+                    );
+                    assert_eq!(request["kind"], "ssh", "{harness}: {request}");
+                    assert_eq!(
+                        request["mail_root"],
+                        dir.path().canonicalize().unwrap().display().to_string(),
+                        "{harness}: the relaunch runs from the checkout, not the host's root: {request}"
+                    );
+                }
             }
         }
     }
+}
+
+/// Claude's composer under `banner`, as a provider's capture returns it.
+fn walled_capture(banner: &str) -> String {
+    format!("⏺ Working through the queue.\n{banner}\nRun /usage-credits to raise it\n❯\u{a0}\n")
+}
+
+/// A running `KEN-4` (`gh-4`) record on the provider's `ssh` kind, rooted
+/// at `remote_root` on its host, as a hosted launch writes it: no process
+/// recorded, and its attempt begun before the driver's first pass.
+fn verb_lane(dir: &Path, server: &Server, harness: &str, remote_root: &Path) -> Value {
+    let mut record = relaunchable(lane_record(
+        "KEN-4", "gh-4", harness, server, "%0", None, dir,
+    ));
+    record.as_object_mut().unwrap().remove("launch");
+    record["host"] = json!(provider(dir));
+    record["kind"] = json!("ssh");
+    record["launched_at"] = json!(clock::iso_utc(1_799_999_000));
+    record["mail_root"] = json!(remote_root.display().to_string());
+    record["checkout"] = json!(dir.display().to_string());
+    record
+}
+
+/// The provider of a [`verb_lane`]: its harness running, `capture` its
+/// screen, `rows` its session rows where the harness keeps them there, and
+/// `stop` its answer to the harness's stop.
+fn plant_verb_wall(
+    world: &HostedWorld,
+    harness: &str,
+    capture: &str,
+    rows: Option<&str>,
+    remote_root: &Path,
+    stop: Value,
+) {
+    let root = remote_root.display();
+    let status = format!("status --item KEN-4 --harness {harness}");
+    let status_file = format!("cat --item KEN-4 {root}/tmp/lane-status-KEN-4.md");
+    let rows_file = format!("cat --item KEN-4 {root}/tmp/lane-mail/KEN-4/session-rows.jsonl");
+    let stop_verb = format!("stop --item KEN-4 --harness {harness}");
+    let mut answers = vec![
+        ("capabilities", ok(VERB_LINE)),
+        (status.as_str(), ok("running\n")),
+        ("capture --item KEN-4", ok(capture)),
+        (status_file.as_str(), ok("Step: start\n")),
+        (stop_verb.as_str(), stop),
+    ];
+    if let Some(rows) = rows {
+        answers.push((rows_file.as_str(), ok(rows)));
+    }
+    world.plant_host(&answers);
+}
+
+/// A [`verb_lane`] relaunched off its Claude wall resumes its session on the
+/// new account, and the provider's capture redraws that session's history,
+/// which ends at the banner that walled it. The banner was first seen before
+/// the new attempt's `session_since`, so it is the old attempt's screen: no
+/// `usage-limit`, no second relaunch and no wall recorded for the new
+/// account.
+#[test]
+fn a_resumed_pane_verb_relaunch_whose_capture_redraws_its_wall_is_no_wall_on_the_new_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    let remote_root = dir.path().join("only-on-the-remote-host");
+    let mut record = verb_lane(dir.path(), &server, "claude", &remote_root);
+    fleet.set_lanes(vec![record.clone()]);
+    let world = HostedWorld::new(dir.path(), &server, &fleet);
+    std::fs::create_dir_all(fleet.runner.state_dir().join("tmp/oversee-watch")).unwrap();
+    plant_verb_wall(
+        &world,
+        "claude",
+        &walled_capture(BANNER),
+        None,
+        &remote_root,
+        ok("stopped item=KEN-4 processes=1\n"),
+    );
+    let host = provider(dir.path());
+    lane_driver!(
+        server,
+        fleet,
+        readers,
+        driver,
+        &[("ORCH_LANE_HOST", host.as_str())]
+    );
+    driver.scripts = world.scripts.clone();
+    let new_account = "/home/me/.bclaude";
+    driver.pick = Pick::Lane(new_account.to_owned());
+    let sighted = driver.now;
+    let first = driver.pass(&fleet.read());
+    assert_eq!(driver.relaunches.borrow().len(), 1, "{:?}", lines(&first));
+    // The relaunch's record: the new account, on an attempt begun after the
+    // banner's first sighting.
+    record["account"] = json!(new_account);
+    record["session_since"] = json!(clock::iso_utc(sighted + 60));
+    fleet.set_lanes(vec![record]);
+    driver.pick = Pick::Lane("/home/me/.cclaude".to_owned());
+    for _ in 0..2 {
+        let produced = driver.pass(&fleet.read());
+        assert!(event_lines(&produced).is_empty(), "{:?}", lines(&produced));
+    }
+    assert_eq!(driver.relaunches.borrow().len(), 1);
+    let wall =
+        account_wall::account_wall_path(&driver.settings.account_state.get().unwrap(), new_account);
+    assert!(!wall.exists(), "a wall recorded on the new account");
 }
 
 #[test]
