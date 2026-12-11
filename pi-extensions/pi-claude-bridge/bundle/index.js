@@ -47341,8 +47341,7 @@ function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserD
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
   return join6(piDir, "connector-cache", `${digest}.json`);
 }
-function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
-  const path = connectorCachePath(scopeKey, piDir);
+function readSnapshot(path, scopeKey, now) {
   let raw;
   try {
     raw = readFileSync3(path, "utf8");
@@ -47359,21 +47358,31 @@ function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.no
   if (parsed?.version !== CACHE_VERSION) return void 0;
   if (parsed?.scope !== connectorCacheScopeDigest(scopeKey)) return void 0;
   const savedAt = typeof parsed?.savedAt === "number" ? parsed.savedAt : 0;
-  if (!savedAt || now - savedAt > MAX_AGE_MS || savedAt > now) return void 0;
+  if (!savedAt || savedAt > now) return void 0;
   if (!Array.isArray(parsed?.connectors)) return void 0;
-  const connectors = parsed.connectors.filter(
+  return { savedAt, connectors: parsed.connectors };
+}
+function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
+  const snapshot = readSnapshot(connectorCachePath(scopeKey, piDir), scopeKey, now);
+  if (!snapshot || now - snapshot.savedAt > MAX_AGE_MS) return void 0;
+  const connectors = snapshot.connectors.filter(
     (entry) => entry && typeof entry.name === "string" && entry.name.trim()
   );
   return connectors.length > 0 ? connectors : void 0;
 }
-function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
+function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), savedAt = Date.now(), piDir = piUserDir()) {
   if (!Array.isArray(connectors)) return false;
   const path = connectorCachePath(scopeKey, piDir);
+  const existing = readSnapshot(path, scopeKey, Date.now());
+  if (existing && existing.savedAt > savedAt) {
+    debug(`connector-cache: kept newer snapshot ${path}`);
+    return false;
+  }
   try {
     mkdirSync2(dirname5(path), { recursive: true, mode: 448 });
     writeFileSync(
       path,
-      JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt: now, connectors }),
+      JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt, connectors }),
       { mode: 384 }
     );
     return true;
@@ -47533,6 +47542,33 @@ function connectorDiskKey({ env, store }) {
   if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return void 0;
   return connectorCacheScopeKey(env);
 }
+function snapshotTarget(source) {
+  const diskKey = connectorDiskKey(source);
+  return diskKey === void 0 ? void 0 : { piDir: source.piDir, diskKey };
+}
+function snapshotTargetId({ piDir, diskKey }) {
+  return JSON.stringify([piDir, diskKey]);
+}
+function addSnapshotTarget(targets, source) {
+  const target = snapshotTarget(source);
+  if (target) targets.set(snapshotTargetId(target), target);
+}
+function saveSnapshot(ready, target) {
+  if (target === void 0) return;
+  const id2 = snapshotTargetId(target);
+  if (ready.saved.has(id2)) return;
+  ready.saved.add(id2);
+  const { connectors } = ready.inventory;
+  if (writeCachedConnectors(connectors, target.diskKey, ready.fetchedAt, target.piDir)) {
+    debug(`connectors: cached ${connectors.length} entries`);
+  }
+}
+function readyInventory(source) {
+  const ready = connectorServerCache.get(connectorMemoryKey(source));
+  if (ready === void 0) return void 0;
+  saveSnapshot(ready, snapshotTarget(source));
+  return ready.inventory;
+}
 function connectorCredentialEnv(claudeConfigDir, base = process.env) {
   return {
     CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
@@ -47552,8 +47588,8 @@ function primeConnectorServers(claudeConfigDir, overrides = {}) {
   primeForSource(captureConnectorInventorySource(claudeConfigDir), overrides);
 }
 function primeForSource(source, overrides = {}) {
+  if (readyInventory(source)) return;
   const key = connectorMemoryKey(source);
-  if (connectorServerCache.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
@@ -47562,15 +47598,15 @@ function primeForSource(source, overrides = {}) {
     return;
   }
   const read = readCredentials(source);
-  if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
+  if (read.kind === "found" && joinPendingConnectorRead(key, source, read.source)) return;
   void loadConnectorServers(source, overrides, read);
 }
-function joinPendingConnectorRead(key, piDir, credentials) {
+function joinPendingConnectorRead(key, source, credentials) {
   const pending = connectorServerPending.get(key);
   if (!pending) return void 0;
   const sent = pending.credentials;
   if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
-  pending.piDirs.add(piDir);
+  addSnapshotTarget(pending.targets, source);
   return pending;
 }
 function loadConnectorServers(source, overrides = {}, read = readCredentials(source)) {
@@ -47583,12 +47619,11 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
   const credentials = read.source;
-  const { piDir } = source;
   const key = connectorMemoryKey(source);
-  const pending = joinPendingConnectorRead(key, piDir, credentials);
+  const pending = joinPendingConnectorRead(key, source, credentials);
   if (pending) return pending.result;
-  const cacheKey = connectorDiskKey(source);
-  const piDirs = /* @__PURE__ */ new Set([piDir]);
+  const targets = /* @__PURE__ */ new Map();
+  addSnapshotTarget(targets, source);
   const result = Promise.resolve().then(async () => {
     const fail = (reason, failure2 = { ok: false, cause: "inventory" }) => {
       debug(`connectors: ${reason}`);
@@ -47596,6 +47631,7 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       return failure2;
     };
     try {
+      const fetchedAt = Date.now();
       const inventory = await listAccountConnectors({
         credentials,
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
@@ -47606,13 +47642,10 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === void 0 || installState === "unknown")) {
         return fail("inventory returned only unknown connector states");
       }
-      connectorServerCache.set(key, inventory);
+      const ready = { inventory, fetchedAt, saved: /* @__PURE__ */ new Set() };
+      connectorServerCache.set(key, ready);
       connectorServerFailureAt.delete(key);
-      for (const dir of piDirs) {
-        if (cacheKey !== void 0 && writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
-          debug(`connectors: cached ${inventory.connectors.length} entries`);
-        }
-      }
+      for (const target of targets.values()) saveSnapshot(ready, target);
       return { ...inventory, credentialDir: credentials.credentialDir };
     } catch {
       return fail("declaration lookup threw");
@@ -47620,14 +47653,14 @@ function loadConnectorServers(source, overrides = {}, read = readCredentials(sou
       if (connectorServerPending.get(key)?.result === result) connectorServerPending.delete(key);
     }
   });
-  connectorServerPending.set(key, { result, piDirs, credentials });
+  connectorServerPending.set(key, { result, targets, credentials });
   return result;
 }
 function connectorServersSnapshot(claudeConfigDir) {
   return snapshotForSource(captureConnectorInventorySource(claudeConfigDir));
 }
 function snapshotForSource(source) {
-  const ready = connectorServerCache.get(connectorMemoryKey(source));
+  const ready = readyInventory(source);
   if (ready) return connectorMcpServers(ready);
   primeForSource(source);
   const cacheKey = connectorDiskKey(source);

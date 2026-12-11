@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.2.9
+
+- A Claude turn under a managed account saves that account's connector list even when it reused the list Pi read at startup, so the account's next Pi process starts with its connectors declared.
+- A Pi process no longer replaces a newer saved connector list with the one it read at startup, so a connector disconnected since then stays undeclared in the next Pi process. `writeCachedConnectors` keeps a newer valid snapshot and returns `false`.
+
 ### 5.2.8
 
 - A Pi turn with an empty tool list no longer sends Claude Code's built-in tools, such as Read, to Pi. These calls used to fail with "Tool read not found".
