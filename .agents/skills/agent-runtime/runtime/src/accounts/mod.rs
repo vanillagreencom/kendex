@@ -2528,9 +2528,14 @@ fn judge(
     };
     let wall = binding.as_ref().map(|b| b.pct);
     let pool = matches!(row.harness, Harness::Copilot | Harness::Pi);
+    // A named overseer start can omit projection. Its local sign-in check
+    // still identifies a start, where a paced account remains a fallback.
+    let running_mark = !launch && !req.opens_here && req.min_headroom_pct.is_some();
+    let refused_mark = running_mark && !req.for_overseer && row.status == "rate_limited";
+    // A refused lane mark's drain charges every seat, a pool's included.
     let seated = if launch && req.for_overseer {
         facts.others.get(&row.canon)
-    } else if launch || (!req.for_overseer && !pool) {
+    } else if launch || refused_mark || (!req.for_overseer && !pool) {
         facts.seats.get(&row.canon)
     } else {
         None
@@ -2563,9 +2568,6 @@ fn judge(
     let projection = projections
         .iter()
         .min_by(|a, b| a.headroom.total_cmp(&b.headroom));
-    // A named overseer start can omit projection. Its local sign-in check
-    // still identifies a start, where a paced account remains a fallback.
-    let running_mark = !launch && !req.opens_here && req.min_headroom_pct.is_some();
     let monthly_verdict = monthly.map(|monthly| {
         if !running_mark {
             monthly.verdict(max)
@@ -2597,7 +2599,6 @@ fn judge(
     // reading the provider served is judged on its figures, and a
     // controller's read of its own account keeps its figures for the marks
     // and the succession it feeds.
-    let refused_mark = running_mark && !req.for_overseer && row.status == "rate_limited";
     let stale = if (launch || refused_mark) && binding.is_some() {
         plan_windows(row, req.model.as_deref(), req.binding_floor)
             .iter()
