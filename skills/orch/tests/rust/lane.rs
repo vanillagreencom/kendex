@@ -7166,9 +7166,10 @@ fn a_hosted_harness_is_read_exited_after_its_provider_stop_within_the_bound() {
 /// is a viewer's, with no stop held from an earlier close, stops the
 /// harness its provider still reads running before the provider closes the
 /// sandbox, whatever its screen's turn, and ends the lane done; a stop the
-/// provider does not answer holds the close before that teardown, the lane
-/// still running. A parked viewer, whose park already stopped its harness
-/// and sandbox, takes the provider's close alone.
+/// provider does not answer holds the close before that teardown and before
+/// the item's files leave, the lane still running with its workflow state.
+/// A parked viewer, whose park already stopped its harness and sandbox,
+/// takes the provider's close alone.
 #[test]
 fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown() {
     enum Expect {
@@ -7195,8 +7196,8 @@ fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown(
             Stopped,
         ),
         (
-            "idle, its stop unanswered",
-            idle,
+            "working, its stop unanswered",
+            working,
             false,
             ("STOP_STATUS", "137"),
             Held,
@@ -7215,6 +7216,7 @@ fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown(
         }
         fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "completed");
+        let workflow = plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
         let answer = fleet.close(json!({
             "op": "close-owned-resources",
             "item": "KEN-1",
@@ -7240,6 +7242,10 @@ fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown(
                     stop < close,
                     "{case}: the stop precedes teardown: {calls:?}"
                 );
+                assert!(
+                    std::fs::symlink_metadata(&workflow).is_err(),
+                    "{case}: the item's workflow state left"
+                );
                 assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
             }
             Held => {
@@ -7256,6 +7262,10 @@ fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown(
                 assert!(
                     close.is_none(),
                     "{case}: no teardown past a held stop: {calls:?}"
+                );
+                assert!(
+                    std::fs::symlink_metadata(&workflow).is_ok(),
+                    "{case}: a held stop keeps the item's workflow state"
                 );
                 assert_eq!(fleet.lane("KEN-1")["status"], "running", "{case}");
             }

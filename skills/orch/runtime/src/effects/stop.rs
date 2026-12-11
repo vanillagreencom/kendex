@@ -1154,10 +1154,10 @@ impl Close<'_> {
         } else {
             None
         };
-        if self.close_attempt.is_some()
-            && self.provider_stops()
-            && !self.host_stopped(operation, observation)?
-        {
+        // The provider's stop settles before anything of the lane is
+        // removed: a stop refused or unanswered leaves the harness running,
+        // and a running lane keeps its files for the repeat.
+        if self.provider_stops() && !self.host_stopped(operation, observation)? {
             return Ok(false);
         }
         if !self.no_landing()
@@ -1200,12 +1200,6 @@ impl Close<'_> {
                     return Ok(false);
                 }
             }
-        }
-        if self.close_attempt.is_none()
-            && self.provider_stops()
-            && !self.host_stopped(operation, observation)?
-        {
-            return Ok(false);
         }
         if !provider_closes(self.ground, self.lane) || self.progress.close.is_some() {
             return Ok(true);
