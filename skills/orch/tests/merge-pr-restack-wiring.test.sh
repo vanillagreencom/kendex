@@ -61,6 +61,9 @@ make_worktree() { # NAME
   git -C "$wt" config maintenance.auto false
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m base
   git -C "$wt" update-ref refs/remotes/origin/main HEAD
+  # Origin's HEAD as a clone records it: with no GitHub repository to name
+  # the default branch, a branch publication reads its base through it.
+  git -C "$wt" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   git -C "$wt" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m branch
   printf '[env]\n' > "$wt/kendex.settings.toml"
   # The validation keys sit in the private env file: a publication judges
@@ -1085,6 +1088,7 @@ printf 'base\n' > "$PROOF_WT/base.txt"
 git -C "$PROOF_WT" add base.txt
 git -C "$PROOF_WT" -c user.name=t -c user.email=t@example.com commit -q -m base
 git -C "$PROOF_WT" update-ref refs/remotes/origin/main HEAD
+git -C "$PROOF_WT" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
 printf 'branch\n' > "$PROOF_WT/branch.txt"
 git -C "$PROOF_WT" add branch.txt
 git -C "$PROOF_WT" -c user.name=t -c user.email=t@example.com commit -q -m branch

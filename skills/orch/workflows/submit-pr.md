@@ -107,7 +107,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). A publication sent from that worktree also refuses `cause=publisher-is-candidate` where the commit's tracked settings or that worktree's settings declare the selector gate, so a quick change, which publishes from its own checkout, takes [micro.md § Escape](micro.md#escape) condition 11 in such a repository:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under its judged declaration ([settings.md](../references/settings.md#where-a-setting-is-set)). A publication sent from that worktree also refuses `cause=publisher-is-candidate` where the commit's tracked settings, its base's tracked settings or that worktree's settings declare the selector gate, so a quick change, which publishes from its own checkout, takes [micro.md § Escape](micro.md#escape) condition 11 in such a repository:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1

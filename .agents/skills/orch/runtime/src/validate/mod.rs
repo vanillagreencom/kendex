@@ -761,10 +761,24 @@ pub(crate) fn docs_only(
     docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
 }
 
+/// The settings files `commit` tracks, as its tree holds them. Under
+/// `--no-private-env` the settings ladder takes no validation key from
+/// files, so none is read and only the environment declares.
+fn committed_files(
+    settings: &Settings,
+    worktree: &Path,
+    commit: &str,
+    unreadable: &'static str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !settings.private_env {
+        return Ok(Default::default());
+    }
+    Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
+}
+
 /// The rungs a candidate `commit` is judged from: the settings files it
-/// tracks, the publisher's own private env file and the caller's
-/// environment. Under `--no-private-env` the settings ladder takes no
-/// validation key from files, so only the environment declares.
+/// tracks, the private env file of the checkout `settings` were read in
+/// and the caller's environment.
 struct Rungs {
     files: std::collections::BTreeMap<String, String>,
     private: Vec<(String, String)>,
@@ -773,14 +787,8 @@ struct Rungs {
 
 impl Rungs {
     fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
-        let files = if settings.private_env {
-            crate::ops::artifact::committed_rung(worktree, commit, "candidate-settings-unreadable")?
-                .values
-        } else {
-            Default::default()
-        };
         Ok(Rungs {
-            files,
+            files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
             private: settings.private_env_values()?,
             environment: std::env::vars_os().collect(),
         })
@@ -811,8 +819,12 @@ impl Rungs {
 }
 
 /// The publisher's settings judging the candidate `commit` checked out at
-/// `worktree` ([`Rungs`]): never the candidate checkout's untracked
-/// settings files or its private env file, which its worker writes.
+/// `worktree` ([`Rungs`]). An untracked settings file is never read. The
+/// private env file read is the one in the checkout `settings` were read
+/// in: where that is another checkout, the candidate's own is never read;
+/// where it is the candidate's own checkout, that file is the publisher's,
+/// and a gated branch publication from there refuses
+/// `publisher-is-candidate`.
 pub(crate) fn candidate_settings(
     settings: &Settings,
     worktree: &Path,
@@ -828,8 +840,9 @@ pub(crate) enum Gate {
     Open,
     /// The judged declaration gates: its worker's proof decides.
     Held,
-    /// The candidate's commit or the publisher's settings gate, and the
-    /// judged declaration does not, so no proof under it answers the gate.
+    /// The candidate's commit, the publisher's settings or the base's
+    /// settings files gate, and the judged declaration does not, so no
+    /// proof under it answers the gate.
     Conflict,
 }
 
@@ -839,20 +852,47 @@ pub(crate) enum Gate {
 pub(crate) struct Judgement {
     /// The candidate commit judged, the one a gated publication sends.
     pub commit: String,
-    pub gate: Gate,
     /// The publisher's settings under the judged declaration.
     pub declaration: Settings,
     /// The publisher's alone: the candidate's checkout never chooses
     /// whether its change bypasses the gate onto the base.
     pub delivery: crate::settings::Delivery,
+    /// Whether the judged declaration gates.
+    judged: bool,
+    /// Whether the candidate commit's own settings files or the
+    /// publisher's settings declare the gate.
+    declared: bool,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Judgement {
+    /// Whether publishing the candidate over `base`, the tip of the base
+    /// it lands on as its checkout last read it, waits on its worker's
+    /// proof. The gate is held wherever the candidate commit's settings
+    /// files, the publisher's settings or the settings files `base` tracks
+    /// declare it, so no private env line and no untracked settings file
+    /// in the candidate's checkout opens a gate any of them declares. Sent
+    /// from the candidate's checkout, the publisher's settings are the
+    /// worker's: there the commit's and the base's settings files hold the
+    /// gate against it, and a gate its own files add refuses
+    /// `publisher-is-candidate` as any held gate does.
+    pub(crate) fn gate(&self, settings: &Settings, worktree: &Path, base: &str) -> Result<Gate> {
+        use crate::ops::proof::Declaration;
+        let declared = self.declared || {
+            let files = committed_files(settings, worktree, base, "base-settings-unreadable")?;
+            let tracked = crate::settings::ValidateSettings::judged(&files, &[], &self.environment);
+            Declaration::of(&tracked).gates_publication()
+        };
+        Ok(match (self.judged, declared) {
+            (true, _) => Gate::Held,
+            (false, true) => Gate::Conflict,
+            (false, false) => Gate::Open,
+        })
+    }
 }
 
 /// The [`Judgement`] of publishing `commit` from `worktree` under the
-/// publisher's `settings`. The gate is held wherever the commit's own
-/// settings files or the publisher's settings declare it, so no private
-/// env line and no untracked settings file opens a gate either declares.
-/// Sent from the candidate's checkout, the publisher's settings are the
-/// worker's, and the commit alone holds the gate.
+/// publisher's `settings`.
 pub(crate) fn publication_judgement(
     settings: &Settings,
     worktree: &Path,
@@ -863,21 +903,14 @@ pub(crate) fn publication_judgement(
     let declaration = rungs.declaration(settings);
     let committed =
         crate::settings::ValidateSettings::judged(&rungs.files, &[], &rungs.environment);
-    let declared = Declaration::of(&committed).gates_publication()
-        || Declaration::of(&settings.validate).gates_publication();
-    let gate = match (
-        Declaration::of(&declaration.validate).gates_publication(),
-        declared,
-    ) {
-        (true, _) => Gate::Held,
-        (false, true) => Gate::Conflict,
-        (false, false) => Gate::Open,
-    };
     Ok(Judgement {
         commit: commit.to_owned(),
-        gate,
         delivery: settings.validate.delivery()?,
+        judged: Declaration::of(&declaration.validate).gates_publication(),
+        declared: Declaration::of(&committed).gates_publication()
+            || Declaration::of(&settings.validate).gates_publication(),
         declaration,
+        environment: rungs.environment,
     })
 }
 

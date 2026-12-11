@@ -44,6 +44,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
 }
 
+/// The clone's rendered skill `name` installed in the checkout `dir`.
+fn link_skill(dir: &Path, name: &str) {
+    let install = dir.join(".agents/skills");
+    fs::create_dir_all(&install).unwrap();
+    std::os::unix::fs::symlink(
+        skills().join("../.agents/skills").join(name),
+        install.join(name),
+    )
+    .unwrap();
+}
+
 fn commit(dir: &Path, file: &str, text: &str, message: &str) -> String {
     fs::write(dir.join(file), text).unwrap();
     git(dir, &["add", file]);
@@ -127,6 +138,11 @@ impl Repo {
         );
         fs::create_dir_all(wt.join("tmp")).unwrap();
         commit(&wt, "feature", "feature\n", "feature");
+        // The github package every orch install requires: a branch
+        // publication reads the base it lands on through its resolver.
+        for dir in [&main, &wt] {
+            link_skill(dir, "github");
+        }
         let state = root.join("state");
         fs::create_dir_all(&state).unwrap();
         let env = settings
@@ -149,7 +165,13 @@ impl Repo {
     /// clone's rendered one, in both checkouts.
     fn link_agents(&self) {
         for dir in [&self.main, &self.wt] {
-            std::os::unix::fs::symlink(skills().join("../.agents"), dir.join(".agents")).unwrap();
+            for entry in fs::read_dir(skills().join("../.agents/skills")).unwrap() {
+                let name = entry.unwrap().file_name();
+                let name = name.to_str().unwrap();
+                if fs::symlink_metadata(dir.join(".agents/skills").join(name)).is_err() {
+                    link_skill(dir, name);
+                }
+            }
         }
     }
 
@@ -250,6 +272,30 @@ impl Repo {
 
     fn op(&self, request: Value) -> Output {
         self.op_env(&self.item, &request, &[])
+    }
+
+    /// `request` as an installed publisher in `cwd` sends it: the runtime
+    /// reads settings files (no `--no-private-env`, no declaration in its
+    /// environment beyond `env`).
+    fn op_installed(&self, cwd: &Path, request: &Value, env: &[(&str, &str)]) -> Output {
+        let file = self.root.join("request.json");
+        fs::write(&file, request.to_string()).unwrap();
+        program(support::binary())
+            .args(["--state-dir", self.state.to_str().unwrap()])
+            .args([
+                "op",
+                "--item",
+                &self.item,
+                "--request",
+                file.to_str().unwrap(),
+            ])
+            .env("WORKTREE_CLI", worktree_cli())
+            .env("PATH", tool_path(&[&self.root.join("bin")]))
+            .env("XDG_RUNTIME_DIR", support::isolated_runtime())
+            .envs(env.iter().copied())
+            .current_dir(cwd)
+            .output()
+            .unwrap()
     }
 
     fn push(&self, mode: &str) -> Output {
@@ -1691,6 +1737,10 @@ esac
             commit_drops: &'static [&'static str],
             /// `[env]` pairs the base commits after the lane branched.
             base_adopts: &'static [(&'static str, &'static str)],
+            /// The base adopts them from another clone, so the main
+            /// checkout's branch stays before them; the checkout reads the
+            /// base after them either way.
+            adopted_upstream: bool,
             /// Sent from the candidate worktree rather than the main checkout.
             from_candidate: bool,
             /// The admitted worker's selector pass at the head, by its `cmd`.
@@ -1719,6 +1769,7 @@ esac
             planted: Some(planted),
             commit_drops: &[],
             base_adopts: &[],
+            adopted_upstream: false,
             from_candidate,
             worker_pass: None,
             refused: Some(("selector-worker-unproved", cause)),
@@ -1755,9 +1806,38 @@ esac
                 planted: None,
                 commit_drops: &["DEV_VALIDATE_SELECTION_CMD"],
                 base_adopts: &[],
+                adopted_upstream: false,
                 from_candidate: false,
                 worker_pass: Some("sh selector.sh"),
                 refused: Some(("selector-worker-unproved", "declaration-conflict")),
+            },
+            // Sent from the candidate checkout, the publisher's settings
+            // are the worker's: the base's settings files hold the gate.
+            Row {
+                name: "commit-retires-the-selector-from-the-candidate",
+                publisher: GATED,
+                private_env: "",
+                planted: None,
+                commit_drops: &["DEV_VALIDATE_SELECTION_CMD"],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: true,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "publisher-is-candidate")),
+            },
+            // The base the checkout last read declares the gate, though
+            // the publisher's checked-out files do not.
+            Row {
+                name: "upstream-adopts-the-selector-while-the-publisher-is-behind",
+                publisher: &[("ORCH_DELIVERY", "pr")],
+                private_env: "",
+                planted: None,
+                commit_drops: &[],
+                base_adopts: SELECTOR,
+                adopted_upstream: true,
+                from_candidate: false,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "base-behind")),
             },
             // A lane branched before its base declared the gate restacks.
             Row {
@@ -1767,6 +1847,7 @@ esac
                 planted: None,
                 commit_drops: &[],
                 base_adopts: SELECTOR,
+                adopted_upstream: false,
                 from_candidate: false,
                 worker_pass: None,
                 refused: Some(("selector-worker-unproved", "base-behind")),
@@ -1778,6 +1859,7 @@ esac
                 planted: None,
                 commit_drops: &[],
                 base_adopts: &[],
+                adopted_upstream: false,
                 from_candidate: false,
                 worker_pass: Some("sh selector.sh"),
                 refused: None,
@@ -1793,6 +1875,7 @@ esac
                 )),
                 commit_drops: &[],
                 base_adopts: &[],
+                adopted_upstream: false,
                 from_candidate: false,
                 worker_pass: None,
                 refused: Some(("selector-worker-unproved", "unproved")),
@@ -1809,6 +1892,7 @@ esac
                 planted: Some((".kendex/settings.toml", "[env]\nORCH_DELIVERY = \"pr\"\n")),
                 commit_drops: &[],
                 base_adopts: &[],
+                adopted_upstream: false,
                 from_candidate: false,
                 worker_pass: None,
                 refused: Some(("delivery-phase", "")),
@@ -1853,14 +1937,31 @@ esac
                 );
             }
             if !row.base_adopts.is_empty() {
-                let text = fs::read_to_string(repo.main.join("kendex.settings.toml")).unwrap();
+                let adopter = if row.adopted_upstream {
+                    let upstream = repo.root.join("upstream");
+                    git(
+                        &repo.root,
+                        &[
+                            "clone",
+                            "-q",
+                            "-b",
+                            "main",
+                            repo.root.join("origin.git").to_str().unwrap(),
+                            upstream.to_str().unwrap(),
+                        ],
+                    );
+                    upstream
+                } else {
+                    repo.main.clone()
+                };
+                let text = fs::read_to_string(adopter.join("kendex.settings.toml")).unwrap();
                 commit(
-                    &repo.main,
+                    &adopter,
                     "kendex.settings.toml",
                     &format!("{text}{}", pairs(row.base_adopts)),
                     "adopt the selector",
                 );
-                git(&repo.main, &["push", "-q", "origin", "main"]);
+                git(&adopter, &["push", "-q", "origin", "main"]);
                 git(&repo.wt, &["fetch", "-q", "origin"]);
             }
             let head = repo.head();
@@ -1885,26 +1986,15 @@ esac
                 })
                 .collect();
             repo.record(json!({"stages": stages}));
-            let file = repo.root.join("request.json");
-            fs::write(
-                &file,
-                json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]})
-                    .to_string(),
-            )
-            .unwrap();
-            let out = program(support::binary())
-                .args(["--state-dir", repo.state.to_str().unwrap()])
-                .args(["op", "--item", "KEN-1", "--request", file.to_str().unwrap()])
-                .env("WORKTREE_CLI", worktree_cli())
-                .env("PATH", tool_path(&[&repo.root.join("bin")]))
-                .env("XDG_RUNTIME_DIR", support::isolated_runtime())
-                .current_dir(if row.from_candidate {
+            let out = repo.op_installed(
+                if row.from_candidate {
                     &repo.wt
                 } else {
                     &repo.main
-                })
-                .output()
-                .unwrap();
+                },
+                &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]}),
+                &[],
+            );
             match row.refused {
                 None => {
                     let sent = support::reply(&out);
@@ -2774,6 +2864,8 @@ esac
         assert!(reuse.status.success(), "{}", stderr(&reuse));
         git(&repo.wt, &["merge-base", "--is-ancestor", &base, "HEAD"]);
 
+        // The whole install, the github package Repo links among it.
+        fs::remove_file(repo.wt.join(".agents/skills/github")).unwrap();
         support::install_orch_scripts(&repo.wt);
         let run = range_run(&repo, &base);
         let name = Path::new(&run).file_name().unwrap().to_str().unwrap();
@@ -3465,6 +3557,88 @@ esac
         );
         assert_eq!(reply["delivery"]["commit"], receipt["commit"]);
         assert!(reply["delivery"]["at"].is_string(), "{reply}");
+    }
+
+    /// The publication validates the prepared head under the publisher's
+    /// delivery. A candidate checkout whose untracked settings name pull
+    /// request delivery and a context its base's required CI holds would
+    /// have that range deferred to CI, which runs nothing before the base
+    /// transport.
+    #[test]
+    fn publication_validates_locally_whatever_delivery_the_candidate_names() {
+        let range = "DEV_VALIDATE_RANGE_CMD = \"git rev-parse HEAD > tmp/validated\"\nDEV_VALIDATE_CMD = \"true\"\n";
+        let repo = Repo::new("KEN-1", &format!("{BASE}{range}"));
+        repo.link_agents();
+        let exclude = repo.main.join(".git/info/exclude");
+        let mut excluded = fs::read_to_string(&exclude).unwrap();
+        excluded.push_str(".kendex/\n");
+        fs::write(&exclude, excluded).unwrap();
+        fs::create_dir_all(repo.wt.join(".kendex")).unwrap();
+        fs::write(
+            repo.wt.join(".kendex/settings.toml"),
+            "[env]\nORCH_DELIVERY = \"pr\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\n",
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let base = repo.remote("main");
+        // GitHub as it answers for a base whose merge queue requires the
+        // context, the open pull request's base.
+        let replies = json!({
+            "repo view": {"text": "o/r\n"},
+            "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+            "repos/o/r/branches/main": {"body": {
+                "commit": {"sha": base, "commit": {"committer": null}},
+                "protected": false,
+                "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+            }},
+            "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                {"type": "merge_queue"},
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": "CI"}]}},
+            ]},
+        });
+        let file = repo.root.join("gh.json");
+        fs::write(&file, replies.to_string()).unwrap();
+        let ci_bin = repo.root.join("bin-ci");
+        fs::create_dir_all(&ci_bin).unwrap();
+        write_executable(
+            &ci_bin.join("gh"),
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\nexec '{}' \"$@\"\n",
+                support::fixtures().join("validate-gh/gh").display()
+            ),
+        );
+        let path = tool_path(&[&ci_bin]);
+        let log = repo.root.join("gh.log");
+        let gh = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", file.to_str().unwrap()),
+            ("GH_FAKE_LOG", log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+        ];
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "prepare", "worktree": repo.wt}),
+            &gh,
+        );
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        let receipt = support::reply(&out)["result"]["prepared"].clone();
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "base": receipt["before"], "head": receipt["commit"]}),
+            &gh,
+        );
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        assert_eq!(
+            fs::read_to_string(repo.wt.join("tmp/validated"))
+                .map(|head| head.trim().to_owned())
+                .ok(),
+            receipt["commit"].as_str().map(str::to_owned),
+            "the range ran locally over the prepared head: {}",
+            support::reply(&out)["result"]["validation"]
+        );
+        assert_eq!(repo.remote("main"), receipt["commit"]);
     }
 
     #[test]
