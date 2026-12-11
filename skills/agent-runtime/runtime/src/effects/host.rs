@@ -2984,7 +2984,9 @@ fn adopt_target(r: &AdoptController) -> Result<AdoptHost> {
 /// permission nor its words.
 #[derive(Clone, Copy)]
 enum Unnamed {
-    /// The one the harness in the pane was launched under.
+    /// The one the harness in the pane runs under: the mode a Claude or
+    /// Codex harness last stated in its rows, the words a Copilot or Pi
+    /// harness was launched with.
     Launched,
     /// The one the record keeps: a heal of the pane it already names.
     Kept,
@@ -3028,10 +3030,17 @@ fn adopt_on(
         path,
         &plan.request,
         &read,
+        plan.permission_unread,
         plan.overseer.as_ref(),
         &settings.account_state,
         locking,
     )?;
+    if let Some(cause) = plan.permission_unread {
+        adopted.notices.push(format!(
+            "permission-unread pane={} cause={cause}",
+            plan.pane
+        ));
+    }
     if let Some(cause) = plan.home_unread {
         adopted
             .notices
@@ -3045,6 +3054,9 @@ struct AdoptionPlan {
     /// The request the record takes, its read cwd and posture filled in.
     request: AdoptController,
     read: AdoptionRead,
+    /// Why the controller's permission could not be read, which the
+    /// record carries in place of a posture.
+    permission_unread: Option<&'static str>,
     /// The controller the record held when it was read.
     overseer: Option<Overseer>,
     home_unread: Option<&'static str>,
@@ -3158,14 +3170,21 @@ fn adoption_plan(
             },
         }
     }
-    let posture = adopted_posture(
+    let rows = || adoption_rows(r, &host, &pane, identity.pid);
+    let (posture, permission_unread) = match adopted_posture(
+        harness,
         stated_posture(harness, r),
         unnamed,
+        rows,
         || launched_posture(harness, identity.pid),
         same,
         overseer.as_ref(),
         &identity,
-    );
+        r.session_id.as_deref(),
+    ) {
+        Ok(posture) => (posture, None),
+        Err(cause) => (None, Some(cause)),
+    };
     let adopted;
     let r = match posture {
         Some((permission, words)) => {
@@ -3197,6 +3216,7 @@ fn adoption_plan(
             host,
             same,
         },
+        permission_unread,
         overseer,
         home_unread,
         pane,
@@ -3826,44 +3846,109 @@ fn stated_posture(harness: Harness, r: &AdoptController) -> Option<(Permission, 
 
 /// The posture the harness process `pid` was launched under and its own
 /// permission words, as its argument words spell them; `None` where they
-/// cannot be read, as on a host with no `/proc`.
+/// cannot be read, as on a host with no `/proc`. Only a Copilot or Pi
+/// adoption reads it: their hooks state no mode.
 fn launched_posture(harness: Harness, pid: u32) -> Option<(Permission, Vec<String>)> {
     let argv = proc_words(pid, "cmdline").ok()?;
     let spelled = spelled(harness, &argv);
     Some((spelled.permission, spelled.words))
 }
 
-/// The posture and words an adoption records, `None` keeping the record's:
-/// the pair its request states, else under [`Unnamed::Launched`] the pair
-/// `launched` reads off the harness's launch. Where those words cannot be
-/// read, a `recorded` record that already names the pane (`same`), whose
-/// harness pid and start are `identity`, the process read in it, and that
-/// names a permission keeps its posture, as a heal does, since nothing read
-/// contradicts it; any other takes the harness's native defaults with no
-/// words, since nobody chose the launch setting's posture, a full bypass by
-/// default, for a session they started by hand, and a record with no
-/// permission would hand its successor exactly that setting.
+/// The rows file the adopted harness writes: the one the request names,
+/// else the one the hook keeps for its terminal in the overseer mailbox of
+/// the checkout of the request's directory, or, where the request names
+/// none, as a Jarvis pane adoption does, of the directory the harness
+/// process `pid` runs in.
+fn adoption_rows(
+    r: &AdoptController,
+    host: &AdoptionHostRead,
+    pane: &str,
+    pid: u32,
+) -> std::result::Result<PathBuf, &'static str> {
+    if let Some(file) = &r.session_rows {
+        return Ok(file.clone());
+    }
+    let cwd = match r.cwd.as_deref() {
+        Some(cwd) => PathBuf::from(cwd),
+        None => std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| "rows-unrecorded")?,
+    };
+    let dir = crate::settings::roots(&cwd)
+        .map_err(|_| "rows-file-unreadable")?
+        .common
+        .join(crate::rows::OVERSEER_DIR);
+    Ok(match host {
+        AdoptionHostRead::Tmux { server, .. } => crate::rows::session_file(
+            &dir,
+            u32::try_from(*server).map_err(|_| "rows-unrecorded")?,
+            pane,
+        ),
+        AdoptionHostRead::Herdr(binding) => crate::rows::herdr_session_file(&dir, binding),
+    })
+}
+
+/// The posture and words an adoption records, `Ok(None)` keeping the
+/// record's: the pair its request states, else under [`Unnamed::Launched`]
+/// what the harness itself says.
+///
+/// - A Claude or Codex harness: the mode it last stated in the window of
+///   `rows` for the conversation `session_id` names
+///   ([`crate::rows::mode_window`]), mapped onto the words of the record
+///   already naming the pane (`same`). With no mode stated, a `recorded`
+///   record naming the pane, whose harness pid and start are `identity`,
+///   the process read in it, and whose posture is no unread one keeps its
+///   posture, as a heal does; any other is `Err("mode-unreported")`, as is
+///   every reading's own cause, which the record carries in place of a
+///   posture, since no launch words say what a session runs under after a
+///   mode change.
+/// - A Copilot or Pi harness: the pair `launched` reads off its launch.
+///   Where those words cannot be read, the recorded process keeps its
+///   posture as above; any other takes the harness's native defaults with
+///   no words, since nobody chose the launch setting's posture, a full
+///   bypass by default, for a session they started by hand, and a record
+///   with no permission would hand its successor exactly that setting.
+#[allow(clippy::too_many_arguments)]
 fn adopted_posture(
+    harness: Harness,
     stated: Option<(Permission, Vec<String>)>,
     unnamed: Unnamed,
+    rows: impl FnOnce() -> std::result::Result<PathBuf, &'static str>,
     launched: impl FnOnce() -> Option<(Permission, Vec<String>)>,
     same: bool,
     recorded: Option<&Overseer>,
     identity: &Identity,
-) -> Option<(Permission, Vec<String>)> {
+    session_id: Option<&str>,
+) -> std::result::Result<Option<(Permission, Vec<String>)>, &'static str> {
     let recorded_process = || {
         same && recorded.is_some_and(|recorded| {
             views::permission(recorded.extra.get("permission")).is_some()
+                && recorded.extra.get(views::PERMISSION_UNREAD).is_none()
                 && predecessor_identity(recorded).is_some_and(|prior| prior == *identity)
         })
     };
     match (stated, unnamed) {
-        (Some(pair), _) => Some(pair),
-        (None, Unnamed::Kept) => None,
-        (None, Unnamed::Launched) => match launched() {
-            Some(pair) => Some(pair),
-            None if recorded_process() => None,
-            None => Some((Permission::Native, Vec::new())),
+        (Some(pair), _) => Ok(Some(pair)),
+        (None, Unnamed::Kept) => Ok(None),
+        (None, Unnamed::Launched) => match harness {
+            Harness::Claude | Harness::Codex => {
+                let window = crate::rows::mode_window(&rows()?, harness.name(), session_id)?;
+                match window.mode {
+                    crate::rows::WindowMode::Reported(mode) => {
+                        let words: Vec<String> = recorded
+                            .filter(|_| same)
+                            .and_then(|recorded| recorded.extra.get("extra_args"))
+                            .and_then(|words| serde_json::from_value(words.clone()).ok())
+                            .unwrap_or_default();
+                        harness.reported_posture(&mode, &words).map(Some)
+                    }
+                    crate::rows::WindowMode::Launched if recorded_process() => Ok(None),
+                    crate::rows::WindowMode::Launched => Err("mode-unreported"),
+                }
+            }
+            Harness::Copilot | Harness::Pi => Ok(match launched() {
+                Some(pair) => Some(pair),
+                None if recorded_process() => None,
+                None => Some((Permission::Native, Vec::new())),
+            }),
         },
     }
 }
@@ -3951,10 +4036,11 @@ pub fn register_controller(
             native_id = session_id;
             (*harness, binding.foreground.clone(), account, model, cwd)
         }
-        (Ok((row_harness, _, account, model, cwd)), None) => {
+        (Ok((row_harness, session_id, account, model, cwd)), None) => {
             let harness = Harness::named(&row_harness)?;
             let root = tmux.as_ref().expect("tmux registration").1.pid;
             let identity = selected_foreground(settings, harness, &pane, root)?;
+            native_id = session_id;
             (harness, identity, account, model, cwd)
         }
         (Err(cause), host) => {
@@ -4593,8 +4679,9 @@ mod tests {
         }
     }
 
-    /// An adoption naming no posture whose harness's launch words cannot be
-    /// read keeps the posture recorded for that same pane and process,
+    /// A Copilot or Pi adoption naming no posture whose harness's launch
+    /// words cannot be read keeps the posture recorded for that same pane
+    /// and process,
     /// a full bypass included, and gives any other process its harness's
     /// native defaults with no words: a respawn in the pane, another pane,
     /// a record with no harness identity, a record with no permission.
@@ -4663,14 +4750,17 @@ mod tests {
             let recorded = record(extra);
             assert_eq!(
                 adopted_posture(
+                    Harness::Copilot,
                     None,
                     Unnamed::Launched,
+                    || Err("rows-unrecorded"),
                     || None,
                     same,
                     Some(&recorded),
                     &read,
+                    None,
                 ),
-                expected,
+                Ok(expected),
                 "{case}"
             );
         }

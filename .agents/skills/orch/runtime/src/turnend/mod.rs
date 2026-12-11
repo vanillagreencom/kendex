@@ -556,6 +556,12 @@ fn judged(
         return Ok(());
     }
     role::read(turn, vars, lane, payload);
+    // A prompt states the mode a session runs under before its first turn
+    // ends, which an adoption and a succession read from its rows. The role
+    // read before it proves a Herdr terminal's binding, which keys the row.
+    if *arm == Arm::Prompt && lane.item.is_none() {
+        rows::session_row(turn, vars, lane, payload)?;
+    }
     match arm {
         Arm::Compact => return copilot::compaction_mark(turn, vars, lane, payload),
         Arm::Usage => return copilot::usage_read(turn, vars, lane, payload),

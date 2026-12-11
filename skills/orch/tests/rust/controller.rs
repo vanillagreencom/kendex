@@ -4549,6 +4549,43 @@ fn rows_file(runner: &Runner, server: &Server, pane: &str) -> std::path::PathBuf
         ))
 }
 
+/// The `SessionStart` row a Claude harness writes for the conversation
+/// `session` it opened in `cwd` from `source`.
+fn start_said(session: &str, source: &str, cwd: &Path) -> Value {
+    json!({"event": "SessionStart", "harness": "claude", "session_id": session,
+           "source": source, "cwd": cwd.display().to_string()})
+}
+
+/// The Stop row a Claude harness writes for `session` at a turn end that
+/// stated the permission `mode`.
+fn stop_said(session: &str, mode: &str) -> Value {
+    json!({"event": "Stop", "harness": "claude", "session_id": session,
+           "permission_mode": mode})
+}
+
+/// Append `said` to the pane rows file `rows`.
+fn append_rows(rows: &Path, said: &[Value]) {
+    use std::io::Write as _;
+    std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(rows)
+        .unwrap();
+    for row in said {
+        writeln!(file, "{row}").unwrap();
+    }
+}
+
+/// Append to `rows` a conversation `session` opened in `cwd` from `source`
+/// and the permission `mode` its next turn end stated.
+fn plant_stated(rows: &Path, session: &str, source: &str, cwd: &Path, mode: &str) {
+    append_rows(
+        rows,
+        &[start_said(session, source, cwd), stop_said(session, mode)],
+    );
+}
+
 #[test]
 fn registration_refuses_released_lane_statuses_before_writing_the_controller() {
     let dir = tempfile::tempdir().unwrap();
@@ -4600,13 +4637,15 @@ fn registration_refuses_released_lane_statuses_before_writing_the_controller() {
 
 /// A hand-opened Claude session registers from its own pane: outside a pane
 /// it is refused; with no SessionStart row the pane is read, the named
-/// fallback said; the account is always the one the harness process's own
-/// environment names, ahead of the caller's and the row's; with the row its
-/// harness wrote, the row's model and directory, the
-/// record naming this pane keeping its generation, the binding cleared so a
-/// resumed session binds its new id, a stale pending and an ended session's
-/// exit dropped, and `--account` taken. A failed install inventory is
-/// reported unread. A server start that cannot be read writes nothing.
+/// fallback said, and its permission recorded unread, since no row states
+/// one; the account is always the one the harness process's own
+/// environment names, ahead of the caller's and the row's; with the rows its
+/// harness wrote, the row's model, directory and conversation and the mode
+/// its rows last stated, the
+/// record naming this pane keeping its generation, a stale pending and an
+/// ended session's exit dropped, and `--account` taken. A failed install
+/// inventory is reported unread. A server start that cannot be read writes
+/// nothing.
 #[test]
 fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registering_again_rebinds_it()
 {
@@ -4649,6 +4688,13 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
         )])
     );
     assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
+    assert_eq!(
+        answer["result"]["adopted"]["report"]["notices"],
+        json!([format!(
+            "permission-unread pane={pane} cause=rows-unrecorded"
+        )]),
+        "{answer}"
+    );
     let record = runner.fleet()["controller"].clone();
     let rows = rows_file(&runner, &server, &pane);
     let project = std::fs::canonicalize(runner.state_dir()).unwrap();
@@ -4656,8 +4702,8 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     // The account the harness process runs under, not the caller's own.
     assert_eq!(record["account"], pane_home.as_str());
     assert_eq!(record["home"], pane_home.as_str());
-    assert_eq!(record["permission"], "native");
-    assert_eq!(record["extra_args"], json!([]));
+    assert_eq!(record["permission"], Value::Null, "{record}");
+    assert_eq!(record["permission_unread"], "rows-unrecorded", "{record}");
     assert_eq!(
         record["cwd"],
         std::fs::canonicalize(&work).unwrap().display().to_string()
@@ -4682,6 +4728,8 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     let start = json!({
         "event": "SessionStart",
         "harness": "claude",
+        "session_id": "after-resume",
+        "source": "resume",
         "account": stated,
         "model": "claude-fable-5-1",
         "cwd": "/elsewhere",
@@ -4690,7 +4738,8 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
         &rows,
         format!(
             "{start}\n{}\n",
-            json!({"event": "Stop", "harness": "claude"})
+            json!({"event": "Stop", "harness": "claude", "session_id": "after-resume",
+                   "permission_mode": "plan"})
         ),
     )
     .unwrap();
@@ -4713,7 +4762,17 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     );
     assert_eq!(record["model"], "claude-fable-5-1");
     assert_eq!(record["cwd"], "/elsewhere");
-    assert_eq!(record["session_id"], Value::Null, "the binding cleared");
+    assert_eq!(
+        record["session_id"], "after-resume",
+        "the start row's binding"
+    );
+    assert_eq!(record["permission"], "native", "{record}");
+    assert_eq!(
+        record["extra_args"],
+        json!(["--permission-mode", "plan"]),
+        "{record}"
+    );
+    assert!(record.get("permission_unread").is_none(), "{record}");
     assert!(
         record.get("pending").is_none() && record.get("exit").is_none(),
         "{record}"
@@ -4828,7 +4887,9 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let rows = rows_file(&runner, &server, &pane);
     let text = std::fs::read_to_string(&rows)
         .unwrap_or_else(|e| panic!("the start row at {}: {e}", rows.display()));
-    let row: Value = serde_json::from_str(text.trim_end()).unwrap();
+    // The departed pane's run writes its row here too: the pane the record
+    // binds to its native session is recovered for it.
+    let row: Value = serde_json::from_str(text.lines().next().unwrap_or_default()).unwrap();
     assert_eq!(
         [
             &row["event"],
@@ -4864,14 +4925,189 @@ fn a_session_that_is_its_pane_s_process_writes_its_start_row_and_registers_from_
     let record = runner.fleet()["controller"].clone();
     assert_eq!(record["session_rows"], rows.display().to_string());
     assert_eq!(record["model"], "claude-fable-5-1", "{record}");
+    // The conversation the start row names, under the mode it states.
+    assert_eq!(record["session_id"], "start-row-1", "{record}");
+    assert_eq!(record["permission"], "native", "{record}");
+    assert_eq!(
+        record["extra_args"],
+        json!(["--permission-mode", "default"]),
+        "{record}"
+    );
+    assert!(record.get("permission_unread").is_none(), "{record}");
+}
+
+/// A Claude session a person started by hand, with no permission word on
+/// its command line, whose turn end stated the full bypass it runs under,
+/// registers in that bypass and is handed to Copilot under it, with neither
+/// `AGENT_RUNTIME_LAUNCH_PERMISSION` nor `JARVIS_UNATTENDED_HARNESSES` set.
+/// Registered before any turn end stated a mode, its permission is unread:
+/// the successor, the model recovery and the provider move are refused on
+/// that cause, while a provider stop inside its patience is resumed in the
+/// same process.
+#[test]
+fn a_hand_started_claude_stating_bypass_is_handed_to_copilot_with_no_permission_setting() {
+    const COPILOT: &str = "copilot:claude-opus-5.5:high";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = register_runner(&server);
+    let mut world = MarksWorld::new();
+    let reset = agent_runtime::clock::iso_utc(now_secs() + 20 * 86_400);
+    world.plant(
+        None,
+        &[
+            json!({"alias": "ecopilot", "harness": "copilot", "config_dir": "/home/me/.ecopilot",
+                "measured_through": "local", "status": "ok", "plan": "business",
+                "monthly_pct": 10, "resets": {"monthly": &reset[..10]}}),
+            measured_account("eclaude", 20),
+        ],
+    );
+    let home = world.dir("eclaude");
+    let work = runner.state_dir().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let pane = server.open_window(
+        "hand",
+        &work,
+        &format!(
+            "exec env CLAUDE_CONFIG_DIR={home} {}",
+            stub("stub-confirm").display()
+        ),
+    );
+    server.await_composer(&pane);
+    let rows = rows_file(&runner, &server, &pane);
+    let session = "429345ac-12a0-4605-960f-fded4d831d76";
+    append_rows(&rows, &[start_said(session, "startup", &work)]);
+    let fleet = world.path().join(agent_runtime::record::FLEET_FILE_NAME);
+    let registered = || {
+        let out = register(&runner, &pane, &[], &[]);
+        assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
+        let record = runner.fleet();
+        std::fs::write(&fleet, serde_json::to_vec(&record).unwrap()).unwrap();
+        record["controller"].clone()
+    };
+    let in_world = |mut command: std::process::Command| {
+        command
+            .current_dir(world.path())
+            .env("PATH", tool_path(&[&world.path().join("bin")]));
+        for (key, value) in &world.env {
+            command.env(key, value);
+        }
+        command
+            .env("AGENT_RUNTIME_CONTROLLER_PREFERENCE", COPILOT)
+            .env_remove("AGENT_RUNTIME_LAUNCH_PERMISSION")
+            .env_remove("JARVIS_UNATTENDED_HARNESSES")
+            .output()
+            .unwrap()
+    };
+    let work_word = work.display().to_string();
+    let successor = |extra: &[&str]| {
+        let mut command = isolated();
+        command
+            .args([
+                "successor",
+                "--fleet",
+                "--cwd",
+                &work_word,
+                "--predecessor",
+                &pane,
+            ])
+            .args(extra);
+        in_world(command)
+    };
+    let stop = |succession: &str, extra: &[&str]| {
+        let mut command = program(agent_runtime());
+        command
+            .args(["controller", "successor", "--record"])
+            .arg(&fleet)
+            .args([
+                "--cwd",
+                &work_word,
+                "--predecessor",
+                &pane,
+                "--stop",
+                "provider",
+            ])
+            .args(extra)
+            .env("AGENT_RUNTIME_CONTROLLER_SUCCESSION", succession);
+        in_world(command)
+    };
+
+    let unread = registered();
+    assert_eq!(unread["permission"], Value::Null, "{unread}");
+    assert_eq!(unread["permission_unread"], "mode-unreported", "{unread}");
+    let cause = json!(["cause", "mode-unreported"]);
+    for (case, out) in [
+        ("successor", successor(&[])),
+        ("model recovery", successor(&["--recover"])),
+    ] {
+        let refusal = &reply(&out)["refusal"];
+        assert_eq!(
+            refusal["key"],
+            "permission-unread",
+            "{case}: {}",
+            stderr(&out)
+        );
+        assert!(
+            refusal["fields"].as_array().unwrap().contains(&cause),
+            "{case}: {refusal}"
+        );
+    }
+    let last = now_secs();
+    let since = last - agent_runtime::stop::PROVIDER_PATIENCE.as_secs() - 1;
+    let (since, last) = (since.to_string(), last.to_string());
+    for (case, out, move_due) in [
+        ("provider retry", stop("off", &[]), false),
+        (
+            "provider move",
+            stop("on", &["--since", &since, "--last", &last]),
+            true,
+        ),
+    ] {
+        let answer = reply(&out);
+        assert_eq!(answer["ok"], true, "{case}: {answer} {}", stderr(&out));
+        let result = &answer["result"];
+        assert_eq!(result["action"]["action"], "resume", "{case}: {result}");
+        assert_eq!(result["walk"], Value::Null, "{case}: {result}");
+        assert_eq!(result["successor"], Value::Null, "{case}: {result}");
+        if move_due {
+            assert_eq!(
+                result["walk_refused"]["key"], "permission-unread",
+                "{result}"
+            );
+            assert!(
+                result["walk_refused"]["fields"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&cause),
+                "{result}"
+            );
+        } else {
+            assert!(result.get("walk_refused").is_none(), "{case}: {result}");
+        }
+    }
+
+    append_rows(&rows, &[stop_said(session, "bypassPermissions")]);
+    let stated = registered();
+    assert_eq!(stated["session_id"], session, "{stated}");
+    assert_eq!(stated["permission"], "bypass", "{stated}");
+    assert_eq!(stated["extra_args"], json!([]), "{stated}");
+    assert!(stated.get("permission_unread").is_none(), "{stated}");
+    let out = successor(&[]);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
+    let chosen = &answer["result"]["successor"];
+    assert_eq!(chosen["harness"], "copilot", "{answer}");
+    assert_eq!(chosen["permission"], "bypass", "{answer}");
+    assert_eq!(chosen["account"], json!(world.dir("ecopilot")), "{answer}");
 }
 
 /// A session a person started by hand, with its own model, effort and a
 /// narrower permission word on its command line and its own config dir in
-/// its environment, registers with no start row; the next hand-over,
-/// composed by the real `successor --recover` from that record alone,
-/// launches its successor with the same words on the same account and no
-/// bypass word, and the successor takes over with no hand step. A Pi
+/// its environment, registers from a start row naming none of them, its
+/// harness having stated that narrower mode at a turn end; the next
+/// hand-over, composed by the real `successor --recover` from that record
+/// alone, launches its successor with the same words on the same account
+/// and no bypass word, and the successor takes over with no hand step. A Pi
 /// session on a `pi-claude/` model records the Claude seat its model bills
 /// as its account and its own root as its home, and its successor launches
 /// with each in its own variable.
@@ -4898,6 +5134,8 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     );
     server.await_composer(&pane);
     let pid = server.pane_pid(&pane);
+    let rows = rows_file(&runner, &server, &pane);
+    plant_stated(&rows, "hand-1", "startup", &work, "dontAsk");
     let out = register(&runner, &pane, &[], &[]);
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let record = runner.fleet()["controller"].clone();
@@ -14419,6 +14657,14 @@ fn resume_started_controller(mode: ResumeHome) {
             ),
         );
         server.await_composer(&pane);
+        // The mode its harness stated, which an adoption naming none reads.
+        plant_stated(
+            &rows_file(&runner, &server, &pane),
+            id,
+            "resume",
+            cwd,
+            "default",
+        );
         if mode == ResumeHome::Registered {
             // The account the registration derives is the default path, whose
             // sign-in the resume judges.
@@ -14502,6 +14748,8 @@ fn resume_started_controller(mode: ResumeHome) {
             assert!(out.status.success(), "{}", stderr(&out));
             runner.fleet()["controller"].clone()
         };
+        let rows = rows_file(&runner, &server, pane);
+        plant_stated(&rows, id, "startup", cwd, "default");
         // The process the record names, adopted again naming no home.
         let healed = readopt(&["--session-id", id]);
         assert_eq!(healed["home_implicit"], true, "{healed}");
@@ -14522,6 +14770,7 @@ fn resume_started_controller(mode: ResumeHome) {
         );
         assert!(respawned.status.success(), "{}", stderr(&respawned));
         server.await_composer(pane);
+        plant_stated(&rows, id, "resume", cwd, "default");
         let mut flags = vec!["--session-id", id];
         // A host with no `/proc` reads no process environment: the path the
         // adoption names is recorded with no mode.
@@ -18074,7 +18323,11 @@ fn walled_successor(runner: &Runner, entry: &str, account: &Path) -> Value {
         kept: false,
         kept_unmeasured: false,
     };
-    serde_json::to_value(Caller::of(&record).successor_of(&chosen)).unwrap()
+    serde_json::to_value(
+        Caller::of(&record, agent_runtime::controller::views::Posture::Stored)
+            .successor_of(&chosen),
+    )
+    .unwrap()
 }
 
 /// A walled controller of `caller` on the account `spent` under `home`,

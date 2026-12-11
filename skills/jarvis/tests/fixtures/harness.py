@@ -9,6 +9,7 @@ under `unsigned` answers every turn with Claude Code's login wall; one it
 lists under `mute` never draws its composer; one it lists under `asking`
 stands on Claude Code's folder-trust question. It launches no model."""
 from contextlib import contextmanager
+import itertools
 import json
 import os
 from pathlib import Path
@@ -79,9 +80,31 @@ def main():
     file.parent.mkdir(parents=True, exist_ok=True)
     if not file.exists():
         file.write_text(json.dumps({"type": "permission-mode", "permissionMode": "default", "sessionId": session}) + "\n")
+    # Claude Code states the mode its launch words select on each prompt's
+    # UserPromptSubmit payload (Claude Code 2.1.345, recorded).
+    if "--dangerously-skip-permissions" in args:
+        mode = "bypassPermissions"
+    elif "--permission-mode" in args:
+        mode = args[args.index("--permission-mode") + 1]
+    else:
+        mode = "default"
+    first = os.environ.pop("FIXTURE_FIRST_PROMPT", None)
+    stated = {"session_id": session, "transcript_path": str(file), "cwd": cwd}
+    # Where `.fixture.json` names a turn end, the stand-in runs it as
+    # Claude Code runs session-start-row and lane-mail-prompt, so its
+    # session rows are the real writer's.
+    turn_end = fixture.get("turn_end")
+    if turn_end:
+        subprocess.run(turn_end + ["row", "SessionStart"], input=json.dumps({
+            **stated, "hook_event_name": "SessionStart", "source": "startup"}), text=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
     print(COMPOSER, flush=True)
-    for line in sys.stdin:
+    for line in itertools.chain([] if first is None else [first + "\n"], sys.stdin):
         prompt = line.rstrip("\n")
+        if turn_end:
+            subprocess.run(turn_end + ["prompt"], input=json.dumps({
+                **stated, "permission_mode": mode, "hook_event_name": "UserPromptSubmit", "prompt": prompt}),
+                text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         with file.open("a") as stream:
             stream.write(json.dumps({"parentUuid": None, "isSidechain": False, "type": "user",
                                      "message": {"role": "user", "content": prompt},

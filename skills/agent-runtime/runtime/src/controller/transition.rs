@@ -1212,7 +1212,9 @@ fn record_transfer_outcome(
             // permission and its own words, and the `scope` of an account
             // admitted with its model's window unread or nothing measuring
             // it, where the pending names them: the next succession carries
-            // that posture, and a session inherits none of another's.
+            // that posture, and a session inherits none of another's. The
+            // launch is the posture's own source, so a predecessor's
+            // unread permission goes with it.
             for key in ["class", "permission", "extra_args", "scope"] {
                 match pending.get(key).filter(|v| !v.is_null()) {
                     Some(value) => record::set(record, key, value.clone()),
@@ -1221,6 +1223,7 @@ fn record_transfer_outcome(
                     }
                 }
             }
+            record::delete(record, super::views::PERMISSION_UNREAD);
             record::set(record, "generation", generation + 1);
             let mixed = intent.mixed_reach().is_some();
             match binding {
@@ -3528,11 +3531,15 @@ mod tests {
     /// carries them: the harness word, the provider-bearing model, the seat
     /// it spends, Pi's own home and the posture it launched under, so the
     /// next generation's judgement reads the account the succession was
-    /// chosen from and its succession carries the posture.
+    /// chosen from and its succession carries the posture. The Claude
+    /// predecessor's unread permission goes with it.
     #[test]
     fn a_confirmed_pi_transfer_publishes_the_pending_s_provider_bearing_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = fleet_file(dir.path());
+        let mut doc = object(&path);
+        doc[MEMBER][super::super::views::PERMISSION_UNREAD] = json!("rows-unrecorded");
+        fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
         let mut pi = successor();
         pi.harness = Some("pi".into());
         pi.model = Some("pi-claude/claude-fable-5-1".into());
@@ -3568,5 +3575,6 @@ mod tests {
         assert!(after.get("pending").is_none());
         assert_eq!(after["permission"], json!("native"));
         assert_eq!(after["extra_args"], json!(["--thinking", "high"]));
+        assert!(after.get("permission_unread").is_none(), "{after}");
     }
 }
