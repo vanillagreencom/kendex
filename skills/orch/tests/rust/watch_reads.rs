@@ -2978,13 +2978,19 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             json!({"body": {"total_count": 0, "incomplete_results": false, "items": []}}),
         );
         world.gh(&closed_page("owner/repo", 1), json!({"body": listed}));
+        world.gh(
+            "repos/owner/repo/pulls/7",
+            json!({"body": merged_pull(7, "ken-1")}),
+        );
         world.gh("graphql number=7 cursor=", timeline_seven());
         if dependency_park {
             let dependency = merged_pull(6, "ken-1");
             world.gh("repos/owner/repo/pulls/6", json!({"body": dependency}));
+            let candidates = json!({"body": [dependency, merged_pull(7, "ken-1")]});
+            world.gh(&closed_page("owner/repo", 1), candidates.clone());
             world.gh(
-                &closed_page("owner/repo", 1),
-                json!({"body": [dependency, merged_pull(7, "ken-1")]}),
+                "repos/owner/repo/pulls?state=all&head=owner%3Aken-1&per_page=100&page=1",
+                candidates,
             );
         }
         if replacement {
@@ -3129,6 +3135,10 @@ fn a_parked_lane_whose_item_reads_duplicate_closes_as_a_canceled_one() {
             &closed_page("owner/repo", 1),
             json!({"body": [merged_pull(7, "ken-1")]}),
         );
+        world.gh(
+            "repos/owner/repo/pulls/7",
+            json!({"body": merged_pull(7, "ken-1")}),
+        );
         world.gh("graphql number=7 cursor=", timeline_seven());
         installed_cycle_recorder(&world);
         let clock = FakeClock::new();
@@ -3187,6 +3197,10 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
         &closed_page("owner/repo", 1),
         json!({"body": [merged_pull(7, "ken-1")]}),
     );
+    world.gh(
+        "repos/owner/repo/pulls/7",
+        json!({"body": merged_pull(7, "ken-1")}),
+    );
     installed_cycle_recorder(&world);
     let clock = FakeClock::new();
     let mut body = tracker::body(world.context(world.settings(&[]), None));
@@ -3233,6 +3247,20 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
 
 const TERMINAL_BOX_PULL: &str = "repos/owner/repo/pulls/7";
 
+fn terminal_pull_with_evidence(body: &str) -> Value {
+    let mut pull = merged_pull(7, "ken-1");
+    pull["created_at"] = json!("2026-09-20T09:10:00Z");
+    pull["body"] = json!(body);
+    json!({"body": pull})
+}
+
+fn unchanged_description_history(description: &str) -> Value {
+    json!({"body": {"issue": {
+        "createdAt": "2026-09-20T08:00:00Z", "description": description,
+        "history": {"nodes": [], "pageInfo": {"hasNextPage": false, "endCursor": null}}
+    }}})
+}
+
 /// A Done item with two branch boxes ticked without evidence. The tracker
 /// sees both ticks, and the landing still owes proof for both boxes.
 fn terminal_box_world() -> World {
@@ -3255,6 +3283,10 @@ fn terminal_box_world() -> World {
         }}}),
     );
     world.linear(
+        "issues description-history",
+        unchanged_description_history(unevidenced),
+    );
+    world.linear(
         "issues complete",
         json!({"body": {"success": true, "identifier": "KEN-1", "state": "Done"}}),
     );
@@ -3274,9 +3306,10 @@ fn terminal_close_refuses_partial_box_evidence_once() {
         return;
     }
     let mut world = terminal_box_world();
-    let mut pull = merged_pull(7, "ken-1");
-    pull["body"] = json!("## Done-when evidence\n1: tests/a.rs first_row\n");
-    world.gh(TERMINAL_BOX_PULL, json!({"body": pull}));
+    world.gh(
+        TERMINAL_BOX_PULL,
+        terminal_pull_with_evidence("## Done-when evidence\n1: tests/a.rs first_row\n"),
+    );
     let clock = FakeClock::new();
     let mut body = tracker::body(world.context(world.settings(&[]), None));
     let mut baseline = Baseline::default();
@@ -3315,10 +3348,30 @@ fn terminal_close_retries_a_failed_box_evidence_pull_read() {
     let mut world = terminal_box_world();
     world.gh(
         TERMINAL_BOX_PULL,
-        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+        terminal_pull_with_evidence(
+            "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
+        ),
+    );
+    let mut context = world.context(world.settings(&[]), None);
+    context.gh = world.dir.path().join("gh-with-evidence-failure");
+    // Let the live proof recheck read the pull before failing its evidence read once.
+    write_executable(
+        &context.gh,
+        format!(
+            r#"#!/bin/sh
+root=${{0%/*}}
+if [ "$*" = 'api {TERMINAL_BOX_PULL}' ] && [ ! -e "$root/evidence-read-failed" ] &&
+    grep -Fxq -- "$*" "$root/gh.log"; then
+    touch "$root/evidence-read-failed" || exit 1
+    printf '%s\n' 'gh: HTTP 502' >&2
+    exit 1
+fi
+exec "$root/gh" "$@"
+"#
+        ),
     );
     let clock = FakeClock::new();
-    let mut body = tracker::body(world.context(world.settings(&[]), None));
+    let mut body = tracker::body(context);
     let mut baseline = Baseline::default();
 
     let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
@@ -3344,10 +3397,6 @@ fn terminal_close_retries_a_failed_box_evidence_pull_read() {
             .any(|call| call.starts_with("issues complete KEN-1 "))
     );
 
-    let mut proved = merged_pull(7, "ken-1");
-    proved["body"] =
-        json!("## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n");
-    world.gh(TERMINAL_BOX_PULL, json!({"body": proved}));
     let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap());
     assert_eq!(
         said.last().map(String::as_str),
@@ -3888,9 +3937,12 @@ fn close_box_disposal_cannot_discard_supersession_after_the_done_write() {
             .to_string(),
         )
         .unwrap();
-        let mut pull = merged_pull(7, "ken-1");
-        pull["body"] = json!(PROOF);
-        world.gh("repos/owner/repo/pulls/7", json!({"body": pull}));
+        world.gh(TERMINAL_BOX_PULL, terminal_pull_with_evidence(PROOF));
+        let description = format!("## Done when\n- [ ] Proof\n{CLAIM}");
+        world.linear(
+            "issues description-history",
+            unchanged_description_history(&description),
+        );
         let root = world.dir.path();
         let initialized = program("git")
             .args(["init", "-q"])
@@ -3898,11 +3950,7 @@ fn close_box_disposal_cannot_discard_supersession_after_the_done_write() {
             .output()
             .unwrap();
         assert!(initialized.status.success(), "{}", stderr(&initialized));
-        std::fs::write(
-            root.join("open.md"),
-            format!("## Done when\n- [ ] Proof\n{CLAIM}"),
-        )
-        .unwrap();
+        std::fs::write(root.join("open.md"), &description).unwrap();
         let tracker = root.join("completion-tracker");
         write_executable(
             &tracker,

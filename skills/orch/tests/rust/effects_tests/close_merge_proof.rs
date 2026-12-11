@@ -234,3 +234,38 @@ fn close_merge_proof_checks_description_history_for_each_source() {
         }
     }
 }
+
+#[test]
+fn close_merge_proof_reports_disposed_unread_numbering() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = close_world(&server, "unread history", MERGED, "ken-1");
+    let mut lane = row(&runner, "parked");
+    lane["parked"] = json!({"repo": "o/r", "pr": 7, "at": PHASE});
+    lane["cycle"] = cycle();
+    set_lane(&runner, lane);
+
+    let answer = reply(&runner.op_fleet(&json!({
+        "op": "close-lane", "item": ITEM,
+        "landing": {"disposed": {"by": "overseer", "id": "d-history",
+            "reason": "match proofs manually", "of": "boxes"}}
+    })));
+    assert_eq!(answer["result"]["word"], "closed", "{answer}");
+    let intent = &answer["result"]["effect"]["report"]["intent"];
+    assert_eq!(
+        intent["box_gap"]["note"],
+        "boxes-unticked cause=evidence-history-unread boxes=1,2 manual-match=1",
+        "{intent}"
+    );
+    assert!(
+        intent["box_gap_comment"]["body"]
+            .as_str()
+            .is_some_and(|body| body
+                .lines()
+                .any(|line| line == "- Numbered proofs to match manually: 1")),
+        "{intent}"
+    );
+    let notes = answer["result"]["notes"].as_array().unwrap();
+    assert!(notes.contains(&json!("boxes-comment=posted")), "{answer}");
+    assert_eq!(description(&runner), CHECKLIST);
+}

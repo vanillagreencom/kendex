@@ -1593,6 +1593,19 @@ impl Close<'_> {
         {
             refresh_primary = completion.may_have_written();
             let boxes_disposed = disposal.is_some_and(|d| d.of.boxes());
+            let record_disposed_gap =
+                |landing: &mut Landing, note: &str, comment: Option<String>| {
+                    if boxes_disposed
+                        && held.is_none_or(|held| held.box_gap.is_none())
+                        && let Some(comment) = comment
+                    {
+                        landing.box_gap = Some(note.to_owned());
+                        landing.comment = key.map(|item| state::BoxGapComment {
+                            item: item.to_owned(),
+                            body: comment,
+                        });
+                    }
+                };
             let checked = match completion {
                 boxes::Completion::Settled(note) => {
                     landing.notes.extend(note);
@@ -1625,7 +1638,7 @@ impl Close<'_> {
                     open = boxes_disposed;
                     true
                 }
-                boxes::Completion::NumberingUnread { note, .. }
+                boxes::Completion::NumberingUnread { note, comment }
                     if boxes_disposed
                         || held.is_some_and(|prior| {
                             prior.checklist_pending != Some(true)
@@ -1633,6 +1646,7 @@ impl Close<'_> {
                                     || prior.box_gap.is_some())
                         }) =>
                 {
+                    record_disposed_gap(&mut landing, &note, Some(comment));
                     landing.notes.push(note);
                     open = boxes_disposed;
                     false
@@ -1644,15 +1658,7 @@ impl Close<'_> {
                     ));
                 }
                 boxes::Completion::Unsettled { note, comment, .. } if boxes_disposed => {
-                    if held.is_none_or(|held| held.box_gap.is_none())
-                        && let Some(comment) = comment
-                    {
-                        landing.box_gap = Some(note.clone());
-                        landing.comment = key.map(|item| state::BoxGapComment {
-                            item: item.to_owned(),
-                            body: comment,
-                        });
-                    }
+                    record_disposed_gap(&mut landing, &note, comment);
                     landing.notes.push(note);
                     open = true;
                     false

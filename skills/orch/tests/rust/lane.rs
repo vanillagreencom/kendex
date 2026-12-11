@@ -10311,6 +10311,7 @@ fn a_held_implicit_check_preserves_the_refreshed_gap_when_the_last_read_is_unava
 
     let mut named = bare.clone();
     named["delivery"] = json!({"pr": {"repo": "O/R", "pr": 7}});
+    let prior_history_reads = fleet.sent("BoxDescriptionHistory").len();
     let narrower = fleet.close(named);
     assert_eq!(narrower["result"]["word"], "unconfirmed", "{narrower}");
     let refreshed = &narrower["result"]["effect"]["report"]["intent"];
@@ -10321,7 +10322,7 @@ fn a_held_implicit_check_preserves_the_refreshed_gap_when_the_last_read_is_unava
         gap["note"], "boxes-unticked cause=evidence-partial boxes=3",
         "{narrower}"
     );
-    assert!(fleet.sent("BoxDescriptionHistory").is_empty());
+    assert!(fleet.sent("BoxDescriptionHistory").len() > prior_history_reads);
     assert!(fleet.sent("issueUpdate").is_empty());
     assert!(fleet.sent("commentCreate").is_empty());
 
