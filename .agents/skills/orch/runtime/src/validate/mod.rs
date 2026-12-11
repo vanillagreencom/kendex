@@ -813,6 +813,7 @@ struct Narrowed {
     requires_pass: bool,
     /// The comparison commit, in the repository's own store.
     comparison: String,
+    unchanged_tree: bool,
     class: Classified,
 }
 
@@ -1025,6 +1026,7 @@ fn comparison(
     Ok(Narrowed {
         source,
         requires_pass,
+        unchanged_tree: trial.tree == branch.tree,
         class: Classified {
             empty_diff: paths.is_empty(),
             paths,
@@ -1060,6 +1062,7 @@ fn trial_paths(
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-only",
             "-z",
             comparison,
@@ -1930,7 +1933,8 @@ fn settle(
                     {
                         base_sha.clone_from(&narrowed.comparison);
                         class_base = narrowed.comparison;
-                        empty_narrowed_conflict = narrowed.class.empty_diff;
+                        empty_narrowed_conflict =
+                            narrowed.unchanged_tree && narrowed.class.empty_diff;
                         class = narrowed.class;
                         conflict_source = narrowed.requires_pass.then_some(narrowed.source);
                     }
