@@ -57,96 +57,31 @@ Render and check review files using the shared doctrine below and the repository
   - For staged review-file checker selection, follow `commit-guards/SKILL.md` § Git hooks.
 - `scripts/github-repository-settings --help` gives the options and the check report contract.
 
-## Setup
+## Review mode and ownership
 
-1. Choose `off` or `on` for `GITHUB_STANDARD_BOT_REVIEW` in the `[env]` table of `kendex.settings.toml` at the repository root. `off` selects the library's local output, and `on` selects its full output and the bots the manifest enables. Adoption requires an explicit mode. See [the mode and fallback rules](schemas/renders.md#local-output).
-2. Use Set up on this package's desktop page, or run the `kendex add` or `kendex apply` that installs this package with `--allow-repo-effects`, with kendex 1.25.0 or later.
-
-- Local output requires the manifest's `codex` flag and an installed copy of this package inside the checkout.
-- The [settings example](kendex.settings.toml.example) declares the setting.
-- The selected mode can be checked in a fresh checkout without Set up. See [the mode and fallback rules](schemas/renders.md#local-output).
-- This package installs no hosted CI.
-- Core selects one owner and never falls back from an unarmed new owner, with one exception. If this package is installed only as another package's dependency, an installed bot-instructions stays the owner until this package's setup runs here or in the main checkout.
-
-## Takeover and removal
-
-- Armed `adopt` takes unmanaged content over and reports divergence. Run `render` after it.
-- `retire` removes the shared library's marked review files and the owned region body. It keeps the region's heading and surroundings.
-- Core runs the separate declared `setup-retire` operation for package removal and for failed-install cleanup.
-  - If bot-instructions remains installed, keep the shared marked outputs. If the marked review region points to this package's doctrine, use Set up on bot-instructions to redirect it before retrying removal. For an older predecessor without repository effects, update it and use Set up, or run its installed `scripts/bot-instructions render` from the project root.
-  - If an older kendex cannot confirm whether bot-instructions remains and marked output still exists, update kendex and use Set up on the package that should own review files before retrying.
-  - If no predecessor remains, cleanup removes the marked outputs and region, including partial writes made before arming. During a failed transfer, core can keep the markers and re-render through an armed predecessor using current inputs.
-- A direct `retire` does not change the arming record.
+- Set `GITHUB_STANDARD_BOT_REVIEW` in the root `kendex.settings.toml` `[env]` table. Choose `off` for local output or `on` for full output and the bots the manifest enables. Adoption requires an explicit mode.
+- Core selects one owner for the review files. See [output modes and fallback](schemas/renders.md#local-output) and [takeover and removal](schemas/renders.md#takeover-and-removal).
 
 ## Read when
 
 - Before running the read-only GitHub report or migrating its settings from review-gate: [references/platform-checks.md](references/platform-checks.md).
 - Before wiring instructions for a vendored tree or a committed kendex render: [references/vendored-paths.md](references/vendored-paths.md).
 - Before configuring a new repository: [workflows/add-repository.md](workflows/add-repository.md).
+- Before checking the renderer's inputs, outputs or ownership: [schemas/renders.md](schemas/renders.md).
+- Before choosing a canary: [GitHub Copilot code review](references/limits.md#github-copilot-code-review).
+- Before checking what a bot reads: [What reads what](references/limits.md#what-reads-what).
 
-## Renderer
+### Takeover and removal
 
-- The launcher runs `scripts/bot-instructions` in the same package. The renderer needs Python 3.11 or newer and uses its standard library.
-- The renderer reads the manifest and doctrine, validates the output and replaces only marked files or regions. Run `adopt` to take over hand-written content.
-- Output behavior and ownership markers are in [schemas/renders.md](schemas/renders.md). Exit codes and refusal records are in [schemas/validators.md](schemas/validators.md).
-- In the source catalog, compare the canonical full render with `scripts/bot-instructions check --repo <checkout> --spec <package>`. For an installed project, the wrapper's `check` selects the configured output mode.
-- Use the installed wrapper's `check` or `check --staged` to compare the selected outputs. The trusted CI comparison reads the committed mode and the checked installation's doctrine as data.
+Read [the ownership and recovery rules](schemas/renders.md#takeover-and-removal) before removing the package or retrying cleanup.
 
-## What reads what
+### Every rendered config excludes the render trees
 
-| Bot | Reads | Reads from |
-|-----|-------|-----------|
-| Codex | `AGENTS.md` § Code Review Rules | undocumented |
-| Copilot code review | `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, `AGENTS.md` | the pull request head |
-| CodeRabbit | `.coderabbit.yaml`, plus the `knowledge_base.code_guidelines.filePatterns` files | the pull request head |
-| Qodo | `.pr_agent.toml`, `best_practices.md`, `REVIEW.md` | the default branch root |
-| Macroscope | `.macroscope/ignore.md`, `.macroscope/correctness/*.md`, `.macroscope/check-run-agents/**`, `.macroscope/approvability.md` | the pull request's most recent commit |
+Read [the render tree exclusion rule](schemas/renders.md#every-rendered-config-excludes-the-render-trees) when configuring or validating exclusions.
 
-- Codex reads the root `AGENTS.md` plus the nearest nested one.
-- CodeRabbit reads `.coderabbit.yaml` whole, beneath any organization or workspace global override.
-- This package never writes `.macroscope/check-run-agents/**` or `.macroscope/approvability.md`.
-- Macroscope reads the default branch for a fork.
-- Codex and Copilot reach the doctrine through a pointer to the rendered `code-review.md`, and CodeRabbit through a file reference.
-- Which blocks each destination still carries, and why: [schemas/renders.md](schemas/renders.md) § Doctrine routing.
-- Vendor caps and read semantics: [references/limits.md](references/limits.md).
+### The render inputs
 
-## The pieces
-
-- The effective manifest holds `[bot-instructions]`: bots, repo context, cadence, exclusions, path instructions and doctrine overrides.
-- Keys, manifest selection and refusals: [schemas/repo-toml.md](schemas/repo-toml.md).
-- Validators: [schemas/validators.md](schemas/validators.md).
-- In full mode, `[bot-instructions.bots] codex` writes the complete doctrine to `[bot-instructions.repo] code_review_path`, which defaults to `.github/instructions/code-review.md`.
-- In full mode, the same flag makes the `AGENTS.md` § Code Review Rules region one directive line naming that file.
-- The generator owns only that region of `AGENTS.md` and never creates the file or the heading.
-- A repo without the heading:
-  1. Adds the heading.
-  2. Sets `codex`.
-  3. Runs `adopt`.
-  4. Runs `render`.
-- Region body and bounds: [schemas/renders.md](schemas/renders.md) § `AGENTS.md` § Code Review Rules.
-- In full mode, a repo enabling `codex` renders a canary, a line of its own `[bot-instructions.doctrine.append]`, to check whether the bots follow the pointer.
-- No script adds one.
-- Before choosing that rule or interpreting a comment, read [references/limits.md § GitHub Copilot code review](references/limits.md#github-copilot-code-review).
-
-## Every rendered config excludes the render trees
-
-- A repo enables `[bot-instructions.exclusions] derive_render` or lists every render tree in `[[bot-instructions.exclusions.path]]`.
-- Set construction: [schemas/repo-toml.md](schemas/repo-toml.md) § `[bot-instructions.exclusions]`.
-- Placement per bot: [schemas/renders.md](schemas/renders.md) § Doctrine routing.
-
-## A pull request changing its own review
-
-- When the default branch's package copy and the pull request tree's copy are byte-identical, run `check` in CI from the default branch's copy, with `--spec` naming the pull request tree's copy.
-- When they differ, the pull request upgrades the package, and the default-branch checker cannot reproduce the candidate's render. Run the candidate's copy, and print a warning that the pull request changes the package.
-- The package's own source repository always runs the pull request's checker.
-
-## The render inputs
-
-- `kendex.toml`, plus `kendex-local.toml` when the root declares `is_source_catalog = true`.
-- `.kendex-generated.json` when `[bot-instructions.exclusions] derive_render` is on.
-- The spec copy's doctrine source, default surfaces and routing table.
-- `.bot-instructions/coderabbit-schema.json` when CodeRabbit is on.
-- The existing `AGENTS.md` when Codex is on.
+Read [the render inputs](schemas/renders.md#the-render-inputs) when checking which files the renderer reads.
 
 ## Doctrine
 

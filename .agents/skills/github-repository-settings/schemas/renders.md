@@ -14,7 +14,7 @@ Read when selecting `--output local` for `render`, `check` or `adopt`.
 - The installed wrapper reads `GITHUB_STANDARD_BOT_REVIEW`. `on` selects full mode and `off` selects local mode. A staged check reads settings from the index at the checked project's path in Git. A trusted check reads committed settings at that same project path.
 - When the mode is unset and a standalone `bot-instructions` sibling is installed, ordinary `render` and `check` use its full output. A trusted check asks kendex to compare that output through a supplied trusted standalone checker. The installed sibling supplies doctrine from `SKILL.md` or `SKILL.md.disabled`.
 - With neither a mode nor an executable standalone sibling checker, `check` reports `not-adopted=unset` without a comparison. A configured render in that state requires a mode. With an explicit mode, the checker compares that mode's outputs and can report an empty set of whole files.
-- Local mode limits those commands to the `AGENTS.md` review region.
+- Local mode limits those commands to the `AGENTS.md` review region. Local output requires the manifest's `codex` flag and an installed copy of this package inside the checkout.
 - A direct renderer call defaults to `--output full`, which keeps every enabled bot output.
 - The doctrine loader selects `SKILL.md` or `SKILL.md.disabled`.
 - The pointer uses that filename and the `#doctrine` anchor inside the selected checkout installation.
@@ -24,6 +24,55 @@ Read when selecting `--output local` for `render`, `check` or `adopt`.
 - For a direct call with an external `--spec`, local mode requires a matching installation inside the checkout. Use `--output full` or install the package inside the checkout.
 - Remote files are excluded from validation, adoption, writes, orphan removal and ownership reports.
 - Local review reads the package doctrine directly; repository doctrine overrides remain in the full render.
+
+## Takeover and removal
+
+- Core selects one owner and never falls back from an unarmed new owner, with one exception. If this package is installed only as another package's dependency, an installed bot-instructions stays the owner until this package's setup runs here or in the main checkout.
+- `retire` removes the shared library's marked review files and the owned region body. It keeps the region's heading and surroundings.
+- Core runs the separate declared `setup-retire` operation for package removal and for failed-install cleanup.
+  - If bot-instructions remains installed, keep the shared marked outputs. If the marked review region points to this package's doctrine, use Set up on bot-instructions to redirect it before retrying removal. For an older predecessor without repository effects, update it and use Set up, or run its installed `scripts/bot-instructions render` from the project root.
+  - If an older kendex cannot confirm whether bot-instructions remains and marked output still exists, update kendex and use Set up on the package that should own review files before retrying.
+  - If no predecessor remains, cleanup removes the marked outputs and region, including partial writes made before arming. During a failed transfer, core can keep the markers and re-render through an armed predecessor using current inputs.
+- A direct `retire` does not change the arming record.
+
+## Renderer
+
+- The launcher runs `scripts/bot-instructions` in the same package. The renderer needs Python 3.11 or newer and uses its standard library.
+- The renderer reads the manifest and doctrine, validates the output and replaces only marked files or regions. Follow the [repository setup workflow](../workflows/add-repository.md) to take over hand-written content.
+- Output behavior and ownership markers are in [Common rules](#common-rules). Exit codes and refusal records are in [validators.md](validators.md).
+- In the source catalog, compare the canonical full render with `scripts/bot-instructions check --repo <checkout> --spec <package>`. For an installed project, the wrapper's `check` selects the configured output mode.
+- Use the installed wrapper's `check` or `check --staged` to compare the selected outputs. The trusted CI comparison reads the committed mode and the checked installation's doctrine as data.
+
+## Review output ownership
+
+- The effective manifest holds `[bot-instructions]`: bots, repo context, cadence, exclusions, path instructions and doctrine overrides.
+- [repo-toml.md](repo-toml.md) defines the keys, manifest selection and refusals.
+- In full mode, `[bot-instructions.bots] codex` writes the complete doctrine to `[bot-instructions.repo] code_review_path`, which defaults to `.github/instructions/code-review.md`.
+- In full mode, the same flag makes the `AGENTS.md` § Code Review Rules region one directive line naming that file.
+- The generator owns only that region of `AGENTS.md` and never creates the file or the heading.
+- [The rules region contract](#agentsmd--code-review-rules) defines the region body and bounds.
+- This package never writes `.macroscope/check-run-agents/**` or `.macroscope/approvability.md`.
+- The [repository setup workflow](../workflows/add-repository.md) orders adding the heading, enabling `codex`, adopting and rendering.
+
+## Every rendered config excludes the render trees
+
+- A repo enables `[bot-instructions.exclusions] derive_render` or lists every render tree in `[[bot-instructions.exclusions.path]]`.
+- Set construction: [repo-toml.md](repo-toml.md) § `[bot-instructions.exclusions]`.
+- Placement per bot: [Doctrine routing](#doctrine-routing).
+
+## A pull request changing its own review
+
+- When the default branch's package copy and the pull request tree's copy are byte-identical, run `check` in CI from the default branch's copy, with `--spec` naming the pull request tree's copy.
+- When they differ, the pull request upgrades the package, and the default-branch checker cannot reproduce the candidate's render. Run the candidate's copy, and print a warning that the pull request changes the package.
+- The package's own source repository always runs the pull request's checker.
+
+## The render inputs
+
+- `kendex.toml`, plus `kendex-local.toml` when the root declares `is_source_catalog = true`.
+- `.kendex-generated.json` when `[bot-instructions.exclusions] derive_render` is on.
+- The spec copy's doctrine source, default surfaces and routing table.
+- `.bot-instructions/coderabbit-schema.json` when CodeRabbit is on.
+- The existing `AGENTS.md` when Codex is on.
 
 ## Common rules
 
@@ -53,7 +102,7 @@ The first line, **or the first line after a leading prologue**:
 - A leading YAML frontmatter block is skipped, and so is the `yaml-language-server` line, at every path.
 - A rendered `.macroscope/correctness/<surface>.md` copied to `.macroscope/approvability.md` keeps its frontmatter, and that copy is `orphan`'s case.
 
-The marker is a comment in that file's syntax naming this package and its render inputs. SKILL.md § The render inputs states the set.
+The marker is a comment in that file's syntax naming this package and its [render inputs](#the-render-inputs).
 
 - The comment ends with the sentence `Edit [bot-instructions] in the effective manifest or the spec copy, then re-render.`
 - A markdown output uses an HTML comment on **one line**.

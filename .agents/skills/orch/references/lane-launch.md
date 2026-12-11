@@ -219,7 +219,7 @@ Before each launch, read `.agents/skills/orch/scripts/orch-runtime host resolve`
 - Only `oversee` and `handoff` launch a hosted lane.
 - On a hosted fleet every item's work launches as a hosted lane through this directive ([SKILL.md](../SKILL.md) § The Cycle, Item work stays in lanes).
 - A local lane still opens in tmux under a Herdr controller. The [tmux session rules](lane-directive.md#tmux-session) resolve its server.
-- On a provider declaring `pane=local`, use the recorded tmux window on the control host. On a provider declaring `pane=verb`, the provider starts the worker on its own terminal. A tmux launch host can open the provider's viewer in a fleet window. With `AGENT_RUNTIME_HOST=hc`, a `pane=verb` launch opens no such window. See [Launch on a provider](../schemas/lane-host.md#launch-on-a-provider) for the start and confirmation steps.
+- On a provider declaring `pane=local`, use the recorded tmux window on the control host. On a provider declaring `pane=verb`, the provider starts the worker on its own terminal. A tmux launch host can open the provider's viewer in a fleet window. With `AGENT_RUNTIME_HOST=hc`, a `pane=verb` launch opens no such window. See [Launch on a provider](#launch-on-a-provider) for the start and confirmation steps.
 - Use the provider selected by `ORCH_LANE_HOST` and its owner's runbook for deployment and operator access. For Fleet, use the Reach a worker section in [Hosted oversight](../docs/hosted-oversight.html) to identify the worker's backend before following the [Fleet runbook](https://github.com/vanillagreencom/fleet/blob/main/docs/runbook.md) for `fleet attach`.
 - Use [Recovery relaunch](lane-directive.md#recovery-relaunch) for a dead, walled or handed-off lane. A hosted recovery uses the recorded provider and its `create --relaunch` path, including when the controller has no lane viewer. A local recovery resolves the recorded tmux endpoint.
 
@@ -261,6 +261,66 @@ A brief naming design and implementation runs both in one lane.
   - It keeps the status, mailbox, context and admission outputs at their required paths.
 - A design-only lane reads its brief and the recorded handoff.
 - An opinion that lacks an input says so and nothing more.
+
+## Launch on a provider
+
+- The launch admits a provider host only on a `launch=ssh` line.
+- Every create, a relaunch included, gets the account's config directory as `--account`.
+- The provider's `remote-prefix` supplies the account variables and credentials. The harness command carries lane variables such as `KENDEX_LANE_ORIGIN`.
+
+After `create`, and after `wait` for an accepted create, the launch reads and writes these host files through `cat` and `put`:
+
+- Claude, under full bypass:
+  - On a provider with home-relative transfers, set `skipDangerousModePermissionPrompt` to `true` in `.claude/settings.json` where absent and keep every other key.
+  - A recorded `false` refuses the launch.
+  - On a confined provider, the operator's bypass posture supplies consent through Claude's per-launch `--settings` overlay and leaves the account settings untouched.
+- Pi:
+  - `settings.json` under the Pi root and `.pi/settings.json` in the worktree, then the pi-hooks carrier they load ([pi-runtime.md](pi-runtime.md)).
+  - The launch reads each file under the Pi root through `pi-root`, else through the root Pi starts from.
+  - It matches package places and absolute selection patterns, those of a `pi config --local` override included, against paths under the root Pi starts from.
+- Copilot:
+  - Under the Copilot home (`copilot-home=`, else `.copilot`): the context reader extension `extensions/kendex-lane-context/extension.mjs` and `enabledFeatureFlags.EXTENSIONS` in `settings.json`; then the lane-mail hooks registered in the worktree or the home.
+  - A confined provider must supply an in-root `copilot-home` for these checks.
+- Codex: none. Every Codex command the launch builds carries `--dangerously-bypass-hook-trust`.
+
+The launch then verifies the [launch record](../schemas/lane-host.md#launch-record).
+
+A Copilot launch naming a model next reads the host's Copilot model list, through its own ssh exec rather than `cat`:
+
+```text
+ssh -T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'READ_PREFIX LINE'
+```
+
+- `READ_PREFIX` is `read-prefix`, and `LINE` starts `copilot --headless --stdio --no-auto-update` in the worktree with the session's environment, shell-quoted as one word.
+- The lane starts with `--context long_context` only where that list prices the model the same at both tiers.
+- A create with no `read-prefix`, or a read that fails, starts the lane with no `--context`, on the host's own `contextTier`, and records the cause on the launch as `copilot_model_list_unavailable`.
+
+The launch then builds the command:
+
+```text
+ssh -t|-T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'PREFIX LINE'
+```
+
+- `TARGET` is `ssh-target` and `PREFIX` is `remote-prefix`.
+- `LINE` is the harness command for the worktree at `path`, shell-quoted as one word, with the brief inline.
+- `SECS` is `AGENT_RUNTIME_TMUX_VERIFY_SECS`.
+- The client answers no host-key, password or passphrase prompt.
+
+Where the command runs:
+
+- On a `pane=local` host, the command runs with `-t` in the lane's window on the fleet's tmux server.
+- On a `pane=verb` host, the command runs with `-T` on the control machine; `PREFIX` starts the harness in a session the provider owns, and returns.
+  1. The launch then confirms the harness through `status` and `capture`.
+  2. It asks `viewer-prefix`.
+  3. It opens the lane's window. When the provider returns a viewer line, the launch sets `@lane-viewer-command` to that line. On exit `2` from `viewer-prefix`, the window opens without the option.
+
+  Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) the launch stops after step 1: it asks no `viewer-prefix`, opens no window, and records the lane as a viewer (`viewer: true`) with no window or pane.
+
+  Any failure from the exec onward asks `stop`.
+
+A Pi lane on a `github-copilot/` model copies these variables from the login shell into the pane's tmux session before the harness starts: each one the `github-copilot` provider in the Pi root's `models.json` names in its key or header values, and `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `NODE_USE_ENV_PROXY`. A provider puts those variables in the host login profile.
+
+Every hosted launch starts the harness fresh. The lane's context continues through the item's handoff record on the host.
 
 ## Lane record
 

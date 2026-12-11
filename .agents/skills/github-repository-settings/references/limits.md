@@ -12,6 +12,22 @@
 
 Vendor caps move. When a render fails on a limit that looks wrong, re-read the cited page before raising the number in code.
 
+## What reads what
+
+| Bot | Reads | Reads from |
+|-----|-------|-----------|
+| Codex | `AGENTS.md` § Code Review Rules | undocumented |
+| Copilot code review | `.github/copilot-instructions.md`, `.github/instructions/**/*.instructions.md`, `AGENTS.md` | the pull request head |
+| CodeRabbit | `.coderabbit.yaml`, plus the `knowledge_base.code_guidelines.filePatterns` files | the pull request head |
+| Qodo | `.pr_agent.toml`, `best_practices.md`, `REVIEW.md` | the default branch root |
+| Macroscope | `.macroscope/ignore.md`, `.macroscope/correctness/**/*.md`, `.macroscope/check-run-agents/**`, `.macroscope/approvability.md` | the pull request's most recent commit |
+
+- Codex reads the root `AGENTS.md` plus the nearest nested one.
+- CodeRabbit reads `.coderabbit.yaml` whole, beneath any organization or workspace global override.
+- Macroscope reads the default branch for a fork. See [Macroscope](#macroscope) for the instruction file exception.
+- Codex and Copilot reach the doctrine through a pointer to the rendered `code-review.md`, and CodeRabbit through a file reference.
+- [Doctrine routing](../schemas/renders.md#doctrine-routing) lists the blocks each destination carries.
+
 ## CodeRabbit
 
 - Source of truth is the published schema itself, `https://coderabbit.ai/integrations/schema.v2.json`.
@@ -98,6 +114,7 @@ Only the first two are reachable from this package's renders.
 - It arrives only if the bot opens the file the loaded instructions name.
 - **No vendor page documents that any bot follows an in-file reference.** The pointer rests on fleet experience.
 - A bot that does not follow it reviews with no repo rules and posts normally throughout.
+- In full mode, a repository that enables `codex` supplies its own canary in `[bot-instructions.doctrine.append]`. No script adds one.
 - A canary detects that failure: one harmless rule exclusive among the files the bot under test reads, so its appearance in a comment proves the comment was written against the pointed file.
 - kendex renders one as a `[bot-instructions.doctrine.append]` on `rounds`, asking every comment to open with `read: .github/instructions/code-review.md`.
 - An append on a block the `copilot-instructions.md` routing column does not carry is exclusive for Codex and Copilot, because no other file either reads carries that block. [../schemas/renders.md](../schemas/renders.md) § Doctrine routing note (b) defines that column.

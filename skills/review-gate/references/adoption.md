@@ -306,15 +306,7 @@ Every selected directory and its `kendex.toml` must resolve inside the checkout.
 
 `refresh-consumer.sh` reports the exact `kendex --version` output in the rolling pull request body on a new publication, or in `GITHUB_STEP_SUMMARY` when the consumer is current or retains an unchanged head. A failed version read stops publication. `refresh/tests/refresh-consumer.test.sh` in the kendex repository holds these report paths.
 
-Run from the consumer root after installing the skill. Set `KENDEX_RELEASE` to a kendex checkout at the installed release tag:
-
-```bash
-"$KENDEX_RELEASE/refresh/adopt-refresh.sh"
-kendex verify --scope project
-git add -A
-```
-
-Commit the workflow and the inventory removal with the installed skill.
+For the installation steps, follow [Adopt consumer refresh](../workflows/adopt.md).
 
 - Adoption writes no inventory record for `.github/workflows/kendex-refresh.yml`, and removes any earlier one, including when the release checkout sits inside the consumer.
 - The adopter reads `kendex-refresh.yml` beside itself. `--templates-dir DIR` reads `DIR/kendex-refresh.yml` instead.
@@ -362,7 +354,7 @@ The Kendex changelog section uses the kendex source commits recorded in each sel
 
 For a direct landing, the consumer overseer reads the Kendex changelog and retired settings in the refresh commit message in the default branch's push history. The run summary also carries the classifier's setting notes.
 
-Commit the shared caller with the installed skill. The release adopter checks the caller against shipped history and removes its earlier inventory record. `kendex verify` compares only workflows that still have an adopted-template record.
+The release adopter checks the caller against shipped history and removes its earlier inventory record. `kendex verify` compares only workflows that still have an adopted-template record.
 
 Schedule and manual refresh use the [caller adoption contract](#caller-adoption-contract). Adoption excludes `vanillagreencom/kendex`, whose build-bound lock workflow owns its refresh.
 
