@@ -254,6 +254,20 @@ pub(crate) fn git(
     )
 }
 
+fn git_objects(worktree: &Path, log: &mut String) -> Result<Option<String>> {
+    git(
+        worktree,
+        "git-path-objects",
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ],
+        log,
+    )
+}
+
 /// What the snapshot and the two classifier reads of it found.
 #[derive(Debug, Clone, Default)]
 struct Classified {
@@ -486,17 +500,7 @@ fn classify(
             &["rev-parse", "--path-format=absolute", "--git-path", "index"],
             log,
         )?,
-        git(
-            worktree,
-            "git-path-objects",
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects",
-            ],
-            log,
-        )?,
+        git_objects(worktree, log)?,
     ) else {
         return Ok(unrecorded(out));
     };
@@ -846,9 +850,7 @@ struct Whole {
     cause: String,
 }
 
-/// The worktree's selection narrowed to the comparison a later conflict
-/// narrows from, or the whole branch with its cause on `log`. Narrowing is
-/// advisory: no read it makes fails the start.
+/// A narrowing read can decline without failing the validation start.
 fn narrow_conflict(
     settings: &Settings,
     scratch: &Scratch,
@@ -879,15 +881,10 @@ fn narrow_conflict(
 /// --write-tree` writes for the conflict source merged onto the restack
 /// base `base`, unchanged, committed on `base` into the repository's own
 /// store, since the selector reads it as `DEV_VALIDATE_BASE` once the
-/// start's scratch store is gone. The snapshot is committed on the
-/// comparison, so the range from it holds the resolution alone.
+/// start's scratch store is gone.
 ///
-/// The comparison is only the diff endpoint. The classifier reads its
-/// trusted settings at the commit `--base` names, and the comparison holds
-/// the source's own settings changes, so the class, docs verdict and
-/// queue-only record stay `branch`'s, the whole branch classified against
-/// the pinned base, which CI admitted as covered. Only the changed paths
-/// and their comparison base come from the comparison's reading.
+/// The comparison holds the source's own settings and code, so it
+/// supplies only a diff endpoint. The pinned base's policy still applies.
 ///
 /// A conflicted path holds conflict markers or one side's version there,
 /// so the selection holds it only where the resolution wrote something
@@ -1016,42 +1013,86 @@ fn comparison(
         Ok(None) => return Err(whole(&source, "comparison-unwritten".to_owned())),
         Err(error) => return Err(unread(log, &source, "comparison", error)),
     };
-    let read = match classify(
-        settings,
-        scratch,
-        worktree,
-        Some(&comparison),
-        &comparison,
-        log,
-    ) {
-        Ok(read) => read,
-        Err(error) => return Err(unread(log, &source, "classification", error)),
-    };
-    if let Some(cause) = &read.fallback {
-        return Err(whole(&source, format!("classification-{cause}")));
-    }
-    if !read.paths_read {
-        return Err(whole(&source, "paths-unread".to_owned()));
-    }
+    let paths = trial_paths(scratch, worktree, &comparison, &branch.tree, log)
+        .map_err(|error| unread(log, &source, "paths", error))?;
     if let Some(path) = trial
         .conflicts
         .iter()
-        .find(|path| !read.paths.iter().any(|changed| changed == *path))
+        .find(|path| !paths.iter().any(|changed| changed == *path))
     {
         return Err(whole(&source, format!("conflict-unchanged:{path:?}")));
     }
     Ok(Narrowed {
         source,
         requires_pass,
-        comparison,
         class: Classified {
-            paths: read.paths,
-            paths_read: read.paths_read,
-            empty_diff: read.empty_diff,
-            base: read.base,
+            empty_diff: paths.is_empty(),
+            paths,
+            paths_read: true,
+            base: Some(comparison.clone()),
             ..branch.clone()
         },
+        comparison,
     })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the diff reads raw NUL-delimited paths without executing policy from the trial commit"
+)]
+fn trial_paths(
+    scratch: &Scratch,
+    worktree: &Path,
+    comparison: &str,
+    tree: &str,
+    log: &mut String,
+) -> Result<Vec<String>> {
+    let unread = |cause| files::unreadable("trial-diff", cause);
+    let objects = git_objects(worktree, log)?.ok_or_else(|| unread("object store missing"))?;
+    let scratch_objects = scratch.0.join("objects");
+    let out = host::run_tagged_in(
+        "validate",
+        "git",
+        Path::new("git"),
+        "diff-trial",
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            comparison,
+            tree,
+            "--",
+        ],
+        at(
+            worktree,
+            &[
+                ("GIT_OBJECT_DIRECTORY", scratch_objects.as_os_str()),
+                ("GIT_ALTERNATE_OBJECT_DIRECTORIES", OsStr::new(&objects)),
+            ],
+        ),
+        READ_TIMEOUT,
+    )
+    .map_err(|error| files::unreadable("trial-diff", error))?;
+    if !out.status.success() {
+        return Err(files::unreadable("trial-diff", host::stderr_text(&out)));
+    }
+    if out.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text =
+        std::str::from_utf8(&out.stdout).map_err(|error| files::unreadable("trial-diff", error))?;
+    let text = text
+        .strip_suffix('\0')
+        .ok_or_else(|| unread("missing final NUL"))?;
+    if text.contains(['\r', '\n']) {
+        return Err(unread(
+            "path does not fit the line-delimited selector input",
+        ));
+    }
+    Ok(text.split('\0').map(str::to_owned).collect())
 }
 
 /// The selector's preview: its `selection=` and `expected-secs=` lines.

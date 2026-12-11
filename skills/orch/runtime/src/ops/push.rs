@@ -1403,18 +1403,31 @@ fn restack_hops(map: &Path) -> Result<Option<Vec<Hop>>> {
     }
 }
 
-/// The guarded rewrite's map survives both rebase and cherry-pick replay.
-/// The last old commit is the pre-restack tip, even if its patch dropped.
-pub(crate) fn pre_restack_head(worktree: &Path, head: &str) -> Result<Option<String>> {
-    let Some(hop) = restack_hops(&map_file(worktree)?)?.and_then(|mut hops| hops.pop()) else {
+/// The emitter orders old commits oldest first, even when rebase orders
+/// the rewritten commits differently. An all-dropped hop has no new side
+/// to compare, so only the guarded branch move can bind its candidate.
+fn hop_source<'a>(worktree: &Path, hop: &'a Hop, candidate: &str) -> Result<Option<&'a str>> {
+    let Some((original, _)) = hop.last() else {
         return Ok(None);
     };
-    Ok(hop
-        .iter()
-        .rfind(|(_, new)| new != "dropped")
-        .filter(|(_, new)| new == head)
-        .and(hop.last())
-        .map(|(old, _)| old.clone()))
+    let reaches = hop.iter().any(|(_, new)| new == candidate)
+        || (hop.iter().all(|(_, new)| new == "dropped")
+            && base_move(worktree, original, candidate)?);
+    Ok(reaches.then_some(original.as_str()))
+}
+
+/// A clean retry may follow the unvalidated conflict. Use the original
+/// head of the whole recorded rewrite chain, not just its newest hop.
+pub(crate) fn pre_restack_head(worktree: &Path, head: &str) -> Result<Option<String>> {
+    let Some(hops) = restack_hops(&map_file(worktree)?)? else {
+        return Ok(None);
+    };
+    let mut candidate = head;
+    for hop in hops.iter().rev() {
+        candidate = hop_source(worktree, hop, candidate)?
+            .ok_or_else(|| refuse("restack-chain-unproved", &[("candidate", candidate)]))?;
+    }
+    Ok((!hops.is_empty()).then(|| candidate.to_owned()))
 }
 
 /// The guarded restack workflow's admission, before it runs worktree.
@@ -1473,30 +1486,26 @@ impl RestackLanding {
             return Ok(false);
         };
         let start = self.head.as_deref().unwrap_or(&self.original);
-        let mut tip = start;
-        for hop in &hops {
-            match hop.iter().find(|(old, _)| old == tip) {
-                Some((_, new)) if new == "dropped" => {
-                    if let Some((_, kept)) = hop.iter().rfind(|(_, new)| new != "dropped") {
-                        tip = kept;
-                    } else {
-                        return base_move(worktree, tip, head);
-                    }
-                }
-                Some((_, new)) => tip = new,
-                None => {}
-            }
+        if head == start {
+            return Ok(self.head.is_some());
         }
-        if tip == head {
-            return Ok(tip != start || self.head.is_some());
+        let mut candidate = head;
+        for hop in hops.iter().rev() {
+            let Some(original) = hop_source(worktree, hop, candidate)? else {
+                break;
+            };
+            if original == start {
+                return Ok(true);
+            }
+            candidate = original;
         }
         // A renewed landing can move again with zero commits in the
         // replay range. The worktree emits no hop for that fast-forward.
         Ok(self.head.is_some()
-            && base_move(worktree, tip, head)?
-            && git(worktree, "restack-base", &["merge-base", tip, head])
+            && base_move(worktree, start, head)?
+            && git(worktree, "restack-base", &["merge-base", start, head])
                 .map_err(|cause| refuse("restack-base", &[("cause", &cause)]))?
-                == tip)
+                == start)
     }
 
     /// The last validation for this head must have an acceptable native
