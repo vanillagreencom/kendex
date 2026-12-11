@@ -6012,16 +6012,25 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
         ("all-dropped", "queue.rs\n", "pending", true),
         ("tip-out-of-order", "queue.rs\n", "pending", true),
         ("retry", "queue.rs\n", "pending", true),
-        ("unbound-retry", "own.rs\nqueue.rs\n", "pending", false),
+        ("commit-between-rewrites", "queue.rs\n", "pending", true),
     ] {
         let w = World::new();
         let ci = ci_world(&w, "queue-required");
-        let fork = w.commit_files(&[
+        let mut fork = w.commit_files(&[
             ("kendex.settings.toml", QUEUE_ONLY_SETTINGS),
             ("queue.rs", "original\n"),
         ]);
         let own = [("own.rs", "own\n")];
         let first = (case != "all-dropped").then(|| w.commit_files(&own));
+        let prior_clean = if case == "commit-between-rewrites" {
+            git(&w.worktree, &["checkout", "-qb", "clean-base", &fork]);
+            fork = w.commit_files(&[("upstream-only.rs", "pub fn on_base() {}\n")]);
+            git(&w.worktree, &["checkout", "-q", "main"]);
+            git(&w.worktree, &["rebase", &fork]);
+            Some(w.head())
+        } else {
+            None
+        };
         let second = w.commit_files(&[("queue.rs", "mine\n")]);
         if case == "tip-out-of-order" {
             git(&w.worktree, &["commit", "-qm", "dropped", "--allow-empty"]);
@@ -6062,19 +6071,19 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
                     "rebase-hop:\nrebase-map: {} {first_head}\nrebase-map: {second} {intermediate}\nrebase-map: {original} dropped\n",
                     first.unwrap()
                 ),
-                "retry" | "unbound-retry" => {
+                "retry" => {
                     base =
                         w.move_base(&[("upstream-only.rs", "pub fn advanced() {}\n")], &resolved);
-                    let kept = if case == "retry" {
-                        &first_head
-                    } else {
-                        &intermediate
-                    };
                     format!(
-                        "rebase-hop:\nrebase-map: {original} {kept}\nrebase-hop:\nrebase-map: {first_head} {}\n",
+                        "rebase-hop:\nrebase-map: {original} {first_head}\nrebase-hop:\nrebase-map: {first_head} {}\n",
                         w.head()
                     )
                 }
+                "commit-between-rewrites" => format!(
+                    "rebase-hop:\nrebase-map: {} {}\nrebase-hop:\nrebase-map: {original} {first_head}\n",
+                    first.unwrap(),
+                    prior_clean.unwrap()
+                ),
                 _ => format!("rebase-hop:\nrebase-map: {original} {first_head}\n"),
             }
         };
@@ -6133,12 +6142,8 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
             assert_eq!(w.conflict_publication(&head, &head, &base, &[]), "exact");
         } else {
             assert_eq!(comparison, base);
-            if case == "fallback" {
-                assert_eq!(field(&record, "ci-fallback"), "rules-unread");
-                assert!(!selected.exists());
-            } else {
-                assert!(class_log.contains("cause=pre-restack-head-unread:restack-chain-unproved"));
-            }
+            assert_eq!(field(&record, "ci-fallback"), "rules-unread");
+            assert!(!selected.exists());
         }
     }
 }

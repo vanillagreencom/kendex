@@ -1416,18 +1416,20 @@ fn hop_source<'a>(worktree: &Path, hop: &'a Hop, candidate: &str) -> Result<Opti
     Ok(reaches.then_some(original.as_str()))
 }
 
-/// A clean retry may follow the unvalidated conflict. Use the original
-/// head of the whole recorded rewrite chain, not just its newest hop.
+/// A clean retry may follow the unvalidated conflict. Walk back to the
+/// oldest linked rewrite; an ordinary commit can separate earlier hops.
 pub(crate) fn pre_restack_head(worktree: &Path, head: &str) -> Result<Option<String>> {
     let Some(hops) = restack_hops(&map_file(worktree)?)? else {
         return Ok(None);
     };
-    let mut candidate = head;
+    let mut source = None;
     for hop in hops.iter().rev() {
-        candidate = hop_source(worktree, hop, candidate)?
-            .ok_or_else(|| refuse("restack-chain-unproved", &[("candidate", candidate)]))?;
+        let Some(original) = hop_source(worktree, hop, source.unwrap_or(head))? else {
+            break;
+        };
+        source = Some(original);
     }
-    Ok((!hops.is_empty()).then(|| candidate.to_owned()))
+    Ok(source.map(str::to_owned))
 }
 
 /// The guarded restack workflow's admission, before it runs worktree.
