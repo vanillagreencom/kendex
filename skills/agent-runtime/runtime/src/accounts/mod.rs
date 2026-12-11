@@ -1998,8 +1998,9 @@ pub struct Judged {
     /// walk's successor bound and the mark judge's capacity row read; a
     /// named account's judgement counts none.
     pub qualifying: Option<u32>,
-    /// A launch read the reading too old to vouch for the room it shows
-    /// ([`judge`]): nothing measured the account, whatever figure it kept.
+    /// A launch, or a running mark on a refused read, found the reading too
+    /// old to vouch for the room it shows ([`judge`]): nothing measured the
+    /// account, whatever figure it kept.
     pub usage_stale: bool,
 }
 
@@ -2561,7 +2562,19 @@ fn judge(
     // serves a backed-off reading's figures only while that reading is
     // fresh (orch's lane-host schema, Accounts rows), so it is judged on its
     // figures alone.
-    let stale = if launch && binding.is_some() {
+    //
+    // A running mark's read the provider refused with a 429 is answered from
+    // the kept figure, which every lane and seat live on the account drains
+    // behind it, so that figure vouches for room only while their burn over
+    // its age leaves room below the mark. A mark on a fresh reading is
+    // judged on its figures: an account that has room now has it.
+    let refused_mark = running_mark && row.status == "rate_limited";
+    let drainers = if launch {
+        1.0
+    } else {
+        (u64::from(claims) + u64::from(seats)).max(1) as f64
+    };
+    let stale = if (launch || refused_mark) && binding.is_some() {
         plan_windows(row, req.model.as_deref(), req.binding_floor)
             .iter()
             .map(|window| (window, row.usage_age_s))
@@ -2573,7 +2586,8 @@ fn judge(
                         window.bucket == MONTHLY && (monthly.paced.is_some() || window.pct >= max)
                     })
                     .map_or(max - window.pct, |monthly| monthly.left);
-                (age / 3600.0 * project(window).burn >= room).then(|| (age, window.bucket.clone()))
+                (age / 3600.0 * project(window).burn * drainers >= room)
+                    .then(|| (age, window.bucket.clone()))
             })
     } else {
         None

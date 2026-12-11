@@ -4158,6 +4158,135 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
     }
 }
 
+/// A running lane's turn-end mark on a usage read the provider refused
+/// with a 429 is answered from the kept figure only while every lane live
+/// on the account could not have burned that figure's room below the mark
+/// since it was taken; past that the account is unmeasured, its detail
+/// leading with `usage-stale`. A figure already at the mark is walled,
+/// and an `ok` reading, which no refusal kept, is judged on its figures.
+/// Each row: the case, the week's percentage used, the account's measured
+/// burn in points an hour, the lanes live on it, the status, the reading's
+/// age in seconds, the mark, then the verdict and the window a stale
+/// reading names. The measured burn is a recorded drain: an account that
+/// fell from 10 to 0 percent headroom in 68 minutes under two lanes, at a
+/// mark of 3, whose lanes ended turns 13 and 55 minutes after its last
+/// reading.
+#[test]
+fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_spent_it() {
+    let world = World::new(&[]);
+    let drain_burn = 10.0 / 68.0 * 60.0;
+    type Row<'a> = (
+        &'a str,
+        u64,
+        Option<f64>,
+        usize,
+        &'a str,
+        u64,
+        u32,
+        &'a str,
+        Option<&'a str>,
+    );
+    let rows: [Row; 5] = [
+        (
+            "a 429 beside 95 percent headroom read 70 minutes ago under five lanes",
+            5,
+            None,
+            5,
+            "rate_limited",
+            4200,
+            3,
+            "room",
+            None,
+        ),
+        (
+            "a 429 beside 10 percent read 13 minutes ago under two draining lanes",
+            90,
+            Some(drain_burn),
+            2,
+            "rate_limited",
+            780,
+            3,
+            "room",
+            None,
+        ),
+        (
+            "the same 429 figure 55 minutes old",
+            90,
+            Some(drain_burn),
+            2,
+            "rate_limited",
+            3300,
+            3,
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
+            "a 429 beside a figure at the mark",
+            98,
+            None,
+            1,
+            "rate_limited",
+            60,
+            3,
+            "walled",
+            None,
+        ),
+        (
+            "the same old figure on an ok reading",
+            90,
+            Some(drain_burn),
+            2,
+            "ok",
+            3300,
+            3,
+            "room",
+            None,
+        ),
+    ];
+    for (case, week, burn, lanes, status, age, mark, expected, stale_window) in rows {
+        let mut row = measured("a", week, 0);
+        row["status"] = json!(status);
+        row["refused_endpoint"] = json!((status == "rate_limited").then_some("usage"));
+        row["usage_age_s"] = json!(age);
+        row["detail"] = json!("planted detail");
+        if let Some(burn) = burn {
+            row["usage_rate_state"] = json!("measured");
+            row["usage_rate_pct_per_min"] = json!(burn / 60.0);
+        }
+        let dir = row["config_dir"].as_str().unwrap().to_owned();
+        let canon = agent_runtime::accounts::wall::canon(&dir);
+        // Every lane was already spending on the account when it was read.
+        let facts = FleetFacts {
+            charges: [(canon.clone(), lanes as u32)].into_iter().collect(),
+            started: [(canon, vec![now() - age - 3600; lanes])]
+                .into_iter()
+                .collect(),
+            ..FleetFacts::default()
+        };
+        let mark_request = PickRequest {
+            lane: Some(dir),
+            min_headroom_pct: Some(mark),
+            ..claude(None)
+        };
+        let answer = judged(&world, std::slice::from_ref(&row), &mark_request, &facts);
+        let (got, record) = match &answer {
+            PickAnswer::Lane(j) => ("room", j.record()),
+            PickAnswer::Walled(j) => ("walled", j.record()),
+            PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
+            other => panic!("{case}: {other:?}"),
+        };
+        let detail = record["detail"].as_str().unwrap_or_default();
+        let (key, prior) = detail.split_once("; ").unwrap_or((detail, ""));
+        let window = key.split(' ').find_map(|f| f.strip_prefix("window="));
+        let stale = (key.split(' ').next() == Some("usage-stale")).then_some((window, prior));
+        assert_eq!(
+            (got, stale),
+            (expected, stale_window.map(|w| (Some(w), "planted detail"))),
+            "{case}: {record}"
+        );
+    }
+}
+
 /// A start is judged on the 5-hour window beside the plan windows: a
 /// Claude account whose 5-hour window reads 40 is a lane, projected on
 /// that window; one at 99, and a Codex one at 100, admit no start until

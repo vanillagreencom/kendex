@@ -589,7 +589,8 @@ fn plant_launch_record(lane: &Path, record: &[u8]) {
 /// tells nothing, on an account a controller sits on too, whatever that
 /// controller spends; the headroom mark holds the turn end with the
 /// handoff, on a seat as on any account, and so does a usage read refused
-/// with a 429 whose last figure had room; the owner's word, a directory the inventory does not
+/// with a 429 whose last figure the account's burn could have spent to the
+/// mark since it was taken, while a young figure with room passes; the owner's word, a directory the inventory does not
 /// hold, an account nothing measured, a hosted lane, a Pi reading that named
 /// no model and an install naming no harness are told and passed; a
 /// headroom setting outside its form holds on the setting.
@@ -597,9 +598,12 @@ fn plant_launch_record(lane: &Path, record: &[u8]) {
 fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
     let mut unmeasured = account_row(10);
     unmeasured["status"] = json!("no_credentials");
-    let mut refused = account_row(10);
-    refused["status"] = json!("rate_limited");
-    refused["usage_age_s"] = json!(4080);
+    let refused = |weekly: u64| {
+        let mut row = account_row(weekly);
+        row["status"] = json!("rate_limited");
+        row["usage_age_s"] = json!(3300);
+        row
+    };
     type Case<'a> = (
         &'a str,
         Value,
@@ -632,14 +636,24 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             Some("headroom=2 bucket=weekly mark=3"),
         ),
         (
-            "a refused read on a figure with room",
-            refused,
+            "a refused read on a young figure with room",
+            refused(10),
             "claude",
             &[],
             ".aclaude",
             Beside::Nothing,
+            0,
+            None,
+        ),
+        (
+            "a refused read on a figure its burn could have spent to the mark",
+            refused(95),
+            "claude",
+            &[("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "100")],
+            ".aclaude",
+            Beside::Nothing,
             2,
-            Some("headroom=refused last=90 bucket=weekly age="),
+            Some("headroom=refused last=5 bucket=weekly age=3300 mark=3"),
         ),
         (
             "a seat with room on a measured week",
