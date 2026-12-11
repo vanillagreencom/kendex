@@ -76,7 +76,13 @@ PAGE_ROW_FIELDS = {
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
+    "answer": ("The owner's last accepted Reply or Done: text and at, when the main accepted it. Text is shortened "
+               "past ANSWER_CHARS, and further, or the field left out, where the row cannot fit a page whole"),
 }
+# The row's copy of the owner's words is a preview, so one answer cannot fill
+# a page by itself. The page bound is kept in OwnerAsks.page, which shortens
+# or drops the copy of a row that cannot fit a page whole.
+ANSWER_CHARS = 1000
 # Both first pages reuse one collection, including when it is partial.
 COLLECTION_SECONDS = 60
 # A Done click is the owner's claim. The delegate who reads it decides
@@ -1819,15 +1825,15 @@ def presentation_links(mailboxes):
     return links
 
 
+def fit(value, limit):
+    return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
+
+
 def issue_preview(text, evidence):
     question = " ".join(text.split())
     title, *remaining = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)
     rest = remaining[0] if remaining else ""
     summary = "Required evidence: " + " ".join(evidence.split()) if evidence else rest
-
-    def fit(value, limit):
-        return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
-
     return fit(title, 160), fit(summary, 220)
 
 
@@ -1950,7 +1956,10 @@ class OwnerAsks:
                 self.session.write(state)
         own_roots = {mailbox["root"] for mailbox in source["mailboxes"] if mailbox["own"]}
         for key, row in rows.items():
-            shown, until = self.shown(state["deltas"].get(key, {}), now)
+            delta = state["deltas"].get(key, {})
+            shown, until = self.shown(delta, now)
+            if "answer" in delta:
+                row["answer"] = delta["answer"]
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots
             allowed = not source.get("homeUnread") or own
@@ -1967,7 +1976,7 @@ class OwnerAsks:
 
     @staticmethod
     def shown(delta, now):
-        """A row's state and snooze time from its delta: a live snooze, else a Done claim, else open."""
+        """A row's state and snooze time from its delta: a live snooze, else an owner answer, else open."""
         until = delta.get("until")
         if until is not None and instant(until) > now:
             return "snoozed", until
@@ -2053,12 +2062,33 @@ class OwnerAsks:
                     "activeCount": snapshot["activeCount"], "snoozedCount": snapshot["snoozedCount"], "rows": selected[offset:end],
                     "nextCursor": next_cursor, "complete": next_cursor is None}
 
+        def fits(page):
+            return len(encoded(page).encode()) + 1 <= PAGE_BYTES
+
         end = min(offset + PAGE_ROWS, len(selected))
         page = result(end)
-        while len(encoded(page).encode()) + 1 > PAGE_BYTES and end > offset:
+        while not fits(page) and end > offset:
             end -= 1
             page = result(end)
-        if end == offset and offset < len(selected) or len(encoded(page).encode()) + 1 > PAGE_BYTES:
+        if end == offset < len(selected) and "answer" in selected[offset]:
+            # A row that cannot fit a page whole gives up its copy of the
+            # owner's answer, never its request text: the longest shortened
+            # copy that fits, else none.
+            row, kept = selected[offset], None
+            text = row["answer"]["text"]
+            low, high = 1, len(text) - 1
+            while low <= high:
+                limit = (low + high) // 2
+                selected[offset] = dict(row, answer=dict(row["answer"], text=fit(text, limit)))
+                if fits(result(offset + 1)):
+                    kept, low = selected[offset], limit + 1
+                else:
+                    high = limit - 1
+            selected[offset] = kept or {key: value for key, value in row.items() if key != "answer"}
+            if fits(result(offset + 1)):
+                end = offset + 1
+                page = result(end)
+        if end == offset and offset < len(selected) or not fits(page):
             raise Unavailable("An individual owner ask exceeds the page byte limit.")
         if failures:
             for limit in range(min(UNREAD_WARNINGS, len(failures)), -1, -1):
@@ -2224,14 +2254,15 @@ class OwnerAsks:
         if not delivered:
             entry["receipt"] = self.receipt(request, "refused", "closed",
                                             "This ask is closed in its mailbox, so this request added nothing to it.")
-        elif payload["action"] == "done":
-            # The claim replaces any snooze. The row stays checking until a
-            # complete read omits it: the delegate closed it.
-            state["sequence"] += 1
-            state["deltas"][key] = {"checking": True}
-            entry["receipt"] = self.receipt(request, "accepted", "checking")
         else:
-            entry["receipt"] = self.receipt(request, "accepted", self.shown(state["deltas"].get(key, {}), self.clock())[0])
+            # A Reply or Done leaves the ask open in its mailbox. The answer
+            # replaces any snooze, and the delta keeps checking and the owner's
+            # words until a complete read omits the row: the asker closed it.
+            # A Later meanwhile snoozes the row and keeps both.
+            state["sequence"] += 1
+            answer = {"text": fit(request.get("text", ""), ANSWER_CHARS), "at": iso(self.clock())}
+            state["deltas"][key] = {"checking": True, "answer": answer}
+            entry["receipt"] = self.receipt(request, "accepted", "checking")
         self.session.write(state)
         return entry["receipt"]
 

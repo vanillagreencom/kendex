@@ -26,7 +26,7 @@ A registered folder that is not a git work tree, outside any repository or git m
 
 The main reads mailbox data as the destination's account using its own package code. Mailbox `pending --to owner` supplies open asks. Mailbox events supply presentation receipts. A Linear issue link comes from the ask's confirmed projection receipt.
 
-Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A reply leaves the ask open. Once the asker resolves it in its mailbox, the next complete read drops the row.
+Jarvis's own questions enter the page when sent. An overseer's question enters when it requires reserved owner approval, has a confirmed ask issue, or its origin records a presenter. A Reply or Done leaves the ask open in its mailbox. Once the asker resolves it there, the next complete read drops the row.
 
 Jarvis verifies Slack approval links against the relay's ask or notice, presenter and thread stamp. For a delegated ask, it matches the recorded origin identity, ask ID and presenter across registered moves. Legacy routes use destination and repository root in place of origin identity. A reserved question names its Slack approval route. Other requests link to their confirmed ask issue or to a confirmed Slack thread. A task carries its action and required evidence. The row shows an outstanding clarification or reserved approval instructions when they apply. A projection failure appears when neither of those statuses applies.
 
@@ -46,7 +46,7 @@ A change outside the owner's console can appear on the next complete read.
 - An action's read normally becomes the last collection. A read of the ask's own mailbox keeps that collection's time, and a read of every source takes the action's time. When an action uses a complete collection that predates the current partial collection, the partial collection remains available to first-page readers. After the collection window, the list reads the sources again.
 - A Reply or Done ends the window once its send settles, so the next request reads the sources.
 
-Rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in either view. An accepted Done or Later invalidates cursors in both views.
+Rows sort by original asked-at time, then identity. A cursor binds the home, view, public revision and next position. The revision covers every row, so a walk reads on through any refresh that finds the same revision. A refresh that finds a different revision invalidates the earlier cursors in either view. An accepted Reply, Done or Later invalidates cursors in both views.
 
 - Refresh from the first pages after a stale-cursor result.
 
@@ -58,7 +58,14 @@ Next replaces the visible page; final pages alone have `complete=true` and a nul
 
 ## Reply and Done
 
-Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. The console shows `checking` until the asker verifies the claim and resolves the ask. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
+Reply and Done send an owner answer to the ask's original mailbox with `lane-mail send --re`, the request's delivery ID and `--sender owner`. Done sends a claim with any evidence. A reserved approval still follows its exact-action and channel rules. A ruling Jarvis gives under delegated authority uses `lane-mail send --re` or `resolve --text` with `--sender jarvis`.
+
+An accepted Reply or Done replaces any snooze. The row then reads `checking` until the asker resolves the ask. A Later on an answered row snoozes it and keeps its answer, and the row reads `checking` again when the snooze ends.
+
+- `answer` holds the owner's text and `at`, the time the main accepted it. Done's text can be empty.
+- The row shortens text past `ANSWER_CHARS` in `scripts/lib/owner_asks.py`. Where the row still cannot fit a page whole, the page shortens the text further, or leaves `answer` out, and never trims the request text.
+- A later Reply or Done replaces the answer.
+- The main keeps the state and answer in its `owner-asks.json` record in its home runtime directory ([home layout](home-layout.md)), so both survive a reread and a restart.
 
 The main records the request before it sends. An unconfirmed send keeps that request available for retry. An identical retry uses the same delivery ID even when the revision changes. A pending delivery recorded by a prior version keeps its saved conversation.
 
@@ -87,7 +94,7 @@ An action receipt contains `v`, `requestId`, `kind` (`accepted` or `refused`), `
 
 Later changes only main-owned visibility until the main clock reaches `until`. The row then returns with its original request time and link.
 
-A complete read owns page membership. When it omits a resolved row, the main drops that row's checking or snooze state. Failed or incomplete reads preserve action state and report the cause.
+A complete read owns page membership. When it omits a resolved row, the main drops that row's checking, answer or snooze state. Failed or incomplete reads preserve action state and report the cause.
 
 When the owner-ask operation handles a list, render or action failure, it prints one JSON object with `v:1`, `kind:"unavailable"` and a string `cause`, then exits with status 1. A transport timeout or missing receipt proves neither acceptance nor refusal.
 

@@ -390,15 +390,18 @@ class OwnerAsksContract(unittest.TestCase):
         current = self.page()
         self.assertEqual(self.source.collections, 3)
         self.assertEqual(current["activeCount"], 1)
-        # A delivery settles only in a new read, so the next action reads
-        # every source twice, and the list after it takes that read.
+        # A delivery settles only in a new read, so the next first page reads
+        # the sources inside the window, and an action from that page and the
+        # list after it take that read.
         self.assertEqual(self.act("reply", current["rows"][0], "reply", text="Yes")["kind"], "accepted")
         self.assertEqual((self.source.collections, self.source.rereads), (3, 4))
-        snooze = self.later(current["rows"][0], "after-reply", until=owner_asks.iso(self.now + 3600))
+        answered = self.page()
+        self.assertEqual((self.source.collections, answered["rows"][0]["state"]), (4, "checking"))
+        snooze = self.later(answered["rows"][0], "after-reply", until=owner_asks.iso(self.now + 3600))
         self.assertEqual((snooze["kind"], snooze["state"]), ("accepted", "snoozed"))
-        self.assertEqual((self.source.collections, self.source.rereads), (5, 4))
+        self.assertEqual((self.source.collections, self.source.rereads), (4, 6))
         self.page()
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual(self.source.collections, 4)
 
     def test_partial_collection_warnings_survive_a_page_walk(self):
         self.source.data = projection(str(self.home), 40)
@@ -472,24 +475,33 @@ class OwnerAsksContract(unittest.TestCase):
                    {"source": "mailbox", "destination": "local", "root": str(self.home), "ask": "ask-000"}),
                   ("mailbox", mailbox_projection,
                    {"source": "mailbox", "destination": "local", "root": "/canonical/repo", "ask": "mail-ask"})]
-        actions = [("reply", "Use the second option.", "open", "Use the second option."),
-                   ("done", "Merged as abc123.", "checking", owner_asks.DONE_CLAIM + "\n\nMerged as abc123."),
-                   ("done", "", "checking", owner_asks.DONE_CLAIM)]
-        for (name, world, route), (action, text, shown, body) in itertools.product(worlds, actions):
-            with self.subTest(source=name, action=action, text=text):
+        # The widest character JSON emits: six bytes as a \u escape.
+        long = "\x01" * owner_asks.PAGE_BYTES
+        shortened = "\x01" * (owner_asks.ANSWER_CHARS - 1) + "…"
+        actions = [("reply", "Use the second option.\nThen merge.", "Use the second option.\nThen merge.",
+                    "Use the second option.\nThen merge."),
+                   ("reply", long, long, shortened),
+                   ("done", "Merged as abc123.", owner_asks.DONE_CLAIM + "\n\nMerged as abc123.", "Merged as abc123."),
+                   ("done", "", owner_asks.DONE_CLAIM, "")]
+        for (name, world, route), (action, text, body, words) in itertools.product(worlds, actions):
+            with self.subTest(source=name, action=action, text=text[:40]):
                 self.owner.session.path.unlink(missing_ok=True)
                 self.source.data, self.source.deliveries = world(str(self.home)), []
                 row = self.page()["rows"][0]
                 receipt = self.act(action, row, "act-" + action, text=text)
-                self.assertEqual((receipt["kind"], receipt["state"], receipt["cause"]), ("accepted", shown, ""))
+                self.assertEqual((receipt["kind"], receipt["state"], receipt["cause"]), ("accepted", "checking", ""))
                 delivery, = self.source.deliveries
                 self.assertEqual((delivery["route"], delivery["body"], delivery["retry"]), (route, body, False))
                 # An acknowledged request answers its receipt again and sends nothing.
                 self.assertEqual(self.act(action, row, "act-" + action, text=text), receipt)
                 self.assertEqual(len(self.source.deliveries), 1)
-                # The fake delivery does not change canonical source evidence.
-                after, = self.page()["rows"]
-                self.assertEqual((after["id"], after["state"]), (row["id"], shown))
+                # The fake delivery leaves the ask open in its mailbox. A main
+                # restarted after the collection window reads the answered row
+                # with the owner's words from its own record.
+                self.now += owner_asks.COLLECTION_SECONDS
+                after, = self.page(owner=self.new_owner())["rows"]
+                self.assertEqual((after["id"], after["state"], after["answer"]),
+                                 (row["id"], "checking", {"text": words, "at": owner_asks.iso(self.now - owner_asks.COLLECTION_SECONDS)}))
         refusals = [("blank reply", "reply", {"text": " \n"}, True, "open"),
                     ("text not a string", "done", {"text": 7}, True, "open"),
                     ("stale revision", "reply", {"text": "Yes", "expectedRevision": "older"}, True, "open"),
@@ -505,6 +517,35 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual((receipt["kind"], receipt["state"]), ("refused", shown))
                 self.assertTrue(owner_asks.printable(receipt["cause"]))
                 self.assertEqual(len(self.source.deliveries), int(outcome is False))
+        # A row that cannot fit a page whole shortens its answer, never its
+        # request text, or leaves the answer out.
+        reply = "\x01" * owner_asks.ANSWER_CHARS
+        for room, kept in ((3000, True), (40, False)):
+            with self.subTest(room=room):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data, self.source.deliveries = mailbox_projection(str(self.home)), []
+                bare = len(owner_asks.encoded(self.page()).encode()) + 1
+                ask = self.source.data["mailboxes"][0]["asks"][0]
+                ask["text"] += "x" * (owner_asks.PAGE_BYTES - bare - room)
+                self.now += owner_asks.COLLECTION_SECONDS
+                row, = self.page()["rows"]
+                self.assertEqual(self.act("reply", row, "near-limit", text=reply)["state"], "checking")
+                for view in ("active", None):
+                    page = self.page() if view else None
+                    if page is None:
+                        with self.owner.session.locked():
+                            page = self.owner.render(self.owner.read())
+                    answered, = page["rows"]
+                    self.assertLessEqual(len(owner_asks.encoded(page).encode()) + 1,
+                                         owner_asks.PAGE_BYTES if view else owner_asks.RENDER_BYTES)
+                    self.assertEqual(answered["state"], "checking")
+                    if view:
+                        self.assertEqual(answered["what"], ask["text"])
+                        text = answered.get("answer", {}).get("text")
+                        if kept:
+                            self.assertTrue(text.endswith("…") and reply.startswith(text[:-1]) and len(text) < len(reply), text[:20])
+                        else:
+                            self.assertNotIn("answer", answered)
 
     def test_uncertain_delivery_settles_only_by_its_own_identity(self):
         for action in ("reply", "done"):
@@ -528,21 +569,27 @@ class OwnerAsksContract(unittest.TestCase):
                 self.assertEqual(self.act(action, row, "uncertain", text="No")["kind"], "refused")
                 self.assertEqual(len(self.source.deliveries), 2)
 
-    def test_done_checking_survives_later_and_ends_with_membership(self):
-        row = self.page()["rows"][0]
-        self.assertEqual(self.later(row, "snooze", until=owner_asks.iso(self.now + 60))["state"], "snoozed")
-        snoozed = self.page("snoozed")["rows"][0]
-        # Done on a snoozed ask replaces the snooze with the claim.
-        self.assertEqual(self.act("done", snoozed, "claim", text="Shipped")["state"], "checking")
-        checking = self.page()["rows"][0]
-        self.assertEqual((checking["state"], checking["snoozedUntil"]), ("checking", None))
-        self.assertEqual(self.later(checking, "snooze-claim", until=owner_asks.iso(self.now + 60))["state"], "snoozed")
-        self.now += 60
-        self.assertEqual(self.page()["rows"][0]["state"], "checking")
-        self.now += owner_asks.COLLECTION_SECONDS
-        self.source.data["mailboxes"][0]["asks"] = []
-        self.assertEqual(self.page()["rows"], [])
-        self.assertEqual(self.owner.read()["deltas"], {})
+    def test_answer_checking_survives_later_and_ends_with_membership(self):
+        for action in ("reply", "done"):
+            with self.subTest(action=action):
+                self.owner.session.path.unlink(missing_ok=True)
+                self.source.data = projection(str(self.home))
+                row = self.page()["rows"][0]
+                self.assertEqual(self.later(row, "snooze", until=owner_asks.iso(self.now + 60))["state"], "snoozed")
+                snoozed = self.page("snoozed")["rows"][0]
+                # An answer on a snoozed ask replaces the snooze.
+                self.assertEqual(self.act(action, snoozed, "answer", text="Shipped")["state"], "checking")
+                checking = self.page()["rows"][0]
+                answer = {"text": "Shipped", "at": owner_asks.iso(self.now)}
+                self.assertEqual((checking["state"], checking["snoozedUntil"], checking["answer"]), ("checking", None, answer))
+                self.assertEqual(self.later(checking, "snooze-answer", until=owner_asks.iso(self.now + 60))["state"], "snoozed")
+                self.assertEqual(self.page("snoozed")["rows"][0]["answer"], answer)
+                self.now += 60
+                self.assertEqual(self.page()["rows"][0]["state"], "checking")
+                self.now += owner_asks.COLLECTION_SECONDS
+                self.source.data["mailboxes"][0]["asks"] = []
+                self.assertEqual(self.page()["rows"], [])
+                self.assertEqual(self.owner.read()["deltas"], {})
 
     def test_snooze_restores_and_follows_complete_current_view_membership(self):
         row = self.page()["rows"][0]
@@ -818,8 +865,9 @@ class OwnerAsksContract(unittest.TestCase):
                 # A saved delivery judged again as a new request.
                 ("jarvis/scripts/lib/owner_asks.py", "            return self.deliver(state, previous, retry=True)", "            pass",
                  "OwnerAsksContract.test_uncertain_delivery_settles_only_by_its_own_identity", "(action='reply')"),
-                ("jarvis/scripts/lib/owner_asks.py", 'state["deltas"][key] = {"checking": True}', 'state["deltas"][key] = {}',
-                 "OwnerAsksContract.test_done_checking_survives_later_and_ends_with_membership", None),
+                ("jarvis/scripts/lib/owner_asks.py", 'state["deltas"][key] = {"checking": True, "answer": answer}',
+                 'state["deltas"][key] = {"answer": answer}',
+                 "OwnerAsksContract.test_answer_checking_survives_later_and_ends_with_membership", None),
                 ("jarvis/scripts/lib/owner_asks.py", "if result.returncode == 2 and CLOSED.match(result.stderr):", "if False:",
                  "PublicOwnerAsks.test_late_reply_reaches_a_closed_ask_and_an_unknown_ask_is_refused",
                  "(ask_state='unknown')"),
@@ -962,6 +1010,18 @@ class PublicOwnerAsks(MailWorld):
                     result, document = self.run_cli("render")
                     self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr)
                     self.assertTrue(document["unread"])
+                    # An answer leaves the near-limit row on the list: the
+                    # page has no room for its copy of the owner's words.
+                    row, = page["rows"]
+                    result, receipt = self.act_cli("reply", row, "near-limit-" + str(length), text="Yes, ship the second option.")
+                    self.assertEqual((result.returncode, receipt.get("state")), (0, "checking"), result.stderr + result.stdout)
+                    result, page = self.run_cli()
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                    self.assertEqual([(row["what"], row["state"], "answer" in row) for row in page["rows"]],
+                                     [(question, "checking", False)])
+                    self.assertLessEqual(len(result.stdout.encode()), 16 * 1024)
+                    result, document = self.run_cli("render")
+                    self.assertEqual((result.returncode, document.get("activeCount")), (0, 1), result.stderr + result.stdout)
                 finally:
                     self.command([LANE_MAIL, "resolve", "--item", "overseer", "--id", ask], self.home).check_returncode()
 
@@ -1112,7 +1172,7 @@ class PublicOwnerAsks(MailWorld):
             self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
             result, page = self.run_cli()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([listed["state"] for listed in page["rows"] if listed["id"] == row["id"]], ["open"])
+            self.assertEqual([listed["state"] for listed in page["rows"] if listed["id"] == row["id"]], ["checking"])
             pending = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], self.home)
             pending.check_returncode()
             self.assertIn(ask, {json.loads(line)["id"] for line in pending.stdout.splitlines()})
@@ -1777,7 +1837,7 @@ sys.exit(result.returncode)
                     result, lost = self.act_cli("reply", row, "reply-" + name, text=reply)
                     self.assertEqual((result.returncode, lost.get("kind")), (1, "unavailable"), result.stderr)
                 result, receipt = self.act_cli("reply", row, "reply-" + name, text=reply)
-                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, "accepted", "open"), result.stderr)
+                self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, "accepted", "checking"), result.stderr)
                 reply_row = row["id"]
                 done = self.mail(root, "ask", "Done at " + name, "--to", "owner", "--options", "a,b", "--reserved")
                 if name != "local":
@@ -1805,7 +1865,7 @@ sys.exit(result.returncode)
                 result, page = self.run_cli()
                 self.assertEqual((result.returncode, page.get("complete")), (0, True), result.stderr)
                 states = {listed["id"]: listed["state"] for listed in page["rows"]}
-                for action, row_id, ask_id, state in (("reply", reply_row, asks[name], "open"),
+                for action, row_id, ask_id, state in (("reply", reply_row, asks[name], "checking"),
                                                        ("done", row["id"], done, "checking")):
                     with self.subTest(action=action, phase="pending"):
                         self.assertEqual(states.get(row_id), state)
@@ -1877,16 +1937,17 @@ sys.exit(result.returncode)
                 for name in ("reply", "done", "closed", "linked", "unregistered", "moved")}
         # A row's own mailbox read alone answers, except where no registered
         # root resolves to it any more: there only a complete read decides.
-        cases = [("reply", "reply", "Second option", "roots", ("accepted", "open")),
+        cases = [("reply", "reply", "Second option", "roots", ("accepted", "checking")),
                  ("done", "done", "Merged", "roots", ("accepted", "checking")),
                  ("closed", "reply", "Too late", "roots", ("refused", None)),
                  # Only a linked worktree of the origin is registered, so its
                  # mailbox is found through the registered roots' aliases.
-                 ("linked", "reply", "Through the worktree", "host", ("accepted", "open")),
+                 ("linked", "reply", "Through the worktree", "host", ("accepted", "checking")),
                  ("unregistered", "reply", "Nowhere", None, ("refused", None)),
                  # The checkout moved to a new registered path after the list,
-                 # with the row snoozed: it keeps its identity and its snooze.
-                 ("moved", "reply", "After the move", None, ("accepted", "snoozed"))]
+                 # with the row snoozed: it keeps its identity, so the answer
+                 # lands on the row the moved checkout lists.
+                 ("moved", "reply", "After the move", None, ("accepted", "checking"))]
         for name, action, text, read, outcome in cases:
             with self.subTest(ask=name):
                 self.registry.write_text(listing(self.home, *others, entry(linked, main=origin) if name == "linked" else origin))
@@ -1907,6 +1968,8 @@ sys.exit(result.returncode)
                 with failing(read) if read else nullcontext():
                     result, receipt = self.act_cli(action, row, name, text=text)
                 self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, *outcome), result.stderr)
+                if name == "moved":
+                    self.assertEqual(listed(name + " question").get("answer", {}).get("text"), text)
         answers = [(envelope["re"], envelope["text"]) for envelope in self.box(moved, "to-lane") if envelope["kind"] == "answer"]
         self.assertEqual(answers, [(asks["reply"], "Second option"), (asks["done"], owner_asks.DONE_CLAIM + "\n\nMerged"),
                                    (asks["linked"], "Through the worktree"), (asks["moved"], "After the move")])
