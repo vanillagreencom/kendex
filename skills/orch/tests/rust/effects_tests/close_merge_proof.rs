@@ -37,10 +37,18 @@ fn close_world(server: &Server, edit: &str, merge: &str, head: &str) -> Runner {
     if edit == "after history" {
         issue["description_after_history"] = json!(REORDERED);
     }
+    if edit == "unread history" {
+        issue["history_pages"] = json!({"": null});
+    }
     std::fs::write(bin.join("linear-api.json"), issue.to_string()).unwrap();
+    let evidence = if edit == "unread history" {
+        "## Done-when evidence\n1: first proof\n"
+    } else {
+        "## Done-when evidence\n1: first proof\n2: second proof\n"
+    };
     let pull = json!({
         "number": 7, "state": "closed", "title": "work",
-        "body": "## Done-when evidence\n1: first proof\n2: second proof\n",
+        "body": evidence,
         "created_at": OPENED, "merged_at": merge, "merge_commit_sha": "1111111111111111111111111111111111111111",
         "author_association": "NONE", "user": null,
         "base": {"ref": "main", "sha": "2222222222222222222222222222222222222222"},
@@ -148,8 +156,18 @@ fn close_merge_proof_checks_description_history_for_each_source() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     for source in ["inferred", "recorded", "carried", "parked named"] {
-        for edit in ["none", "before history", "after history"] {
-            let edited = edit != "none";
+        for (edit, expected_gap) in [
+            ("none", None),
+            (
+                "before history",
+                Some(("evidence-description-edited", "1,2")),
+            ),
+            (
+                "after history",
+                Some(("evidence-description-edited", "1,2")),
+            ),
+            ("unread history", Some(("evidence-history-unread", "1"))),
+        ] {
             let runner = close_world(&server, edit, MERGED, "ken-1");
             let mut lane = row(&runner, "stopped");
             let mut request = terminal_close(ITEM);
@@ -170,31 +188,33 @@ fn close_merge_proof_checks_description_history_for_each_source() {
             }
             set_lane(&runner, lane);
             let answer = reply(&runner.op_fleet(&request));
-            if edited && source != "parked named" {
+            if let Some((cause, _)) = expected_gap
+                && source != "parked named"
+            {
                 assert_eq!(
                     answer["refusal"]["key"], "boxes-unsettled",
-                    "{source}: {answer}"
+                    "{source} {edit}: {answer}"
                 );
-                let cause = refusal_field(&answer, "cause");
                 assert_eq!(
-                    cause.as_deref(),
-                    Some("evidence-description-edited"),
-                    "{source}: {answer}"
+                    refusal_field(&answer, "cause").as_deref(),
+                    Some(cause),
+                    "{source} {edit}: {answer}"
                 );
             } else {
-                let note = if edited {
-                    "boxes-unticked cause=evidence-description-edited boxes=1,2 manual-match=1,2"
-                } else {
-                    "boxes-ticked by=close cause=lane-ended boxes=1,2"
-                };
+                let note = expected_gap.map_or_else(
+                    || "boxes-ticked by=close cause=lane-ended boxes=1,2".to_owned(),
+                    |(cause, manual)| {
+                        format!("boxes-unticked cause={cause} boxes=1,2 manual-match={manual}")
+                    },
+                );
                 let notes = answer["result"]["notes"]
                     .as_array()
-                    .unwrap_or_else(|| panic!("{source}: {answer}"));
-                assert_eq!(answer["ok"], true, "{source}: {answer}");
-                assert!(notes.contains(&json!(note)), "{source} {edited}: {answer}");
+                    .unwrap_or_else(|| panic!("{source} {edit}: {answer}"));
+                assert_eq!(answer["ok"], true, "{source} {edit}: {answer}");
+                assert!(notes.contains(&json!(note)), "{source} {edit}: {answer}");
             }
             let description = description(&runner);
-            if edited {
+            if expected_gap.is_some() {
                 let expected = if edit == "after history" {
                     REORDERED
                 } else {

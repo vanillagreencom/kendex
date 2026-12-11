@@ -537,6 +537,7 @@ pub fn close_lane(
         locking,
         clock,
         gh: Path::new("gh"),
+        merge_repositories: None,
         scripts: &scripts,
         host: &host,
         caps,
@@ -707,6 +708,35 @@ pub fn owned_landing(
     clock: &dyn Clock,
     gh: &Path,
 ) -> Result<Vec<String>> {
+    owned_landing_with_github(
+        path,
+        r,
+        settings,
+        env,
+        locking,
+        clock,
+        LandingGithub {
+            program: gh,
+            repositories: None,
+        },
+    )
+}
+
+pub(crate) struct LandingGithub<'a> {
+    pub(crate) program: &'a Path,
+    /// The watch's inventory for lanes without a repository binding.
+    pub(crate) repositories: Option<&'a [String]>,
+}
+
+pub(crate) fn owned_landing_with_github(
+    path: &Path,
+    r: &CloseOwnedResources,
+    settings: &Settings,
+    env: &Env,
+    locking: Locking,
+    clock: &dyn Clock,
+    github: LandingGithub<'_>,
+) -> Result<Vec<String>> {
     // A no-landing stop reads no evidence, and a request that states two
     // grounds is the transition's to refuse.
     if r.no_landing.is_some() || r.terminal.is_some() && r.ended.is_some() {
@@ -769,7 +799,8 @@ pub fn owned_landing(
         env,
         locking,
         clock,
-        gh,
+        gh: github.program,
+        merge_repositories: github.repositories,
         scripts: &scripts,
         host: &host,
         caps,
@@ -799,17 +830,7 @@ pub fn owned_landing(
                 if proof.phase != checked.phase || proof.at.is_some() && proof.at != checked.at {
                     return Err(refused("merge-delivery-mismatch", &[("item", &r.item)]));
                 }
-                if checked.phase.needs_attempt_proof()
-                    && !r
-                        .identity
-                        .as_ref()
-                        .and_then(|id| id.close_attempt.as_ref())
-                        .is_some_and(|attempt| {
-                            attempt.matches(&lane, phase)
-                                && attempt.merge_recovery() == Some(false)
-                                && attempt.proven_delivery() == Some(&checked.key.request())
-                        })
-                {
+                if checked.phase.needs_attempt_proof() {
                     return Err(refused("delivery-phase-unproved", &[("item", &r.item)]));
                 }
                 checked
@@ -903,6 +924,7 @@ struct Close<'a> {
     /// The `gh` every GitHub read of the close runs: the watch's own for
     /// its terminal close.
     gh: &'a Path,
+    merge_repositories: Option<&'a [String]>,
     scripts: &'a Path,
     host: &'a str,
     /// The host kind's capability line, read before the close.
@@ -1592,7 +1614,7 @@ impl Close<'_> {
                     open = boxes_disposed;
                     true
                 }
-                boxes::Completion::NumberingUnread { note, comment } if held.is_none() => {
+                boxes::Completion::NumberingUnread { note, comment } if named && held.is_none() => {
                     // Leave the numbered proofs for manual matching.
                     landing.box_gap = Some(note.clone());
                     landing.notes.push(note);
@@ -2047,14 +2069,20 @@ impl Close<'_> {
         phase: ops::cycle::PhaseWindow,
         exact: Option<(&str, u64)>,
     ) -> Result<Option<ops::cycle::TerminalLanding>> {
-        let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
-        let mut repos = self.settings.reads.watched(primary.as_deref());
-        repos.retain(|repo| repo.contains('/'));
+        let mut defaults;
+        let repos = if let Some(repos) = self.merge_repositories {
+            repos
+        } else {
+            let primary = crate::repo::of_lane(None, &self.settings.roots.project).ok();
+            defaults = self.settings.reads.watched(primary.as_deref());
+            defaults.retain(|repo| repo.contains('/'));
+            &defaults
+        };
         let gh = crate::watch::github::handle(self.gh);
         ops::cycle::terminal_landing(
             &gh,
             self.lane,
-            &repos,
+            repos,
             self.who.repo.as_deref(),
             phase,
             exact,

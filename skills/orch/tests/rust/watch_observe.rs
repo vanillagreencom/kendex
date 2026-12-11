@@ -7520,6 +7520,137 @@ fn merged_close_answers() -> Value {
     })
 }
 
+#[test]
+fn terminal_watch_retries_unread_merge_evidence_for_a_watch_repository() {
+    if !isolated_row("terminal_watch_retries_unread_merge_evidence_for_a_watch_repository") {
+        return;
+    }
+    use orch_runtime::watch::Tick;
+    use orch_runtime::watch::tracker::{self, TERMINAL_CLOSE_ROW};
+
+    const ITEM: &str = "KEN-1";
+    const EXACT: &str = "repos/o/r/pulls/7";
+    const START: &str = "2026-09-20T11:00:00Z";
+    let mut pull = merged_close_answers()[EXACT]["body"].clone();
+    pull["head"]["ref"] = json!("ken-1");
+    let mut mismatched = pull.clone();
+    mismatched["merged_at"] = json!("2026-09-20T11:21:00Z");
+    for (first_read, row_prefix, retry) in [
+        (
+            json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+            "held|refused github-read-failed:",
+            true,
+        ),
+        (
+            json!({"body": mismatched}),
+            "completed|2026-09-20T11:00:00Z|refused merge-delivery-mismatch",
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let fleet = root.join(record::FLEET_FILE_NAME);
+        std::fs::write(
+            &fleet,
+            json!({"issue_id": "oversee", "lanes": [{
+                "item": ITEM, "status": "stopped", "tracker": "linear", "kind": "local",
+                "harness": "codex", "launched_at": START, "session_since": START,
+                "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": MERGED_CLOSE_AT}}
+            }], "fleet_log": []})
+            .to_string(),
+        )
+        .unwrap();
+        for (name, fixture) in [("linear", "linear-fixture/linear.sh"), ("gh", "gh/gh")] {
+            std::os::unix::fs::symlink(fixtures().join(fixture), root.join(name)).unwrap();
+        }
+        let state = json!({"type": "completed", "name": "Done"});
+        std::fs::write(
+            root.join("linear.json"),
+            json!({
+                "statuses list": {"body": [state]},
+                "issues bulk-get": {"body": {"issues": {"nodes": [{"identifier": ITEM, "state": state}]}}},
+                "graphql BoxItem": {"body": {"issue": {"description": "", "state": state}}},
+            }).to_string(),
+        ).unwrap();
+        let plant_gh = |exact: Value| {
+            std::fs::write(
+                root.join("gh.json"),
+                json!({MERGED_CLOSE_LIST: {"body": [pull]}, EXACT: exact}).to_string(),
+            )
+            .unwrap();
+        };
+        plant_gh(first_read);
+        let linear = root.join("linear");
+        let settings = settings_with(
+            &root,
+            &[
+                ("LINEAR_TEAM", "ken"),
+                ("OVERSEE_WATCH_TRACKER", linear.to_str().unwrap()),
+            ],
+        );
+        let mut body = tracker::body(tracker::Context {
+            fleet: fleet.clone(),
+            settings,
+            since: None,
+            gh: root.join("gh"),
+            // This is the repository list passed to the duty by `watch run --repo`.
+            repos: vec!["o/r".to_owned()],
+            locking: Locking::FLOCK,
+            nonce: 7,
+            owner: Some(agent_runtime::intent::Owner {
+                pid: u64::from(std::process::id()),
+                start: start_of(std::process::id()),
+            }),
+            shared: Default::default(),
+        });
+        let clock = FakeClock::new();
+        let mut baseline = Baseline::default();
+        let mut pass = |wall| {
+            let result = body(&Tick {
+                duty: orch_runtime::schedule::Duty::Tracker,
+                now: clock.now(),
+                wall,
+                baseline: &baseline,
+                clock: &clock,
+            })
+            .unwrap();
+            apply(&mut baseline, &result);
+            (
+                event_lines(&result),
+                baseline.get(TERMINAL_CLOSE_ROW, ITEM).map(str::to_owned),
+            )
+        };
+        let wall = clock::epoch_secs("2026-09-20T12:00:00Z").unwrap();
+        let (events, row) = pass(wall);
+        let calls = std::fs::read_to_string(root.join("gh.log")).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [format!("api {MERGED_CLOSE_LIST}"), format!("api {EXACT}")]
+        );
+        let row = row.unwrap();
+        assert!(row.starts_with(row_prefix), "{row}");
+        let read_fleet =
+            || serde_json::from_str::<Value>(&std::fs::read_to_string(&fleet).unwrap()).unwrap();
+        assert_eq!(read_fleet()["lanes"][0]["status"], "stopped");
+        assert!(read_fleet()["intents"].as_array().is_none_or(Vec::is_empty));
+
+        plant_gh(json!({"body": pull}));
+        let (next_events, next_row) = pass(wall + 240);
+        if retry {
+            assert!(events.is_empty(), "{events:?}");
+            assert_eq!(next_events, ["EVENT lane-closed KEN-1"]);
+            assert_eq!(next_row, None);
+            assert_eq!(read_fleet()["lanes"][0]["status"], "done");
+        } else {
+            assert_eq!(events, ["EVENT lane-close-refused KEN-1"]);
+            assert!(next_events.is_empty(), "{next_events:?}");
+            assert_eq!(next_row.as_deref(), Some(row.as_str()));
+            assert_eq!(std::fs::read_to_string(root.join("gh.log")).unwrap(), calls);
+            assert_eq!(read_fleet()["lanes"][0]["status"], "stopped");
+        }
+    }
+}
+
 fn read_close_merges(fleet: &Fleet, driver: &mut LaneDriver<'_>, gh: PathBuf) -> Vec<String> {
     let since = "2026-09-20T10:00:00Z";
     let mut github = github::body(github::Context {
