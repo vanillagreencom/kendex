@@ -1129,10 +1129,8 @@ jobs:
           # Namespace setup is owned by this disposable GitHub-hosted job.
           [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ] || exit 0
           packages=()
-          if [ "$RUN_ALL_SHARD" != rest ]; then
-            state="$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null)" || state=""
-            [ "$state" = installed ] || packages+=(bubblewrap)
-          fi
+          state="$(dpkg-query -W -f='${db:Status-Status}' bubblewrap 2>/dev/null)" || state=""
+          [ "$state" = installed ] || packages+=(bubblewrap)
           if [ "$RUN_ALL_SHARD" = orch-state ] &&
             { ! command -v newuidmap >/dev/null || ! command -v newgidmap >/dev/null || ! command -v getsubids >/dev/null; }; then
             packages+=(uidmap)
@@ -1174,6 +1172,13 @@ jobs:
           fi
 
           echo "worker-namespace-ready: single-ID fixture"
+          if [ "$RUN_ALL_SHARD" = rest ]; then
+            # Ordinary cargo runs ignore this row: it launches Bubblewrap
+            # inside the fixture's namespaces, then renews the lane's token.
+            cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
+              --ignored --exact confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
+            exit 0
+          fi
           [ "$RUN_ALL_SHARD" = orch-state ] || exit 0
           subordinate_id() (
             local kind="$1" database="$2" runner_user ranges slot

@@ -44,6 +44,9 @@
 # After sourcing: $TMPDIR holds bin/gh and repo/, and is removed on exit.
 # The suite prints its own pass/fail summary from $PASS/$FAIL.
 
+# A suite run inside a confined lane must not read the lane's token file.
+unset ORCH_LANE_GH_TOKEN_FILE ORCH_LANE_GH_MODE
+
 TMPDIR="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR"' EXIT
 

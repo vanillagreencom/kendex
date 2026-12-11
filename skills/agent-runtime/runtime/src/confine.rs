@@ -1968,10 +1968,6 @@ pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     env.extend(TEMP_VARS.map(|name| (name.to_owned(), plain("/tmp"))));
     if let Some(file) = &grants.gh_token {
         env.push((GH_TOKEN_VAR.to_owned(), Word::Text(file.clone())));
-        env.push((
-            "ORCH_LANE_GH_TOKEN_FILE".to_owned(),
-            plain(&file.display().to_string()),
-        ));
     }
     env
 }
@@ -2180,6 +2176,7 @@ printf 'pushed and opened\n'
             "env": {
                 "PROBE_SCRIPTS": github.join("scripts"),
                 "PROBE_TOKEN": token,
+                "ORCH_LANE_GH_TOKEN_FILE": token,
                 "PROBE_SIBLING": sibling,
             },
             "grants": grant,
