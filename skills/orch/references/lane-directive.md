@@ -165,7 +165,7 @@ These causes need more:
 - `tmux-session-unresolved`, `tmux-session-missing`, `tmux-server-absent`, `tmux-server-unstarted`, `tmux-socket-dir-unsafe`, `tmux-socket-dir-unmade`: § Tmux session.
 - `session-owned-elsewhere`, `session-store-unreadable`: the same request meets the same refusal. Repair the store, or report the session to the operator.
 - `tree-unrebased`: the lane's reused tree came back on its own head, not rebased onto the base, so no harness started and no brief was written. `item` and `head` name the tree; `head` is `unread`, its cause in `detail`, where the launch could not read it.
-  - A hosted relaunch asks its provider to rebase the reused tree onto the base. A local launch asks the worktree package the same for a claim, and for a checkout the package materialized from one. A retry over a tree still kept refuses again.
+  - A hosted relaunch asks its provider to rebase the reused tree onto the base. A local launch asks the worktree package the same for a claim, and for a checkout the package materialized from one. Only a cloud lane's launch makes a claim, so that local launch is the item's landing lane: it keeps a clean tree at the head the cloud session pushed, which it merges, and launches there. A retry over a tree still kept refuses again.
   - The cause is one of three. A hosted lane's `create_stderr` carries the package's `worktree-reuse-unrebased` line naming it. For a local lane, read `git -C [TREE] status`, `[TREE]` being the lane's `mail_root`. Repair the tree, on the lane's host for a hosted lane, then send the request again:
 
     | Cause | Repair |

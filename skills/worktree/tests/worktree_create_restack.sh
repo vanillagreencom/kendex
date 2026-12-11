@@ -1063,10 +1063,15 @@ echo "=== a landing reuse over a cloud-pushed head leaves nothing that blocks it
 
 # A claude-cloud item's landing lane reuses the tree the cloud session pushed
 # to, merges that remote head and removes the tree; a relaunch before the
-# merge reuses it again, at that head. No reuse may leave a rebase map, which
-# remove refuses on, and the tree's tip must be the merged head, so the branch
-# goes with it.
-build handoff cloud move-remote advance-main reuse reuse merged-pr
+# merge reuses it again, at that head. Each reuse is the one the launch asks
+# in the cloud claim. No reuse may leave a rebase map, which remove refuses
+# on, and the tree's tip must be the merged head, so the branch goes with it.
+build handoff cloud move-remote advance-main
+for handoff_reuse in first relaunch; do
+  handoff_got="$(run "create topic --reuse --keep-on-conflict --keep-published")"
+  assert_eq "${handoff_got%% out=*}" "rc=0" "the landing $handoff_reuse reuse hands the tree back at 0"
+done
+step merged-pr
 handoff_rc=0
 (cd "$MAIN" && "$WORKTREE_SCRIPT" remove "$ISSUE" >"$ROOT/handoff.out" 2>"$ROOT/handoff.err") || handoff_rc=$?
 assert_eq "$handoff_rc" "0" "the landing removal succeeds"
@@ -1085,8 +1090,8 @@ echo "=== must-fail control: with the kept-head arm's state clause cut, a reuse 
 # fast-forward. The defect planted is the arm's state clause, on a private
 # package copy: the --reuse then rebases and leaves the map the landing
 # removal refuses on.
-kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && "$KEEP_ON_CONFLICT" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]'
-kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && "$KEEP_ON_CONFLICT" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "" ]]'
+kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]'
+kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && "$(git -C "$WT_PATH" rev-parse HEAD)" == "" ]]'
 build kept-mutant cloud cloud-push advance-main reuse
 mkdir -p "$ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"

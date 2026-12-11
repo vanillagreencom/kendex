@@ -7821,8 +7821,8 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 
 /// The guarded reuse's answers, through a planted package that records
 /// each call. A claim, and a checkout the package marked when it
-/// materialized one, are asked `create ITEM --reuse --keep-on-conflict`
-/// on every launch:
+/// materialized one, are asked `create ITEM --reuse --keep-on-conflict
+/// --keep-published` on every launch:
 /// - one that refuses, or finds the item another session's, or hands back
 ///   another tree, fails the launch with its named cause and opens no
 ///   window, the claim left as it stands;
@@ -7957,7 +7957,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             let asked = std::fs::read_to_string(&calls).unwrap_or_default();
             let expected = if mark.is_some() {
                 format!(
-                    "{}|create {item} --reuse --keep-on-conflict\n",
+                    "{}|create {item} --reuse --keep-on-conflict --keep-published\n",
                     wt.display()
                 )
                 .repeat(attempt)

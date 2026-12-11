@@ -401,10 +401,16 @@ Options:
                   'worktree-reuse-unrebased' notice naming the path and the
                   cause on stderr, the
                   conflicting files after it. A merged branch stays exit 0,
-                  so exit 0 means the head contains the base. For a caller
-                  that needs a session in the tree more than a rebased
-                  branch, such as a relaunch; a caller that needs the base
-                  omits it and keeps the failure
+                  so exit 0 means the head contains the base, or with
+                  --keep-published stands at its published head. For a
+                  caller that needs a session in the tree more than a
+                  rebased branch, such as a relaunch; a caller that needs
+                  the base omits it and keeps the failure
+  --keep-published
+                  With --keep-on-conflict: keep a clean tree at its remote
+                  branch's head on that head, exit 0, with no rebase and no
+                  rebase map. For a caller whose session merges that head,
+                  such as a landing lane
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside
