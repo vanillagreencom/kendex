@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.3
+
+- Pi Claude keeps recording connector calls and Claude session state in each open Pi transcript after another session closes.
+
 ### 5.2.2
 
 - Pi Claude shows models pinned in a managed Claude Code profile, including models absent from Pi's catalog.

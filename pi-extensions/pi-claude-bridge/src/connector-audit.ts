@@ -17,7 +17,7 @@
 // messages, documents); the audit answers whether a call happened and what came
 // back, not what it said.
 
-import { extensionApi } from "./bridge-state.js";
+import { getExtensionApi } from "./bridge-state.js";
 import { debug } from "./debug.js";
 import type { QueryContext, ToolCallDrainCause } from "./query-state.js";
 
@@ -96,7 +96,7 @@ let auditSink: ConnectorCallAuditSink | undefined;
  *
  * It exists because the OTHER embedding shape gets nothing at all: drovr loads
  * the bundle through a throwaway resource loader over
- * `createAgentSessionServices` with no session, so `extensionApi` is undefined
+ * `createAgentSessionServices` with no session, so there is no transcript writer
  * and every record it appended went nowhere (measured live). The
  * sink is the seam such a host can reach without one.
  *
@@ -104,9 +104,8 @@ let auditSink: ConnectorCallAuditSink | undefined;
  * already has one (`claude-bridge:activeStreamSimple`) and hosts document that
  * coupling as a re-vendor hazard, so a second would be the wrong direction.
  *
- * Process-global, matching `setExtensionApi`: one bundle instance serves one
- * host. A host that runs several conversations in ONE process must therefore
- * route by `childSessionId` itself, or embed per conversation as drovr does.
+ * The sink is shared by the bundle instance. A host that runs several
+ * conversations in one process routes by `childSessionId` itself.
  */
 export function setConnectorCallAuditSink(sink: ConnectorCallAuditSink | undefined): void {
 	auditSink = sink;
@@ -124,9 +123,10 @@ export function setConnectorCallAuditSink(sink: ConnectorCallAuditSink | undefin
  */
 export function appendConnectorCallAudit(data: ConnectorCallAuditData): boolean {
 	let delivered = false;
-	if (extensionApi) {
+	const api = getExtensionApi();
+	if (api) {
 		try {
-			extensionApi.appendEntry(CONNECTOR_CALL_CUSTOM_TYPE, data);
+			api.appendEntry(CONNECTOR_CALL_CUSTOM_TYPE, data);
 			delivered = true;
 		} catch (error) {
 			debug("appendConnectorCallAudit failed:", error);

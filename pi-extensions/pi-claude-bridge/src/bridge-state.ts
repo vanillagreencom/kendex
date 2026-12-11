@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { type ExtensionAPI, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { DEBUG, debug, diagDump, diagGuidance, diagLogPath } from "./debug.js";
 import { type QueryContext } from "./query-state.js";
@@ -73,8 +74,28 @@ function sharedSessionLaneStore(): SharedSessionLaneStoreV1 {
 	return store;
 }
 
-export let extensionApi: ExtensionAPI | undefined;
-export let piUI: ExtensionUIContext | undefined;
+interface SessionOwner {
+	api?: ExtensionAPI;
+	ui?: ExtensionUIContext;
+	release: () => void;
+}
+
+// Different Pi runners can open the same transcript ID. Bind the runner at
+// provider/event ingress so late callbacks keep their original, revocable owner.
+const SESSION_OWNER_SYMBOL = Symbol.for("kendex.pi.claude-bridge.session-owner.v1");
+const sessionOwner = ((globalThis as Record<symbol, unknown>)[SESSION_OWNER_SYMBOL] ??=
+	new AsyncLocalStorage<SessionOwner | undefined>()) as AsyncLocalStorage<SessionOwner | undefined>;
+let testExtensionApi: ExtensionAPI | undefined;
+let testPiUI: Pick<ExtensionUIContext, "notify"> | undefined;
+
+export function runWithSessionOwner<T>(owner: SessionOwner | undefined, callback: () => T): T {
+	return sessionOwner.run(owner, callback);
+}
+
+export function getExtensionApi(): ExtensionAPI | undefined {
+	const owner = sessionOwner.getStore();
+	return owner ? owner.api : testExtensionApi;
+}
 
 export function getSharedSession(): SessionState | null {
 	const store = sharedSessionLaneStore();
@@ -158,31 +179,33 @@ export function markSessionForRebuild(opts: { forceRotate?: boolean } = {}): voi
 }
 
 export function setExtensionApi(next: ExtensionAPI | undefined): void {
-	extensionApi = next;
+	testExtensionApi = next;
 }
 
 export function hasLiveLaneOwner(sessionId: string): boolean {
 	return sharedSessionLaneStore().liveOwners?.has(sessionId) === true;
 }
 
-export function retainSessionOwner(sessionId: string, api: ExtensionAPI, ui: ExtensionUIContext): () => void {
+export function retainSessionOwner(sessionId: string, api: ExtensionAPI, ui: ExtensionUIContext): SessionOwner {
 	const owners = sharedSessionLaneStore().liveOwners ??= new Map();
 	owners.set(sessionId, (owners.get(sessionId) ?? 0) + 1);
-	extensionApi = api;
-	piUI = ui;
-	return () => {
-		const count = owners.get(sessionId)! - 1;
-		if (count === 0) owners.delete(sessionId);
-		else owners.set(sessionId, count);
-		// Late teardown writes must never be redirected to a different runner.
-		if (extensionApi !== api) return;
-		extensionApi = undefined;
-		piUI = undefined;
+	const owner: SessionOwner = {
+		api,
+		ui,
+		release() {
+			const count = owners.get(sessionId)! - 1;
+			if (count === 0) owners.delete(sessionId);
+			else owners.set(sessionId, count);
+			owner.api = undefined;
+			owner.ui = undefined;
+		},
 	};
+	return owner;
 }
 
 export function safeNotify(message: string, level: "info" | "warning" | "error" = "warning"): void {
-	try { piUI?.notify(message, level); }
+	const owner = sessionOwner.getStore();
+	try { (owner ? owner.ui : testPiUI)?.notify(message, level); }
 	catch (error) { debug("notify failed:", error); }
 }
 
@@ -211,8 +234,9 @@ export const INTEGRITY_CUSTOM_TYPE = "claude-bridge-integrity";
  */
 export function appendIntegrityEntry(label: string, data: Record<string, unknown>): boolean {
 	try {
-		if (!extensionApi) return false;
-		extensionApi.appendEntry(INTEGRITY_CUSTOM_TYPE, { label, at: new Date().toISOString(), ...data });
+		const api = getExtensionApi();
+		if (!api) return false;
+		api.appendEntry(INTEGRITY_CUSTOM_TYPE, { label, at: new Date().toISOString(), ...data });
 		return true;
 	} catch (error) {
 		debug("appendIntegrityEntry failed:", error);
@@ -332,7 +356,7 @@ export function reportToolResultMismatch(
 }
 
 export function __testSetBridgeIntegrityState(state: { ui?: Pick<ExtensionUIContext, "notify"> | null; sharedSession?: SessionState | null }): void {
-	if ("ui" in state) piUI = state.ui as ExtensionUIContext | undefined;
+	if ("ui" in state) testPiUI = state.ui ?? undefined;
 	if ("sharedSession" in state) {
 		if (currentRequestLaneId() !== undefined) setSharedSession(state.sharedSession ?? null);
 		else {
