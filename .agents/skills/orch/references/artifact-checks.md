@@ -48,7 +48,7 @@ Read when a workflow writes, checks or recovers a round's completion artifact, o
 `--record` reports two fallbacks from the `start` record:
 
 - `class-fallback=` names why the change class fell back to the whole battery: `base-unresolved`, `worktree-unrecorded`, `classifier-absent`, `classifier-unreadable`, `docs-reader-unreadable`, `docs-reader-exit`, or `docs-reader-absent:` with the cause.
-- `ci-fallback=` names why a `ci` request ran locally: `push-base`, `setting-empty`, `base-unresolved`, `class-uncovered`, `pr-not-open`, `rules-unread`, `context-unrequired`, `selection-undeclared` or `selection-unread`.
+- `ci-fallback=` names why a `ci` request ran locally: `push-base`, `setting-empty`, `base-unresolved`, `class-uncovered`, `rules-unread`, `context-unrequired`, `selection-undeclared` or `selection-unread`. Only a record an earlier runtime wrote carries `pr-not-open`. It still reads as a decline.
 
 ## Receipt check answers
 
