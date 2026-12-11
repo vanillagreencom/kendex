@@ -16032,7 +16032,7 @@ fn copilot_stub(dir: &Path) -> PathBuf {
     write_executable(
         &path,
         format!(
-            "#!/bin/bash\n[ \"$1\" = --headless ] && exit 1\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
+            "#!/bin/bash\n[ \"$1\" = --headless ] && exit 1\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --session-id ] && {{ id=\"${{2:-$id}}\"; shift; }}\n  shift\ndone\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
         ),
     );
     path
@@ -16170,7 +16170,15 @@ fn a_copilot_lanes_prompt_carries_the_policy_cause_its_session_record_reports() 
         json!(account.display().to_string()),
         "{bound}"
     );
-    assert_eq!(bound["session_id"], json!("s-KEN-5"), "{bound}");
+    let bound_session = bound["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        account
+            .join("session-state")
+            .join(&bound_session)
+            .join("workspace.yaml")
+            .is_file(),
+        "the session its harness wrote: {bound}"
+    );
     let homed = launch("KEN-6", None);
     assert_eq!(homed["allow_all"], json!(true), "{homed}");
     assert_eq!(homed["account"], Value::Null, "{homed}");
@@ -16179,7 +16187,15 @@ fn a_copilot_lanes_prompt_carries_the_policy_cause_its_session_record_reports() 
         json!(copilot_home.display().to_string()),
         "{homed}"
     );
-    assert_eq!(homed["session_id"], json!("s-KEN-6"), "{homed}");
+    let homed_session = homed["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        copilot_home
+            .join("session-state")
+            .join(&homed_session)
+            .join("workspace.yaml")
+            .is_file(),
+        "the session its harness wrote: {homed}"
+    );
     let idle = |record: &Value, note: &str| {
         format!(
             "EVENT idle-after-return {}{note}",
@@ -16200,8 +16216,8 @@ fn a_copilot_lanes_prompt_carries_the_policy_cause_its_session_record_reports() 
         [
             write_record(&account, "s1", granted),
             write_record(&account, "s2", false),
-            write_record(&account, "s-KEN-5", false),
-            write_record(&copilot_home, "s-KEN-6", false),
+            write_record(&account, &bound_session, false),
+            write_record(&copilot_home, &homed_session, false),
         ]
         .into_iter()
         .max()

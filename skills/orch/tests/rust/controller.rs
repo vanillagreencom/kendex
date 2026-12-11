@@ -7980,13 +7980,14 @@ exec '{orch}' --no-private-env launch-job --name confined-row --run '{wt}/job' -
         sockets: Vec::new(),
         desktop: false,
         gh_token: None,
+        copilot_token: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
     let plain = |word| match word {
         Word::Plain(word) => word,
         Word::Display(_) => panic!("a display word without a desktop grant"),
-        Word::Text(_) => panic!("a text word without a token grant"),
+        Word::Text(_) | Word::CopilotToken(_) => panic!("a token word without a token grant"),
     };
     let env: Vec<(String, String)> = linux_env(&grants)
         .into_iter()
@@ -17343,10 +17344,9 @@ fn a_successor_that_never_comes_up_leaves_the_predecessor_running_and_its_record
     );
 }
 
-/// A Copilot successor names no session id at launch: the session it opened
-/// is found by the workspace.yaml it wrote since its window opened. One that
-/// stays up on a screen no rule knows fails `successor-not-ready` with that
-/// session's id and the screen it last drew in its outcome.
+/// A Copilot successor that stays up on a screen no rule knows fails
+/// `successor-not-ready` with the id of the session it opened and the
+/// screen it last drew in its outcome.
 #[test]
 fn a_copilot_successor_not_ready_records_the_session_it_opened() {
     use std::os::unix::fs::PermissionsExt;
@@ -17358,17 +17358,20 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
     let seat = dir.path().join("copilot-home");
     std::fs::create_dir_all(&seat).unwrap();
     copilot_gate_passed(&mut runner, &seat);
-    // Opens its session as Copilot CLI does, a workspace.yaml under the
-    // home's session-state, then stands on a screen with no composer.
+    // Opens its session under the `--session-id` its launch fixed as
+    // Copilot CLI does, a workspace.yaml under the home's session-state,
+    // then stands on a screen with no composer.
     let copilot_bin = dir.path().join("stub-bin").join("copilot");
     std::fs::create_dir_all(copilot_bin.parent().unwrap()).unwrap();
     std::fs::write(
         &copilot_bin,
         "#!/bin/bash\n\
          [ \"$1\" = --headless ] && exit 1\n\
-         s=\"$COPILOT_HOME/session-state/copilot-stub-session\"\n\
+         [ \"$1\" = help ] && exit 0\n\
+         while [ $# -gt 0 ]; do [ \"$1\" = --session-id ] && id=$2; shift; done\n\
+         s=\"$COPILOT_HOME/session-state/$id\"\n\
          mkdir -p \"$s\"\n\
-         printf 'id: copilot-stub-session\\ncwd: %s\\n' \"$PWD\" > \"$s/workspace.yaml\"\n\
+         printf 'id: %s\\ncwd: %s\\n' \"$id\" \"$PWD\" > \"$s/workspace.yaml\"\n\
          printf 'copilot starting, no composer\\n'\n\
          while IFS= read -r _line; do :; done\n",
     )
@@ -17405,9 +17408,13 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
         json!({"state": "unjudged", "cause": "no-marker"}),
         "{intent}"
     );
-    assert_eq!(
-        observation["session_id"], "copilot-stub-session",
-        "{intent}"
+    let session = observation["session_id"].as_str().expect("the session id");
+    assert!(
+        seat.join("session-state")
+            .join(session)
+            .join("workspace.yaml")
+            .is_file(),
+        "the session it opened: {intent}"
     );
     let screen = observation["screen_tail"]
         .as_array()

@@ -780,10 +780,13 @@ fn prepare_launch(
         operation,
         settings,
         &cwd,
-        harness,
-        r.account.as_deref().map(Path::new),
-        &homes,
-        lane,
+        &super::grants::LaneLaunch {
+            harness,
+            account: r.account.as_deref().map(Path::new),
+            homes: &homes,
+            lane,
+            session_id: floor.session_id(),
+        },
     )?;
     for (name, value) in granted.env() {
         intent.env.insert(name, value);

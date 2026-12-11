@@ -97,13 +97,14 @@ The wrapper applies each `Grants` member only as the intent spells it:
 - `runtime_dir`: the user's runtime folder is hidden, and with it the tmux and session-bus sockets. With no `runtime_dir`, the folder stays in reach.
 - `seats`: the account paths the launch records.
 - `seat_mounts`: ordered source and destination binds, each with an explicit read-only or writable mode. The wrapper applies them after the ordinary writable and read-only paths.
+- `copilot_token`: a `program` and a Copilot seat `home`. The launch line runs `program copilot-token --home <home>` outside the wrapper and hands its output to Copilot CLI as `COPILOT_GITHUB_TOKEN`. A read that fails or prints nothing stops the line. The launch also passes `--secret-env-vars=COPILOT_GITHUB_TOKEN`, so Copilot keeps the token out of the shell commands and MCP servers it starts.
 - `Grants` in `runtime/src/confine.rs` names the other members.
 
 For Codex, the launcher puts the targets of linked settings, instructions, hooks, rules and skills in `seat_mounts` as read-only binds. A private launch home's alias of its account's ordinary skills directory keeps its existing access. A linked state directory uses a writable bind of the directory itself. A state file linked into another Codex account uses a writable file bind. For a SQLite database outside an existing writable directory, the launcher holds a shared database lock until Bubblewrap exits and binds the database, WAL and SHM separately. The shared database must already use WAL mode. A link the launcher cannot grant the required access gives the launch the `linked-seat` cause.
 
 When a launch runs unconfined:
 
-- Copilot CLI runs unconfined on every host.
+- Copilot CLI runs unconfined unless its grants name `copilot_token`.
 - A launch whose grants name an `unconfined` cause runs unconfined under it.
 - Every harness runs unconfined on a host other than Linux.
 - The launch record names the answer and its cause.
@@ -123,6 +124,7 @@ An account seat:
 
 - A confined Claude Code worker shares its own project transcript directory. Orch sets Claude's project-folder variable to a key for the physical checkout, using the variable available from Claude Code 2.1.234. Other projects stay read-only. Shell snapshots and memory belong to the lane's view.
 - A confined worker has read-only access to a Copilot review seat's host session store. Orch refuses the launch if a writable grant overlaps the store or its resolved target.
+- A confined Copilot CLI worker's view of its own seat holds its own copy of `settings.json` and its own `logs/`. It shares the folder of its own session, `session-state/<session-id>/`, and `lane-status/` with the host. The rest of the seat, `config.json` included, is read-only.
 - For Codex and Pi, the whole home goes in `writable`. `Harness::home_writes` names the code entries that orch lists in `read_only` with the seat's settings file.
 - A Pi worker also takes the ordinary grants for the account it bills and configured review seats.
 

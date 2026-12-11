@@ -2695,11 +2695,14 @@ fn join_checkout(
                 .and_then(|value| serde_json::from_value::<Confinement>(value.clone()).ok())
         }
         // Before the fleet recorded launch intents, the platform can still
-        // prove a harness whose launcher never confines it here.
+        // prove a harness whose launcher never confines it here. Copilot
+        // confines where its CLI names a token route, so its own answer
+        // proves nothing of a launch no intent records.
         None if holder.status != LaneStatus::Preparing => holder
             .harness
             .as_deref()
             .and_then(|name| Harness::named(name).ok())
+            .filter(|harness| *harness != Harness::Copilot)
             .map(|harness| confine::answer(confine::Host::this(), harness))
             .filter(|answer| matches!(answer, Confinement::Unconfined { .. })),
         _ => None,
