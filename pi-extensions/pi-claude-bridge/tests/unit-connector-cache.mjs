@@ -92,16 +92,13 @@ test("malformed entries are not returned", () => {
 	});
 });
 
-test("scope key follows CLAUDE_CONFIG_DIR", () => {
-	const prev = process.env.CLAUDE_CONFIG_DIR;
-	try {
-		for (const [value, expected] of [["/scope/acct-one", "/scope/acct-one"], [undefined, "<default>"]]) {
-			if (value === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-			else process.env.CLAUDE_CONFIG_DIR = value;
-			assert.equal(connectorCacheScopeKey(), expected, String(value));
-		}
-	} finally {
-		if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-		else process.env.CLAUDE_CONFIG_DIR = prev;
+test("scope key follows the selected secure-storage override or config directory", () => {
+	for (const [configDir, secureDir, expected] of [
+		["/scope/acct-one", undefined, "/scope/acct-one"],
+		["/scope/acct-one", "/scope/acct-two", "/scope/acct-two"],
+		["/scope/acct-one", "", "<default>"],
+		[undefined, undefined, "<default>"],
+	]) {
+		assert.equal(connectorCacheScopeKey({ CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir }), expected);
 	}
 });

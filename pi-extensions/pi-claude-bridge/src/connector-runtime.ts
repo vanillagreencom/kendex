@@ -9,8 +9,8 @@
 //
 import { readFileSync as nodeReadFileSync } from "node:fs";
 import { type CredentialRefreshOutcome } from "./account-host.js";
-import { connectorCacheScopeKey, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
-import { CLAUDE_KEYCHAIN_UNAVAILABLE, connectorServerName, connectorServerNamespace, listAccountConnectors, readClaudeOAuthSource, type ClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
+import { scopeKeyFor, readCachedConnectors, writeCachedConnectors } from "./connector-cache.js";
+import { CLAUDE_KEYCHAIN_UNAVAILABLE, connectorServerName, connectorServerNamespace, listAccountConnectors, readClaudeOAuthSource, selectClaudeCredentialStore, type ClaudeOAuthSource, type ConnectorInventory } from "./connector-inventory.js";
 import { connectorDeclarationsDisabled, connectorMcpDeclarations, connectorMcpServers } from "./connectors.js";
 import { debug } from "./debug.js";
 import { piUserDir } from "./package-config.js";
@@ -121,7 +121,7 @@ export function prepareConnectorInventory(
 		if (signal.aborted || !eligible()) return authenticationFailure;
 		const { renewal: rejected } = inventory;
 		const readReplacement = (): ReturnType<typeof readClaudeOAuthSource> => {
-			const read = readClaudeOAuthSource(readCredentialFile, source.env);
+			const read = readCredentials(source);
 			if (read.kind !== "found") return read;
 			return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken
 				? read : { kind: "missing" };
@@ -229,14 +229,8 @@ export type PrimeConnectorOverrides = {
 	now?: () => number;
 };
 
-function connectorMemoryKey(env: NodeJS.ProcessEnv): string {
-	return JSON.stringify([env.CLAUDE_CONFIG_DIR || undefined, !env.CLAUDE_CONFIG_DIR ? env.HOME?.trim() : undefined]);
-}
-
-function connectorDiskKey(env: NodeJS.ProcessEnv): string | undefined {
-	// The published disk key trims whitespace; do not share it with a literal
-	// Keychain selector whose item name hashes those bytes.
-	return env.CLAUDE_CONFIG_DIR?.trim() === env.CLAUDE_CONFIG_DIR ? connectorCacheScopeKey(env) : undefined;
+function connectorMemoryKey({ store }: ConnectorInventorySource): string {
+	return JSON.stringify([store.keychainSelector, store.fileDir]);
 }
 
 // The child environment, not the resolved transcript directory, distinguishes
@@ -244,17 +238,25 @@ function connectorDiskKey(env: NodeJS.ProcessEnv): string | undefined {
 export function connectorCredentialEnv(claudeConfigDir?: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	return {
 		CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
+		CLAUDE_SECURESTORAGE_CONFIG_DIR: base.CLAUDE_SECURESTORAGE_CONFIG_DIR,
 		HOME: base.HOME,
+		USERPROFILE: base.USERPROFILE,
 	};
 }
 
 type ConnectorInventorySource = {
 	env: NodeJS.ProcessEnv;
 	piDir: string;
+	store: ReturnType<typeof selectClaudeCredentialStore>;
 };
 
 export function captureConnectorInventorySource(claudeConfigDir?: string, base?: NodeJS.ProcessEnv): ConnectorInventorySource {
-	return { env: connectorCredentialEnv(claudeConfigDir, base), piDir: piUserDir() };
+	const env = connectorCredentialEnv(claudeConfigDir, base);
+	return { env, store: selectClaudeCredentialStore(env), piDir: piUserDir() };
+}
+
+function readCredentials(source: ConnectorInventorySource) {
+	return readClaudeOAuthSource(readCredentialFile, source.env, { store: source.store });
 }
 
 // Account-default callers prime on registration and read a synchronous
@@ -265,7 +267,7 @@ export function primeConnectorServers(claudeConfigDir?: string, overrides: Prime
 }
 
 function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnectorOverrides = {}): void {
-	const key = connectorMemoryKey(source.env);
+	const key = connectorMemoryKey(source);
 	if (connectorServerCache.has(key)) return;
 	const now = overrides.now ?? Date.now;
 	const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
@@ -274,7 +276,7 @@ function primeForSource(source: ConnectorInventorySource, overrides: PrimeConnec
 		debug("connectors: background refresh waiting for the cooldown to end");
 		return;
 	}
-	const read = readClaudeOAuthSource(readCredentialFile, source.env);
+	const read = readCredentials(source);
 	if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
 	void loadConnectorServers(source, overrides, read);
 }
@@ -293,9 +295,9 @@ function joinPendingConnectorRead(key: string, piDir: string, credentials: Claud
 }
 
 function loadConnectorServers(
-	{ env, piDir }: ConnectorInventorySource,
+	source: ConnectorInventorySource,
 	overrides: PrimeConnectorOverrides = {},
-	read = readClaudeOAuthSource(readCredentialFile, env),
+	read = readCredentials(source),
 ): Promise<SharedInventoryRead> {
 	if (read.kind === "keychain") {
 		debug("connectors: Keychain read unavailable; no inventory read");
@@ -306,10 +308,11 @@ function loadConnectorServers(
 		return Promise.resolve({ ok: false, cause: "credentials" });
 	}
 	const credentials = read.source;
-	const key = connectorMemoryKey(env);
+	const { piDir, store } = source;
+	const key = connectorMemoryKey(source);
 	const pending = joinPendingConnectorRead(key, piDir, credentials);
 	if (pending) return pending.result;
-	const cacheKey = connectorDiskKey(env);
+	const cacheKey = scopeKeyFor(store.keychainSelector);
 	const piDirs = new Set([piDir]);
 	const result = Promise.resolve().then(async (): Promise<SharedInventoryRead> => {
 		const fail = (reason: string, failure: InventoryFailure | RenewableInventoryFailure = { ok: false, cause: "inventory" }) => {
@@ -337,7 +340,7 @@ function loadConnectorServers(
 			// The credential scope shares a fetch across Pi directories, but each
 			// participating directory needs the completed snapshot for cold starts.
 			for (const dir of piDirs) {
-				if (cacheKey !== undefined && writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
+				if (writeCachedConnectors(inventory.connectors, cacheKey, undefined, dir)) {
 					debug(`connectors: cached ${inventory.connectors.length} entries`);
 				}
 			}
@@ -359,7 +362,7 @@ export function connectorServersSnapshot(claudeConfigDir?: string): Record<strin
 }
 
 function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
-	const ready = connectorServerCache.get(connectorMemoryKey(source.env));
+	const ready = connectorServerCache.get(connectorMemoryKey(source));
 	if (ready) return connectorMcpServers(ready);
 	// Always start (or continue) the live fetch — the cache is a head start, not
 	// a replacement, and the refresh keeps the next process current.
@@ -367,8 +370,7 @@ function snapshotForSource(source: ConnectorInventorySource): ConnectorServers {
 	// Fall back to the previous run's inventory, read synchronously. This is the
 	// only thing that can populate turn 1 of a cold process, because priming
 	// cannot finish before the first query is built.
-	const cacheKey = connectorDiskKey(source.env);
-	const cached = cacheKey === undefined ? undefined : readCachedConnectors(cacheKey, undefined, source.piDir);
+	const cached = readCachedConnectors(scopeKeyFor(source.store.keychainSelector), undefined, source.piDir);
 	if (!cached) return {};
 	const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached });
 	if (Object.keys(servers).length === 0) return {};

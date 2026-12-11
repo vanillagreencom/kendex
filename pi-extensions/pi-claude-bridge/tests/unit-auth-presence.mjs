@@ -54,6 +54,16 @@ describe("hasClaudeCredentials", () => {
 		assert.equal(hasClaudeCredentials({ CLAUDE_CONFIG_DIR: dir }, LINUX), false);
 	}));
 
+	it("checks only the selected secure-storage file for login presence", () => withTempHome((dir) => {
+		const secure = join(dir, "secure");
+		mkdirSync(secure);
+		const env = { CLAUDE_CONFIG_DIR: dir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secure, HOME: dir };
+		writeFileSync(join(dir, ".credentials.json"), "{}");
+		assert.equal(hasClaudeCredentials(env, LINUX), false);
+		writeFileSync(join(secure, ".credentials.json"), "{}");
+		assert.equal(hasClaudeCredentials(env, LINUX), true);
+	}));
+
 	it("detects each environment credential source independently", () => withTempHome((dir) => {
 		// Claude Code emits token variables and provider-routing flags.
 		for (const [key, value, expected] of [

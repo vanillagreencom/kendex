@@ -1,8 +1,8 @@
 // src/connector-inventory.ts
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { userInfo } from "node:os";
-import { dirname, resolve } from "node:path";
+import { homedir, userInfo } from "node:os";
+import { dirname, join, resolve } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
@@ -17,27 +17,28 @@ function connectorProxyUrl(installedServerId, proxyBase = DEFAULT_PROXY_BASE) {
 function connectorServerNamespace(connectorName) {
   return `${CONNECTOR_NS_PREFIX}${connectorName.trim().replace(/\s+/g, "_")}__`;
 }
+function selectClaudeCredentialStore(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const defaultDir = join(home, ".claude");
+  const configDir = resolve(env.CLAUDE_CONFIG_DIR || defaultDir);
+  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  return {
+    keychainSelector,
+    fileDir: resolve(keychainSelector || defaultDir),
+    configDir,
+    legacyMetadataPath: env.CLAUDE_CONFIG_DIR ? void 0 : resolve(home, ".claude.json")
+  };
+}
+function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
+  return [.../* @__PURE__ */ new Set([
+    join(fileDir, ".credentials.json"),
+    join(fileDir, ".claude.json"),
+    join(configDir, ".claude.json"),
+    ...legacyMetadataPath ? [legacyMetadataPath] : []
+  ])];
+}
 function credentialCandidatePaths(env = process.env) {
-  const roots = [];
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) {
-    roots.push(configDir);
-  } else {
-    const home = env.HOME?.trim();
-    if (home) roots.push(`${home}/.claude`, home);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const paths = [];
-  for (const root of roots) {
-    for (const name of [".credentials.json", ".claude.json"]) {
-      const p = `${root}/${name}`;
-      if (!seen.has(p)) {
-        seen.add(p);
-        paths.push(p);
-      }
-    }
-  }
-  return paths;
+  return pathsForStore(selectClaudeCredentialStore(env));
 }
 function resolveClaudeOAuth(readFile, env = process.env, options) {
   const source = resolveClaudeOAuthSource(readFile, env, options);
@@ -69,12 +70,10 @@ function resolveClaudeOAuthSource(readFile, env, options) {
   const result = readClaudeOAuthSource(readFile, env, options);
   return result.kind === "found" ? result.source : void 0;
 }
-function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  const credentialDir = env.CLAUDE_CONFIG_DIR ?? "";
-  const defaultHome = env.HOME?.trim();
-  const macFileDir = credentialDir || defaultHome && resolve(defaultHome, ".claude");
+  const credentialDir = store.keychainSelector;
   if (platform === "darwin") {
     const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
     const result = readKeychain(`Claude Code-credentials${suffix}`);
@@ -87,10 +86,10 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
       organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
     }
   }
-  for (const path of credentialCandidatePaths(env)) {
+  for (const path of pathsForStore(store)) {
     if (token && organizationUuid) break;
     const parsed = parseCredential(readFile(path));
-    if (!token && (platform !== "darwin" || macFileDir && resolve(dirname(path)) === resolve(macFileDir))) {
+    if (!token && dirname(path) === store.fileDir) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
@@ -109,7 +108,7 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
   return { kind: "found", source: {
     ...token,
     organizationUuid,
-    credentialDir: platform === "darwin" ? credentialDir : dirname(resolve(token.credentialPath))
+    credentialDir
   } };
 }
 function nonEmptyString(value) {
@@ -211,5 +210,6 @@ export {
   listAccountConnectors,
   readClaudeOAuthSource,
   resolveClaudeOAuth,
-  resolveClaudeOAuthSource
+  resolveClaudeOAuthSource,
+  selectClaudeCredentialStore
 };

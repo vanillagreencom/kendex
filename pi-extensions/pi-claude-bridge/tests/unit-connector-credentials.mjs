@@ -8,16 +8,18 @@ describe("credential resolution", () => {
 	it("reads only the selected macOS Keychain login when the credential files are absent", () => {
 		const defaultService = "Claude Code-credentials";
 		const explicitDefaultService = "Claude Code-credentials-73482090";
-		for (const { platform = "darwin", configDir, service, token, readKind = "missing", outcome } of [
+		for (const { platform = "darwin", configDir, secureDir, service, token, readKind = "missing", outcome } of [
 			{ service: defaultService, token: "implicit-login", outcome: "found" },
 			{ configDir: "/h/.claude", service: explicitDefaultService, token: "explicit-login", outcome: "found" },
 			{ configDir: "/h/.claude", service: explicitDefaultService, outcome: "missing" },
 			{ configDir: "/h/.claude", service: explicitDefaultService, readKind: "unavailable", outcome: "keychain" },
 			{ configDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f", token: "profile-login", outcome: "found" },
+			{ configDir: "/h/.claude", secureDir: "/acct-b", service: "Claude Code-credentials-6ac9ff3f", token: "profile-login", outcome: "found" },
+			{ configDir: "/acct-b", secureDir: "", service: defaultService, token: "implicit-login", outcome: "found" },
 			{ platform: "linux", configDir: "/acct-b", outcome: "missing" },
 		]) {
 			const reads = [];
-			const resolved = readClaudeOAuthSource(() => undefined, { HOME: "/h", CLAUDE_CONFIG_DIR: configDir }, {
+			const resolved = readClaudeOAuthSource(() => undefined, { HOME: "/h", CLAUDE_CONFIG_DIR: configDir, CLAUDE_SECURESTORAGE_CONFIG_DIR: secureDir }, {
 				platform,
 				readKeychain: (name) => {
 					reads.push(name);
@@ -28,7 +30,7 @@ describe("credential resolution", () => {
 			});
 			assert.deepEqual(reads, service ? [service] : []);
 			assert.deepEqual(resolved, token ? { kind: outcome, source: {
-				accessToken: token, credentialDir: configDir ?? "",
+				accessToken: token, credentialDir: secureDir ?? configDir ?? "",
 				organizationUuid: "00000000-0000-0000-0000-000000000000",
 			} } : { kind: outcome });
 		}
@@ -57,7 +59,7 @@ describe("credential resolution", () => {
 	it("skips a corrupt file instead of letting it mask a later good one", () => {
 		const files = {
 			"/h/.claude/.credentials.json": "{ not json",
-			"/h/.claude.json": JSON.stringify({
+			"/h/.claude/.claude.json": JSON.stringify({
 				claudeAiOauth: { accessToken: "tok" },
 				oauthAccount: { organizationUuid: "org" },
 			}),
@@ -84,12 +86,11 @@ describe("credential resolution", () => {
 		assert.deepEqual(paths, ["/cfg/.credentials.json", "/cfg/.claude.json"]);
 	});
 
-	it("keeps the HOME candidates when no config dir is selected", () => {
+	it("reads alternate HOME metadata but never probes an alternate credential file", () => {
 		const paths = credentialCandidatePaths({ HOME: "/h" });
 		assert.deepEqual(paths, [
 			"/h/.claude/.credentials.json",
 			"/h/.claude/.claude.json",
-			"/h/.credentials.json",
 			"/h/.claude.json",
 		]);
 	});

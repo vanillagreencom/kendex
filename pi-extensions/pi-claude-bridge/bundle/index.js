@@ -45239,8 +45239,8 @@ function rewriteSkillsBlock(skillsBlock) {
 // src/connector-inventory.ts
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { userInfo } from "node:os";
-import { dirname as dirname4, resolve as resolve2 } from "node:path";
+import { homedir as homedir3, userInfo } from "node:os";
+import { dirname as dirname4, join as join4, resolve as resolve2 } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
@@ -45255,27 +45255,28 @@ function connectorProxyUrl(installedServerId, proxyBase = DEFAULT_PROXY_BASE) {
 function connectorServerNamespace(connectorName) {
   return `${CONNECTOR_NS_PREFIX}${connectorName.trim().replace(/\s+/g, "_")}__`;
 }
+function selectClaudeCredentialStore(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || homedir3();
+  const defaultDir = join4(home, ".claude");
+  const configDir = resolve2(env.CLAUDE_CONFIG_DIR || defaultDir);
+  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  return {
+    keychainSelector,
+    fileDir: resolve2(keychainSelector || defaultDir),
+    configDir,
+    legacyMetadataPath: env.CLAUDE_CONFIG_DIR ? void 0 : resolve2(home, ".claude.json")
+  };
+}
+function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
+  return [.../* @__PURE__ */ new Set([
+    join4(fileDir, ".credentials.json"),
+    join4(fileDir, ".claude.json"),
+    join4(configDir, ".claude.json"),
+    ...legacyMetadataPath ? [legacyMetadataPath] : []
+  ])];
+}
 function credentialCandidatePaths(env = process.env) {
-  const roots = [];
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) {
-    roots.push(configDir);
-  } else {
-    const home = env.HOME?.trim();
-    if (home) roots.push(`${home}/.claude`, home);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const paths = [];
-  for (const root of roots) {
-    for (const name of [".credentials.json", ".claude.json"]) {
-      const p4 = `${root}/${name}`;
-      if (!seen.has(p4)) {
-        seen.add(p4);
-        paths.push(p4);
-      }
-    }
-  }
-  return paths;
+  return pathsForStore(selectClaudeCredentialStore(env));
 }
 function resolveClaudeOAuth(readFile, env = process.env, options) {
   const source = resolveClaudeOAuthSource(readFile, env, options);
@@ -45307,12 +45308,10 @@ function resolveClaudeOAuthSource(readFile, env, options) {
   const result = readClaudeOAuthSource(readFile, env, options);
   return result.kind === "found" ? result.source : void 0;
 }
-function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain } = {}) {
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  const credentialDir = env.CLAUDE_CONFIG_DIR ?? "";
-  const defaultHome = env.HOME?.trim();
-  const macFileDir = credentialDir || defaultHome && resolve2(defaultHome, ".claude");
+  const credentialDir = store.keychainSelector;
   if (platform === "darwin") {
     const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
     const result = readKeychain(`Claude Code-credentials${suffix}`);
@@ -45325,10 +45324,10 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
       organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
     }
   }
-  for (const path of credentialCandidatePaths(env)) {
+  for (const path of pathsForStore(store)) {
     if (token && organizationUuid) break;
     const parsed = parseCredential(readFile(path));
-    if (!token && (platform !== "darwin" || macFileDir && resolve2(dirname4(path)) === resolve2(macFileDir))) {
+    if (!token && dirname4(path) === store.fileDir) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
@@ -45347,7 +45346,7 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
   return { kind: "found", source: {
     ...token,
     organizationUuid,
-    credentialDir: platform === "darwin" ? credentialDir : dirname4(resolve2(token.credentialPath))
+    credentialDir
   } };
 }
 function nonEmptyString(value) {
@@ -47172,12 +47171,12 @@ function teardownQuery(queryCtx, sdkQuery, cause, cwd, isReentrant) {
 
 // src/auth-presence.ts
 import { existsSync as existsSync2, readFileSync as readFileSync2 } from "fs";
-import { homedir as homedir3, platform as osPlatform } from "os";
-import { join as join4 } from "path";
+import { homedir as homedir4, platform as osPlatform } from "os";
+import { join as join5 } from "path";
 function resolveClaudeConfigDir(env = process.env) {
   const configured = env.CLAUDE_CONFIG_DIR;
   if (typeof configured === "string" && configured.trim().length > 0) return configured.trim();
-  return join4(homedir3(), ".claude");
+  return join5(homedir4(), ".claude");
 }
 function nonEmptyEnv(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -47188,7 +47187,7 @@ function envTruthy(value) {
 }
 function hasApiKeyHelper(configDir) {
   try {
-    const settingsPath = join4(configDir, "settings.json");
+    const settingsPath = join5(configDir, "settings.json");
     if (!existsSync2(settingsPath)) return false;
     const parsed = JSON.parse(readFileSync2(settingsPath, "utf8"));
     return typeof parsed?.apiKeyHelper === "string" && parsed.apiKeyHelper.trim().length > 0;
@@ -47205,9 +47204,8 @@ function hasClaudeCredentials(env = process.env, platform = osPlatform()) {
   if (envTruthy(env.CLAUDE_CODE_USE_FOUNDRY)) return true;
   if (envTruthy(env.CLAUDE_CODE_USE_ANTHROPIC_AWS)) return true;
   if (envTruthy(env.CLAUDE_CODE_USE_MANTLE)) return true;
-  const configDir = resolveClaudeConfigDir(env);
-  if (existsSync2(join4(configDir, ".credentials.json"))) return true;
-  if (hasApiKeyHelper(configDir)) return true;
+  if (existsSync2(join5(selectClaudeCredentialStore(env).fileDir, ".credentials.json"))) return true;
+  if (hasApiKeyHelper(resolveClaudeConfigDir(env))) return true;
   if (platform === "darwin") return true;
   return false;
 }
@@ -47327,21 +47325,21 @@ function jsonSchemaToZodShape(schema) {
 // src/connector-cache.ts
 import { createHash as createHash2 } from "node:crypto";
 import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, writeFileSync } from "node:fs";
-import { dirname as dirname5, join as join5 } from "node:path";
+import { dirname as dirname5, join as join6 } from "node:path";
 var CACHE_VERSION = 2;
 var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 function scopeKeyFor(claudeConfigDir) {
-  return claudeConfigDir?.trim() || "<default>";
+  return claudeConfigDir || "<default>";
 }
 function connectorCacheScopeKey(env = process.env) {
-  return scopeKeyFor(env.CLAUDE_CONFIG_DIR);
+  return scopeKeyFor(selectClaudeCredentialStore(env).keychainSelector);
 }
 function connectorCacheScopeDigest(scopeKey) {
   return createHash2("sha256").update(scopeKey).digest("hex");
 }
 function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserDir()) {
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
-  return join5(piDir, "connector-cache", `${digest}.json`);
+  return join6(piDir, "connector-cache", `${digest}.json`);
 }
 function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
   const path = connectorCachePath(scopeKey, piDir);
@@ -47461,7 +47459,7 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
     if (signal.aborted || !eligible()) return authenticationFailure;
     const { renewal: rejected } = inventory;
     const readReplacement = () => {
-      const read = readClaudeOAuthSource(readCredentialFile, source.env);
+      const read = readCredentials(source);
       if (read.kind !== "found") return read;
       return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken ? read : { kind: "missing" };
     };
@@ -47527,26 +47525,29 @@ var connectorServerPending = /* @__PURE__ */ new Map();
 var connectorServerFailureAt = /* @__PURE__ */ new Map();
 var CONNECTOR_PRIME_TIMEOUT_MS = 1e4;
 var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
-function connectorMemoryKey(env) {
-  return JSON.stringify([env.CLAUDE_CONFIG_DIR || void 0, !env.CLAUDE_CONFIG_DIR ? env.HOME?.trim() : void 0]);
-}
-function connectorDiskKey(env) {
-  return env.CLAUDE_CONFIG_DIR?.trim() === env.CLAUDE_CONFIG_DIR ? connectorCacheScopeKey(env) : void 0;
+function connectorMemoryKey({ store }) {
+  return JSON.stringify([store.keychainSelector, store.fileDir]);
 }
 function connectorCredentialEnv(claudeConfigDir, base = process.env) {
   return {
     CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
-    HOME: base.HOME
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: base.CLAUDE_SECURESTORAGE_CONFIG_DIR,
+    HOME: base.HOME,
+    USERPROFILE: base.USERPROFILE
   };
 }
 function captureConnectorInventorySource(claudeConfigDir, base) {
-  return { env: connectorCredentialEnv(claudeConfigDir, base), piDir: piUserDir() };
+  const env = connectorCredentialEnv(claudeConfigDir, base);
+  return { env, store: selectClaudeCredentialStore(env), piDir: piUserDir() };
+}
+function readCredentials(source) {
+  return readClaudeOAuthSource(readCredentialFile, source.env, { store: source.store });
 }
 function primeConnectorServers(claudeConfigDir, overrides = {}) {
   primeForSource(captureConnectorInventorySource(claudeConfigDir), overrides);
 }
 function primeForSource(source, overrides = {}) {
-  const key = connectorMemoryKey(source.env);
+  const key = connectorMemoryKey(source);
   if (connectorServerCache.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
@@ -47555,7 +47556,7 @@ function primeForSource(source, overrides = {}) {
     debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
-  const read = readClaudeOAuthSource(readCredentialFile, source.env);
+  const read = readCredentials(source);
   if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
   void loadConnectorServers(source, overrides, read);
 }
@@ -47567,7 +47568,7 @@ function joinPendingConnectorRead(key, piDir, credentials) {
   pending.piDirs.add(piDir);
   return pending;
 }
-function loadConnectorServers({ env, piDir }, overrides = {}, read = readClaudeOAuthSource(readCredentialFile, env)) {
+function loadConnectorServers(source, overrides = {}, read = readCredentials(source)) {
   if (read.kind === "keychain") {
     debug("connectors: Keychain read unavailable; no inventory read");
     return Promise.resolve(keychainFailure);
@@ -47577,10 +47578,11 @@ function loadConnectorServers({ env, piDir }, overrides = {}, read = readClaudeO
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
   const credentials = read.source;
-  const key = connectorMemoryKey(env);
+  const { piDir, store } = source;
+  const key = connectorMemoryKey(source);
   const pending = joinPendingConnectorRead(key, piDir, credentials);
   if (pending) return pending.result;
-  const cacheKey = connectorDiskKey(env);
+  const cacheKey = scopeKeyFor(store.keychainSelector);
   const piDirs = /* @__PURE__ */ new Set([piDir]);
   const result = Promise.resolve().then(async () => {
     const fail = (reason, failure2 = { ok: false, cause: "inventory" }) => {
@@ -47602,7 +47604,7 @@ function loadConnectorServers({ env, piDir }, overrides = {}, read = readClaudeO
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
       for (const dir of piDirs) {
-        if (cacheKey !== void 0 && writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
+        if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
           debug(`connectors: cached ${inventory.connectors.length} entries`);
         }
       }
@@ -47620,11 +47622,10 @@ function connectorServersSnapshot(claudeConfigDir) {
   return snapshotForSource(captureConnectorInventorySource(claudeConfigDir));
 }
 function snapshotForSource(source) {
-  const ready = connectorServerCache.get(connectorMemoryKey(source.env));
+  const ready = connectorServerCache.get(connectorMemoryKey(source));
   if (ready) return connectorMcpServers(ready);
   primeForSource(source);
-  const cacheKey = connectorDiskKey(source.env);
-  const cached2 = cacheKey === void 0 ? void 0 : readCachedConnectors(cacheKey, void 0, source.piDir);
+  const cached2 = readCachedConnectors(scopeKeyFor(source.store.keychainSelector), void 0, source.piDir);
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -47875,8 +47876,8 @@ import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync2, appendFileSyn
 import { dirname as dirname6 } from "path";
 import { readFileSync as readFileSync4 } from "fs";
 import { realpathSync as realpathSync2 } from "fs";
-import { homedir as homedir4 } from "os";
-import { join as join6 } from "path";
+import { homedir as homedir5 } from "os";
+import { join as join7 } from "path";
 function parseJsonl(content) {
   return content.split("\n").filter((line) => line.trim()).map(parseRecord);
 }
@@ -47894,7 +47895,7 @@ function serializeRecord(record2) {
 }
 var MAX_SANITIZED_LENGTH = 200;
 function getClaudeDir(claudeDir) {
-  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join6(homedir4(), ".claude");
+  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join7(homedir5(), ".claude");
 }
 function normalizeProjectPath(projectPath) {
   try {
@@ -47912,10 +47913,10 @@ function projectPathToHash(projectPath) {
   return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${Math.abs(h4).toString(36)}`;
 }
 function getProjectDir(projectPath, claudeDir) {
-  return join6(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
+  return join7(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
 }
 function getSessionPath(sessionId, projectPath, claudeDir) {
-  return join6(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
+  return join7(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
 }
 function repairToolPairing(messages) {
   const result = [];
@@ -48400,8 +48401,8 @@ Malformed JSONL: ${e2.message}`);
 }
 
 // src/account-router.ts
-import { homedir as homedir5 } from "node:os";
-import { join as join8 } from "node:path";
+import { homedir as homedir6 } from "node:os";
+import { join as join9 } from "node:path";
 
 // node_modules/@anthropic-ai/claude-agent-sdk/core.mjs
 init_core_1tccd4gq();
@@ -51014,7 +51015,7 @@ function subscriberProfileEnv(profile, base = process.env) {
   return env;
 }
 function claudeDirForProfile(profile) {
-  return profile.configDir?.trim() || join8(homedir5(), ".claude");
+  return profile.configDir?.trim() || join9(homedir6(), ".claude");
 }
 function accountSessionScope(profile) {
   return profile ? { accountProfileId: profile.profileId, claudeConfigDir: claudeDirForProfile(profile) } : {};
@@ -52120,7 +52121,7 @@ function processAssistantMessage(message, model, customToolNameToPi, c4 = ctx())
 }
 
 // src/account-host.ts
-import { join as join9 } from "node:path";
+import { join as join10 } from "node:path";
 
 // src/sdk-query.ts
 var sdkQueryFactory = pi3;
@@ -52139,9 +52140,9 @@ function managedModelSettings(profile, cwd, sources) {
   const env = subscriberProfileEnv(profile);
   let modelPicker;
   const paths = {
-    user: join9(claudeDirForProfile(profile), "settings.json"),
-    project: join9(cwd, ".claude", "settings.json"),
-    local: join9(cwd, ".claude", "settings.local.json")
+    user: join10(claudeDirForProfile(profile), "settings.json"),
+    project: join10(cwd, ".claude", "settings.json"),
+    local: join10(cwd, ".claude", "settings.local.json")
   };
   for (const file2 of readSettingsFiles(["user", "project", "local"].filter((source) => sources.includes(source)).map((source) => paths[source]))) {
     if (file2.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file2.path}`);
@@ -52652,11 +52653,11 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
 
 // src/agents-md.ts
 import { lstatSync as lstatSync2, readFileSync as readFileSync6, statSync as statSync5 } from "fs";
-import { dirname as dirname8, join as join10, resolve as resolve5 } from "path";
+import { dirname as dirname8, join as join11, resolve as resolve5 } from "path";
 var CONTEXT_FILE_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD"];
 function contextFileInDir(dir) {
   for (const filename of CONTEXT_FILE_CANDIDATES) {
-    const candidate = join10(dir, filename);
+    const candidate = join11(dir, filename);
     try {
       if (statSync5(candidate).isFile()) return candidate;
     } catch (error62) {
@@ -52721,7 +52722,7 @@ function sanitizeAgentsContent(content) {
 
 // src/prompt-context.ts
 import { existsSync as existsSync5, readFileSync as readFileSync7 } from "fs";
-import { dirname as dirname9, join as join11, resolve as resolve6 } from "path";
+import { dirname as dirname9, join as join12, resolve as resolve6 } from "path";
 function readTrimmed(path) {
   try {
     if (!existsSync5(path)) return void 0;
@@ -52735,7 +52736,7 @@ function readTrimmed(path) {
 function findProjectAppendSystem(startDir) {
   let current = resolve6(startDir);
   while (true) {
-    const candidate = join11(current, ".pi", "APPEND_SYSTEM.md");
+    const candidate = join12(current, ".pi", "APPEND_SYSTEM.md");
     if (existsSync5(candidate)) return candidate;
     const parent = dirname9(current);
     if (parent === current) break;
@@ -52745,7 +52746,7 @@ function findProjectAppendSystem(startDir) {
 }
 function readAppendSystemPromptFiles(cwd) {
   const files = [
-    { label: "global APPEND_SYSTEM.md", path: join11(piUserDir(), "APPEND_SYSTEM.md") }
+    { label: "global APPEND_SYSTEM.md", path: join12(piUserDir(), "APPEND_SYSTEM.md") }
   ];
   const projectPath = isolatedFromEnv() ? void 0 : findProjectAppendSystem(cwd);
   if (projectPath) files.push({ label: "project .pi/APPEND_SYSTEM.md", path: projectPath });
