@@ -2970,8 +2970,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 since.clone(),
                 repos.clone(),
             )?;
-            // The verification duty on the tracker's slot, the heartbeat's
-            // body on both slots, the report and the retention.
+            // Verification uses GitHub's slot so it sees the GitHub pass
+            // that follows Tracker. The heartbeat's body runs on both slots.
             let verifying = watch::verifying::register(&mut runner, &settings, shared.clone());
             watch::heartbeat::register(
                 &mut runner,

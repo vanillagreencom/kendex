@@ -983,8 +983,8 @@ fn commit(store: &Mutex<Store>, produced: Produced, stamp: Option<Change>) -> Re
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Status {
     pub claim: Option<ClaimStatus>,
-    /// The epoch second each stamped duty is next due at, from its row and
-    /// the recorded cadences; a duty with no row yet is absent.
+    /// The next due epoch second for each stamped duty whose cadence source
+    /// also has a stamp, using the recorded cadences.
     pub due: BTreeMap<Duty, u64>,
     pub events: u64,
     /// The event log beside the fleet state, the file a reader follows.
@@ -1032,7 +1032,11 @@ pub fn status(paths: &Paths) -> Result<Status> {
         Some(c) => baseline
             .passes
             .iter()
-            .map(|(duty, at)| {
+            .filter_map(|(duty, at)| {
+                let at = match duty.cadence_source() {
+                    Some(source) => baseline.passes.get(&source)?,
+                    None => at,
+                };
                 let every = match duty {
                     Duty::Mail | Duty::Wake => c.mail_secs,
                     Duty::GitHub | Duty::Retention => c.interval_secs,
@@ -1043,11 +1047,7 @@ pub fn status(paths: &Paths) -> Result<Status> {
                     | Duty::Report
                     | Duty::Reconcile => c.interval_secs,
                 };
-                let at = duty
-                    .cadence_source()
-                    .and_then(|source| baseline.passes.get(&source))
-                    .unwrap_or(at);
-                (*duty, at + every)
+                Some((*duty, at + every))
             })
             .collect(),
         None => BTreeMap::new(),
