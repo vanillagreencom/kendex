@@ -2958,9 +2958,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
             if let Some(program) = program {
                 runner.follow(program);
             }
-            // The tracker read duty: the inventories once per pass, the
-            // terminal closes, the heartbeat's inputs; the GitHub duty shares
-            // its slot.
+            // Tracker reads the inventories that heartbeat uses and
+            // handles terminal closes.
             let shared = watch::tracker::register(
                 &mut runner,
                 &path,
@@ -2970,8 +2969,8 @@ fn watch_verb(op: WatchOp, flags: &Flags, locking: Locking) -> Result<serde_json
                 since.clone(),
                 repos.clone(),
             )?;
-            // Verification uses GitHub's slot so it sees the GitHub pass
-            // that follows Tracker. The heartbeat's body runs on both slots.
+            // Verification follows GitHub's due time and runs after GitHub
+            // so it can use that pass's merge inventory.
             let verifying = watch::verifying::register(&mut runner, &settings, shared.clone());
             watch::heartbeat::register(
                 &mut runner,

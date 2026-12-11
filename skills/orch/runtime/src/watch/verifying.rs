@@ -2120,14 +2120,6 @@ mod tests {
                 false,
                 0,
             ),
-            (
-                "same second, GitHub saw Tracker",
-                Some(TRACKER),
-                &github_saw_tracker,
-                None,
-                false,
-                1,
-            ),
             ("no GitHub pass", None, &prior, None, false, 0),
             (
                 "newer but merge history unread",

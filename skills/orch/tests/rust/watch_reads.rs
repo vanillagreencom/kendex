@@ -10248,14 +10248,23 @@ fn a_github_items_post_merge_boxes_are_judged_and_its_issue_closes_at_the_last()
     );
 }
 
-/// A Verifying item left with an open branch-provable box, as a merge
-/// whose lane never completed it leaves one, is named by the event once,
-/// not on every pass; once its checklist reads valid and turns invalid
-/// again, it is named again.
+/// The GitHub pass can confirm no merge in the same second Tracker sees
+/// an open branch box. The event repeats only after the checklist clears
+/// and opens again.
 #[test]
 fn a_verifying_item_with_an_open_branch_box_is_named_once() {
+    if !isolated_row("a_verifying_item_with_an_open_branch_box_is_named_once") {
+        return;
+    }
     const NOW: u64 = 1_790_899_201;
     let mut world = World::new();
+    quiet_github(&mut world);
+    let mut fleet = world.fleet();
+    fleet["lanes"] = json!([{
+        "item": "KEN-1", "tracker": "linear", "repo": "owner/repo", "status": "running",
+        "launched_at": agent_runtime::clock::iso_utc(NOW - 60),
+    }]);
+    world.write_fleet(&fleet);
     world.linear("statuses list", statuses());
     let verifying = |description: &str| {
         let mut item = item(
@@ -10280,6 +10289,8 @@ fn a_verifying_item_with_an_open_branch_box_is_named_once() {
     let ctx = world.context(settings.clone(), None);
     let shared = ctx.shared.clone();
     let mut tracker = tracker::body(ctx);
+    let mut github =
+        github::body(world.github_context(settings.clone(), None, &["owner/repo"], shared.clone()));
     let mut verification = verifying::body(verifying::Context {
         settings,
         gh: world.dir.path().join("gh"),
@@ -10290,20 +10301,26 @@ fn a_verifying_item_with_an_open_branch_box_is_named_once() {
     let open = "## Done when\n- [ ] first";
     let proved = "## Done when\n- [x] first\n  Evidence: tests/a.rs first_row";
     let invalid = vec!["EVENT verifying-invalid KEN-1".to_owned()];
-    for (description, want) in [
-        (open, invalid.clone()),
-        (open, Vec::new()),
+    for (description, want, row) in [
+        (open, invalid.clone(), "invalid"),
+        (open, Vec::new(), "invalid"),
         (
             proved,
             vec![
                 "EVENT verifying-deadline KEN-1 boxes=0".to_owned(),
                 "verifying KEN-1 boxes=0".to_owned(),
             ],
+            "boxes=0",
         ),
-        (open, invalid),
+        (open, invalid, "invalid"),
     ] {
         world.linear("issues list", verifying(description));
-        pass(&mut tracker, &mut baseline, &clock, NOW).unwrap();
+        for (duty, body) in [(Duty::Tracker, &mut tracker), (Duty::GitHub, &mut github)] {
+            let read = pass_as(duty, body, &mut baseline, &clock, NOW).unwrap();
+            assert!(read.failed.is_none(), "{duty:?}: {read:?}");
+            // The runner stamps the pass after committing the body's changes.
+            baseline.apply(Change::Pass { duty, at: NOW });
+        }
         let produced = pass_as(
             Duty::Verification,
             &mut verification,
@@ -10313,6 +10330,11 @@ fn a_verifying_item_with_an_open_branch_box_is_named_once() {
         )
         .unwrap();
         assert_eq!(rendered(&produced), want, "{description:?}");
+        assert_eq!(
+            baseline.get(verifying::DEADLINE_ROW, "KEN-1"),
+            Some(row),
+            "{description:?}"
+        );
     }
 }
 
