@@ -50,8 +50,7 @@ const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 /**
  * The published disk key must stay compatible with external readers (see the
  * module header). The in-memory key in connector-runtime.ts identifies which
- * credentials a read probes, so it also includes HOME when CLAUDE_CONFIG_DIR
- * is absent.
+ * credentials a read probes, so it also includes the resolved file-store path.
  */
 export function scopeKeyFor(claudeConfigDir?: string): string {
 	return claudeConfigDir?.trim() || "<default>";

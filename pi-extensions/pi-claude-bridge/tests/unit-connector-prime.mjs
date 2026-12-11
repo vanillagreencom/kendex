@@ -1,4 +1,5 @@
 import { waitFor } from "./lib/wait-for.mjs";
+import { simulateKeychain } from "./lib/offline-keychain.mjs";
 // A failed connector prime must NOT be cached for the process lifetime.
 // A transient failure at provider registration must not pin `{}` for the scope,
 // leave later turns undeclared, or make the disk-cache fallback
@@ -21,6 +22,7 @@ const realFetch = globalThis.fetch;
 let root;
 let configDir;
 let savedPiDir;
+let keychainReads;
 
 function writeCredentials(dir) {
 	writeFileSync(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "prime-test-token" } }));
@@ -38,7 +40,14 @@ function okInventoryFetch() {
 }
 
 
-beforeEach(() => {
+beforeEach((t) => {
+	keychainReads = simulateKeychain(t);
+	const previousSecureDir = process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+	delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+	t.after(() => {
+		if (previousSecureDir === undefined) delete process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+		else process.env.CLAUDE_SECURESTORAGE_CONFIG_DIR = previousSecureDir;
+	});
 	root = mkdtempSync(join(tmpdir(), "bridge-prime-"));
 	configDir = join(root, "claude-config");
 	savedPiDir = process.env.PI_CODING_AGENT_DIR;
@@ -49,11 +58,13 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	const reads = keychainReads();
 	globalThis.fetch = realFetch;
 	if (savedPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = savedPiDir;
 	clearPackageConfigCache();
 	rmSync(root, { recursive: true, force: true });
+	assert.ok(reads > 0, "the shared offline fake handled the simulated macOS Keychain read");
 });
 
 describe("primeConnectorServers failure caching (C6)", () => {

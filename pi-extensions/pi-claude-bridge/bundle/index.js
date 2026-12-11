@@ -45237,10 +45237,15 @@ function rewriteSkillsBlock(skillsBlock) {
 }
 
 // src/connector-inventory.ts
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { homedir as homedir3, userInfo } from "node:os";
+import { dirname as dirname4, join as join4, resolve as resolve2 } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
 var OAUTH_BETA_HEADER = "oauth-2025-04-20";
+var CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 function connectorServerName(connectorName) {
   return `claude.ai ${connectorName.trim()}`;
 }
@@ -45250,52 +45255,99 @@ function connectorProxyUrl(installedServerId, proxyBase = DEFAULT_PROXY_BASE) {
 function connectorServerNamespace(connectorName) {
   return `${CONNECTOR_NS_PREFIX}${connectorName.trim().replace(/\s+/g, "_")}__`;
 }
-function credentialCandidatePaths(env = process.env) {
-  const roots = [];
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) {
-    roots.push(configDir);
-  } else {
-    const home = env.HOME?.trim();
-    if (home) roots.push(`${home}/.claude`, home);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const paths = [];
-  for (const root of roots) {
-    for (const name of [".credentials.json", ".claude.json"]) {
-      const p4 = `${root}/${name}`;
-      if (!seen.has(p4)) {
-        seen.add(p4);
-        paths.push(p4);
-      }
-    }
-  }
-  return paths;
+function selectClaudeCredentialStore(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || homedir3();
+  const defaultDir = join4(home, ".claude");
+  const configDir = resolve2(env.CLAUDE_CONFIG_DIR || defaultDir);
+  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  return {
+    keychainSelector,
+    fileDir: resolve2(keychainSelector || defaultDir),
+    configDir,
+    legacyMetadataPath: keychainSelector === "" ? resolve2(home, ".claude.json") : void 0
+  };
 }
-function resolveClaudeOAuth(readFile, env = process.env) {
-  const source = resolveClaudeOAuthSource(readFile, env);
+function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
+  return [.../* @__PURE__ */ new Set([
+    join4(fileDir, ".credentials.json"),
+    join4(fileDir, ".claude.json"),
+    ...legacyMetadataPath ? [legacyMetadataPath] : [],
+    join4(configDir, ".claude.json")
+  ])];
+}
+function credentialCandidatePaths(env = process.env) {
+  return pathsForStore(selectClaudeCredentialStore(env));
+}
+function resolveClaudeOAuth(readFile, env = process.env, options) {
+  const source = resolveClaudeOAuthSource(readFile, env, options);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
-function resolveClaudeOAuthSource(readFile, env) {
+function readClaudeKeychain(service) {
+  try {
+    const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
+      encoding: "utf8",
+      timeout: 2e3,
+      killSignal: "SIGKILL"
+    });
+    if (result.error) return { kind: "unavailable" };
+    if (result.status === 0) return { kind: "found", raw: result.stdout };
+    if (result.status === 44) return { kind: "missing" };
+  } catch {
+  }
+  return { kind: "unavailable" };
+}
+function parseCredential(raw) {
+  if (!raw) return void 0;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return void 0;
+  }
+}
+function resolveClaudeOAuthSource(readFile, env, options) {
+  const result = readClaudeOAuthSource(readFile, env, options);
+  return result.kind === "found" ? result.source : void 0;
+}
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  for (const path of credentialCandidatePaths(env)) {
-    const raw = readFile(path);
-    if (!raw) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
+  const credentialDir = store.keychainSelector;
+  if (platform === "darwin") {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const result = readKeychain(`Claude Code-credentials${suffix}`);
+    if (result.kind === "unavailable") return { kind: "keychain" };
+    if (result.kind === "found") {
+      const parsed = parseCredential(result.raw);
+      if (!parsed) return { kind: "keychain" };
+      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
+      if (accessToken) token = { accessToken, credentialPath: void 0 };
+      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
     }
-    if (!token) {
+  }
+  for (const path of pathsForStore(store)) {
+    if (token && organizationUuid) break;
+    const parsed = parseCredential(readFile(path));
+    if (!token && dirname4(path) === store.fileDir) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid };
   }
-  return void 0;
+  if (!token) return { kind: "missing" };
+  if (token.credentialPath === void 0) {
+    return { kind: "found", source: {
+      accessToken: token.accessToken,
+      credentialDir,
+      // A Keychain login can lack org metadata. The endpoint routes by token.
+      organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+    } };
+  }
+  if (!organizationUuid) return { kind: "missing" };
+  return { kind: "found", source: {
+    ...token,
+    organizationUuid,
+    credentialDir
+  } };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -47119,12 +47171,12 @@ function teardownQuery(queryCtx, sdkQuery, cause, cwd, isReentrant) {
 
 // src/auth-presence.ts
 import { existsSync as existsSync2, readFileSync as readFileSync2 } from "fs";
-import { homedir as homedir3, platform as osPlatform } from "os";
-import { join as join4 } from "path";
+import { homedir as homedir4, platform as osPlatform } from "os";
+import { join as join5 } from "path";
 function resolveClaudeConfigDir(env = process.env) {
   const configured = env.CLAUDE_CONFIG_DIR;
   if (typeof configured === "string" && configured.trim().length > 0) return configured.trim();
-  return join4(homedir3(), ".claude");
+  return join5(homedir4(), ".claude");
 }
 function nonEmptyEnv(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -47135,7 +47187,7 @@ function envTruthy(value) {
 }
 function hasApiKeyHelper(configDir) {
   try {
-    const settingsPath = join4(configDir, "settings.json");
+    const settingsPath = join5(configDir, "settings.json");
     if (!existsSync2(settingsPath)) return false;
     const parsed = JSON.parse(readFileSync2(settingsPath, "utf8"));
     return typeof parsed?.apiKeyHelper === "string" && parsed.apiKeyHelper.trim().length > 0;
@@ -47152,9 +47204,8 @@ function hasClaudeCredentials(env = process.env, platform = osPlatform()) {
   if (envTruthy(env.CLAUDE_CODE_USE_FOUNDRY)) return true;
   if (envTruthy(env.CLAUDE_CODE_USE_ANTHROPIC_AWS)) return true;
   if (envTruthy(env.CLAUDE_CODE_USE_MANTLE)) return true;
-  const configDir = resolveClaudeConfigDir(env);
-  if (existsSync2(join4(configDir, ".credentials.json"))) return true;
-  if (hasApiKeyHelper(configDir)) return true;
+  if (existsSync2(join5(selectClaudeCredentialStore(env).fileDir, ".credentials.json"))) return true;
+  if (hasApiKeyHelper(resolveClaudeConfigDir(env))) return true;
   if (platform === "darwin") return true;
   return false;
 }
@@ -47272,9 +47323,9 @@ function jsonSchemaToZodShape(schema) {
 }
 
 // src/connector-cache.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, writeFileSync } from "node:fs";
-import { dirname as dirname4, join as join5 } from "node:path";
+import { dirname as dirname5, join as join6 } from "node:path";
 var CACHE_VERSION = 2;
 var MAX_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
 function scopeKeyFor(claudeConfigDir) {
@@ -47284,11 +47335,11 @@ function connectorCacheScopeKey(env = process.env) {
   return scopeKeyFor(env.CLAUDE_CONFIG_DIR);
 }
 function connectorCacheScopeDigest(scopeKey) {
-  return createHash("sha256").update(scopeKey).digest("hex");
+  return createHash2("sha256").update(scopeKey).digest("hex");
 }
 function connectorCachePath(scopeKey = connectorCacheScopeKey(), piDir = piUserDir()) {
   const digest = connectorCacheScopeDigest(scopeKey).slice(0, 16);
-  return join5(piDir, "connector-cache", `${digest}.json`);
+  return join6(piDir, "connector-cache", `${digest}.json`);
 }
 function readCachedConnectors(scopeKey = connectorCacheScopeKey(), now = Date.now(), piDir = piUserDir()) {
   const path = connectorCachePath(scopeKey, piDir);
@@ -47319,7 +47370,7 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
   if (!Array.isArray(connectors)) return false;
   const path = connectorCachePath(scopeKey, piDir);
   try {
-    mkdirSync2(dirname4(path), { recursive: true, mode: 448 });
+    mkdirSync2(dirname5(path), { recursive: true, mode: 448 });
     writeFileSync(
       path,
       JSON.stringify({ version: CACHE_VERSION, scope: connectorCacheScopeDigest(scopeKey), savedAt: now, connectors }),
@@ -47334,7 +47385,6 @@ function writeCachedConnectors(connectors, scopeKey = connectorCacheScopeKey(), 
 
 // src/connector-runtime.ts
 import { readFileSync as nodeReadFileSync } from "node:fs";
-import { dirname as dirname5, resolve as resolve2 } from "node:path";
 var SESSION_CONNECTOR_SCOPES = /* @__PURE__ */ Symbol.for("kendex.pi.claude-bridge.connector-scopes.v1");
 var MAX_SCOPED_SESSIONS = 1024;
 var host = globalThis;
@@ -47368,18 +47418,24 @@ var requiredConnectorMessages = {
   refreshLaunch: "Claude Code could not run to renew the sign-in. Check the configured Claude executable and retry.",
   refreshTimeout: "Claude Code timed out renewing the sign-in. Retry the turn.",
   credentials: "The bridge could not read the connector list. Retry the turn.",
+  keychain: CLAUDE_KEYCHAIN_UNAVAILABLE,
   inventory: "The connector list is unavailable. Retry the turn.",
   calendar: "Google Calendar is not available. Check its connection and retry."
 };
 var RequiredConnectorUnavailable = class extends Error {
   code = "required_connector_unavailable";
+  cause;
   constructor(cause) {
     super(requiredConnectorMessages[cause]);
+    this.cause = cause;
     debug(`${this.code}: ${cause}`);
   }
+  get streamDetails() {
+    return { rawStopReason: this.code, requiredConnectorCause: this.cause };
+  }
 };
-function accountDefaultConnectorQueryScope(enabled, claudeConfigDir) {
-  return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(claudeConfigDir));
+function accountDefaultConnectorQueryScope(enabled, childEnv) {
+  return accountDefaultScopeForSource(enabled, captureConnectorInventorySource(void 0, childEnv));
 }
 function accountDefaultScopeForSource(enabled, source) {
   return {
@@ -47401,20 +47457,25 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
   const result = loadConnectorServers(source).then(async (inventory) => {
     if (!("renewal" in inventory)) return inventory;
     if (signal.aborted || !eligible()) return authenticationFailure;
-    const { credentialPath, accessToken } = inventory.renewal;
-    const tokenChanged = () => {
-      const latest = resolveClaudeOAuthSource(readCredentialFile, source.env);
-      return latest?.credentialPath === credentialPath && latest.accessToken !== accessToken;
+    const { renewal: rejected } = inventory;
+    const readReplacement = () => {
+      const read = readCredentials(source);
+      if (read.kind !== "found") return read;
+      return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken ? read : { kind: "missing" };
     };
-    if (!tokenChanged()) {
-      const outcome = await refresh(dirname5(resolve2(credentialPath)), signal);
+    let replacement = readReplacement();
+    if (replacement.kind === "keychain") return keychainFailure;
+    if (replacement.kind !== "found") {
+      const outcome = await refresh(rejected.credentialDir, signal);
       if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-      if (!tokenChanged()) {
+      replacement = readReplacement();
+      if (replacement.kind === "keychain") return keychainFailure;
+      if (replacement.kind !== "found") {
         const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
         return { ok: false, cause };
       }
     }
-    const retried = await loadConnectorServers(source);
+    const retried = await loadConnectorServers(source, {}, replacement);
     return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
   });
   return { result, release: () => renewal.abort() };
@@ -47430,14 +47491,15 @@ function resolveConnectorQueryScope(scope, enabled, source, inventory) {
       if (refusal !== void 0) throw new RequiredConnectorUnavailable(refusal);
       if (inventory === void 0) throw new RequiredConnectorUnavailable("inventory");
       if (inventory.ok === false) throw new RequiredConnectorUnavailable(inventory.cause);
-      const name = connectorServerName("Google Calendar");
-      const calendar = connectorMcpDeclarations(inventory.connectors)[name];
-      if (!calendar) throw new RequiredConnectorUnavailable("calendar");
+      const calendar = "Google Calendar";
+      const name = connectorServerName(calendar);
+      const declaration = connectorMcpDeclarations(inventory.connectors)[name];
+      if (!declaration) throw new RequiredConnectorUnavailable("calendar");
       return {
         enableCloudMcp: true,
         nativeCloudDiscovery: false,
-        connectorServers: { [name]: calendar },
-        requiredServer: { name, credentialDir: inventory.credentialDir }
+        connectorServers: { [name]: declaration },
+        requiredServer: { name, toolNamespace: connectorServerNamespace(calendar), credentialDir: inventory.credentialDir }
       };
     }
     default: {
@@ -47454,30 +47516,44 @@ function readCredentialFile(path) {
   }
 }
 var authenticationFailure = { ok: false, cause: "authentication" };
+var keychainFailure = { ok: false, cause: "keychain" };
+function sameCredentialStore(a3, b4) {
+  return a3.credentialDir === b4.credentialDir && a3.credentialPath === b4.credentialPath;
+}
 var connectorServerCache = /* @__PURE__ */ new Map();
 var connectorServerPending = /* @__PURE__ */ new Map();
 var connectorServerFailureAt = /* @__PURE__ */ new Map();
 var CONNECTOR_PRIME_TIMEOUT_MS = 1e4;
 var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
-function connectorMemoryKey(env) {
-  return JSON.stringify([connectorCacheScopeKey(env), env.CLAUDE_CONFIG_DIR === void 0 ? env.HOME?.trim() : void 0]);
+function connectorMemoryKey({ store }) {
+  return JSON.stringify([store.keychainSelector, store.fileDir]);
+}
+function connectorDiskKey({ env, store }) {
+  const configDir = env.CLAUDE_CONFIG_DIR ?? "";
+  if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return void 0;
+  return connectorCacheScopeKey(env);
 }
 function connectorCredentialEnv(claudeConfigDir, base = process.env) {
   return {
-    CLAUDE_CONFIG_DIR: (claudeConfigDir ?? base.CLAUDE_CONFIG_DIR)?.trim() || void 0,
-    HOME: base.HOME
+    CLAUDE_CONFIG_DIR: claudeConfigDir ?? base.CLAUDE_CONFIG_DIR,
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: base.CLAUDE_SECURESTORAGE_CONFIG_DIR,
+    HOME: base.HOME,
+    USERPROFILE: base.USERPROFILE
   };
 }
 function captureConnectorInventorySource(claudeConfigDir, base) {
-  return { env: connectorCredentialEnv(claudeConfigDir, base), piDir: piUserDir() };
+  const env = connectorCredentialEnv(claudeConfigDir, base);
+  return { env, store: selectClaudeCredentialStore(env), piDir: piUserDir() };
+}
+function readCredentials(source) {
+  return readClaudeOAuthSource(readCredentialFile, source.env, { store: source.store });
 }
 function primeConnectorServers(claudeConfigDir, overrides = {}) {
   primeForSource(captureConnectorInventorySource(claudeConfigDir), overrides);
 }
 function primeForSource(source, overrides = {}) {
-  const key = connectorMemoryKey(source.env);
-  const credentials = resolveClaudeOAuthSource(readCredentialFile, source.env);
-  if (joinPendingConnectorRead(key, source.piDir, credentials) || connectorServerCache.has(key)) return;
+  const key = connectorMemoryKey(source);
+  if (connectorServerCache.has(key)) return;
   const now = overrides.now ?? Date.now;
   const cooldownMs = overrides.failureCooldownMs ?? CONNECTOR_PRIME_FAILURE_COOLDOWN_MS;
   const failedAt = connectorServerFailureAt.get(key);
@@ -47485,25 +47561,33 @@ function primeForSource(source, overrides = {}) {
     debug("connectors: background refresh waiting for the cooldown to end");
     return;
   }
-  void loadConnectorServers(source, overrides, credentials);
+  const read = readCredentials(source);
+  if (read.kind === "found" && joinPendingConnectorRead(key, source.piDir, read.source)) return;
+  void loadConnectorServers(source, overrides, read);
 }
 function joinPendingConnectorRead(key, piDir, credentials) {
   const pending = connectorServerPending.get(key);
-  if (!pending || !credentials) return void 0;
+  if (!pending) return void 0;
   const sent = pending.credentials;
-  if (sent.credentialPath !== credentials.credentialPath || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
+  if (!sameCredentialStore(sent, credentials) || sent.accessToken !== credentials.accessToken || sent.organizationUuid !== credentials.organizationUuid) return void 0;
   pending.piDirs.add(piDir);
   return pending;
 }
-function loadConnectorServers({ env, piDir }, overrides = {}, credentials = resolveClaudeOAuthSource(readCredentialFile, env)) {
-  if (!credentials) {
-    debug("connectors: connector credential files did not supply a token and organization ID; no inventory read");
+function loadConnectorServers(source, overrides = {}, read = readCredentials(source)) {
+  if (read.kind === "keychain") {
+    debug("connectors: Keychain read unavailable; no inventory read");
+    return Promise.resolve(keychainFailure);
+  }
+  if (read.kind === "missing") {
+    debug("connectors: no usable OAuth credentials; no inventory read");
     return Promise.resolve({ ok: false, cause: "credentials" });
   }
-  const key = connectorMemoryKey(env);
+  const credentials = read.source;
+  const { piDir } = source;
+  const key = connectorMemoryKey(source);
   const pending = joinPendingConnectorRead(key, piDir, credentials);
   if (pending) return pending.result;
-  const cacheKey = connectorCacheScopeKey(env);
+  const cacheKey = connectorDiskKey(source);
   const piDirs = /* @__PURE__ */ new Set([piDir]);
   const result = Promise.resolve().then(async () => {
     const fail = (reason, failure2 = { ok: false, cause: "inventory" }) => {
@@ -47512,22 +47596,24 @@ function loadConnectorServers({ env, piDir }, overrides = {}, credentials = reso
       return failure2;
     };
     try {
-      const { credentialPath, accessToken } = credentials;
       const inventory = await listAccountConnectors({
         credentials,
         signal: AbortSignal.timeout(overrides.timeoutMs ?? CONNECTOR_PRIME_TIMEOUT_MS)
       });
       if (inventory.ok === false) {
-        return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? { ...authenticationFailure, renewal: { credentialPath, accessToken } } : void 0);
+        return fail(`inventory failed (${inventory.reason})`, inventory.httpStatus === 401 ? { ...authenticationFailure, renewal: credentials } : void 0);
+      }
+      if (inventory.connectors.length > 0 && inventory.connectors.every(({ installState }) => installState === void 0 || installState === "unknown")) {
+        return fail("inventory returned only unknown connector states");
       }
       connectorServerCache.set(key, inventory);
       connectorServerFailureAt.delete(key);
       for (const dir of piDirs) {
-        if (writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
+        if (cacheKey !== void 0 && writeCachedConnectors(inventory.connectors, cacheKey, void 0, dir)) {
           debug(`connectors: cached ${inventory.connectors.length} entries`);
         }
       }
-      return { ...inventory, credentialDir: dirname5(resolve2(credentialPath)) };
+      return { ...inventory, credentialDir: credentials.credentialDir };
     } catch {
       return fail("declaration lookup threw");
     } finally {
@@ -47541,10 +47627,11 @@ function connectorServersSnapshot(claudeConfigDir) {
   return snapshotForSource(captureConnectorInventorySource(claudeConfigDir));
 }
 function snapshotForSource(source) {
-  const ready = connectorServerCache.get(connectorMemoryKey(source.env));
+  const ready = connectorServerCache.get(connectorMemoryKey(source));
   if (ready) return connectorMcpServers(ready);
   primeForSource(source);
-  const cached2 = readCachedConnectors(connectorCacheScopeKey(source.env), void 0, source.piDir);
+  const cacheKey = connectorDiskKey(source);
+  const cached2 = cacheKey === void 0 ? void 0 : readCachedConnectors(cacheKey, void 0, source.piDir);
   if (!cached2) return {};
   const servers = connectorMcpServers({ ok: true, complete: true, connectors: cached2 });
   if (Object.keys(servers).length === 0) return {};
@@ -47795,8 +47882,8 @@ import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync2, appendFileSyn
 import { dirname as dirname6 } from "path";
 import { readFileSync as readFileSync4 } from "fs";
 import { realpathSync as realpathSync2 } from "fs";
-import { homedir as homedir4 } from "os";
-import { join as join6 } from "path";
+import { homedir as homedir5 } from "os";
+import { join as join7 } from "path";
 function parseJsonl(content) {
   return content.split("\n").filter((line) => line.trim()).map(parseRecord);
 }
@@ -47814,7 +47901,7 @@ function serializeRecord(record2) {
 }
 var MAX_SANITIZED_LENGTH = 200;
 function getClaudeDir(claudeDir) {
-  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join6(homedir4(), ".claude");
+  return claudeDir ?? process.env.CLAUDE_CONFIG_DIR ?? join7(homedir5(), ".claude");
 }
 function normalizeProjectPath(projectPath) {
   try {
@@ -47832,10 +47919,10 @@ function projectPathToHash(projectPath) {
   return `${sanitized.slice(0, MAX_SANITIZED_LENGTH)}-${Math.abs(h4).toString(36)}`;
 }
 function getProjectDir(projectPath, claudeDir) {
-  return join6(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
+  return join7(getClaudeDir(claudeDir), "projects", projectPathToHash(normalizeProjectPath(projectPath)));
 }
 function getSessionPath(sessionId, projectPath, claudeDir) {
-  return join6(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
+  return join7(getProjectDir(projectPath, claudeDir), `${sessionId}.jsonl`);
 }
 function repairToolPairing(messages) {
   const result = [];
@@ -48237,7 +48324,7 @@ function readSession(jsonlPath, projectPath) {
 }
 
 // src/session-persistence.ts
-import { createHash as createHash2 } from "crypto";
+import { createHash as createHash3 } from "crypto";
 import { realpathSync as realpathSync4, statSync as statSync4 } from "fs";
 import { resolve as pathResolve } from "path";
 
@@ -48320,8 +48407,8 @@ Malformed JSONL: ${e2.message}`);
 }
 
 // src/account-router.ts
-import { homedir as homedir5 } from "node:os";
-import { join as join8 } from "node:path";
+import { homedir as homedir6 } from "node:os";
+import { join as join9 } from "node:path";
 
 // node_modules/@anthropic-ai/claude-agent-sdk/core.mjs
 init_core_1tccd4gq();
@@ -50929,12 +51016,13 @@ function subscriberProfileEnv(profile, base = process.env) {
     if (key === "CLAUDE_CODE_OAUTH_TOKEN" && (profile.configDir || void 0) === (base.CLAUDE_CONFIG_DIR || void 0)) continue;
     if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
   }
+  delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
   if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
   else delete env.CLAUDE_CONFIG_DIR;
   return env;
 }
 function claudeDirForProfile(profile) {
-  return profile.configDir?.trim() || join8(homedir5(), ".claude");
+  return profile.configDir?.trim() || join9(homedir6(), ".claude");
 }
 function accountSessionScope(profile) {
   return profile ? { accountProfileId: profile.profileId, claudeConfigDir: claudeDirForProfile(profile) } : {};
@@ -51054,7 +51142,7 @@ function normalizedMessageText(message) {
   return text.trim();
 }
 function shortHash(text) {
-  return createHash2("sha256").update(text).digest("hex").slice(0, 12);
+  return createHash3("sha256").update(text).digest("hex").slice(0, 12);
 }
 function conversationFingerprint(messages) {
   const firstUser = messages.find((message) => message.role === "user");
@@ -51094,12 +51182,12 @@ function messageHash(message) {
     model: message.model,
     content: message.content
   } : message;
-  const hash2 = createHash2("sha256").update(JSON.stringify(normalized)).digest("hex");
+  const hash2 = createHash3("sha256").update(JSON.stringify(normalized)).digest("hex");
   messageHashes.set(message, hash2);
   return hash2;
 }
 function fingerprintMessages(messages) {
-  const hash2 = createHash2("sha256");
+  const hash2 = createHash3("sha256");
   for (const message of messages) hash2.update(messageHash(message));
   return hash2.digest("hex");
 }
@@ -51938,7 +52026,7 @@ function appendMissingToolUsesFromAssistant(assistantMsg, model, customToolNameT
   if (assistantMsg.usage && c4.turnOutput && c4.currentPiStream) updateUsage(c4.turnOutput, assistantMsg.usage, model, c4);
   return sawToolUse;
 }
-function noteChildExecutedToolResults(message, c4 = ctx()) {
+function noteChildExecutedToolResults(message, c4 = ctx(), observe) {
   if (c4.childExecutedToolCalls.size === 0) return;
   const content = message.message?.content;
   if (!Array.isArray(content)) return;
@@ -51947,6 +52035,7 @@ function noteChildExecutedToolResults(message, c4 = ctx()) {
     const name = c4.childExecutedToolCalls.get(block.tool_use_id);
     if (!name) continue;
     const isError = block.is_error === true;
+    observe?.(name, isError);
     const byteSize = connectorResultByteSize(block.content);
     const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize);
     debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);
@@ -52039,7 +52128,7 @@ function processAssistantMessage(message, model, customToolNameToPi, c4 = ctx())
 }
 
 // src/account-host.ts
-import { join as join9 } from "node:path";
+import { join as join10 } from "node:path";
 
 // src/sdk-query.ts
 var sdkQueryFactory = pi3;
@@ -52058,9 +52147,9 @@ function managedModelSettings(profile, cwd, sources) {
   const env = subscriberProfileEnv(profile);
   let modelPicker;
   const paths = {
-    user: join9(claudeDirForProfile(profile), "settings.json"),
-    project: join9(cwd, ".claude", "settings.json"),
-    local: join9(cwd, ".claude", "settings.local.json")
+    user: join10(claudeDirForProfile(profile), "settings.json"),
+    project: join10(cwd, ".claude", "settings.json"),
+    local: join10(cwd, ".claude", "settings.local.json")
   };
   for (const file2 of readSettingsFiles(["user", "project", "local"].filter((source) => sources.includes(source)).map((source) => paths[source]))) {
     if (file2.kind === "malformed") throw new Error(`Cannot read Claude model settings from ${file2.path}`);
@@ -52291,12 +52380,17 @@ function showBridgeStatus(ctx2) {
 }
 async function reportConnectorInventory(ctx2) {
   const account = ctx2.model ? resolveClaudeAccountRouter()?.current(ctx2.model.id, ctx2.sessionManager?.getSessionId?.()) : void 0;
-  const credentials = resolveClaudeOAuth(readCredentialFile, connectorCredentialEnv(account ? accountSessionScope(account).claudeConfigDir : void 0));
-  if (!credentials) {
+  const env = connectorCredentialEnv(void 0, account ? subscriberProfileEnv(account) : process.env);
+  const credentials = readClaudeOAuthSource(readCredentialFile, env);
+  if (credentials.kind === "keychain") {
+    ctx2.ui.notify(CLAUDE_KEYCHAIN_UNAVAILABLE, "error");
+    return;
+  }
+  if (credentials.kind === "missing") {
     ctx2.ui.notify("Pi Claude: no Claude OAuth credentials found \u2014 cannot enumerate connectors.", "error");
     return;
   }
-  const inventory = await listAccountConnectors({ credentials });
+  const inventory = await listAccountConnectors({ credentials: credentials.source });
   if (!inventory.ok) {
     ctx2.ui.notify(`Pi Claude: connector enumeration failed \u2014 ${inventory.reason}`, "error");
     return;
@@ -52374,6 +52468,12 @@ async function requiredServerConnected(sdkQuery, name) {
 async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridgeConfig, wasAborted, recordBillingIdentity, account, router, attemptFailureBox, required2) {
   let capturedSessionId;
   let requiredServerStatus;
+  let requiredToolOutcome;
+  const observeRequiredResult = required2 && ((name, isError) => {
+    if (name.startsWith(required2.toolNamespace) && requiredToolOutcome !== "succeeded") {
+      requiredToolOutcome = isError ? "failed" : "succeeded";
+    }
+  });
   let failure2;
   let accountProbe;
   let accountInfoProbe;
@@ -52419,11 +52519,14 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
         }
         if (required2) {
           try {
-            if (message.subtype === "success" && !message.is_error && !failure2 && requiredServerStatus !== "connected") {
-              const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required2.name);
-              if (wasAborted()) break;
-              if (!ready) throw new RequiredConnectorUnavailable("calendar");
-              requiredServerStatus = "connected";
+            if (message.subtype === "success" && !message.is_error && !failure2) {
+              if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
+              if (requiredServerStatus !== "connected") {
+                const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required2.name);
+                if (wasAborted()) break;
+                if (!ready) throw new RequiredConnectorUnavailable("calendar");
+                requiredServerStatus = "connected";
+              }
             }
           } finally {
             required2.releaseInput();
@@ -52505,7 +52608,7 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
         }
         break;
       case "user":
-        noteChildExecutedToolResults(message, queryCtx);
+        noteChildExecutedToolResults(message, queryCtx, observeRequiredResult);
         break;
       case "rate_limit_event": {
         if (!streamLive) break;
@@ -52557,11 +52660,11 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
 
 // src/agents-md.ts
 import { lstatSync as lstatSync2, readFileSync as readFileSync6, statSync as statSync5 } from "fs";
-import { dirname as dirname8, join as join10, resolve as resolve5 } from "path";
+import { dirname as dirname8, join as join11, resolve as resolve5 } from "path";
 var CONTEXT_FILE_CANDIDATES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD"];
 function contextFileInDir(dir) {
   for (const filename of CONTEXT_FILE_CANDIDATES) {
-    const candidate = join10(dir, filename);
+    const candidate = join11(dir, filename);
     try {
       if (statSync5(candidate).isFile()) return candidate;
     } catch (error62) {
@@ -52626,7 +52729,7 @@ function sanitizeAgentsContent(content) {
 
 // src/prompt-context.ts
 import { existsSync as existsSync5, readFileSync as readFileSync7 } from "fs";
-import { dirname as dirname9, join as join11, resolve as resolve6 } from "path";
+import { dirname as dirname9, join as join12, resolve as resolve6 } from "path";
 function readTrimmed(path) {
   try {
     if (!existsSync5(path)) return void 0;
@@ -52640,7 +52743,7 @@ function readTrimmed(path) {
 function findProjectAppendSystem(startDir) {
   let current = resolve6(startDir);
   while (true) {
-    const candidate = join11(current, ".pi", "APPEND_SYSTEM.md");
+    const candidate = join12(current, ".pi", "APPEND_SYSTEM.md");
     if (existsSync5(candidate)) return candidate;
     const parent = dirname9(current);
     if (parent === current) break;
@@ -52650,7 +52753,7 @@ function findProjectAppendSystem(startDir) {
 }
 function readAppendSystemPromptFiles(cwd) {
   const files = [
-    { label: "global APPEND_SYSTEM.md", path: join11(piUserDir(), "APPEND_SYSTEM.md") }
+    { label: "global APPEND_SYSTEM.md", path: join12(piUserDir(), "APPEND_SYSTEM.md") }
   ];
   const projectPath = isolatedFromEnv() ? void 0 : findProjectAppendSystem(cwd);
   if (projectPath) files.push({ label: "project .pi/APPEND_SYSTEM.md", path: projectPath });
@@ -52837,7 +52940,7 @@ function buildClaudeQueryOptions(input2) {
     };
   };
   return {
-    ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
+    ...withConnectorScope(input2.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, childEnv)),
     // Only a fresh turn can enable connectors after settings sources were
     // selected with connectors off.
     ...connectorsEnabled ? { withConnectorScope } : {},
@@ -53299,7 +53402,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   const scopeForChild = () => piOneShot ? "none" : sessionConnectorScope(laneId);
   const failBeforeQuery = (failure2, reason = "error") => {
     const output2 = failedTurnOutput(model, reason, typeof failure2 === "string" ? failure2 : failure2.message);
-    if (typeof failure2 !== "string") output2.rawStopReason = failure2.code;
+    if (typeof failure2 !== "string") Object.assign(output2, failure2.streamDetails);
     queueMicrotask(() => {
       stream.push({ type: "error", reason, error: output2 });
       stream.end();
@@ -53363,7 +53466,7 @@ function streamClaudeAgentSdkInLane(model, context, options, piOneShot, releaseE
   const accountScope = accountSessionScope(account);
   const childEnv = account ? subscriberProfileEnv(account) : { ...process.env };
   const claudeDir = getClaudeDir(accountScope.claudeConfigDir ?? childEnv.CLAUDE_CONFIG_DIR);
-  const inventorySource = captureConnectorInventorySource(accountScope.claudeConfigDir, childEnv);
+  const inventorySource = captureConnectorInventorySource(void 0, childEnv);
   const prepareConnectors = (config2) => prepareConnectorInventory(
     scopeForChild,
     () => {
@@ -53566,7 +53669,7 @@ function startClaudeQuery({
     }
     return {
       query: sdkQueryFactory({ prompt: keepControlOpen(), options: sdkOptions }),
-      required: { name: scope.requiredServer.name, releaseInput }
+      required: { name: scope.requiredServer.name, toolNamespace: scope.requiredServer.toolNamespace, releaseInput }
     };
   };
   if (resumeSessionId) queryOptions.resume = resumeSessionId;
@@ -53734,9 +53837,9 @@ function startClaudeQuery({
     if (abortCtx.activeQuery !== null) abortSdkQuery(abortCtx.activeQuery);
     stopConsumption();
   });
-  const surfaceFailure = (failure2, aborted2 = false, rawStopReason) => {
+  const surfaceFailure = (failure2, aborted2 = false) => {
     attemptBuffer?.commit();
-    if (failure2.rateLimitInfo) {
+    if ("rateLimitInfo" in failure2 && failure2.rateLimitInfo) {
       const info = failure2.rateLimitInfo;
       const resetAt = rateLimitResetFromInfo(info);
       const resetAtMs = rateLimitResetMs(info);
@@ -53755,7 +53858,7 @@ function startClaudeQuery({
     if (abortCtx.turnOutput) {
       abortCtx.turnOutput.stopReason = aborted2 ? "aborted" : "error";
       abortCtx.turnOutput.errorMessage = failure2.message;
-      if (rawStopReason) abortCtx.turnOutput.rawStopReason = rawStopReason;
+      if (failure2 instanceof RequiredConnectorUnavailable) Object.assign(abortCtx.turnOutput, failure2.streamDetails);
     }
     abortCtx.currentPiStream?.push({ type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
     abortCtx.currentPiStream?.end();
@@ -53859,7 +53962,7 @@ function startClaudeQuery({
         } catch (contError) {
           if (abortCtx.restartRequest || wasAborted || streamIdleTimedOut) break;
           if (contError instanceof RequiredConnectorUnavailable) {
-            surfaceFailure(contError, false, contError.code);
+            surfaceFailure(contError);
             dropDeferredUserMessages("continuation-required-connector", steer);
             markRebuildForThisQuery();
             break;
@@ -53902,7 +54005,7 @@ function startClaudeQuery({
     }
     if (error62 instanceof RequiredConnectorUnavailable) {
       markRebuildForThisQuery();
-      surfaceFailure(error62, false, error62.code);
+      surfaceFailure(error62);
       return;
     }
     const failure2 = attemptFailure.failure?.rateLimitInfo ? attemptFailure.failure : {

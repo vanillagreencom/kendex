@@ -118,10 +118,16 @@ export async function consumeQuery(
 	// the mirror the catch re-classifies from the thrown error, misses
 	// rateLimitInfo, and double-counts the router cooldown.
 	attemptFailureBox?: { failure?: ClaudeAttemptFailure },
-	required?: { name: string; releaseInput: () => void },
+	required?: { name: string; toolNamespace: string; releaseInput: () => void },
 ): Promise<ConsumeQueryResult> {
 	let capturedSessionId: string | undefined;
 	let requiredServerStatus: "pending" | "connected" | undefined;
+	let requiredToolOutcome: "failed" | "succeeded" | undefined;
+	const observeRequiredResult = required && ((name: string, isError: boolean) => {
+		if (name.startsWith(required.toolNamespace) && requiredToolOutcome !== "succeeded") {
+			requiredToolOutcome = isError ? "failed" : "succeeded";
+		}
+	});
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
 	let accountInfoProbe: Promise<AccountInfo> | undefined;
@@ -165,7 +171,7 @@ export async function consumeQuery(
 				// safe pre-output account failover impossible, so hold it as failure
 				// metadata (with or without a live stream). A legacy attempt renders
 				// it exactly as before.
-				const sdkError = (message as any).error;
+				const sdkError = message.error;
 				if (sdkError && account) {
 					if (!failure) holdFailure({ kind: classifyClaudeFailure(sdkError), message: String(sdkError) });
 					break;
@@ -184,11 +190,14 @@ export async function consumeQuery(
 				}
 				if (required) {
 					try {
-						if (message.subtype === "success" && !message.is_error && !failure && requiredServerStatus !== "connected") {
-							const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required.name);
-							if (wasAborted()) break;
-							if (!ready) throw new RequiredConnectorUnavailable("calendar");
-							requiredServerStatus = "connected";
+						if (message.subtype === "success" && !message.is_error && !failure) {
+							if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
+							if (requiredServerStatus !== "connected") {
+								const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required.name);
+								if (wasAborted()) break;
+								if (!ready) throw new RequiredConnectorUnavailable("calendar");
+								requiredServerStatus = "connected";
+							}
 						}
 					} finally {
 						required.releaseInput();
@@ -304,7 +313,7 @@ export async function consumeQuery(
 				// arrives here and nowhere else — including AFTER a tool-use turn
 				// boundary nulled the stream (noteChildExecutedToolResults is
 				// side-effect-free on the Pi stream).
-				noteChildExecutedToolResults(message, queryCtx);
+				noteChildExecutedToolResults(message, queryCtx, observeRequiredResult);
 				break;
 			case "rate_limit_event": {
 				if (!streamLive) break;

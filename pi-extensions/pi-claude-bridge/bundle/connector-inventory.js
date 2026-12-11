@@ -1,8 +1,13 @@
 // src/connector-inventory.ts
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { homedir, userInfo } from "node:os";
+import { dirname, join, resolve } from "node:path";
 var CONNECTOR_NS_PREFIX = "mcp__claude_ai_";
 var DEFAULT_API_BASE = "https://api.anthropic.com";
 var DEFAULT_PROXY_BASE = "https://mcp-proxy.anthropic.com/v1/mcp";
 var OAUTH_BETA_HEADER = "oauth-2025-04-20";
+var CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 function connectorServerName(connectorName) {
   return `claude.ai ${connectorName.trim()}`;
 }
@@ -12,52 +17,99 @@ function connectorProxyUrl(installedServerId, proxyBase = DEFAULT_PROXY_BASE) {
 function connectorServerNamespace(connectorName) {
   return `${CONNECTOR_NS_PREFIX}${connectorName.trim().replace(/\s+/g, "_")}__`;
 }
-function credentialCandidatePaths(env = process.env) {
-  const roots = [];
-  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
-  if (configDir) {
-    roots.push(configDir);
-  } else {
-    const home = env.HOME?.trim();
-    if (home) roots.push(`${home}/.claude`, home);
-  }
-  const seen = /* @__PURE__ */ new Set();
-  const paths = [];
-  for (const root of roots) {
-    for (const name of [".credentials.json", ".claude.json"]) {
-      const p = `${root}/${name}`;
-      if (!seen.has(p)) {
-        seen.add(p);
-        paths.push(p);
-      }
-    }
-  }
-  return paths;
+function selectClaudeCredentialStore(env = process.env) {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const defaultDir = join(home, ".claude");
+  const configDir = resolve(env.CLAUDE_CONFIG_DIR || defaultDir);
+  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  return {
+    keychainSelector,
+    fileDir: resolve(keychainSelector || defaultDir),
+    configDir,
+    legacyMetadataPath: keychainSelector === "" ? resolve(home, ".claude.json") : void 0
+  };
 }
-function resolveClaudeOAuth(readFile, env = process.env) {
-  const source = resolveClaudeOAuthSource(readFile, env);
+function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
+  return [.../* @__PURE__ */ new Set([
+    join(fileDir, ".credentials.json"),
+    join(fileDir, ".claude.json"),
+    ...legacyMetadataPath ? [legacyMetadataPath] : [],
+    join(configDir, ".claude.json")
+  ])];
+}
+function credentialCandidatePaths(env = process.env) {
+  return pathsForStore(selectClaudeCredentialStore(env));
+}
+function resolveClaudeOAuth(readFile, env = process.env, options) {
+  const source = resolveClaudeOAuthSource(readFile, env, options);
   return source && { accessToken: source.accessToken, organizationUuid: source.organizationUuid };
 }
-function resolveClaudeOAuthSource(readFile, env) {
+function readClaudeKeychain(service) {
+  try {
+    const result = spawnSync("/usr/bin/security", ["find-generic-password", "-a", userInfo().username, "-s", service, "-w"], {
+      encoding: "utf8",
+      timeout: 2e3,
+      killSignal: "SIGKILL"
+    });
+    if (result.error) return { kind: "unavailable" };
+    if (result.status === 0) return { kind: "found", raw: result.stdout };
+    if (result.status === 44) return { kind: "missing" };
+  } catch {
+  }
+  return { kind: "unavailable" };
+}
+function parseCredential(raw) {
+  if (!raw) return void 0;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return void 0;
+  }
+}
+function resolveClaudeOAuthSource(readFile, env, options) {
+  const result = readClaudeOAuthSource(readFile, env, options);
+  return result.kind === "found" ? result.source : void 0;
+}
+function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  for (const path of credentialCandidatePaths(env)) {
-    const raw = readFile(path);
-    if (!raw) continue;
-    let parsed;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {
-      continue;
+  const credentialDir = store.keychainSelector;
+  if (platform === "darwin") {
+    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const result = readKeychain(`Claude Code-credentials${suffix}`);
+    if (result.kind === "unavailable") return { kind: "keychain" };
+    if (result.kind === "found") {
+      const parsed = parseCredential(result.raw);
+      if (!parsed) return { kind: "keychain" };
+      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
+      if (accessToken) token = { accessToken, credentialPath: void 0 };
+      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
     }
-    if (!token) {
+  }
+  for (const path of pathsForStore(store)) {
+    if (token && organizationUuid) break;
+    const parsed = parseCredential(readFile(path));
+    if (!token && dirname(path) === store.fileDir) {
       const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
       if (accessToken) token = { accessToken, credentialPath: path };
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
-    if (token && organizationUuid) return { ...token, organizationUuid };
   }
-  return void 0;
+  if (!token) return { kind: "missing" };
+  if (token.credentialPath === void 0) {
+    return { kind: "found", source: {
+      accessToken: token.accessToken,
+      credentialDir,
+      // A Keychain login can lack org metadata. The endpoint routes by token.
+      organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
+    } };
+  }
+  if (!organizationUuid) return { kind: "missing" };
+  return { kind: "found", source: {
+    ...token,
+    organizationUuid,
+    credentialDir
+  } };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -149,12 +201,15 @@ function errorText(error) {
   return error instanceof Error ? error.message : String(error);
 }
 export {
+  CLAUDE_KEYCHAIN_UNAVAILABLE,
   connectorProxyUrl,
   connectorServerName,
   connectorServerNamespace,
   connectorsListUrl,
   credentialCandidatePaths,
   listAccountConnectors,
+  readClaudeOAuthSource,
   resolveClaudeOAuth,
-  resolveClaudeOAuthSource
+  resolveClaudeOAuthSource,
+  selectClaudeCredentialStore
 };

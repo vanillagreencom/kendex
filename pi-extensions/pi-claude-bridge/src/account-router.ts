@@ -108,6 +108,9 @@ export function subscriberProfileEnv(
 		if (key === "CLAUDE_CODE_OAUTH_TOKEN" && (profile.configDir || undefined) === (base.CLAUDE_CONFIG_DIR || undefined)) continue;
 		if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
 	}
+	// A parent's secure-store override can name a different signed-in account,
+	// even when this profile has the same config directory.
+	delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
 	if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
 	else delete env.CLAUDE_CONFIG_DIR;
 	return env;

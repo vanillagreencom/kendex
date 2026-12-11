@@ -23,6 +23,7 @@
 import { existsSync, readFileSync } from "fs";
 import { homedir, platform as osPlatform } from "os";
 import { join } from "path";
+import { selectClaudeCredentialStore } from "./connector-inventory.js";
 
 /**
  * Resolve the Claude config directory the same way the bundled cc-session-io
@@ -77,7 +78,7 @@ function hasApiKeyHelper(configDir: string): boolean {
  *     ANTHROPIC_AUTH_TOKEN, or any truthy cloud-provider routing flag the Claude
  *     Code SDK recognizes — CLAUDE_CODE_USE_BEDROCK / _VERTEX / _FOUNDRY /
  *     _ANTHROPIC_AWS / _MANTLE (such routing needs no local key file);
- *   - `.credentials.json` in the resolved config dir (existence only — the file
+ *   - `.credentials.json` in the selected credential store (existence only — the file
  *     is never opened; written mode 0600 by `claude login`);
  *   - `settings.json` apiKeyHelper (presence only — see hasApiKeyHelper).
  *
@@ -103,9 +104,8 @@ export function hasClaudeCredentials(
 	if (envTruthy(env.CLAUDE_CODE_USE_ANTHROPIC_AWS)) return true;
 	if (envTruthy(env.CLAUDE_CODE_USE_MANTLE)) return true;
 
-	const configDir = resolveClaudeConfigDir(env);
-	if (existsSync(join(configDir, ".credentials.json"))) return true;
-	if (hasApiKeyHelper(configDir)) return true;
+	if (existsSync(join(selectClaudeCredentialStore(env).fileDir, ".credentials.json"))) return true;
+	if (hasApiKeyHelper(resolveClaudeConfigDir(env))) return true;
 
 	if (platform === "darwin") return true;
 

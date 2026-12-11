@@ -4,7 +4,7 @@
 
 import { type Model } from "@earendil-works/pi-ai";
 import { type McpSdkServerConfigWithInstance, type query, type EffortLevel, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
-import { accountSessionScope, subscriberProfileEnv, type ClaudeAccountRoute } from "./account-router.js";
+import { subscriberProfileEnv, type ClaudeAccountRoute } from "./account-router.js";
 import { extractAgentsAppend } from "./agents-md.js";
 import { spawnClaudeCodeWithDiagnostics } from "./claude-executable.js";
 import { normalizeEffortLevel, type Config } from "./config.js";
@@ -178,7 +178,7 @@ export function buildClaudeQueryOptions(input: BuildClaudeQueryOptionsInput): Bu
 	};
 
 	return {
-		...withConnectorScope(input.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, accountSessionScope(account).claudeConfigDir)),
+		...withConnectorScope(input.connectorScope ?? accountDefaultConnectorQueryScope(connectorsEnabled, childEnv)),
 		// Only a fresh turn can enable connectors after settings sources were
 		// selected with connectors off.
 		...(connectorsEnabled ? { withConnectorScope } : {}),
