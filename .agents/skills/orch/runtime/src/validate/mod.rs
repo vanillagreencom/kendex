@@ -754,21 +754,51 @@ pub(crate) fn docs_only(
     docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
 }
 
-/// The publisher's settings judging the candidate checked out at
+/// The publisher's settings judging the candidate `commit` checked out at
 /// `worktree`. The candidate supplies only its validation declaration, the
-/// command texts its worker's runs read. Every program the judgement runs,
-/// such as the docs classifier, stays the publisher's: a candidate tree or
-/// settings file that names another never runs under the publisher.
+/// command texts its worker's runs read, as that commit's tree holds them:
+/// the worktree's untracked settings file and private env file are the
+/// worker's to write. Every program the judgement runs, such as the docs
+/// classifier, and the delivery and order stay the publisher's. Where the
+/// publisher reads its settings in that very checkout, they are already
+/// the candidate's.
 pub(crate) fn candidate_settings(
     settings: &Settings,
     worktree: &Path,
-    flags: &crate::settings::Flags,
+    commit: &str,
 ) -> Result<Settings> {
     let mut judged = settings.clone();
-    if worktree != settings.roots.project {
-        judged.validate = entry::resolve_at(worktree, flags)?.validate;
+    if publisher_is(settings, worktree)? {
+        return Ok(judged);
     }
+    let files = if settings.private_env {
+        crate::ops::artifact::committed_rung(worktree, commit)?.values
+    } else {
+        Default::default()
+    };
+    let declared = crate::settings::ValidateSettings::committed(
+        &files,
+        &std::env::vars_os().collect::<Vec<_>>(),
+        settings.private_env,
+    );
+    let publisher = &settings.validate;
+    judged.validate = crate::settings::ValidateSettings {
+        delivery: publisher.delivery.clone(),
+        memory_max: publisher.memory_max.clone(),
+        pr_order: publisher.pr_order.clone(),
+        order_unread: publisher.order_unread.clone(),
+        ..declared
+    };
     Ok(judged)
+}
+
+/// Whether `worktree` is the checkout `settings` were read in.
+pub(crate) fn publisher_is(settings: &Settings, worktree: &Path) -> Result<bool> {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path)
+            .map_err(|e| Error::Runtime(agent_runtime::Error::io("resolve", path.to_path_buf(), e)))
+    };
+    Ok(resolve(&settings.roots.project)? == resolve(worktree)?)
 }
 
 /// A conflict restack's selection narrowed to what its resolution changed.

@@ -2983,22 +2983,28 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 /// arguments become that head's candidate publication, which never
 /// rebases. A head behind the base's tip refuses before any read, so the
 /// worker validates the comparison the candidate push will send. Returns
-/// `None` where the candidate's declaration does not gate publication.
+/// `None` where neither the publisher's declaration nor the one the
+/// candidate's head commits gates publication, or where the publisher
+/// delivers onto the base.
 ///
 /// The proof is read from the item's controller-owned record, never from a
-/// run directory the worker can write, by this publisher's executable.
+/// run directory the worker can write, by this publisher's executable, in
+/// a checkout apart from the candidate's: run in the candidate worktree,
+/// its settings and programs would be the worker's.
 fn worker_candidate(
     path: &Path,
     settings: &Settings,
-    flags: &settings::Flags,
     item: &str,
     worktree: &Path,
     record: Option<&Document>,
     args: &[String],
 ) -> Result<Option<Vec<String>>> {
-    let judged = crate::validate::candidate_settings(settings, worktree, flags)?;
-    if !proof::Declaration::of(&judged.validate).gates_publication()
-        || judged.validate.delivery()? == crate::settings::Delivery::PushBase
+    let candidate = head(worktree)?;
+    let judged = crate::validate::candidate_settings(settings, worktree, &candidate)?;
+    let gates =
+        |settings: &Settings| proof::Declaration::of(&settings.validate).gates_publication();
+    if !(gates(settings) || gates(&judged))
+        || settings.validate.delivery()? == crate::settings::Delivery::PushBase
     {
         return Ok(None);
     }
@@ -3008,11 +3014,13 @@ fn worker_candidate(
             &[&[("issue", item)], fields].concat(),
         )
     };
+    if crate::validate::publisher_is(settings, worktree)? {
+        return Err(unproved(&[("cause", "publisher-is-candidate")]));
+    }
     let Some(doc) = record else {
         return Err(unproved(&[("cause", "unrecorded")]));
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
-    let candidate = head(worktree)?;
     let tip = crate::repo::publication_base(&settings.roots.project, worktree)
         .map_err(|cause| unread(format!("publication-base: {cause}")))
         .and_then(|reference| {
@@ -3057,8 +3065,8 @@ fn worker_candidate(
                 && stage.outcome == Some(state::StageOutcome::PassExcused)
         })
         .and_then(|stage| stage.exception);
-    let read = crate::proof::run(
-        settings,
+    let read = crate::proof::run_at(
+        &judged,
         item,
         &proof::ReadProof {
             need,
@@ -3068,6 +3076,7 @@ fn worker_candidate(
             round: None,
             exception,
         },
+        worktree,
     )?;
     if !read.authorizes_publication() {
         let verdict = serde_json::to_value(read.proof)?;
@@ -3570,7 +3579,7 @@ fn run_resolved(
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
-            let judged = crate::validate::candidate_settings(settings, &worktree, flags)?;
+            let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
             let validation =
                 match conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
                 {
@@ -3609,7 +3618,7 @@ fn run_resolved(
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
-            let judged = crate::validate::candidate_settings(settings, &worktree, flags)?;
+            let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
             let ConflictValidation::Passed(run) =
                 conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
             else {
@@ -3641,15 +3650,9 @@ fn run_resolved(
             args,
             preserve: false,
             ..
-        } if conflict.is_none() => worker_candidate(
-            path,
-            settings,
-            flags,
-            &item,
-            &worktree,
-            record.as_ref(),
-            args,
-        )?,
+        } if conflict.is_none() => {
+            worker_candidate(path, settings, &item, &worktree, record.as_ref(), args)?
+        }
         _ => None,
     };
     // The hops a restack left are reconciled before the push, where nothing
@@ -3797,7 +3800,7 @@ fn run_resolved(
                     path,
                     record.as_ref(),
                     &worktree,
-                    &crate::validate::candidate_settings(settings, &worktree, flags)?,
+                    &crate::validate::candidate_settings(settings, &worktree, prepared)?,
                     base,
                     prepared,
                 )?

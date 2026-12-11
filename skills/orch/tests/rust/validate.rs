@@ -5474,44 +5474,50 @@ fn a_queue_only_ci_row_the_start_never_deferred_is_no_worker_result() {
 }
 
 /// The proof read judges a docs pass by the publisher's own docs
-/// classifier, never the one the candidate's settings name.
+/// classifier, never the one the candidate's settings name, nor a
+/// candidate file at the path the publisher's relative setting names.
 #[test]
 fn a_proof_read_runs_the_publishers_docs_classifier_never_the_candidates() {
     let w = World::new();
-    let classifier = |name: &str, answer: &str| {
-        let path = w.root.join(format!("{name}-harness-only"));
+    let classifier = |name: &str, path: &Path, answer: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(
-            &path,
+            path,
             format!(
                 "#!/bin/sh\necho ran >> '{}'\necho docs_only={answer}\n",
                 w.root.join(format!("{name}.ran")).display()
             ),
         )
         .unwrap();
-        let mut mode = fs::metadata(&path).unwrap().permissions();
+        let mut mode = fs::metadata(path).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
-        fs::set_permissions(&path, mode).unwrap();
+        fs::set_permissions(path, mode).unwrap();
         path.display().to_string()
     };
-    let candidate = classifier("candidate", "false");
+    let relative = "./tools/harness-only";
+    let candidate = classifier("candidate", &w.worktree.join(relative), "false");
     let settings = fs::read_to_string(w.worktree.join("kendex.settings.toml")).unwrap();
     fs::write(
         w.worktree.join("kendex.settings.toml"),
         format!("{settings}CHANGE_SCOPE_PATHS_CLI = \"{candidate}\"\n"),
     )
     .unwrap();
+    classifier(
+        "publisher",
+        &w.root.join("publisher").join(relative),
+        "true",
+    );
     let publisher = publisher(
         &w,
-        &format!(
-            "[env]\nCHANGE_SCOPE_PATHS_CLI = \"{}\"\n",
-            classifier("publisher", "true")
-        ),
+        &format!("[env]\nCHANGE_SCOPE_PATHS_CLI = \"{relative}\"\n"),
     );
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
     let mut docs = proof_row(
         "docs",
         "range",
-        "t1",
-        "h1",
+        &tree,
+        &head,
         "",
         "all",
         false,
@@ -5529,9 +5535,9 @@ fn a_proof_read_runs_the_publishers_docs_classifier_never_the_candidates() {
         "--need",
         "submit",
         "--tree",
-        "t1",
+        &tree,
         "--head",
-        "h1",
+        &head,
         "--base",
         "b1",
     ];

@@ -53,6 +53,7 @@ The keys' rules, in the table's order:
 - `ORCH_POST_MERGE_CMD`: `ORCH_POST_MERGE_BEFORE` and `ORCH_POST_MERGE_AFTER` name the range.
 - `ORCH_POST_MERGE_CMD`: a failed command keeps the range for the next run.
 - `RECONCILE_STALE_HOURS`: `--stale-hours` wins.
+- `RECONCILE_GH_CLI`, `WORKTREE_CLI`, `ORCH_AGENT_RUNTIME`, `LANE_MAIL_CLI`, `CHANGE_SCOPE_PATHS_CLI`, `OVERSEE_WATCH_TRACKER`, `OVERSEE_WATCH_PR_WATCH`: a relative path holding a `/` is read under the checkout the runtime runs in, and a bare name is looked up on `PATH`.
 - `LINEAR_TEAM`: unset, the tracker duties stay off.
 
 ## Review and CI

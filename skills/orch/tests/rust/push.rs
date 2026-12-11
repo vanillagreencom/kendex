@@ -1639,6 +1639,16 @@ esac
 
         let head = repo.head();
         repo.record(json!({"stages": [worker_pass(&head)]}));
+        // Sent from the candidate worktree, the runtime would judge with
+        // the worker's settings and programs.
+        let in_candidate = repo.op_env_at(
+            &repo.wt,
+            &repo.item,
+            &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]}),
+            &gated,
+        );
+        unproved(&in_candidate, "publisher-is-candidate");
+        assert_eq!(repo.remote("ken-1"), "");
         let sent = result(&push(&["--no-rebase"]));
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], head, "{sent}");
@@ -1667,6 +1677,65 @@ esac
         git(&repo.wt, &["fetch", "-q", "origin"]);
         unproved(&push(&[]), "base-behind");
         assert_eq!(repo.remote("ken-1"), head);
+    }
+
+    /// The publisher's settings files declare the selector and the CI
+    /// context. An untracked settings file in the candidate worktree, the
+    /// worker's to write, blanks the selector there. Whether the push is
+    /// gated is the publisher's checkout's and the candidate commit's to
+    /// say, so the push is still held for the worker's result.
+    #[test]
+    fn an_untracked_candidate_settings_file_never_lifts_the_gate() {
+        let declared = [
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
+        ];
+        let settings: String = declared
+            .iter()
+            .map(|(key, value)| format!("{key} = \"{value}\"\n"))
+            .collect();
+        let repo = Repo::new("KEN-1", &settings);
+        repo.link_agents();
+        let mut exclude = fs::read_to_string(repo.main.join(".git/info/exclude")).unwrap();
+        exclude.push_str(".kendex/\n");
+        fs::write(repo.main.join(".git/info/exclude"), exclude).unwrap();
+        fs::create_dir_all(repo.wt.join(".kendex")).unwrap();
+        fs::write(
+            repo.wt.join(".kendex/settings.toml"),
+            "[env]\nDEV_VALIDATE_SELECTION_CMD = \"\"\n",
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let file = repo.root.join("request.json");
+        fs::write(
+            &file,
+            json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]})
+                .to_string(),
+        )
+        .unwrap();
+        // The installed runtime reads the settings files: no
+        // `--no-private-env`, and no declaration in its environment.
+        let mut command = program(support::binary());
+        command
+            .args(["--state-dir", repo.state.to_str().unwrap()])
+            .args(["op", "--item", "KEN-1", "--request", file.to_str().unwrap()])
+            .env("WORKTREE_CLI", worktree_cli())
+            .env("PATH", tool_path(&[&repo.root.join("bin")]))
+            .env("XDG_RUNTIME_DIR", support::isolated_runtime())
+            .env_remove("KENDEX_ENV_FILE")
+            .current_dir(&repo.main);
+        for (key, _) in declared {
+            command.env_remove(key);
+        }
+        let out = command.output().unwrap();
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved") && line.contains("cause=unproved"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(repo.remote("ken-1"), "");
     }
 
     #[test]

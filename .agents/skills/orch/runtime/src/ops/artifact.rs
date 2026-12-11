@@ -2455,17 +2455,24 @@ fn policy_branch_data(
     standalone: bool,
 ) -> Result<(String, shared_settings::FileRung)> {
     let base = policy_commit(worktree, branch, standalone)?;
-    let root = Path::new(&base);
+    let rung = committed_rung(worktree, &base)?;
+    Ok((base, rung))
+}
+
+/// The settings files' `[env]` values as `commit` holds them in its tree,
+/// never as the checkout's files on disk stand: an untracked settings file
+/// and the private env file are no part of a commit.
+pub(crate) fn committed_rung(worktree: &Path, commit: &str) -> Result<shared_settings::FileRung> {
+    let root = Path::new(commit);
     let read = |path: &Path| {
         let name = path.strip_prefix(root).expect("settings root");
-        policy_blob(worktree, &base, &name.to_string_lossy())
+        policy_blob(worktree, commit, &name.to_string_lossy())
     };
     let keys = shared_settings::Keys {
         read: &[],
         load: &[],
     };
-    let rung = shared_settings::file_rung(root, &read, None, false, &keys)?;
-    Ok((base, rung))
+    Ok(shared_settings::file_rung(root, &read, None, false, &keys)?)
 }
 
 fn policy_blob(worktree: &Path, base: &str, name: &str) -> agent_runtime::Result<Option<String>> {

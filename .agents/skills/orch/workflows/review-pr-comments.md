@@ -471,11 +471,12 @@ git -C "[WORKTREE_PATH]" log -1 --oneline
    ```
 
 2. With workflow state `pr_order` reading `open-first-returned` or `push-first-returned`, publish through the branch-publication owner.
+   - Bind the main checkout's root as `[MAIN_REPO_ROOT]`, what `.agents/skills/orch/scripts/git-context common-root "[WORKTREE_PATH]"` prints. Run this step's request, step 3's and any retry from `[MAIN_REPO_ROOT]`, with its runtime.
    - Write `[WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]"}` and run it. Apply the exit and recovery routes in [merge-pr-restack.md](merge-pr-restack.md) step 3. Match the confirmed commit, branch ref and destination before replying about the fix.
    - [submit-pr.md](submit-pr.md) § 2 step 1 pushes next, so GitHub receives one combined head:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json
+   [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/triage-push-[ISSUE_ID].json
    ```
 
    That push may rebase this round's fix commits, whose SHAs come from the dev return.
