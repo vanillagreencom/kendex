@@ -258,7 +258,7 @@ The keys' rules, in the table's order:
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the judge still measures an excluded account, and never places or resumes work on it on its own: not for an unnamed worker pick, a preference walk, a controller or hand-over choice, a wall resume or an exited lane's relaunch.
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: a read that names an excluded account judges its room like any named pick, whoever runs it: `lane pick --lane`, `agent-runtime accounts pick --account` and a launch request with `judge_account: true`.
 - `AGENT_RUNTIME_ACCOUNT_EXCLUDE`: the turn-end account mark is such a read, so it measures a session already running on an excluded account.
-- `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge picks the account until that UTC day, and measures it after.
+- For `AGENT_RUNTIME_ACCOUNT_RETIRE`, the stated UTC day is the first day the judge refuses the account for a new pick, even if its credential still answers. The roster still measures the account and reports an answering credential on or after that day in [`account-end-contradicted`](oversee-events.md#account).
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: a provider row's `plan-ends` replaces the entry for that account.
 - `AGENT_RUNTIME_ACCOUNT_RETIRE`: the judge reads this key at each pick. Usage-only reads can serve the provider's row from the usage cache (`AGENT_RUNTIME_USAGE_TTL`).
 - `AGENT_RUNTIME_ACCOUNT_MAX_PCT`: the judge weighs a launch on the projected room of every plan window the lane spends and of the 5-hour window where the reading carries one; the least room decides.

@@ -11045,6 +11045,110 @@ fn the_9claude_stop_relaunches_each_walled_worker_on_an_account_with_room() {
     assert!(event_lines(&produced).is_empty(), "{:?}", lines(&produced));
 }
 
+#[test]
+fn a_wall_relaunch_skips_an_answering_account_on_its_retire_day() {
+    if !isolated_row("a_wall_relaunch_skips_an_answering_account_on_its_retire_day") {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap();
+    let server = Server::start(&dir, "fleet");
+    let fleet = Fleet::new(&server);
+    let now = clock::epoch_secs("2026-12-09T08:53:05Z").unwrap();
+    let clock = FakeClock::new();
+    clock.pass(Duration::from_secs(now - clock.wall_secs()));
+    let time = agent_runtime::accounts::ReadTime {
+        snapshot: now,
+        clock: &clock,
+    };
+    let account = |name: &str, used: u64| {
+        json!({
+            "alias": name, "harness": "codex", "config_dir": format!("/home/me/.{name}"),
+            "status": "ok", "weekly_pct": used, "session_5h_pct": used,
+            "resets": {"session": clock::iso_utc(now + 3600), "weekly": clock::iso_utc(now + 86_400)},
+        })
+    };
+    let planted = plant_accounts(
+        &dir,
+        &dir.join("tmp/oversee-watch"),
+        None,
+        &[account("scodex", 100), account("codex", 20)],
+        now,
+    );
+    let env: Vec<(&str, &str)> = planted
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .chain([
+            ("ORCH_WALL_RELAUNCH", "auto"),
+            ("AGENT_RUNTIME_ACCOUNT_RETIRE", "codex=2026-12-09"),
+        ])
+        .collect();
+    let banner = "You've hit your session limit";
+    let (pane, identity) = redrawing(&server, &dir, "gh-4", "codex", &format!("{banner}\n"));
+    await_drawn(&server, &pane, banner);
+    let mut lane = relaunchable(lane_record(
+        "KEN-4",
+        "gh-4",
+        "codex",
+        &server,
+        &pane,
+        Some(&identity),
+        &dir,
+    ));
+    lane["account"] = json!(dir.join("home/.scodex"));
+    lane["model"] = json!("gpt-6.2-sol");
+    lane["effort"] = json!("medium");
+    fleet.set_lanes(vec![lane]);
+    lane_driver!(server, fleet, readers, driver, &env);
+    driver.now = now;
+    let started = |_: &Identity| Reading::Live(now - 3600);
+    driver.readers.start_epoch = &started;
+    let settings = driver.settings.clone();
+    let fleet_path = driver.fleet_path.clone();
+    let fallback = dir.join("home/.codex");
+    let roster = ops::accounts::roster(&settings, None, time).unwrap();
+    let measured = roster
+        .rows
+        .iter()
+        .find(|row| Path::new(&row.config_dir) == fallback)
+        .unwrap();
+    assert_eq!(
+        (measured.status.as_str(), measured.verdict.as_str()),
+        ("ok", "room")
+    );
+    let reply = RefCell::new(None);
+    let produced = driver.pass_with_walk(&fleet.read(), &|item, request| {
+        let walked = ops::accounts::walk(
+            &settings,
+            &fleet_path,
+            &ops::Host::kernel(),
+            Some(item),
+            request,
+            time,
+        )
+        .map_err(|e| e.to_string())?;
+        reply.replace(Some(walked.reply()));
+        Ok(walked)
+    });
+    let relaunches = driver.relaunches.borrow();
+    assert!(relaunches.is_empty(), "{relaunches:?}");
+    let reply = reply.into_inner().unwrap_or_else(|| {
+        panic!(
+            "the wall did not walk for a replacement: {:?}",
+            lines(&produced)
+        )
+    });
+    assert_eq!(reply["answer"], "none", "{reply}");
+    assert!(
+        reply["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["lane"] == json!(fallback) && row["reason"] == "retired"),
+        "{reply}"
+    );
+}
+
 /// An ended sign-in moves the lane to another account at once, never the
 /// one it ended on: the walk leaves the spent account out, the relaunch
 /// lands on the account it chose, and the overseer reads one
