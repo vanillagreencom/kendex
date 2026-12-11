@@ -32,6 +32,9 @@ CAPABILITIES = "\t".join(("kind=ssh", "launch=ssh", "channel=mailbox", "files=ve
                           "peer-mail=verb", "validate=verb", "session-rows=verb", "worktree-status=verb",
                           "preserve-branch=verb"))
 
+# The linear package's `linear_credential_names` (its lib/common.sh), which a
+# test holds this copy to: create drops each one's line from the settings it
+# projects and SSH carries none from this process.
 LINEAR_CREDENTIALS = (
     "LINEAR_API_KEY", "LINEAR_API_KEY_OVERRIDE", "LINEAR_APP_TOKEN",
     "LINEAR_APP_ASSIGNABLE_CLIENT_ID", "LINEAR_CLIENT_ID", "LINEAR_CLIENT_SECRET",
@@ -1153,38 +1156,27 @@ def runtimes(row):
 
 
 def hosted_worker_token(source):
-    """Read the Fleet-published worker token on the controller."""
+    """The workers' Linear token the controller checkout SOURCE publishes,
+    read by the local runtime's reader, the one a confined local launch uses.
+    Its refusal keeps its linear-worker-credential-* key under this provider's
+    prefix; any other refusal of the read is linear-worker-credential-unreadable."""
     bash = shutil.which("bash")
     if bash is None:
         raise FileNotFoundError(2, "Bash is required to read worker settings", "bash")
-    loader = Path(__file__).resolve().parent / "lib/kendex-env.sh"
-    credential = subprocess.run([bash, "+x", "-c", r'''
-set -euo pipefail
-unset LINEAR_WORKER_APP_TOKEN
-source "$1"
-# Project settings select the publication file. Only the file supplies the token.
-kendex_load_project_env "$2" private_file --
-kendex_source_env_file "$2/$private_file" -- LINEAR_WORKER_APP_TOKEN
-token=${LINEAR_WORKER_APP_TOKEN-}
-if [[ "$token" == op://* ]]; then
-  token=$(op read "$token") && [[ -n "$token" ]] || exit 2
-fi
-printf '%s' "$token"
-''', "lane-host-ssh", str(loader), str(source)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    if credential.returncode:
-        notice("linear-worker-credential-unreadable",
-               cause="secret" if credential.returncode == 2 else "settings",
-               fix="check Fleet publication of LINEAR_WORKER_APP_TOKEN in the controller's private settings")
-        raise SystemExit(1)
-    token = credential.stdout
-    if not token:
-        notice("linear-worker-credential-missing",
-               fix="publish LINEAR_WORKER_APP_TOKEN in the controller's private settings")
-        raise SystemExit(1)
-    if token.startswith(b"op://") or any(byte in token for byte in (b"'", b"\r", b"\n", b"\0")):
-        notice("linear-worker-credential-invalid", fix="publish a pre-minted worker token as LINEAR_WORKER_APP_TOKEN")
-        raise SystemExit(1)
-    return token
+    read = subprocess.run([bash, str(Path(__file__).resolve().parent / "orch-runtime"),
+                           "lane", "worker-token", "--project", str(source)],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if read.returncode == 0:
+        return json.loads(read.stdout)["result"]["token"].encode()
+    refused = re.findall(rb"^orch-runtime: (linear-worker-credential-[a-z]+ [^\n]* fix=[^\n]*)$", read.stderr, re.M)
+    if refused:
+        sys.stderr.flush()
+        sys.stderr.buffer.write(b"lane-host-ssh: " + refused[-1] + b"\n")
+        sys.stderr.buffer.flush()
+    else:
+        step_failed("linear-worker-credential-unreadable", read.stderr,
+                    "repair what cause= names in the controller's settings, then retry", exit=read.returncode)
+    raise SystemExit(1)
 
 
 def project_hosted_settings(data, env_file, token):

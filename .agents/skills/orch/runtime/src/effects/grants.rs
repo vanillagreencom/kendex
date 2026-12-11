@@ -102,7 +102,7 @@ const LANE_SETTINGS: &str = "kendex-lane-settings";
 
 /// The read-and-comment Linear token Fleet publishes for workers in the
 /// overseer's private file, which a static SSH lane's clone also takes
-/// (lane-host-ssh `hosted_worker_token`).
+/// ([`hosted_worker_token`]).
 const WORKER_TOKEN_KEY: &str = "LINEAR_WORKER_APP_TOKEN";
 
 /// The item keys that do no Linear work, whose lanes take no worker token
@@ -124,7 +124,7 @@ fn works_linear(tracker: Option<&str>, item: &str) -> bool {
 }
 
 /// 1Password's CLI, which reads a worker token the private file names by an
-/// `op://` reference, as lane-host-ssh `hosted_worker_token` reads it.
+/// `op://` reference.
 const SECRET_READER: &str = "op";
 
 /// How long the launch waits on that read, as the runtime's other reads of
@@ -387,19 +387,7 @@ fn lane_settings(
     } else {
         None
     };
-    let data = std::fs::read(&private).map_err(|e| settings_unread(&path, &e.to_string()))?;
-    if data.starts_with(b"\xEF\xBB\xBF") || data.contains(&0) {
-        return Err(refused(
-            "lane-settings-invalid",
-            &[
-                ("path", &shown),
-                (
-                    "fix",
-                    "remove the byte order mark or NUL bytes before launching",
-                ),
-            ],
-        ));
-    }
+    let data = private_file_bytes(&path, &private)?;
     let mut destinations = vec![(private.clone(), identity)];
     for target in [lane_target, common_lane_target].into_iter().flatten() {
         if !destinations.iter().any(|(path, _)| path == &target.0) {
@@ -447,6 +435,27 @@ fn private_file_target(path: &Path) -> Result<Option<SettingsBind>> {
     Ok(Some((target, [meta.dev(), meta.ino()])))
 }
 
+/// The bytes of the private file at `path`, read from `target`, the regular
+/// file [`private_file_target`] resolved it to. A BOM or NUL refuses
+/// `lane-settings-invalid`. Both lane routes read their private file through
+/// it, the confined launch and [`hosted_worker_token`].
+fn private_file_bytes(path: &Path, target: &Path) -> Result<Vec<u8>> {
+    let data = std::fs::read(target).map_err(|e| settings_unread(path, &e.to_string()))?;
+    if data.starts_with(b"\xEF\xBB\xBF") || data.contains(&0) {
+        return Err(refused(
+            "lane-settings-invalid",
+            &[
+                ("path", &path.display().to_string()),
+                (
+                    "fix",
+                    "remove the byte order mark or NUL bytes before launching",
+                ),
+            ],
+        ));
+    }
+    Ok(data)
+}
+
 fn settings_unread(path: &Path, cause: &str) -> crate::error::Error {
     refused(
         "lane-settings-unread",
@@ -469,15 +478,44 @@ fn linear_lines() -> &'static regex::bytes::Regex {
     })
 }
 
-/// The workers' Linear token the private file `data` at `path` names, read
-/// as lane-host-ssh `hosted_worker_token` reads it: an `op://` reference is
-/// read through `secret_reader`. Each refusal carries the file as `path`
-/// and a `fix`:
+/// The workers' Linear token a static SSH lane's clone takes, read from the
+/// controller checkout `project` by the reader a confined local launch
+/// uses: the private file `project`'s settings select, the caller's
+/// `KENDEX_ENV_FILE` (`named`) first. lane-host-ssh `create` reads it through
+/// `orch-runtime lane worker-token`. The file is admitted as that launch
+/// admits it ([`private_file_target`], [`private_file_bytes`]), so one file
+/// gets one verdict on either route; an absent file refuses
+/// `linear-worker-credential-missing` with `cause=absent`.
+pub fn hosted_worker_token(
+    project: &Path,
+    named: Option<&str>,
+    home: Option<&str>,
+) -> Result<String> {
+    let path = agent_runtime::settings::local_private_env_name(project, named)?.at(project)?;
+    let Some((target, _)) = private_file_target(&path)? else {
+        return Err(worker_refusal(
+            &path.display().to_string(),
+            "linear-worker-credential-missing",
+            "absent",
+        ));
+    };
+    let data = private_file_bytes(&path, &target)?;
+    worker_token(
+        &path,
+        &data,
+        home,
+        crate::ready::on_path(SECRET_READER).as_deref(),
+    )
+}
+
+/// The workers' Linear token the private file `data` at `path` names: an
+/// `op://` reference is read through `secret_reader`. Each refusal carries
+/// the file as `path` and a `fix`:
 ///
 /// - `linear-worker-credential-missing`: no token, or an empty one.
 /// - `linear-worker-credential-unreadable`: `cause=shell-form` for a value
-///   only a shell reads, `cause=secret` for a reference the reader could
-///   not read.
+///   only a shell reads, or a [`SecretUnread`] cause for a reference the
+///   reader could not read.
 /// - `linear-worker-credential-invalid`: a reference that read as another
 ///   reference, or a token the lane's shell could not take whole in single
 ///   quotes.
@@ -509,9 +547,7 @@ fn worker_token(
         .map(|(_, value)| value)
         .unwrap_or_default();
     let token = if token.starts_with("op://") {
-        read_secret(secret_reader, &token).ok_or_else(|| {
-            worker_refusal(&shown, "linear-worker-credential-unreadable", "secret")
-        })?
+        read_secret(secret_reader, &token).map_err(|unread| unread.refusal(&shown))?
     } else {
         token
     };
@@ -554,28 +590,100 @@ fn worker_refusal(path: &str, key: &'static str, cause: &str) -> crate::error::E
     refused(key, &[("path", path), ("cause", cause), ("fix", fix)])
 }
 
+/// Why `op read` gave no worker token: each a `cause` of
+/// `linear-worker-credential-unreadable`, with the fix that cause asks for.
+enum SecretUnread {
+    /// No `op` on this machine's `PATH`.
+    ReaderAbsent,
+    /// The `op` found did not start.
+    ReaderNotStarted,
+    /// `op` gave no answer within [`SECRET_READ`], or its output could not
+    /// be read.
+    NoAnswer,
+    /// `op` exited with this status, or by a signal where `None`.
+    Exit(Option<i32>),
+    /// `op` answered with no secret.
+    Empty,
+    /// `op` answered with bytes that are not text.
+    NotText,
+}
+
+impl SecretUnread {
+    fn refusal(self, path: &str) -> crate::error::Error {
+        let bound = format!(
+            "sign in to 1Password (op signin) so op read answers within {} seconds, then launch again",
+            SECRET_READ.as_secs()
+        );
+        let (cause, status, fix) = match self {
+            SecretUnread::ReaderAbsent => (
+                "reader-absent",
+                None,
+                "install 1Password's CLI (op) on this machine's PATH, or publish a plain token as LINEAR_WORKER_APP_TOKEN",
+            ),
+            SecretUnread::ReaderNotStarted => (
+                "reader-not-started",
+                None,
+                "make the op on this machine's PATH a program this user can run",
+            ),
+            SecretUnread::NoAnswer => ("reader-no-answer", None, bound.as_str()),
+            SecretUnread::Exit(code) => (
+                "reader-exit",
+                Some(code.map_or_else(|| "signal".to_owned(), |code| code.to_string())),
+                "run op read on the reference to see op's own error: sign in to 1Password, or correct the op:// reference in LINEAR_WORKER_APP_TOKEN",
+            ),
+            SecretUnread::Empty => (
+                "reader-empty",
+                None,
+                "store the worker token in the 1Password field the reference names",
+            ),
+            SecretUnread::NotText => (
+                "reader-not-text",
+                None,
+                "store the worker token as text in the 1Password field the reference names",
+            ),
+        };
+        let mut fields = vec![("path", path), ("cause", cause)];
+        fields.extend(status.as_deref().map(|status| ("status", status)));
+        fields.push(("fix", fix));
+        refused("linear-worker-credential-unreadable", &fields)
+    }
+}
+
 /// The secret an `op://` `reference` names, read by `reader`, the trailing
-/// line ends a shell's command substitution drops removed; `None` where no
-/// reader stands, it fails, or it reads an empty secret.
+/// line ends a shell's command substitution drops removed.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the launch reads the worker's Linear token reference through 1Password's CLI before the window, as the static SSH provider does"
+    reason = "the one reader of the worker's Linear token reference, through 1Password's CLI: a confined launch reads it before the window, and the static SSH provider through orch-runtime lane worker-token"
 )]
-fn read_secret(reader: Option<&Path>, reference: &str) -> Option<String> {
+fn read_secret(
+    reader: Option<&Path>,
+    reference: &str,
+) -> std::result::Result<String, SecretUnread> {
     let out = agent_runtime::host::run(
         SECRET_READER,
-        reader?,
+        reader.ok_or(SecretUnread::ReaderAbsent)?,
         "worker-token-read",
         &["read", reference],
         SECRET_READ,
     )
-    .ok()?;
+    // The runner reports a program that never started, or one that gave no
+    // answer within the bound or whose pipe failed.
+    .map_err(|error| {
+        if matches!(error, agent_runtime::Error::NotStarted { .. }) {
+            SecretUnread::ReaderNotStarted
+        } else {
+            SecretUnread::NoAnswer
+        }
+    })?;
     if !out.status.success() {
-        return None;
+        return Err(SecretUnread::Exit(out.status.code()));
     }
-    let secret = String::from_utf8(out.stdout).ok()?;
+    let secret = String::from_utf8(out.stdout).map_err(|_| SecretUnread::NotText)?;
     let secret = secret.trim_end_matches('\n');
-    (!secret.is_empty()).then(|| secret.to_owned())
+    if secret.is_empty() {
+        return Err(SecretUnread::Empty);
+    }
+    Ok(secret.to_owned())
 }
 
 /// The settings file a seat of `harness` runs code from, and its empty
@@ -2556,6 +2664,115 @@ mod tests {
         (key, cause)
     }
 
+    /// One private file gets one verdict on either lane route: the static SSH
+    /// provider's read (`hosted_worker_token`) admits the file as the confined
+    /// launch (`lane_settings`) does, before it reads a token from it.
+    #[test]
+    #[cfg(unix)]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "plant each row's private file and the lane's link to it"
+    )]
+    fn one_private_file_gets_one_verdict_on_either_lane_route() {
+        use crate::settings::{Flags, load};
+        use agent_runtime::settings::Roots;
+
+        enum Plant {
+            Text(&'static [u8]),
+            DanglingLink,
+            Directory,
+            Absent,
+        }
+        let invalid = Err(("lane-settings-invalid", None));
+        let rows = [
+            (
+                "plain token",
+                Plant::Text(b"LINEAR_WORKER_APP_TOKEN=worker\n"),
+                Ok("worker"),
+            ),
+            (
+                "dangling link",
+                Plant::DanglingLink,
+                Err(("lane-settings-unread", Some("unresolved-link"))),
+            ),
+            (
+                "directory",
+                Plant::Directory,
+                Err(("lane-settings-unread", Some("not-file"))),
+            ),
+            (
+                "byte order mark",
+                Plant::Text(b"\xEF\xBB\xBFLINEAR_WORKER_APP_TOKEN=worker\n"),
+                invalid,
+            ),
+            (
+                "NUL byte",
+                Plant::Text(b"A=1\0\nLINEAR_WORKER_APP_TOKEN=worker\n"),
+                invalid,
+            ),
+            (
+                "absent",
+                Plant::Absent,
+                Err(("linear-worker-credential-missing", Some("absent"))),
+            ),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for (n, (name, plant, expected)) in rows.into_iter().enumerate() {
+            let [overseer, lane, home, runtime_dir] = ["overseer", "lane", "home", "runtime"]
+                .map(|dir| root.join(n.to_string()).join(dir));
+            for dir in [&overseer, &lane, &home, &runtime_dir] {
+                std::fs::create_dir_all(dir).unwrap();
+            }
+            let private = overseer.join(".env.local");
+            match plant {
+                Plant::Text(text) => std::fs::write(&private, text).unwrap(),
+                Plant::DanglingLink => {
+                    std::os::unix::fs::symlink(overseer.join("gone.env"), &private).unwrap();
+                }
+                Plant::Directory => std::fs::create_dir(&private).unwrap(),
+                Plant::Absent => {}
+            }
+            if !matches!(plant, Plant::Absent) {
+                std::os::unix::fs::symlink(&private, lane.join(".env.local")).unwrap();
+            }
+            let home_text = home.to_str().unwrap();
+            let hosted = hosted_worker_token(&overseer, None, Some(home_text));
+            let settings = load(
+                &Roots {
+                    project: overseer.clone(),
+                    common: overseer.clone(),
+                },
+                &[("HOME".into(), home.as_os_str().to_owned())],
+                &Flags {
+                    state_dir: Some(root.join("state")),
+                    private_env: false,
+                },
+            )
+            .unwrap();
+            let local = lane_settings(&settings, &runtime_dir, true, &lane, None);
+            match (expected, hosted, local) {
+                (Ok(token), Ok(hosted), Ok(Some(local))) => {
+                    assert_eq!(hosted, token, "{name}");
+                    assert_eq!(
+                        local.text,
+                        format!("LINEAR_APP_TOKEN='{token}'\n").into_bytes(),
+                        "{name}"
+                    );
+                }
+                (Err(expected), Err(hosted), Err(local)) => {
+                    assert_eq!(refusal(&hosted), expected, "{name}: hosted");
+                    assert_eq!(refusal(&local), expected, "{name}: local");
+                }
+                (_, hosted, local) => panic!(
+                    "{name}: hosted {:?}, local {:?}",
+                    hosted.map_err(|e| e.to_string()),
+                    local.map(|_| ()).map_err(|e| e.to_string())
+                ),
+            }
+        }
+    }
+
     /// Each launch uses the common file's sanitized bytes at every checked
     /// destination. A Linear launch names a covered file in its checkout and
     /// reads the workers' token there. Check refusals by cause when a file
@@ -2758,7 +2975,7 @@ mod tests {
                 "unread reference",
                 "KEN-1",
                 Some(b"LINEAR_WORKER_APP_TOKEN=op://vault/gone\n"),
-                Outcome::Refused(unreadable, Some("secret")),
+                Outcome::Refused(unreadable, Some("reader-exit")),
             ),
             Row {
                 reader: false,
@@ -2766,7 +2983,7 @@ mod tests {
                     "no reader",
                     "KEN-1",
                     Some(b"LINEAR_WORKER_APP_TOKEN=op://vault/worker\n"),
-                    Outcome::Refused(unreadable, Some("secret")),
+                    Outcome::Refused(unreadable, Some("reader-absent")),
                 )
             },
             row(
@@ -2921,11 +3138,11 @@ mod tests {
         let runtime_dir = root.join("runtime");
         std::fs::create_dir(&runtime_dir).unwrap();
         // 1Password's CLI as `op read` answers: the secret a reference
-        // names, or a failure.
+        // names, or a failure with its own status.
         let reader = root.join("op");
         std::fs::write(
             &reader,
-            "#!/bin/sh\ncase \"$2\" in\n  op://vault/worker) printf 'read-token\\n' ;;\n  op://vault/nested) printf 'op://vault/other\\n' ;;\n  *) exit 1 ;;\nesac\n",
+            "#!/bin/sh\ncase \"$2\" in\n  op://vault/worker) printf 'read-token\\n' ;;\n  op://vault/nested) printf 'op://vault/other\\n' ;;\n  *) exit 3 ;;\nesac\n",
         )
         .unwrap();
         std::fs::set_permissions(&reader, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3031,6 +3248,19 @@ mod tests {
                 (Outcome::NoMount, Ok((mounts, None))) => assert!(mounts.is_empty(), "{name}"),
                 (Outcome::Refused(key, cause), Err(error)) => {
                     assert_eq!(refusal(&error), (key, cause), "{name}");
+                    if cause == Some("reader-exit") {
+                        let crate::error::Error::Runtime(agent_runtime::Error::Refused {
+                            fields,
+                            ..
+                        }) = &error
+                        else {
+                            panic!("{name}: expected a refusal");
+                        };
+                        assert!(
+                            fields.contains(&("status".to_owned(), "3".to_owned())),
+                            "{name}: {fields:?}"
+                        );
+                    }
                     if cause == Some("no-common-file") {
                         let entry = if row.selected_copy {
                             lane.join(row.lane_name.unwrap())
