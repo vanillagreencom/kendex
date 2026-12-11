@@ -3231,19 +3231,11 @@ fn a_terminal_close_over_an_unrecorded_landing_is_held_until_its_cycle_records()
     assert_eq!(lane["cycle"]["pr"], json!(7), "{lane}");
 }
 
-/// The watch's terminal close of an item the integration completed with
-/// its branch boxes ticked but no Evidence line under them (an open box
-/// keeps the item open to the watch) records the evidence its merged pull
-/// request's `## Done-when evidence` section gives, before the close:
-/// through the real tracker duty, a hosted parked lane whose pull request 7
-/// merged, the close completes the item through `issues complete` with
-/// both boxes met and closes the lane.
-#[test]
-fn a_terminal_close_records_the_proved_boxes_a_completed_item_left_unevidenced() {
-    if !isolated_row("a_terminal_close_records_the_proved_boxes_a_completed_item_left_unevidenced")
-    {
-        return;
-    }
+const TERMINAL_BOX_PULL: &str = "repos/owner/repo/pulls/7";
+
+/// A Done item with two branch boxes ticked without evidence. The tracker
+/// sees both ticks, and the landing still owes proof for both boxes.
+fn terminal_box_world() -> World {
     let mut world = World::new();
     let lane = cycle_lane(&world, true);
     world.write_fleet(
@@ -3271,22 +3263,99 @@ fn a_terminal_close_records_the_proved_boxes_a_completed_item_left_unevidenced()
         &closed_page("owner/repo", 1),
         json!({"body": [merged_pull(7, "ken-1")]}),
     );
-    let mut proved = merged_pull(7, "ken-1");
-    proved["body"] =
-        json!("## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n");
-    world.gh("repos/owner/repo/pulls/7", json!({ "body": proved }));
     world.gh("graphql number=7 cursor=", timeline_seven());
     installed_cycle_recorder(&world);
+    world
+}
+
+#[test]
+fn terminal_close_refuses_partial_box_evidence_once() {
+    if !isolated_row("terminal_close_refuses_partial_box_evidence_once") {
+        return;
+    }
+    let mut world = terminal_box_world();
+    let mut pull = merged_pull(7, "ken-1");
+    pull["body"] = json!("## Done-when evidence\n1: tests/a.rs first_row\n");
+    world.gh(TERMINAL_BOX_PULL, json!({"body": pull}));
     let clock = FakeClock::new();
     let mut body = tracker::body(world.context(world.settings(&[]), None));
     let mut baseline = Baseline::default();
-    let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap());
+
+    let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    assert_eq!(rendered(&first), ["EVENT lane-close-refused KEN-1"]);
+    let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+    assert!(
+        row.starts_with("completed|2026-09-20T08:50:00Z|refused boxes-unsettled:")
+            && row.contains(r#"("cause", "evidence-partial")"#),
+        "{row}"
+    );
+    let reads = world.gh_calls();
+    assert!(reads.iter().any(|call| call.contains(TERMINAL_BOX_PULL)));
+    let provider_log = world.dir.path().join("provider.log");
+    let provider_calls = lines(&provider_log);
+    assert!(
+        !provider_calls
+            .iter()
+            .any(|call| call.starts_with("stop ") || call.starts_with("close ")),
+        "{provider_calls:?}"
+    );
+
+    let next = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+    assert!(rendered(&next).is_empty(), "{:?}", rendered(&next));
+    assert_eq!(world.gh_calls(), reads, "the close asked GitHub again");
+    assert_eq!(lines(&provider_log), provider_calls);
+    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+}
+
+#[test]
+fn terminal_close_retries_a_failed_box_evidence_pull_read() {
+    if !isolated_row("terminal_close_retries_a_failed_box_evidence_pull_read") {
+        return;
+    }
+    let mut world = terminal_box_world();
+    world.gh(
+        TERMINAL_BOX_PULL,
+        json!({"exit": 1, "stderr": "gh: HTTP 502"}),
+    );
+    let clock = FakeClock::new();
+    let mut body = tracker::body(world.context(world.settings(&[]), None));
+    let mut baseline = Baseline::default();
+
+    let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
+    let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+    assert!(
+        row.starts_with("held|refused boxes-unsettled:")
+            && row.contains(r#"("cause", "pr-unread")"#),
+        "{row}"
+    );
+    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+    let provider_calls = lines(&world.dir.path().join("provider.log"));
+    assert!(
+        !provider_calls
+            .iter()
+            .any(|call| call.starts_with("stop ") || call.starts_with("close ")),
+        "{provider_calls:?}"
+    );
+    assert!(
+        !world
+            .linear_calls()
+            .iter()
+            .any(|call| call.starts_with("issues complete KEN-1 "))
+    );
+
+    let mut proved = merged_pull(7, "ken-1");
+    proved["body"] =
+        json!("## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n");
+    world.gh(TERMINAL_BOX_PULL, json!({"body": proved}));
+    let said = rendered(&pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap());
     assert_eq!(
         said.last().map(String::as_str),
         Some("EVENT lane-closed KEN-1"),
         "{said:?}"
     );
     assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+    assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
     let calls = world.linear_calls();
     let complete = calls
         .iter()

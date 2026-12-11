@@ -2110,23 +2110,7 @@ fn close_terminal_lanes(
         let cycle = match discovery {
             Ok(cycle) => cycle,
             Err(cause) => {
-                if tick
-                    .baseline
-                    .get(TERMINAL_CLOSE_ROW, &lane.item)
-                    .and_then(held_close)
-                    != Some(cause.as_str())
-                {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "lane-close-failed item={} step=cycle cause={cause}",
-                        lane.item
-                    );
-                    produced.changes.push(Change::Set {
-                        kind: TERMINAL_CLOSE_ROW.to_owned(),
-                        identity: lane.item.clone(),
-                        value: format!("{HELD_CLOSE_PREFIX}{cause}"),
-                    });
-                }
+                hold_close(&mut produced, &lane.item, previous, "cycle", &cause);
                 continue;
             }
         };
@@ -2192,6 +2176,9 @@ fn close_terminal_lanes(
                     lane.item
                 );
             }
+            Err(cause) if held.is_none() && landing_read_failed(&cause) => {
+                hold_close(&mut produced, &lane.item, previous, "landing", cause);
+            }
             Err(cause) => {
                 // The cause is said once, here, for the launcher's record
                 // of this run's stderr, and kept in the row for the report;
@@ -2228,6 +2215,56 @@ fn close_terminal_lanes(
         }
     }
     Ok(produced)
+}
+
+fn hold_close(
+    produced: &mut Produced,
+    item: &str,
+    previous: Option<&str>,
+    step: &str,
+    cause: impl std::fmt::Display,
+) {
+    let value = format!("{HELD_CLOSE_PREFIX}{cause}");
+    if previous != Some(value.as_str()) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "lane-close-failed item={item} step={step} cause={cause}"
+        );
+        produced.changes.push(Change::Set {
+            kind: TERMINAL_CLOSE_ROW.to_owned(),
+            identity: item.to_owned(),
+            value,
+        });
+    }
+}
+
+fn landing_read_failed(error: &Error) -> bool {
+    let Error::Runtime(agent_runtime::Error::Refused { key, fields }) = error else {
+        return false;
+    };
+    let field = |name| {
+        fields
+            .iter()
+            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+    };
+    match *key {
+        "boxes-unsettled" => matches!(
+            field("cause"),
+            Some("item-unread" | "roles-unread" | "pr-unread")
+        ),
+        "tracker-item-unread" | "github-auth-failed" => true,
+        "tracker-list-failed" | "tracker-list-invalid" => {
+            field("read") == Some("terminal-supersessions")
+        }
+        "supersession-unsettled" => field("cause") == Some("quota"),
+        "github-read-failed"
+        | "github-response-invalid"
+        | "github-capped"
+        | "github-total-mismatch" => {
+            matches!(field("read"), Some("merged" | "merged-search"))
+        }
+        _ => false,
+    }
 }
 
 struct TerminalCycle {
@@ -2391,7 +2428,7 @@ fn close_one(
     };
     // The close's landing, as the `op` command takes it: the boxes the
     // carried merge proves, completed before the transition.
-    let landing = crate::effects::owned_landing(
+    crate::effects::owned_landing(
         &ctx.fleet,
         owned,
         &ctx.settings,
@@ -2423,7 +2460,7 @@ fn close_one(
         return Ok((Closed::Open, observation, Vec::new()));
     }
     if intent.outcome == agent_runtime::protocol::Outcome::Confirmed {
-        return Ok((Closed::Confirmed, observation, box_notes(landing)));
+        return Ok((Closed::Confirmed, observation, Vec::new()));
     }
     let note = intent
         .observation
