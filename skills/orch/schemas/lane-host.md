@@ -405,6 +405,8 @@ Claude sign-in staging refuses with `worker-seat-unconfirmed cause=runtime-usage
 
 The in-view gate checks the exact mounts and variables the grant lists, including each mount's access mode and pinned identity. A replaced directory or any other mount or variable refuses release with `worker-network-unavailable` before the workload starts.
 
+A gate that cannot read the contract the host's agent-runtime gives it writes `worker-network-unavailable cause=gate-contract` to its proof pipe. The provider reads the same cause from a usage exit with no frame. That exit comes from an agent-runtime older than the contract the provider sends: the host's enrolled agent-runtime, which the start runs as `process lead`, or an image gate whose argument parser reads the contract. A retry cannot succeed. Update the host's enrolled agent-runtime, then re-enroll the worker image with an agent-runtime as current as the host's. Any other start that ends without a proof frame, or with a malformed or oversized one, refuses with `cause=view-unconfirmed`.
+
 #### Worker tasks
 
 Jarvis uses `lane-host-ssh task launch|status|result|close --item ROW --task-id ID --assignment GENERATION [--provider IDENTITY]`. This command refuses on static rows. It refuses worker rows before SSH while activation is disabled.

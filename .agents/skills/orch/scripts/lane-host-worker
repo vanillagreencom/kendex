@@ -24,6 +24,8 @@ import time
 TASK_LIMIT = 1024 * 1024
 TASK_START_WAIT = 10
 STARTUP_REPLY_LIMIT = 8192
+# agent-runtime's usage error, which prints no protocol reply.
+RUNTIME_USAGE_EXIT = 2
 TASK_STARTING = {"task-launching", "task"}
 TASK_PHASES = TASK_STARTING | {"task-start-refused", "task-succeeded", "task-failed"}
 TASK_HARNESSES = {"claude", "codex", "copilot", "pi"}
@@ -633,7 +635,9 @@ class WorkerNetwork:
         readable = process_poll(read_fd, timeout=network_remaining(deadline_ns))
         if not readable:
             raise network_refusal("release-timeout")
-        proof = worker_view_frame(read_fd)
+        proof = worker_view_frame(read_fd, allow_eof=True)
+        if proof is None:
+            raise silent_gate_refusal(child_fd, deadline_ns)
         expected = self.expected_proof(identities)
         if (proof != expected or any(proof[field] is not True for field in VIEW_VERDICTS)
                 or process_poll(child_fd, timeout=0)):
@@ -870,6 +874,24 @@ class WorkerNetwork:
             if isinstance(startup, OSError):
                 raise Refusal("operation-failed", type(startup).__name__, cleanup=cause) from None
             raise network_refusal(cause)
+
+
+def silent_gate_refusal(child_fd, deadline_ns):
+    """The refusal for a gate whose proof pipe ended with no frame.
+
+    An agent-runtime older than the contract this provider sends fails in
+    its argument parser: a usage exit before any frame. That runtime is
+    either the host's, which the worker child execs as `process lead`, or an
+    image gate whose argument parser reads the contract. Bubblewrap exits with its program's status (v0.9.0 bubblewrap.c
+    monitor_child), so the worker child carries the gate's.
+    """
+    remaining = max(0, deadline_ns - time.monotonic_ns()) / 1_000_000_000
+    if process_poll(child_fd, timeout=remaining):
+        # WNOWAIT keeps the child identity reserved for finish_worker.
+        result = os.waitid(os.P_PIDFD, child_fd, os.WEXITED | os.WNOWAIT)
+        if result.si_code == os.CLD_EXITED and result.si_status == RUNTIME_USAGE_EXIT:
+            return network_refusal("gate-contract")
+    return network_refusal("view-unconfirmed")
 
 
 def worker_view_frame(read_fd, *, allow_eof=False):
@@ -1361,7 +1383,7 @@ class Assignment:
             argv.append("--access-only")
         answer = run(self.runtime, argv, self.root, self.root_fd, failure)
         reply = runtime_reply(answer.stdout)
-        if self.seat.access_only and answer.returncode == 2 and not reply:
+        if self.seat.access_only and answer.returncode == RUNTIME_USAGE_EXIT and not reply:
             raise Refusal(failure, "runtime-usage")
         if answer.returncode or reply.get("ok") is not True:
             raise runtime_refusal(reply, failure)

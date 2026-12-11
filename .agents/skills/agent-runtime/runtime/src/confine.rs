@@ -375,14 +375,6 @@ impl std::str::FromStr for WorkerNetwork {
     }
 }
 
-impl std::str::FromStr for WorkerGate {
-    type Err = Error;
-
-    fn from_str(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|_| worker_network_refusal("gate-contract"))
-    }
-}
-
 fn worker_network_refusal(cause: &'static str) -> Error {
     Error::refused("worker-network-unavailable", &[("cause", cause)])
 }
@@ -407,7 +399,7 @@ impl WorkerNetwork {
 
 #[cfg(not(target_os = "linux"))]
 impl WorkerGate {
-    pub fn exec(self, _argv: &[OsString]) -> Error {
+    pub fn enter(_contract: &str, _argv: &[OsString]) -> Error {
         unavailable("worker-linux-required", None)
     }
 }
@@ -1077,10 +1069,32 @@ mod worker_network {
         }
 
         /// Enter the workload only on the launcher's explicit release.
-        pub fn exec(self, argv: &[OsString]) -> Error {
+        fn exec(self, argv: &[OsString]) -> Error {
             let error = self.exec_workload(argv);
             report_refusal(self.proof.fd, self.proof.object, &error);
             error
+        }
+
+        /// A contract this gate cannot read comes from a host runtime newer
+        /// than the image. Its refusal still reaches the proof pipe, so the
+        /// host names the mismatch rather than an unconfirmed view.
+        pub fn enter(contract: &str, argv: &[OsString]) -> Error {
+            /// Every contract version has carried `proof` in this shape.
+            #[derive(serde::Deserialize)]
+            struct Proof {
+                proof: WorkerPipe,
+            }
+
+            match serde_json::from_str::<Self>(contract) {
+                Ok(gate) => gate.exec(argv),
+                Err(_) => {
+                    let error = refuse("gate-contract");
+                    if let Ok(Proof { proof }) = serde_json::from_str(contract) {
+                        report_refusal(proof.fd, proof.object, &error);
+                    }
+                    error
+                }
+            }
         }
     }
 

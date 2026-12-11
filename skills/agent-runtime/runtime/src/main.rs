@@ -1383,6 +1383,10 @@ fn rows_verdict(kind: &str, file: &Path) -> Result<serde_json::Value> {
 }
 
 #[derive(Subcommand)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the parsed command line, built once; `lead` carries the worker network contract in place"
+)]
 enum ProcessOp {
     /// The identity of a live pid.
     Identity { pid: u32 },
@@ -1431,7 +1435,9 @@ enum ProcessOp {
     /// Enter an enrolled workload after its in-image proof and release.
     #[command(hide = true)]
     WorkerGate {
-        gate: agent_runtime::confine::WorkerGate,
+        // Read by the gate itself, so a contract it cannot read is
+        // refused on the proof pipe, not as a usage error.
+        contract: String,
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
@@ -3782,7 +3788,9 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
                     args,
                 ))
             }
-            ProcessOp::WorkerGate { gate, command } => Err(gate.exec(&command)),
+            ProcessOp::WorkerGate { contract, command } => Err(
+                agent_runtime::confine::WorkerGate::enter(&contract, &command),
+            ),
             ProcessOp::WorkerSeat {
                 harness,
                 from,
