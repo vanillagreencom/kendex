@@ -315,6 +315,8 @@ class Forge(http.server.BaseHTTPRequestHandler):
             return self.wfile.write(body)
         if host != "api.github.com" or authorization != f"token {expected_token}":
             return self.answer(401, {"message": "fixture credential refused"})
+        if path == "/user":
+            return self.answer(403, {"message": "Resource not accessible by integration"})
         if path == "/installation/repositories":
             if callback and fleet_case.exists() and fleet_case.read_text() == "extra-repository":
                 return self.answer(200, {"total_count": 2, "repositories": [

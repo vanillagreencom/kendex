@@ -25,6 +25,7 @@ kendex_github_is_resolved_token() {
 unset _KENDEX_GITHUB_REFUSED_TOKEN KENDEX_GITHUB_TOKEN_AUTH_FAILURE KENDEX_GITHUB_KEYRING_STATE
 
 _GH_AUTH_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_KENDEX_GITHUB_AUTH_LIB="$_GH_AUTH_LIB_DIR/gh-auth.sh"
 # shellcheck source=bounded.sh
 source "$_GH_AUTH_LIB_DIR/bounded.sh"
 unset _GH_AUTH_LIB_DIR
@@ -53,6 +54,28 @@ kendex_github_lane_token() (
   fi
   printf '%s\n' "${token%$'\n'}"
 )
+
+_kendex_github_local_lane_auth() {
+  [[ -n "${ORCH_LANE_GH_TOKEN_FILE:-}" ]] && ! kendex_github_lane_auth
+}
+
+_kendex_github_local_lane_token() {
+  _kendex_github_local_lane_auth || return 1
+  # The launch token remains the fallback, including its existing auth
+  # diagnostics. Hosted dispatch still reports unreadable files itself.
+  kendex_github_lane_token 2>/dev/null
+}
+
+if _kendex_github_local_lane_auth && type -P gh >/dev/null; then
+  gh() (
+    set +x
+    local token
+    if token="$(_kendex_github_local_lane_token)"; then
+      export GH_TOKEN="$token"
+    fi
+    command gh "$@"
+  )
+fi
 
 kendex_github_lane_git_program() {
   local program="${ORCH_LANE_GIT_DISPATCHER:-}"
@@ -109,6 +132,13 @@ kendex_github_has_env_token() {
 # prefers, else GITHUB_TOKEN.
 _kendex_github_validate_token() { # SECONDS STDOUT_FILE STDERR_FILE
   local auth_timeout="$1" stdout_file="$2" stderr_file="$3" status=0 detail=""
+  local current
+  if _kendex_github_local_lane_auth && current="$(_kendex_github_local_lane_token)"; then
+    # The bounded runner starts a separate executable and cannot use the
+    # shell wrapper. Validate and cache the value it actually receives.
+    local -x GH_TOKEN="$current"
+    local KENDEX_GITHUB_SELECTED_TOKEN_SOURCE=ORCH_LANE_GH_TOKEN_FILE
+  fi
   local token="${GH_TOKEN:-${GITHUB_TOKEN:-}}" source=GITHUB_TOKEN
   [[ -z "${GH_TOKEN:-}" ]] || source=GH_TOKEN
   if [[ -n "$token" && "$token" == "${KENDEX_GITHUB_VALIDATED_TOKEN:-}" ]]; then
@@ -456,6 +486,12 @@ kendex_github_select_auth_token_source() { # MODE OUT_VAR
   if kendex_github_lane_auth; then
     return 1
   fi
+  if _kendex_github_local_lane_auth && _select_token="$(_kendex_github_local_lane_token)"; then
+    export GH_TOKEN="$_select_token"
+    export KENDEX_GITHUB_SELECTED_TOKEN_SOURCE=ORCH_LANE_GH_TOKEN_FILE
+    printf -v "$_select_out" '%s' GH_TOKEN
+    return 0
+  fi
 
   case "$_select_mode" in
     bot) _select_order=(GH_BOT_TOKEN GH_TOKEN GITHUB_TOKEN) ;;
@@ -508,7 +544,7 @@ kendex_github_apply_selected_auth_token() {
   if kendex_github_is_resolved_token "$token"; then
     export GH_TOKEN="$token"
     unset GITHUB_TOKEN
-    export KENDEX_GITHUB_SELECTED_TOKEN_SOURCE="$selected_var"
+    export KENDEX_GITHUB_SELECTED_TOKEN_SOURCE="${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-$selected_var}"
     return 0
   fi
 
@@ -840,7 +876,7 @@ kendex_github_git() {
     fi
     return
   fi
-  local work_dir rewrite arg git_command="" skip_value=0 read_https=0 rewrite_ssh=0
+  local work_dir rewrite arg credential_helper local_token git_command="" skip_value=0 read_https=0 rewrite_ssh=0
   local -a git_args=()
   if kendex_github_git_should_use_read_token "$@"; then
     read_https=1
@@ -855,7 +891,7 @@ kendex_github_git() {
     fi
   fi
   if [[ "$rewrite_ssh" -eq 1 || "$read_https" -eq 1 ]]; then
-    git_args=(-c credential.helper= -c credential.helper='!gh auth git-credential')
+    credential_helper='!gh auth git-credential'
     for arg in "$@"; do
       if [[ "$skip_value" -eq 1 ]]; then
         skip_value=0
@@ -870,8 +906,16 @@ kendex_github_git() {
     if [[ "$git_command" == push ]]; then
       # Fleet owns file validation; an empty push selector must refuse there.
       # Bind only the helper child so hooks and later reads keep read access.
-      git_args=(-c credential.helper= -c credential.helper='!ORCH_GH_READ_TOKEN_FILE="$ORCH_GH_PUSH_TOKEN_FILE" gh auth git-credential')
+      credential_helper='!ORCH_GH_READ_TOKEN_FILE="$ORCH_GH_PUSH_TOKEN_FILE" gh auth git-credential'
     fi
+    if _kendex_github_local_lane_auth; then
+      # Git's helper runs in its own shell. Give it the same reader, so a
+      # replacement after Git started still reaches the credential call.
+      local -x KENDEX_GITHUB_GIT_AUTH_LIB="$_KENDEX_GITHUB_AUTH_LIB"
+      # shellcheck disable=SC2016
+      credential_helper="${credential_helper%gh auth git-credential}"'bash -c '\''source "$KENDEX_GITHUB_GIT_AUTH_LIB" && gh auth git-credential "$@"'\'' kendex-github'
+    fi
+    git_args=(-c credential.helper= -c "credential.helper=$credential_helper")
   fi
   if [[ "$rewrite_ssh" -eq 1 ]]; then
     work_dir="$(kendex_github_git_work_dir_from_args "$@")"
@@ -892,6 +936,9 @@ kendex_github_git() {
     fi
     # Git tries askpass before the terminal when the helper refuses.
     GIT_ASKPASS=false GIT_TERMINAL_PROMPT=0 git "${git_args[@]}" "$@"
+  elif _kendex_github_local_lane_auth && local_token="$(_kendex_github_local_lane_token)"; then
+    # The native branch keeps the caller's Git helper configuration.
+    GH_TOKEN="$local_token" git "$@"
   else
     git "$@"
   fi

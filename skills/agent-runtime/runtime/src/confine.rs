@@ -1968,6 +1968,10 @@ pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     env.extend(TEMP_VARS.map(|name| (name.to_owned(), plain("/tmp"))));
     if let Some(file) = &grants.gh_token {
         env.push((GH_TOKEN_VAR.to_owned(), Word::Text(file.clone())));
+        env.push((
+            "ORCH_LANE_GH_TOKEN_FILE".to_owned(),
+            plain(&file.display().to_string()),
+        ));
     }
     env
 }
@@ -2061,6 +2065,163 @@ mod tests {
             gh_token: None,
             unconfined: None,
             file: PathBuf::from("/x/grants.json"),
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires Bubblewrap and the GitHub TLS fixture's user, mount and network namespaces"]
+    fn a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        const CASE: &str =
+            "confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token";
+        let github = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../github")
+            .canonicalize()
+            .unwrap();
+        let Some(token) = std::env::var_os("FIXTURE_TOKEN_FILE").map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let fixture = github.join("tests/git-https-auth.test.sh");
+            let outcome = Command::new("timeout")
+                .args(["--kill-after=1s", "120s", "/bin/bash"])
+                .arg(fixture)
+                .arg("--wire-callback")
+                .arg(dir.path().canonicalize().unwrap())
+                .arg(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", CASE, "--nocapture"])
+                .output()
+                .unwrap();
+            assert!(
+                outcome.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&outcome.stdout),
+                String::from_utf8_lossy(&outcome.stderr)
+            );
+            return;
+        };
+
+        let fixture = |name| PathBuf::from(std::env::var_os(name).unwrap());
+        let cwd = fixture("FIXTURE_CHECKOUT");
+        let runtime = fixture("FIXTURE_RUNTIME_DIR");
+        let folder = token.parent().unwrap();
+        let sibling = folder.with_file_name("other-repo");
+        std::fs::create_dir(&sibling).unwrap();
+        std::fs::write(sibling.join("token"), "synthetic sibling").unwrap();
+        for setting in [
+            "http.https://github.com/owner/service.git/.extraheader",
+            "http.https://github.com/owner/service.git/.sslverify",
+            "credential.https://github.com.helper",
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(&cwd)
+                    .args(["config", "--unset", setting])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        // The hosted fixture plants ambient credentials to test its own
+        // boundary. A local lane uses its ordinary native Git settings.
+        std::fs::remove_file(fixture("FIXTURE_ROOT").join("home/.netrc")).unwrap();
+        let probe = cwd.join("probe");
+        crate::host::write_executable(
+            &probe,
+            r#"#!/bin/bash
+set -eu
+[[ "$GH_TOKEN" == ghs_fixture_first ]]
+printf 'started\n'
+read -r acknowledgment
+push_status=0
+ORCH_GH_READ_TOKEN_FILE=/fixture-read-selector ORCH_GH_PUSH_TOKEN_FILE=/fixture-push-selector \
+    "$PROBE_SCRIPTS/git-https-auth" push origin feature || push_status=$?
+create_pr() {
+    "$PROBE_SCRIPTS/github.sh" pr-create --force --title Fixture --base main --head feature --body "$FIXTURE_PR_BODY"
+}
+pr_status=0
+pr=$(create_pr) || pr_status=$?
+[[ "$push_status:$pr_status:$pr" == "0:0:$FIXTURE_PR_URL" ]]
+KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never "$PROBE_SCRIPTS/git-https-auth" \
+    -c 'credential.helper=!gh auth git-credential' fetch https://github.com/owner/service.git main
+[[ "$GH_TOKEN" == ghs_fixture_first ]]
+[[ "$ORCH_LANE_GH_TOKEN_FILE" == "$PROBE_TOKEN" && ! -e "$PROBE_SIBLING" ]]
+if touch "${ORCH_LANE_GH_TOKEN_FILE%/*}/write-test" 2>/dev/null; then exit 1; fi
+for path in unset missing; do
+    (
+        export GH_TOKEN=ghs_fixture_second
+        if [[ "$path" == unset ]]; then
+            unset ORCH_LANE_GH_TOKEN_FILE
+        else
+            export ORCH_LANE_GH_TOKEN_FILE="/missing-Fleet-fixture"
+        fi
+        [[ "$(create_pr)" == "$FIXTURE_PR_URL" ]]
+        export GH_TOKEN=ghs_fixture_first
+        status=0
+        error=$("$PROBE_SCRIPTS/github.sh" pr-view 17 --json number 2>/dev/null) || status=$?
+        [[ "$status" != 0 ]]
+        jq -e '.status == "auth_error" and .auth_source == "GH_TOKEN" and .auth_failure == "rejected_credential"' <<<"$error" >/dev/null
+    )
+done
+printf 'pushed and opened\n'
+"#,
+        );
+        let mut grant = grants(cwd.to_str().unwrap());
+        grant.writable.push(fixture("FIXTURE_ROOT").join("home"));
+        grant.file = cwd.join("grants.json");
+        grant.runtime_dir = Some(runtime);
+        grant.gh_token = Some(token.clone());
+        grant.read_only = vec![folder.to_path_buf()];
+        let intent = serde_json::from_value(serde_json::json!({
+            "harness": "pi",
+            "cwd": cwd,
+            "program": probe,
+            "env": {
+                "PROBE_SCRIPTS": github.join("scripts"),
+                "PROBE_TOKEN": token,
+                "PROBE_SIBLING": sibling,
+            },
+            "grants": grant,
+        }))
+        .unwrap();
+        let line = crate::launch::build(&intent).unwrap().shell_line();
+        let mut child = Command::new("timeout")
+            .args(["--kill-after=1s", "30s", "/bin/sh", "-c", &line])
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut started = String::new();
+        output.read_line(&mut started).unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if started == "started\n" {
+            let replacement = token.with_file_name("replacement");
+            std::fs::write(&replacement, "ghs_fixture_second").unwrap();
+            std::fs::rename(replacement, token).unwrap();
+            writeln!(input, "replaced").unwrap();
+        }
+        drop(input);
+        let mut completed = String::new();
+        output.read_line(&mut completed).unwrap();
+        let status = child.wait().unwrap();
+        let wire = std::fs::read_to_string(fixture("FIXTURE_WIRE_LOG")).unwrap_or_default();
+        assert_eq!(started, "started\n", "Bubblewrap must launch the workload");
+        assert!(status.success(), "HTTPS observations: {wire}");
+        assert_eq!(completed, "pushed and opened\n");
+        for path in ["/owner/service.git/git-receive-pack", "/graphql"] {
+            assert!(
+                wire.lines().any(|line| {
+                    let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                    row["method"] == "POST" && row["path"] == path && row["generation"] == "second"
+                }),
+                "missing second-generation {path}: {wire}"
+            );
         }
     }
 
