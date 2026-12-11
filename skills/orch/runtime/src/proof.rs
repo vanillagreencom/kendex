@@ -1,6 +1,6 @@
 //! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
-//! under the project's declaration from the settings. The read records
+//! under the declaration the item's worktree holds. The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
 //! with `git rev-parse`, and judges a docs pass under a read with a base by
 //! the validation start's docs reader. An unreadable tree or docs verdict
@@ -38,10 +38,12 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         .iter()
         .rev()
         .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
+    // The candidate's own declaration, the one its worker's runs read: a
+    // candidate that changes its selector or commands is judged by what
+    // its rows ran, not by the publisher's checkout. The rows and the
+    // state directory stay the publisher's.
     let lane_settings = worktree
-        .filter(|worktree| {
-            *worktree != settings.roots.project && skip.is_some_and(|skip| skip.conflict.is_some())
-        })
+        .filter(|worktree| *worktree != settings.roots.project)
         .map(|worktree| {
             validate::entry::resolve_at(
                 worktree,

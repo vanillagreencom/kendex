@@ -72,7 +72,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - A nonzero exit or a reply with `result.validation.status=unproved` hands back with that reply.
    - With `status=reused`, keep the validation's `run_dir` as `[RUN_DIR]` and go to step 3. Reuse proves a clean merge of the validated tree onto the newer base matched the candidate tree.
    - With `status=exact`, keep the validation's `run_dir` as `[RUN_DIR]` and record the validated head below.
-   - With `status=owed`, or after continuing a conflict, run validation:
+   - With `status=owed`, or after continuing a conflict, run validation. Under a declared `DEV_VALIDATE_SELECTION_CMD`, read as [submit-pr.md § 1.1](submit-pr.md#11-preflight) reads it, the restack worker runs it in a [Validation-only publication round](submit-pr.md#validation-only-publication-round) with the admission's `--run-id` appended; the landing stands through that round:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack --restack-conflict
@@ -110,11 +110,22 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - A non-zero exit from `resolve-base-branch`, `--resolve-mode` or the `--record` read below hands back with that command's stderr and pushes nothing.
 
-   **`validate-mode=ci`.** A covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
+   **`validate-mode=ci`.** Read `DEV_VALIDATE_SELECTION_CMD` as [submit-pr.md § 1.1](submit-pr.md#11-preflight) reads it. Without a declared selector, a covered clean restack records required CI as pending and starts no local command. Step 4's exact-head CI wait proves the published head. Record the pending run through the validation entry:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base origin/[BASE_BRANCH] --restack
    ```
+
+   With a declared selector, the restacked tree publishes on its worker's result. Bind `[RESTACK_HEAD]` and `[RESTACK_TREE]` as for a conflict restack, and `[RESTACK_BASE]` to the commit `origin/[BASE_BRANCH]` names. Take [Validation-only publication round](submit-pr.md#validation-only-publication-round) for them, then read the proof with the publisher's installed reader. The block prints the reply and exits 0 only where the reply authorizes publication:
+
+   ```bash
+   RESTACK_WORKER_PROOF="$(cd "[MAIN_REPO_ROOT]" &&
+     .agents/skills/orch/scripts/orch-runtime read-proof --item [ISSUE] --need restack --tree [RESTACK_TREE] --head [RESTACK_HEAD] --base [RESTACK_BASE])" || exit 1
+   printf '%s\n' "$RESTACK_WORKER_PROOF"
+   jq -e '.result.proof == "complete" or (.result.proof == "pending" and .result.rows[0].worker_pass == true)' <<<"$RESTACK_WORKER_PROOF" >/dev/null
+   ```
+
+   A nonzero exit pushes nothing and hands back with the reply, the PR unarmed. Step 3 sends the candidate request.
 
    **`validate-mode=full`, `range` or `docs`.** `full` means the project declares no `DEV_VALIDATE_RANGE_CMD`. All three first ask whether the restacked head can skip its range re-test:
 
@@ -139,7 +150,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime validate entry --worktree [WT_PATH] --validate-mode range --base origin/[BASE_BRANCH]
    ```
 
-   **Wait and record.** The restack starts carry no `--run-id`. The entry records the run as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for work with no admission.
+   **Wait and record.** A restack start outside a validation round carries no `--run-id`. The entry records the run as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for work with no admission, or with the round's admission.
 
    - Bind `[RUN_DIR]` to the run's `run-dir=` line.
    - A start that exits 3 printed `state=running`: its wait budget passed while the run continues. Follow it with `orch-runtime validate entry --wait --run-dir [RUN_DIR]` until it prints `state=done`. Poll as [dev SKILL.md § Long-Running Validation](../../dev/SKILL.md#long-running-validation) sets out for the harness.
@@ -156,7 +167,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
    - For a local run, require a successful start or wait and a record with `verdict=pass`.
    - Every other result pushes nothing and hands back with the verdict and the run's log path: `FAILING` (a stall among them), `no-verdict`, or a record at `state=lost`. Like a fix round's red verdict, it ends the workflow with no second run. The PR stays unarmed from step 1, and the cycle never reaches step 4.
 
-3. **Push through the guarded owner.** For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`, then send:
+3. **Push through the guarded owner.** For a clean restack write `[WT_PATH]/tmp/restack-push-[ISSUE].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]"}`. After a clean restack's worker gate, write `{"op": "record-push", "mode": "branch", "worktree": "[WT_PATH]", "args": ["--publish-candidate", "[RESTACK_HEAD]", "[RESTACK_BASE]"]}` to that file instead. Then send:
 
    ```bash
    [MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/restack-push-[ISSUE].json
@@ -170,7 +181,7 @@ With `ORCH_DELIVERY=push-base`, no pull request exists:
 
    - Never skip this step, and never replace it with another push: this request alone reconciles the SHAs the item recorded before the restack, and records the run as the item's restack `validate` stage.
    - While the conflict file stands, an ordinary branch push or an unproved candidate returns `restack-conflict-validation` before transport. Resume at step 2 with the PR unarmed. The candidate needs a passing worker run on its pinned base or equivalent proof from the saved validated head. The publication request checks the proof again before contacting the remote.
-   - A `worktree-push-candidate-base-conflict` refusal sends nothing. Keep the conflict file, leave the PR unarmed and return to step 2 to restack against the new base. A `worktree-push-candidate-conflict` refusal hands back with the changed checkout and keeps the conflict file.
+   - A `worktree-push-candidate-base-conflict` refusal sends nothing. Keep any conflict file, leave the PR unarmed and return to step 2 to restack against the new base. A `worktree-push-candidate-conflict` refusal hands back with the changed checkout and keeps any conflict file.
    - A fresh branch or checkpoint push is a request to publish the current checkout. Bind the intended branch ref and the selected remote's effective push URLs for this workflow. On exit 0, read `result.attempt`. Require `outcome: confirmed` and require its `commit`, `ref` and `repositories` to match the head, branch ref and destination this step needs. After a push-time rebase use the reconciled checkout head for the match.
    - On exit 75, save `result.attempt.id` and hand back the result with its cause and `overseer` route. An explicit retry uses the request below. It reads the recorded destination again even after a prior confirmation. It returns the original attempt ID, its live outcome and the saved commit. It sends nothing.
    - Advance on a confirmed result that matches this workflow's publication. A confirmed older publication or exit 1 with `not-landed` settles the named attempt. A fresh request through the usual gates publishes the current checkout. On an unresolved result give the attempt ID to the owning repository's overseer through the item's [lane route](../references/skill-rules.md#lane-mail). If a post-send refusal reports `attempt-id`, retain it with the refusal and recover that attempt before deciding to send again.

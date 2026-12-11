@@ -5203,6 +5203,224 @@ fn ci_admitted_fix_checks_run_on_publication_trees_and_skip_review_checkpoints()
     }
 }
 
+impl World {
+    /// A run that reads the settings files in `cwd`, as the installed
+    /// runtime does: the row's isolation without `--no-private-env`.
+    fn reading_settings(&self, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut command = support::program(support::binary());
+        command
+            .arg("--state-dir")
+            .arg(&self.state)
+            .args(args)
+            .current_dir(cwd)
+            .env("XDG_RUNTIME_DIR", support::isolated_runtime())
+            .envs(self.env())
+            .envs(extra.iter().copied());
+        command.output().unwrap()
+    }
+}
+
+/// What the publication gates in submit-pr.md and merge-pr-restack.md
+/// accept under a declared selector.
+fn authorizes(answer: &Value) -> bool {
+    answer["proof"] == "pending" && answer["rows"][0]["worker_pass"] == true
+}
+
+#[test]
+fn publication_rests_only_on_the_admitted_worker_result_for_its_tree_and_comparison() {
+    let w = World::new();
+    let base = w.base_with(&[(INVENTORY, "[]\n")]);
+    // The candidate declares its selector in its own settings; the
+    // publisher's checkout declares another, and the publisher's
+    // environment names none.
+    let settings = fs::read_to_string(w.worktree.join("kendex.settings.toml")).unwrap();
+    let selector = r#"if [ "$DEV_VALIDATE_SCOPED" = true ]; then echo selected >> tmp/selector-ran; test "${WORKER_EXIT:-0}" = 0; else echo preview >> tmp/selector-preview; echo selection=subset; fi"#;
+    w.commit_files(&[
+        ("selector.sh", selector),
+        (
+            "kendex.settings.toml",
+            &format!("{settings}DEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n"),
+        ),
+    ]);
+    let publisher = w.root.join("publisher");
+    fs::create_dir_all(&publisher).unwrap();
+    git(&publisher, &["init", "-q", "-b", "main"]);
+    fs::write(
+        publisher.join("kendex.settings.toml"),
+        "[env]\nDEV_VALIDATE_SELECTION_CMD = \"echo publisher-selector\"\n",
+    )
+    .unwrap();
+    let (path, replies, log) = ci_world(&w, "required");
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    let extra = [
+        ("PATH", path.as_str()),
+        ("GH_FAKE_REPLIES", replies.as_str()),
+        ("GH_FAKE_LOG", log.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+        ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
+    ];
+    let invocation = w.worktree.join("tmp/selector-ran");
+    let previews = w.worktree.join("tmp/selector-preview");
+    // The publisher's checkout is the current directory, as submit-pr.md
+    // and merge-pr-restack.md send the read.
+    let read = |need: &str, tree: &str, head: &str, base: &str| {
+        let args = [
+            "read-proof",
+            "--item",
+            ITEM_ID,
+            "--need",
+            need,
+            "--tree",
+            tree,
+            "--head",
+            head,
+            "--base",
+            base,
+        ];
+        ok(&w.reading_settings(&publisher, &args, &extra))
+    };
+    let wt = w.worktree.display().to_string();
+    let local = |args: &[&str], extra: &[(&str, &str)]| {
+        let mut full = vec![
+            "validate",
+            "entry",
+            "--worktree",
+            &wt,
+            "--foreground",
+            "--poll",
+            "1",
+        ];
+        full.extend_from_slice(args);
+        w.reading_settings(&w.worktree, &full, extra)
+    };
+    let round = w.begin_dev_round(None);
+    let admitted = |fresh: &[&str], extra: &[(&str, &str)]| {
+        let admission = ok(&w.op(
+            &json!({"op":"record-validation-admission","round_id":round}),
+            &[],
+        ));
+        let id = admission["report"]["run_id"].as_str().unwrap();
+        let mut args = vec!["--run-id", id, "--base", &base];
+        args.extend_from_slice(fresh);
+        let out = local(&args, extra);
+        let dir = directory(&out);
+        w.wait_closed(&dir);
+        (out, dir)
+    };
+
+    // A standalone start runs the same selector on the same tree, but the
+    // controller admitted no round for it.
+    let standalone = local(&["--validate-mode", "ci", "--base", &base], &extra);
+    assert!(standalone.status.success(), "{}", stderr(&standalone));
+    assert_eq!(fs::read_to_string(&invocation).unwrap(), "selected\n");
+    let unadmitted = read("submit", &tree, &head, &base);
+    assert!(!authorizes(&unadmitted), "{unadmitted}");
+
+    let (out, published) = admitted(&[], &extra);
+    assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+    assert_eq!(
+        fs::read_to_string(&invocation).unwrap(),
+        "selected\nselected\n"
+    );
+    let seen = fs::read_to_string(&previews).unwrap_or_default();
+    for need in ["submit", "restack"] {
+        let accepted = read(need, &tree, &head, &base);
+        assert_eq!(accepted["proof"], "pending", "{need}: {accepted}");
+        let row = &accepted["rows"][0];
+        assert_eq!(row["worker_pass"], true, "{need}: {accepted}");
+        assert_eq!(row["run_dir"], published);
+        assert_eq!(row["class_base"], base);
+    }
+    // The read judges recorded results: it runs no selector.
+    assert_eq!(
+        fs::read_to_string(&invocation).unwrap(),
+        "selected\nselected\n"
+    );
+    assert_eq!(fs::read_to_string(&previews).unwrap_or_default(), seen);
+
+    let other_comparison = read("submit", &tree, &head, &head);
+    assert!(!authorizes(&other_comparison), "{other_comparison}");
+    let round_need = read("round", &tree, &head, &base);
+    assert!(!authorizes(&round_need), "{round_need}");
+
+    // A later failed worker run at the tree voids the pass.
+    let (out, _) = admitted(
+        &["--fresh"],
+        &[&extra[..], &[("WORKER_EXIT", "1")]].concat(),
+    );
+    assert!(!out.status.success(), "{}", text(&out));
+    let failed = read("submit", &tree, &head, &base);
+    assert!(!authorizes(&failed), "{failed}");
+
+    // A changed tree has no pass of its own.
+    let revised_head = w.commit_files(&[("source.rs", "pub fn revised() {}\n")]);
+    let revised_tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+    let absent = read("submit", &revised_tree, &revised_head, &base);
+    assert!(!authorizes(&absent), "{absent}");
+}
+
+#[test]
+fn queue_policy_leaves_an_admitted_rounds_selection_to_the_merge_group_and_a_checkpoint_to_submission()
+ {
+    for checkpoint in [false, true] {
+        let w = World::new();
+        w.base_with(&[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)]);
+        let base = w.base_with(&[(INVENTORY, "[]\n")]);
+        let round = w.begin_dev_round(None);
+        if checkpoint {
+            let mut state = w.state();
+            let stage = state["stages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|stage| stage["kind"] == "dev" && stage["round_id"] == round)
+                .unwrap();
+            stage["checkpoint_base"] = json!(base);
+            w.write_state(&state);
+        }
+        let (path, replies, log) = ci_world(&w, "required");
+        let head = w.head();
+        let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
+        let extra = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.as_str()),
+            ("GH_FAKE_LOG", log.as_str()),
+            ("GH_REPO", "o/r"),
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_RANGE_CMD", "touch tmp/range-ran"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                "if [ \"$DEV_VALIDATE_SCOPED\" = true ]; then echo selected >> tmp/selector-ran; else echo selection=subset; fi",
+            ),
+        ];
+        let admission = ok(&w.op(
+            &json!({"op":"record-validation-admission","round_id":round}),
+            &[],
+        ));
+        let id = admission["report"]["run_id"].as_str().unwrap();
+        let out = w.local(&["--run-id", id, "--base", &base], &extra);
+        assert!(out.status.success(), "{} {}", text(&out), stderr(&out));
+        let dir = directory(&out);
+        assert!(!w.worktree.join("tmp/selector-ran").exists());
+        assert_eq!(field(&read_record(&w, &dir), "verdict"), "pending");
+        let mut args = vec!["--need", "submit", "--tree", &tree, "--head", &head];
+        args.extend(["--base", &base]);
+        let answer = w.read_proof(&args, &extra);
+        assert_eq!(answer["proof"], "pending", "{answer}");
+        let row = &answer["rows"][0];
+        assert_eq!(row["run_dir"], dir, "{answer}");
+        if checkpoint {
+            assert!(!authorizes(&answer), "{answer}");
+        } else {
+            assert_eq!(row["worker_pass"], true, "{answer}");
+        }
+    }
+}
+
 #[test]
 fn a_historical_standalone_ci_no_verdict_writes_only_a_no_verdict_receipt() {
     let w = World::new();

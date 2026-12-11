@@ -204,6 +204,12 @@ pub struct ProofRow {
     pub tree: String,
     pub head: String,
     pub mode: ValidateMode,
+    /// Written only on a publication answer that rests on the admitted
+    /// worker's result (`worker_result`). The submit and restack gates
+    /// require it under a declared selector, so a publisher whose reader
+    /// predates the field holds rather than publishing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_pass: bool,
     pub base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_base: Option<String>,
@@ -258,6 +264,7 @@ fn row_of((index, stage): (usize, &Stage)) -> Option<ProofRow> {
         tree: proof.tree.clone(),
         head: proof.head.clone(),
         mode: proof.mode,
+        worker_pass: false,
         base: proof.base.clone(),
         class_base: proof.class_base.clone(),
         selection: proof.selection.clone(),
@@ -374,6 +381,72 @@ pub(crate) fn scoped_pass(
 
 pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
+}
+
+/// The admitted worker's result that authorizes publishing `tree` judged
+/// from `base` under a declared selector, newest first and not voided by
+/// a later run at the tree that did not pass:
+///
+/// - the selector's own pass at the tree under this declaration's selector
+///   and finding prefix, over exactly that comparison; or
+/// - an ordinary dev round's run whose selected suites the queue policy
+///   left to required merge-group CI, which ran nothing locally.
+///
+/// Only the controller's admission records a round on a validate stage: a
+/// standalone start's run directory is the worker's to write and records
+/// no stage. Either result leaves required CI pending: the row never
+/// completes the proof.
+fn worker_result(
+    stages: &[Stage],
+    tree: &str,
+    base: &str,
+    selector: &str,
+    declaration: &Declaration,
+) -> Option<ProofRow> {
+    if tree.is_empty() || base.is_empty() {
+        return None;
+    }
+    let selected = |stage: &Stage, proof: &Proof| {
+        stage.round_id.is_some()
+            && proof.scoped
+            && proof.cmd == selector
+            && proof.finding_prefix == declaration.finding_prefix
+            && proof.class_base.as_deref() == Some(base)
+            && (proof.base.is_empty() || proof.base == base)
+    };
+    let deferred = |stage: &Stage, proof: &Proof| {
+        !proof.scoped
+            && proof.ci_event.as_deref() == Some("merge_group")
+            && proof.caller == "dev"
+            && stage.round_id.as_deref().is_some_and(|round| {
+                crate::state::round_stage(stages, round).is_some_and(|round| {
+                    round.kind == StageKind::Dev && round.checkpoint_base.is_none()
+                })
+            })
+    };
+    stages
+        .iter()
+        .enumerate()
+        .filter(|(_, stage)| {
+            stage.kind == StageKind::Validate
+                && stage.end.is_some()
+                && stage.outcome == Some(StageOutcome::Pass)
+                && stage.proof.as_ref().is_some_and(|proof| {
+                    proof.mode == ValidateMode::Ci
+                        && proof.tree == tree
+                        && proof.reused.is_none()
+                        && proof.ci_fallback.is_none()
+                        && (selected(stage, proof) || deferred(stage, proof))
+                })
+        })
+        .filter_map(|(index, stage)| {
+            row_of((index, stage)).map(|mut row| {
+                row.worker_pass = true;
+                row
+            })
+        })
+        .filter(|row| !voided(stages, tree, row, &[]))
+        .max_by_key(|row| (row.start, row.index))
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -638,6 +711,19 @@ pub(super) fn read_with_bound_run(
                 return (answer(Verdict::Complete, rows, Some(skip.clone())), None);
             }
         }
+    }
+    if matches!(r.need, Need::Submit | Need::Restack)
+        && declaration.ci_declared
+        && let Some(selector) = declaration.selector_cmd.as_deref()
+        && let Some(row) = worker_result(
+            stages,
+            &r.tree,
+            r.base.as_deref().unwrap_or_default(),
+            selector,
+            declaration,
+        )
+    {
+        return (answer(Verdict::Pending, vec![row], None), None);
     }
     if let Some(row) = reader.pending(r) {
         return (answer(Verdict::Pending, vec![row], None), None);

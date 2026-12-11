@@ -1506,6 +1506,86 @@ esac
         assert_eq!(repo.remote("ken-1"), repo.head());
     }
 
+    /// merge-pr-restack.md admits the restacked tree's validation through a
+    /// dev round the controller begins after the landing. That round must
+    /// not spend the landing: an interrupted publication still owes the
+    /// restacked head until a push confirms it.
+    #[test]
+    fn a_restack_validation_round_keeps_the_landing_until_the_push_confirms() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        let published = repo.head();
+        repo.advance("base-moved");
+        let admit = repo.op(
+            json!({"op":"record-push","mode":"check-live-round","worktree":repo.wt,"landing":true}),
+        );
+        assert_eq!(exit(&admit), Some(0), "{}", stderr(&admit));
+        let restack = program(worktree_cli())
+            .args(["create", "KEN-1", "--restack"])
+            .env("ORCH_RUNTIME_BINARY", support::binary())
+            .env("PATH", tool_path(&[&repo.root.join("bin")]))
+            .current_dir(&repo.main)
+            .output()
+            .unwrap();
+        assert!(restack.status.success(), "{}", stderr(&restack));
+        let restacked = repo.head();
+        assert_ne!(restacked, published);
+
+        let begun = result(&repo.op(json!({"op":"begin-round","kind":"dev"})));
+        let round = begun["report"]["round_id"].as_str().unwrap().to_owned();
+        assert_eq!(repo.read()["dev_round_id"], round);
+        let markers = repo.main.join(".git/lane-mail");
+        fs::create_dir_all(&markers).unwrap();
+        fs::write(markers.join("ken-1"), format!("{}\n", repo.wt.display())).unwrap();
+        fs::create_dir_all(repo.wt.join("tmp/lane-mail/KEN-1")).unwrap();
+        let stop = || {
+            isolated()
+                .args(["turn-end", "--hook-dir"])
+                .arg(repo.wt.join(".codex/hooks"))
+                .env("ORCH_STATE_DIR", &repo.state)
+                .env("LANE_MAIL_ITEM", "KEN-1")
+                .env("LANE_MAIL_CLI", skills().join("mailbox/scripts/lane-mail"))
+                .stdin(std::process::Stdio::null())
+                .current_dir(&repo.wt)
+                .output()
+                .unwrap()
+        };
+        let held = format!("landing-step=restack-before-push head={restacked}");
+        let open = stop();
+        assert_eq!(open.status.code(), Some(2), "{}", stderr(&open));
+        assert!(stderr(&open).contains(&held), "{}", stderr(&open));
+        let closed = repo.op(json!({"op":"accept-result","round_id":round,"outcome":"pass"}));
+        assert_eq!(result(&closed)["report"]["outcome"], "pass");
+
+        let hook = repo.main.join(".git/hooks/pre-push");
+        write_executable(
+            &hook,
+            "#!/bin/sh\nprintf 'pre-push: result=1\\n' >&2\nexit 1\n",
+        );
+        let refused = result(&repo.push("branch"));
+        assert_eq!(refused["push"]["status"], "failed");
+        assert_eq!(repo.remote("ken-1"), published);
+        let interrupted = stop();
+        assert_eq!(
+            interrupted.status.code(),
+            Some(2),
+            "{}",
+            stderr(&interrupted)
+        );
+        assert!(
+            stderr(&interrupted).contains(&held),
+            "{}",
+            stderr(&interrupted)
+        );
+
+        fs::remove_file(hook).unwrap();
+        let confirmed = result(&repo.push("branch"));
+        assert_eq!(confirmed["push"]["status"], "confirmed");
+        assert_eq!(repo.remote("ken-1"), restacked);
+        assert!(repo.read().get("restack_landing").is_none());
+    }
+
     #[test]
     fn a_field_the_mode_cannot_honour_refuses_before_any_push() {
         let repo = Repo::new("KEN-1", "");

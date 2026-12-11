@@ -1406,9 +1406,31 @@ impl RestackLanding {
         let stopped = doc.get("post_pr_stop").and_then(|stop| stop["at"].as_u64());
         let current = doc.get("dev_round_id").and_then(Value::as_str);
         Ok(
-            (current == landing.round.as_deref() && stopped.is_none_or(|at| at < landing.at))
-                .then_some(landing),
+            ((current == landing.round.as_deref() || landing.precedes(doc, current))
+                && stopped.is_none_or(|at| at < landing.at))
+            .then_some(landing),
         )
+    }
+
+    /// The restack's own validation round begins after the landing: its
+    /// admitted run checks the exact restacked tree, so it keeps the
+    /// landing until the push confirms. A round begun before the landing
+    /// is not one the restack minted.
+    fn precedes(&self, doc: &Document, round: Option<&str>) -> bool {
+        let Some(round) = round.filter(|round| !round.is_empty()) else {
+            return false;
+        };
+        doc.get("stages")
+            .and_then(Value::as_array)
+            .is_some_and(|stages| {
+                stages.iter().any(|stage| {
+                    stage["kind"] != "validate"
+                        && stage["round_id"].as_str() == Some(round)
+                        && stage["start"]
+                            .as_u64()
+                            .is_some_and(|start| start >= self.at)
+                })
+            })
     }
 
     fn reaches_head(&self, worktree: &Path, map: &Path, head: &str) -> Result<bool> {
