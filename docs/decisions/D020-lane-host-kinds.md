@@ -4,7 +4,7 @@
 
 **Date**: 2026-10-02
 
-**Status**: Active
+**Status**: Active (room ranking → D040)
 
 **Research**: KEN-2589; the research report is attached to that issue and the design to KEN-2609
 

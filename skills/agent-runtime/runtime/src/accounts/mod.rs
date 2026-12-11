@@ -1740,11 +1740,16 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
-/// windows, of each window's room weighted by its own reset bonus
-/// `1 + 1 / (1 + hours to that window's reset)`. It lies between the
-/// `headroom` and twice it, so among accounts with room the sooner reset is
-/// tried first and no reset time buys a launch past the bound, and it never
-/// rises as any window's usage does.
+/// windows, of each window's room times its own reset bonus
+/// (`reset_bonus`), one plus the share of that window already gone at its
+/// reset, and it ranks the account. Room left at a reset is lost, so a
+/// week 10 hours from its reset earns nearly twice its room and one 141
+/// hours away little more than its room. A sooner reset is sure to win
+/// only between windows of the same length: a 5-hour window four hours
+/// from its reset earns 1.2 times its room, a week 24 hours from its reset
+/// 1.86 times. The score lies between the `headroom` and twice it, so no
+/// reset time buys a launch past the bound, and it never rises as any
+/// window's usage does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
     pub headroom: f64,
@@ -1919,10 +1924,12 @@ pub fn credit_room(row: &AccountRow, floor: f64) -> bool {
             .is_some_and(|b| b > floor)
 }
 
-/// The reset bonus (`with_lane_selection_score`): a sooner reset ranks a
-/// room ahead, at most twofold; an unknown reset earns none.
-fn reset_bonus(hours: Option<f64>) -> f64 {
-    hours.map_or(1.0, |h| 1.0 + 1.0 / (1.0 + h))
+/// The reset bonus (`with_lane_selection_score`): the share of a window of
+/// `window` hours already gone at `hours` to its reset, plus one, so a
+/// room about to be lost ranks ahead, at most twofold; an unknown reset
+/// earns none.
+fn reset_bonus(hours: Option<f64>, window: f64) -> f64 {
+    hours.map_or(1.0, |h| 2.0 - (h / window).clamp(0.0, 1.0))
 }
 
 /// A grant judged (`with_lane_tier`, `agent-runtime accounts pick` tier 0): the
@@ -1934,8 +1941,8 @@ fn reset_bonus(hours: Option<f64>) -> f64 {
 /// floor, the grant unlocked and `E` ahead; `walled` where the grant is
 /// read and spent, locked or expired (an API grant whose row reads
 /// `expired` too); `unmeasured` otherwise. Its share left is the
-/// `headroom_pct` a caller reads, its score the share weighted by the
-/// reset bonus of its hours to `E`.
+/// `headroom_pct` a caller reads and its score: grants rank by `E` before
+/// the score, so a reset bonus could only scale equal ties alike.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Grant {
     pub verdict: &'static str,
@@ -1992,12 +1999,11 @@ fn grant(row: &AccountRow, floor: f64, now: u64) -> Option<Grant> {
     } else {
         "unmeasured"
     };
-    let hours = expires.map(|e| (e as f64 - now as f64).max(0.0) / 3600.0);
     Some(Grant {
         verdict,
         expires,
         share,
-        score: share.unwrap_or(0.0) * reset_bonus(hours),
+        score: share.unwrap_or(0.0),
     })
 }
 
@@ -2717,11 +2723,11 @@ fn judge(
         let weighted = |p: &Projection| {
             let hours = reset_epoch(p.window.resets_at.as_deref())
                 .map(|reset| (reset as f64 - now as f64).max(0.0) / 3600.0);
-            p.headroom * reset_bonus(hours)
+            p.headroom * reset_bonus(hours, window_hours(&p.window.bucket))
         };
         // Each window's room weighted by its own reset, the least ranking
         // the account: weighting only the deciding window's room would let
-        // more spending on a window with a sooner reset raise the score as
+        // more spending on a window with a larger reset bonus raise the score as
         // that window takes over the decision.
         match &spent {
             Some(_) => projection.as_ref().map(weighted),
@@ -3802,11 +3808,19 @@ mod tests {
     ///   measured; the Opus window at 79 burns the set 5 × 5/168 for each of
     ///   15 sessions and leaves less room under a bound of 81.
     /// - Account a's 5-hour window decides its room and resets in half an
-    ///   hour; account b's week decides with more room, a hundred hours to
-    ///   its reset, and outweighs a's week at that same reset.
+    ///   hour, and its weighted room there, 35 at 1.9 times, ranks a at
+    ///   66.5 below its week's 70.0; account b's week decides with more
+    ///   room, a hundred hours to its reset, and its weighted 77.05
+    ///   outweighs a's 5-hour room.
     /// - Account p's 5-hour window resets in half an hour, so its smaller
-    ///   room there outweighs account q's, whose 5-hour window resets in
-    ///   nearly five hours; p's week, with less room than q's, ranks it.
+    ///   room there, 40 at 1.9 times, outweighs account q's 45 at 1.02
+    ///   times, whose 5-hour window resets in nearly five hours: each
+    ///   account ranks by its 5-hour window, p at 76 over q at 45.9.
+    /// - Account s reads 60 points of room with its week 10 hours from its
+    ///   reset, and its one lane's measured burn with the candidate's hour
+    ///   projects that room to 44; account l reads 61 with its week 141
+    ///   hours away and projects 60.85. The room s would lose at its reset,
+    ///   85.38 weighted, outweighs l's more room at 70.63.
     #[test]
     fn the_least_projected_room_decides_and_the_least_weighted_room_ranks_the_account() {
         let now = 1_800_000_000;
@@ -3826,6 +3840,16 @@ mod tests {
                 "binding_bucket": "weekly", "binding_resets_at": at(100.0), "weekly_pct": weekly,
                 "session_5h_pct": session, "model_buckets": [],
                 "resets": {"weekly": at(100.0), "session": at(session_reset)}
+            }))
+        };
+        let week = |dir: &str, weekly: u64, reset: f64, burn: f64| {
+            row(json!({
+                "alias": dir, "harness": "claude", "config_dir": dir, "measured_through": "local",
+                "status": "ok", "verdict": "room", "headroom_pct": 100 - weekly,
+                "binding_bucket": "weekly", "binding_resets_at": at(reset), "weekly_pct": weekly,
+                "usage_age_s": 0, "usage_rate_state": "measured",
+                "usage_rate_pct_per_min": burn / 60.0, "resets": {"weekly": at(reset)},
+                "model_buckets": []
             }))
         };
         let opus = |lane: Option<&str>, max_pct: Option<u32>| PickRequest {
@@ -3856,6 +3880,13 @@ mod tests {
                 opus(None, None),
                 vec![],
                 Some("/h/.p"),
+            ),
+            (
+                "the week about to reset over a point more room",
+                vec![week("/h/.l", 39, 141.0, 0.0), week("/h/.s", 40, 10.0, 8.0)],
+                opus(None, None),
+                vec![("/h/.s", 1)],
+                Some("/h/.s"),
             ),
         ];
         let tokens = settings::Judged::of(settings::ACCOUNT_TOKEN_FILES_KEY, Ok(Vec::new()));
