@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.10
+
+- Managed Claude turns no longer reuse the launch account's sign-in when the two accounts share a settings directory but use different credential stores.
+
 ### 5.2.9
 
 - A Claude turn under a managed account saves that account's connector list even when it reused the list Pi read at startup, so the account's next Pi process starts with its connectors declared.
