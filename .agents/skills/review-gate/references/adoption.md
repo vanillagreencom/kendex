@@ -147,17 +147,21 @@ What the run lands:
 
 - The run lands only a commit it made itself, and only where the classifier, run from the release checkout, measures that commit as class `render`. change-scope's `change-scope --help` defines that proof, under its `render` class.
 - The proof shows that the commit holds what kendex renders. It does not judge package content. kendex's own merge queue proves the content of the kendex catalog before `main` holds it, and the consumer runs no second proof of it. No such proof covers another source.
-- The run therefore lands only where every selected project has source coverage: each enabled source is the kendex catalog, `vanillagreencom/kendex`, with no `path` and no `rev`, and no manifest holds a revision override.
+- The proof does not run a rendered script or any other code. The run therefore lands only a commit whose every changed path is Markdown, a kendex manifest, a JSON settings file, a kendex lock file (`.kendex-lock.json`) or a generated-file inventory (`.kendex-generated.json`), as change-scope's quick path names the manifest and the settings file.
+  - The lock file and the inventory are kendex bookkeeping that no consumer check runs. Every render rewrites the lock file.
+  - A harness registry, such as `.claude/settings.json` or `.mcp.json`, runs hooks and servers, so it counts as code.
+  - A render that changes code keeps the rolling pull request, where the consumer's own checks run it before it merges.
+- The run lands only where every selected project has source coverage: each enabled source is the kendex catalog, `vanillagreencom/kendex`, with no `path` and no `rev`, and no manifest holds a revision override.
 - An update in a project with a third-party catalog, a local path, a declared revision or unknown source evidence keeps the rolling pull request, where the consumer reviews it.
 - A commit that removes or renames a path against the base the run judged lands only where each such path lies at or below a path the commit's root `.kendex-lock.json` still lists in `emitted.paths`.
   - A removal inside a package the lock still emits lands.
   - A render that drops an emitted position, such as a pruned package or a removed or renamed per-file agent, hook or command, keeps the rolling pull request, which merges under the consumer's own rules.
-- A landed commit has no pull request and enters no merge group, so no approval, review thread, pull-request check or merge-group check judges it in the consumer.
+- A landed commit has no pull request and enters no merge group, so no approval, review thread, pull-request check or merge-group check judges it in the consumer. It changes no code those checks run.
 
 After a landing:
 
 - The landed commit is an ordinary push to the default branch. A consumer workflow with a `push` trigger still starts for it.
-- With no pull request and no merge group, a landed render skips the lanes that claim a path it changes. The harness-ci package's references/wiring.md § Consumer refresh CI names the run that first executes them.
+- A landed render changes no code, so no consumer check that runs code misses it. The harness-ci package's references/wiring.md § Consumer refresh CI names the run that first executes the consumer's lanes against it.
 - To undo a bad package, revert it on kendex `main`. Each consumer's next refresh renders the reverted content.
   - A revert whose render drops no emitted position lands by the same route.
   - A revert that drops a package or a per-file item the bad change added keeps the rolling pull request, and reaches the consumer only when that pull request merges.
@@ -180,13 +184,14 @@ A run that committed a new head and kept the pull request route prints one landi
 
 - The shared workflow passes the script the boolean `KENDEX_LAND_CONFIGURED`: true where the run received either name of the pair, and never a secret value.
 - A run that received neither name prints no landing line.
-- The run checks the token, the verify, the class, the removed paths, the sources and the merge queue in that order. The line names the first check the run does not meet.
+- The run checks the token, the verify, the class, the changed code, the removed paths, the sources and the merge queue in that order. The line names the first check the run does not meet.
 
 | Line | Cause |
 | --- | --- |
 | `refresh-land=unavailable value=token` | The run received one name of the pair alone, or the `Mint the landing token` step failed. |
 | `refresh-land=skipped value=verify` | The run is held: its verify failed only on declarations a project's own manifest withholds. |
 | `refresh-land=skipped value=class` | The classifier answered a class other than `render`. |
+| `refresh-land=skipped value=code path=PATH` | The commit changes a path other than Markdown, a kendex manifest, a JSON settings file, `.kendex-lock.json` or `.kendex-generated.json`. `PATH` is the first such path in git's order. |
 | `refresh-land=skipped value=path-removed` | The commit removes or renames a path that no `emitted.paths` entry of its root `.kendex-lock.json` holds at or above it. |
 | `refresh-land=unavailable value=lock-read` | The commit removes or renames a path, and the run could not read the emitted paths of its root `.kendex-lock.json`. |
 | `refresh-land=skipped value=sources-uncovered` | A selected project does not have the source coverage above. |

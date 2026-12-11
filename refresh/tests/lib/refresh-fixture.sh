@@ -186,7 +186,7 @@ PROJECT_ORDER_CONTROL
       mkdir -p "$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts"
       printf 'schema = 7\n' >"$repo/packaging/jarvis home/kendex.toml"
       printf 'stale\n' >"$repo/packaging/jarvis home/rendered.txt"
-      printf 'stale\n' >"$repo/packaging/jarvis home/bot.txt"
+      printf 'stale\n' >"$repo/packaging/jarvis home/bot.md"
       cat >"$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts/github-repository-settings" <<'PROJECT_BOT'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -194,7 +194,7 @@ set -euo pipefail
 [ ! -e .fixture-render-fail ] || exit 50
 # The renderer must see the project refresh in the repository index.
 git diff --exit-code -- rendered.txt
-printf 'updated\n' >bot.txt
+printf 'updated\n' >bot.md
 PROJECT_BOT
       chmod +x "$repo/packaging/jarvis home/.agents/skills/github-repository-settings/scripts/github-repository-settings"
       # An unselected project must stay stale and cannot extend root selection.
@@ -223,9 +223,11 @@ PROJECT_BOT
         manifest) rm "$repo/packaging/jarvis home/kendex.toml" ;;
         apply|verify|render) : >"$repo/packaging/jarvis home/.fixture-$name-fail" ;;
         # The landing check reads every selected project's sources, so a
-        # nested project's other source keeps the pull request.
+        # nested project's other source keeps the pull request. The project
+        # renders Markdown, which changes no code, so the source check decides.
         covered|third-party|coverage-unread|revision)
           LAND_TOKEN=land-token LAND_CONFIGURED=true
+          printf 'rendered.md\n' >"$repo/packaging/jarvis home/.fixture-render-writes"
           case "$name" in
             third-party) printf '{"schema":1,"subscriptions":[{"enabled":true,"repo":"owner/catalog"}]}\n' >"$repo/packaging/jarvis home/.fixture-sources" ;;
             coverage-unread) : >"$repo/packaging/jarvis home/.fixture-source-unread" ;;
@@ -255,7 +257,7 @@ PROJECT_BOT
           if [ "$RC" -eq 0 ] &&
               head="$(git --git-dir="$LEASE_REMOTE" rev-parse refs/heads/kendex/refresh 2>/dev/null)" &&
               [ "$(git --git-dir="$LEASE_REMOTE" show "$head:packaging/jarvis home/rendered.txt")" = current ] &&
-              [ "$(git --git-dir="$LEASE_REMOTE" show "$head:packaging/jarvis home/bot.txt")" = updated ] &&
+              [ "$(git --git-dir="$LEASE_REMOTE" show "$head:packaging/jarvis home/bot.md")" = updated ] &&
               [ "$(git --git-dir="$LEASE_REMOTE" show "$head:unselected/rendered.txt")" = stale ]; then
             matched=yes
             for entry in "$repo" "$repo/packaging/jarvis home"; do

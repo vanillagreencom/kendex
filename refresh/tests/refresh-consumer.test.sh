@@ -403,16 +403,25 @@ case "$1" in
     fi
     : >"$TEST_STATE/refreshed"
     [ -z "${TEST_REFRESH_SAID:-}" ] || printf '%s\n' "$TEST_REFRESH_SAID"
-    printf '%s\n' "$TEST_CONTENT" >rendered.txt
-    # A landing row's render: each FROM line it removes, each FROM TO line
-    # it moves to a new name, which git's default rename detection pairs,
-    # and the root lock it writes.
+    # A landing row's render writes its content to each path
+    # .fixture-render-writes names, in place of rendered.txt; it removes
+    # each FROM line, moves each FROM TO line to a new name, which git's
+    # default rename detection pairs, and writes the root lock and
+    # generated-file inventory.
+    if [ -f .fixture-render-writes ]; then
+      while read -r to; do
+        mkdir -p "$(dirname "./$to")" && printf '%s\n' "$TEST_CONTENT" >"./$to"
+      done <.fixture-render-writes
+    else
+      printf '%s\n' "$TEST_CONTENT" >rendered.txt
+    fi
     if [ -f .fixture-render-removes ]; then
       while read -r from to; do
         if [ -n "$to" ]; then mkdir -p "$(dirname "./$to")" && mv -- "./$from" "./$to"; else rm -- "./$from"; fi
       done <.fixture-render-removes
     fi
     if [ -f .fixture-render-lock ]; then cp .fixture-render-lock .kendex-lock.json; fi
+    if [ -f .fixture-render-inventory ]; then cp .fixture-render-inventory .kendex-generated.json; fi
     if [ -f "$TEST_STATE/classifier-proof" ]; then
       mkdir -p .agents/skills/probe
       printf 'a gained render\n' >.agents/skills/probe/SKILL.md
@@ -1165,9 +1174,9 @@ rm -f -- "$TMP/state/branch-rules" "$TMP/state/merge-methods"
 # A render this run committed goes to the default branch from the run
 # itself, with no pull request and with the landing token alone, where its
 # merge queue holds no entry, and lands where GitHub takes the push. No
-# token, another class, a render that removes a path no emitted path of the
-# root lock covers, an unread lock, other sources, an unread queue and
-# GitHub's refusal keep the pull request route. A removal inside a position
+# token, another class, a render that changes code, a render that removes a
+# path no emitted path of the root lock covers, an unread lock, other
+# sources, an unread queue and GitHub's refusal keep the pull request route. A removal inside a position
 # the lock still emits lands. A busy queue takes the rolling pull request,
 # and a default branch that moved defers the render to the next run.
 # A retained head never lands, and a landed run
@@ -1294,6 +1303,8 @@ cp "$TMP/arm-runner" "$TMP/land-runner"
 # A consumer's root manifest, which the source coverage the landing check
 # asks reads: it subscribes to kendex's catalog alone.
 printf 'schema = 7\n[sources.kendex]\nrepo = "vanillagreencom/kendex"\n' >"$repo/kendex.toml"
+# A landing row's render changes a Markdown file, which changes no code.
+printf 'rendered.md\n' >"$repo/.fixture-render-writes"
 commit "$repo"
 # NAME|CLASS|MEASURED|PUSH|OUTCOME|QUEUE|TOKEN|CLOSE|CONFIGURED|SAID
 # PUSH is GitHub's answer to the landing push: taken, moved (the base moved)
@@ -1302,7 +1313,13 @@ commit "$repo"
 # where either landing name is set; the half-pair row holds a name and no
 # token. The third-party row's project also subscribes to a catalog other
 # than kendex's, and the sources-unread row's engine fails its subscription
-# list. The package-pruned row's render drops package gone from the root
+# list. The landed row's render also changes a kendex manifest, a JSON
+# settings file, the root lock and the generated-file inventory, none of
+# which is code. The render-script
+# row's render changes a skill's Markdown, then the two rendered files of
+# fleet 2bb16bcd, a script and a service unit, and names the script: the
+# check runs before the queue read. The package-pruned row's render drops
+# package gone from the root
 # lock and moves its file to package renamed; the in-package row's render
 # removes a file inside package kept, which the lock still emits; the
 # lock-unread row's render does the same and writes a lock no reader can
@@ -1314,6 +1331,7 @@ for row in \
   'half-pair|render|true||unasked|0|||true|unavailable value=token' \
   'small-class|small|true||unasked|0|land-token||true|skipped value=class' \
   'unmeasured|standard|false||unasked|0|land-token||true|skipped value=class' \
+  'render-script|render|true||unasked|0|land-token||true|skipped value=code path=.agents/skills/slack/scripts/lib/relay.py' \
   'package-pruned|render|true||unasked|0|land-token||true|skipped value=path-removed' \
   'in-package|render|true||landed|0|land-token|close|true|' \
   'lock-unread|render|true||unasked|0|land-token||true|unavailable value=lock-read' \
@@ -1334,6 +1352,13 @@ for row in \
       'land_check=skipped:class; return 0' 's/land_check=skipped:class; return 0/return 0/'
   fi
   case "$name" in
+    landed)
+      printf '%s\n' rendered.md kendex-local.toml .agents/skills/probe/settings.json >"$repo/.fixture-render-writes"
+      printf '{"version":12,"entries":{}}\n' >"$repo/.fixture-render-lock"
+      printf '%s\n' '[".agents/skills/probe/settings.json","kendex-local.toml","rendered.md"]' >"$repo/.fixture-render-inventory" ;;
+    render-script)
+      printf '%s\n' .agents/skills/slack/SKILL.md .agents/skills/slack/scripts/lib/relay.py \
+        .agents/skills/slack/systemd/slack-listen.service >"$repo/.fixture-render-writes" ;;
     third-party) printf '{"schema":1,"subscriptions":[{"enabled":true,"repo":"vanillagreencom/kendex"},{"enabled":true,"repo":"owner/catalog"}]}\n' >"$repo/.fixture-sources" ;;
     sources-unread) : >"$repo/.fixture-source-unread" ;;
     package-pruned | in-package | lock-unread)
@@ -1359,7 +1384,8 @@ for row in \
   rm -f -- "${TMP:?}/state/land-mode" "${TMP:?}/state/prepush-state.json" "${TMP:?}/state/moved-head"
   [ -z "$land" ] || printf '%s\n' "$land" >"$TMP/state/land-mode"
   printf '1\n' >"$TMP/state/pr"
-  content="land-$name"
+  # A comment line, which the landed row's manifest still parses.
+  content="# land-$name"
   if [ "$name" = retained ]; then
     # The rolling head a run published on this base after a ruleset
     # refused its landing push, kept open as after a failed merge group.
@@ -1388,14 +1414,20 @@ for row in \
   if land_matches "$expected" "$class" "$close" "$said"; then ok "$name landing outcome"; else bad "$name landing outcome" "$OUT"; fi
   git --git-dir="$TMP/remote" update-ref refs/heads/main "$land_base"
   case "$name" in
-    third-party | sources-unread | package-pruned | in-package | lock-unread)
+    landed | render-script | third-party | sources-unread | package-pruned | in-package | lock-unread)
       reset_default
       git -C "$repo" rm -q -r --ignore-unmatch -- .fixture-sources .fixture-source-unread .fixture-render-removes \
-        .fixture-render-lock .kendex-lock.json .agents/skills/gone .agents/skills/kept
+        .fixture-render-lock .fixture-render-inventory .kendex-lock.json .agents/skills/gone .agents/skills/kept \
+        kendex-local.toml .agents/skills/probe .agents/skills/slack
+      git -C "$repo" checkout -q "$land_base" -- .kendex-generated.json
+      printf 'rendered.md\n' >"$repo/.fixture-render-writes"
       commit "$repo" ;;
   esac
 done
 rm -f -- "${TMP:?}/state/prepush-state.json"
+reset_default
+git -C "$repo" rm -q .fixture-render-writes
+commit "$repo"
 # The current route closes the open rolling pull request the same way: only
 # while GitHub still holds it open.
 for close in close merged; do
@@ -1425,10 +1457,12 @@ cp "$TMP/land-runner" "$runner"
 printf '0\n' >"$TMP/state/queue-entries"
 LAND_TOKEN=land-token
 MEASURED=true
+printf 'rendered.md\n' >"$repo/.fixture-render-writes"
+printf 'before\n' >"$repo/rendered.md"
 commit "$repo"
 git -C "$repo" push -q origin main
 land_base="$(git --git-dir="$TMP/remote" rev-parse refs/heads/main)"
-revert_before="$(git --git-dir="$TMP/remote" show "$land_base:rendered.txt")"
+revert_before="$(git --git-dir="$TMP/remote" show "$land_base:rendered.md")"
 : >"$TMP/state/pr"
 run_refresh land-forward pass render
 forward="$(git --git-dir="$TMP/remote" rev-parse refs/heads/main)"
@@ -1438,14 +1472,14 @@ reverted="$(git --git-dir="$TMP/remote" rev-parse refs/heads/main)"
 if [ "$RC" -eq 0 ] && [ "$forward" != "$land_base" ] && [ "$(git --git-dir="$TMP/remote" rev-parse "$forward^")" = "$land_base" ] &&
     [ "$(git --git-dir="$TMP/remote" rev-parse "$reverted^")" = "$forward" ] &&
     grep -qxF "refresh-state=landed pr=none class=render head=$reverted" <<<"$OUT" &&
-    [ "$(git --git-dir="$TMP/remote" show "$reverted:rendered.txt")" = "$revert_before" ]; then
+    [ "$(git --git-dir="$TMP/remote" show "$reverted:rendered.md")" = "$revert_before" ]; then
   ok 'a render reverted on kendex main lands by the same route'
 else bad 'reverted render landing' "$OUT"; fi
 git --git-dir="$TMP/remote" update-ref refs/heads/main "$land_base"
 unset MEASURED LAND_TOKEN LAND_CONFIGURED
 rm -f -- "${TMP:?}/state/land-mode" "${TMP:?}/state/queue-entries"
 reset_default
-git -C "$repo" rm -q kendex.toml
+git -C "$repo" rm -q kendex.toml .fixture-render-writes
 commit "$repo"
 reset_default
 cp "$TMP/arm-runner" "$runner"
@@ -1810,6 +1844,8 @@ for report_case in pull landed catch-up; do
   esac
   printf 'schema = 7\n[sources.kendex]\nrepo = "vanillagreencom/kendex"\n' >"$repo/kendex.toml"
   printf '[env]\n%s = "on"\n' "$retired_key" >"$repo/kendex.settings.toml"
+  rm -f -- "$repo/.fixture-render-writes"
+  [ "$route" != landed ] || printf 'rendered.md\n' >"$repo/.fixture-render-writes"
   for record in ".kendex-lock.json:$catalog_before" ".fixture-render-lock:$catalog_tip"; do
     jq -cn --arg commit "${record#*:}" \
       '{version:12,installations:{},entries:{},sources:{kendex:{repo:"VanillaGreenCom/kendex",commit:$commit}}}' \
@@ -1905,7 +1941,7 @@ for report_case in pull landed catch-up; do
 done
 runner="$saved_runner"
 reset_default
-rm -f -- "$repo/.fixture-render-lock" "$repo/.kendex-lock.json" "$repo/kendex.toml"
+rm -f -- "$repo/.fixture-render-lock" "$repo/.kendex-lock.json" "$repo/kendex.toml" "$repo/.fixture-render-writes"
 cp "$TMP/models-settings" "$repo/kendex.settings.toml"
 commit "$repo"
 git -C "$repo" push -q origin main

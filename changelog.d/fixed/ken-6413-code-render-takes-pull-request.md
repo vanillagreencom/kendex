@@ -1,0 +1,1 @@
+- Consumer refresh no longer lands a render that changes a rendered script or other code straight onto the default branch. Such an update takes the rolling pull request, so the consumer's own checks run it first. An update that changes only Markdown, kendex manifests, JSON settings files, the lock file and the generated-file inventory still lands directly.
