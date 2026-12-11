@@ -823,8 +823,7 @@ fn settle(
         if !approval.repo.eq_ignore_ascii_case(merged.repo) || !approval.evidence_bound(body) {
             return unsettled("boxes-unticked cause=approved-triage-checklist-changed");
         }
-    } else if merged.explicit
-        && !lines.is_empty()
+    } else if !lines.is_empty()
         && let Err(reason) = numbering(settings, item, &pull, merged_at, &description)
     {
         return Some(manual_matching(merged, &open, &lines, reason));
@@ -907,7 +906,7 @@ fn settle(
             "--evidence-file".to_owned(),
             file.display().to_string(),
         ]);
-        if merged.explicit && approval.is_none() {
+        if approval.is_none() {
             let snapshot = run.dir.join("description");
             if let Err(e) = run.write(&snapshot, &description) {
                 return unsettled(&format!(
@@ -941,7 +940,8 @@ fn settle(
         }
         Ok(out) => {
             let stderr = host::stderr_text(&out);
-            if merged.explicit
+            if approval.is_none()
+                && !with.is_empty()
                 && diagnostic(&stderr, |key| key == "done-when-description-changed").is_some()
             {
                 return Some(manual_matching(
