@@ -25,6 +25,7 @@ import {
 } from "../src/query-state.ts";
 import { currentRequestLaneId, runInRequestLane } from "../src/request-lane.ts";
 import { clearPackageConfigCache } from "../src/package-config.ts";
+import { piContext } from "./lib/transcript.mjs";
 import {
 	cancelScheduledSessionPersistence,
 	schedulePersistSharedSession,
@@ -64,6 +65,10 @@ async function collect(stream) {
 }
 
 const userMessage = (text) => ({ role: "user", content: text, timestamp: Date.now() });
+// Pi runs only the tools a turn declares, so a turn whose child calls `mytool`
+// declares it, and the child calls it by the bridged name the manifest offers.
+const MYTOOL = { name: "mytool", description: "", parameters: { type: "object" } };
+const toolTurn = (...messages) => piContext({ messages, tools: [MYTOOL] });
 
 /** A fake SDK query that emits one tool_use for `call-<label>` and then stays
  *  open (like a real query waiting on its MCP handler) until its gate opens. */
@@ -77,7 +82,7 @@ function toolUseQueryFactory(gates) {
 			async *[Symbol.asyncIterator]() {
 				yield { type: "system", subtype: "init", session_id: `sdk-${label}` };
 				yield { type: "stream_event", event: { type: "message_start", message: { id: `m-${label}`, model: model.id, usage: { input_tokens: 1 } } } };
-				yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `call-${label}`, name: "mytool", input: {} } } };
+				yield { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `call-${label}`, name: "mcp__custom-tools__mytool", input: {} } } };
 				yield { type: "stream_event", event: { type: "content_block_stop", index: 0 } };
 				yield { type: "stream_event", event: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } } };
 				yield { type: "stream_event", event: { type: "message_stop" } };
@@ -92,13 +97,11 @@ function toolUseQueryFactory(gates) {
 }
 
 function toolLoopContext(label, resultFor = label, text = `${label}-output`) {
-	return {
-		messages: [
-			userMessage(label),
-			{ role: "assistant", content: [{ type: "toolCall", id: `call-${resultFor}`, name: "mytool", arguments: {} }], timestamp: Date.now() },
-			{ role: "toolResult", toolCallId: `call-${resultFor}`, toolName: "mytool", content: [{ type: "text", text }], isError: false, timestamp: Date.now() },
-		],
-	};
+	return toolTurn(
+		userMessage(label),
+		{ role: "assistant", content: [{ type: "toolCall", id: `call-${resultFor}`, name: "mytool", arguments: {} }], timestamp: Date.now() },
+		{ role: "toolResult", toolCallId: `call-${resultFor}`, toolName: "mytool", content: [{ type: "text", text }], isError: false, timestamp: Date.now() },
+	);
 }
 
 function makeFakePi(handlers) {
@@ -404,8 +407,8 @@ describe("provider request session lanes", () => {
 		__testSetSdkQueryFactory(toolUseQueryFactory(gates));
 
 		const [aEvents, bEvents] = await Promise.all([
-			collect(streamClaudeAgentSdk(model, { messages: [userMessage("A")] }, { sessionId: "A" })),
-			collect(streamClaudeAgentSdk(model, { messages: [userMessage("B")] }, { sessionId: "B" })),
+			collect(streamClaudeAgentSdk(model, toolTurn(userMessage("A")), { sessionId: "A" })),
+			collect(streamClaudeAgentSdk(model, toolTurn(userMessage("B")), { sessionId: "B" })),
 		]);
 		assert.ok(aEvents.some((event) => event.type === "done" && event.reason === "toolUse"), "A reached its tool turn");
 		assert.ok(bEvents.some((event) => event.type === "done" && event.reason === "toolUse"), "B reached its tool turn");
@@ -447,7 +450,7 @@ describe("provider request session lanes", () => {
 		// A named-lane child with an in-flight tool call, aborted from the PARENT's
 		// async context (an AbortSignal listener runs in the aborter's context).
 		const childAbort = new AbortController();
-		const child = collect(streamClaudeAgentSdk(model, { messages: [userMessage("child")] }, { sessionId: "child", signal: childAbort.signal }));
+		const child = collect(streamClaudeAgentSdk(model, toolTurn(userMessage("child")), { sessionId: "child", signal: childAbort.signal }));
 		await child;
 		assert.ok(runInRequestLane("child", () => ctx().activeQuery), "child is mid tool call");
 		runInRequestLane("parent", () => childAbort.abort());
@@ -462,7 +465,7 @@ describe("provider request session lanes", () => {
 
 		// A DEFAULT-lane query aborted from a named lane marks the default record, not the named lane.
 		const directAbort = new AbortController();
-		const direct = collect(streamClaudeAgentSdk(model, { messages: [userMessage("direct")] }, { signal: directAbort.signal }));
+		const direct = collect(streamClaudeAgentSdk(model, toolTurn(userMessage("direct")), { signal: directAbort.signal }));
 		await direct;
 		assert.ok(ctx().activeQuery, "direct-host query is mid tool call");
 		runInRequestLane("parent", () => directAbort.abort());
