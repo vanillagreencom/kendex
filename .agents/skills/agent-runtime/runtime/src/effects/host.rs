@@ -3912,10 +3912,10 @@ fn adoption_rows(
 
 /// The posture an adoption's write records, or the cause it records in its
 /// place, from what [`adopted_posture`] read; refused with the cause the
-/// rows file could not be located by (`cwd-unreadable`,
-/// `checkout-unresolved`) where the permission is unread, since the record
-/// would then name no file a later row could state the mode in. A check
-/// writes nothing and is never refused here.
+/// rows file could not be located by (`checkout-unresolved`) where the
+/// permission is unread, since the record would then name no file a later
+/// row could state the mode in. A check writes nothing and is never refused
+/// here.
 #[allow(clippy::type_complexity)]
 fn recorded_or_refused(
     posture: std::result::Result<Option<(Permission, Vec<String>)>, &'static str>,
@@ -3943,8 +3943,10 @@ fn recorded_or_refused(
 ///   every reading's own cause, which the record carries in place of a
 ///   posture, since no launch words say what a session runs under after a
 ///   mode change.
-/// - A Codex, Copilot or Pi harness: the pair `launched` reads off its
-///   launch.
+/// - A Codex, Copilot or Pi harness, and a Claude harness whose rows the
+///   host gives no directory to find (`cwd-unreadable`: no `/proc` and no
+///   directory named), as every adoption read before the mode was: the
+///   pair `launched` reads off its launch.
 ///   Where those words cannot be read, the recorded process keeps its
 ///   posture as above; any other takes the harness's native defaults with
 ///   no words, since nobody chose the launch setting's posture, a full
@@ -3972,8 +3974,14 @@ fn adopted_posture(
     match (stated, unnamed) {
         (Some(pair), _) => Ok(Some(pair)),
         (None, Unnamed::Kept) => Ok(None),
-        (None, Unnamed::Launched) => match harness {
-            Harness::Claude => {
+        (None, Unnamed::Launched) => match (harness, rows) {
+            (Harness::Claude, Err("cwd-unreadable"))
+            | (Harness::Codex | Harness::Copilot | Harness::Pi, _) => Ok(match launched() {
+                Some(pair) => Some(pair),
+                None if recorded_process() => None,
+                None => Some((Permission::Native, Vec::new())),
+            }),
+            (Harness::Claude, rows) => {
                 let window = crate::rows::mode_window(rows?, harness.name(), session_id)?;
                 match window.mode {
                     crate::rows::WindowMode::Reported(mode) => {
@@ -3988,11 +3996,6 @@ fn adopted_posture(
                     crate::rows::WindowMode::Launched => Err("mode-unreported"),
                 }
             }
-            Harness::Codex | Harness::Copilot | Harness::Pi => Ok(match launched() {
-                Some(pair) => Some(pair),
-                None if recorded_process() => None,
-                None => Some((Permission::Native, Vec::new())),
-            }),
         },
     }
 }
@@ -4729,7 +4732,8 @@ mod tests {
     /// be read, which gives any other process its native defaults with no
     /// words, and a Claude harness whose rows hold only its launch's first
     /// start, which gives any other process, or a record whose permission
-    /// is already unread, `mode-unreported`. The other processes: a respawn
+    /// is already unread, `mode-unreported`. A Claude harness whose host
+    /// gives no directory to find its rows takes the launch-words route. The other processes: a respawn
     /// in the pane, another pane, a record with no harness identity, a
     /// record with no permission.
     #[test]
@@ -4859,15 +4863,35 @@ mod tests {
                 "{harness:?} {case}"
             );
         }
+        // A Claude harness whose host gives no directory to find its rows
+        // in takes its launch words, as before its mode was read.
+        for (case, extra, expected) in [
+            ("same process", same_process, Ok(None)),
+            ("respawned start", respawned, native),
+        ] {
+            assert_eq!(
+                adopted_posture(
+                    Harness::Claude,
+                    None,
+                    Unnamed::Launched,
+                    Err("cwd-unreadable"),
+                    || None,
+                    true,
+                    Some(&record(extra)),
+                    &read,
+                    Some("s1"),
+                ),
+                expected,
+                "claude with no directory, {case}"
+            );
+        }
     }
 
     /// An adoption's write records the posture it read, or the unread cause
     /// where its rows file is located; an unread permission whose rows file
-    /// could not be located, as a tmux adoption naming no directory on a
-    /// host whose `/proc` gives none, refuses by that cause, since nothing
-    /// could clear it. A check records nothing and refuses nothing here.
-    /// Linux keeps every process's `/proc` cwd readable to its owner, so no
-    /// test process reaches the failed read itself.
+    /// could not be located, its checkout's git roots unread, refuses by that
+    /// cause, since nothing could clear it. A check records nothing and
+    /// refuses nothing here.
     #[test]
     fn an_unread_adoption_with_no_rows_file_to_read_is_refused() {
         let file = Path::new("/r/tmp/lane-mail/overseer/session-1-2.jsonl");
@@ -4885,7 +4909,7 @@ mod tests {
                 &'static str,
             >,
         );
-        let rows: [Row; 6] = [
+        let rows: [Row; 5] = [
             (
                 "read, located",
                 Ok(plan.clone()),
@@ -4894,9 +4918,9 @@ mod tests {
                 Ok((plan.clone(), None)),
             ),
             (
-                "read, cwd unread",
+                "read, checkout unread",
                 Ok(plan.clone()),
-                Err("cwd-unreadable"),
+                Err("checkout-unresolved"),
                 true,
                 Ok((plan.clone(), None)),
             ),
@@ -4908,13 +4932,6 @@ mod tests {
                 Ok((None, Some("mode-unreported"))),
             ),
             (
-                "unread, cwd unread",
-                Err("cwd-unreadable"),
-                Err("cwd-unreadable"),
-                true,
-                Err("cwd-unreadable"),
-            ),
-            (
                 "unread, checkout unread",
                 Err("checkout-unresolved"),
                 Err("checkout-unresolved"),
@@ -4922,11 +4939,11 @@ mod tests {
                 Err("checkout-unresolved"),
             ),
             (
-                "unread, cwd unread, a check",
-                Err("cwd-unreadable"),
-                Err("cwd-unreadable"),
+                "unread, checkout unread, a check",
+                Err("checkout-unresolved"),
+                Err("checkout-unresolved"),
                 false,
-                Ok((None, Some("cwd-unreadable"))),
+                Ok((None, Some("checkout-unresolved"))),
             ),
         ];
         for (case, posture, located, apply, expected) in rows {

@@ -473,7 +473,9 @@ class SuccessionContract(SessionContract):
         # opens, under the mode its first prompt stated before any turn
         # ended, never the runtime's bypass default, or unattended where the
         # home names its harness, and the person keeps every other terminal.
-        # A session that stated no mode yet is refused and keeps running.
+        # A session that stated no mode yet is refused and keeps running,
+        # except on a host whose adoption finds no rows to read, where it is
+        # handed over under its launch words as before the mode was read.
         (self.home / "tmp/lane-mail/overseer").mkdir(parents=True)
         if self.STAND_IN_WRITES_ROWS:
             hooks = self.root / "install/.claude/hooks"
@@ -484,15 +486,17 @@ class SuccessionContract(SessionContract):
         settings = self.home / "kendex.settings.toml"
         base = settings.read_text()
         unattended = 'JARVIS_UNATTENDED_HARNESSES = "claude"\n'
+        bypass_words = session_test.PERMISSION_WORDS["claude"]
+        reads = self.ADOPTION_READS_ROWS
         rows = (("", "native", set(), True),
-                (unattended, "bypass", session_test.PERMISSION_WORDS["claude"], True),
-                ("", "unread", None, False),
-                (unattended, "unread", None, False))
+                (unattended, "bypass", bypass_words, True),
+                ("", "unread" if reads else "native", None if reads else set(), False),
+                (unattended, "unread" if reads else "bypass", None if reads else bypass_words, False))
         for setting, permission, words, prompted in rows:
             with self.subTest(setting=setting, prompted=prompted):
                 settings.write_text(base + setting)
                 try:
-                    case = permission + ("-unattended" if setting else "")
+                    case = permission + ("-unattended" if setting else "") + ("" if prompted else "-unprompted")
                     hand, adopted = self.hand_started_harness("owner-" + case, "adopted-" + case,
                                                               prompt="first turn" if prompted else None)
                     if prompted:
@@ -504,7 +508,7 @@ class SuccessionContract(SessionContract):
                     if not self.STAND_IN_WRITES_ROWS:
                         self.plant_rows(hand, adopted["id"], prompted)
                     answer, code = self.adopt(hand, adopted["pid"], withhold_cwd=True)
-                    if not prompted:
+                    if permission == "unread":
                         self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1),
                                          self.stderr + json.dumps(answer))
                         self.assertIn("permission-unread", answer["detail"])
@@ -542,6 +546,9 @@ class SuccessionContract(SessionContract):
     # in the pane, and the stand-in is two: the native launcher and its
     # python3 child.
     STAND_IN_WRITES_ROWS = False
+    # A pane adoption names no directory: the rows are found from the
+    # harness's own, which only a host with `/proc` gives.
+    ADOPTION_READS_ROWS = Path("/proc/self/cwd").exists()
 
     def plant_rows(self, hand, session_id, prompted):
         """The rows the writer keeps for HAND's tmux pane, under their
@@ -593,6 +600,8 @@ class SuccessionContract(SessionContract):
 @herdr_row_class
 class HerdrSuccessionContract(HerdrWorld, SuccessionContract):
     STAND_IN_WRITES_ROWS = True
+    # Herdr's core reports the terminal's directory.
+    ADOPTION_READS_ROWS = True
 
     @contextmanager
     def without_foreground_cwd(self, terminal):

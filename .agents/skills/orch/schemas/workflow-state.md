@@ -345,9 +345,10 @@ The writers:
   - With no mode read, it records `permission_unread` with the cause and no `permission`.
   - The causes are `rows-unrecorded` (no rows file, or no row in it opening a conversation or stating a mode), `rows-file-unreadable`, `conversation-mismatch`, `mode-unreported` and `mode-unknown`.
   - A later row stating a mode clears every cause but `conversation-mismatch`, whose conversation is no longer the session's: the session is adopted or registered again.
-  - With no mode read and no rows file located, the adoption is refused with `cwd-unreadable` (no `/proc` to read the harness's directory from, the request naming none) or `checkout-unresolved` (the git roots of that directory unread), and writes nothing. Adopting again with `--cwd` locates the file.
+  - With no mode read and no rows file located because the git roots of the harness's directory are unread, the adoption is refused with `checkout-unresolved` and writes nothing.
+- A Claude adoption whose host gives no directory to find the rows in, with no `/proc` and the request naming no `cwd`, records no rows file and takes the launch-words posture below, as before the mode was read.
   - A posture read, an adoption into Codex, Copilot or Pi, and a confirmed succession drop `permission_unread`.
-- A Codex, Copilot or Pi adoption that names no posture records the posture its harness's launch words spell.
+- A Codex, Copilot or Pi adoption that names no posture records the posture its harness's launch words spell, or, where those words are unread, keeps the posture recorded for that same pane and process, else the harness's native defaults.
 - A succession carries no `watch` and leaves the member as it stands.
 
 A succession, a resume and the watch's recovery decide a Claude controller's posture on the mode its session rows last stated in the current conversation, mapped onto `extra_args`. A Codex, Copilot or Pi controller keeps its stored posture.
