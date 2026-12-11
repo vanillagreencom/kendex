@@ -102,9 +102,11 @@ export function subscriberProfileEnv(
 	if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
 	else delete env.CLAUDE_CONFIG_DIR;
 
-	// Compare selectors, not just paths: an explicit path to the default
-	// directory names a different macOS Keychain entry than the implicit default.
-	const sameCredentialStore =
+	// The launcher supplies the token for its config directory independently of
+	// the stored login. An explicit path to the default directory can also name
+	// a different macOS Keychain entry than the implicit default.
+	const keepLaunchToken =
+		(env.CLAUDE_CONFIG_DIR ?? "") === (base.CLAUDE_CONFIG_DIR ?? "") &&
 		selectClaudeCredentialStore(base).keychainSelector === selectClaudeCredentialStore(env).keychainSelector;
 
 	// Managed profiles are subscription identities. Inherited API/provider
@@ -117,7 +119,7 @@ export function subscriberProfileEnv(
 		"ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK",
 	]);
 	for (const key of Object.keys(env)) {
-		if (key === "CLAUDE_CODE_OAUTH_TOKEN" && sameCredentialStore) continue;
+		if (key === "CLAUDE_CODE_OAUTH_TOKEN" && keepLaunchToken) continue;
 		if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
 	}
 	return env;
