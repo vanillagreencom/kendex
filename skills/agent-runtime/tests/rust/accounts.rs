@@ -4159,92 +4159,28 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
 }
 
 /// A running lane's turn-end mark on a usage read the provider refused
-/// with a 429 is answered from the kept figure only while every lane live
-/// on the account could not have burned that figure's room below the mark
-/// since it was taken; past that the account is unmeasured, its detail
-/// leading with `usage-stale`. A figure already at the mark is walled,
-/// and an `ok` reading, which no refusal kept, is judged on its figures.
-/// Each row: the case, the week's percentage used, the account's measured
-/// burn in points an hour, the lanes live on it, the status, the reading's
-/// age in seconds, the mark, then the verdict and the window a stale
-/// reading names. The measured burn is a recorded drain: an account that
-/// fell from 10 to 0 percent headroom in 68 minutes under two lanes, at a
-/// mark of 3, whose lanes ended turns 13 and 55 minutes after its last
-/// reading.
+/// with a 429 is answered from the kept figure only while the account's
+/// live lanes and the seats the mark counts could not have burned that
+/// figure's room down to the mark since it was taken; past that the
+/// account is unmeasured, its detail leading with `usage-stale`. A
+/// measured model window's rate is the account's and counts once, a
+/// monthly pool counts its balance down to the mark, and a kept credit
+/// balance lifts no stale window. A figure already at the mark is walled,
+/// an `ok` reading, which no refusal kept, is judged on its figures, and a
+/// controller's read of its own account keeps the kept figure. Each row:
+/// the case, the account's reading, the lane's model, the lanes live on
+/// the account, the seats on it, whether the controller asks of its own
+/// account, then the verdict at a mark of 3 and the window a stale reading
+/// names. The weekly drain is a recorded one: an account that fell from 10
+/// to 0 percent headroom in 68 minutes under two lanes, at a mark of 3,
+/// whose lanes ended turns 13 and 55 minutes after its last reading.
 #[test]
 fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_spent_it() {
     let world = World::new(&[]);
     let drain_burn = 10.0 / 68.0 * 60.0;
-    type Row<'a> = (
-        &'a str,
-        u64,
-        Option<f64>,
-        usize,
-        &'a str,
-        u64,
-        u32,
-        &'a str,
-        Option<&'a str>,
-    );
-    let rows: [Row; 5] = [
-        (
-            "a 429 beside 95 percent headroom read 70 minutes ago under five lanes",
-            5,
-            None,
-            5,
-            "rate_limited",
-            4200,
-            3,
-            "room",
-            None,
-        ),
-        (
-            "a 429 beside 10 percent read 13 minutes ago under two draining lanes",
-            90,
-            Some(drain_burn),
-            2,
-            "rate_limited",
-            780,
-            3,
-            "room",
-            None,
-        ),
-        (
-            "the same 429 figure 55 minutes old",
-            90,
-            Some(drain_burn),
-            2,
-            "rate_limited",
-            3300,
-            3,
-            "unmeasured",
-            Some("weekly"),
-        ),
-        (
-            "a 429 beside a figure at the mark",
-            98,
-            None,
-            1,
-            "rate_limited",
-            60,
-            3,
-            "walled",
-            None,
-        ),
-        (
-            "the same old figure on an ok reading",
-            90,
-            Some(drain_burn),
-            2,
-            "ok",
-            3300,
-            3,
-            "room",
-            None,
-        ),
-    ];
-    for (case, week, burn, lanes, status, age, mark, expected, stale_window) in rows {
-        let mut row = measured("a", week, 0);
+    // A reading of `status` taken `age` seconds ago, its binding window
+    // burning `burn` points an hour where it measured a rate.
+    let reading = |mut row: Value, status: &str, burn: Option<f64>, age: u64| {
         row["status"] = json!(status);
         row["refused_endpoint"] = json!((status == "rate_limited").then_some("usage"));
         row["usage_age_s"] = json!(age);
@@ -4253,23 +4189,206 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             row["usage_rate_state"] = json!("measured");
             row["usage_rate_pct_per_min"] = json!(burn / 60.0);
         }
+        row
+    };
+    let week = |used: u64| measured("a", used, 0);
+    // The week at 20, the Opus window binding at `used`.
+    let opus = |used: u64| {
+        let mut row = measured("a", 20, 0);
+        let reset = stamp(now() + 72 * 3600);
+        row["model_buckets"] = json!([{"label": "Opus", "pct": used, "resets_at": reset}]);
+        row["model_pct"] = json!(used);
+        row["model_label"] = json!("Opus");
+        row["resets"]["model"] = json!(reset);
+        row["binding_bucket"] = json!("model");
+        row["binding_resets_at"] = json!(reset);
+        row["headroom_pct"] = json!(100 - used);
+        row["wall"] = json!(used);
+        row
+    };
+    // A Codex week spent, its credit balance far above the floor.
+    let codex = || {
+        let mut row = measured("a", 100, 0);
+        row["harness"] = json!("codex");
+        row["credits"] = json!({"has_credits": true, "unlimited": false,
+            "overage_limit_reached": false, "spend_control_reached": false, "balance": 50000});
+        row
+    };
+    // A Copilot monthly pool at `used`, its reset 15 days out.
+    let copilot = |used: u64| {
+        let mut row = measured("a", 0, 0);
+        let reset = stamp(now() + 15 * 86_400);
+        row["harness"] = json!("copilot");
+        row["monthly_pct"] = json!(used);
+        row["headroom_pct"] = json!(100 - used);
+        row["weekly_pct"] = Value::Null;
+        row["session_5h_pct"] = Value::Null;
+        row["binding_bucket"] = json!("monthly");
+        row["binding_resets_at"] = json!(reset);
+        row["resets"]["monthly"] = json!(reset);
+        row["wall"] = json!(used);
+        row
+    };
+    type Row<'a> = (
+        &'a str,
+        Value,
+        Option<&'a str>,
+        u32,
+        u32,
+        bool,
+        &'a str,
+        Option<&'a str>,
+    );
+    let rows: Vec<Row> = vec![
+        (
+            "a 429 beside 95 percent headroom read 70 minutes ago under five lanes",
+            reading(week(5), "rate_limited", None, 4200),
+            None,
+            5,
+            0,
+            false,
+            "room",
+            None,
+        ),
+        (
+            "a 429 beside 10 percent read 13 minutes ago under two draining lanes",
+            reading(week(90), "rate_limited", Some(drain_burn), 780),
+            None,
+            2,
+            0,
+            false,
+            "room",
+            None,
+        ),
+        (
+            "the same 429 figure 55 minutes old",
+            reading(week(90), "rate_limited", Some(drain_burn), 3300),
+            None,
+            2,
+            0,
+            false,
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
+            "the same 429 figure 55 minutes old under one lane and one seat",
+            reading(week(90), "rate_limited", Some(drain_burn), 3300),
+            None,
+            1,
+            1,
+            false,
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
+            "the same 429 figure 55 minutes old, the controller asking of its own account",
+            reading(week(90), "rate_limited", Some(drain_burn), 3300),
+            None,
+            2,
+            0,
+            true,
+            "room",
+            None,
+        ),
+        (
+            "a 429 beside a figure at the mark",
+            reading(week(98), "rate_limited", None, 60),
+            None,
+            1,
+            0,
+            false,
+            "walled",
+            None,
+        ),
+        (
+            "the same old figure on an ok reading",
+            reading(week(90), "ok", Some(drain_burn), 3300),
+            None,
+            2,
+            0,
+            false,
+            "room",
+            None,
+        ),
+        (
+            "a 429 beside 10 percent on Opus burning 4 an hour, 30 minutes old under five lanes",
+            reading(opus(90), "rate_limited", Some(4.0), 1800),
+            Some("opus"),
+            5,
+            0,
+            false,
+            "room",
+            None,
+        ),
+        (
+            "the same Opus figure 2 hours old",
+            reading(opus(90), "rate_limited", Some(4.0), 7200),
+            Some("opus"),
+            5,
+            0,
+            false,
+            "unmeasured",
+            Some("model"),
+        ),
+        (
+            "a 429 beside a spent Codex week and credits above the floor",
+            reading(codex(), "rate_limited", None, 14000),
+            None,
+            1,
+            0,
+            false,
+            "unmeasured",
+            Some("weekly"),
+        ),
+        (
+            "a 429 beside 4 percent of a Copilot month burning 2 an hour, an hour old",
+            reading(copilot(96), "rate_limited", Some(2.0), 3600),
+            None,
+            1,
+            0,
+            false,
+            "unmeasured",
+            Some("monthly"),
+        ),
+        (
+            "the same Copilot figure 15 minutes old",
+            reading(copilot(96), "rate_limited", Some(2.0), 900),
+            None,
+            1,
+            0,
+            false,
+            "room",
+            None,
+        ),
+    ];
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for (case, row, model, lanes, seats, overseer, expected, stale_window) in rows {
         let dir = row["config_dir"].as_str().unwrap().to_owned();
         let canon = agent_runtime::accounts::wall::canon(&dir);
+        let age = row["usage_age_s"].as_u64().unwrap();
         // Every lane was already spending on the account when it was read.
         let facts = FleetFacts {
-            charges: [(canon.clone(), lanes as u32)].into_iter().collect(),
-            started: [(canon, vec![now() - age - 3600; lanes])]
+            charges: [(canon.clone(), lanes)].into_iter().collect(),
+            started: [(canon.clone(), vec![now() - age - 3600; lanes as usize])]
                 .into_iter()
+                .collect(),
+            seats: [(canon, seats)]
+                .into_iter()
+                .filter(|(_, n)| *n > 0)
                 .collect(),
             ..FleetFacts::default()
         };
+        let harness = Harness::named(row["harness"].as_str().unwrap()).unwrap();
         let mark_request = PickRequest {
+            model: model.map(str::to_owned),
             lane: Some(dir),
-            min_headroom_pct: Some(mark),
-            ..claude(None)
+            for_overseer: overseer,
+            min_headroom_pct: Some(3),
+            ..PickRequest::new(harness)
         };
         let answer = judged(&world, std::slice::from_ref(&row), &mark_request, &facts);
-        let (got, record) = match &answer {
+        let (verdict, record) = match &answer {
             PickAnswer::Lane(j) => ("room", j.record()),
             PickAnswer::Walled(j) => ("walled", j.record()),
             PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
@@ -4277,14 +4396,20 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         };
         let detail = record["detail"].as_str().unwrap_or_default();
         let (key, prior) = detail.split_once("; ").unwrap_or((detail, ""));
-        let window = key.split(' ').find_map(|f| f.strip_prefix("window="));
-        let stale = (key.split(' ').next() == Some("usage-stale")).then_some((window, prior));
-        assert_eq!(
-            (got, stale),
-            (expected, stale_window.map(|w| (Some(w), "planted detail"))),
-            "{case}: {record}"
-        );
+        let window = key
+            .split(' ')
+            .find_map(|f| f.strip_prefix("window="))
+            .map(str::to_owned);
+        let stale =
+            (key.split(' ').next() == Some("usage-stale")).then(|| (window, prior.to_owned()));
+        got.push((case, verdict, stale));
+        want.push((
+            case,
+            expected,
+            stale_window.map(|w| (Some(w.to_owned()), "planted detail".to_owned())),
+        ));
     }
+    assert_eq!(got, want);
 }
 
 /// A start is judged on the 5-hour window beside the plan windows: a

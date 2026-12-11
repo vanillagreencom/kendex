@@ -1739,6 +1739,10 @@ pub struct Projection {
     pub headroom: f64,
     pub window: Binding,
     pub burn: f64,
+    /// `burn` is the whole account's measured rate on its window, a model
+    /// window's, which no lane on another model spends; every other burn is
+    /// one spender's.
+    pub account_rate: bool,
 }
 
 impl Projection {
@@ -1755,6 +1759,18 @@ impl Projection {
                 label: None,
             },
             burn: 0.0,
+            account_rate: false,
+        }
+    }
+
+    /// The account's spend on this window in an hour with `drainers`
+    /// spending on it: one spender's burn for each, or the account's own
+    /// measured rate once.
+    fn drain(&self, drainers: f64) -> f64 {
+        if self.account_rate {
+            self.burn
+        } else {
+            self.burn * drainers
         }
     }
 }
@@ -1794,7 +1810,8 @@ fn projection(
         seats,
     } = *spenders;
     let seat = seats > 0;
-    let share = if binding.bucket == "model" {
+    let model = binding.bucket == "model";
+    let share = if model {
         1.0
     } else {
         (u64::from(sampled) + u64::from(seats)).max(1) as f64
@@ -1805,15 +1822,16 @@ fn projection(
         .usage_rate_pct_per_min
         .filter(|_| same_window(row, binding))
         .map(|rate| rate * 60.0 / share);
-    let burn = match measured {
-        Some(share) if (lanes > 0 || seat) && sampled > 0 => share,
-        Some(share) if lanes > 0 || seat => share.max(default),
-        Some(_) | None => default,
+    let (burn, account_rate) = match measured {
+        Some(share) if (lanes > 0 || seat) && sampled > 0 => (share, model),
+        Some(share) if (lanes > 0 || seat) && share >= default => (share, model),
+        Some(_) | None => (default, false),
     };
     Projection {
         headroom: 100.0 - binding.pct - spending as f64 * burn,
         window: binding.clone(),
         burn,
+        account_rate,
     }
 }
 
@@ -1998,9 +2016,9 @@ pub struct Judged {
     /// walk's successor bound and the mark judge's capacity row read; a
     /// named account's judgement counts none.
     pub qualifying: Option<u32>,
-    /// A launch, or a running mark on a refused read, found the reading too
-    /// old to vouch for the room it shows ([`judge`]): nothing measured the
-    /// account, whatever figure it kept.
+    /// A launch, or a lane's running mark on a refused read, found the
+    /// reading too old to vouch for the room it shows ([`judge`]): nothing
+    /// measured the account, whatever figure it kept.
     pub usage_stale: bool,
 }
 
@@ -2563,12 +2581,17 @@ fn judge(
     // fresh (orch's lane-host schema, Accounts rows), so it is judged on its
     // figures alone.
     //
-    // A running mark's read the provider refused with a 429 is answered from
-    // the kept figure, which every lane and seat live on the account drains
-    // behind it, so that figure vouches for room only while their burn over
-    // its age leaves room below the mark. A mark on a fresh reading is
-    // judged on its figures: an account that has room now has it.
-    let refused_mark = running_mark && row.status == "rate_limited";
+    // A lane's running mark on a read the provider refused with a 429 is
+    // answered from the kept figure, which the account's live lanes, and
+    // the seats this request counts, drain behind it: that figure vouches
+    // for room only while their burn over its age leaves room above the
+    // mark on each window, a monthly pool's balance included. A measured
+    // model window's rate is already the account's, so it is charged once.
+    // A kept credit balance does not lift a window the age leaves stale. A
+    // reading the provider served is judged on its figures, and a
+    // controller's read of its own account keeps its figures for the marks
+    // and the succession it feeds.
+    let refused_mark = running_mark && !req.for_overseer && row.status == "rate_limited";
     let drainers = if launch {
         1.0
     } else {
@@ -2581,12 +2604,12 @@ fn judge(
             .chain(session.as_ref().map(|window| (window, row.session_age_s)))
             .find_map(|(window, age)| {
                 let age = age?;
-                let room = monthly
-                    .filter(|monthly| {
-                        window.bucket == MONTHLY && (monthly.paced.is_some() || window.pct >= max)
-                    })
-                    .map_or(max - window.pct, |monthly| monthly.left);
-                (age / 3600.0 * project(window).burn * drainers >= room)
+                let room = match monthly.filter(|_| window.bucket == MONTHLY) {
+                    Some(monthly) if refused_mark => monthly.left + max - 100.0,
+                    Some(monthly) if monthly.paced.is_some() || window.pct >= max => monthly.left,
+                    Some(_) | None => max - window.pct,
+                };
+                (age / 3600.0 * project(window).drain(drainers) >= room)
                     .then(|| (age, window.bucket.clone()))
             })
     } else {
@@ -2648,8 +2671,10 @@ fn judge(
         Some(_) | None => verdict,
     };
     let refused_relaunch = facts.relaunch && row.status == "rate_limited";
-    let stale =
-        stale.filter(|_| matches!(verdict, "room" | PACED) && reads == Reads::Wall(verdict));
+    let stale = stale.filter(|_| {
+        matches!(verdict, "room" | PACED)
+            && (reads == Reads::Wall(verdict) || (refused_mark && reads == Reads::Credits))
+    });
     let verdict = match verdict {
         "room" | PACED if refused_relaunch || stale.is_some() => "unmeasured",
         verdict => verdict,

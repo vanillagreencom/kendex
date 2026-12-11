@@ -271,6 +271,7 @@ The keys' rules, in the table's order:
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: the lane count is the larger of the lane host's count across repositories and the local count from fleet state and recorded workers. See [Accounts rows](../schemas/lane-host.md#accounts-rows) for the count and its fallback.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: a rate the account measured on that window, shared among the spenders at the sample, replaces this key.
 - `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: where no lane was live at the sample, a lane is charged no less than this key.
+- `AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR`: it sets how long a lane's turn-end account mark trusts the figure kept beside a usage read refused with a 429. The figure reads as room while its age, at the burn of the account's live lanes and the seats the mark counts, leaves room above the mark on each window. A model window's measured rate counts once, a monthly pool counts its balance down to the mark, and a credit balance lifts no such window. Past that the judge answers `unmeasured` with a `usage-stale` detail. A controller's read of its own account keeps the kept figure.
 - `AGENT_RUNTIME_CONTROLLER_HEADROOM_PCT`: it holds nothing back from a worker: a worker's pick holds an account a controller sits on to `AGENT_RUNTIME_ACCOUNT_MAX_PCT`, as it holds any account.
 - `AGENT_RUNTIME_CLOUD_CREDIT_FLOOR`: the judge weighs a grant pool on its grant's verdict alone.
 - `AGENT_RUNTIME_USAGE_MAX_AGE`: it widens the cache window and never narrows it.

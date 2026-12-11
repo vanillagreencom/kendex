@@ -509,6 +509,22 @@ fn busy_row(weekly: u64) -> Value {
     row
 }
 
+/// Whether the keyed `line` opens with `want`'s fields, a field `want`
+/// leaves empty (`age=`) taking any value: the child reads a planted
+/// reading's age on its own clock, which can pass a second boundary after
+/// the planter's.
+fn tells(line: &str, want: &str) -> bool {
+    let mut fields = line.split(' ');
+    want.split(' ').all(|field| {
+        fields
+            .next()
+            .is_some_and(|got| match field.strip_suffix('=') {
+                Some(key) => got.split_once('=').is_some_and(|(k, _)| k == key),
+                None => got == field,
+            })
+    })
+}
+
 /// The line the account mark told, the first keyed line naming the account,
 /// its mark or its setting; `None` where it told nothing.
 fn account_line(out: &TurnOut) -> Option<String> {
@@ -653,7 +669,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             ".aclaude",
             Beside::Nothing,
             2,
-            Some("headroom=refused last=5 bucket=weekly age=3300 mark=3"),
+            Some("headroom=refused last=5 bucket=weekly age= mark=3"),
         ),
         (
             "a seat with room on a measured week",
@@ -811,7 +827,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
         match want {
             None => assert_eq!(told, None, "{case}: {}", out.stderr),
             Some(want) => assert!(
-                told.as_deref().is_some_and(|line| line.starts_with(want)),
+                told.as_deref().is_some_and(|line| tells(line, want)),
                 "{case}: {told:?}\n{}",
                 out.stderr
             ),
