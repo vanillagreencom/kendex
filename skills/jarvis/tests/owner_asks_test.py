@@ -204,11 +204,18 @@ class OwnerAsksContract(unittest.TestCase):
             {"destination": "ssh:fixture", "root": "/home/overseer/dev/other", "own": False, "asks": other,
              "outward": {"rows": []}},
         ]}
-        shown = {row["what"] for row in self.page()["rows"]}
+        askers = {row["what"]: row["askedBy"]["name"] for row in self.page()["rows"]}
         for original, home_ref, other_ref, expected in cases:
             with self.subTest(original=original["id"]):
-                self.assertEqual(original["text"] in shown, expected)
-        self.assertLessEqual({row["text"] for row in own + other}, shown)
+                self.assertEqual(original["text"] in askers, expected)
+        self.assertLessEqual({row["text"] for row in own + other}, askers.keys())
+        # A home copy names its original's repository overseer, or Jarvis
+        # when the original is not in the read. Every other ask names the
+        # repository whose mailbox holds it.
+        self.assertEqual(askers, {
+            "Home copy 0": "kendex overseer", "Home copy 1": "kendex overseer", "Home copy 2": "kendex overseer",
+            "Home copy 4": "Jarvis", "Other copy 3": "other overseer",
+            "Foreign-named original": "kendex overseer", "Other original": "kendex overseer"})
 
     def test_task_preview_and_identity_survive_an_origin_move(self):
         self.source.data = data = mailbox_projection(str(self.home))
@@ -1223,10 +1230,11 @@ class PublicOwnerAsks(MailWorld):
         # and so it does under a trailing line feed. A repository git cannot
         # read may hold asks, so it makes the list unavailable. Git's trace
         # output ahead of its die text leaves the outcome as it was.
-        cases = [("outside-git", "plain", False), ("outside-git-traced", "plain", False), ("git-metadata", "bare", False),
-                 ("carriage\rreturn", "project", True), ("trailing\n", "project", False),
-                 ("dangling-gitfile", "dangling", None)]
-        for name, kind, asked in cases:
+        cases = [("outside-git", "plain", False, None), ("outside-git-traced", "plain", False, None),
+                 ("git-metadata", "bare", False, None),
+                 ("carriage\rreturn", "project", True, "carriage\\rreturn overseer"),
+                 ("trailing\n", "project", False, None), ("dangling-gitfile", "dangling", None, None)]
+        for name, kind, asked, shown in cases:
             with self.subTest(folder=name):
                 folder = self.root / "registered" / name
                 if kind == "project":
@@ -1254,6 +1262,9 @@ class PublicOwnerAsks(MailWorld):
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 self.assertNotIn("unread", page)
                 self.assertEqual([row["what"] for row in page["rows"]], expected)
+                # The name a page row shows escapes what it cannot carry.
+                self.assertEqual([row["askedBy"]["name"] for row in page["rows"]],
+                                 [shown] * len(expected))
 
     def test_checkout_supplies_data_never_code_or_settings(self):
         # The folder ends like a plain-row worktree note; the registry's
@@ -1969,7 +1980,10 @@ sys.exit(result.returncode)
                     result, receipt = self.act_cli(action, row, name, text=text)
                 self.assertEqual((result.returncode, receipt.get("kind"), receipt.get("state")), (0, *outcome), result.stderr)
                 if name == "moved":
-                    self.assertEqual(listed(name + " question").get("answer", {}).get("text"), text)
+                    # The row keeps the name the list showed before the move.
+                    after = listed(name + " question")
+                    self.assertEqual((after.get("answer", {}).get("text"), after["askedBy"]["name"]),
+                                     (text, "origin overseer"))
         answers = [(envelope["re"], envelope["text"]) for envelope in self.box(moved, "to-lane") if envelope["kind"] == "answer"]
         self.assertEqual(answers, [(asks["reply"], "Second option"), (asks["done"], owner_asks.DONE_CLAIM + "\n\nMerged"),
                                    (asks["linked"], "Through the worktree"), (asks["moved"], "After the move")])

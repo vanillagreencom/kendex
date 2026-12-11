@@ -677,7 +677,7 @@ EOF
   assert_has "$slash_text" "Omitted rows · $((64 - slash_rows)) active · 0 set aside. Open App Home for more." 'Slash counts every omitted row and points to Home'
   for surface in slash home; do
     if [ "$surface" = slash ]; then rendered="$slash_text"; else rendered="$home_text"; fi
-    assert_has "$rendered" 'Set aside · 1d ago · overseer:repo' "$surface shows age and original asker for the set-aside row"
+    assert_has "$rendered" 'Set aside · 1d ago · Jarvis' "$surface shows age and original asker for the set-aside row"
     assert_has "$rendered" '<https://workspace.slack.com/archives/C123/p1793498400000001|Slack thread>' "$surface keeps the confirmed thread link"
     assert_has "$rendered" 'Type yes in the Slack thread' "$surface keeps approval status"
     assert_eq "$(printf '%s\n' "$rendered" | awk '
@@ -685,7 +685,7 @@ EOF
         getline
         summary = $0
         getline
-        if (index(summary, "The full question is on the issue.") && index($0, "Active · 1d ago · Original asker · <https://linear.app/example/issue/BRAD-1|Ask issue>")) found = 1
+        if (index(summary, "The full question is on the issue.") && index($0, "Active · 1d ago · Jarvis · <https://linear.app/example/issue/BRAD-1|Ask issue>")) found = 1
       }
       END { print found + 0 }')" 1 "$surface shows the age, asker and link on their own active row"
     assert_eq "$(printf '%s\n' "$rendered" | awk '/^• Row / && !/^• Row 00 / && !/ end\.$/ { broken++ } END { print broken + 0 }')" 0 "$surface omits rows whole"
