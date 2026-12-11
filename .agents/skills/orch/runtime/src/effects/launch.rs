@@ -477,10 +477,14 @@ fn route_of(
 /// `kendex-worktree.checkoutMode claim` in its own config. A local window
 /// never opens in one: the package's guarded reuse (`create ITEM --reuse
 /// --keep-on-conflict`) first writes the lane's branch into it with the
-/// tree's links, and keeps a tree whose rebase conflicts on its own head,
-/// `Ok(true)`, which the launch refuses ([`tree_unrebased`]). A directory
-/// whose config names no claim, a directory outside git included, stands
-/// as it is, `Ok(false)`.
+/// tree's links, and keeps a tree without the base (a conflict, uncommitted
+/// work, a detached HEAD) on its own head, `Ok(true)`, which the launch
+/// refuses ([`tree_unrebased`]). That reuse marks the claim
+/// `checkoutMode checkout`, and every later launch in it asks the package
+/// again, as a hosted relaunch asks its provider: the tree rebases onto the
+/// base where it can, and one still kept refuses again rather than start a
+/// session on it. A directory the package never marked, a directory
+/// outside git included, stands as it is, `Ok(false)`.
 /// `Err` is the cause the launch fails with before any window: the mark
 /// unread, the item another session's, the package's refusal or no
 /// answer, or a reuse that handed back another tree than `dir`.
@@ -497,7 +501,7 @@ fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, 
         ],
     )
     .map_err(|cause| format!("worktree-mode-unread {cause}"))?;
-    if mode != "claim" {
+    if mode != "claim" && mode != "checkout" {
         return Ok(false);
     }
     let reused = package(

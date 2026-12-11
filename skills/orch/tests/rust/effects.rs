@@ -7819,14 +7819,20 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
     );
 }
 
-/// The guarded reuse's other answers, through a planted package that
-/// records each call: one that refuses, or finds the item another
-/// session's, or hands back another tree, fails the launch with its named
-/// cause and opens no window, the claim left as it stands; one that keeps
-/// the tree on its own head (76) refuses `tree-unrebased`, naming the item
-/// and that head, with no window and no brief, since a session started on
-/// the old tree runs the old rules; a standing checkout's relaunch asks the
-/// package nothing.
+/// The guarded reuse's answers, through a planted package that records
+/// each call. A claim, and a checkout the package marked when it
+/// materialized one, are asked `create ITEM --reuse --keep-on-conflict`
+/// on every launch:
+/// - one that refuses, or finds the item another session's, or hands back
+///   another tree, fails the launch with its named cause and opens no
+///   window, the claim left as it stands;
+/// - one that keeps the tree on its own head (76) refuses `tree-unrebased`,
+///   naming the item and that head, with no window and no brief, since a
+///   session started on the old tree runs the old rules; a retry, now on
+///   the checkout the package left, is asked again and refuses again;
+/// - a marked checkout the package hands back at 0 launches.
+///
+/// A checkout no package marked asks the package nothing.
 #[test]
 fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
     let dir = tempfile::tempdir().unwrap();
@@ -7835,13 +7841,13 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
     runner.init_fleet();
     let repo = fleet_repository(&runner);
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    // (case, item, claim, the package's answer, outcome, cause, whether
-    // the package checked the claim out)
+    // (case, item, the tree's checkout mark, the package's answer, outcome,
+    // cause, whether the tree ends checked out)
     let cases = [
         (
             "refused",
             "KEN-2140",
-            true,
+            Some("claim"),
             "echo 'worktree-reuse-refused: no' >&2; exit 1",
             "failed",
             Some("worktree-failed exit=1 worktree-reuse-refused: no"),
@@ -7850,7 +7856,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
         (
             "owned",
             "KEN-2141",
-            true,
+            Some("claim"),
             "exit 75",
             "failed",
             Some("item-owned exit=75"),
@@ -7859,7 +7865,7 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
         (
             "elsewhere",
             "KEN-2142",
-            true,
+            Some("claim"),
             "echo /nonexistent-tree",
             "failed",
             Some("worktree-reuse-elsewhere path=/nonexistent-tree"),
@@ -7868,42 +7874,48 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
         (
             "unrebased",
             "KEN-2143",
-            true,
-            "git checkout-index -a && git config --worktree kendex-worktree.checkoutMode checkout && pwd -P; exit 76",
+            Some("claim"),
+            "git checkout-index -a -f && git config --worktree kendex-worktree.checkoutMode checkout && pwd -P; exit 76",
             "failed",
             Some("tree-unrebased"),
             true,
         ),
         (
+            "marked",
+            "KEN-2145",
+            Some("checkout"),
+            "pwd -P",
+            "confirmed",
+            None,
+            true,
+        ),
+        (
             "checkout",
             "KEN-2144",
-            false,
+            None,
             "exit 1",
             "confirmed",
             None,
             true,
         ),
     ];
-    for (case, item, claim, answer, outcome, cause, materialized) in cases {
+    for (case, item, mark, answer, outcome, cause, materialized) in cases {
         let wt = root.join(case);
         let at = wt.display().to_string();
-        if claim {
+        if mark == Some("claim") {
             git(
                 &repo,
                 &["worktree", "add", "-q", "--no-checkout", &at, "-b", case],
             );
             git(&wt, &["read-tree", "HEAD"]);
-            git(
-                &wt,
-                &[
-                    "config",
-                    "--worktree",
-                    "kendex-worktree.checkoutMode",
-                    "claim",
-                ],
-            );
         } else {
             git(&repo, &["worktree", "add", "-q", &at, "-b", case]);
+        }
+        if let Some(mark) = mark {
+            git(
+                &wt,
+                &["config", "--worktree", "kendex-worktree.checkoutMode", mark],
+            );
         }
         link_private_file(&repo, &wt);
         let calls = root.join(format!("{case}.calls"));
@@ -7916,45 +7928,63 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             ),
         );
         let request = cloud_relaunch(item, &runner, &wt);
-        let windows = server.panes().len();
-        let report = effect_report(
-            &runner.op_fleet_env(&request, &[("WORKTREE_CLI", &cli.display().to_string())]),
-        );
-        assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
-        let observation = &report["intent"]["observation"];
-        assert_eq!(observation["cause"].as_str(), cause, "{case}: {report}");
-        if cause == Some("tree-unrebased") {
-            assert_eq!(observation["item"], item, "{case}: {report}");
-            assert_eq!(
-                observation["head"],
-                git(&wt, &["rev-parse", "HEAD"]),
-                "{case}: {report}"
+        // A refused unrebased tree is launched again: the package left it a
+        // checkout, and the retry must refuse as the first launch did.
+        let attempts = if case == "unrebased" { 2 } else { 1 };
+        for attempt in 1..=attempts {
+            let windows = server.panes().len();
+            let report = effect_report(
+                &runner.op_fleet_env(&request, &[("WORKTREE_CLI", &cli.display().to_string())]),
             );
-        }
-        let asked = std::fs::read_to_string(&calls).unwrap_or_default();
-        if claim {
             assert_eq!(
-                asked,
+                report["intent"]["outcome"], outcome,
+                "{case} #{attempt}: {report}"
+            );
+            let observation = &report["intent"]["observation"];
+            assert_eq!(
+                observation["cause"].as_str(),
+                cause,
+                "{case} #{attempt}: {report}"
+            );
+            if cause == Some("tree-unrebased") {
+                assert_eq!(observation["item"], item, "{case} #{attempt}: {report}");
+                assert_eq!(
+                    observation["head"],
+                    git(&wt, &["rev-parse", "HEAD"]),
+                    "{case} #{attempt}: {report}"
+                );
+            }
+            let asked = std::fs::read_to_string(&calls).unwrap_or_default();
+            let expected = if mark.is_some() {
                 format!(
                     "{}|create {item} --reuse --keep-on-conflict\n",
                     wt.display()
-                ),
-                "{case}: the guarded reuse, once, in the claim"
-            );
-        } else {
+                )
+                .repeat(attempt)
+            } else {
+                String::new()
+            };
             assert_eq!(
-                asked, "",
-                "{case}: a standing checkout asks the package nothing"
+                asked, expected,
+                "{case} #{attempt}: the guarded reuse, once per launch, in a marked tree"
             );
-        }
-        assert_eq!(checked_out(&wt), materialized, "{case}: the tree");
-        if outcome == "failed" {
-            assert_eq!(server.panes().len(), windows, "{case}: a window opened");
-            let brief = runner.state_dir().join("intents").join(format!(
-                "{}.brief",
-                report["intent"]["id"].as_str().unwrap()
-            ));
-            assert!(!brief.exists(), "{case}: a brief was written");
+            assert_eq!(
+                checked_out(&wt),
+                materialized,
+                "{case} #{attempt}: the tree"
+            );
+            if outcome == "failed" {
+                assert_eq!(
+                    server.panes().len(),
+                    windows,
+                    "{case} #{attempt}: a window opened"
+                );
+                let brief = runner.state_dir().join("intents").join(format!(
+                    "{}.brief",
+                    report["intent"]["id"].as_str().unwrap()
+                ));
+                assert!(!brief.exists(), "{case} #{attempt}: a brief was written");
+            }
         }
     }
 }

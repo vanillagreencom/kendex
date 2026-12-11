@@ -2307,7 +2307,9 @@ report_reused_worktree() {
       if [[ -z "$branch" ]]; then
         hand_back_unrebased "$WT_PATH has a detached HEAD, so no rebase onto origin/$DEFAULT_BRANCH was attempted and it is kept as it stands." ""
       fi
-      hand_back_unrebased "$WT_PATH is at its published head, which does not contain origin/$DEFAULT_BRANCH; its next push rebases it, and it is kept on that head." "--restack"
+      # A clean tree on a branch was rebased, or kept by the conflict exit.
+      worktree_message reuse-unrebased-unexpected "$WT_PATH" "Error: $WT_PATH does not contain origin/$DEFAULT_BRANCH after a clean reuse rebase on '$branch'." >&2
+      exit 1
     fi
   fi
   report_created_worktree
@@ -4692,11 +4694,12 @@ case "${1:-}" in
             echo "  Merged work cannot be restacked. Remove the worktree when it is done with: $0 remove $ISSUE" >&2
             exit 1
           fi
-        elif [[ "$RESTACK" != true && "$REPLAY" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]; then
+        elif [[ "$RESTACK" != true && "$REPLAY" != true && "$KEEP_ON_CONFLICT" != true && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]; then
           # A tree at its published head holds nothing a push would carry, so
           # a rebase here leaves a map no merge of that head consumes, and
           # `remove` refuses on it. The next push rebases it; --restack and
-          # --replay ask for the rebase now.
+          # --replay ask for the rebase now, and so does --keep-on-conflict,
+          # whose caller starts a session in the tree that needs the base.
           :
         else
           if [[ "$REPLAY" == true ]]; then
