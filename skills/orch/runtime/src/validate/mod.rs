@@ -611,7 +611,10 @@ fn classify(
         }
     };
     let class_log = host::stderr_text(&answer);
-    log.push_str(&class_log);
+    if !class_log.is_empty() {
+        log.push_str(&class_log);
+        log.push('\n');
+    }
     if !answer.status.success() {
         out.fallback = Some(format!(
             "classifier-exit-{}",
@@ -1148,6 +1151,9 @@ enum CiFallback {
     SettingEmpty,
     BaseUnresolved,
     ClassUncovered,
+    /// No start writes it: released starts recorded it for a closed or
+    /// merged pull request, and such a record still reads as a decline
+    /// until the next major release.
     PrNotOpen,
     RulesUnread,
     ContextUnrequired,
@@ -1216,12 +1222,11 @@ pub(crate) fn ci_declined(cause: &str) -> bool {
         .is_some_and(CiFallback::declined)
 }
 
-/// The worktree's pull request: open on its base, closed or merged, or
-/// none for its branch.
+/// The worktree's pull request: open on its base, or none that stands for
+/// the round.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PrView {
     Open { base: String },
-    NotOpen,
     None,
 }
 
@@ -1249,7 +1254,10 @@ fn pr_view(gh: &Gh<'_>, log: &mut String) -> Option<PrView> {
         crate::verify::wire::PullRequestState::Open => {
             (!view.base.is_empty()).then_some(PrView::Open { base: view.base })
         }
-        _ => Some(PrView::NotOpen),
+        // A closed or merged one is an earlier landing's on the same branch
+        // name: the round publishes through a new pull request, which
+        // required CI runs on, as it does where the branch has none.
+        _ => Some(PrView::None),
     }
 }
 
@@ -1411,12 +1419,8 @@ fn required_contexts_under(
 }
 
 /// Whether CI may stand the checks down for the class: standard, or a
-/// measured micro or small, never docs-only or a fallback, and queue-only
-/// work only where the merge queue is required (`ci_class_covered`).
-fn class_covered(class: &Classified, queue: bool) -> bool {
-    if class.queue_only != Some(false) && !queue {
-        return false;
-    }
+/// measured micro or small, never docs-only or a fallback.
+fn class_covered(class: &Classified) -> bool {
     if class.fallback.is_some() || class.docs_only {
         return false;
     }
@@ -1425,6 +1429,13 @@ fn class_covered(class: &Classified, queue: bool) -> bool {
         "micro" | "small" => class.measured,
         _ => false,
     }
+}
+
+/// `class-uncovered` for a queue-only change whose base cannot prove it,
+/// its class not in question: class.log names which base rule is missing.
+fn queue_uncovered(cause: &str, base: &str, log: &mut String) -> CiAdmission {
+    log.push_str(&format!("class-uncovered: cause={cause} base={base}\n"));
+    CiAdmission::Fallback(CiFallback::ClassUncovered)
 }
 
 // The harness-ci change-class wrapper emits per-push state from its base
@@ -1523,10 +1534,11 @@ fn target_queue_only(
     }
 }
 
-/// Whether required CI validates the change (`ci_runs_validation`): the
-/// context is declared, delivery is not direct, an open pull request names
-/// the base (or the resolved base branch before one exists), and that base
-/// requires the context. `branch_class` is the whole branch's. The
+/// Whether required CI validates the change: the context is declared,
+/// delivery is not direct, an open pull request names the base (or the
+/// resolved base branch where none stands for the round: no pull request,
+/// or only an earlier closed or merged one), and that base requires the
+/// context. `branch_class` is the whole branch's. The
 /// publication order is no input: whenever the pull request opens, the
 /// same required CI runs on it before it merges.
 fn ci_admission(
@@ -1548,38 +1560,35 @@ fn ci_admission(
     let Some(view) = pr_view(&checkout_gh(&gh), log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
-    // An open pull request's base, or the resolved base before one exists,
-    // is read for its rules. A closed or merged one runs no further CI: it
-    // names class-uncovered where the class is uncovered, else pr-not-open.
+    // An open pull request's base, or the resolved base where none stands
+    // for the round (no pull request, or only an earlier closed or merged
+    // one), is read for its rules.
     let base = match view {
         PrView::Open { base } => base,
         PrView::None => match base_branch(settings, worktree, log)? {
             Some(branch) => branch,
             None => return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved)),
         },
-        PrView::NotOpen if !class_covered(branch_class, false) => {
-            return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
-        }
-        PrView::NotOpen => return Ok(CiAdmission::Fallback(CiFallback::PrNotOpen)),
     };
     let Some((contexts, queue, target_sha)) =
         required_contexts_under(settings, worktree, &gh, &base, log)
     else {
         return Ok(CiAdmission::Fallback(CiFallback::RulesUnread));
     };
+    // Queue-only work is proved only by the merge queue's required run.
+    let merge_group = branch_class.queue_only != Some(false);
     if !contexts.iter().any(|c| c == context) {
-        return Ok(CiAdmission::Fallback(
-            if branch_class.queue_only != Some(false) {
-                CiFallback::ClassUncovered
-            } else {
-                CiFallback::ContextUnrequired
-            },
-        ));
+        if merge_group {
+            return Ok(queue_uncovered("context-unrequired", &base, log));
+        }
+        return Ok(CiAdmission::Fallback(CiFallback::ContextUnrequired));
     }
-    if !class_covered(branch_class, queue) {
+    if !class_covered(branch_class) {
         return Ok(CiAdmission::Fallback(CiFallback::ClassUncovered));
     }
-    let merge_group = branch_class.queue_only != Some(false);
+    if merge_group && !queue {
+        return Ok(queue_uncovered("merge-queue-unrequired", &base, log));
+    }
     // Missing or changed target policy cannot stand down worker checks,
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
@@ -1971,14 +1980,11 @@ fn settle(
             ),
             &mut log,
         )?;
-        // An all selection CI does not take runs scoped where no open pull
-        // request runs CI on the head or its class is uncovered: the
-        // selector's own suites, not the whole battery to its bound.
+        // An all selection CI does not take runs scoped where its class is
+        // uncovered: the selector's own suites, not the whole battery to
+        // its bound.
         if preview.selection.as_deref() == Some("selection=all")
-            && matches!(
-                ci_fallback,
-                Some(CiFallback::PrNotOpen | CiFallback::ClassUncovered)
-            )
+            && ci_fallback == Some(CiFallback::ClassUncovered)
         {
             scoped = true;
         }
