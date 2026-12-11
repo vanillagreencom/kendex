@@ -191,6 +191,15 @@ pub enum Error {
         model: String,
         end: Box<RetiredEnd>,
     },
+    /// The owner excludes the launch's account
+    /// (`AGENT_RUNTIME_ACCOUNT_EXCLUDE`) from the runtime's own placing: a
+    /// settled verdict, which a heartbeat reports and does not fail on.
+    #[error("the lane for {item} would run on {account}, which the owner excludes")]
+    AccountExcluded {
+        item: String,
+        account: String,
+        model: String,
+    },
     /// Nothing measured the launch's account: an unread window is not an
     /// empty one.
     #[error("the lane for {item} would run on {account}, whose window nothing measured ({status})")]
@@ -571,6 +580,7 @@ impl Error {
             Error::AccountWalled { .. } => "account-walled",
             Error::AccountReserved { .. } => "account-reserved",
             Error::AccountRetired { .. } => "account-retired",
+            Error::AccountExcluded { .. } => "account-excluded",
             Error::AccountUnmeasured { .. } => "account-unmeasured",
             Error::AccountUnjudged { .. } => "account-unjudged",
             Error::HarnessLive { .. } => "harness-live",
@@ -771,6 +781,15 @@ impl Error {
                 pair("model", model.clone()),
                 pair("ends", end.ends.clone()),
                 pair("source", end.stated_by.clone()),
+            ],
+            Error::AccountExcluded {
+                item,
+                account,
+                model,
+            } => vec![
+                pair("item", item.clone()),
+                pair("account", account.clone()),
+                pair("model", model.clone()),
             ],
             Error::AccountUnmeasured {
                 item,

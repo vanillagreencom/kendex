@@ -1354,10 +1354,11 @@ pub(crate) fn named_account_room(
                 .clone()
                 .unwrap_or_else(|| "none".to_owned()),
         }),
-        PickAnswer::Excluded(judged) => Err(refused(&format!(
-            "account-excluded account={}",
-            judged.row.config_dir
-        ))),
+        PickAnswer::Excluded(_) => Err(Error::AccountExcluded {
+            item: item.to_owned(),
+            account: account.to_owned(),
+            model,
+        }),
         PickAnswer::Unjudged { cause } => Err(refused(&cause)),
         PickAnswer::CloudRepoUnset(judged) => Err(refused(&format!(
             "cloud-repo-unset account={}",

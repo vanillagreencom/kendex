@@ -108,7 +108,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
 - `launch-class-missed`: launch at `standard` or above.
 - `launch-model-missing`, `launch-effort-missing`: name the model and effort the account was judged on.
 - `permission-unrepresentable`: name a spelling the harness takes, or leave `permission` out to run the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture.
-- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3.
+- `account-spent`, `account-walled`, `account-reserved`, `account-retired`, `account-unmeasured`, `account-excluded`, `account-unjudged`: read the answer as § No lane has room does. Then choose another account, never the same one, through [lane-launch.md § Lane directive](lane-launch.md#lane-directive) step 3.
 - `cap-reached`: § Caps.
 
 ### A joined launch
@@ -295,7 +295,7 @@ For a local lane whose session has ended, run the relaunch from the checkout wit
   - Where no handoff record stands for the item, the start brief closes with one sentence: the last session ended without a handoff, so before the next step the worker reads its worktree's Git state and the branch's remote head, settles the last command it saw no result for, and restarts any wait it held.
   - A standing handoff record leaves the sentence out.
 - Before the close, it judges the record's account with the launch's judge, with the lane's own charge left out, as the runtime's own read rather than a person's named one.
-  - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-unjudged` with `cause=account-excluded`.
+  - An account the owner excludes ([settings.md](settings.md) `AGENT_RUNTIME_ACCOUNT_EXCLUDE`) refuses `account-excluded`.
   - Any other account is admitted as the launch would admit it.
 - The common recovery composer also reads the fleet decision for a Linear lane before it prepares the close. It carries the [approved Triage scope](lane-launch.md#lane-directive) into the replacement's brief. An unread or inconsistent binding refuses preparation. Locked launch checks the brief against the fleet decision again.
 - The close and launch resolve the lane's established endpoint. A lane last confirmed on the controller's recorded socket can recover there after its old server's end is proved. Recovery verifies the current controller's exact server or the server started by the fleet's own job, and the launch keeps the identity verified before the close. A predecessor whose end cannot be proved refuses `restart-predecessor-unproven`.

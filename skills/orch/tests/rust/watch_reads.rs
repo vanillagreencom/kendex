@@ -5053,6 +5053,7 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
     if !isolated_row("priority_owed_candidate_outranks_only_ready_work_it_can_displace") {
         return;
     }
+    let mut unread_state;
     for (case, priority, queued, cap, expected) in [
         ("first", Some(1), Some(3), "1", "outranked by=KEN-9"),
         ("first", Some(2), Some(3), "1", "outranked by=KEN-9"),
@@ -5082,6 +5083,9 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
             "outranked by=KEN-9",
         ),
         ("walled", Some(2), Some(3), "1", "ready"),
+        ("excluded", Some(2), Some(3), "1", "ready"),
+        ("excluded queued", Some(2), Some(3), "1", "ready"),
+        ("account unread", Some(2), Some(3), "1", "ready"),
         ("running", Some(2), Some(3), "2", "ready"),
     ] {
         let mut world = queued_world();
@@ -5089,6 +5093,7 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         let queued_resume = matches!(
             case,
             "queued with held parent"
+                | "excluded queued"
                 | "standing sandbox queued"
                 | "standing sandbox SSH"
                 | "standing sandbox started"
@@ -5100,6 +5105,9 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
         };
         let lanes = match case {
             "walled"
+            | "excluded"
+            | "excluded queued"
+            | "account unread"
             | "stopped"
             | "reserved"
             | "standing sandbox owed"
@@ -5114,7 +5122,10 @@ fn priority_owed_candidate_outranks_only_ready_work_it_can_displace() {
             | "stopped with unread parent" => {
                 let mut stopped = queue_lane(&world, "KEN-9", "stopped", None, &["src/b.sh"]);
                 stopped["checkout"] = json!(world.dir.path());
-                if case == "walled" {
+                if matches!(
+                    case,
+                    "walled" | "excluded" | "excluded queued" | "account unread"
+                ) {
                     stopped["account"] = json!(world.dir.path().join("home/.claude"));
                     stopped["model"] = json!("claude-fable-5-1");
                     stopped["effort"] = json!("high");
@@ -5229,12 +5240,44 @@ esac
                 ("LINEAR_OWNER_ASK_TEAM", "OWNER"),
                 ("LINEAR_OWNER_ASK_PROJECT", "Owner asks"),
             ]
+        } else if case.starts_with("excluded") {
+            &[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "claude")]
+        } else if case == "account unread" {
+            // The judge's own ground, the fleet's account state, reads as
+            // no directory.
+            unread_state = world.dir.path().join("account-state-file");
+            std::fs::write(&unread_state, "").unwrap();
+            &[(
+                "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
+                unread_state.to_str().unwrap(),
+            )]
         } else {
             &[]
         };
         let (ctx, tracker) =
             priority_contexts(&mut world, &items, cap, case == "walled", owner_settings);
-        let lines = run_priority_heartbeat(&world, ctx, tracker);
+        let (lines, failed) = run_priority_heartbeat(&world, ctx, tracker);
+        let account = world.dir.path().join("home/.claude");
+        let account = account.display();
+        match case {
+            "excluded" => {
+                assert!(lines.contains(&format!("owed KEN-9 state=in-progress priority=2 lane=stopped verdict=account-excluded account={account} harness=claude")), "{lines:?}");
+                assert_eq!(failed, None, "{lines:?}");
+            }
+            "excluded queued" => {
+                assert!(lines.contains(&format!("launch-queue KEN-9 verdict=account-excluded account={account} model=claude-fable-5-1")), "{lines:?}");
+                assert_eq!(failed, None, "{lines:?}");
+            }
+            "account unread" => {
+                assert!(lines.contains(&"owed KEN-9 state=in-progress priority=2 lane=stopped verdict=unjudged harness=claude".to_owned()), "{lines:?}");
+                let failed = failed.unwrap_or_default();
+                assert!(
+                    failed.contains("owed-launch-unread item=KEN-9 key=account-unjudged"),
+                    "{failed}"
+                );
+            }
+            _ => {}
+        }
         if expected == "no room" {
             assert!(
                 !lines
@@ -5504,14 +5547,16 @@ exec "$here/linear" "$@"
 
 fn priority_heartbeat(world: &mut World, items: &[Value], cap: &str, walled: bool) -> Vec<String> {
     let (ctx, tracker) = priority_contexts(world, items, cap, walled, &[]);
-    run_priority_heartbeat(world, ctx, tracker)
+    run_priority_heartbeat(world, ctx, tracker).0
 }
 
+/// The release and heartbeat lines of one pass, and the heartbeat's
+/// failure.
 fn run_priority_heartbeat(
     world: &World,
     ctx: heartbeat::Context,
     tracker: tracker::Context,
-) -> Vec<String> {
+) -> (Vec<String>, Option<String>) {
     let wall = SINCE_EPOCH + 1000;
     let mut baseline = Baseline::default();
     let clock = FakeClock::new();
@@ -5537,10 +5582,11 @@ fn run_priority_heartbeat(
         &clock,
         wall,
     );
-    rendered(&release)
+    let lines = rendered(&release)
         .into_iter()
         .chain(rendered(&result))
-        .collect()
+        .collect();
+    (lines, result.failed)
 }
 
 /// The records and mailboxes of `world`, by path: the fleet record, the
