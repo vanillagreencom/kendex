@@ -2176,6 +2176,41 @@ Start of Prompt Indicator
         assert_eq!(below_last_turn(screen), "some answer\n› ");
     }
 
+    #[test]
+    fn pi_1_9_1_working_screens_confirm_and_radius_intro_does_not() {
+        // Crops of Pi 1.9.1 tmux captures while a turn was in progress.
+        let stock = r#"── ⠙ Working ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"#;
+        let regular = r#"● kendex (🌳 ken-6472*) Copilot / Opus 5.5 / medium 1M ──────────────────────────────────────────────────────────── 100%
+π"#;
+        let radius_intro = r#"                              ⡀                  Radius extends your Pi
+                               ⠄
+  ⠠                                Curated frontier and open models, language, image              ⡀
+                        ⠈ ⠠         and decision models, from hand-picked providers
+⠐                     ⠄
+                ⠈                                   enter to sign up
+                                                                                                                     ⠠
+        ⠈                                           escape to return               ⠁                            ⢀
+                                                ⠄             ⠐                             ⠁"#;
+        let unjudged = State::Unjudged {
+            cause: "composer-undrawn".to_owned(),
+        };
+
+        for (name, screen, state) in [
+            ("stock", stock, &State::Working),
+            ("regular with pi-qol", regular, &State::Working),
+            ("radius intro", radius_intro, &unjudged),
+            ("empty", "", &unjudged),
+        ] {
+            assert_eq!(
+                &judge(screen, Harness::Pi, &ProcessReading::HarnessUp, None),
+                state,
+                "{name}"
+            );
+        }
+    }
+
     const PI_RULE: &str = "────────────────────────────────────────────────";
     const PI_PROMPT_LINE: &str = "~/dev/work (main)";
 

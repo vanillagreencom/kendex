@@ -1663,7 +1663,7 @@ fn hosted_launch(
         hosted_command(
             r,
             &created,
-            &intent,
+            intent,
             &brief,
             client,
             claude_launch_consent,
@@ -1948,16 +1948,23 @@ fn hosted_intent(
 fn hosted_command(
     r: &LaunchLane,
     created: &hosted::Created,
-    intent: &LaunchIntent,
+    mut intent: LaunchIntent,
     brief: &str,
     client: Client,
     claude_launch_consent: bool,
     ssh: &SshClient,
 ) -> Result<LaunchCommand> {
+    if intent.harness == Harness::Pi && matches!(client, Client::Detached) {
+        // Pi 1.9.1's first-run Radius animation hides the working pane in
+        // fullscreen mode. Detached confirmation needs the live drawing.
+        intent
+            .extra_args
+            .extend(["--tui-mode".to_owned(), "regular".to_owned()]);
+    }
     let mut remote = if claude_launch_consent {
-        agent_runtime::launch::build_with_hosted_claude_consent(intent)?
+        agent_runtime::launch::build_with_hosted_claude_consent(&intent)?
     } else {
-        agent_runtime::launch::build(intent)?
+        agent_runtime::launch::build(&intent)?
     };
     if let Some(index) = remote.brief_arg {
         remote.args[index] = brief.to_owned();
@@ -3848,6 +3855,76 @@ mod tests {
                 command.env.get(state::LANE_ATTEMPT_ENV).map(String::as_str),
                 Some("launch-session:KEN-1:probe")
             );
+        }
+    }
+
+    #[test]
+    fn only_detached_hosted_pi_starts_in_regular_mode() {
+        let cwd = PathBuf::from("/w/KEN-7");
+        let request = request("account", &cwd);
+        let created = hosted::Created {
+            target: "lane.example".to_owned(),
+            path: cwd.display().to_string(),
+            prefix: "launch-on-host".to_owned(),
+            preparing: false,
+            proof: None,
+            pi_root: None,
+            pi_home: None,
+            copilot_home: None,
+            read_prefix: None,
+            unrebased: false,
+            notices: Default::default(),
+        };
+        let ssh = SshClient {
+            program: "ssh".to_owned(),
+            connect: "ConnectTimeout=5".to_owned(),
+        };
+        for (harness, client, mode) in [
+            (Harness::Pi, Client::Detached, Some("regular")),
+            (Harness::Pi, Client::Window, None),
+            (Harness::Claude, Client::Detached, None),
+            (Harness::Codex, Client::Detached, None),
+            (Harness::Copilot, Client::Detached, None),
+        ] {
+            let intent = LaunchIntent {
+                harness,
+                home: None,
+                account: None,
+                cwd: cwd.clone(),
+                model: None,
+                effort: None,
+                agent: None,
+                repo: None,
+                permission: Permission::Native,
+                question_tool: QuestionTool::Off,
+                compaction: lane_compaction(harness),
+                brief: agent_runtime::launch::Brief::File { path: cwd.clone() },
+                resume: None,
+                session_id: None,
+                env: Default::default(),
+                env_remove: Vec::new(),
+                compaction_env: None,
+                extra_args: Vec::new(),
+                program: None,
+                grants: None,
+                claude_sign_in: None,
+                context_tier: Default::default(),
+            };
+            let command = hosted_command(
+                &request,
+                &created,
+                intent,
+                "opening-brief",
+                client,
+                false,
+                &ssh,
+            )
+            .unwrap();
+            let line = command.args.last().unwrap().strip_suffix('\'').unwrap();
+            let (words, brief) = line.rsplit_once(' ').unwrap();
+            assert_eq!(brief, "opening-brief", "{harness:?} {client:?}");
+            let mode_word = words.split_once(" --tui-mode ").map(|(_, mode)| mode);
+            assert_eq!(mode_word, mode, "{harness:?} {client:?}");
         }
     }
 
