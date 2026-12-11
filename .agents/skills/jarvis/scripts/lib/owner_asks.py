@@ -76,7 +76,12 @@ PAGE_ROW_FIELDS = {
     "title": "Request preview title for an ask with a confirmed issue",
     "summary": "Request preview summary for an ask with a confirmed issue",
     "statusText": "Clarification, approval instructions or an unconfirmed link",
+    "answer": "The owner's last accepted Reply or Done: text, shortened past ANSWER_CHARS, and at, when the main accepted it",
 }
+# The row keeps a bounded copy of the owner's words, so one long answer cannot
+# push its row past PAGE_BYTES and leave the whole list unavailable. JSON
+# spends at most six bytes on a character, so the copy stays under half a page.
+ANSWER_CHARS = 1000
 # Both first pages reuse one collection, including when it is partial.
 COLLECTION_SECONDS = 60
 # A Done click is the owner's claim. The delegate who reads it decides
@@ -1819,15 +1824,15 @@ def presentation_links(mailboxes):
     return links
 
 
+def fit(value, limit):
+    return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
+
+
 def issue_preview(text, evidence):
     question = " ".join(text.split())
     title, *remaining = re.split(r"(?<=[.!?])\s+", question, maxsplit=1)
     rest = remaining[0] if remaining else ""
     summary = "Required evidence: " + " ".join(evidence.split()) if evidence else rest
-
-    def fit(value, limit):
-        return value if len(value) <= limit else value[:limit - 1].rstrip() + "…"
-
     return fit(title, 160), fit(summary, 220)
 
 
@@ -1950,7 +1955,10 @@ class OwnerAsks:
                 self.session.write(state)
         own_roots = {mailbox["root"] for mailbox in source["mailboxes"] if mailbox["own"]}
         for key, row in rows.items():
-            shown, until = self.shown(state["deltas"].get(key, {}), now)
+            delta = state["deltas"].get(key, {})
+            shown, until = self.shown(delta, now)
+            if "answer" in delta:
+                row["answer"] = delta["answer"]
             route = routes[key]
             own = route["destination"] == "local" and route["root"] in own_roots
             allowed = not source.get("homeUnread") or own
@@ -1967,7 +1975,7 @@ class OwnerAsks:
 
     @staticmethod
     def shown(delta, now):
-        """A row's state and snooze time from its delta: a live snooze, else a Done claim, else open."""
+        """A row's state and snooze time from its delta: a live snooze, else an owner answer, else open."""
         until = delta.get("until")
         if until is not None and instant(until) > now:
             return "snoozed", until
@@ -2224,14 +2232,14 @@ class OwnerAsks:
         if not delivered:
             entry["receipt"] = self.receipt(request, "refused", "closed",
                                             "This ask is closed in its mailbox, so this request added nothing to it.")
-        elif payload["action"] == "done":
-            # The claim replaces any snooze. The row stays checking until a
-            # complete read omits it: the delegate closed it.
-            state["sequence"] += 1
-            state["deltas"][key] = {"checking": True}
-            entry["receipt"] = self.receipt(request, "accepted", "checking")
         else:
-            entry["receipt"] = self.receipt(request, "accepted", self.shown(state["deltas"].get(key, {}), self.clock())[0])
+            # A Reply or Done leaves the ask open in its mailbox. The answer
+            # replaces any snooze, and the row stays checking with the owner's
+            # words until a complete read omits it: the asker closed it.
+            state["sequence"] += 1
+            answer = {"text": fit(request.get("text", ""), ANSWER_CHARS), "at": iso(self.clock())}
+            state["deltas"][key] = {"checking": True, "answer": answer}
+            entry["receipt"] = self.receipt(request, "accepted", "checking")
         self.session.write(state)
         return entry["receipt"]
 
