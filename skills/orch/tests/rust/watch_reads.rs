@@ -3414,6 +3414,57 @@ exec "$root/gh" "$@"
 }
 
 #[test]
+fn terminal_close_retries_unread_checklist_history() {
+    if !isolated_row("terminal_close_retries_unread_checklist_history") {
+        return;
+    }
+    const HISTORY: &str = "issues description-history";
+    let mut world = terminal_box_world();
+    world.gh(
+        TERMINAL_BOX_PULL,
+        terminal_pull_with_evidence(
+            "## Done-when evidence\n1: tests/a.rs first_row\n2: tests/a.rs second_row\n",
+        ),
+    );
+    let history = world.linear_replies[HISTORY].clone();
+    world.linear(HISTORY, json!({"exit": 1, "stderr": "Linear HTTP 502"}));
+    let clock = FakeClock::new();
+    let mut body = tracker::body(world.context(world.settings(&[]), None));
+    let mut baseline = Baseline::default();
+
+    let first = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1000).unwrap();
+    let row = baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1").unwrap();
+    assert!(
+        row.starts_with("held|refused boxes-unsettled:")
+            && row.contains(r#"("cause", "evidence-history-unread")"#),
+        "{row}"
+    );
+    assert!(rendered(&first).is_empty(), "{:?}", rendered(&first));
+    assert_eq!(world.fleet()["lanes"][0]["status"], "parked");
+    assert!(
+        !world
+            .linear_calls()
+            .iter()
+            .any(|call| call.starts_with("issues complete KEN-1 "))
+    );
+
+    world.linear(HISTORY, history);
+    let next = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
+    assert!(next.events.iter().any(|event| matches!(
+        event,
+        Event::LaneClosed { item } if item == "KEN-1"
+    )));
+    assert_eq!(world.fleet()["lanes"][0]["status"], "done");
+    assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, "KEN-1"), None);
+    let calls = world.linear_calls();
+    let complete = calls
+        .iter()
+        .find(|call| call.starts_with("issues complete KEN-1 "))
+        .unwrap_or_else(|| panic!("no completion: {calls:?}"));
+    assert!(complete.contains(" --done-when-met 1,2 "), "{complete}");
+}
+
+#[test]
 fn a_terminal_close_whose_effect_fails_is_said_refused_not_closed() {
     let harness = Owned::sleep();
     let mut world = World::new();
