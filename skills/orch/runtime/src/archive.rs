@@ -632,7 +632,7 @@ impl CloseOutDelivery {
         &self,
         site: ReleaseSite<'_>,
         delivery: &state::BoxDelivery,
-        prepare: impl FnOnce(&record::Document) -> Result<T>,
+        prepare: impl FnOnce(&record::Document) -> Result<(T, Option<PathBuf>)>,
         finish: impl FnOnce(T, &Path, record::Document, Value) -> Result<R>,
     ) -> Result<R> {
         record::locked(
@@ -653,7 +653,7 @@ impl CloseOutDelivery {
         &self,
         site: ReleaseSite<'_>,
         delivery: &state::BoxDelivery,
-        prepare: impl FnOnce(&record::Document) -> Result<T>,
+        prepare: impl FnOnce(&record::Document) -> Result<(T, Option<PathBuf>)>,
         finish: impl FnOnce(T, &Path, record::Document, Value) -> Result<R>,
     ) -> Result<R> {
         let ReleaseSite {
@@ -743,14 +743,19 @@ impl CloseOutDelivery {
             save_close_doc(target, doc)?;
             Ok((prepared, target, stamp, candidates))
         })?;
-        let (prepared, target, mut stamp, candidates) = plan;
+        let ((prepared, archive), target, mut stamp, candidates) = plan;
         let merge = if candidates.is_empty() {
             Ok(None)
         } else {
             checkpoint_merge(project, path, item, delivery)
         };
+        let superseded = || {
+            let archive = archive.as_deref().map(Path::to_string_lossy);
+            let mut fields = vec![("item", item)];
+            fields.extend(archive.as_deref().map(|path| ("archive", path)));
+            refused("checkpoint-release-superseded", &fields)
+        };
         let current = || -> Result<_> {
-            let superseded = || refused("checkpoint-release-superseded", &[("item", item)]);
             if target != path && state::load(path)?.is_some() {
                 return Err(superseded());
             }
@@ -776,7 +781,6 @@ impl CloseOutDelivery {
                 }
             };
             record::locked(path, locking, || -> Result<()> {
-                let superseded = || refused("checkpoint-release-superseded", &[("item", item)]);
                 let (mut doc, mut journal) = match current() {
                     Ok(current) => current,
                     Err(error) => {
@@ -831,7 +835,7 @@ impl CloseOutDelivery {
                     locking,
                 },
                 delivery,
-                |_| Ok(()),
+                |_| Ok(((), None)),
                 |(), target, doc, stamp| save_confined_stamp(target, doc, &stamp),
             );
         }
@@ -990,11 +994,9 @@ pub fn close_out(
                     extra,
                     close.now,
                 )?;
-                let archived_state = prepared
-                    .archive
-                    .is_some()
-                    .then(|| state_before_release(doc.clone()));
-                Ok((prepared, archived_state))
+                let archive = prepared.archive.clone();
+                let archived_state = archive.is_some().then(|| state_before_release(doc.clone()));
+                Ok(((prepared, archived_state), archive))
             },
             |(prepared, archived_state), _, doc, stamp| {
                 if archived_state.is_some_and(|archived| archived != state_before_release(doc)) {
@@ -1844,9 +1846,30 @@ mod checkpoint_tests {
         }
         // A confirmed delete after plain archive can strengthen its matching receipt.
         std::fs::write(root.join("return-reply"), "").unwrap();
-        let ended = interrupted.stamp_confined(&project, &path, ITEM, locking);
-        assert_eq!(ended.unwrap_err().key(), "checkpoint-release-superseded");
+        std::fs::write(state_dir.join("KEN-1.proof"), "proof").unwrap();
+        let archive_root = root.join("superseded-archives");
+        let error = close_out(
+            &ArchiveRoot::Configured(archive_root.clone()),
+            &project,
+            &state_dir,
+            ITEM,
+            &[],
+            locking,
+            interrupted,
+        )
+        .unwrap_err();
+        assert_eq!(error.key(), "checkpoint-release-superseded");
         assert!(root.join("archived-during-push").exists());
+        let archives = super::read_dir(&archive_root.join("project/oversee")).unwrap();
+        let [archive] = archives.as_slice() else {
+            panic!("expected one prepared archive, got {archives:?}");
+        };
+        assert!(archive.is_file());
+        let fields = error.fields();
+        assert!(
+            fields.contains(&("archive".into(), archive.to_str().unwrap().into())),
+            "{fields:?}"
+        );
         assert_eq!(outcome(&read(&receipt), INTERRUPTED)["status"], "deleted");
         std::fs::remove_file(root.join("abandon")).unwrap();
         let retried = close("example/project", "interrupted");
