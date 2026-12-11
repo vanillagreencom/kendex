@@ -1162,6 +1162,33 @@ fn assert_viewers_follow_successor(held: bool, retained: bool) {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
+        // The job writes the held outcome, then sends the notice it owes,
+        // and a reconcile defers to it until it exits. The mail program
+        // keeps it at that send until released, so this wait is exercised
+        // on every run.
+        let job = || {
+            let standing = read();
+            let intent: agent_runtime::intent::Intent =
+                serde_json::from_value(standing["intents"][0].clone()).unwrap();
+            (agent_runtime::effects::owner(&intent), standing)
+        };
+        let (owner, standing) = job();
+        assert!(matches!(owner, Reading::Live(_)), "{standing}");
+        std::fs::write(cwd.join(MAIL_RELEASE), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (owner, standing) = job();
+            match owner {
+                Reading::Gone => break,
+                Reading::Live(_) => {}
+                Reading::Unreadable { cause } => panic!("job owner {cause}: {standing}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the job did not exit: {standing}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let reconciled = transfer_command(&cwd)
             .args(["controller", "reconcile", "--record"])
             .arg(&record)
@@ -1176,6 +1203,12 @@ fn assert_viewers_follow_successor(held: bool, retained: bool) {
             "{}",
             isolation::stderr(&reconciled)
         );
+        // A reconcile that defers or refuses still exits 0: only its reply
+        // says whether it moved the intent.
+        let reply: Value = serde_json::from_slice(&reconciled.stdout).unwrap();
+        let moved = &reply["result"]["reconciled"][0];
+        assert_eq!(moved["intent"]["id"], state["intents"][0]["id"], "{reply}");
+        assert_eq!(moved["intent"]["outcome"], "confirmed", "{reply}");
         read()
     } else {
         state
@@ -1197,6 +1230,9 @@ fn assert_viewers_follow_successor(held: bool, retained: bool) {
         assert_eq!(current(viewer), after, "{viewer} after succession");
     }
 }
+
+/// The file whose presence lets the transfer fixture's mail program answer.
+const MAIL_RELEASE: &str = "mail-release";
 
 fn transfer_to_answering_claude(
     mux: &PrivatePane,
@@ -1256,7 +1292,20 @@ done
     );
     std::fs::write(&brief, "take over\n").unwrap();
     std::fs::write(&handoff, "Start here: generation=1\n").unwrap();
-    write_executable(&mail, "#!/bin/sh\nprintf '%s\\n' '{\"ok\":true}'\n");
+    let release = cwd.join(MAIL_RELEASE);
+    if !held {
+        std::fs::write(&release, "").unwrap();
+    }
+    write_executable(
+        &mail,
+        format!(
+            // A test that fails before the release removes `cwd`, which
+            // frees the job at once rather than at the runtime's notice bound.
+            "#!/bin/sh\nwhile [ ! -e {release} ]; do [ -d {cwd} ] || exit 1; sleep 0.02; done\nprintf '%s\\n' '{{\"ok\":true}}'\n",
+            release = shell_quote(release.to_str().unwrap()),
+            cwd = shell_quote(cwd.to_str().unwrap()),
+        ),
+    );
     std::fs::write(&request, json!({
         "expected": expected, "cause": if held { "live" } else { "dead" }, "session": mux.session, "brief_file": brief,
         "successor": {"harness": "claude", "account": home, "cwd": cwd, "permission": "bypass", "handoff": handoff},
