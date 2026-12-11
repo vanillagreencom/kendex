@@ -390,15 +390,18 @@ class OwnerAsksContract(unittest.TestCase):
         current = self.page()
         self.assertEqual(self.source.collections, 3)
         self.assertEqual(current["activeCount"], 1)
-        # A delivery settles only in a new read, so the next action reads
-        # every source twice, and the list after it takes that read.
+        # A delivery settles only in a new read, so the next first page reads
+        # the sources inside the window, and an action from that page and the
+        # list after it take that read.
         self.assertEqual(self.act("reply", current["rows"][0], "reply", text="Yes")["kind"], "accepted")
         self.assertEqual((self.source.collections, self.source.rereads), (3, 4))
-        snooze = self.later(current["rows"][0], "after-reply", until=owner_asks.iso(self.now + 3600))
+        answered = self.page()
+        self.assertEqual((self.source.collections, answered["rows"][0]["state"]), (4, "checking"))
+        snooze = self.later(answered["rows"][0], "after-reply", until=owner_asks.iso(self.now + 3600))
         self.assertEqual((snooze["kind"], snooze["state"]), ("accepted", "snoozed"))
-        self.assertEqual((self.source.collections, self.source.rereads), (5, 4))
+        self.assertEqual((self.source.collections, self.source.rereads), (4, 6))
         self.page()
-        self.assertEqual(self.source.collections, 5)
+        self.assertEqual(self.source.collections, 4)
 
     def test_partial_collection_warnings_survive_a_page_walk(self):
         self.source.data = projection(str(self.home), 40)
@@ -1169,7 +1172,7 @@ class PublicOwnerAsks(MailWorld):
             self.assertEqual((result.returncode, receipt["kind"]), (0, "accepted"), result.stderr)
             result, page = self.run_cli()
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual([listed["state"] for listed in page["rows"] if listed["id"] == row["id"]], ["open"])
+            self.assertEqual([listed["state"] for listed in page["rows"] if listed["id"] == row["id"]], ["checking"])
             pending = self.command([mail, "pending", "--item", "overseer", "--to", "owner"], self.home)
             pending.check_returncode()
             self.assertIn(ask, {json.loads(line)["id"] for line in pending.stdout.splitlines()})
