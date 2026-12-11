@@ -64,7 +64,7 @@ PAGE_ROW_FIELDS = {
     "revision": "Revision of the containing page",
     "kind": "jarvis-ask or fleet-approval",
     "what": "Decision text or task action with any required evidence, shortened for an issue preview when present",
-    "askedBy": "Original author, with id and name",
+    "askedBy": "Original author, with id and name. The name is '<repository> overseer' or 'Jarvis'",
     "askedAt": "Original request time",
     "link": "HTTP conversation link with label and url, or null",
     "threadRef": "Opaque conversation reference",
@@ -1843,6 +1843,14 @@ def ask_identity(destination, root, ask):
     return ["mailbox", origin, ask["id"]] if origin else ["mailbox", destination, root, ask["id"]]
 
 
+def asker(mailbox):
+    """The name the owner knows an ask in MAILBOX by. Every owner ask is from
+    an overseer, so the envelope's `from` cannot tell them apart: the home's
+    own overseer is Jarvis, and any other is its repository's, named by the
+    last segment of the root."""
+    return "Jarvis" if mailbox.get("own") else mailbox["root"].rpartition("/")[2] + " overseer"
+
+
 def home_copy_refs(source):
     return {ask["source_ref"] for mailbox in source["mailboxes"] if mailbox.get("own")
             for ask in mailbox["asks"] if isinstance(ask.get("source_ref"), str)}
@@ -1867,6 +1875,10 @@ def source_rows(source):
     # An open copy in the home's own mailbox replaces the original its
     # source_ref names. Another mailbox's asks hide nothing from the owner.
     copied = home_copy_refs(source) | set(source.get("knownHomeCopies", ()))
+    # A copy in the home's own mailbox asks the original's question, so it
+    # names the original's asker while that original is in the read.
+    originals = {encoded(ask_identity(mailbox["destination"], mailbox["root"], ask)): asker(mailbox)
+                 for mailbox in source["mailboxes"] if not mailbox.get("own") for ask in mailbox["asks"]}
     for mailbox in source["mailboxes"]:
         destination, root = mailbox["destination"], mailbox["root"]
         for ask in mailbox["asks"]:
@@ -1890,8 +1902,11 @@ def source_rows(source):
             title = (ask.get("do") or ask["text"]) if ask_type == "task" else ask["text"]
             evidence = ask.get("evidence") if ask_type == "task" else None
             what = title + ("\n\nRequired evidence: " + evidence if evidence else "")
+            name = asker(mailbox)
+            if mailbox.get("own") and isinstance(ask.get("source_ref"), str):
+                name = originals.get(ask["source_ref"], name)
             add(identity, "fleet-approval" if ask.get("draft") else "jarvis-ask",
-                what, {"id": ask["from"], "name": ask["from"]}, ask["at"], link, identity, route)
+                what, {"id": ask["from"], "name": name}, ask["at"], link, identity, route)
             row = rows[digest(identity)]
             row["askType"] = ask_type
             if issue_url and not reserved:

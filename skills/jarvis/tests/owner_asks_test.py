@@ -204,11 +204,18 @@ class OwnerAsksContract(unittest.TestCase):
             {"destination": "ssh:fixture", "root": "/home/overseer/dev/other", "own": False, "asks": other,
              "outward": {"rows": []}},
         ]}
-        shown = {row["what"] for row in self.page()["rows"]}
+        askers = {row["what"]: row["askedBy"]["name"] for row in self.page()["rows"]}
         for original, home_ref, other_ref, expected in cases:
             with self.subTest(original=original["id"]):
-                self.assertEqual(original["text"] in shown, expected)
-        self.assertLessEqual({row["text"] for row in own + other}, shown)
+                self.assertEqual(original["text"] in askers, expected)
+        self.assertLessEqual({row["text"] for row in own + other}, askers.keys())
+        # A home copy names its original's repository overseer, or Jarvis
+        # when the original is not in the read. Every other ask names the
+        # repository whose mailbox holds it.
+        self.assertEqual(askers, {
+            "Home copy 0": "kendex overseer", "Home copy 1": "kendex overseer", "Home copy 2": "kendex overseer",
+            "Home copy 4": "Jarvis", "Other copy 3": "other overseer",
+            "Foreign-named original": "kendex overseer", "Other original": "kendex overseer"})
 
     def test_task_preview_and_identity_survive_an_origin_move(self):
         self.source.data = data = mailbox_projection(str(self.home))
