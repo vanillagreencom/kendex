@@ -1730,13 +1730,15 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
 /// windows, of each window's room weighted by its own reset bonus
-/// `2 - hours to that window's reset / that window's length`, the ratio
-/// held between 0 and 1. Room left at a reset is lost, so a week 10 hours from its
-/// reset earns nearly twice its room and one 141 hours away little more
-/// than its room. It lies between the `headroom` and twice it, so among
-/// accounts with comparable room the sooner reset is tried first and no
-/// reset time buys a launch past the bound, and it never rises as any
-/// window's usage does.
+/// (`reset_bonus`): one plus the share of that window already gone at its
+/// reset. Room left at a reset is lost, so among accounts with comparable
+/// room the room nearer the end of its own window is tried first: a week
+/// 10 hours from its reset earns nearly twice its room and one 141 hours
+/// away little more than its room. A sooner reset wins only between
+/// windows of the same length; a 5-hour window four hours from its reset
+/// earns 1.2 times its room, a week 24 hours from its reset 1.86 times. The
+/// score lies between the `headroom` and twice it, so no reset time buys a
+/// launch past the bound, and it never rises as any window's usage does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
     pub headroom: f64,
@@ -2659,7 +2661,7 @@ fn judge(
         };
         // Each window's room weighted by its own reset, the least ranking
         // the account: weighting only the deciding window's room would let
-        // more spending on a window with a sooner reset raise the score as
+        // more spending on a window with a larger reset bonus raise the score as
         // that window takes over the decision.
         match &spent {
             Some(_) => projection.as_ref().map(weighted),
@@ -3740,15 +3742,19 @@ mod tests {
     ///   measured; the Opus window at 79 burns the set 5 × 5/168 for each of
     ///   15 sessions and leaves less room under a bound of 81.
     /// - Account a's 5-hour window decides its room and resets in half an
-    ///   hour; account b's week decides with more room, a hundred hours to
-    ///   its reset, and outweighs a's week at that same reset.
+    ///   hour, and its weighted room there, 35 at 1.9 times, ranks a at
+    ///   66.5 below its week's 70.0; account b's week decides with more
+    ///   room, a hundred hours to its reset, and its weighted 77.05
+    ///   outweighs a's 5-hour room.
     /// - Account p's 5-hour window resets in half an hour, so its smaller
-    ///   room there outweighs account q's, whose 5-hour window resets in
-    ///   nearly five hours; p's week, with less room than q's, ranks it.
+    ///   room there, 40 at 1.9 times, outweighs account q's 45 at 1.02
+    ///   times, whose 5-hour window resets in nearly five hours: each
+    ///   account ranks by its 5-hour window, p at 76 over q at 45.9.
     /// - Account s reads 60 points of room with its week 10 hours from its
-    ///   reset, and its one lane's measured burn projects that room to 52;
-    ///   account l reads 61 with its week 141 hours away. The room s would
-    ///   lose at its reset outweighs l's point more.
+    ///   reset, and its one lane's measured burn with the candidate's hour
+    ///   projects that room to 44; account l reads 61 with its week 141
+    ///   hours away and projects 60.85. The room s would lose at its reset,
+    ///   85.38 weighted, outweighs l's more room at 70.63.
     #[test]
     fn the_least_projected_room_decides_and_the_least_weighted_room_ranks_the_account() {
         let now = 1_800_000_000;
