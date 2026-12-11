@@ -123,7 +123,9 @@ pub const WATCH_TAIL_LINES_KEY: &str = "ORCH_WATCH_TAIL_LINES";
 pub const WATCH_PREPARE_SECS_KEY: &str = "ORCH_WATCH_PREPARE_SECS";
 /// Seconds a sent directive may stay unread before `directive-unread`.
 pub const DIRECTIVE_UNREAD_SECS_KEY: &str = "ORCH_DIRECTIVE_UNREAD_SECS";
-/// Seconds since `running_at` with no status file before `start-stalled`.
+/// Seconds since `running_at` with no status file before `start-stalled`,
+/// or since the attempt's start (`session_since`, else `launched_at`) for a
+/// lane left `preparing` with no `running_at` after its launch ended.
 pub const WATCH_START_STALL_SECS_KEY: &str = "ORCH_WATCH_START_STALL_SECS";
 /// Seconds a cloud lane's head and status may stand before `lane-stalled`.
 pub const WATCH_LANE_STALL_SECS_KEY: &str = "ORCH_WATCH_LANE_STALL_SECS";

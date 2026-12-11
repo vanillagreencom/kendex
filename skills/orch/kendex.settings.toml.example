@@ -656,8 +656,10 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # before the watch reports it as lane-prepare-stuck.
 # ORCH_WATCH_PREPARE_SECS = "1800"
 
-# Seconds after a lane's record goes running, at a launch or a relaunch,
-# before the watch reports a lane that shows no start as start-stalled. What
+# Seconds after a lane's record goes running, at a launch or a relaunch, or
+# after the attempt began (session_since, else launched_at) for a lane left
+# preparing with no running_at once its launch ended, before the watch
+# reports a lane that shows no start as start-stalled. What
 # counts as a start on each host kind:
 # references/oversee-events.md § Event kinds, start-stalled.
 # ORCH_WATCH_START_STALL_SECS = "600"

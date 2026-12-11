@@ -164,32 +164,81 @@ fn claude_autocompact_default(slice: &str) -> bool {
         && rows.any(|row| row == "Autocompact now defaults to 400k tokens")
 }
 
+/// A row of a drawn dialog: the whole row, or a row between a fixed start
+/// and end around a value such as an account.
+#[derive(Clone, Copy)]
+enum Drawn {
+    Is(&'static str),
+    Around(&'static str, &'static str),
+}
+
+impl Drawn {
+    fn matches(self, row: &str) -> bool {
+        match self {
+            Drawn::Is(text) => row == text,
+            Drawn::Around(start, end) => {
+                row.len() > start.len() + end.len() && row.starts_with(start) && row.ends_with(end)
+            }
+        }
+    }
+}
+
 /// Claude Code's question before it continues a session another account
-/// started (added in 2.1.339, with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` to
-/// turn it off), and the confirmation behind its copy choice, as read in
-/// two lane panes resumed on another account. No hook event reports either,
-/// their choices are unnumbered and no footer under them was recorded, so
-/// the `ASKING` rule cannot be relied on: the rows are read here, before
-/// that rule, as the other startup questions are. The chosen row carries
-/// the chooser's `❯`.
+/// started, and the confirmation behind its copy choice: each as its
+/// question rows, then its choices in drawn order, from two lane panes
+/// resumed on another account.
+const ACCOUNT_SWITCH: &[(&[Drawn], &[Drawn])] = &[
+    (
+        &[
+            Drawn::Around("Started as ", ""),
+            Drawn::Around("Logged in as ", ""),
+        ],
+        &[
+            Drawn::Is("Exit Claude Code"),
+            Drawn::Is("Change login"),
+            Drawn::Around("Copy to ", " and continue"),
+        ],
+    ),
+    (
+        &[Drawn::Around("Copy this session to ", "?")],
+        &[Drawn::Is("Continue"), Drawn::Is("Go Back")],
+    ),
+];
+
+/// Whether [`ACCOUNT_SWITCH`] holds the pane: a dialog's rows end the
+/// slice, blank rows aside, and one choice carries the chooser's `❯`, so a
+/// reply that quotes the dialog above the composer is not read as one. No
+/// hook event reports either question, their choices are unnumbered and no
+/// footer under them was recorded, so the `ASKING` rule cannot be relied
+/// on: the rows are read here, before that rule, as the other startup
+/// questions are.
+///
+/// Claude Code 2.1.339 added the question and
+/// `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`, which the launch sets. This reader
+/// guards a Claude Code that draws the question without honoring the
+/// variable, so such a launch ends unconfirmed naming `account-switch`.
+/// Remove it when the fleet's reading shows the variable suppresses the
+/// question on every supported Claude Code, or when the question's drawing
+/// changes.
 fn claude_account_switch(slice: &str) -> bool {
     let rows: Vec<&str> = slice
         .lines()
-        .map(|row| {
-            let row = row.trim();
-            row.strip_prefix('❯').unwrap_or(row).trim_start()
-        })
+        .map(str::trim)
+        .filter(|row| !row.is_empty())
         .collect();
-    let after = |at: usize, choices: &[&str]| {
-        choices
+    ACCOUNT_SWITCH.iter().any(|&(question, choices)| {
+        let Some(at) = rows.len().checked_sub(question.len() + choices.len()) else {
+            return false;
+        };
+        let (asked, offered) = rows[at..].split_at(question.len());
+        asked
             .iter()
-            .all(|choice| rows[at + 1..].iter().any(|row| row == choice))
-    };
-    rows.iter().enumerate().any(|(at, row)| {
-        (row.starts_with("Started as ") && after(at, &["Exit Claude Code", "Change login"]))
-            || (row.starts_with("Copy this session to ")
-                && row.ends_with('?')
-                && after(at, &["Continue", "Go Back"]))
+            .zip(question)
+            .all(|(row, want)| want.matches(row))
+            && offered.iter().zip(choices).all(|(row, want)| {
+                want.matches(row.strip_prefix('❯').map_or(*row, str::trim_start))
+            })
+            && offered.iter().filter(|row| row.starts_with('❯')).count() == 1
     })
 }
 
@@ -1241,6 +1290,9 @@ mod tests {
 
     Continue
   ❯ Go Back";
+        // The idle composer and footer the `claude-tmux-idle` capture draws,
+        // its rules shortened, under a reply that quotes the dialog.
+        let composer = "\n\n─────────────────────────────────────────────\n❯\u{a0}\n─────────────────────────────────────────────\n  claude (🌳 master*) Sonnet 5.5\n  ⏸ manual mode on\n";
         let named = State::Asking {
             dialog: Dialog::AccountSwitch,
         };
@@ -1248,6 +1300,7 @@ mod tests {
         for (input, harness, want_named) in [
             (question.to_owned(), Harness::Claude, true),
             (confirmation.to_owned(), Harness::Claude, true),
+            (format!("{question}\n\n"), Harness::Claude, true),
             (
                 question.replace("    Change login\n", ""),
                 Harness::Claude,
@@ -1263,12 +1316,25 @@ mod tests {
                 Harness::Claude,
                 false,
             ),
+            (
+                question.replace("  ❯ Exit", "    Exit"),
+                Harness::Claude,
+                false,
+            ),
             (question.to_owned(), Harness::Codex, false),
         ] {
             assert_eq!(
                 judge(&input, harness, &ProcessReading::HarnessUp, None) == named,
                 want_named,
                 "{harness} {input}"
+            );
+        }
+        for quoted in [question, confirmation] {
+            let screen = format!("{quoted}{composer}");
+            assert_eq!(
+                judge(&screen, Harness::Claude, &ProcessReading::HarnessUp, None),
+                State::Idle,
+                "{screen}"
             );
         }
     }

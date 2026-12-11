@@ -3861,7 +3861,11 @@ pub(crate) fn compose_relaunch(
 /// fetch that failed is `start-stall-unread`, the pass's failure and no line;
 /// a lane whose worktree the host no longer has is left), and a `files=none`
 /// kind, a cloud session, by its pull request (`hosted::cloud_start_stall`).
-/// A lane never `running` is judged by [`unstarted_stall`].
+/// A local or `files=verb` lane never `running` is judged by
+/// [`unstarted_stall`]. A `files=none` lane never `running` is left: a
+/// cloud session whose create went unanswered can still push or open its
+/// pull request, and the directive a `start-stalled` line asks for needs a
+/// recorded session.
 fn start_stall(
     lane: &Lane,
     pass: &Pass,
@@ -3870,14 +3874,16 @@ fn start_stall(
     out: &mut Produced,
 ) {
     let name = lane_name(lane);
+    let Ok(caps) = hosts.of(lane) else {
+        return;
+    };
     let Some(running) = lane.running_at.as_deref().and_then(clock::epoch_secs) else {
-        unstarted_stall(lane, pass, out);
+        if caps.files != Files::None {
+            unstarted_stall(lane, pass, out);
+        }
         return;
     };
     let Some(root) = lane.mail_root.as_deref() else {
-        return;
-    };
-    let Ok(caps) = hosts.of(lane) else {
         return;
     };
     if caps.files == Files::None {
@@ -3938,14 +3944,15 @@ fn start_stall(
 }
 
 /// `start-stalled` for a lane left `preparing` with no `running_at`, counted
-/// from its `launched_at`: a launch that ended without reading the session
-/// up, such as a pane held on a harness startup question, keeps the record
-/// there and its slot taken. A launch still in its effect (its intent
-/// `not-started`, a setup build among its steps) owns the lane and raises
-/// nothing. An `unconfirmed` intent counts as ended here although
-/// [`agent_runtime::intent::Intent::open`] still counts it open for the
-/// reconcile: its wait is over, and a reconcile that later reads the
-/// session up writes `running_at`.
+/// from its attempt's start, `session_since`, else `launched_at`, since a
+/// relaunch keeps the first `launched_at`. A launch that ended without
+/// reading the session up, such as a pane held on a harness startup
+/// question, keeps the record there and its slot taken. A launch still in
+/// its effect (its intent `not-started`, a setup build among its steps)
+/// owns the lane and raises nothing. An `unconfirmed` intent counts as
+/// ended here although [`agent_runtime::intent::Intent::open`] still counts
+/// it open for the reconcile: its wait is over, and a reconcile that later
+/// reads the session up writes `running_at`.
 fn unstarted_stall(lane: &Lane, pass: &Pass, out: &mut Produced) {
     if lane.status != LaneStatus::Preparing {
         return;
@@ -3957,8 +3964,12 @@ fn unstarted_stall(lane: &Lane, pass: &Pass, out: &mut Produced) {
             && intent.outcome == Outcome::NotStarted
             && intent.reconciled.is_none()
     });
-    let launched = lane.launched_at.as_deref().and_then(clock::epoch_secs);
-    let Some(launched) = launched.filter(|_| !launching) else {
+    let begun = lane
+        .session_since
+        .as_deref()
+        .or(lane.launched_at.as_deref())
+        .and_then(clock::epoch_secs);
+    let Some(begun) = begun.filter(|_| !launching) else {
         out.changes.push(clear("start-stalled", &name));
         return;
     };
@@ -3966,7 +3977,7 @@ fn unstarted_stall(lane: &Lane, pass: &Pass, out: &mut Produced) {
         .baseline
         .get("start-stalled", &name)
         .unwrap_or_default();
-    stalled_since(&name, launched, prior, pass, out);
+    stalled_since(&name, begun, prior, pass, out);
 }
 
 /// The `start-stalled` line and row of a lane not started `since` that
@@ -5454,45 +5465,77 @@ mod tests {
         );
     }
 
-    /// A lane left `preparing` with no `running_at` is `start-stalled`,
-    /// counted from `launched_at`, once its launch has ended: unconfirmed,
-    /// as on a pane held by a harness startup question, or with no launch
-    /// intent left. A launch still in its effect, a setup build among its
-    /// steps, raises nothing, nor does a lane inside the bound or a record
+    /// A local lane left `preparing` with no `running_at` is
+    /// `start-stalled`, counted from its attempt's start (`session_since`,
+    /// else `launched_at`), once its launch has ended: unconfirmed, as on a
+    /// pane held by a harness startup question, or with no launch intent
+    /// left. A launch still in its effect, a setup build among its steps,
+    /// raises nothing, nor does a lane inside the bound, a relaunch inside
+    /// the bound from its own start, a cloud lane (`files=none`) or a record
     /// that is not `preparing`. The next pass keeps the row and repeats
     /// nothing.
     #[test]
     fn a_lane_left_preparing_after_its_launch_ended_is_start_stalled() {
         const NOW: u64 = 1_800_000_000;
+        let first = clock::iso_utc(NOW - 7_200);
         let old = clock::iso_utc(NOW - 3_600);
         let new = clock::iso_utc(NOW - 60);
-        // (item, status, launched_at, its launch intent's outcome)
-        let rows: [(&str, &str, &str, Option<&str>); 5] = [
-            ("KEN-unconf", "preparing", &old, Some("unconfirmed")),
-            ("KEN-no-intent", "preparing", &old, None),
-            ("KEN-setup", "preparing", &old, Some("not-started")),
-            ("KEN-fresh", "preparing", &new, Some("unconfirmed")),
-            ("KEN-running", "running", &old, None),
+        // (the record's fields over a preparing local lane, its launch
+        // intent's outcome)
+        let rows = [
+            (
+                json!({"item": "KEN-unconf", "launched_at": old}),
+                Some("unconfirmed"),
+            ),
+            (json!({"item": "KEN-no-intent", "launched_at": old}), None),
+            (
+                json!({"item": "KEN-setup", "launched_at": old}),
+                Some("not-started"),
+            ),
+            (
+                json!({"item": "KEN-fresh", "launched_at": new}),
+                Some("unconfirmed"),
+            ),
+            (
+                json!({"item": "KEN-running", "launched_at": old, "status": "running"}),
+                None,
+            ),
+            (
+                json!({"item": "KEN-relaunch-fresh", "launched_at": old, "session_since": new}),
+                Some("unconfirmed"),
+            ),
+            (
+                json!({"item": "KEN-relaunch", "launched_at": first, "session_since": old}),
+                Some("unconfirmed"),
+            ),
+            (
+                json!({"item": "KEN-cloud", "launched_at": old, "kind": crate::ops::CLOUD_KIND}),
+                Some("unconfirmed"),
+            ),
         ];
         let lanes = rows
             .iter()
-            .map(|(item, status, launched, _)| {
-                serde_json::from_value(json!({
-                    "item": item, "harness": "claude", "status": status,
-                    "launched_at": launched, "running_at": null,
-                }))
-                .unwrap()
+            .map(|(fields, _)| {
+                let mut lane =
+                    json!({"harness": "claude", "status": "preparing", "running_at": null});
+                lane.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                serde_json::from_value(lane).unwrap()
             })
             .collect();
         let intents = rows
             .iter()
-            .filter_map(|(item, _, launched, outcome)| {
-                let outcome = (*outcome)?;
+            .filter_map(|(fields, outcome)| {
+                let item = &fields["item"];
+                let begun = fields
+                    .get("session_since")
+                    .unwrap_or(&fields["launched_at"]);
                 Some(
                     serde_json::from_value(json!({
-                        "id": format!("launch-session:{item}:1-1"),
+                        "id": format!("launch-session:{}:1-1", item.as_str().unwrap()),
                         "op": "launch-session", "target": item,
-                        "created_at": launched, "outcome": outcome,
+                        "created_at": begun, "outcome": (*outcome)?,
                     }))
                     .unwrap(),
                 )
@@ -5536,6 +5579,7 @@ mod tests {
             [
                 (NOW, "KEN-unconf".to_owned(), 3_600),
                 (NOW, "KEN-no-intent".to_owned(), 3_600),
+                (NOW, "KEN-relaunch".to_owned(), 3_600),
             ]
         );
     }
