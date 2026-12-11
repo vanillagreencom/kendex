@@ -1724,8 +1724,10 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// For one usage sample after another repository's burst of launches, the
 /// repositories that did not launch read more room than the account has.
 ///
-/// Each seated controller also shares the measured rate. A running
-/// session's mark still uses the account's current reading.
+/// Each seated controller also shares the measured rate, except a pool's
+/// seat counted only for a refused lane mark: it carries no start, so it
+/// enters only the drain with no rate measured. A running session's mark
+/// still uses the account's current reading.
 ///
 /// `drain` is the account's whole spend an hour on the window now, which a
 /// lane's running mark on a refused read charges against the kept figure:
@@ -1790,6 +1792,8 @@ struct Spenders {
     lanes: u32,
     sampled: u32,
     seats: u32,
+    /// The seats that share the measured rate.
+    sharing: u32,
     after: u32,
 }
 
@@ -1805,13 +1809,14 @@ fn projection(
         lanes,
         sampled,
         seats,
+        sharing,
         after,
     } = *spenders;
-    let seat = seats > 0;
+    let seat = sharing > 0;
     let share = if binding.bucket == "model" {
         1.0
     } else {
-        (u64::from(sampled) + u64::from(seats)).max(1) as f64
+        (u64::from(sampled) + u64::from(sharing)).max(1) as f64
     };
     let window = window_hours(&binding.bucket);
     let default = burn_default * 5.0 / window;
@@ -2548,6 +2553,7 @@ fn judge(
         lanes: claims,
         sampled,
         seats,
+        sharing: if pool && !launch { 0 } else { seats },
         after,
     };
     let burn = f64::from(settings.burn_pct_per_hour);

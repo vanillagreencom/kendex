@@ -4437,6 +4437,16 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             "unmeasured",
             Some("monthly"),
         ),
+        (
+            "a 429 beside 4 percent of a Copilot month burning 2 an hour, 18 minutes old, one lane at the sample, one after and one seat",
+            reading(copilot(96), "rate_limited", Some(2.0), 1080),
+            None,
+            (1, 1, 0),
+            1,
+            "lane",
+            "unmeasured",
+            Some("monthly"),
+        ),
     ];
     let mut got = Vec::new();
     let mut want = Vec::new();
