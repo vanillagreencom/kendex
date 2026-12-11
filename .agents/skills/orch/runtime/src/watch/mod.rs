@@ -1,12 +1,12 @@
 //! The standing scheduler: one long-lived `watch run` per fleet state,
-//! claimed by process identity, running every duty on its own due time
-//! from one clock and writing every event the controller session follows
+//! claimed by process identity, scheduling its duties from one clock and
+//! writing every event the controller session follows
 //! to one numbered log.
 //!
 //! Owner mail and lane mail each have their own thread. The other duties
 //! share a thread. A slow hosted read can delay the duties on its own
-//! thread while owner mail continues polling. Each duty's due time is
-//! its own (`schedule`). Scheduled duties with pass stamps resume from
+//! thread while owner mail continues polling. `schedule` sets the due times,
+//! including verification after GitHub. Scheduled duties resume from
 //! them after a restart. The heartbeat is due every `max-loops × interval` seconds
 //! from the last heartbeat, never moved by an event.
 //! Between heartbeats the shared thread also reads accounts and checks
@@ -1043,6 +1043,10 @@ pub fn status(paths: &Paths) -> Result<Status> {
                     | Duty::Report
                     | Duty::Reconcile => c.interval_secs,
                 };
+                let at = duty
+                    .cadence_source()
+                    .and_then(|source| baseline.passes.get(&source))
+                    .unwrap_or(at);
                 (*duty, at + every)
             })
             .collect(),
