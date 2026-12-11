@@ -10,6 +10,7 @@
 import type { AssistantMessageEvent, AssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { selectClaudeCredentialStore } from "./connector-inventory.js";
 import { debug } from "./debug.js";
 import { resetTimestampMs } from "./rate-limit.js";
 
@@ -95,6 +96,19 @@ export function subscriberProfileEnv(
 	base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base };
+	// A parent's secure-store override can name a different signed-in account,
+	// even when this profile has the same config directory.
+	delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+	if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
+	else delete env.CLAUDE_CONFIG_DIR;
+
+	// The launcher supplies the token for its config directory independently of
+	// the stored login. An explicit path to the default directory can also name
+	// a different macOS Keychain entry than the implicit default.
+	const keepLaunchToken =
+		(env.CLAUDE_CONFIG_DIR ?? "") === (base.CLAUDE_CONFIG_DIR ?? "") &&
+		selectClaudeCredentialStore(base).keychainSelector === selectClaudeCredentialStore(env).keychainSelector;
+
 	// Managed profiles are subscription identities. Inherited API/provider
 	// credentials and endpoint overrides would silently bypass the profile and
 	// create separate billing or route its OAuth token through a gateway.
@@ -105,14 +119,9 @@ export function subscriberProfileEnv(
 		"ANTHROPIC_VERTEX_BASE_URL", "ANTHROPIC_FOUNDRY_BASE_URL", "AWS_BEARER_TOKEN_BEDROCK",
 	]);
 	for (const key of Object.keys(env)) {
-		if (key === "CLAUDE_CODE_OAUTH_TOKEN" && (profile.configDir || undefined) === (base.CLAUDE_CONFIG_DIR || undefined)) continue;
+		if (key === "CLAUDE_CODE_OAUTH_TOKEN" && keepLaunchToken) continue;
 		if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
 	}
-	// A parent's secure-store override can name a different signed-in account,
-	// even when this profile has the same config directory.
-	delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
-	if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
-	else delete env.CLAUDE_CONFIG_DIR;
 	return env;
 }
 
