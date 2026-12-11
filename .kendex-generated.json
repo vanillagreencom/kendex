@@ -1026,6 +1026,7 @@
   ".agents/skills/review-gate/references/adoption.md",
   ".agents/skills/review-gate/scripts/install-latest.sh",
   ".agents/skills/review-gate/scripts/validate-standard.sh",
+  ".agents/skills/review-gate/workflows/adopt.md",
   ".agents/skills/reviewer/README.md",
   ".agents/skills/reviewer/SKILL.md",
   ".agents/skills/reviewer/references/finding-disposition.md",

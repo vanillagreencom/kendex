@@ -49,19 +49,8 @@ A folder qualifies when it is its own Git root, lies inside no other Git work tr
 - kendex's `kendex.toml`, `kendex.settings.toml`, `.kendex-lock.json`, `.kendex-generated.json`, `.cache`, `.kendex` and `.kendex-local`;
 - the harness folders and files kendex writes: `.agents`, `.claude`, `.codex`, `.github`, `.pi`, `.opencode`, `.cursor`, `.gemini`, `.mcp.json`, `opencode.json` and `opencode.jsonc`.
 
-1. Make the home a new folder outside any project.
-   - If the enclosing project has kendex or harness files, `kendex add` selects that project. Otherwise it installs into the new folder, where `jarvis-session init` refuses with `inside-work-tree`.
-2. Run `git init` before `kendex add`, so `kendex add` can offer to commit the files it writes and to set up the commit-guards hooks.
-3. Run `kendex add vanillagreencom/kendex --bundle jarvis --harness HARNESS`. Use `claude`, `codex`, `copilot` or `pi`. To install for several assistants, pass their names separated by commas.
-4. Answer the prompts in order as `kendex add` offers them.
-   1. At `install into this folder?`, press `y`.
-   2. At `write N changes?`, press `y`. Enter cancels the install.
-   3. At `N files kendex wrote are not committed`, press `c` to commit the files. Enter leaves them as diffs.
-   4. After choosing `c`, at `message:`, press Enter to use the offered commit message or `e` to type another one.
-   5. At `make the repository changes of N packages?`, press `y` to apply the listed changes, such as installing the commit-guards hooks. Enter declines them.
-5. Complete [Copilot folder trust](#copilot-folder-trust) if using Copilot CLI. Then follow [Session command](session-command.md#session-command) to start and attach.
+To prepare a fresh home, follow [Set up a Jarvis home](../workflows/session.md#set-up-a-jarvis-home).
 
-- To accept all install prompts in advance, pass `--yes --commit --allow-repo-effects` to `kendex add`. Pass `--message TEXT` to set the commit message.
 - When `COMMIT_GUARDS_PRE_COMMIT_LOCAL` in the home's `kendex.settings.toml` is unset or empty, `jarvis-session init` sets it to `.agents/skills/jarvis/scripts/progress-log`, the home-contract commit check. That check refuses a commit whose staged memory notes or State break the home contract's structure.
 - A home that already names a lane there keeps it, and `jarvis-session init` prints `init-local-lane=kept` with the check's path for that lane to call.
 

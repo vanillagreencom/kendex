@@ -99,43 +99,11 @@ The ask set is [communication-modes.md § Ask set](communication-modes.md#ask-se
 
 ### Reconcile answered owner asks
 
-Run this on each [`heartbeat`](#heartbeat) and on each [`owner-ask-resolved`](#owner-ask-resolved) line. The watch may announce an answer once. On a heartbeat, recover answered asks and unresolved Triage decisions.
-
-1. Read `lane-mail pending --item overseer --to owner`. For an event, select its named ask alone. On a heartbeat, select all pending owner asks plus the ask IDs bound to unresolved Triage decisions or still named by holds, including closed asks. Send [independent approval tasks](copilot-head-notices.md#independent-approval-tasks) through their live GitHub reconciliation.
-2. Read `lane-mail events --item overseer --box to-lane` without a cursor for the other selected asks. Match a `kind=answer`, `mail_class=resolution` row to the ask by `re`. Exclude late replies.
-   - For an open ask, take the latest `by=text` reply in file order unless step 3 finds a reply already bound to the decision. Leave an unsettled reply open under [communication-modes.md § Answers](communication-modes.md#answers).
-   - If an event's ask is absent from pending, read the original `kind=ask`, `to=owner` row with `lane-mail events --item overseer --box to-overseer`. Require the event's exact answer `id` and `by`, `answer_source=resolve`, and a `kind=resolution`, `mail_class=close` row with the same `re` and `by`, `answer_id` equal to the event's answer ID, and no `replaced_by`. Ignore an event without that binding. The bound close has already settled the mailbox. An independent approval task still takes its live GitHub route.
-   - For a Triage hold whose ask is absent from pending, recover its original outbound ask and exact close from mailbox history even on a heartbeat. Follow a verified `replaced_by` to the replacement ask and confirm its source and the affected decision rows before changing their binding. Do not follow unrelated replacements. For an ordinary exact close, recover its bound answer even if no ruling exists yet. Keep missing or conflicting bindings unresolved.
-   - On an unread mailbox result, report the failure and put off the affected decisions.
-3. Read `.agents/skills/orch/scripts/orch-runtime state log audit --fleet` before taking a ruling. If it refuses, leave the affected decisions pending. A `ruling` whose text starts `owner-ask [ASK_ID] answer=[ANSWER_ID] ` records a settled outcome. Reuse that ruling and its answer ID. For an already-closed ask, the ruling must match the exact bound answer ID. Otherwise apply the answering gate, including [§ Outside contributions](#outside-contributions) for a contribution. Once the outcome stands, record the ruling under [communication-modes.md § Recording](communication-modes.md#recording) with the same prefix and selected answer ID. On an unconfirmed append, read the log before closing or acting again.
-4. Once the ruling stands, confirm its final notice before closing a still-open ask. Read the outbound events for an owner notice with this ask's `ref`, the recorded ruling's outcome and no `progress: true`. If none stands, send it under [communication-modes.md § Closing](communication-modes.md#closing) and require the sent receipt for this ask. On a repeat refusal, confirm that the named notice meets the same tests. If the named notice belongs to another ask or is a progress update, send distinct final text that identifies this question. On an unread or unconfirmed result, report the cause and leave a still-open ask pending.
-5. Once the notice is confirmed, close a still-open ask with `lane-mail resolve --item overseer --id [ASK_ID] --answer-id [ANSWER_ID]`. If close refuses, reuse the ruling and notice on the next reconciliation. An event whose exact bound close was verified in step 2 takes no close here.
-   - Reconcile each bound Triage decision as [§ `triage`](#triage) specifies. A verified replacement moves only its verified bindings. On explicit or deadline close, complete any authorized effects and ruling before releasing that exact hold. A missing ruling calls for recovery of the bound answer, never an inferred disposition.
+Follow [oversee.md § Reconcile answered owner asks](../workflows/oversee.md#reconcile-answered-owner-asks).
 
 ### Lane proposals
 
-A lane posts each proposal as a tracker comment and reports it with a `Proposal comment:` notice.
-
-1. Record each `Proposal comment:` notice in the fleet log: the tracker, the repository, the issue, and the comment's ID or URL.
-2. Group the pending comments by tracker and by the source pull request's repository. A proposal whose source pull request has not merged waits for the next sweep.
-3. For each group, launch one fresh one-shot canonical `tpm` subagent on the surface's lowest-cost model, using the surface's generated-agent call ([SKILL.md § Runtime Notes](../SKILL.md#runtime-notes)).
-   - Send it the project-management skill's `workflows/proposal-sweep.md`.
-   - The brief names a checkout of the source repository on this host as its worktree, the group's tracker, tracker repository and source repository, the fleet's issue IDs, and the group's comment bindings.
-   - The sweep creates no carrier item and starts no lane.
-   - Its analysis never runs in the overseer.
-4. Capture its [single final return](skill-rules.md#single-return-message), then retire it through that surface's shut-down call. Retire it on a capture failure as well.
-5. Accept the return only when all of these hold:
-   - It holds no other text and parses as one issue-mode audit object.
-   - Its `tracker`, and for GitHub its `repository`, equal the group's.
-   - Each `create` and `skip` row carries exactly one `proposal_sources[]` entry by `index`.
-   - Each entry names a distinct binding of this group, and no entry points at another row.
-6. On a launch, capture, parse or validation failure, stop: post no reply and record no outcome.
-7. Write the accepted object with the harness file-write tool to `tmp/proposal-audit-[UTC_EPOCH].json` in the overseer's checkout, with a fresh `[UTC_EPOCH]` per group.
-8. Check its rows against live fleet work. Then run the project-management skill's `workflows/audit-issues.md` as `audit-issues --analyzed tmp/proposal-audit-[UTC_EPOCH].json` under `PM_CREATE_AUTONOMY`.
-9. Reply to each comment with its outcome: the created issue's ID or a one-line decline.
-   - On Linear, run `.agents/skills/linear/scripts/linear.sh comments create [ISSUE_ID] --parent [COMMENT_ID] --body-file [PATH]`.
-   - On GitHub, run `gh issue comment [NUMBER] --repo [OWNER/REPO] --body-file [PATH]`, with the body's first line `Proposal outcome for [COMMENT_URL]:`.
-10. Record each source and its outcome in the fleet log.
+Follow [oversee.md § Lane proposals](../workflows/oversee.md#lane-proposals).
 
 ### File one item alone
 
@@ -171,19 +139,7 @@ On a hosted fleet, also read `.agents/skills/orch/scripts/orch-runtime host list
 
 #### Record a lane handoff
 
-Send a [directive](oversee-lanes.md#talking-to-a-lane) asking the lane to reach its next safe point after a push, merge or pull request hold.
-
-At that point, the lane writes `tmp/handoff-request-[ITEM].json` in its worktree using the [handoff fields](../schemas/workflow-state.md#handoff). Fill in the request below. Set `open_pr` to the current open pull request number as a JSON number, or to `null` when there is none.
-
-```json
-{"op":"record-handoff","merged":["[PR]"],"remaining":["[STEP]"],"branch":"[BRANCH]","worktree":"[WORKTREE_PATH]","open_pr":null,"traps":["[TRAP]"]}
-```
-
-```bash
-.agents/skills/orch/scripts/orch-runtime op --item [ITEM] --request tmp/handoff-request-[ITEM].json
-```
-
-Require an `ok: true` reply to `record-handoff` before sending the notice or ending the session. The lane sends `lane-mail notice --item [ITEM] --file [PATH]` with a file naming the remaining work, then ends its session. Use the [`handoff` event](#handoff) for relaunch.
+Follow [oversee.md § Record a lane handoff](../workflows/oversee.md#record-a-lane-handoff).
 
 ### Direct-push cycle records
 

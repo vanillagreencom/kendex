@@ -10,10 +10,12 @@ Run when configuring a repository's review files. Before the first pass, read [r
 2. Clear any nested `AGENTS.md` carrying a `## Code Review Rules` section.
    - Fold what it holds into `[bot-instructions.doctrine.append]` or a `[[bot-instructions.surface]]` and delete the section, or move the section out of an `AGENTS.md`.
    - `agents-section` refuses every render while one remains.
-3. Set `GITHUB_STANDARD_BOT_REVIEW` in `kendex.settings.toml`. Choose `on` to provision GitHub bot files or `off` for local review only.
-4. Use **Set up** on the github-repository-settings package page while every capability is off. Setup records consent to write. The existing bot files still belong to the repository at this point.
+3. Choose the [review mode](../SKILL.md#review-mode-and-ownership). The [settings example](../kendex.settings.toml.example) declares the setting.
+4. With kendex 1.25.0 or later, use **Set up** on the github-repository-settings package page, or pass `--allow-repo-effects` to the `kendex add` or `kendex apply` that installs the package. Keep every capability off at this step. Setup records consent to write. The existing bot files still belong to the repository at this point.
 
-**Pass two in local mode.** Add the `## Code Review Rules` heading to `AGENTS.md` and enable `codex`. Run the installed package's `adopt`, `render`, then `check`. Review the region diff and check that its link names the installed doctrine. [Output modes](../schemas/renders.md#local-output) defines the region's scope.
+You can check the selected mode in a fresh checkout before setup. See [output modes](../schemas/renders.md#local-output). This package installs no hosted CI.
+
+**Pass two in local mode.** Add the `## Code Review Rules` heading to `AGENTS.md` and enable `codex`. Run the installed package's armed `adopt`, `render`, then `check`. Use `adopt --dry-run` for a read-only preview. Review the region diff and check that its link names the installed doctrine. [Output modes](../schemas/renders.md#local-output) defines the region's scope.
 
 **Pass two in full mode, per capability.** Enable `codex` first if this repo wants `copilot` or `coderabbit`, and `qodo` before its two sub-flags.
 
@@ -27,7 +29,7 @@ One capability at a time, finishing each before starting the next so a failure n
    - `qodo_review_md` needs the portal toggle already on.
 7. Set the flag.
    - With the first of `copilot`, `coderabbit`, `macroscope` or `qodo_best_practices`, add the `[[bot-instructions.surface]]` entries planned in step 1.
-8. From the repository root, run the installed package's `adopt` command.
+8. From the repository root, run the installed package's armed `adopt` command. It reports divergence. Use `adopt --dry-run` to preview the takeover without writes.
    - It takes over that capability's generated paths, the `AGENTS.md` region the heading opened included.
    - It names every file and region it takes, plus every repo-root or `.github/` markdown file those files point at. That second list is where a repo-wide hand-written reviewer file shows up.
    - Read both lists against the TOML: a claim in one of those files that the TOML does not carry is about to be deleted, or to go on steering reviews from outside the package.
@@ -36,6 +38,8 @@ One capability at a time, finishing each before starting the next so a failure n
    - Doctrine text appearing for the first time is expected.
    - A repo-specific claim disappearing means it never made it into the TOML.
 10. Run `check`. Then repeat from step 5 for the next capability.
+
+Follow the [takeover and removal contract](../schemas/renders.md#takeover-and-removal) if removal or failed-install cleanup follows setup.
 
 ## After the full-mode checklist
 

@@ -128,3 +128,26 @@
    - At succession, reconcile every retained open item and next action with the current tracker before replacement.
    - Reports consume these reconciled items; they do not create a separate selection policy.
 7. Continue authorized next actions, or wait through the existing event source when none can proceed.
+
+## Instruct a repository agent
+
+A directive carries the user's authority. Resolve its repository and `[LANE_MAIL]` under [Agent reach: Route](../references/agent-reach.md#route). Before sending, apply [Decisions: Authority](../references/decisions.md#authority) to its exact text and repository.
+
+1. Write the directive to a file ending with `lane-mail notice --item overseer --to owner --ref [DIRECTIVE_ID] --file [PATH]`. The receiving agent fills in its directive ID.
+2. Show the user the repository and exact text. For `owner-note`, include the blank line and verification footer that follow the file. Wait for approval.
+3. Send with `[LANE_MAIL] send --item overseer --directive --file [PATH]`, or use `owner-note` for the selected machine. Require `lane-mail: sent item=overseer id=[DIRECTIVE_ID]` on stdout to confirm delivery. The agent's reply is a separate notice with that ID as its `ref`.
+
+## Install repository reach
+
+Offer the command for the reach needed, run in the repository's main checkout. `[HARNESS]` is the harness that holds the agent's transcript, or the one the user names.
+
+| Reach | Command |
+|---|---|
+| Reports and asks | `kendex add vanillagreencom/kendex --skill mailbox --harness [HARNESS] --yes` |
+| Directives after `overseer-absent` | `kendex add vanillagreencom/kendex --skill orch --hook lane-mail-check --harness [HARNESS] --yes` |
+
+The directive install brings orch, mailbox and the hooks lane-mail-check requires. On Copilot CLI, add `--hook lane-mail-start`.
+
+Before asking for approval, say what the command installs, that it writes the checkout and commits nothing, and that directive delivery can require a session restart.
+
+After approval, install and repeat the [Reachable repositories](../SKILL.md#reachable-repositories) judgment. A directive install also requires the agent to run `orch-runtime register --fleet`. Call the agent instructable only after a directive send prints its receipt.

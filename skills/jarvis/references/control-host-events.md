@@ -120,13 +120,7 @@ The loop prints one batch pointer without its body; the [session workflow](../wo
 
 ## Adoption from an earlier reader
 
-Keep the same absolute Jarvis home, log directory, destination declarations and stable SSH aliases. If `batch.json` or `events.log` already exists, restart normally and preserve the state.
-
-1. Finish the earlier reader's drain. Hand its results and any outstanding delivery obligations to the continuing session. Stop the earlier reader through its process owner and confirm it stopped. Preserve its private offsets.
-2. Capture one complete public `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE` pass locally. From Jarvis main, use `--side ssh:ALIAS --remote-home REMOTE_HOME` for each remote destination you will adopt. Use the authorized alias and actual absolute remote home. Resolve failed captures or root reads and capture complete replacement passes before proceeding. If capture still fails, use ordinary acquisition from the beginning.
-3. Reconcile each complete pass, replacement passes included, against the earlier reader's final results by mail identity. Hand every unhandled result from those passes to the continuing session. From the Jarvis home, use the native `lane-mail inbox --item overseer` for the final home inbox handoff. A local public pass records positions and omits ordinary home to-lane mail.
-4. Run `watch-loop --home HOME --initial-pass PASS_FILE` once with those same unchanged, reconciled passes. Repeat `--initial-pass` for each destination. On refusal, keep the files and resolve the named prerequisite. If you replace a pass, reconcile its results and complete the handoff in step 3 before using it. Preserve the footer and avoid a forced reset.
-5. After successful initialization, start the ordinary loop through the [session workflow](../workflows/session.md#control-host-events). Keep initialization flags out of restart commands and `ORCH_WAKE_START`. Record adoption and retirement of the earlier reader on the consumer's tracker.
+To migrate an earlier reader, follow [Adopt an earlier reader](../workflows/session.md#adopt-an-earlier-reader).
 
 Unsupplied destinations and newly discovered roots start from the beginning, and can replay kept history. On a satellite, initialization admits only `local`.
 

@@ -285,63 +285,7 @@ Every provider call except `capabilities` first takes a slot in one of two pools
 
 ## Launch on a provider
 
-- The launch admits a provider host only on a `launch=ssh` line.
-- Every create, a relaunch included, gets the account's config directory as `--account`.
-- The launch adds no variable to the remote line: the provider's `remote-prefix` carries every variable the harness needs on the host, its credential among them.
-
-After `create`, and after `wait` for an accepted create, the launch reads and writes these host files through `cat` and `put`:
-
-- Claude, under full bypass:
-  - On a provider with home-relative transfers, set `skipDangerousModePermissionPrompt` to `true` in `.claude/settings.json` where absent and keep every other key.
-  - A recorded `false` refuses the launch.
-  - On a confined provider, the operator's bypass posture supplies consent through Claude's per-launch `--settings` overlay and leaves the account settings untouched.
-- Pi:
-  - `settings.json` under the Pi root and `.pi/settings.json` in the worktree, then the pi-hooks carrier they load ([pi-runtime.md](../references/pi-runtime.md)).
-  - The launch reads each file under the Pi root through `pi-root`, else through the root Pi starts from.
-  - It matches package places and absolute selection patterns, those of a `pi config --local` override included, against paths under the root Pi starts from.
-- Copilot:
-  - Under the Copilot home (`copilot-home=`, else `.copilot`): the context reader extension `extensions/kendex-lane-context/extension.mjs` and `enabledFeatureFlags.EXTENSIONS` in `settings.json`; then the lane-mail hooks registered in the worktree or the home.
-  - A confined provider must supply an in-root `copilot-home` for these checks.
-- Codex: none. Every Codex command the launch builds carries `--dangerously-bypass-hook-trust`.
-
-The launch then verifies the launch record (§ Launch record).
-
-A Copilot launch naming a model next reads the host's Copilot model list, through its own ssh exec rather than `cat`:
-
-```text
-ssh -T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'READ_PREFIX LINE'
-```
-
-- `READ_PREFIX` is `read-prefix`, and `LINE` starts `copilot --headless --stdio --no-auto-update` in the worktree with the session's environment, shell-quoted as one word.
-- The lane starts with `--context long_context` only where that list prices the model the same at both tiers.
-- A create with no `read-prefix`, or a read that fails, starts the lane with no `--context`, on the host's own `contextTier`, and records the cause on the launch as `copilot_model_list_unavailable`.
-
-The launch then builds the command:
-
-```text
-ssh -t|-T -o BatchMode=yes -o ConnectTimeout=SECS -- TARGET 'PREFIX LINE'
-```
-
-- `TARGET` is `ssh-target` and `PREFIX` is `remote-prefix`.
-- `LINE` is the harness command for the worktree at `path`, shell-quoted as one word, with the brief inline.
-- `SECS` is `AGENT_RUNTIME_TMUX_VERIFY_SECS`.
-- The client answers no host-key, password or passphrase prompt.
-
-Where the command runs:
-
-- On a `pane=local` host, the command runs with `-t` in the lane's window on the fleet's tmux server.
-- On a `pane=verb` host, the command runs with `-T` on the control machine; `PREFIX` starts the harness in a session the provider owns, and returns.
-  1. The launch then confirms the harness through `status` and `capture`.
-  2. It asks `viewer-prefix`.
-  3. It opens the lane's window with its option `@lane-viewer-command` set to the viewer line.
-
-  Under the `hc` launch host (`AGENT_RUNTIME_HOST=hc`) the launch stops after step 1: it asks no `viewer-prefix`, opens no window, and records the lane as a viewer (`viewer: true`) with no window or pane.
-
-  Any failure from the exec onward asks `stop`.
-
-A Pi lane on a `github-copilot/` model copies these variables from the login shell into the pane's tmux session before the harness starts: each one the `github-copilot` provider in the Pi root's `models.json` names in its key or header values, and `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE` and `NODE_USE_ENV_PROXY`. A provider puts those variables in the host login profile.
-
-Every hosted launch starts the harness fresh. The lane's context continues through the item's handoff record on the host.
+For the caller's launch sequence, see [lane-launch.md § Launch on a provider](../references/lane-launch.md#launch-on-a-provider).
 
 ## Launch record
 

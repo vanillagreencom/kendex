@@ -17,7 +17,7 @@ Use `.agents/skills/jarvis/scripts/jarvis-section FILE 'Heading text'` to read a
    - If it is absent and the user has an earlier handoff elsewhere:
      - Read those sections there.
      - Have the user move that earlier handoff once to the current path.
-   - If this is a fresh home that lacks its starting files, follow [Initialize](../references/home-layout.md#initialize).
+   - If this is a fresh home that lacks its starting files, follow [Set up a Jarvis home](#set-up-a-jarvis-home).
    - For the handoff you read, at either path:
      - Read the [Handoff](../references/long-session.md#handoff) contract with `jarvis-section` before using it.
      - Apply its checkpoint, staleness and recovery rules.
@@ -64,6 +64,24 @@ Use `.agents/skills/jarvis/scripts/jarvis-section FILE 'Heading text'` to read a
 13. Write the current handoff under the [Handoff](../references/long-session.md#handoff) contract.
 14. Enter the [Event loop](#event-loop).
 
+## Set up a Jarvis home
+
+Read [Initialize](../references/home-layout.md#initialize) for the qualifying folder, starting files and refusal contract. For a home with Jarvis already installed, run `jarvis-session init --home HOME` to create missing starting files. To install Jarvis in a fresh home, use these steps.
+
+1. Make the home a new folder outside any project.
+   - If the enclosing project has kendex or harness files, `kendex add` selects that project. Otherwise it installs into the new folder, where `jarvis-session init` refuses with `inside-work-tree`.
+2. Run `git init` before `kendex add`, so `kendex add` can offer to commit the files it writes and to set up the commit-guards hooks.
+3. Run `kendex add vanillagreencom/kendex --bundle jarvis --harness HARNESS`. Use `claude`, `codex`, `copilot` or `pi`. To install for several assistants, pass their names separated by commas.
+4. Answer the prompts in order as `kendex add` offers them.
+   1. At `install into this folder?`, press `y`.
+   2. At `write N changes?`, press `y`. Enter cancels the install.
+   3. At `N files kendex wrote are not committed`, press `c` to commit the files. Enter leaves them as diffs.
+   4. After choosing `c`, at `message:`, press Enter to use the offered commit message or `e` to type another one.
+   5. At `make the repository changes of N packages?`, press `y` to apply the listed changes, such as installing the commit-guards hooks. Enter declines them.
+5. Complete [Copilot folder trust](../references/home-layout.md#copilot-folder-trust) if using Copilot CLI. Then follow [Session command](../references/session-command.md#session-command) to start and attach.
+
+- To accept all install prompts in advance, pass `--yes --commit --allow-repo-effects` to `kendex add`. Pass `--message TEXT` to set the commit message.
+
 ## Control-host events
 
 1. Read [Control-host events](../references/control-host-events.md) before starting or recovering the producer.
@@ -100,6 +118,18 @@ To stop a session-owned loop:
 - Retain the event log and batch state for restart.
 
 Keep the source registration, home, launch route and runner record in the handoff's State section.
+
+## Adopt an earlier reader
+
+Read the [earlier-reader adoption contract](../references/control-host-events.md#adoption-from-an-earlier-reader) before migrating its drain.
+
+Keep the same absolute Jarvis home, log directory, destination declarations and stable SSH aliases. If `batch.json` or `events.log` already exists, restart normally and preserve the state.
+
+1. Finish the earlier reader's drain. Hand its results and any outstanding delivery obligations to the continuing session. Stop the earlier reader through its process owner and confirm it stopped. Preserve its private offsets.
+2. Capture one complete public `.agents/skills/jarvis/scripts/vm-watch.sh --home HOME --side local > PASS_FILE` pass locally. From Jarvis main, use `--side ssh:ALIAS --remote-home REMOTE_HOME` for each remote destination you will adopt. Use the authorized alias and actual absolute remote home. Resolve failed captures or root reads and capture complete replacement passes before proceeding. If capture still fails, use ordinary acquisition from the beginning.
+3. Reconcile each complete pass, replacement passes included, against the earlier reader's final results by mail identity. Hand every unhandled result from those passes to the continuing session. From the Jarvis home, use the native `lane-mail inbox --item overseer` for the final home inbox handoff. A local public pass records positions and omits ordinary home to-lane mail.
+4. Run `watch-loop --home HOME --initial-pass PASS_FILE` once with those same unchanged, reconciled passes. Repeat `--initial-pass` for each destination. On refusal, keep the files and resolve the named prerequisite. If you replace a pass, reconcile its results and complete the handoff in step 3 before using it. Preserve the footer and avoid a forced reset.
+5. After successful initialization, start the ordinary loop through the [Control-host events](#control-host-events). Keep initialization flags out of restart commands and `ORCH_WAKE_START`. Record adoption and retirement of the earlier reader on the consumer's tracker.
 
 ## Action routes
 

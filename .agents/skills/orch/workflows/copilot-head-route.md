@@ -39,6 +39,23 @@ Run the [body check](../references/copilot-head-route.md#body-findings) before c
      - `fallback` starts no wait, and takes that Copilot requests section's fallback route.
      - This route sends none of the notices the reply's `notices` names.
 
+## Triage review-body findings
+
+On exit `1` with `suppressed-entry` lines, apply [submit-pr.md § 2's quick-change triage rule](submit-pr.md#2-push-and-submit) before the triage pass. Save `[HEAD_SHA]` as `[BODY_REVIEW_HEAD]` in the new pass's context, then loop to [review-pr-comments.md](review-pr-comments.md) § 2.
+- Each entry is an item: `source_type: "review-body"`, `source_id` the entry's token, and the finding's text from the review at `[BODY_REVIEW_HEAD]` in the reviews read.
+- Carry that head with each entry's source identity through analysis, reporting and publication. A later head read or fix push never replaces it.
+- The pass runs that workflow's §§ 5-6: Recurrence before the cap, the fix set, verification and the cause records included. That workflow's § 6.3 posts the body replies and counts the pass once.
+- After that workflow's § 6.3, restart this route from its Copilot wait, review call, reviews read and route selection, the body check included. A pushed head's body findings take their own pass, with that head as their source.
+- Keep the handled body items with their source-reviewed heads for the skip decision and the notices.
+- Complete that workflow's § 8 before returning to the caller with the current head and whether the pass pushed.
+- Discard every route selected before the pass.
+
+## Triage open threads
+
+Apply [submit-pr.md § 2's quick-change triage rule](submit-pr.md#2-push-and-submit) before the triage pass. Update the baseline, and loop to review-pr-comments.md § 1 for each open thread this triage has not answered, as its § 6.3 does. This route then routes the head again, with one exception:
+- The call answers `comments` while any thread stands open. Where every open thread is one review-pr-comments.md § 7.1 keeps open for a human, every repeat answers `comments` until the human answers.
+- On such a `comments`, end this route and leave the head to the caller's own review wait.
+
 ## Notice
 
 In a lane, write the notice with the harness file tool to `[WORKTREE_PATH]/tmp/copilot-head-[ISSUE_ID].md`, then send it:
