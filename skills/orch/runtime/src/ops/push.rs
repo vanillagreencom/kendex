@@ -3012,7 +3012,7 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 /// worker validates the comparison the candidate push will send, and a
 /// lane branched before its base declared the gate restacks rather than
 /// conflicting. Returns `None` where the request's `judgement` leaves the
-/// gate open or delivers onto the base.
+/// gate open over the base's tip or delivers onto the base.
 ///
 /// The proof is read from the item's controller-owned record, never from a
 /// run directory the worker can write, by this publisher's executable, in
@@ -3028,26 +3028,11 @@ fn worker_candidate(
     args: &[String],
 ) -> Result<Option<Vec<String>>> {
     use crate::validate::Gate;
-    let conflict = match judgement.gate {
-        Gate::Open => return Ok(None),
-        Gate::Held => false,
-        Gate::Conflict => true,
-    };
     let unproved = |fields: &[(&str, &str)]| {
         refuse(
             "selector-worker-unproved",
             &[&[("issue", item)], fields].concat(),
         )
-    };
-    if crate::validate::publisher_is(settings, worktree)? {
-        return Err(unproved(&[("cause", "publisher-is-candidate")]));
-    }
-    if judgement.delivery == crate::settings::Delivery::PushBase {
-        return Ok(None);
-    }
-    let candidate = judgement.commit.clone();
-    let Some(doc) = record else {
-        return Err(unproved(&[("cause", "unrecorded")]));
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
     let tip = crate::repo::publication_base(&settings.roots.project, worktree)
@@ -3060,6 +3045,21 @@ fn worker_candidate(
             )
             .map_err(|cause| unread(format!("publication-base: {cause}")))
         })?;
+    let conflict = match judgement.gate(settings, worktree, &tip)? {
+        Gate::Open => return Ok(None),
+        Gate::Held => false,
+        Gate::Conflict => true,
+    };
+    if crate::validate::publisher_is(settings, worktree)? {
+        return Err(unproved(&[("cause", "publisher-is-candidate")]));
+    }
+    if judgement.delivery == crate::settings::Delivery::PushBase {
+        return Ok(None);
+    }
+    let candidate = judgement.commit.clone();
+    let Some(doc) = record else {
+        return Err(unproved(&[("cause", "unrecorded")]));
+    };
     let base = git(
         worktree,
         "publication-merge-base",
@@ -3180,6 +3180,12 @@ fn standing_validation(
 /// own detached validation entry over the range from the prepared base.
 /// The publisher waits for one follow budget. A run that has yet to pass
 /// publishes nothing.
+///
+/// The entry loads the candidate checkout's settings, where an untracked
+/// settings file or a private env line can name pull request delivery and
+/// have the range deferred to required CI, which runs nothing before this
+/// transport. The delivery is the publisher's, base delivery on this
+/// route, so the entry runs under it, which keeps the verdict local.
 #[allow(
     clippy::disallowed_methods,
     reason = "the publication's validation through this executable's own validation entry, the one runner, before any transport"
@@ -3210,7 +3216,10 @@ fn validate_range(worktree: &Path, base: &str, commit: &str) -> Result<Value> {
         &argv,
         Place {
             cwd: Some(worktree),
-            env: &[],
+            env: &[(
+                crate::settings::DELIVERY_KEY,
+                std::ffi::OsStr::new("push-base"),
+            )],
         },
         READ,
     )
