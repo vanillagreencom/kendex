@@ -1419,8 +1419,7 @@ fn required_contexts_under(
 }
 
 /// Whether CI may stand the checks down for the class: standard, or a
-/// measured micro or small, never docs-only or a fallback
-/// (`ci_class_covered`).
+/// measured micro or small, never docs-only or a fallback.
 fn class_covered(class: &Classified) -> bool {
     if class.fallback.is_some() || class.docs_only {
         return false;
@@ -1535,10 +1534,11 @@ fn target_queue_only(
     }
 }
 
-/// Whether required CI validates the change (`ci_runs_validation`): the
-/// context is declared, delivery is not direct, an open pull request names
-/// the base (or the resolved base branch before one exists), and that base
-/// requires the context. `branch_class` is the whole branch's. The
+/// Whether required CI validates the change: the context is declared,
+/// delivery is not direct, an open pull request names the base (or the
+/// resolved base branch where none stands for the round: no pull request,
+/// or only an earlier closed or merged one), and that base requires the
+/// context. `branch_class` is the whole branch's. The
 /// publication order is no input: whenever the pull request opens, the
 /// same required CI runs on it before it merges.
 fn ci_admission(
@@ -1560,8 +1560,9 @@ fn ci_admission(
     let Some(view) = pr_view(&checkout_gh(&gh), log) else {
         return Ok(CiAdmission::Fallback(CiFallback::BaseUnresolved));
     };
-    // An open pull request's base, or the resolved base before one exists,
-    // is read for its rules.
+    // An open pull request's base, or the resolved base where none stands
+    // for the round (no pull request, or only an earlier closed or merged
+    // one), is read for its rules.
     let base = match view {
         PrView::Open { base } => base,
         PrView::None => match base_branch(settings, worktree, log)? {

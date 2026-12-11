@@ -4408,7 +4408,7 @@ fn ci_world_at(w: &World, case: &str, target: Option<&str>) -> (String, String, 
     if case == "base-empty" {
         view["baseRefName"] = json!("");
     }
-    if case == "closed-trivial" {
+    if case == "closed" {
         view["state"] = json!("CLOSED");
     }
     if case == "queue-unrequired" {
@@ -4563,8 +4563,8 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
         // The pull request read fails, or names an empty base.
         ("pr-unread", "range", "base-unresolved", ""),
         ("base-empty", "range", "base-unresolved", ""),
-        // No open pull request, and a class CI may not cover.
-        ("closed-trivial", "range", "class-uncovered", ""),
+        // A closed pull request stands as none: a covered class is admitted.
+        ("closed", "ci", "", ""),
         ("class-micro-measured", "ci", "", ""),
     ] {
         let w = World::new();
@@ -4574,13 +4574,13 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
         // unreadable one is `standard` unmeasured; `notes.md` is docs-only;
         // `queue.rs` is on the World's queue list.
         let base = match case {
-            "class-trivial" | "closed-trivial" => w.trivial_base(),
+            "class-trivial" => w.trivial_base(),
             "class-micro-measured" => w.base_with(&[(INVENTORY, "[]\n")]),
             "class-standard-unmeasured" => w.base_with(&[(INVENTORY, "not json\n")]),
             _ => w.base_with(&[]),
         };
         w.commit(match case {
-            "class-trivial" | "closed-trivial" => "notes.txt",
+            "class-trivial" => "notes.txt",
             "class-docs" => "notes.md",
             "queue-required" | "queue-unrequired" | "queue-no-merge-queue" => "queue.rs",
             _ => "source.rs",
