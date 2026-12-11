@@ -1237,6 +1237,7 @@ fn room(
         replaces,
         host,
         env.now_secs.into(),
+        None,
     )
 }
 
@@ -1263,6 +1264,7 @@ pub(crate) fn named_account_room(
     replaces: Option<&str>,
     host: &Host,
     time: ReadTime<'_>,
+    pass: Option<&crate::watch::hosted::PassReads>,
 ) -> Result<()> {
     let &NamedAccount {
         item,
@@ -1288,8 +1290,8 @@ pub(crate) fn named_account_room(
     // Judged where the lane will run: the host the request names, `local`
     // included, so a cloud session meets the cloud rule on any fleet.
     let lane_host = lane_host.filter(|h| !h.is_empty());
-    match accounts::pick_fleet(
-        settings, path, host, lane_host, replaces, &request, naming, time,
+    match accounts::pick_fleet_with_reads(
+        settings, path, host, lane_host, replaces, &request, naming, time, pass,
     ) {
         PickAnswer::Lane(_) | PickAnswer::NoRecord => Ok(()),
         PickAnswer::Walled(judged) => {

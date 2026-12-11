@@ -183,7 +183,8 @@ pub struct Runner<'a> {
     cadences: Cadences,
     mark_repeat: u32,
     bodies: Vec<(Duty, ReadBody<'a>)>,
-    account_reset: Option<Body<'a>>,
+    account_reset: Option<ReadBody<'a>>,
+    account_host: Option<String>,
     owner_mail: Option<ReadBody<'a>>,
     /// The placed program this runner runs as, followed against its
     /// install's sources; `None` follows nothing.
@@ -275,6 +276,11 @@ impl<'a> Runner<'a> {
             mark_repeat: watch.mark_repeat,
             bodies: Vec::new(),
             account_reset: None,
+            account_host: settings
+                .provider
+                .get()
+                .ok()
+                .and_then(|provider| provider.host),
             owner_mail: None,
             program: None,
         };
@@ -303,7 +309,7 @@ impl<'a> Runner<'a> {
         self.bodies.push((duty, body));
     }
 
-    fn register_account_reset(&mut self, body: Body<'a>) {
+    fn register_account_reset(&mut self, body: ReadBody<'a>) {
         self.account_reset = Some(body);
     }
 
@@ -456,7 +462,7 @@ impl<'a> Runner<'a> {
         &self,
         held: Held,
         bodies: Vec<(Duty, ReadBody<'a>)>,
-        mut account_reset: Option<Body<'a>>,
+        mut account_reset: Option<ReadBody<'a>>,
         owner_mail: Option<ReadBody<'a>>,
     ) -> Result<Ended> {
         // A resumed claim's log is the one its readers follow: a fresh
@@ -546,10 +552,13 @@ impl<'a> Runner<'a> {
             follow: follow.as_ref(),
         };
         loop {
-            let batches = Mutex::new(Batches([
-                Batch::Waiting(next_due(&mail)),
-                Batch::Waiting(next_due(&shared)),
-            ]));
+            let batches = Mutex::new(Batches {
+                slots: [
+                    Batch::Waiting(next_due(&mail)),
+                    Batch::Waiting(next_due(&shared)),
+                ],
+                account_host: self.account_host.as_deref(),
+            });
             std::thread::scope(|s| {
                 if let Some((schedule, bodies)) = &mut owner_mail {
                     let failure = &failure;
@@ -618,7 +627,10 @@ fn next_due(schedule: &Schedule) -> Option<Instant> {
 /// if it starts late. Each thread replaces its slot with its next due time
 /// when it finishes. The reservation is consumed once, for that exact
 /// batch. Neither thread waits for the other to finish a batch.
-struct Batches([Batch; 2]);
+struct Batches<'a> {
+    slots: [Batch; 2],
+    account_host: Option<&'a str>,
+}
 
 enum Batch {
     Waiting(Option<Instant>),
@@ -626,13 +638,15 @@ enum Batch {
     Running,
 }
 
-impl Batches {
+impl Batches<'_> {
     fn begin(&mut self, thread: usize, now: Instant) -> (Instant, hosted::PassReads) {
-        if let Batch::Reserved(at, reads) = std::mem::replace(&mut self.0[thread], Batch::Running) {
+        if let Batch::Reserved(at, reads) =
+            std::mem::replace(&mut self.slots[thread], Batch::Running)
+        {
             return (at, reads);
         }
-        let reads = hosted::PassReads::default();
-        let peer = &mut self.0[1 - thread];
+        let reads = hosted::PassReads::for_watch(self.account_host);
+        let peer = &mut self.slots[1 - thread];
         if matches!(peer, Batch::Waiting(Some(at)) if *at <= now) {
             *peer = Batch::Reserved(now, reads.clone());
         }
@@ -784,8 +798,8 @@ impl Thread<'_, '_> {
         &self,
         schedule: &mut Schedule,
         bodies: &mut [(Duty, ReadBody<'body>)],
-        mut account_reset: Option<&mut Body<'body>>,
-        shared_reads: Option<(&Mutex<Batches>, usize)>,
+        mut account_reset: Option<&mut ReadBody<'body>>,
+        shared_reads: Option<(&Mutex<Batches<'_>>, usize)>,
     ) -> Result<()> {
         let mut reset_at = account_reset.as_ref().and_then(|_| {
             heartbeat::account_reset_at(&lock(self.store).baseline, epoch(self.clock))
@@ -860,7 +874,7 @@ impl Thread<'_, '_> {
                 let result = if reset_only {
                     account_reset
                         .as_deref_mut()
-                        .expect("a registered reset body")(&tick)
+                        .expect("a registered reset body")(&tick, reads)
                 } else {
                     let (_, body) = bodies
                         .iter_mut()
@@ -926,7 +940,7 @@ impl Thread<'_, '_> {
             }
             drop(batch);
             if started_batch && let Some((batches, thread)) = shared_reads {
-                lock(batches).0[thread] = Batch::Waiting(next_due(schedule));
+                lock(batches).slots[thread] = Batch::Waiting(next_due(schedule));
             }
             let now = self.clock.now();
             let wait = match schedule.next_due() {

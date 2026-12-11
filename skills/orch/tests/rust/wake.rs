@@ -3079,14 +3079,17 @@ fn receipt_answers(fleet: &Fleet) -> Value {
 }
 
 #[test]
-fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
+fn scheduled_accounts_share_the_hosted_duties_capability_read() {
     use agent_runtime::{journal::Env, record::Locking};
     use orch_runtime::ops::wake::ProviderWake;
 
-    if !isolated_row("scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass") {
+    if !isolated_row("scheduled_accounts_share_the_hosted_duties_capability_read") {
         return;
     }
-    let fleet = Fleet::new();
+    let mut fleet = Fleet::new();
+    let controller = fleet.open("overseer", "claude", "lead-o", &[]);
+    fleet.server.await_composer(&controller.id);
+    fleet.set_overseer(fleet.overseer("claude", &controller));
     let clock = FakeClock::new();
     let root_read = "status --item KEN-1 --harness claude --worktree";
     let row_read = |root: &Path| {
@@ -3100,11 +3103,15 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         "Resume the orch workflow for KEN-1 from where this session stopped: your last turn ended on a provider error. {}",
         inbox_line()
     );
-    let caps = VERB_LINE.trim_end().replace("park=none", "park=verb");
+    let caps = VERB_LINE
+        .trim_end()
+        .replace("park=none", "park=verb")
+        .replace("accounts=none", "accounts=verb");
     let (mut lane, log) = viewed_lane(
         &fleet,
         json!({
             "capabilities": {"stdout": format!("{caps}\tworktree-status=verb\n")},
+            "accounts": {"stdout": ""},
             "list": {"stdout": ""},
             "list --json": {"stdout": "[]\n"},
             "status --item KEN-1 --harness claude": {"stdout": "running\n"},
@@ -3115,6 +3122,18 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         }),
     );
     let host = lane["host"].as_str().unwrap().to_owned();
+    fleet.settings = settings_with(
+        &fleet.root,
+        agent_runtime(),
+        &[
+            ("ORCH_LANE_HOST", &host),
+            ("HOME", fleet.home.to_str().unwrap()),
+            (
+                "AGENT_RUNTIME_ACCOUNT_STATE_DIR",
+                fleet.root.join("account-state").to_str().unwrap(),
+            ),
+        ],
+    );
     lane["mail_root"] = Value::Null;
     lane["repo"] = json!("o/r");
     let launch = &lane["launch"];
@@ -3186,13 +3205,14 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
         nonce: 1,
         owner: None,
     };
+    let observation = watch::overseer::Slot::new();
     watch::overseer::register(
         &mut runner,
         &fleet_path,
         &fleet.settings,
         &env,
         Locking::FLOCK,
-        watch::overseer::Slot::new(),
+        observation.clone(),
     );
     watch::heartbeat::register(
         &mut runner,
@@ -3242,6 +3262,16 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
             "the watch owns its claim while serving the passes"
         );
         let first = calls(&log);
+        assert_eq!(
+            observation.read().unwrap().verdict,
+            watch::overseer::Verdict::Live,
+            "native observation reached the live overseer's account marks"
+        );
+        assert_eq!(
+            count(&first, "accounts"),
+            1,
+            "the watch reached the configured provider's account roster: {first:?}"
+        );
         let observed = Baseline::load(&fleet.paths.baseline).unwrap();
         assert!(
             observed
@@ -3269,6 +3299,157 @@ fn scheduled_hosted_duties_share_reads_and_refresh_them_on_the_next_pass() {
     .unwrap();
     assert_eq!(ended.stopped, "requested");
     assert!(!fleet.paths.pid.exists(), "the watch released its claim");
+}
+
+#[test]
+fn watch_stop_reaps_a_held_capability_read_shared_with_accounts() {
+    use agent_runtime::{
+        clock::SystemClock, journal::Env, process, reading::Reading, record::Locking,
+    };
+
+    if !isolated_row("watch_stop_reaps_a_held_capability_read_shared_with_accounts") {
+        return;
+    }
+    let mut fleet = Fleet::new();
+    let provider = fleet.root.join("slow-provider");
+    let held = fleet.root.join("capabilities-held");
+    let release = fleet.root.join("release-provider");
+    write_executable(
+        &provider,
+        "#!/bin/sh\n\
+         [ \"$1\" = capabilities ] || exit 64\n\
+         here=${0%/*}\n\
+         printf '%s\\n' \"$$\" >> \"$here/capabilities-held\"\n\
+         i=0\n\
+         while [ ! -e \"$here/release-provider\" ] && [ \"$i\" -lt 1000 ]; do\n\
+             sleep 0.1\n\
+             i=$((i + 1))\n\
+         done\n\
+         exit 1\n",
+    );
+    let host = provider.to_str().unwrap();
+    fleet.settings = settings_with(&fleet.root, agent_runtime(), &[("ORCH_LANE_HOST", host)]);
+    fleet.set_lanes(vec![hosted_lane(&fleet, host)]);
+
+    let interval = secs(240);
+    let clock = SystemClock;
+    let env = Env::system().unwrap();
+    let mut baseline = Baseline::default();
+    baseline.apply(Change::Pass {
+        duty: Duty::Heartbeat,
+        at: env.now_secs - interval.as_secs(),
+    });
+    baseline.store(&fleet.paths.baseline).unwrap();
+    let fleet_path = fleet.fleet_file();
+    let identity = me();
+    let mut runner = Runner::new(
+        fleet.paths.clone(),
+        &clock,
+        &fleet.settings,
+        Flags {
+            interval,
+            max_loops: 1,
+            ..flags()
+        },
+        identity.clone(),
+        recorded(),
+    )
+    .unwrap();
+    // Native observation has priority over a heartbeat due at the same
+    // instant. Its provider read must use the scheduled account's bound.
+    watch::overseer::register(
+        &mut runner,
+        &fleet_path,
+        &fleet.settings,
+        &env,
+        Locking::FLOCK,
+        watch::overseer::Slot::new(),
+    );
+    watch::heartbeat::register(
+        &mut runner,
+        &fleet_path,
+        &fleet.settings,
+        interval,
+        1,
+        None,
+        Vec::new(),
+        watch::tracker::Shared::default(),
+        watch::verifying::Lines::default(),
+        &env,
+        Locking::FLOCK,
+        None,
+    );
+
+    let (output, elapsed, provider_gone, ended) = std::thread::scope(|scope| {
+        let run = scope.spawn(move || runner.run());
+        let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let deadline = Instant::now() + secs(120);
+            let provider_pid: u32 = loop {
+                if let Ok(line) = std::fs::read_to_string(&held)
+                    && let Ok(pid) = line.trim().parse()
+                {
+                    break pid;
+                }
+                assert!(
+                    !run.is_finished(),
+                    "the watch ended before reaching the held provider"
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "the watch did not reach the held provider"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let started = Instant::now();
+            let Reading::Live(held_provider) = process::identity(provider_pid) else {
+                panic!("the provider exited before the stop request");
+            };
+            let output = isolated()
+                .args(["watch", "stop", "--file"])
+                .arg(&fleet_path)
+                .output();
+            let elapsed = started.elapsed();
+            let provider_gone = matches!(process::still_runs(&held_provider), Reading::Gone);
+            (output, elapsed, provider_gone)
+        }));
+        // Release the fixture and stop the runner even if the row failed
+        // before reaching the provider or could not launch the stop client.
+        let released = std::fs::write(&release, "release\n");
+        if !run.is_finished() {
+            watch::claim::request_stop(&fleet.paths, &identity).unwrap();
+        }
+        let ended = run.join().unwrap().unwrap();
+        released.unwrap();
+        let (output, elapsed, provider_gone) = match observed {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        (output.unwrap(), elapsed, provider_gone, ended)
+    });
+    assert!(
+        output.status.success(),
+        "watch stop after {elapsed:?}: {}",
+        stderr(&output)
+    );
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["result"]["claim"], "released", "{answer}");
+    assert_eq!(answer["result"]["pid"], identity.pid, "{answer}");
+    assert!(
+        elapsed < watch::claim::STOP_BOUND,
+        "watch stop took {elapsed:?}"
+    );
+    // Allow five seconds beyond the provider budget for the scheduler's
+    // next stop check, the CLI's poll, and scheduling the test processes.
+    assert!(
+        elapsed < secs(15) + secs(5),
+        "the 15-second capability read held watch stop for {elapsed:?}"
+    );
+    assert_eq!(ended.stopped, "requested");
+    assert!(
+        provider_gone,
+        "the held provider outlived the stopped watch"
+    );
+    assert_eq!(std::fs::read_to_string(held).unwrap().lines().count(), 1);
 }
 
 fn short_hosted_body(fleet: &Fleet) -> watch::Body<'static> {

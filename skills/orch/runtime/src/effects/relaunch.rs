@@ -96,6 +96,17 @@ pub fn composed<'a>(
     host: &ops::Host,
     time: impl Into<agent_runtime::accounts::ReadTime<'a>>,
 ) -> Result<Relaunch> {
+    composed_with_reads(settings, path, item, host, time, None)
+}
+
+pub(crate) fn composed_with_reads<'a>(
+    settings: &Settings,
+    path: &Path,
+    item: &str,
+    host: &ops::Host,
+    time: impl Into<agent_runtime::accounts::ReadTime<'a>>,
+    pass: Option<&crate::watch::hosted::PassReads>,
+) -> Result<Relaunch> {
     let lane = super::lane_model::lane_of(path, item)?
         .ok_or_else(|| refused("lane-missing", &[("item", item)]))?;
     if let Some(at) = lane
@@ -127,6 +138,7 @@ pub fn composed<'a>(
             Some(item),
             host,
             time.into(),
+            pass,
         )?;
     }
     let brief: Brief = match handoff_standing(&settings.state_dir, &lane) {

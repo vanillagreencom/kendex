@@ -35,10 +35,10 @@ use serde_json::{Value, json};
 use super::occupancy::{self, ChargeReason, ChargeSource, Host};
 use crate::settings::{ProviderSettings, Settings};
 use crate::state::{FleetState, Lane, LaneMembers, LaneStatus, Record};
-use crate::watch::hosted::{self, Capabilities, HostStatus, Launch, Status};
+use crate::watch::hosted::{self, Capabilities, HostStatus, Launch, PassReads, Status};
 
 /// A request's own bound; the runner's covers the start.
-const REQUEST_BOUND: Duration = Duration::from_secs(15);
+pub(crate) const REQUEST_BOUND: Duration = Duration::from_secs(15);
 
 /// The reading's view of the loaded settings, with `accounts` the account
 /// settings this reading judges by ([`Settings::accounts_now`]). Only the
@@ -79,6 +79,16 @@ pub(crate) fn roster_in_fleet<'a>(
     time: impl Into<ReadTime<'a>>,
     path: &Path,
 ) -> std::result::Result<Roster, String> {
+    roster_with_reads(settings, host, time, path, None)
+}
+
+pub(crate) fn roster_with_reads<'a>(
+    settings: &Settings,
+    host: Option<&str>,
+    time: impl Into<ReadTime<'a>>,
+    path: &Path,
+    pass: Option<&PassReads>,
+) -> Result<Roster, String> {
     let restated = settings.accounts_now().map_err(|e| e.to_string())?;
     let accounts = Judged {
         read: Ok(restated.accounts),
@@ -91,7 +101,10 @@ pub(crate) fn roster_in_fleet<'a>(
         source,
         None,
         time.into(),
-        &mut Reads::default(),
+        &mut Reads {
+            pass,
+            ..Reads::default()
+        },
     )?;
     roster.notes.extend(restated.skipped);
     if let Err(cause) = claude_seat_notes(
@@ -207,7 +220,8 @@ fn claude_seat_notes(
 /// including failures. A placement asks for current occupancy once per
 /// provider, even when it judges several entries under that provider.
 #[derive(Default)]
-struct Reads {
+struct Reads<'a> {
+    pass: Option<&'a PassReads>,
     live_occupancy: bool,
     lines: BTreeMap<PathBuf, Result<Capabilities, String>>,
     answers: BTreeMap<PathBuf, Result<AccountsAnswer, String>>,
@@ -233,13 +247,18 @@ fn read_key(host: &str) -> PathBuf {
     std::path::absolute(host).unwrap_or_else(|_| PathBuf::from(host))
 }
 
-impl Reads {
+impl Reads<'_> {
     fn line(&mut self, host: &str) -> Result<Capabilities, String> {
         self.lines
             .entry(read_key(host))
             .or_insert_with(|| {
-                crate::provider::capabilities(host, REQUEST_BOUND, TAG)
-                    .map_err(|cause| format!("host-capabilities-unread host={host} cause={cause}"))
+                self.pass
+                    .and_then(|pass| pass.account_capabilities(host))
+                    .unwrap_or_else(|| {
+                        crate::provider::capabilities(host, REQUEST_BOUND, TAG).map_err(|cause| {
+                            format!("host-capabilities-unread host={host} cause={cause}")
+                        })
+                    })
             })
             .clone()
     }
@@ -293,7 +312,7 @@ fn roster_naming(
     source: Option<(&str, ProviderRead)>,
     pick: Option<(&PickRequest, LocalUsage)>,
     time: ReadTime<'_>,
-    reads: &mut Reads,
+    reads: &mut Reads<'_>,
 ) -> std::result::Result<(Roster, Option<ProviderDiagnostic>), String> {
     let mut reading = None;
     let mut occupancy = None;
@@ -337,7 +356,7 @@ fn provider_reading(
     host: &str,
     mode: ProviderRead,
     now: u64,
-    reads: &mut Reads,
+    reads: &mut Reads<'_>,
 ) -> std::result::Result<Provider, String> {
     let caps = match reads.line(host) {
         Err(cause) if mode != ProviderRead::Occupancy => return Err(cause),
@@ -530,7 +549,7 @@ fn provider_rows(
 struct Hosts<'a> {
     settings: &'a Settings,
     provider: &'a ProviderSettings,
-    reads: &'a RefCell<Reads>,
+    reads: &'a RefCell<Reads<'a>>,
     now: u64,
 }
 
@@ -680,10 +699,23 @@ pub fn walk<'a>(
     req: &WalkRequest,
     time: impl Into<ReadTime<'a>>,
 ) -> crate::error::Result<Walked> {
+    walk_with_reads(settings, fleet_path, kernel, replaces, req, time, None)
+}
+
+pub(crate) fn walk_with_reads<'a>(
+    settings: &Settings,
+    fleet_path: &Path,
+    kernel: &Host,
+    replaces: Option<&str>,
+    req: &WalkRequest,
+    time: impl Into<ReadTime<'a>>,
+    pass: Option<&PassReads>,
+) -> crate::error::Result<Walked> {
     let time = time.into();
     let now = time.snapshot;
     let provider = settings.provider.get()?;
     let reads = RefCell::new(Reads {
+        pass,
         live_occupancy: true,
         ..Reads::default()
     });
@@ -847,7 +879,7 @@ fn replaced_provider_lane(
     lane: &Lane,
     source: &str,
     rows: &[AccountRow],
-    reads: &mut Reads,
+    reads: &mut Reads<'_>,
     diagnostic: &mut Option<ProviderDiagnostic>,
 ) -> Option<(Harness, String)> {
     let source_key = read_key(source);
@@ -900,7 +932,7 @@ fn cloud_repo(
     provider: &ProviderSettings,
     host: &str,
     rows: &[AccountRow],
-    reads: &mut Reads,
+    reads: &mut Reads<'_>,
 ) -> std::result::Result<Option<Vec<String>>, String> {
     let launch = reads.line(host)?.launch;
     if launch != Some(Launch::CloudSession) {
@@ -947,6 +979,26 @@ pub fn pick_fleet<'a>(
     naming: Naming,
     time: impl Into<ReadTime<'a>>,
 ) -> PickAnswer {
+    pick_fleet_with_reads(
+        settings, fleet_path, host, lane_host, replaces, req, naming, time, None,
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the fleet pick's inputs and the watch pass that owns its capability reading"
+)]
+pub(crate) fn pick_fleet_with_reads<'a>(
+    settings: &Settings,
+    fleet_path: &Path,
+    host: &Host,
+    lane_host: Option<&str>,
+    replaces: Option<&str>,
+    req: &PickRequest,
+    naming: Naming,
+    time: impl Into<ReadTime<'a>>,
+    pass: Option<&PassReads>,
+) -> PickAnswer {
     let fleet = Fleet {
         settings,
         path: fleet_path,
@@ -956,6 +1008,7 @@ pub fn pick_fleet<'a>(
         local_usage: LocalUsage::All,
     };
     let mut reads = Reads {
+        pass,
         live_occupancy: req.launch(),
         ..Reads::default()
     };
@@ -968,6 +1021,7 @@ pub(crate) fn pick_account_for_marks(
     host: &Host,
     req: &PickRequest,
     time: ReadTime<'_>,
+    pass: Option<&PassReads>,
 ) -> PickAnswer {
     let fleet = Fleet {
         settings,
@@ -977,7 +1031,11 @@ pub(crate) fn pick_account_for_marks(
         time,
         local_usage: LocalUsage::Named,
     };
-    pick_read(&fleet, None, req, Naming::Judge, &mut Reads::default())
+    let mut reads = Reads {
+        pass,
+        ..Reads::default()
+    };
+    pick_read(&fleet, None, req, Naming::Judge, &mut reads)
 }
 
 /// The fleet a pick is judged for: its settings, its record, the
@@ -998,7 +1056,7 @@ fn pick_read(
     lane_host: Option<&str>,
     req: &PickRequest,
     naming: Naming,
-    reads: &mut Reads,
+    reads: &mut Reads<'_>,
 ) -> PickAnswer {
     let &Fleet {
         settings,

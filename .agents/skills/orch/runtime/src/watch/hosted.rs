@@ -423,10 +423,11 @@ impl Hosts {
 /// records its answer, including a refusal. Only callers of that same key
 /// wait for its provider read, and the map lock is released before I/O.
 #[derive(Clone, Default)]
-pub(super) struct PassReads(Arc<Readings>);
+pub(crate) struct PassReads(Arc<Readings>);
 
 #[derive(Default)]
 struct Readings {
+    account_host: Option<PathBuf>,
     capabilities: ReadingsBy<PathBuf, Result<Capabilities, String>>,
     roots: ReadingsBy<Attempt, Result<String, String>>,
     rows: ReadingsBy<(Attempt, String), Answer<SessionRows>>,
@@ -484,10 +485,42 @@ impl Attempt {
 }
 
 impl PassReads {
-    pub(super) fn capabilities(&self, scripts: &Path, host: &str) -> Result<Capabilities, String> {
+    pub(super) fn for_watch(account_host: Option<&str>) -> Self {
+        Self(Arc::new(Readings {
+            account_host: account_host.map(host_key),
+            ..Readings::default()
+        }))
+    }
+
+    pub(super) fn capabilities(&self, _scripts: &Path, host: &str) -> Result<Capabilities, String> {
+        self.capability_line(host, host_key(host), TAG)
+    }
+
+    /// Share the configured provider, whose read is bounded for accounts
+    /// even if a lane duty reaches the host first.
+    pub(crate) fn account_capabilities(&self, host: &str) -> Option<Result<Capabilities, String>> {
+        let key = host_key(host);
+        (self.0.account_host.as_ref() == Some(&key))
+            .then(|| self.capability_line(host, key, agent_runtime::accounts::TAG))
+    }
+
+    fn capability_line(
+        &self,
+        host: &str,
+        key: PathBuf,
+        tag: &'static str,
+    ) -> Result<Capabilities, String> {
+        // This is an in-line provider read. Either caller can win the
+        // initializer, so the pass gives both the configured account host's
+        // short bound before any duty runs.
+        let bound = if self.0.account_host.as_ref() == Some(&key) {
+            crate::ops::accounts::REQUEST_BOUND
+        } else {
+            READ_BOUND
+        };
         self.0
             .capabilities
-            .read(host_key(host), || capabilities(scripts, host))
+            .read(key, || read_capabilities(host, bound, tag))
     }
 
     fn ready_capabilities(&self, host: &str) -> Option<Result<Capabilities, String>> {
