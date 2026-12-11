@@ -18867,10 +18867,9 @@ fn a_lane_whose_pane_names_a_host_temporary_folder_writes_the_wrapper_s_own() {
 }
 
 /// A confined lane's `gh` reads the one-repository token Fleet keeps for
-/// its checkout's repository, with the bus it would read the operator's
-/// login over hidden and the folder of every repository's token out of
-/// reach. The lane's mail folder holds no copy of a login: the launch
-/// removes the one an earlier launch left and writes none. The repository
+/// its checkout's repository, with its token directory read-only and the
+/// operator's session bus and other repository tokens hidden. The launch
+/// removes the old login copy from the lane's mail folder. The repository
 /// is the one the record names, else the one `gh` names for the fleet's
 /// checkout, a rename of the one its origin names, and a lane's checkout
 /// sharing that origin launches with its token. A lane whose own worktree
@@ -18892,14 +18891,21 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
             "if [ \"$1 $2\" = 'repo view' ]; then\n  if u=$(git remote get-url upstream 2>/dev/null); then u=${{u#https://github.com/}}; echo \"${{u%.git}}\"; exit 0; fi\n  echo {RENAMED}; exit 0\nfi\n"
         )),
     );
-    plant_fleet_token(&world.dir.path().join("rt"), RENAMED);
+    let runtime = world.dir.path().join("rt");
+    let token = plant_fleet_token(&runtime, RENAMED);
+    plant_fleet_token(&runtime, FLEET_REPO);
     let lane = world.linked_worktree("ken-2204");
     let mail = lane.join("tmp/lane-mail/KEN-2204");
     std::fs::create_dir_all(&mail).unwrap();
     std::fs::write(mail.join("gh-token"), "bus-login-token\n").unwrap();
     world.probe_env(
         "PROBE_RUN",
-        "[ -e \"$XDG_RUNTIME_DIR/fleet-worker\" ] && echo tokens=visible || echo tokens=hidden",
+        &format!(
+            "[ \"${{ORCH_LANE_GH_TOKEN_FILE:-}}\" = \"$XDG_RUNTIME_DIR/fleet-worker/{RENAMED}/token\" ] && \
+             [ -r \"$ORCH_LANE_GH_TOKEN_FILE\" ] && echo token=visible; \
+             [ ! -e \"$XDG_RUNTIME_DIR/fleet-worker/{FLEET_REPO}/token\" ] && echo sibling=hidden; \
+             touch \"$XDG_RUNTIME_DIR/fleet-worker/{RENAMED}/probe\" 2>/dev/null || echo token=read-only",
+        ),
     );
     let report = world.launch(&launch_request("KEN-2204", &lane));
     assert_eq!(
@@ -18908,7 +18914,11 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
     );
     let probe = world.probe_in(&lane, "KEN-2204", 1);
     assert!(probe.contains("bus=hidden"), "{probe}");
-    assert!(probe.contains("tokens=hidden"), "{probe}");
+    let token_text = std::fs::read_to_string(token).unwrap();
+    assert!(!report.to_string().contains(token_text.trim_end()));
+    for marker in ["token=visible", "sibling=hidden", "token=read-only"] {
+        assert!(probe.lines().any(|line| line == marker), "{probe}");
+    }
     assert!(probe.contains("gh=fleet-o-renamed\n"), "{probe}");
     assert!(!mail.join("gh-token").exists(), "the earlier copy is gone");
     for entry in std::fs::read_dir(&mail).unwrap() {
@@ -18923,7 +18933,6 @@ fn a_lane_s_gh_reads_its_repository_s_fleet_token_and_its_mail_holds_no_login() 
 
     // The host keeps the other repository's token too, so a launch that
     // took the checkout's word would confirm rather than refuse.
-    plant_fleet_token(&world.dir.path().join("rt"), FLEET_REPO);
     let state = world.runner.state_dir();
     git(state, &["config", "extensions.worktreeConfig", "true"]);
     let wt = world.linked_worktree("ken-steered");

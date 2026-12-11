@@ -45,6 +45,10 @@ const FLEET_TOKENS: &str = "fleet-worker";
 /// The token file's name in its repository's folder.
 const FLEET_TOKEN_FILE: &str = "token";
 
+/// The variable the github package's `kendex_github_lane_token` reads the
+/// token file's path from, before the `GH_TOKEN` the launch read.
+const LANE_GH_TOKEN_FILE_VAR: &str = "ORCH_LANE_GH_TOKEN_FILE";
+
 /// The Pi session bridge's folder: the lane's own, so its socket is out of
 /// every other lane's reach and the overseer's `pi-bridge` names it.
 const PI_BRIDGE_FOLDER: &str = "pi-bridge";
@@ -1394,13 +1398,18 @@ pub(super) fn of(
         read_only.push(view_root);
     }
     let gh_token = match answer {
-        Answer::Confined => Some(fleet_token(
-            item,
-            lane,
-            settings,
-            &checkout.root,
-            runtime_dir.as_deref(),
-        )?),
+        Answer::Confined => {
+            let directory = fleet_token_directory(
+                item,
+                lane,
+                settings,
+                &checkout.root,
+                runtime_dir.as_deref(),
+            )?;
+            let token = directory.join(FLEET_TOKEN_FILE);
+            read_only.push(directory);
+            Some(token)
+        }
         Answer::Unconfined { .. } => None,
     };
     let shared_sqlite = if databases.is_empty() {
@@ -1937,7 +1946,7 @@ fn lane_writable(
     Ok(granted)
 }
 
-/// The file holding the one-repository token Fleet's renewer keeps for the
+/// The directory holding the one-repository token Fleet's renewer keeps for the
 /// lane's repository ([`crate::repo::of_lane`]) under the runtime folder.
 /// The repository is never read from the lane's checkout `checkout`, whose
 /// git configuration the lane can write. Where the record names none and
@@ -1948,9 +1957,8 @@ fn lane_writable(
 /// origin: the record holds GitHub's name for it, which a clone's origin
 /// differs from after a rename or in a fork's clone. The line reads the
 /// file's text as `GH_TOKEN` when it runs, outside the wrapper; inside, the
-/// runtime folder is hidden from every confined lane, a desktop grant
-/// binding back only the window's Wayland socket in it, so the lane holds
-/// that one token and reaches no other repository's file.
+/// runtime folder is hidden. The read-only directory bind lets GitHub
+/// commands see Fleet's atomic replacement of the token file.
 /// Where none stands the launch refuses `lane-gh-token-missing` with its
 /// `cause`, and the lane is never handed the operator's own login in its
 /// place.
@@ -1958,7 +1966,7 @@ fn lane_writable(
     clippy::disallowed_methods,
     reason = "the launch opens the lane's repository token file to prove it stands before the window; it reads none of its text"
 )]
-fn fleet_token(
+fn fleet_token_directory(
     item: &str,
     lane: &Lane,
     settings: &Settings,
@@ -2010,21 +2018,42 @@ fn fleet_token(
     let Some(dir) = runtime_dir else {
         return Err(missing(&[("repo", &repo), ("cause", "no-runtime-dir")]));
     };
-    let path = dir.join(FLEET_TOKENS).join(&repo).join(FLEET_TOKEN_FILE);
+    let directory = dir.join(FLEET_TOKENS).join(&repo);
+    let path = directory.join(FLEET_TOKEN_FILE);
     let shown = path.display().to_string();
     let at = |cause: &str| missing(&[("repo", &repo), ("path", &shown), ("cause", cause)]);
-    match std::fs::File::open(&path).and_then(|file| file.metadata()) {
-        Ok(meta) if !meta.is_file() => Err(at("not-a-file")),
-        Ok(meta) if meta.len() == 0 => Err(at("empty")),
-        Ok(_) => Ok(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(at("absent")),
-        Err(e) => Err(missing(&[
+    let unreadable = |e: std::io::Error| {
+        missing(&[
             ("repo", &repo),
             ("path", &shown),
             ("cause", "unreadable"),
             ("error", &e.to_string()),
-        ])),
+        ])
+    };
+    let meta = std::fs::File::open(&path)
+        .and_then(|file| file.metadata())
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                at("absent")
+            } else {
+                unreadable(e)
+            }
+        })?;
+    if !meta.is_file() {
+        return Err(at("not-a-file"));
     }
+    if meta.len() == 0 {
+        return Err(at("empty"));
+    }
+    // Following a directory link could project a different Fleet export.
+    let fleet = dir.canonicalize().map_err(unreadable)?.join(FLEET_TOKENS);
+    let expected = fleet.join(&repo);
+    if expected.parent().and_then(Path::parent) != Some(fleet.as_path())
+        || directory.canonicalize().map_err(unreadable)? != expected
+    {
+        return Err(at("linked-directory"));
+    }
+    Ok(expected)
 }
 
 impl Granted {
@@ -2049,6 +2078,14 @@ impl Granted {
         .collect();
         if let Some(key) = &self.claude_key {
             env.push((CLAUDE_PROJECT_NAME_VAR.to_owned(), key.clone()));
+        }
+        // `of` names a token only where the lane confines, beside the
+        // read-only bind of its folder.
+        if let Some(token) = &self.grants.gh_token {
+            env.push((
+                LANE_GH_TOKEN_FILE_VAR.to_owned(),
+                token.display().to_string(),
+            ));
         }
         env.extend(
             self.lane_settings

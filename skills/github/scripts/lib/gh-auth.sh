@@ -40,6 +40,11 @@ kendex_github_lane_refuse() {
   return 1
 }
 
+# The installation token form Fleet writes to a lane's token file.
+_kendex_github_installation_token() {
+  [[ "$1" =~ ^ghs_[a-zA-Z0-9_.=-]+$ ]]
+}
+
 kendex_github_lane_token() (
   set +x
   local file="${ORCH_LANE_GH_TOKEN_FILE:-}" token=""
@@ -47,12 +52,30 @@ kendex_github_lane_token() (
   [[ -f "$file" && ! -L "$file" && -r "$file" ]] || { kendex_github_lane_refuse token-unreadable; return; }
   # A successful read finds a NUL. At EOF read retains all bytes, including
   # an optional terminating LF, so malformed records cannot be truncated.
-  if { IFS= read -r -d '' token <"$file"; } 2>/dev/null || [[ ! "${token%$'\n'}" =~ ^ghs_[a-zA-Z0-9_.=-]+$ ]]; then
+  if { IFS= read -r -d '' token <"$file"; } 2>/dev/null || ! _kendex_github_installation_token "${token%$'\n'}"; then
     kendex_github_lane_refuse expected-installation-token
     return
   fi
   printf '%s\n' "${token%$'\n'}"
 )
+
+# A confined local lane keeps the token its launch read in GH_TOKEN, and
+# ORCH_LANE_GH_TOKEN_FILE names the file Fleet's renewer replaces. Every
+# kendex GitHub command sources this file before it starts gh, Git or the
+# bounded runner, so the file's current token here reaches each of them and
+# every child they start. A command that outlives a renewal keeps the token
+# it read. An unset or unreadable file keeps the launch token and its
+# existing diagnostics. A caller that unset GH_TOKEN, as the keyring fallback
+# does, gets none back, and the selection the router exports stands for the
+# commands it starts. The hosted worker's dispatcher reads the file itself.
+_kendex_github_refresh_lane_token() {
+  local token
+  [[ -n "${ORCH_LANE_GH_TOKEN_FILE:-}" && -z "${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-}" ]] &&
+    _kendex_github_installation_token "${GH_TOKEN:-}" && ! kendex_github_lane_auth || return 0
+  token="$(kendex_github_lane_token 2>/dev/null)" || return 0
+  export GH_TOKEN="$token"
+}
+_kendex_github_refresh_lane_token
 
 kendex_github_lane_git_program() {
   local program="${ORCH_LANE_GIT_DISPATCHER:-}"

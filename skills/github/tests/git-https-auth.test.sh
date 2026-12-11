@@ -9,6 +9,9 @@
 # Nothing is persisted into the repository.
 # Inputs: skills/worktree/scripts/worktree and its shell dependencies for
 # the managed publication-ref lookup in the native wire fixture.
+# Inputs: skills/agent-runtime/runtime/src/confine.rs,
+# skills/agent-runtime/runtime/src/launch.rs for the confined Fleet token
+# row CI runs through --wire-callback with this suite.
 #
 # A row is `label|remote|env|helper|rewrites|header|err`:
 #   remote    the repository's origin: `ssh` (git@github.com:), `alias`
@@ -315,6 +318,8 @@ class Forge(http.server.BaseHTTPRequestHandler):
             return self.wfile.write(body)
         if host != "api.github.com" or authorization != f"token {expected_token}":
             return self.answer(401, {"message": "fixture credential refused"})
+        if path == "/user":
+            return self.answer(403, {"message": "Resource not accessible by integration"})
         if path == "/installation/repositories":
             if callback and fleet_case.exists() and fleet_case.read_text() == "extra-repository":
                 return self.answer(200, {"total_count": 2, "repositories": [
@@ -667,6 +672,7 @@ case "${1:-} ${2:-}" in
     if [[ "${STUB_SELECTOR_HOOK:-}" == 1 ]]; then
       printf 'hook:%s\n' "${ORCH_GH_READ_TOKEN_FILE:-}" >>"$STUB_SELECTOR_LOG"
     fi
+    [[ -z "${STUB_TOKEN_LOG:-}" ]] || printf '%s\n' "${GH_TOKEN:-}" >>"$STUB_TOKEN_LOG"
     [[ "${STUB_GH_AUTH_OK:-1}" == 1 ]] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }
     echo test-user; exit 0 ;;
 esac
@@ -947,6 +953,25 @@ if control="$(assert_eq "$(selection_result "$TMP_ROOT/control/gh-auth.sh" valid
 else
   assert_eq "${control%%$'\n'*}" '  FAIL  push selector control' "must-fail control rejects lost push selection"
 fi
+
+echo "=== a confined local lane's credential ladder ==="
+# The launch token stays in GH_TOKEN while Fleet replaces the file
+# ORCH_LANE_GH_TOKEN_FILE names. The token gh validated is the token printed.
+printf 'ghs_renewed\n' >"$TMP_ROOT/lane-token"
+lane_ladder() { # token-file
+  local out
+  : >"$TMP_ROOT/lane-token.log"
+  out="$(env -u GITHUB_TOKEN -u GH_BOT_TOKEN -u KENDEX_GITHUB_VALIDATED_TOKEN PATH="$TMP_ROOT/bin:$PATH" \
+    GH_TOKEN=ghs_launch ORCH_LANE_GH_TOKEN_FILE="$1" STUB_TOKEN_LOG="$TMP_ROOT/lane-token.log" \
+    "$REPO_ROOT/skills/github/scripts/gh-auth-ladder" --project "$TMP_ROOT" 2>/dev/null)" || out="rc=$?"
+  printf 'printed=%s validated=%s' "${out%%$'\n'*}" "$(sort -u "$TMP_ROOT/lane-token.log" | paste -s -d ',' -)"
+}
+while IFS='|' read -r label file want; do
+  assert_eq "$(lane_ladder "$file")" "$want" "$label"
+done <<ROWS
+a replaced Fleet token file is the token the ladder validates and prints|$TMP_ROOT/lane-token|printed=GH_TOKEN=ghs_renewed validated=ghs_renewed
+an unreadable Fleet token file leaves the launch token validated and printed|$TMP_ROOT/missing-lane-token|printed=GH_TOKEN=ghs_launch validated=ghs_launch
+ROWS
 
 wire_probe_error=""
 if [[ "$(uname -s)" != Linux ]] || ! wire_probe_error="$(wire_probe single 2>&1)"; then

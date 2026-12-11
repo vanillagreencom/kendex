@@ -1121,8 +1121,11 @@ jobs:
             jarvis) suite=skills/jarvis/tests/task.test.sh ;;
             rest) suite=skills/github/tests/git-https-auth.test.sh ;;
           esac
+          renewal_suite=skills/github/tests/git-https-auth.test.sh
+          renewal=""
+          [ "$RUN_ALL_SHARD" != orch-state ] || renewal="$(tools/ci-job-set --suite-list "$renewal_suite")"
           kept="$(tools/ci-job-set --suite-list "$suite")"
-          [ "$kept" = "$suite" ] || exit 0
+          [ "$kept" = "$suite" ] || [ "$renewal" = "$renewal_suite" ] || exit 0
           printf 'WORKER_NAMESPACE_EVIDENCE_SUITE=%s\n' "$suite" >>"$GITHUB_ENV"
           printf 'worker-namespace-context: run=%s attempt=%s head=%s shard=%s suite=%s\n' \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_SHA" "$RUN_ALL_SHARD" "$suite"
@@ -1210,6 +1213,12 @@ jobs:
           echo "worker-namespace-ready: publisher and worker fixture"
           printf 'WORKER_NAMESPACE_SUBUID=%s\nWORKER_NAMESPACE_SUBGID=%s\n' \
             "$WORKER_NAMESPACE_SUBUID" "$WORKER_NAMESPACE_SUBGID" >>"$GITHUB_ENV"
+          if [ "$renewal" = "$renewal_suite" ]; then
+            # Ordinary cargo runs ignore this row: it launches Bubblewrap
+            # inside the fixture's namespaces, then renews the lane's token.
+            cargo test --locked --manifest-path skills/agent-runtime/runtime/Cargo.toml --lib -- \
+              --ignored --exact confine::tests::a_running_lane_pushes_and_opens_a_pr_with_the_replaced_fleet_token
+          fi
 
       # ---- shards: orch-state, orch-rest ---------------------------------
       # run-all.sh's shard_of owns the family and its complement, by

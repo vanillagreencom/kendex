@@ -7,7 +7,7 @@ set -euo pipefail
 # The invoking shell's real auth env must not reach the cases below — every
 # token each case sees is injected by the case itself, and so is any record
 # of a validation that accepted one.
-unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN KENDEX_GITHUB_VALIDATED_TOKEN
+unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN KENDEX_GITHUB_VALIDATED_TOKEN ORCH_LANE_GH_TOKEN_FILE
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
