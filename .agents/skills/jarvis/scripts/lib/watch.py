@@ -3,7 +3,7 @@ import argparse
 import base64
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 import datetime
 import fcntl
 import hashlib
@@ -38,6 +38,12 @@ WATCH_WORKER = threading.local()
 CAP = 60 * 1024
 # This loop's own batch directives carry this delivery-key prefix.
 BATCH_KEY = "jarvis-"
+# Before it sends an answer to an overseer's ask, the session records the
+# answer here as one empty file named by its delivery id, under
+# ../../references/agent-reach.md § Answer an ask. A key names a file only as
+# one plain path component, since any overseer writes the delivery ids read.
+OWN_SENDS = "tmp/jarvis-own-sends"
+OWN_SEND_KEY = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
 # The owner's note fixes both numbers; no consumer has asked to tune them.
 OWNER_WAIT_SECS = 600
 UNANSWERED_EVERY_SECS = 300
@@ -1011,6 +1017,11 @@ def mailbox_cursor(state, key, mailbox, own_lane):
 MailCandidate = namedtuple("MailCandidate", "root block binding peer_ref")
 
 
+def own_send(home, key):
+    """Whether key, a to-lane envelope's delivery id, names an answer this home's session recorded sending."""
+    return isinstance(key, str) and OWN_SEND_KEY.fullmatch(key) is not None and (home / OWN_SENDS / key).is_file()
+
+
 def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, marks=None, batches=(), *, checks=None):
     """One pass over every root. A local home read adds each owner row it reads to delivered.
 
@@ -1020,6 +1031,11 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
     reads, recorded as its `seen`, where its read still holds that file. The
     home's record names as `drained` the latest of batches, the loop's
     directive ids in send order, that its drain cursor passed.
+
+    A to-lane answer whose delivery id the home's session recorded as its own
+    send moves the cursor with no event: the session wrote that text. The
+    root's record lists those keys as `own_sends`, and the next pass, which
+    reads from the committed record, removes their spent records.
     """
     state = json.loads(json.dumps(cursor))
     events = []
@@ -1060,6 +1076,12 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
         if isinstance(common, Path) and len(boxes) > 1:
             prior = mailbox_cursor(state, key, str(common), side == "local" and root == home)
         next_root = json.loads(json.dumps(prior))
+        # A record left behind names a delivery id only another answer to the
+        # same ask can carry, so a failed removal suppresses nothing new.
+        for spent in next_root.pop("own_sends", []):
+            with suppress(OSError):
+                (home / OWN_SENDS / spent).unlink()
+        consumed = []
         cause = None
         root_events, root_delivered = [], []
         deadlines = []
@@ -1112,6 +1134,9 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                             continue
                         if envelope.get("kind") != "answer":
                             continue
+                        if own_send(home, envelope.get("delivery_id")):
+                            consumed.append(envelope["delivery_id"])
+                            continue
                         if envelope.get("mail_class") == "peer":
                             peer_ref = envelope.get("re") or ""
                         metadata = "%s %s re %s" % tuple(line_value(value, True) for value in
@@ -1128,6 +1153,8 @@ def mail_candidates(bash, home, side, cursor, delivered=None, satellite=False, m
                     text = line_value(envelope.get("text", ""), limit=4000)
                     block = event("mail", repo=root.name, file=box) + metadata + "\n" + text + "\n"
                     root_events.append((root, block) if peer_ref is None else (root, block, peer_ref))
+            if consumed:
+                next_root["own_sends"] = consumed
             if len(boxes) > 1 or home_read:
                 after = (next_root.get("to-overseer", {}).get("count", 0) if len(boxes) > 1
                          else prior.get("receipts_after", 0))

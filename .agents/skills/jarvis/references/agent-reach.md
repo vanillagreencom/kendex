@@ -42,7 +42,10 @@ An agent writes a notice only when its workflow or the user directs it. With no 
 
 1. Show the user each envelope with `kind: ask` and `to: owner`, with its options.
 2. Write the user's answer to a file.
-3. Run `[LANE_MAIL] resolve --item overseer --id [ASK_ID] --text [PATH] --sender owner`. If it refuses `option-unknown=--sender`, follow orch's [communication-modes.md § Answers](../../orch/references/communication-modes.md#answers).
+3. In the Jarvis home, create the empty file `tmp/jarvis-own-sends/jarvis-answer-[ASK_ID]`. This records the answer as Jarvis's own send.
+4. Run `[LANE_MAIL] resolve --item overseer --id [ASK_ID] --text [PATH] --sender owner --delivery-id jarvis-answer-[ASK_ID]`. If it refuses `option-unknown=--sender`, follow orch's [communication-modes.md § Answers](../../orch/references/communication-modes.md#answers) with the same `--delivery-id`.
+
+The watch reads the delivery id of each answer in a local repository's mailbox. When a step 3 record names that id, the watch passes the answer with no wake and then removes the record. An answer with no record arrives as mail.
 
 Answering needs no registered session.
 
