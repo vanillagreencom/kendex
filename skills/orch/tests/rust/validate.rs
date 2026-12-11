@@ -4522,35 +4522,50 @@ impl World {
 
 #[test]
 fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_local_work() {
-    for (case, want_mode, cause) in [
-        ("required", "ci", ""),
-        ("classic-contexts", "ci", ""),
-        ("classic-checks", "ci", ""),
-        ("rules-second-page", "ci", ""),
-        ("rules-unread", "range", "rules-unread"),
-        ("protection-unread", "range", "rules-unread"),
-        ("context-unrequired", "range", "context-unrequired"),
-        ("pr-not-open", "range", "pr-not-open"),
-        ("base-unresolved", "range", "base-unresolved"),
-        ("push-base", "range", "push-base"),
-        ("setting-empty", "range", "setting-empty"),
-        ("stacked", "range", "context-unrequired"),
-        ("no-pr", "ci", ""),
-        ("class-trivial", "range", "class-uncovered"),
-        ("class-standard-unmeasured", "ci", ""),
-        ("class-docs", "range", "class-uncovered"),
-        ("queue-required", "ci", ""),
-        ("queue-unrequired", "range", "class-uncovered"),
-        ("queue-no-merge-queue", "range", "class-uncovered"),
+    // The last column is the cause a covered class's class-uncovered names.
+    for (case, want_mode, cause, uncovered) in [
+        ("required", "ci", "", ""),
+        ("classic-contexts", "ci", "", ""),
+        ("classic-checks", "ci", "", ""),
+        ("rules-second-page", "ci", "", ""),
+        ("rules-unread", "range", "rules-unread", ""),
+        ("protection-unread", "range", "rules-unread", ""),
+        ("context-unrequired", "range", "context-unrequired", ""),
+        ("base-unresolved", "range", "base-unresolved", ""),
+        ("push-base", "range", "push-base", ""),
+        ("setting-empty", "range", "setting-empty", ""),
+        ("stacked", "range", "context-unrequired", ""),
+        ("no-pr", "ci", "", ""),
+        ("class-trivial", "range", "class-uncovered", ""),
+        ("class-standard-unmeasured", "ci", "", ""),
+        ("class-docs", "range", "class-uncovered", ""),
+        ("queue-required", "ci", "", ""),
+        (
+            "queue-unrequired",
+            "range",
+            "class-uncovered",
+            "context-unrequired",
+        ),
+        (
+            "queue-no-merge-queue",
+            "range",
+            "class-uncovered",
+            "merge-queue-unrequired",
+        ),
         // Only a record reading false proves pull-request CI covers the work.
-        ("queue-absent", "range", "class-uncovered"),
-        ("queue-absent-merge-queue", "ci", ""),
+        (
+            "queue-absent",
+            "range",
+            "class-uncovered",
+            "merge-queue-unrequired",
+        ),
+        ("queue-absent-merge-queue", "ci", "", ""),
         // The pull request read fails, or names an empty base.
-        ("pr-unread", "range", "base-unresolved"),
-        ("base-empty", "range", "base-unresolved"),
+        ("pr-unread", "range", "base-unresolved", ""),
+        ("base-empty", "range", "base-unresolved", ""),
         // No open pull request, and a class CI may not cover.
-        ("closed-trivial", "range", "class-uncovered"),
-        ("class-micro-measured", "ci", ""),
+        ("closed-trivial", "range", "class-uncovered", ""),
+        ("class-micro-measured", "ci", "", ""),
     ] {
         let w = World::new();
         let (path, replies, log) = ci_world(&w, case);
@@ -4618,6 +4633,16 @@ fn ci_admission_reads_the_real_pr_reader_and_both_rule_sources_before_skipping_l
             "{case}: {record}"
         );
         assert_eq!(field(&record, "ci-fallback"), cause, "{case}");
+        let class_log = run_file(&dir, "class.log");
+        assert_eq!(
+            class_log
+                .lines()
+                .find_map(|l| l.strip_prefix("class-uncovered: cause="))
+                .and_then(|l| l.split(' ').next())
+                .unwrap_or_default(),
+            uncovered,
+            "{case}: {class_log}"
+        );
         assert_eq!(
             field(&record, "verdict"),
             if want_mode == "ci" { "pending" } else { "pass" }
@@ -4826,6 +4851,17 @@ fn first_admitted_dev_round_defers_the_selector_only_in_queue_only_repositories(
             "queue-only",
             "source.rs",
             "no-pr",
+            "subset",
+            "merge_group",
+            "none",
+            "",
+        ),
+        // The branch name's only pull request merged an earlier landing; it
+        // does not stand for this round, which none carries yet.
+        (
+            "queue-only",
+            "source.rs",
+            "pr-not-open",
             "subset",
             "merge_group",
             "none",
@@ -6414,17 +6450,10 @@ fn every_start_asks_the_ci_admission_before_its_selection_and_scopes_an_all_ci_d
         ),
         (
             "full",
-            "all",
-            "pr-not-open",
-            "",
-            ("full", "true", "pr-not-open", "pass"),
-        ),
-        (
-            "full",
             "all-red",
-            "pr-not-open",
-            "",
-            ("full", "true", "pr-not-open", "FAILING"),
+            "no-pr",
+            "trivial",
+            ("full", "true", "class-uncovered", "FAILING"),
         ),
         (
             "full",
@@ -6813,14 +6842,14 @@ fn an_unrepresentable_merge_group_context_cannot_fall_back_to_a_pass() {
 
 #[test]
 fn a_local_scoped_selector_reads_the_ci_fallback_its_start_recorded() {
-    let (w, dir, preview) = ci_reading_start("pr-not-open", "source.rs", "all", false);
+    let (w, dir, preview) = ci_reading_start("no-pr-no-queue", "queue.rs", "all", false);
     let record = read_record(&w, &dir);
     assert_eq!(field(&record, "scoped"), "true", "{record}");
     let log = run_file(&dir, "log");
-    assert_eq!(preview, "|pr-not-open");
+    assert_eq!(preview, "|class-uncovered");
     assert_eq!(
         log.lines().find_map(|l| l.strip_prefix("ci=")),
-        Some("|pr-not-open"),
+        Some("|class-uncovered"),
         "{log}"
     );
 }
