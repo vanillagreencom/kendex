@@ -533,6 +533,14 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
     match h {
         Harness::Claude => {
             env.insert("CLAUDE_CODE_RETRY_WATCHDOG".to_owned(), "1".to_owned());
+            // The launch already chose between a resume and a fresh start, so
+            // Claude Code's question on a session another account started
+            // has no one to answer it. The variable turns the question off
+            // (Claude Code 2.1.339's changelog).
+            env.insert(
+                "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG".to_owned(),
+                "1".to_owned(),
+            );
             // Long usage waits belong to the watch's account wall route.
             env.insert(
                 "CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS".to_owned(),
@@ -1016,7 +1024,7 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_lane_and_controller_launches_enable_the_retry_watchdog() {
+    fn only_claude_lane_and_controller_launches_carry_the_claude_launch_switches() {
         for harness in [
             Harness::Claude,
             Harness::Codex,
@@ -1030,6 +1038,7 @@ mod tests {
                 for (name, value) in [
                     ("CLAUDE_CODE_RETRY_WATCHDOG", "1"),
                     ("CLAUDE_CODE_RETRY_WATCHDOG_MAX_USAGE_LIMIT_WAIT_MS", "1000"),
+                    ("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "1"),
                 ] {
                     assert_eq!(
                         command.env.get(name).map(String::as_str),

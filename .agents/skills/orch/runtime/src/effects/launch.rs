@@ -3274,6 +3274,108 @@ mod tests {
         }
     }
 
+    /// A pane the harness holds on Claude Code's account question never
+    /// reads up, so the launch wait ends pending on it; the launch then
+    /// ends `unconfirmed`, the pane kept, with the question named in its
+    /// observation for the overseer to act on.
+    #[test]
+    fn a_launch_on_the_account_question_ends_unconfirmed_naming_it() {
+        use agent_runtime::observe::{Dialog, ProcessReading, State};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let settings = crate::settings::load(
+            &agent_runtime::settings::Roots {
+                project: root.clone(),
+                common: root.clone(),
+            },
+            &[],
+            &crate::settings::Flags {
+                state_dir: Some(root.clone()),
+                private_env: false,
+            },
+        )
+        .unwrap();
+        let env = agent_runtime::journal::Env {
+            now_secs: 1_769_700_000,
+            now_nanos: 1_769_700_000_000_000_000,
+            nonce: 77,
+            owner: None,
+        };
+        let path = root.join(agent_runtime::record::FLEET_FILE_NAME);
+        let intent = json!({
+            "id": "launch-session:KEN-7:1-1", "op": "launch-session", "target": "KEN-7",
+            "created_at": "2026-01-29T15:20:00Z", "outcome": "not-started",
+        });
+        fs::write(
+            &path,
+            json!({
+                "lanes": [{"item": "KEN-7", "status": "preparing", "harness": "claude"}],
+                "intents": [intent],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = super::super::Run::with_reach(
+            &path,
+            &settings,
+            agent_runtime::effects::Reach {
+                mail_program: root.join("lane-mail"),
+                mail_root: root.clone(),
+                notice_to: agent_runtime::effects::NoticeAudience::Owner,
+                socket: None,
+            },
+            &env,
+            agent_runtime::record::Locking::FLOCK,
+            &agent_runtime::clock::SystemClock,
+        );
+        let intent: Intent = serde_json::from_value(intent).unwrap();
+        let operation = super::super::lane_operation::open(&run, &intent).unwrap();
+        let opened: OpenedPane = serde_json::from_value(json!({
+            "pane": "%5", "server": 101, "server_start": 10, "socket": "/fleet.sock",
+            "since_ms": 0,
+        }))
+        .unwrap();
+        let state = State::Asking {
+            dialog: Dialog::AccountSwitch,
+        };
+        assert!(!up(&state), "the launch wait passes over the question");
+        let polled = Polled::Pending {
+            identity: None,
+            reading: ProcessReading::HarnessUp,
+            state,
+            screen_tail: Vec::new(),
+        };
+        let outcome = launch_outcome(
+            operation,
+            Harness::Claude,
+            Sessions::Store {
+                home: None,
+                home_implicit: false,
+                cwd: &root,
+            },
+            "fleet",
+            "KEN-7",
+            &opened,
+            polled,
+        )
+        .unwrap()
+        .wire("orch-runtime");
+        assert_eq!(
+            outcome.outcome,
+            agent_runtime::protocol::Outcome::Unconfirmed
+        );
+        assert_eq!(
+            outcome.launch.and_then(|launch| launch.pane).as_deref(),
+            Some("%5")
+        );
+        let observation = outcome.observation.unwrap();
+        assert_eq!(observation["state"]["state"], "asking", "{observation}");
+        assert_eq!(
+            observation["state"]["dialog"], "account-switch",
+            "{observation}"
+        );
+    }
+
     fn bound_lane(account: &str, mail_root: Option<&Path>) -> Lane {
         Lane {
             item: "KEN-7".to_owned(),

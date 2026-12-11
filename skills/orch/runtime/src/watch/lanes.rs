@@ -3861,6 +3861,7 @@ pub(crate) fn compose_relaunch(
 /// fetch that failed is `start-stall-unread`, the pass's failure and no line;
 /// a lane whose worktree the host no longer has is left), and a `files=none`
 /// kind, a cloud session, by its pull request (`hosted::cloud_start_stall`).
+/// A lane never `running` is judged by [`unstarted_stall`].
 fn start_stall(
     lane: &Lane,
     pass: &Pass,
@@ -3870,6 +3871,7 @@ fn start_stall(
 ) {
     let name = lane_name(lane);
     let Some(running) = lane.running_at.as_deref().and_then(clock::epoch_secs) else {
+        unstarted_stall(lane, pass, out);
         return;
     };
     let Some(root) = lane.mail_root.as_deref() else {
@@ -3932,15 +3934,54 @@ fn start_stall(
             return;
         }
     }
-    let age = pass.now.saturating_sub(running);
-    if age < pass.settings.start_stall.as_secs() {
+    stalled_since(&name, running, prior, pass, out);
+}
+
+/// `start-stalled` for a lane left `preparing` with no `running_at`, counted
+/// from its `launched_at`: a launch that ended without reading the session
+/// up, such as a pane held on a harness startup question, keeps the record
+/// there and its slot taken. A launch still in its effect (its intent
+/// `not-started`, a setup build among its steps) owns the lane and raises
+/// nothing. An `unconfirmed` intent counts as ended here although
+/// [`agent_runtime::intent::Intent::open`] still counts it open for the
+/// reconcile: its wait is over, and a reconcile that later reads the
+/// session up writes `running_at`.
+fn unstarted_stall(lane: &Lane, pass: &Pass, out: &mut Produced) {
+    if lane.status != LaneStatus::Preparing {
+        return;
+    }
+    let name = lane_name(lane);
+    let launching = pass.fleet.intents.iter().any(|intent| {
+        intent.op == EffectOp::LaunchSession
+            && intent.target == lane.item
+            && intent.outcome == Outcome::NotStarted
+            && intent.reconciled.is_none()
+    });
+    let launched = lane.launched_at.as_deref().and_then(clock::epoch_secs);
+    let Some(launched) = launched.filter(|_| !launching) else {
         out.changes.push(clear("start-stalled", &name));
+        return;
+    };
+    let prior = pass
+        .baseline
+        .get("start-stalled", &name)
+        .unwrap_or_default();
+    stalled_since(&name, launched, prior, pass, out);
+}
+
+/// The `start-stalled` line and row of a lane not started `since` that
+/// epoch: cleared inside the bound, else said once and again every
+/// `mark_repeat` passes while the row keeps the same `since`.
+fn stalled_since(name: &str, since: u64, prior: &str, pass: &Pass, out: &mut Produced) {
+    let age = pass.now.saturating_sub(since);
+    if age < pass.settings.start_stall.as_secs() {
+        out.changes.push(clear("start-stalled", name));
         return;
     }
     let mut parts = prior.split('|');
-    let (prior_running, passes) = (parts.next().unwrap_or(""), parts.next());
+    let (prior_since, passes) = (parts.next().unwrap_or(""), parts.next());
     let passes = match passes.and_then(|p| p.parse::<u32>().ok()) {
-        Some(p) if prior_running == running.to_string() => {
+        Some(p) if prior_since == since.to_string() => {
             let next = p + 1;
             if next < pass.settings.mark_repeat {
                 next
@@ -3952,12 +3993,12 @@ fn start_stall(
     };
     if passes == 0 {
         out.events.push(Event::StartStalled {
-            item: name.clone(),
+            item: name.to_owned(),
             age,
         });
     }
     out.changes
-        .push(set("start-stalled", &name, format!("{running}|{passes}")));
+        .push(set("start-stalled", name, format!("{since}|{passes}")));
 }
 
 /// The `stray-window` row of a pane first seen while an open launch's
@@ -5413,10 +5454,120 @@ mod tests {
         );
     }
 
+    /// A lane left `preparing` with no `running_at` is `start-stalled`,
+    /// counted from `launched_at`, once its launch has ended: unconfirmed,
+    /// as on a pane held by a harness startup question, or with no launch
+    /// intent left. A launch still in its effect, a setup build among its
+    /// steps, raises nothing, nor does a lane inside the bound or a record
+    /// that is not `preparing`. The next pass keeps the row and repeats
+    /// nothing.
+    #[test]
+    fn a_lane_left_preparing_after_its_launch_ended_is_start_stalled() {
+        const NOW: u64 = 1_800_000_000;
+        let old = clock::iso_utc(NOW - 3_600);
+        let new = clock::iso_utc(NOW - 60);
+        // (item, status, launched_at, its launch intent's outcome)
+        let rows: [(&str, &str, &str, Option<&str>); 5] = [
+            ("KEN-unconf", "preparing", &old, Some("unconfirmed")),
+            ("KEN-no-intent", "preparing", &old, None),
+            ("KEN-setup", "preparing", &old, Some("not-started")),
+            ("KEN-fresh", "preparing", &new, Some("unconfirmed")),
+            ("KEN-running", "running", &old, None),
+        ];
+        let lanes = rows
+            .iter()
+            .map(|(item, status, launched, _)| {
+                serde_json::from_value(json!({
+                    "item": item, "harness": "claude", "status": status,
+                    "launched_at": launched, "running_at": null,
+                }))
+                .unwrap()
+            })
+            .collect();
+        let intents = rows
+            .iter()
+            .filter_map(|(item, _, launched, outcome)| {
+                let outcome = (*outcome)?;
+                Some(
+                    serde_json::from_value(json!({
+                        "id": format!("launch-session:{item}:1-1"),
+                        "op": "launch-session", "target": item,
+                        "created_at": launched, "outcome": outcome,
+                    }))
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let walk = |_: &str, _: &WalkRequest| Err("unasked".to_owned());
+        let halted = |_: &Lane| Ok::<_, Refusal>(false);
+        let exited = |_: &Lane| Err("unasked".to_owned());
+        let start = |_: &Relaunch| Err("unasked".to_owned());
+        let route = WallRoute {
+            relaunch: WallRelaunch::Ask,
+            walk: &walk,
+            preference: None,
+            host: Ok(None),
+            halted: &halted,
+            exited: &exited,
+            start: &start,
+        };
+        let mut said = Vec::new();
+        fleet_passes(
+            fleet_of(lanes, intents),
+            &route,
+            Baseline::default(),
+            &[NOW, NOW + 60],
+            |pass| {
+                let hosts = Hosts::read(Path::new("/nonexistent"), &pass.fleet.lanes);
+                let mut out = Produced::default();
+                for lane in &pass.fleet.lanes {
+                    start_stall(lane, pass, &hosts, &mut BTreeMap::new(), &mut out);
+                }
+                for event in &out.events {
+                    if let Event::StartStalled { item, age } = event {
+                        said.push((pass.now, item.clone(), *age));
+                    }
+                }
+                out
+            },
+        );
+        assert_eq!(
+            said,
+            [
+                (NOW, "KEN-unconf".to_owned(), 3_600),
+                (NOW, "KEN-no-intent".to_owned(), 3_600),
+            ]
+        );
+    }
+
+    fn fleet_of(lanes: Vec<Lane>, intents: Vec<agent_runtime::intent::Intent>) -> FleetState {
+        FleetState {
+            lanes,
+            overseer: None,
+            lane_tmux_servers: Vec::new(),
+            fleet_log: Vec::new(),
+            triaged: Vec::new(),
+            alert_verdicts: Vec::new(),
+            launch_queue: Vec::new(),
+            intents,
+        }
+    }
+
     /// One pass per `now` over a neutral world under `route`, from the
     /// rows `seed` holds: `each` runs the pass, and its rows are applied as
     /// the runner commits a pass.
     fn route_passes(
+        route: &WallRoute<'_>,
+        seed: Baseline,
+        nows: &[u64],
+        each: impl FnMut(&Pass<'_>) -> Produced,
+    ) {
+        fleet_passes(fleet_of(Vec::new(), Vec::new()), route, seed, nows, each);
+    }
+
+    /// [`route_passes`] over `fleet`.
+    fn fleet_passes(
+        fleet: FleetState,
         route: &WallRoute<'_>,
         seed: Baseline,
         nows: &[u64],
@@ -5442,16 +5593,6 @@ mod tests {
         )
         .unwrap();
         let watch = settings.watch.get().unwrap();
-        let fleet = FleetState {
-            lanes: Vec::new(),
-            overseer: None,
-            lane_tmux_servers: Vec::new(),
-            fleet_log: Vec::new(),
-            triaged: Vec::new(),
-            alert_verdicts: Vec::new(),
-            launch_queue: Vec::new(),
-            intents: Vec::new(),
-        };
         let readers = Readers::kernel();
         let roster = || Err("unasked".to_owned());
         let reads = hosted::Reads {

@@ -70,6 +70,7 @@ pub enum Dialog {
     BypassConsent,
     AutoModeMigration,
     AutocompactDefault,
+    AccountSwitch,
     #[default]
     Other,
 }
@@ -77,14 +78,16 @@ pub enum Dialog {
 impl Dialog {
     /// The step a person takes in the account, as a refusal's `step=` names
     /// it; a dialog no recorded drawing names gives the person no step, so
-    /// it is the launch's failure, never a step to wait for.
+    /// it is the launch's failure, never a step to wait for. The account
+    /// question is asked of one session, never of the account, so it has
+    /// no step either: the launch environment turns it off.
     pub fn step(self) -> Option<&'static str> {
         match self {
             Dialog::FolderTrust => Some("folder-trust"),
             Dialog::BypassConsent => Some("bypass-consent"),
             Dialog::AutoModeMigration => Some("auto-mode-migration"),
             Dialog::AutocompactDefault => Some("autocompact-default"),
-            Dialog::Other => None,
+            Dialog::AccountSwitch | Dialog::Other => None,
         }
     }
 }
@@ -159,6 +162,35 @@ fn claude_autocompact_default(slice: &str) -> bool {
         })
         && choices.next() == Some("Apply (all models)")
         && rows.any(|row| row == "Autocompact now defaults to 400k tokens")
+}
+
+/// Claude Code's question before it continues a session another account
+/// started (added in 2.1.339, with `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG` to
+/// turn it off), and the confirmation behind its copy choice, as read in
+/// two lane panes resumed on another account. No hook event reports either,
+/// their choices are unnumbered and no footer under them was recorded, so
+/// the `ASKING` rule cannot be relied on: the rows are read here, before
+/// that rule, as the other startup questions are. The chosen row carries
+/// the chooser's `❯`.
+fn claude_account_switch(slice: &str) -> bool {
+    let rows: Vec<&str> = slice
+        .lines()
+        .map(|row| {
+            let row = row.trim();
+            row.strip_prefix('❯').unwrap_or(row).trim_start()
+        })
+        .collect();
+    let after = |at: usize, choices: &[&str]| {
+        choices
+            .iter()
+            .all(|choice| rows[at + 1..].iter().any(|row| row == choice))
+    };
+    rows.iter().enumerate().any(|(at, row)| {
+        (row.starts_with("Started as ") && after(at, &["Exit Claude Code", "Change login"]))
+            || (row.starts_with("Copy this session to ")
+                && row.ends_with('?')
+                && after(at, &["Continue", "Go Back"]))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1068,6 +1100,11 @@ fn judge_slice(
             dialog: Dialog::AutocompactDefault,
         };
     }
+    if harness == Harness::Claude && claude_account_switch(slice) {
+        return State::Asking {
+            dialog: Dialog::AccountSwitch,
+        };
+    }
     if is_asking(slice, harness) {
         if slice.lines().any(|l| RATE_LIMIT_SWITCH.is_match(l))
             && slice.lines().any(|l| DIALOG_ROW.is_match(l))
@@ -1178,6 +1215,60 @@ mod tests {
                 judge(&input, harness, &ProcessReading::HarnessUp, None) == expected,
                 named,
                 "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_account_switch_reads_its_question_and_its_copy_confirmation() {
+        // The rows read in two lane panes resumed on another account, under
+        // the resumed transcript; the address stands in for the elided one.
+        let question = "❯ fix the build
+
+● The build passes.
+
+  Started as another account
+  Logged in as ai6@example.com
+
+  ❯ Exit Claude Code
+    Change login
+    Copy to ai6@example.com and continue";
+        let confirmation = "❯ fix the build
+
+● The build passes.
+
+  Copy this session to ai6@example.com?
+
+    Continue
+  ❯ Go Back";
+        let named = State::Asking {
+            dialog: Dialog::AccountSwitch,
+        };
+        assert_eq!(Dialog::AccountSwitch.step(), None);
+        for (input, harness, want_named) in [
+            (question.to_owned(), Harness::Claude, true),
+            (confirmation.to_owned(), Harness::Claude, true),
+            (
+                question.replace("    Change login\n", ""),
+                Harness::Claude,
+                false,
+            ),
+            (
+                confirmation.replace("  ❯ Go Back", "  ❯ Yes, copy and exit"),
+                Harness::Claude,
+                false,
+            ),
+            (
+                question.replace("  ❯ Exit Claude Code\n", ""),
+                Harness::Claude,
+                false,
+            ),
+            (question.to_owned(), Harness::Codex, false),
+        ] {
+            assert_eq!(
+                judge(&input, harness, &ProcessReading::HarnessUp, None) == named,
+                want_named,
+                "{harness} {input}"
             );
         }
     }
