@@ -95,9 +95,7 @@ If the check stops the edit, use its file in [Paths ask](dev-start.md#paths-ask)
 git -C "[WORKTREE_PATH]" commit -am "fix([ISSUE_ID]): Resolve CI failure ([ERROR_TYPE])"
 ```
 
-A caller with no admitted bound runs `git -C "[WORKTREE_PATH]" push`.
-
-For a bounded lane, bind its commit, the named PR's head ref and the effective push remote from Git's `@{push}` configuration. Confirm that Git's destination ref is the checked-out PR branch. Set `BOT_REMOTE_NAME` to that remote for publication and any retry. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to a request file and send it with `orch-runtime op --item [STATE_KEY] --request [REQUEST_FILE]`. Verify the exact commit, ref and destination and recover a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3.
+Every caller publishes through the branch-publication owner, whose gate holds the push, a caller with no admitted bound included. Bind the commit, the named PR's head ref and the effective push remote from Git's `@{push}` configuration. Confirm that Git's destination ref is the checked-out PR branch. Set `BOT_REMOTE_NAME` to that remote for publication and any retry. Write `{"op":"record-push","mode":"branch","worktree":"[WORKTREE_PATH]","args":["--no-rebase"]}` to a request file. Bind the main checkout's root as `[MAIN_REPO_ROOT]`, what `.agents/skills/orch/scripts/git-context common-root "[WORKTREE_PATH]"` prints, and send the request and any retry from it with its runtime, `[MAIN_REPO_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request [REQUEST_FILE]`. Verify the exact commit, ref and destination, and route a refusal or a lost answer through [merge-pr-restack.md](merge-pr-restack.md) step 3.
 
 → § 5.
 

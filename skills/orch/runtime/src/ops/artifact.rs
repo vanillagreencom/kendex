@@ -2513,26 +2513,40 @@ fn policy_branch_data(
     standalone: bool,
 ) -> Result<(String, shared_settings::FileRung)> {
     let base = policy_commit(worktree, branch, standalone)?;
-    let root = Path::new(&base);
+    let rung = committed_rung(worktree, &base, "base-settings-unreadable")?;
+    Ok((base, rung))
+}
+
+/// The settings files' `[env]` values as `commit` holds them in its tree,
+/// never as the checkout's files on disk stand: an untracked settings file
+/// and the private env file are no part of a commit. An unreadable file
+/// refuses `unreadable`, the key naming whose commit it is.
+pub(crate) fn committed_rung(
+    worktree: &Path,
+    commit: &str,
+    unreadable: &'static str,
+) -> Result<shared_settings::FileRung> {
+    let root = Path::new(commit);
     let read = |path: &Path| {
         let name = path.strip_prefix(root).expect("settings root");
-        policy_blob(worktree, &base, &name.to_string_lossy())
+        policy_blob(worktree, commit, &name.to_string_lossy(), unreadable)
     };
     let keys = shared_settings::Keys {
         read: &[],
         load: &[],
     };
-    let rung = shared_settings::file_rung(root, &read, None, false, &keys)?;
-    Ok((base, rung))
+    Ok(shared_settings::file_rung(root, &read, None, false, &keys)?)
 }
 
-fn policy_blob(worktree: &Path, base: &str, name: &str) -> agent_runtime::Result<Option<String>> {
+fn policy_blob(
+    worktree: &Path,
+    base: &str,
+    name: &str,
+    unreadable: &'static str,
+) -> agent_runtime::Result<Option<String>> {
     let path = format!("{base}:{name}");
     let failure = |cause: &str| {
-        agent_runtime::Error::refused(
-            "base-settings-unreadable",
-            &[("source", &path), ("cause", cause)],
-        )
+        agent_runtime::Error::refused(unreadable, &[("source", &path), ("cause", cause)])
     };
     let listed = git(
         worktree,

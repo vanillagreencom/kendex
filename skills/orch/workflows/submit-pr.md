@@ -32,6 +32,8 @@ Resolve the decision mode once for every post-PR choice in this workflow:
 
 With no argument, `[DIR]` is `.`. `WT_PATH` is what `.agents/skills/orch/scripts/git-context repo-root "[DIR]"` prints.
 
+Bind `[PUBLISHER_ROOT]` to the publisher's trusted main checkout. § 2 step 1 sends the publication request from it, with its installed runtime, whose gate reads the item's controller-owned validation record.
+
 **Standalone init** (`lifecycle: "self"`):
 
 1. Bind `ISSUE_ID` from `git-context issue-from-branch .`.
@@ -105,7 +107,7 @@ Check only the receipt at the returned `path` with `orch-runtime dev-return --te
   - Its receipt comes from a [foreground validation record](../schemas/dev-return.md#foreground-validation-record).
   - Ask the runtime nothing and start no run.
 
-**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under the project's declaration:
+**Proof rows.** For any other dev result, or none, ask the runtime, read-only, whether the item's proof rows already prove the current commit under the declaration the item's worktree holds ([settings.md](../references/settings.md#where-a-setting-is-set)). A publication sent from that worktree also refuses `cause=publisher-is-candidate` where the commit's tracked settings declare the selector gate, so a quick change, which publishes from its own checkout, takes [micro.md § Escape](micro.md#escape) condition 11 in such a repository:
 
 ```bash
 SUBMIT_TREE="$(git -C "[WORKTREE_PATH]" rev-parse "$SUBMIT_CANDIDATE_HEAD^{tree}")" || exit 1
@@ -288,18 +290,18 @@ Record whether `autoMergeRequest` is set.
    - It resolves its own fix SHAs through `.rebase_map` before its replies cite them.
    - The triage returns to the push request below, never to the start of this step.
 
-   Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it:
+   Write `[WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json` with the harness file tool as `{"op": "record-push", "mode": "branch", "worktree": "[WORKTREE_PATH]", "args": ["--set-upstream"]}`, then run it from `[PUBLISHER_ROOT]` with the publisher's runtime:
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json
+   [PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
-   - The push rebases onto the updated base where that base needs it. The request reconciles every SHA workflow state records.
+   - The branch push rebases onto the updated base where that base needs it. A worktree that declares both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT` instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
    - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 
-   A `worktree-push-base-conflict` refusal in that output pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. A red validation run there hands back instead.
+   A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
 
    After the push or restack succeeds, apply [Refresh validation after a push](#refresh-validation-after-a-push) when this invocation ran § 1.1. A caller taking steps 1-4 alone carries its own validation.
 
@@ -418,6 +420,30 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 ```bash
 .agents/skills/orch/scripts/orch-runtime state post-pr-stop clear --item [ISSUE_ID]
 ```
+
+### Validation-only publication round
+
+A branch publication refused `selector-worker-unproved` with `cause=unproved` has no admitted worker's result for its exact tree over the base it lands on. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
+
+The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
+
+1. Read that worktree with `.agents/skills/orch/scripts/orch-runtime state get --item [ISSUE_ID] /worktree`. Where it is empty, record the refused request's worktree and its checked-out branch first:
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-route","worktree":"[WORKTREE_PATH]","branch":"[BRANCH]"}'
+   ```
+
+2. Run [dev-start.md § 2](dev-start.md#2-delegate) steps 3, 4, 6, 7 and 10 in order: reconcile the standing round, mint an ordinary dev round, record the delegation time, write its admission request, then delegate through [Delegation](../references/skill-rules.md#delegation) and arm the watchdog.
+   - The worker makes no edit and no commit.
+   - After the brief's admission command, it runs this start with the admission's `--run-id`:
+
+   ```bash
+   .agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [PUBLISH_BASE] --run-id [RUN_ID]
+   ```
+
+3. The entry runs the selector on the exact tree, reuses an earlier admitted pass of the same selector inputs on it, or leaves the selected suites to required merge-group CI where the queue policy says so. It never asks for the same suite twice.
+4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). The round begins after a restack's landing, so the landing stands until its push confirms.
+5. Send the refused request again, from the same publisher checkout and with the same runtime as the refused send, while the worktree's HEAD is still `[PUBLISH_HEAD]`. A failed run, a moved HEAD or a second `cause=unproved` refusal holds publication and hands back the run's failure or the refusal.
 
 ---
 

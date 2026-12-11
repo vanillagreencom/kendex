@@ -196,6 +196,10 @@ Create the record unless it stands, by [start-worktree.md § 1](start-worktree.m
 
 **Run Workflow**: `⤵ workflows/submit-pr.md § 2 steps 1-4 → § 3 tail` with context `worktree`, `lifecycle: "managed"`, `issue_id`.
 
+Bind submit's `[PUBLISHER_ROOT]` as `[MAIN_REPO_ROOT]`. For a quick change, bind it as `[WT_PATH]`, where its state operations run.
+
+A `selector-worker-unproved` refusal from § 2 step 1 takes § Escape condition 11 before submit routes it to a restack or a validation-only round, a quick change's `cause=publisher-is-candidate` ([submit-pr.md](submit-pr.md) § 1 Proof rows) included.
+
 For a quick change, pass that context to [submit-pr.md § 2](submit-pr.md#2-push-and-submit) for its quick-change triage rule. Take the directive escape on § 2 step 1's `worktree-push-base-conflict` before calling the restack.
 
 Under `ORCH_DELIVERY=push-base`, that range's entry takes [base-publication.md](base-publication.md).
@@ -352,6 +356,7 @@ The tier holds only while the item and its change stay inside it. Each condition
 8. merge-pr.md § 5 step 1 refuses: the `orch-runtime tier` answer it reads over the prepared endpoints is not `tier=micro`, the gate mode its review call reads is not `approval`, or `[PREPARED_HEAD]` is not `[MICRO_HEAD]`. A fix this run pushed re-enters § 4 first, so it is not this condition.
 9. [The review call](../references/gates.md#the-review-call) returns the pushed head with `request.outcome` `fallback` and `request.cause` `no-files`.
 10. The same call returns the pushed head with `request.outcome` `fallback` and `request.cause` `refused`, or the [micro escape read](../references/gates.md#micro-escape-read) finds the head's saved refusal of the error retry.
+11. [submit-pr.md](submit-pr.md) § 2 step 1's publication request refuses `selector-worker-unproved`.
 
 The § 1 control-host refusal also ends the run, before any condition above can apply. It is no escape: the item stays at the `micro` tier and launches as a hosted lane.
 

@@ -1506,6 +1506,247 @@ esac
         assert_eq!(repo.remote("ken-1"), repo.head());
     }
 
+    /// merge-pr-restack.md admits the restacked tree's validation through a
+    /// dev round the controller begins after the landing. That round must
+    /// not spend the landing: an interrupted publication still owes the
+    /// restacked head until a push confirms it.
+    #[test]
+    fn a_restack_validation_round_keeps_the_landing_until_the_push_confirms() {
+        let repo = Repo::new("KEN-1", "");
+        repo.record(json!({}));
+        assert_eq!(exit(&repo.push("branch")), Some(0));
+        let published = repo.head();
+        repo.advance("base-moved");
+        let admit = repo.op(
+            json!({"op":"record-push","mode":"check-live-round","worktree":repo.wt,"landing":true}),
+        );
+        assert_eq!(exit(&admit), Some(0), "{}", stderr(&admit));
+        let restack = program(worktree_cli())
+            .args(["create", "KEN-1", "--restack"])
+            .env("ORCH_RUNTIME_BINARY", support::binary())
+            .env("PATH", tool_path(&[&repo.root.join("bin")]))
+            .current_dir(&repo.main)
+            .output()
+            .unwrap();
+        assert!(restack.status.success(), "{}", stderr(&restack));
+        let restacked = repo.head();
+        assert_ne!(restacked, published);
+
+        let begun = result(&repo.op(json!({"op":"begin-round","kind":"dev"})));
+        let round = begun["report"]["round_id"].as_str().unwrap().to_owned();
+        assert_eq!(repo.read()["dev_round_id"], round);
+        let markers = repo.main.join(".git/lane-mail");
+        fs::create_dir_all(&markers).unwrap();
+        fs::write(markers.join("ken-1"), format!("{}\n", repo.wt.display())).unwrap();
+        fs::create_dir_all(repo.wt.join("tmp/lane-mail/KEN-1")).unwrap();
+        let stop = || {
+            isolated()
+                .args(["turn-end", "--hook-dir"])
+                .arg(repo.wt.join(".codex/hooks"))
+                .env("ORCH_STATE_DIR", &repo.state)
+                .env("LANE_MAIL_ITEM", "KEN-1")
+                .env("LANE_MAIL_CLI", skills().join("mailbox/scripts/lane-mail"))
+                .stdin(std::process::Stdio::null())
+                .current_dir(&repo.wt)
+                .output()
+                .unwrap()
+        };
+        let held = format!("landing-step=restack-before-push head={restacked}");
+        let open = stop();
+        assert_eq!(open.status.code(), Some(2), "{}", stderr(&open));
+        assert!(stderr(&open).contains(&held), "{}", stderr(&open));
+        let closed = repo.op(json!({"op":"accept-result","round_id":round,"outcome":"pass"}));
+        assert_eq!(result(&closed)["report"]["outcome"], "pass");
+
+        let hook = repo.main.join(".git/hooks/pre-push");
+        write_executable(
+            &hook,
+            "#!/bin/sh\nprintf 'pre-push: result=1\\n' >&2\nexit 1\n",
+        );
+        let refused = result(&repo.push("branch"));
+        assert_eq!(refused["push"]["status"], "failed");
+        assert_eq!(repo.remote("ken-1"), published);
+        let interrupted = stop();
+        assert_eq!(
+            interrupted.status.code(),
+            Some(2),
+            "{}",
+            stderr(&interrupted)
+        );
+        assert!(
+            stderr(&interrupted).contains(&held),
+            "{}",
+            stderr(&interrupted)
+        );
+
+        fs::remove_file(hook).unwrap();
+        let confirmed = result(&repo.push("branch"));
+        assert_eq!(confirmed["push"]["status"], "confirmed");
+        assert_eq!(repo.remote("ken-1"), restacked);
+        assert!(repo.read().get("restack_landing").is_none());
+    }
+
+    /// Under a declaration naming a selector and a CI context, a branch
+    /// publication sends only the exact head the admitted worker's result
+    /// authorizes over the base it lands on. The publisher's runtime, run
+    /// from the main checkout, reads that result from the item's record,
+    /// and the request's own arguments never rebase the head.
+    #[test]
+    fn a_gated_branch_publication_sends_only_the_head_the_worker_authorized() {
+        let repo = Repo::new("KEN-1", "ORCH_DELIVERY = \"pr\"\n");
+        repo.link_agents();
+        let gated = [
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
+        ];
+        let push = |args: &[&str]| {
+            repo.op_env(
+                &repo.item,
+                &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":args}),
+                &gated,
+            )
+        };
+        // The admitted worker's selector pass at the head's tree over the
+        // base it lands on, as the validation entry records it.
+        let worker_pass = |head: &str| {
+            let tree = git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
+            let base = git(&repo.wt, &["merge-base", head, "origin/main"]);
+            json!({
+                "kind": "validate", "round_id": "r1", "start": 10, "end": 11, "outcome": "pass",
+                "run_dir": repo.wt.join("tmp/dev-validate-1").display().to_string(),
+                "proof": {
+                    "tree": tree, "head": head, "base": base, "mode": "ci", "caller": "dev",
+                    "cmd": "sh selector.sh", "class": "standard", "docs_only": false,
+                    "paths_hash": "", "scoped": true, "selection": "subset",
+                    "finding_prefix": "", "poll_secs": 1, "class_base": base,
+                    "ci_event": "pull_request",
+                },
+            })
+        };
+        let unproved = |out: &Output, cause: &str| {
+            let line = refusal(out);
+            assert!(
+                line.contains("selector-worker-unproved")
+                    && line.contains(&format!("cause={cause}")),
+                "{cause}: {}",
+                stderr(out)
+            );
+        };
+
+        repo.record(json!({}));
+        unproved(&push(&["--no-rebase"]), "unproved");
+        assert_eq!(repo.remote("ken-1"), "");
+
+        let head = repo.head();
+        repo.record(json!({"stages": [worker_pass(&head)]}));
+        let sent = result(&push(&["--no-rebase"]));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], head, "{sent}");
+        assert_eq!(repo.remote("ken-1"), head);
+
+        // The base moved after the proof: the exact head is refused, never
+        // rebased into a tree no worker validated.
+        let revised = commit(&repo.wt, "feature", "revised\n", "revise");
+        repo.record(json!({"stages": [worker_pass(&revised)]}));
+        let read_base = git(&repo.wt, &["rev-parse", "origin/main"]);
+        repo.advance("base-moved");
+        // The checkout last read the base before it moved.
+        git(
+            &repo.wt,
+            &["update-ref", "refs/remotes/origin/main", &read_base],
+        );
+        let refused = result(&push(&[]));
+        assert_eq!(refused["push"]["status"], "failed", "{refused}");
+        assert!(
+            refused["push"]["stderr"]
+                .as_str()
+                .is_some_and(|text| text.contains("worktree-push-candidate-base-conflict")),
+            "{refused}"
+        );
+        assert_eq!(repo.remote("ken-1"), head);
+        git(&repo.wt, &["fetch", "-q", "origin"]);
+        unproved(&push(&[]), "base-behind");
+        assert_eq!(repo.remote("ken-1"), head);
+    }
+
+    /// Sent from the candidate's own worktree, the settings judging the
+    /// candidate are the worker's to write. Where the candidate's commit
+    /// declares the selector gate, nothing written there without a commit
+    /// lifts it. The runtime reads settings files (no `--no-private-env`,
+    /// no declaration in its environment), as an installed publisher does.
+    #[test]
+    fn a_send_from_the_candidate_checkout_never_lifts_its_committed_gate() {
+        const GATED: &[(&str, &str)] = &[
+            ("ORCH_DELIVERY", "pr"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
+        ];
+        // Each blanks the selector the commit declares: (file, contents).
+        let rows = [
+            (
+                ".kendex/settings.toml",
+                "[env]\nDEV_VALIDATE_SELECTION_CMD = \"\"\n",
+            ),
+            (".env.local", "DEV_VALIDATE_SELECTION_CMD=\n"),
+        ];
+        for (planted, text) in rows {
+            let settings: String = GATED
+                .iter()
+                .map(|(key, value)| format!("{key} = \"{value}\"\n"))
+                .collect();
+            let repo = Repo::new("KEN-1", &settings);
+            repo.link_agents();
+            let exclude = repo.main.join(".git/info/exclude");
+            let mut excluded = fs::read_to_string(&exclude).unwrap();
+            excluded.push_str(".kendex/\n.env.local\n");
+            fs::write(&exclude, excluded).unwrap();
+            let file = repo.wt.join(planted);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, text).unwrap();
+            repo.record(json!({}));
+            let request = repo.root.join("request.json");
+            fs::write(
+                &request,
+                json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]})
+                    .to_string(),
+            )
+            .unwrap();
+            let mut command = program(support::binary());
+            command
+                .args(["--state-dir", repo.state.to_str().unwrap()])
+                .args([
+                    "op",
+                    "--item",
+                    "KEN-1",
+                    "--request",
+                    request.to_str().unwrap(),
+                ])
+                .env("WORKTREE_CLI", worktree_cli())
+                .env("PATH", tool_path(&[&repo.root.join("bin")]))
+                .env("XDG_RUNTIME_DIR", support::isolated_runtime())
+                .env_remove("KENDEX_ENV_FILE")
+                .current_dir(&repo.wt);
+            for (key, _) in GATED {
+                command.env_remove(key);
+            }
+            let out = command.output().unwrap();
+            assert!(
+                !out.status.success(),
+                "{planted}: answered: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            let line = refusal(&out);
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            assert!(
+                fields.contains(&"selector-worker-unproved")
+                    && fields.contains(&"cause=publisher-is-candidate"),
+                "{planted}: {}",
+                stderr(&out)
+            );
+            assert_eq!(repo.remote("ken-1"), "", "{planted}");
+        }
+    }
+
     #[test]
     fn a_field_the_mode_cannot_honour_refuses_before_any_push() {
         let repo = Repo::new("KEN-1", "");

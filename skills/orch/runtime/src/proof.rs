@@ -1,6 +1,7 @@
 //! The `read-proof` verb: one item's validate stages
 //! and recorded restack skips read through `ops::proof`, the one reader,
-//! under the project's declaration from the settings. The read records
+//! under the declaration the item's worktree holds, with the publisher's
+//! own programs (`validate::candidate_settings`). The read records
 //! nothing. It reads committed bases and an open round's current HEAD tree
 //! with `git rev-parse`, and judges a docs pass under a read with a base by
 //! the validation start's docs reader. An unreadable tree or docs verdict
@@ -38,12 +39,14 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         .iter()
         .rev()
         .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
-    let lane_settings = worktree
-        .filter(|worktree| {
-            *worktree != settings.roots.project && skip.is_some_and(|skip| skip.conflict.is_some())
-        })
+    // The candidate's own declaration, the one its worker's runs read: a
+    // candidate that changes its selector or commands is judged by what
+    // its rows ran, not by the publisher's checkout. The rows, the state
+    // directory and every program the read runs stay the publisher's.
+    let judged = worktree
         .map(|worktree| {
-            validate::entry::resolve_at(
+            validate::candidate_settings(
+                settings,
                 worktree,
                 &Flags {
                     state_dir: Some(settings.state_dir.clone()),
@@ -52,7 +55,7 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
             )
         })
         .transpose()?;
-    let settings = lane_settings.as_ref().unwrap_or(settings);
+    let settings = judged.as_ref().unwrap_or(settings);
     let declaration = Declaration::of(&settings.validate);
     let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
     let mut docs_only =

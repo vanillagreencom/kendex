@@ -621,6 +621,12 @@ pub struct Proof {
     /// `pull_request` or `merge_group` on a ci row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci_event: Option<String>,
+    /// The comparison an admitted round's start left its selected suites
+    /// over to required merge-group CI under the queue policy, recorded
+    /// where that start decided it. A proof read from a run directory,
+    /// which the worker can write, never carries it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_deferred: Option<String>,
     /// The class read fell back to standard: the cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_fallback: Option<String>,

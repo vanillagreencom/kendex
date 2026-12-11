@@ -568,6 +568,48 @@ pub enum Delivery {
 }
 
 impl ValidateSettings {
+    fn read<'a>(get: impl Fn(&str) -> Option<&'a str>, order_unread: Vec<String>) -> Self {
+        let command = |key: &str| command(get(key));
+        ValidateSettings {
+            cmd: command(DEV_VALIDATE_CMD_KEY),
+            range_cmd: command(DEV_VALIDATE_RANGE_CMD_KEY),
+            ci_context: command(DEV_VALIDATE_CI_CONTEXT_KEY),
+            selection_cmd: command(DEV_VALIDATE_SELECTION_CMD_KEY),
+            text_cmd: get("DEV_VALIDATE_TEXT_CMD").map(str::to_owned),
+            finding_prefix: get(DEV_VALIDATE_FINDING_PREFIX_KEY).map(str::to_owned),
+            delivery: get(DELIVERY_KEY).map(str::to_owned),
+            memory_max: get(VALIDATE_MEMORY_MAX_KEY).map(str::to_owned),
+            pr_order: get(PR_ORDER_KEY).map(str::to_owned),
+            order_unread,
+        }
+    }
+
+    /// The validation declaration a commit's settings `files` make under
+    /// the caller's `environment`, the later outranking, as
+    /// [`shared::layered`] orders those rungs. No private env file and no
+    /// untracked settings file counts: a worker writes either in its
+    /// checkout without a commit.
+    pub(crate) fn committed(
+        files: BTreeMap<String, String>,
+        environment: &[(OsString, OsString)],
+    ) -> ValidateSettings {
+        let mut values = files;
+        values.extend(
+            environment
+                .iter()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned()))),
+        );
+        ValidateSettings::read(
+            |key| {
+                values
+                    .get(key)
+                    .map(String::as_str)
+                    .filter(|v| !v.is_empty())
+            },
+            Vec::new(),
+        )
+    }
+
     /// `ORCH_DELIVERY` as every verb that reads it judges it: `pr` where
     /// unset; a value only a shell reads refuses `setting-unread` and any
     /// other word `setting-invalid`, in the verb that reads it, never the
@@ -865,6 +907,12 @@ const DEFAULT_REVIEW_WAIT_SECS: &str = "900";
 pub const REVIEW_ON_TIMEOUT_KEY: &str = "PR_REVIEW_ON_TIMEOUT";
 pub const COPILOT_REQUESTS_KEY: &str = "PR_COPILOT_REQUESTS";
 
+/// A command whose value is blank is no declaration, as the shell
+/// `${cmd//[[:space:]]/}` reads it.
+fn command(value: Option<&str>) -> Option<String> {
+    value.filter(|v| !v.trim().is_empty()).map(str::to_owned)
+}
+
 fn refused(key: &'static str, fields: &[(&str, &str)]) -> crate::Error {
     agent_runtime::Error::refused(key, fields).into()
 }
@@ -925,10 +973,22 @@ pub fn load(
             None | Some(_) => secs(key, default),
         }
     };
-    let worktree_cli = match get(WORKTREE_CLI_KEY) {
-        Some(path) => PathBuf::from(path),
-        None => roots.project.join(WORKTREE_CLI_DEFAULT),
+    // A set program path reads as its default does: a relative one with a
+    // separator is under this checkout, never under the directory a call
+    // runs in, which can be a candidate worktree. Any other value is kept
+    // as given.
+    let anchored = |path: &str| {
+        if path.contains('/') {
+            roots.project.join(path)
+        } else {
+            PathBuf::from(path)
+        }
     };
+    let program = |key: &str, default: &str| match get(key) {
+        Some(path) => anchored(path),
+        None => roots.project.join(default),
+    };
+    let worktree_cli = program(WORKTREE_CLI_KEY, WORKTREE_CLI_DEFAULT);
     // Base ten, no sign and no leading zero; a count of none names a
     // misconfiguration (a cap of none admits no lane, a repeat of none
     // repeats every pass).
@@ -1012,32 +1072,17 @@ pub fn load(
         }
         None => roots.common.join(CLAIM_STORE_DEFAULT),
     };
-    let program = |key: &str, default: &str| match get(key) {
-        Some(path) => PathBuf::from(path),
-        None => roots.project.join(default),
-    };
     let lane_mail_cli = program(LANE_MAIL_CLI_KEY, LANE_MAIL_CLI_DEFAULT);
     let agent_runtime = program(AGENT_RUNTIME_KEY, AGENT_RUNTIME_DEFAULT);
-    // A command whose value is blank is no declaration, as the shell
-    // `${cmd//[[:space:]]/}` reads it.
-    let command = |key: &str| get(key).filter(|v| !v.trim().is_empty()).map(str::to_owned);
-    let validate = ValidateSettings {
-        cmd: command(DEV_VALIDATE_CMD_KEY),
-        range_cmd: command(DEV_VALIDATE_RANGE_CMD_KEY),
-        ci_context: command(DEV_VALIDATE_CI_CONTEXT_KEY),
-        selection_cmd: command(DEV_VALIDATE_SELECTION_CMD_KEY),
-        text_cmd: get("DEV_VALIDATE_TEXT_CMD").map(str::to_owned),
-        finding_prefix: get(DEV_VALIDATE_FINDING_PREFIX_KEY).map(str::to_owned),
-        delivery: get(DELIVERY_KEY).map(str::to_owned),
-        memory_max: get(VALIDATE_MEMORY_MAX_KEY).map(str::to_owned),
-        pr_order: get(PR_ORDER_KEY).map(str::to_owned),
-        order_unread: passed_over
+    let validate = ValidateSettings::read(
+        get,
+        passed_over
             .iter()
             .filter(|key| [DELIVERY_KEY, PR_ORDER_KEY].contains(&key.as_str()))
             .filter(|key| values.raw(key).is_none())
             .cloned()
             .collect(),
-    };
+    );
     let scope_paths_cli = program(SCOPE_PATHS_CLI_KEY, SCOPE_PATHS_CLI_DEFAULT);
     let lane_preference = get(LANE_PREFERENCE_KEY).map(str::to_owned);
     let retention_days = count(RECORD_RETENTION_DAYS_KEY, DEFAULT_RECORD_RETENTION_DAYS);
@@ -1056,7 +1101,7 @@ pub fn load(
             QUEUE_WAIT_PROBE_INTERVAL_KEY,
             DEFAULT_QUEUE_WAIT_PROBE_INTERVAL_SECS,
         ),
-        reach_cmd: command(QUEUE_WAIT_REACH_CMD_KEY),
+        reach_cmd: command(get(QUEUE_WAIT_REACH_CMD_KEY)),
     };
     let archive_root = match get(ARCHIVE_ROOT_KEY) {
         Some(text) if Path::new(text).is_absolute() => ArchiveRoot::Configured(PathBuf::from(text)),
@@ -1230,7 +1275,7 @@ pub fn load(
             .filter(|s| !s.is_empty())
             .unwrap_or("24")
             .to_owned(),
-        reconcile_gh_cli: PathBuf::from(
+        reconcile_gh_cli: anchored(
             get("RECONCILE_GH_CLI")
                 .filter(|s| !s.is_empty())
                 .unwrap_or("gh"),

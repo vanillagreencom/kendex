@@ -113,6 +113,13 @@ impl Declaration {
         command == Some(proof.cmd.as_str()) && proof.finding_prefix == self.finding_prefix
     }
 
+    /// Whether a branch publication under this declaration sends only a
+    /// tree the admitted worker's result or a complete proof authorizes:
+    /// both a selector and a CI context are declared.
+    pub fn gates_publication(&self) -> bool {
+        self.ci_declared && self.selector_cmd.is_some()
+    }
+
     /// The narrowest mode the declaration names: what a `missing` answer
     /// lacks.
     fn narrowest(&self) -> ValidateMode {
@@ -204,6 +211,11 @@ pub struct ProofRow {
     pub tree: String,
     pub head: String,
     pub mode: ValidateMode,
+    /// Written only on a publication answer that rests on the admitted
+    /// worker's result (`worker_result`): what lets a pending answer
+    /// authorize publication (`ProofRead::authorizes_publication`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worker_pass: bool,
     pub base: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_base: Option<String>,
@@ -245,6 +257,19 @@ pub struct ProofRead {
     pub skip: Option<RestackSkip>,
 }
 
+impl ProofRead {
+    /// Whether the answer lets a declaration that gates publication send
+    /// its tree: a complete proof, or the admitted worker's result. A
+    /// CI-only row leaves required CI pending and authorizes nothing.
+    pub fn authorizes_publication(&self) -> bool {
+        match self.proof {
+            Verdict::Complete => true,
+            Verdict::Pending => self.rows.first().is_some_and(|row| row.worker_pass),
+            Verdict::Missing => false,
+        }
+    }
+}
+
 /// A row's proof facts, or `None` where the stage is not a proof row at
 /// all: not a validate stage, or one with no proof recorded.
 fn row_of((index, stage): (usize, &Stage)) -> Option<ProofRow> {
@@ -258,6 +283,7 @@ fn row_of((index, stage): (usize, &Stage)) -> Option<ProofRow> {
         tree: proof.tree.clone(),
         head: proof.head.clone(),
         mode: proof.mode,
+        worker_pass: false,
         base: proof.base.clone(),
         class_base: proof.class_base.clone(),
         selection: proof.selection.clone(),
@@ -374,6 +400,62 @@ pub(crate) fn scoped_pass(
 
 pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
+}
+
+/// The admitted worker's result that authorizes publishing `tree` judged
+/// from `base` under a declared selector, newest first and not voided by
+/// a later run at the tree that did not pass:
+///
+/// - the selector's own pass at the tree under this declaration's selector
+///   and finding prefix, over exactly that comparison, whether required CI
+///   admitted the run or declined its class and the selector ran locally;
+///   or
+/// - a run whose start recorded that the queue policy left its selected
+///   suites over exactly that comparison to required merge-group CI.
+///
+/// Only the controller's admission records a round on a validate stage: a
+/// run imported from its directory records none, and the worker can write
+/// that directory.
+fn worker_result(
+    stages: &[Stage],
+    tree: &str,
+    base: &str,
+    selector: &str,
+    declaration: &Declaration,
+) -> Option<ProofRow> {
+    if tree.is_empty() || base.is_empty() {
+        return None;
+    }
+    let selected = |proof: &Proof| {
+        proof.scoped
+            && proof.cmd == selector
+            && proof.finding_prefix == declaration.finding_prefix
+            && proof.class_base.as_deref() == Some(base)
+            && (proof.base.is_empty() || proof.base == base)
+    };
+    let deferred = |proof: &Proof| proof.queue_deferred.as_deref() == Some(base);
+    stages
+        .iter()
+        .enumerate()
+        .filter(|(_, stage)| {
+            stage.kind == StageKind::Validate
+                && stage.round_id.is_some()
+                && stage.end.is_some()
+                && stage.outcome == Some(StageOutcome::Pass)
+                && stage.proof.as_ref().is_some_and(|proof| {
+                    proof.tree == tree
+                        && proof.reused.is_none()
+                        && (selected(proof) || deferred(proof))
+                })
+        })
+        .filter_map(|(index, stage)| {
+            row_of((index, stage)).map(|mut row| {
+                row.worker_pass = true;
+                row
+            })
+        })
+        .filter(|row| !voided(stages, tree, row, &[]))
+        .max_by_key(|row| (row.start, row.index))
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -565,6 +647,22 @@ pub(super) fn read_with_bound_run(
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
+    }
+    // Under a declaration that gates publication, the admitted worker's
+    // result answers before a restack skip's carried rows: a reused
+    // conflict pass leaves required CI pending and authorizes nothing.
+    if matches!(r.need, Need::Submit | Need::Restack)
+        && declaration.gates_publication()
+        && let Some(selector) = declaration.selector_cmd.as_deref()
+        && let Some(row) = worker_result(
+            stages,
+            &r.tree,
+            r.base.as_deref().unwrap_or_default(),
+            selector,
+            declaration,
+        )
+    {
+        return (answer(Verdict::Pending, vec![row], None), None);
     }
     if let Some(RestackEvidence {
         skip,
@@ -1470,6 +1568,7 @@ mod tests {
             class_base: (mode == ValidateMode::Range).then(|| base.to_owned()),
             ci_fallback: None,
             ci_event: None,
+            queue_deferred: None,
             class_fallback: None,
             reused: None,
         }
@@ -1769,6 +1868,222 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+    }
+
+    /// The publication read of a declaration that gates publication: which
+    /// recorded rows are the admitted worker's result for the tree over the
+    /// read's base. Each row is the stage a shipped start records.
+    #[test]
+    fn a_publication_read_rests_only_on_the_admitted_workers_result_over_its_comparison() {
+        let declaration = Declaration {
+            selector_cmd: Some("sel".into()),
+            ci_declared: true,
+            ..range_declared()
+        };
+        // An admitted CI run under the selector: the selector ran on the
+        // tree over the base it classified from.
+        let selector_pass = || {
+            let mut proof = proof(ValidateMode::Ci, "t1", "mb");
+            proof.scoped = true;
+            proof.cmd = "sel".into();
+            proof.class_base = Some("mb".into());
+            proof.ci_event = Some("pull_request".into());
+            proof
+        };
+        // Required CI declined the class and the selector ran locally.
+        let uncovered = || {
+            let mut proof = selector_pass();
+            proof.mode = ValidateMode::Range;
+            proof.ci_event = None;
+            proof.ci_fallback = Some("class-uncovered".into());
+            proof
+        };
+        // A merge-group run that ran nothing: deferred by the queue policy,
+        // or a CI-only row made while no selector was declared.
+        let ci_only = |deferred: Option<&str>| {
+            let mut proof = proof(ValidateMode::Ci, "t1", "mb");
+            proof.cmd = String::new();
+            proof.ci_event = Some("merge_group".into());
+            proof.selection = "unreported".into();
+            proof.queue_deferred = deferred.map(str::to_owned);
+            proof
+        };
+        let imported = |proof| {
+            let mut stage = stage(10, Some(StageOutcome::Pass), proof);
+            stage.round_id = None;
+            stage
+        };
+        let pass = |proof| stage(10, Some(StageOutcome::Pass), proof);
+        let other_class = {
+            let mut proof = selector_pass();
+            proof.class_base = Some("other".into());
+            pass(proof)
+        };
+        let voided = [
+            pass(selector_pass()),
+            stage(11, Some(StageOutcome::Fail), selector_pass()),
+        ];
+        for (name, stages, need, base, worker) in [
+            (
+                "admitted selector pass",
+                vec![pass(selector_pass())],
+                Need::Submit,
+                "mb",
+                true,
+            ),
+            (
+                "restack read",
+                vec![pass(selector_pass())],
+                Need::Restack,
+                "mb",
+                true,
+            ),
+            (
+                "class-uncovered local pass",
+                vec![pass(uncovered())],
+                Need::Submit,
+                "mb",
+                true,
+            ),
+            (
+                "imported from its run directory",
+                vec![imported(selector_pass())],
+                Need::Submit,
+                "mb",
+                false,
+            ),
+            (
+                "another comparison",
+                vec![pass(selector_pass())],
+                Need::Submit,
+                "head",
+                false,
+            ),
+            (
+                "classified from another base",
+                vec![other_class],
+                Need::Submit,
+                "mb",
+                false,
+            ),
+            (
+                "voided by a later failure",
+                voided.to_vec(),
+                Need::Submit,
+                "mb",
+                false,
+            ),
+            (
+                "round need",
+                vec![pass(selector_pass())],
+                Need::Round,
+                "mb",
+                false,
+            ),
+            (
+                "queue deferral",
+                vec![pass(ci_only(Some("mb")))],
+                Need::Submit,
+                "mb",
+                true,
+            ),
+            (
+                "queue deferral over another base",
+                vec![pass(ci_only(Some("mb")))],
+                Need::Submit,
+                "head",
+                false,
+            ),
+            (
+                "CI-only row never deferred",
+                vec![pass(ci_only(None))],
+                Need::Submit,
+                "mb",
+                false,
+            ),
+            (
+                "imported queue deferral",
+                vec![imported(ci_only(Some("mb")))],
+                Need::Submit,
+                "mb",
+                false,
+            ),
+        ] {
+            let read = read(
+                &stages,
+                &[],
+                &ReadProof {
+                    round: None,
+                    ..ask(need, "t1", Some(base))
+                },
+                &declaration,
+                &mut |_| None,
+                &mut |_| None,
+            );
+            assert_eq!(read.authorizes_publication(), worker, "{name}: {read:?}");
+            assert_eq!(
+                read.rows.first().is_some_and(|row| row.worker_pass),
+                worker,
+                "{name}: {read:?}"
+            );
+        }
+    }
+
+    /// A reused conflict pass carries required CI pending for the restacked
+    /// head; an admitted exact-tree selector pass at that head still answers.
+    #[test]
+    fn a_conflict_skip_gives_way_to_the_admitted_workers_exact_pass() {
+        let declaration = Declaration {
+            selector_cmd: Some("sel".into()),
+            ci_declared: true,
+            ..range_declared()
+        };
+        let selector_pass = |tree: &str, head: &str, base: &str, start| {
+            let mut proof = proof(ValidateMode::Ci, tree, base);
+            proof.head = head.into();
+            proof.scoped = true;
+            proof.cmd = "sel".into();
+            proof.class_base = Some(base.into());
+            stage(start, Some(StageOutcome::Pass), proof)
+        };
+        let conflict = selector_pass("validated", "head-validated", "old-main", 10);
+        let exact = selector_pass("restacked", "head-restacked", "new-main", 20);
+        let previous_base = || Some("old-main".to_owned());
+        let evidence = [RestackEvidence {
+            skip: RestackSkip {
+                head: "head-restacked".into(),
+                validated_head: "head-validated".into(),
+                conflict: Some(ConflictSkip {
+                    base: "new-main".into(),
+                    run_dir: conflict.run_dir.clone().unwrap(),
+                }),
+            },
+            previous_base: &previous_base,
+            matches_tree: &|_| true,
+        }];
+        for (name, stages, worker) in [
+            ("reused conflict pass alone", vec![conflict.clone()], false),
+            (
+                "with the exact pass",
+                vec![conflict.clone(), exact.clone()],
+                true,
+            ),
+        ] {
+            let read = read(
+                &stages,
+                &evidence,
+                &ReadProof {
+                    head: Some("head-restacked".into()),
+                    round: None,
+                    ..ask(Need::Submit, "restacked", Some("new-main"))
+                },
+                &declaration,
+                &mut |_| None,
+                &mut |_| None,
+            );
+            assert_eq!(read.proof, Verdict::Pending, "{name}: {read:?}");
+            assert_eq!(read.authorizes_publication(), worker, "{name}: {read:?}");
         }
     }
 }

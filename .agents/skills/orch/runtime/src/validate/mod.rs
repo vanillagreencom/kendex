@@ -754,6 +754,51 @@ pub(crate) fn docs_only(
     docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
 }
 
+/// The publisher's settings judging the candidate checked out at
+/// `worktree`. The candidate supplies only its validation declaration, the
+/// command texts its worker's runs read. Every program the judgement runs,
+/// such as the docs classifier, stays the publisher's: a candidate tree or
+/// settings file that names another never runs under the publisher.
+pub(crate) fn candidate_settings(
+    settings: &Settings,
+    worktree: &Path,
+    flags: &crate::settings::Flags,
+) -> Result<Settings> {
+    let mut judged = settings.clone();
+    if worktree != settings.roots.project {
+        judged.validate = entry::resolve_at(worktree, flags)?.validate;
+    }
+    Ok(judged)
+}
+
+/// Whether `worktree` is the checkout `settings` were read in.
+pub(crate) fn publisher_is(settings: &Settings, worktree: &Path) -> Result<bool> {
+    let resolve = |path: &Path| {
+        fs::canonicalize(path)
+            .map_err(|e| Error::Runtime(agent_runtime::Error::io("resolve", path.to_path_buf(), e)))
+    };
+    Ok(resolve(&settings.roots.project)? == resolve(worktree)?)
+}
+
+/// Whether the settings files `commit` tracks, under the caller's
+/// environment, declare the selector gate. A worker can write its
+/// checkout's private env file and untracked settings files, never this
+/// answer short of a commit. Under `--no-private-env` the settings ladder
+/// takes no validation key from files, so only the environment declares.
+pub(crate) fn committed_gates(settings: &Settings, worktree: &Path, commit: &str) -> Result<bool> {
+    let files = if settings.private_env {
+        crate::ops::artifact::committed_rung(worktree, commit, "candidate-settings-unreadable")?
+            .values
+    } else {
+        Default::default()
+    };
+    let declared = crate::settings::ValidateSettings::committed(
+        files,
+        &std::env::vars_os().collect::<Vec<_>>(),
+    );
+    Ok(crate::ops::proof::Declaration::of(&declared).gates_publication())
+}
+
 /// A conflict restack's selection narrowed to what its resolution changed.
 struct Narrowed {
     /// The head whose standing conflict pass covers the rest.
@@ -1638,6 +1683,10 @@ struct Settled {
     class: Classified,
     class_base: String,
     scoped: bool,
+    /// The queue policy left an admitted round's selected suites to
+    /// required merge-group CI: the start ran nothing and recorded CI
+    /// pending over its base.
+    queue_deferred: bool,
     cmd: String,
     preview: Preview,
     merge_group: Option<std::result::Result<MergeGroupContext, String>>,
@@ -1757,6 +1806,7 @@ fn settle(
     let mut ci_event = String::new();
     let mut previewed = false;
     let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
+    let mut deferred = false;
     let mut preview = Preview::default();
     let mut merge_group = None;
     let mut conflict_source = None;
@@ -1795,6 +1845,7 @@ fn settle(
                 ..
             } => {
                 preview_only |= defer_selector;
+                deferred = defer_selector;
                 ci_event = event;
                 if req.restack || settings.validate.selection_cmd.is_none() {
                     mode = ValidateMode::Ci;
@@ -1996,6 +2047,7 @@ fn settle(
         };
         ci_fallback = None;
     }
+    let queue_deferred = deferred && mode == ValidateMode::Ci && !scoped;
     Ok(Settled {
         mode,
         ci_fallback,
@@ -2007,6 +2059,7 @@ fn settle(
         class,
         class_base,
         scoped,
+        queue_deferred,
         cmd,
         preview,
         merge_group,
@@ -2102,6 +2155,7 @@ fn resolve(
         class,
         class_base,
         scoped,
+        queue_deferred,
         cmd,
         preview,
         merge_group,
@@ -2122,6 +2176,7 @@ fn resolve(
         _ => "unreported",
     }
     .to_owned();
+    let queue_deferred = queue_deferred.then(|| base_sha.clone());
     let mut proof = Proof {
         tree: class.tree.clone(),
         head,
@@ -2143,6 +2198,7 @@ fn resolve(
             .filter(|cause| mode != ValidateMode::Ci || *cause == CiFallback::SelectionUndeclared)
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
+        queue_deferred,
         class_fallback: class.fallback.clone(),
         reused: None,
     };

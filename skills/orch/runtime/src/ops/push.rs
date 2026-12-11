@@ -1406,9 +1406,31 @@ impl RestackLanding {
         let stopped = doc.get("post_pr_stop").and_then(|stop| stop["at"].as_u64());
         let current = doc.get("dev_round_id").and_then(Value::as_str);
         Ok(
-            (current == landing.round.as_deref() && stopped.is_none_or(|at| at < landing.at))
-                .then_some(landing),
+            ((current == landing.round.as_deref() || landing.precedes(doc, current))
+                && stopped.is_none_or(|at| at < landing.at))
+            .then_some(landing),
         )
+    }
+
+    /// The restack's own validation round begins after the landing: its
+    /// admitted run checks the exact restacked tree, so it keeps the
+    /// landing until the push confirms. A round begun before the landing
+    /// is not one the restack minted.
+    fn precedes(&self, doc: &Document, round: Option<&str>) -> bool {
+        let Some(round) = round.filter(|round| !round.is_empty()) else {
+            return false;
+        };
+        doc.get("stages")
+            .and_then(Value::as_array)
+            .is_some_and(|stages| {
+                stages.iter().any(|stage| {
+                    stage["kind"] != "validate"
+                        && stage["round_id"].as_str() == Some(round)
+                        && stage["start"]
+                            .as_u64()
+                            .is_some_and(|start| start >= self.at)
+                })
+            })
     }
 
     fn reaches_head(&self, worktree: &Path, map: &Path, head: &str) -> Result<bool> {
@@ -1688,16 +1710,17 @@ fn conflict_validation<'a>(
     }))
 }
 
+/// `settings` judge the candidate: its declaration with the publisher's
+/// programs (`validate::candidate_settings`).
 fn conflict_candidate<'a>(
     worktree: &Path,
     runs: &'a [RunFile],
     marker: &ConflictMarker,
     candidate: &str,
     base: &str,
-    flags: &settings::Flags,
+    settings: &Settings,
     env: &Env,
 ) -> Result<ConflictValidation<'a>> {
-    let settings = crate::validate::entry::resolve_at(worktree, flags)?;
     let declaration = proof::Declaration::of(&settings.validate);
     let queued_range =
         runs.iter().any(|run| {
@@ -1705,7 +1728,7 @@ fn conflict_candidate<'a>(
                 && run.get("restack-conflict-base") == base
                 && run.get("validate-mode") == "ci"
                 && run.get("ci-fallback") == crate::validate::RANGE_WORKER
-        }) && crate::validate::conflict_range_admitted(&settings, worktree, candidate, base, env)?;
+        }) && crate::validate::conflict_range_admitted(settings, worktree, candidate, base, env)?;
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
@@ -1760,7 +1783,7 @@ fn conflict_candidate<'a>(
         &declaration,
         candidate,
         |base| base == previous_base && base == branch_base,
-        || crate::validate::docs_only(&settings, worktree, candidate, base) == Some(true),
+        || crate::validate::docs_only(settings, worktree, candidate, base) == Some(true),
     )
     .is_none()
     {
@@ -2954,6 +2977,123 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
     }
 }
 
+/// Under a declaration that gates publication, a branch publication sends
+/// only the exact head whose tree the admitted worker's result, or a
+/// complete proof, authorizes over the base it lands on: the request's
+/// arguments become that head's candidate publication, which never
+/// rebases. A head behind the base's tip refuses before any read, so the
+/// worker validates the comparison the candidate push will send. Returns
+/// `None` where the candidate's declaration does not gate publication.
+///
+/// The proof is read from the item's controller-owned record, never from a
+/// run directory the worker can write, by this publisher's executable.
+fn worker_candidate(
+    path: &Path,
+    settings: &Settings,
+    flags: &settings::Flags,
+    item: &str,
+    worktree: &Path,
+    record: Option<&Document>,
+    args: &[String],
+) -> Result<Option<Vec<String>>> {
+    let unproved = |fields: &[(&str, &str)]| {
+        refuse(
+            "selector-worker-unproved",
+            &[&[("issue", item)], fields].concat(),
+        )
+    };
+    let candidate = head(worktree)?;
+    // Run in the candidate worktree, the settings judging the candidate are
+    // the worker's own: its private env file or an untracked settings file
+    // there can blank the selector. Decided before anything those settings
+    // answer, from the commit alone.
+    if crate::validate::publisher_is(settings, worktree)?
+        && crate::validate::committed_gates(settings, worktree, &candidate)?
+    {
+        return Err(unproved(&[("cause", "publisher-is-candidate")]));
+    }
+    let judged = crate::validate::candidate_settings(settings, worktree, flags)?;
+    if !proof::Declaration::of(&judged.validate).gates_publication()
+        || judged.validate.delivery()? == crate::settings::Delivery::PushBase
+    {
+        return Ok(None);
+    }
+    let Some(doc) = record else {
+        return Err(unproved(&[("cause", "unrecorded")]));
+    };
+    let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
+    let tip = crate::repo::publication_base(&settings.roots.project, worktree)
+        .map_err(|cause| unread(format!("publication-base: {cause}")))
+        .and_then(|reference| {
+            git(
+                worktree,
+                "publication-base",
+                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+            )
+            .map_err(|cause| unread(format!("publication-base: {cause}")))
+        })?;
+    let base = git(
+        worktree,
+        "publication-merge-base",
+        &["merge-base", &candidate, &tip],
+    )
+    .map_err(|cause| unread(format!("publication-merge-base: {cause}")))?;
+    if base != tip {
+        return Err(unproved(&[
+            ("cause", "base-behind"),
+            ("head", &candidate),
+            ("base", &tip),
+        ]));
+    }
+    let tree = git(
+        worktree,
+        "rev-parse-tree",
+        &["rev-parse", "--verify", &format!("{candidate}^{{tree}}")],
+    )
+    .map_err(|cause| unread(format!("rev-parse-tree: {cause}")))?;
+    let need = if RestackLanding::read(doc, item, worktree)?.is_some() {
+        proof::Need::Restack
+    } else {
+        proof::Need::Submit
+    };
+    // The round an overseer let close `pass-excused` proves its tree under
+    // that exception, as the submit read names it.
+    let exception = validate::stages(path, doc)?
+        .into_iter()
+        .rev()
+        .find(|stage| {
+            stage.kind != state::StageKind::Validate
+                && stage.outcome == Some(state::StageOutcome::PassExcused)
+        })
+        .and_then(|stage| stage.exception);
+    let read = crate::proof::run(
+        settings,
+        item,
+        &proof::ReadProof {
+            need,
+            tree: tree.clone(),
+            head: Some(candidate.clone()),
+            base: Some(base.clone()),
+            round: None,
+            exception,
+        },
+    )?;
+    if !read.authorizes_publication() {
+        let verdict = serde_json::to_value(read.proof)?;
+        return Err(unproved(&[
+            ("cause", "unproved"),
+            ("need", need.word()),
+            ("proof", verdict.as_str().unwrap_or_default()),
+            ("head", &candidate),
+            ("tree", &tree),
+            ("base", &base),
+        ]));
+    }
+    let mut publication = vec!["--publish-candidate".to_owned(), candidate, base];
+    publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+    Ok(Some(publication))
+}
+
 /// The publication can read managed rounds and the same standalone run
 /// files as `validate entry`. The item owns the outcome of a managed run.
 fn standing_validation(
@@ -3439,8 +3579,10 @@ fn run_resolved(
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
+            let judged = crate::validate::candidate_settings(settings, &worktree, flags)?;
             let validation =
-                match conflict_candidate(&worktree, &runs, &marker, candidate, base, flags, env)? {
+                match conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
+                {
                     ConflictValidation::Owed => json!({"status": "owed"}),
                     ConflictValidation::Unproved => json!({"status": "unproved"}),
                     ConflictValidation::Passed(run) => json!({
@@ -3476,8 +3618,9 @@ fn run_resolved(
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
+            let judged = crate::validate::candidate_settings(settings, &worktree, flags)?;
             let ConflictValidation::Passed(run) =
-                conflict_candidate(&worktree, &runs, &marker, candidate, base, flags, env)?
+                conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
             else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
@@ -3498,6 +3641,24 @@ fn run_resolved(
         {
             return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
         }
+        _ => None,
+    };
+    // Judged before the landing and the map are touched: a refusal leaves
+    // the restack owing its head.
+    let worker_args = match r {
+        RecordPush::Branch {
+            args,
+            preserve: false,
+            ..
+        } if conflict.is_none() => worker_candidate(
+            path,
+            settings,
+            flags,
+            &item,
+            &worktree,
+            record.as_ref(),
+            args,
+        )?,
         _ => None,
     };
     // The hops a restack left are reconciled before the push, where nothing
@@ -3611,7 +3772,9 @@ fn run_resolved(
                 round.head.clone(),
             ]
         }
-        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => args.clone(),
+        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => {
+            worker_args.clone().unwrap_or_else(|| args.clone())
+        }
         RecordPush::Publish {
             base,
             head: prepared,
@@ -3643,7 +3806,7 @@ fn run_resolved(
                     path,
                     record.as_ref(),
                     &worktree,
-                    &at_worktree,
+                    &crate::validate::candidate_settings(settings, &worktree, flags)?,
                     base,
                     prepared,
                 )?
