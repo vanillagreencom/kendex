@@ -774,7 +774,8 @@ pub(super) fn overseer_tool_check(
 /// tool already ran. What the judgement says is dropped while this
 /// session's own handoff record stands. A Pi call naming no window is the
 /// wake's run or an older carrier's: it takes no reading and says nothing,
-/// so the turn end's judgement stands.
+/// so the turn end's judgement stands. A Pi call naming one in a shape this
+/// install does not take takes no reading either, and says so.
 fn tool_judgement(
     turn: &mut Turn,
     lane: &Lane,
@@ -784,8 +785,15 @@ fn tool_judgement(
     bound: &Controller,
     settings: Settings,
 ) -> bool {
-    if turn.harness == Harness::Pi && payload.context_window.is_none() {
-        return false;
+    if turn.harness == Harness::Pi {
+        match payload.context_window() {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(invalid) => {
+                turn.note(&Said::PayloadWindow, &invalid.0);
+                return false;
+            }
+        }
     }
     let mailbox = overseer_dir(&settings.roots.common);
     let caller_key = identity.record_key();

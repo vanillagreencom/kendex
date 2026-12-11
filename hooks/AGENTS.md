@@ -27,7 +27,7 @@ Catalog hooks, one bash script per hook, each with its suite under `tests/<name>
   - A hook that writes none is shown its `description` instead.
 - `description` and `summary` are each one line. The header is read line by line, not as YAML.
 - Exit 0 allows. Exit 2 refuses, with the reason on stderr.
-  - An unreadable payload refuses unless the hook declares an advisory reader.
+  - An unreadable payload refuses except in an advisory reader or under the trap rule.
   - On Copilot a turn-end refusal is `decision: block` on stdout at exit 0 (`skills/orch/runtime/src/turnend/answer.rs::refusal`).
   - Copilot's `agentStop` also fires at a custom subagent's end, under the subagent's own session and the lead's transcript (Copilot CLI 1.0.91; its hooks reference names the main agent alone). A turn-end hook that must not judge a subagent's end leaves `copilot` off `harnesses:`.
 - A refusal the caller cannot clear is a trap, not a guard.

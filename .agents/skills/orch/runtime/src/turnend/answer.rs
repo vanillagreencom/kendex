@@ -65,6 +65,9 @@ impl Harness {
     }
 }
 
+/// What a call the payload left unjudged still does.
+const UNJUDGED: &str = "A tool call about to run, a continued turn end, a row and the lane answer pass with this line; a fresh turn end is held so the session reads it, and the turn that hold continues passes.";
+
 /// The days a Copilot lead record or a pending reading marker stands
 /// untouched before a session start prunes it.
 pub const LEAD_DAYS: u64 = 30;
@@ -75,6 +78,9 @@ pub enum Said {
     Arm(String),
     PayloadUnreadable,
     PayloadInvalid,
+    /// The payload's `context_window` has a shape the runtime does not
+    /// take.
+    PayloadWindow,
     /// The git command that failed, as its arguments read.
     Git(String),
     /// The launch marker that is present and no readable plain file.
@@ -463,6 +469,7 @@ impl Said {
             Said::Arm(word) => ("arm", word.clone()),
             Said::PayloadUnreadable => ("payload", "unreadable".to_owned()),
             Said::PayloadInvalid => ("payload", "invalid-json".to_owned()),
+            Said::PayloadWindow => ("payload", "window-unsupported".to_owned()),
             Said::Git(command) => ("git", command.clone()),
             Said::Marker(path) => ("marker", path.display().to_string()),
             Said::ItemInvalid => ("item", "invalid".to_owned()),
@@ -619,8 +626,9 @@ impl Said {
             Said::Arm(word) => format!(
                 "this hook judges a turn end with no argument, a finished tool call with deliver, a tool call about to run with halt, a session start with start, a prompt with prompt, a compaction about to begin with compact and a Copilot session's context reading with usage, writes a session row with row and its event and names whether the session runs in a launched lane with lane; {word} is none of them"
             ),
-            Said::PayloadUnreadable => "the hook payload could not be read from stdin".to_owned(),
-            Said::PayloadInvalid => "the hook payload is not valid JSON, or a field it reads is not a string; refusing rather than skipping the check".to_owned(),
+            Said::PayloadUnreadable => format!("the hook payload could not be read from stdin, so this call was not judged. {UNJUDGED}"),
+            Said::PayloadInvalid => format!("the hook payload is not valid JSON, or a field it reads has a type this install's runtime does not take, so this call was not judged. The usual cause is an install older than the harness that sends the payload: bring the install this hook runs from up to date, in a lane by rebasing its branch onto its base, then end the turn again. {UNJUDGED}"),
+            Said::PayloadWindow => "the hook payload's context_window has a shape this install's runtime does not take, so the window it names is not read: the context judgment that needs it is unavailable, and every other check of this call is judged. The usual cause is an install older than the harness that sends the payload: bring the install this hook runs from up to date, in a lane by rebasing its branch onto its base.".to_owned(),
             Said::Git(command) => format!(
                 "git {command} failed, so the repository this lane runs in is unknown. Git reports one status for a directory that is no repository and for metadata it cannot read, so this refuses rather than pass what it could not judge:"
             ),
