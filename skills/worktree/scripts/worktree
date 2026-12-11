@@ -1475,13 +1475,14 @@ carried_drop_hop() {
 
 # A completed guarded restack rewrote the same branch commits a push
 # auto-rebase rewrites, so it reports their map from the push path's emitter.
-# A restack that replays no branch commit after a hop that dropped the
-# branch's tip reports `carried_drop_hop`'s hop, which the push path never
-# builds. `baseOid` is the new base, so `baseOid..originalHead` holds exactly the
-# branch's own commits as they stood before the rewrite — the set the push
-# path snapshots as `origin/<default>..HEAD` — and `baseOid..HEAD` holds them
-# after it. Both keys are read here because
-# finalize_pending_restack_authorization unsets them.
+# A restack that replays no branch commit can instead carry an earlier hop
+# that dropped the branch's tip, which the push path never builds;
+# `carried_drop_hop` alone decides whether there is one. `baseOid` is the
+# new base, so `baseOid..originalHead` holds exactly the branch's own commits
+# as they stood before the rewrite — the set the push path snapshots as
+# `origin/<default>..HEAD` — and `baseOid..HEAD` holds them after it. Both
+# keys are read here because finalize_pending_restack_authorization unsets
+# them.
 #
 # The map goes to stderr, not stdout: `create --reuse/--restack` hands its
 # caller the worktree path on stdout and a map printed there would be read as
