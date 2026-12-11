@@ -1729,16 +1729,16 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
 /// accounts pick`) is no charge: it is the least, over the projected
-/// windows, of each window's room weighted by its own reset bonus
-/// (`reset_bonus`): one plus the share of that window already gone at its
-/// reset. Room left at a reset is lost, so among accounts with comparable
-/// room the room nearer the end of its own window is tried first: a week
-/// 10 hours from its reset earns nearly twice its room and one 141 hours
-/// away little more than its room. A sooner reset wins only between
-/// windows of the same length; a 5-hour window four hours from its reset
-/// earns 1.2 times its room, a week 24 hours from its reset 1.86 times. The
-/// score lies between the `headroom` and twice it, so no reset time buys a
-/// launch past the bound, and it never rises as any window's usage does.
+/// windows, of each window's room times its own reset bonus
+/// (`reset_bonus`), one plus the share of that window already gone at its
+/// reset, and it ranks the account. Room left at a reset is lost, so a
+/// week 10 hours from its reset earns nearly twice its room and one 141
+/// hours away little more than its room. A sooner reset is sure to win
+/// only between windows of the same length: a 5-hour window four hours
+/// from its reset earns 1.2 times its room, a week 24 hours from its reset
+/// 1.86 times. The score lies between the `headroom` and twice it, so no
+/// reset time buys a launch past the bound, and it never rises as any
+/// window's usage does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Projection {
     pub headroom: f64,
