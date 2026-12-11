@@ -51630,7 +51630,7 @@ function isPiDispatchable(name, customToolNameToPi) {
   }
   if (isForeignMcpTool(name)) return false;
   if (isMcpResourceTool(name)) return true;
-  return !hasManifest;
+  return customToolNameToPi === void 0;
 }
 function mapToolName(name, customToolNameToPi) {
   const normalized = name.toLowerCase();

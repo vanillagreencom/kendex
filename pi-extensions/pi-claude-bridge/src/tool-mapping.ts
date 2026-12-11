@@ -39,8 +39,10 @@ export function isPiDispatchable(name: unknown, customToolNameToPi?: Map<string,
 	if (isForeignMcpTool(name)) return false;
 	// Resource discovery is deliberately mirrored as Pi's account-access audit.
 	if (isMcpResourceTool(name)) return true;
-	// A populated manifest is authoritative: every other bare name is a naming slip.
-	return !hasManifest;
+	// Any manifest is authoritative for bare names, an empty one included: Pi
+	// runs only the tools it lists, and an empty list enables none, so a Claude
+	// Code built-in such as Read has no Pi tool to reach.
+	return customToolNameToPi === undefined;
 }
 
 export function mapToolName(name: string, customToolNameToPi?: Map<string, string>): string {
