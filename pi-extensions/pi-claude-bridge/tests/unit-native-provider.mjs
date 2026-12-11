@@ -281,28 +281,35 @@ for (const [setup, sharedRuntime, reuseId] of [
 			{ type: "result", subtype: "success", result: "done" },
 		]));
 		t.after(() => __testSetSdkQueryFactory());
-		const auditIds = [];
-		const persisted = [];
+		const turns = new Map([[survivor, []], [outgoing, []]]);
 		const markers = (session) => session.sessionManager.getEntries().filter((entry) => entry.customType === "claude-bridge-session");
-		const prompt = async (phase) => {
+		const assertTranscripts = () => {
+			for (const [session, expected] of turns) {
+				assert.deepEqual(connectorEntries(session).map((entry) => entry.data.toolUseId), expected.map((turn) => turn.toolUseId));
+				assert.deepEqual(markers(session).map(({ data }) => [data.sessionId, data.piSessionId]), expected.map((turn) => [turn.childSessionId, session.sessionId]));
+			}
+		};
+		const prompt = async (session, phase) => {
 			toolUseId = `toolu_fresh_${phase}`;
-			childSessionId = `offline-survivor-child-${phase}`;
-			await survivor.prompt(`Check the connector ${phase} disposal`);
+			childSessionId = `offline-child-${phase}`;
+			// The reused-ID managers represent the same saved conversation.
+			const text = reuseId && phase.endsWith("_before") ? "Check the connector" : `Check the connector ${phase}`;
+			await session.prompt(text);
 			// Pi's message_end schedules the marker for the next timer turn.
 			await new Promise((resolve) => setTimeout(resolve, 0));
-			auditIds.push(toolUseId);
-			persisted.push([childSessionId, survivor.sessionId]);
-			assert.deepEqual(connectorEntries(survivor).map((entry) => entry.data.toolUseId), auditIds);
-			assert.deepEqual(connectorEntries(outgoing), []);
-			assert.deepEqual(markers(survivor).map(({ data }) => [data.sessionId, data.piSessionId]), persisted);
-			assert.deepEqual(markers(outgoing), []);
+			turns.get(session).push({ toolUseId, childSessionId });
+			assertTranscripts();
 		};
 		try {
 			try {
 				await survivor.bindExtensions({});
 				await outgoing.bindExtensions({});
 				await selectBridgeModel(survivor);
-				if (sharedRuntime) await prompt("before");
+				if (sharedRuntime) {
+					await selectBridgeModel(outgoing);
+					await prompt(outgoing, "newer_before");
+					await prompt(survivor, "older_before");
+				}
 				if (reuseId) await t.test("leaves a direct request with an ambiguous transcript ID out of both transcripts", { timeout: 5000 }, async () => {
 					toolUseId = "toolu_direct";
 					childSessionId = "offline-direct-child";
@@ -314,8 +321,7 @@ for (const [setup, sharedRuntime, reuseId] of [
 						const stream = survivor.modelRuntime.streamSimple(model, piContext({ messages }), { cwd, sessionId: survivor.sessionId });
 						assert.equal((await stream.result()).stopReason, "stop");
 						assert.equal((await received.promise).toolUseId, toolUseId);
-						assert.deepEqual(connectorEntries(survivor).map((entry) => entry.data.toolUseId), auditIds);
-						assert.deepEqual(connectorEntries(outgoing), []);
+						assertTranscripts();
 					} finally {
 						setConnectorCallAuditSink(undefined);
 					}
@@ -323,7 +329,7 @@ for (const [setup, sharedRuntime, reuseId] of [
 			} finally {
 				outgoing.dispose();
 			}
-			await prompt("after");
+			await prompt(survivor, "older_after");
 		} finally {
 			survivor.dispose();
 		}
