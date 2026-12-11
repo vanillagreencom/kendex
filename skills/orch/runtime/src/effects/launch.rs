@@ -476,17 +476,18 @@ fn route_of(
 /// index read from `HEAD`, no file written, marked
 /// `kendex-worktree.checkoutMode claim` in its own config. A local window
 /// never opens in one: the package's guarded reuse (`create ITEM --reuse
-/// --keep-on-conflict --keep-published`) first writes the lane's branch
-/// into it with the tree's links, and keeps a tree without the base (a
-/// conflict, uncommitted work, a detached HEAD) on its own head,
+/// --keep-on-conflict --keep-published`, without `--keep-published` where
+/// the package predates it, [`keeps_published`]) first writes the lane's
+/// branch into it with the tree's links, and keeps a tree without the base
+/// (a conflict, uncommitted work, a detached HEAD) on its own head,
 /// `Ok(true)`, which the launch refuses ([`tree_unrebased`]). That reuse
 /// marks the claim `checkoutMode checkout`, and every later launch in it
 /// asks the package again: the tree rebases onto the base where it can,
 /// and one still kept refuses again rather than start a session on it.
 /// `--keep-published` keeps a clean tree at its published head, as every
 /// reuse does, since a rebase there leaves a map no merge of that head
-/// consumes and `remove` refuses on it. A directory the package never marked, a directory
-/// outside git included, stands as it is, `Ok(false)`.
+/// consumes and `remove` refuses on it. A directory the package never
+/// marked, a directory outside git included, stands as it is, `Ok(false)`.
 /// `Err` is the cause the launch fails with before any window: the mark
 /// unread, the item another session's, the package's refusal or no
 /// answer, or a reuse that handed back another tree than `dir`.
@@ -506,19 +507,11 @@ fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, 
     if mode != "claim" && mode != "checkout" {
         return Ok(false);
     }
-    let reused = package(
-        cli,
-        dir,
-        "reuse",
-        &[
-            "create",
-            item,
-            "--reuse",
-            "--keep-on-conflict",
-            "--keep-published",
-        ],
-        WORKTREE_BOUND,
-    );
+    let mut args = vec!["create", item, "--reuse", "--keep-on-conflict"];
+    if keeps_published(cli, dir, item)? {
+        args.push("--keep-published");
+    }
+    let reused = package(cli, dir, "reuse", &args, WORKTREE_BOUND);
     let (path, unrebased) = match reused {
         Ok(path) => (path, false),
         Err(Package::Unrebased(path)) => (path, true),
@@ -530,6 +523,35 @@ fn reuse_claim(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, 
         return Err(format!("worktree-reuse-elsewhere path={path}"));
     }
     Ok(unrebased)
+}
+
+/// Whether the worktree package at `cli` takes `--keep-published`, read
+/// before the reuse passes it, so a package that predates the option
+/// reuses as it did before and still answers 76 for a tree it keeps. Its
+/// parser refuses `create ITEM --keep-published` before any action: with
+/// `keep-mode-required` where it knows the option, with
+/// `create-option-unknown` where it does not. `Err` is any other answer,
+/// the cause the launch fails with.
+fn keeps_published(cli: &Path, dir: &Path, item: &str) -> std::result::Result<bool, String> {
+    const KNOWN: &str = "exit=1 worktree-keep-mode-required: --keep-published";
+    const UNKNOWN: &str = "exit=1 worktree-create-option-unknown: --keep-published";
+    match package(
+        cli,
+        dir,
+        "keep-published-probe",
+        &["create", item, "--keep-published"],
+        WORKTREE_BOUND,
+    ) {
+        Err(Package::Failed(cause)) if cause == KNOWN => Ok(true),
+        Err(Package::Failed(cause)) if cause == UNKNOWN => Ok(false),
+        Err(Package::Failed(cause)) => Err(format!("worktree-probe-failed {cause}")),
+        Ok(_) => Err("worktree-probe-failed exit=0".to_owned()),
+        Err(Package::Owned) => Err("worktree-probe-failed exit=75".to_owned()),
+        Err(Package::Unrebased(_)) => {
+            Err(format!("worktree-probe-failed exit={REUSE_UNREBASED_EXIT}"))
+        }
+        Err(Package::Unknown(cause)) => Err(format!("worktree-probe-unknown {cause}")),
+    }
 }
 
 /// The item's standing handoff route, where its state file holds a

@@ -1090,8 +1090,8 @@ echo "=== must-fail control: with the kept-head arm's state clause cut, a reuse 
 # fast-forward. The defect planted is the arm's state clause, on a private
 # package copy: the --reuse then rebases and leaves the map the landing
 # removal refuses on.
-kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]'
-kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && "$(git -C "$WT_PATH" rev-parse HEAD)" == "" ]]'
+kept_arm='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && -n "$REUSE_EXPECTED_OID" && "$REUSE_HEAD_OID" == "$REUSE_EXPECTED_OID" ]]'
+kept_cut='elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && -n "$REUSE_EXPECTED_OID" && "$REUSE_HEAD_OID" == "" ]]'
 build kept-mutant cloud cloud-push advance-main reuse
 mkdir -p "$ROOT/pkg"
 cp -R "$PACKAGE_DIR" "$ROOT/pkg/worktree"

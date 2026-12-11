@@ -4677,6 +4677,13 @@ case "${1:-}" in
           worktree_message reuse-fast-forward "$REUSE_REMOTE/$CURRENT_BRANCH" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $REUSE_EXPECTED_OID." >&2
         fi
         REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")" || exit 1
+        # Read with its status checked: an unread head compared with an
+        # unread remote head would read as the published head and skip the
+        # base check below.
+        if ! REUSE_HEAD_OID="$(git -C "$WT_PATH" rev-parse --verify HEAD)"; then
+          worktree_message reuse-head-unread "$WT_PATH" "Error: could not read HEAD in $WT_PATH before reusing it." >&2
+          exit 1
+        fi
         if git -C "$WT_PATH" merge-base --is-ancestor "$REUSE_BASE_OID" HEAD; then
           : # origin/$DEFAULT_BRANCH already contained — nothing to rebase
         elif merged_branch_commit "$CURRENT_BRANCH"; then
@@ -4701,7 +4708,7 @@ case "${1:-}" in
             echo "  Merged work cannot be restacked. Remove the worktree when it is done with: $0 remove $ISSUE" >&2
             exit 1
           fi
-        elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && "$(git -C "$WT_PATH" rev-parse HEAD)" == "$REUSE_EXPECTED_OID" ]]; then
+        elif [[ "$RESTACK" != true && "$REPLAY" != true && ( "$KEEP_ON_CONFLICT" != true || "$KEEP_PUBLISHED" == true ) && -n "$REUSE_EXPECTED_OID" && "$REUSE_HEAD_OID" == "$REUSE_EXPECTED_OID" ]]; then
           # A tree at its published head holds nothing a push would carry, so
           # a rebase here leaves a map no merge of that head consumes, and
           # `remove` refuses on it. The next push rebases it; --restack and

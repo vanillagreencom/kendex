@@ -3606,6 +3606,21 @@ cp package-lock.json node_modules/installed-lockfile
         self.assertEqual(self.git(path, "diff", "--cached", "--name-only"), b"staged.txt\n")
         self.assertEqual(self.git(path, "show", ":staged.txt"), b"staged\n")
 
+    def test_relaunch_with_a_worktree_program_before_keep_published_keeps_the_items_work(self):
+        """A consumer whose committed worktree program predates
+        --keep-published relaunches with --reuse --keep-on-conflict, as it
+        did before the option: its relaunch over staged work answers
+        tree=unrebased rather than failing on an unknown option."""
+        source = PACKAGE.parent / "worktree/scripts/worktree"
+        original = source.read_text()
+        option = "        --keep-published) KEEP_PUBLISHED=true; shift ;;\n"
+        self.assertEqual(original.count(option), 1)
+        path, head, result = self.relaunch_over_staged_work(original.replace(option, ""))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = self.fields(result.stdout)
+        self.assertEqual((fields["path"], fields.get("tree")), (str(path), "unrebased"))
+        self.assertEqual(self.git(path, "rev-parse", "HEAD").decode().strip(), head)
+
     def test_control_relaunch_over_staged_work_without_the_dirty_keep_reads_rebased(self):
         source = PACKAGE.parent / "worktree/scripts/worktree"
         original = source.read_text()

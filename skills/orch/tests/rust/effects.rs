@@ -7822,7 +7822,9 @@ fn a_cloud_lanes_local_relaunch_opens_its_window_in_the_reused_checkout() {
 /// The guarded reuse's answers, through a planted package that records
 /// each call. A claim, and a checkout the package marked when it
 /// materialized one, are asked `create ITEM --reuse --keep-on-conflict
-/// --keep-published` on every launch:
+/// --keep-published` on every launch, after a probe of whether the package
+/// knows `--keep-published`; one that predates it is asked the same reuse
+/// without it:
 /// - one that refuses, or finds the item another session's, or hands back
 ///   another tree, fails the launch with its named cause and opens no
 ///   window, the claim left as it stands;
@@ -7890,6 +7892,15 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             true,
         ),
         (
+            "older",
+            "KEN-2146",
+            Some("checkout"),
+            "pwd -P",
+            "confirmed",
+            None,
+            true,
+        ),
+        (
             "checkout",
             "KEN-2144",
             None,
@@ -7920,10 +7931,19 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
         link_private_file(&repo, &wt);
         let calls = root.join(format!("{case}.calls"));
         let cli = root.join(format!("{case}.worktree"));
+        // The option probe, `create ITEM --keep-published`, which a package
+        // that knows the option refuses for want of --keep-on-conflict and
+        // one that predates it ("older") refuses as unknown.
+        let older = case == "older";
+        let probe = if older {
+            "echo 'worktree-create-option-unknown: --keep-published' >&2; echo \"  Error: unknown option '--keep-published' for create\" >&2; exit 1"
+        } else {
+            "echo 'worktree-keep-mode-required: --keep-published' >&2; exit 1"
+        };
         write_executable(
             &cli,
             format!(
-                "#!/bin/sh\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\n{answer}\n",
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> '{}'\ncase \"$*\" in\n  *--reuse*) {answer} ;;\n  *) {probe} ;;\nesac\n",
                 calls.display()
             ),
         );
@@ -7956,9 +7976,10 @@ fn a_cloud_lanes_local_relaunch_ends_on_a_refused_or_unrebased_reuse() {
             }
             let asked = std::fs::read_to_string(&calls).unwrap_or_default();
             let expected = if mark.is_some() {
+                let keep = if older { "" } else { " --keep-published" };
                 format!(
-                    "{}|create {item} --reuse --keep-on-conflict --keep-published\n",
-                    wt.display()
+                    "{dir}|create {item} --keep-published\n{dir}|create {item} --reuse --keep-on-conflict{keep}\n",
+                    dir = wt.display()
                 )
                 .repeat(attempt)
             } else {

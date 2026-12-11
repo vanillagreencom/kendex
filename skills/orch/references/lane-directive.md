@@ -171,8 +171,8 @@ These causes need more:
     | Cause | Repair |
     |---|---|
     | The rebase conflicted | Run `.agents/skills/worktree/scripts/worktree create [ITEM_KEY] --restack`, which stops at the conflict. Resolve the files it lists, stage each, then run `.agents/skills/worktree/scripts/worktree restack continue [ITEM_KEY]`. |
-    | Uncommitted work | Commit or stash it in the tree. The next launch rebases the clean tree. |
-    | Detached HEAD | Check out the item's branch in the tree (`git -C [TREE] switch [BRANCH]`). The next launch rebases it. |
+    | Uncommitted work | Commit or stash it in the tree. The next launch rebases the clean tree, or keeps it, not rebased, where it stands at its published head. |
+    | Detached HEAD | Check out the item's branch in the tree (`git -C [TREE] switch [BRANCH]`). The next launch rebases it, or keeps it, not rebased, where it stands at its published head. |
 - `read-only-unconfined`: a Codex seat linked outside its grants (`linked-seat`) cannot hold a read-only lane. Repair the seat, or launch on another account.
 - `lane-gh-token-missing`: this host keeps no one-repository GitHub token for the lane's repository, as `repo`, `path` and `detail` name. Send the Jarvis session a notice asking the host's owner to enroll that repository in the host's Fleet token renewer, or, on a host that runs no renewer, to provide the renewer [README § Setup](../README.md#setup) requires. Then send the request again. Never launch the lane unconfined, on this host or another, to get around it. A `detail` of `no-runtime-dir` instead names this launch's own runtime folder to repair.
 - `repo-unresolved`: the launch could not establish the lane's repository, as `detail` names.
