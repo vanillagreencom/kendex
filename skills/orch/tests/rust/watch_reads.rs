@@ -3301,6 +3301,259 @@ fn terminal_box_world() -> World {
 }
 
 #[test]
+fn approved_terminal_recovery() {
+    if !isolated_row("approved_terminal_recovery") {
+        return;
+    }
+    use agent_runtime::journal::Env;
+    use orch_runtime::effects::{CloseWord, close_lane};
+    use orch_runtime::ops::{CloseIdentity, CloseLane, CloseMode};
+
+    let uuid = "939b478f-071c-42eb-8dc3-1f9a80f4cc84";
+    let approved = "## Done when\n\n- [ ] approved check\n";
+    let digest = "32b9becc8dd1a4ad3e850349d1b951593d608b5c7f5c631bc57b2edddffd27bf";
+    for (case, proof, state, closes, failure) in [
+        ("watch-done", json!("Done"), "completed", true, None),
+        ("watch-synced", json!("Done"), "completed", true, None),
+        ("watch-null", Value::Null, "completed", false, None),
+        (
+            "watch-unread",
+            Value::Null,
+            "completed",
+            false,
+            Some("approved-triage-binding-unverified"),
+        ),
+        (
+            "watch-mismatch",
+            json!("Done"),
+            "started",
+            false,
+            Some("approved-triage-tracker-not-done"),
+        ),
+        ("location", Value::Null, "completed", true, None),
+        ("carried", Value::Null, "completed", false, None),
+        ("explicit-fleet", json!("Done"), "completed", true, None),
+        ("moved-delivery", json!("Done"), "completed", true, None),
+    ] {
+        let mut world = World::new();
+        let moved = case == "moved-delivery";
+        let carried = case == "carried";
+        let primary = if carried { "KEN-2" } else { "KEN-1" };
+        let live = if moved { "NEW-1" } else { "KEN-1" };
+        let state_name = if state == "completed" {
+            "Done"
+        } else {
+            "In Progress"
+        };
+        let simple_lane = |item: &str| {
+            json!({"item": item, "tracker": "linear", "status": "stopped",
+                "mail_root": world.dir.path(), "unstarted": true})
+        };
+        let mut lane = if moved {
+            cycle_lane(&world, true)
+        } else {
+            simple_lane(primary)
+        };
+        if carried {
+            lane["carried"] =
+                json!([{"item": "KEN-1", "tracker": "linear", "at": "2026-09-20T08:51:00Z"}]);
+        }
+        let mut fleet = world.fleet();
+        fleet["lanes"] = json!([lane, simple_lane("KEN-3")]);
+        let launch = if case == "location" {
+            json!({"kind": "location"})
+        } else {
+            json!({"kind": "approved", "ask": "ask", "answer": "answer", "repo": "owner/repo",
+                "number": 7, "body": approved,
+                "verification": {"actor": "fleet-app", "kind": "bot", "digest": digest}})
+        };
+        fleet["triage_decisions"] =
+            json!({"KEN-1": {"phase": "verified", "uuid": uuid, "launch": launch}});
+        let fleet_path = if case == "explicit-fleet" {
+            let selected = world.dir.path().join("selected");
+            std::fs::create_dir(&selected).unwrap();
+            let path = selected.join(FLEET_FILE_NAME);
+            std::fs::write(&path, fleet.to_string()).unwrap();
+            path
+        } else {
+            world.write_fleet(&fleet);
+            world.fleet_path()
+        };
+        let synced = match case {
+            "location" => Value::Null,
+            "watch-synced" => json!(
+                "## Done when\n\n- [x] synced check\n  Evidence: proof\n\n**Supersedes**:\n- KEN-4 (at-completion): Synced text"
+            ),
+            _ => json!(
+                "## Done when\n\n- [ ] synced check\n\n**Supersedes**:\n- KEN-4 (at-completion): Synced text"
+            ),
+        };
+        let mut nodes = vec![
+            json!({"identifier": live, "id": uuid, "state": {"type": state}, "description": synced}),
+            json!({"identifier": "KEN-3", "state": {"type": "completed"}}),
+        ];
+        let mut refs = json!({"KEN-1": live, "KEN-3": "KEN-3"});
+        if carried {
+            nodes.push(json!({"identifier": "KEN-2", "state": {"type": "completed"}}));
+            refs["KEN-2"] = json!("KEN-2");
+        }
+        if moved {
+            refs[live] = json!(live);
+        }
+        world.linear("statuses list", statuses());
+        world.linear("issues list", json!({"body": []}));
+        world.linear(
+            "issues bulk-get",
+            json!({"body": {"refs": refs, "issues": {"nodes": nodes}}}),
+        );
+        world.linear("approved target", json!({"item": live, "uuid": uuid}));
+        let read = if case == "watch-unread" {
+            json!({"stderr": r#"{"error":"approved-triage-binding-unverified"}"#, "exit": 1})
+        } else {
+            json!({"body": {"completion_state": proof,
+                "description": "## Done when\n\n- [x] approved check\n  Evidence: verified\n"}})
+        };
+        world.linear("issues get", read);
+        if moved {
+            world.linear(
+                "graphql BoxItem",
+                json!({"body": {"issue": {
+                    "description": synced, "state": {"name": state_name, "type": state}
+                }}}),
+            );
+            world.linear(
+                "issues complete",
+                json!({"body": {"success": true, "identifier": live, "state": "Done"}}),
+            );
+            quiet_github(&mut world);
+            world.gh(
+                &closed_page("owner/repo", 1),
+                json!({"body": [merged_pull(7, "ken-1")]}),
+            );
+            world.gh("graphql number=7 cursor=", timeline_seven());
+            let binding = json!({"uuid": uuid, "ask": "ask", "answer": "answer", "digest": digest});
+            world.gh(
+                TERMINAL_BOX_PULL,
+                terminal_pull_with_evidence(&format!(
+                    "Approved Triage checklist: {binding}\n\n## Done-when evidence\n1: verified\n"
+                )),
+            );
+            installed_cycle_recorder(&world);
+        }
+
+        // Keep World's ordinary Linear replies and real Done-when parser.
+        // The bulk command's refs map and the approved-read option are
+        // the shipped issues.sh contracts this recovery depends on.
+        let cli = world.dir.path().join("terminal-linear");
+        write_executable(
+            &cli,
+            r#"#!/usr/bin/env bash
+set -eu
+dir=${0%/*}
+case "$1 ${2-}" in
+  'issues bulk-get')
+    shift 2
+    reply=$(jq -cne --slurpfile map "$dir/linear.json" --args '
+      $ARGS.positional as $args
+      | if $args[-1] != "--format=raw" or ($args | length) < 2 then error("bulk args") else $map[0] end
+      | .["issues bulk-get"].body
+      | .refs |= with_entries(select(.key as $ref | $args[:-1] | index($ref)))
+      | [.refs[]] as $keys
+      | .issues.nodes |= map(select(.identifier as $id | $keys | index($id)))
+    ' -- "$@") || exit 64
+    printf 'issues bulk-get %s\n' "$*" >> "$dir/linear.log"
+    printf '%s\n' "$reply"
+    exit 0 ;;
+  'issues get'|'issues complete')
+    if [ "$2" = get ]; then [ "$#" -eq 5 ] || exit 64; fi
+    [ "$#" -ge 5 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 64
+    jq -e --arg item "$3" --slurpfile approval "$5" '
+      .["approved target"] | .item == $item and .uuid == $approval[0].uuid
+    ' "$dir/linear.json" >/dev/null || exit 64 ;;
+esac
+exec "$dir/linear" "$@"
+"#,
+        );
+        let settings = world.settings(&[("OVERSEE_WATCH_TRACKER", cli.to_str().unwrap())]);
+        let mut ctx = world.context(settings, None);
+        ctx.fleet = fleet_path.clone();
+        let clock = FakeClock::new();
+        let wall = SINCE_EPOCH + 1000;
+        if case == "explicit-fleet" {
+            let result = close_lane(
+                &ctx.fleet,
+                &CloseLane {
+                    item: primary.to_owned(),
+                    mode: CloseMode::TerminalState,
+                    identity: CloseIdentity::default(),
+                    delivery: None,
+                    recover_close_out: false,
+                    require_merge: false,
+                    landing: None,
+                },
+                &ctx.settings,
+                &Env {
+                    now_secs: wall,
+                    now_nanos: u128::from(wall) * 1_000_000_000,
+                    nonce: ctx.nonce,
+                    owner: ctx.owner.clone(),
+                },
+                ctx.locking,
+                &clock,
+            )
+            .unwrap();
+            assert_eq!(result.word, CloseWord::State, "{case}");
+            assert_eq!(result.state, Some("completed"), "{case}");
+        }
+        let produced = pass(
+            &mut tracker::body(ctx),
+            &mut Baseline::default(),
+            &clock,
+            wall,
+        )
+        .unwrap();
+        let closed = |key| {
+            produced
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::LaneClosed { item } if item == key))
+        };
+        assert!(closed("KEN-3"), "{case}: {:?}", produced.failed);
+        assert_eq!(closed(primary), closes, "{case}: {:?}", rendered(&produced));
+        let fleet: Value = serde_json::from_slice(&std::fs::read(&fleet_path).unwrap()).unwrap();
+        assert_eq!(fleet["lanes"][0]["status"] == "done", closes, "{case}");
+        if let Some(cause) = failure {
+            let failed = produced.failed.as_deref().expect(case);
+            assert!(
+                failed.contains("KEN-1") && failed.contains(cause),
+                "{case}: {failed}"
+            );
+        } else {
+            assert_eq!(produced.failed, None, "{case}");
+        }
+        let calls = world.linear_calls();
+        let approved_read = format!("issues get {live} --approved-triage-file ");
+        assert_eq!(
+            calls.iter().any(|call| call.starts_with(&approved_read)),
+            case != "location",
+            "{case}: {calls:?}"
+        );
+        let completion = format!("issues complete {live} --approved-triage-file ");
+        assert_eq!(
+            calls.iter().any(|call| call.starts_with(&completion)),
+            moved,
+            "{case}: {calls:?}"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|call| call.contains("--retry-supersession")),
+            "{case}: {calls:?}"
+        );
+    }
+}
+
+#[test]
 fn terminal_close_refuses_partial_box_evidence_once() {
     if !isolated_row("terminal_close_refuses_partial_box_evidence_once") {
         return;

@@ -859,6 +859,7 @@ fn settle_supersessions<'a>(
 /// primary alone before deciding whether to read the carried items.
 pub(crate) struct CloseRead<'a> {
     settings: &'a Settings,
+    fleet: &'a Path,
     linear: Linear<'a>,
     item: &'a str,
     settlement: Vec<&'a str>,
@@ -869,6 +870,7 @@ pub(crate) struct CloseRead<'a> {
 impl<'a> CloseRead<'a> {
     pub(crate) fn new(
         settings: &'a Settings,
+        fleet: &'a Path,
         lane: &'a Lane,
         primary: bool,
         mode: &CloseMode,
@@ -884,6 +886,7 @@ impl<'a> CloseRead<'a> {
         };
         Self {
             settings,
+            fleet,
             linear: Linear {
                 cli: &settings.reads.tracker_cli,
             },
@@ -932,8 +935,9 @@ impl<'a> CloseRead<'a> {
             .ok_or_else(|| refused("tracker-item-unread", &[("item", self.item)]))
     }
 
-    pub(crate) fn primary_key(&self) -> Result<&str> {
-        Ok(&self.primary_node()?.identifier)
+    pub(crate) fn primary_identity(&self) -> Result<(&str, Option<&str>)> {
+        let node = self.primary_node()?;
+        Ok((&node.identifier, node.id.as_deref()))
     }
 
     /// The primary item reads canceled or Duplicate ([`dropped`]).
@@ -943,7 +947,7 @@ impl<'a> CloseRead<'a> {
 
     /// Box repair is the only step here that can change the primary item's
     /// state. Re-read that state by the key resolved before repair.
-    pub(crate) fn settle(&self, settings: &Settings, refresh_primary: bool) -> Result<()> {
+    pub(crate) fn settle(&self, refresh_primary: bool) -> Result<()> {
         if self.settlement.is_empty() {
             return Ok(());
         }
@@ -951,7 +955,6 @@ impl<'a> CloseRead<'a> {
         let carried = (self.precheck_primary && self.settlement.len() > 1)
             .then(|| self.bulk(&self.settlement[1..], "terminal-supersessions"))
             .transpose()?;
-        let fleet = state::item_path(&settings.state_dir, state::FLEET_KEY);
         let mut seen = BTreeSet::new();
         let mut candidates = Vec::new();
         for item in &self.settlement {
@@ -983,7 +986,7 @@ impl<'a> CloseRead<'a> {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
             if node.may_owe_supersession()
-                && approved_scope(&fleet, item, node)?.is_none()
+                && approved_scope(self.fleet, item, node)?.is_none()
                 && let Nullable::Present(description) = &node.description
             {
                 candidates.push((
@@ -992,7 +995,7 @@ impl<'a> CloseRead<'a> {
                 ));
             }
         }
-        settle_supersessions(settings, candidates.into_iter())
+        settle_supersessions(self.settings, candidates.into_iter())
     }
 }
 
@@ -1056,8 +1059,7 @@ pub(crate) fn lane_verdict(
     match tracker {
         "linear" => {
             let node = read.primary_node().map_err(VerdictUnread::Linear)?;
-            let fleet = state::item_path(&read.settings.state_dir, state::FLEET_KEY);
-            if let Some(state) = approved_verdict(read.settings, &fleet, read.item, node)
+            if let Some(state) = approved_verdict(read.settings, read.fleet, read.item, node)
                 .map_err(VerdictUnread::Linear)?
             {
                 return Ok(state);
@@ -2554,208 +2556,6 @@ pub fn row_kinds() -> [&'static str; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "use private fleet records and a fake Linear executable"
-    )]
-    #[test]
-    fn approved_terminal_recovery() {
-        use crate::watch::Duty;
-        use agent_runtime::clock::{Clock, SystemClock};
-        use agent_runtime::{process, reading::Reading};
-        use serde_json::json;
-        use std::{fs, os::unix::fs::PermissionsExt};
-
-        let Reading::Live(process) = process::identity(std::process::id()) else {
-            panic!("the test runner has a readable identity");
-        };
-        let owner = Some(Owner {
-            pid: u64::from(process.pid),
-            start: process.start,
-        });
-        for (case, proof, state, closes, failure) in [
-            ("watch", json!("Done"), "completed", true, None),
-            ("watch-synced", json!("Done"), "completed", true, None),
-            ("watch-null", Value::Null, "completed", false, None),
-            (
-                "watch-unread",
-                json!({}),
-                "completed",
-                false,
-                Some("approved-triage-checklist-unread"),
-            ),
-            (
-                "watch-mismatch",
-                json!("Done"),
-                "started",
-                false,
-                Some("approved-triage-tracker-not-done"),
-            ),
-            ("location", Value::Null, "completed", true, None),
-            ("carried", Value::Null, "completed", false, None),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let cli = root.join("linear");
-            let settings = crate::settings::load(
-                &agent_runtime::settings::Roots {
-                    project: root.clone(),
-                    common: root.clone(),
-                },
-                &[
-                    ("LINEAR_TEAM".into(), "test".into()),
-                    ("OVERSEE_WATCH_TRACKER".into(), cli.clone().into()),
-                ],
-                &crate::settings::Flags {
-                    state_dir: Some(root.clone()),
-                    private_env: false,
-                },
-            )
-            .unwrap();
-            let main = if case == "carried" { "ZZZ-2" } else { "OLD-1" };
-            let lane = |item| json!({"item": item, "status": "stopped", "tracker": "linear", "mail_root": root, "unstarted": true});
-            let mut primary = lane(main);
-            if case == "carried" {
-                primary["carried"] =
-                    json!([{"item": "OLD-1", "tracker": "linear", "at": "2026-01-01T00:00:00Z"}]);
-            }
-            let uuid = "939b478f-071c-42eb-8dc3-1f9a80f4cc84";
-            let approval_key = if case == "watch-synced" {
-                "LEGACY-1"
-            } else {
-                "OLD-1"
-            };
-            let launch = if case == "location" {
-                json!({"kind": "location"})
-            } else {
-                json!({
-                    "kind": "approved", "ask": "ask", "answer": "answer", "repo": "owner/repo", "number": 7,
-                    "body": "## Done when\n- [ ] approved check",
-                    "verification": {"actor": "fleet-app", "kind": "bot", "digest": "a".repeat(64)}
-                })
-            };
-            let fleet = state::item_path(&root, state::FLEET_KEY);
-            let doc = json!({
-                "issue_id": "oversee", "lanes": [primary, lane("ZZZ-3")], "fleet_log": [],
-                "triage_decisions": {(approval_key): {"phase": "verified", "uuid": uuid, "launch": launch}}
-            });
-            fs::write(&fleet, doc.to_string()).unwrap();
-            let description = match case {
-                "location" => Value::Null,
-                "watch-synced" => json!(
-                    "## Done when\n- [x] synced check\n  Evidence: ran the synced check\n\n**Supersedes**:\n- ZZZ-4 (at-completion): Synced text"
-                ),
-                _ => json!(
-                    "## Done when\n- [ ] synced check\n\n**Supersedes**:\n- ZZZ-4 (at-completion): Synced text"
-                ),
-            };
-            let bulk = json!({
-                "refs": {"OLD-1":"NEW-1", "ZZZ-2":"ZZZ-2", "ZZZ-3":"ZZZ-3"},
-                "issues": {"nodes": [
-                    {"identifier":"NEW-1", "id":uuid, "state":{"type":state}, "description":description},
-                    {"identifier":"ZZZ-2", "state":{"type":"completed"}},
-                    {"identifier":"ZZZ-3", "state":{"type":"completed"}}
-                ]}
-            });
-            let reply = if case == "watch-unread" {
-                proof
-            } else {
-                json!({"completion_state": proof})
-            };
-            fs::write(root.join("bulk"), bulk.to_string()).unwrap();
-            fs::write(root.join("approval"), reply.to_string()).unwrap();
-            fs::write(&cli, r#"#!/bin/sh
-set -eu
-cd "${0%/*}"
-case "$1 ${2-}" in
-  'statuses list') echo '[{"name":"Done","type":"completed"}]';;
-  'workflow-roles ') echo '{"states":{"active":"In Progress","review":"In Review","verifying":"Verifying","canceled":"Canceled"},"labels":{"blocked":"blocked"}}';;
-  'issues bulk-get') cat bulk;;
-  'issues get')
-    [ "$#" -eq 5 ] && [ "$3" = NEW-1 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ]
-    echo approved >> calls
-    cat approval;;
-  'done-when parse')
-    echo synced-parse >> calls
-    case "$4" in
-      *'Evidence: ran the synced check'*) echo '{"completion_state":"Done","boxes":[{"checked":true}]}' ;;
-      *) echo '{"completion_state":null,"boxes":[{"checked":false}]}' ;;
-    esac;;
-  'issues complete')
-    [ "$4" = --retry-supersession ]
-    echo supersession-retry >> calls;;
-  *) echo "$1 $2" >> calls; exit 2;;
-esac
-"#).unwrap();
-            fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
-            let log = root.join("calls");
-            fs::write(&log, "").unwrap();
-            let context = Context {
-                fleet: fleet.clone(),
-                settings,
-                since: None,
-                gh: root.join("gh"),
-                repos: Vec::new(),
-                locking: Locking::FLOCK,
-                nonce: 7,
-                owner: owner.clone(),
-                shared: Shared::default(),
-            };
-            let clock = SystemClock;
-            let tick = Tick {
-                duty: Duty::Tracker,
-                now: clock.now(),
-                wall: 1796912000,
-                baseline: &Default::default(),
-                clock: &clock,
-            };
-            if case == "watch-synced" {
-                let before = load_fleet(&fleet).unwrap();
-                let lane = &before.lanes[0];
-                let read = CloseRead::new(&context.settings, lane, true, &CloseMode::IfTerminal);
-                assert!(matches!(
-                    lane_verdict(&read, lane, "linear", None, true),
-                    Ok(TerminalState::Completed)
-                ));
-                read.settle(&context.settings, false).unwrap();
-            }
-            let produced = run(&context, &tick).unwrap();
-            let closed = |key: &str| {
-                produced
-                    .events
-                    .iter()
-                    .any(|event| matches!(event, Event::LaneClosed { item } if item == key))
-            };
-            assert!(closed("ZZZ-3"), "{case}: {:?}", produced.failed);
-            assert_eq!(closed(main), closes, "{case}: {:?}", produced.failed);
-            assert_eq!(
-                load_fleet(&fleet).unwrap().lanes[0].status == LaneStatus::Done,
-                closes,
-                "{case}"
-            );
-            if let Some(cause) = failure {
-                let failure = produced.failed.as_deref().expect(case);
-                assert!(
-                    failure.contains("OLD-1") && failure.contains(cause),
-                    "{case}: {failure}"
-                );
-            } else {
-                assert_eq!(produced.failed, None, "{case}");
-            }
-            let calls = fs::read_to_string(log).unwrap();
-            assert_eq!(
-                calls,
-                match case {
-                    "location" => "",
-                    "watch-synced" => "approved\napproved\n",
-                    _ => "approved\n",
-                },
-                "{case}"
-            );
-        }
-    }
 
     /// The keys `issues bulk-get` reads, as the linear package's
     /// `linear_issue_refs refs` answered each one when run.

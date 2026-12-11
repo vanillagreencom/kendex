@@ -411,6 +411,7 @@ pub fn close_lane(
     let mut prechecked = None;
     let read = CloseRead::new(
         settings,
+        path,
         &lane,
         who.may_have_linear_primary(&r.item),
         &r.mode,
@@ -788,6 +789,7 @@ pub(crate) fn owned_landing_with_github(
     let caps = Capabilities::local();
     let read = CloseRead::new(
         settings,
+        path,
         &lane,
         who.may_have_linear_primary(&r.item),
         &asked.mode,
@@ -1514,7 +1516,9 @@ impl Close<'_> {
             let item = self.item();
             let unread =
                 |cause: String| refused("boxes-unsettled", &[("item", item), ("cause", &cause)]);
-            if let Some(scope) = boxes::approved_checklist(self.settings, item).map_err(unread)? {
+            if let Some(scope) =
+                boxes::approved_checklist_at(self.path, item, None).map_err(unread)?
+            {
                 scope
                     .require_complete(self.settings, item)
                     .map_err(unread)?;
@@ -1702,7 +1706,7 @@ impl Close<'_> {
         {
             // Close ground can keep the item files after an unread tracker
             // verdict. A full close still removes the lane's retry route.
-            self.read.settle(self.settings, refresh_primary)?;
+            self.read.settle(refresh_primary)?;
         }
         landing.disposed = disposal
             .filter(|_| record || open)
@@ -1740,8 +1744,8 @@ impl Close<'_> {
             }
             None => return Ok(None),
         };
-        let item = match self.read.primary_key() {
-            Ok(item) => item,
+        let (item, uuid) = match self.read.primary_identity() {
+            Ok(identity) => identity,
             Err(_) if !self.who.may_have_linear_primary(self.item()) => {
                 return Ok(None);
             }
@@ -1780,7 +1784,13 @@ impl Close<'_> {
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let result = boxes::complete(self.settings, self.gh, item, &merged, cause, done);
+        let target = boxes::Target {
+            fleet: self.path,
+            lane: self.item(),
+            item,
+            uuid,
+        };
+        let result = boxes::complete_at(self.settings, self.gh, target, &merged, cause, done);
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {
             item: Some(item),

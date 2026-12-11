@@ -82,17 +82,36 @@ pub(crate) fn automatic_checklist(
     item: &str,
     delivery: Option<&state::DeliveryKey>,
 ) -> std::result::Result<Option<ApprovedChecklist>, String> {
-    checklist(
+    automatic_checklist_at(
         &state::item_path(&settings.state_dir, state::FLEET_KEY),
         item,
+        item,
         None,
-        ChecklistCompletion::Automatic(delivery),
+        delivery,
+    )
+}
+
+fn automatic_checklist_at(
+    fleet: &Path,
+    lane: &str,
+    item: &str,
+    uuid: Option<&str>,
+    delivery: Option<&state::DeliveryKey>,
+) -> Result<Option<ApprovedChecklist>, String> {
+    checklist(
+        fleet,
+        item,
+        uuid,
+        ChecklistCompletion::Automatic { lane, delivery },
     )
 }
 
 enum ChecklistCompletion<'a> {
     Manual,
-    Automatic(Option<&'a state::DeliveryKey>),
+    Automatic {
+        lane: &'a str,
+        delivery: Option<&'a state::DeliveryKey>,
+    },
 }
 
 #[allow(
@@ -159,12 +178,12 @@ fn checklist(
     {
         return Err("approved-triage-checklist-unverified".to_owned());
     }
-    if let ChecklistCompletion::Automatic(delivery) = completion {
+    if let ChecklistCompletion::Automatic { lane, delivery } = completion {
         let delivery = delivery.ok_or(SHARED_MIRROR)?;
         let fleet = snapshot
             .into_fleet(path)
             .map_err(|error| error.to_string())?;
-        if !sole_delivery_item(path, &fleet, delivery, item)? {
+        if !sole_delivery_item(path, &fleet, delivery, lane)? {
             return Err(SHARED_MIRROR.to_owned());
         }
     }
@@ -581,7 +600,31 @@ pub fn complete(
     cause: Cause,
     done: bool,
 ) -> Completion {
-    match settle(settings, gh, item, merged, cause) {
+    let fleet = state::item_path(&settings.state_dir, state::FLEET_KEY);
+    complete_at(
+        settings,
+        gh,
+        Target {
+            fleet: &fleet,
+            lane: item,
+            item,
+            uuid: None,
+        },
+        merged,
+        cause,
+        done,
+    )
+}
+
+pub(crate) fn complete_at(
+    settings: &Settings,
+    gh: &Path,
+    target: Target<'_>,
+    merged: &Merged<'_>,
+    cause: Cause,
+    done: bool,
+) -> Completion {
+    match settle(settings, gh, target, merged, cause) {
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
@@ -755,10 +798,23 @@ fn manual_matching(
     }
 }
 
+pub(crate) struct Target<'a> {
+    pub fleet: &'a Path,
+    // Delivery ownership stays with the lane's recorded key after a move.
+    pub lane: &'a str,
+    pub item: &'a str,
+    pub uuid: Option<&'a str>,
+}
+
 fn settle(
     settings: &Settings,
     gh: &Path,
-    item: &str,
+    Target {
+        fleet,
+        lane,
+        item,
+        uuid,
+    }: Target<'_>,
     merged: &Merged<'_>,
     cause: Cause,
 ) -> Option<Outcome> {
@@ -784,11 +840,11 @@ fn settle(
         return unsettled("boxes-unticked cause=item-unread");
     };
     let delivery = state::DeliveryKey::pull(merged.repo, merged.pr);
-    let approval = match automatic_checklist(settings, item, Some(&delivery)) {
+    let approval = match automatic_checklist_at(fleet, lane, item, uuid, Some(&delivery)) {
         Ok(approval) => approval,
         Err(mut cause) => {
             if cause == SHARED_MIRROR {
-                let manual = approved_checklist(settings, item).and_then(|scope| {
+                let manual = approved_checklist_at(fleet, item, uuid).and_then(|scope| {
                     scope
                         .map(|scope| scope.require_complete(settings, item))
                         .transpose()
