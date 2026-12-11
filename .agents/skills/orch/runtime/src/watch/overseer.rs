@@ -63,8 +63,8 @@ use super::context::{self, Freshness, Owned, Times};
 use super::events::{Event, OverseerCase};
 use super::hosted::PassReads;
 use super::lanes::{
-    Readers as LaneReaders, Relaunch, WallRoute, banner_payload, read_fleet_if_present,
-    watch_state_dir,
+    FLEET_WATCH_PREFIX, Readers as LaneReaders, Relaunch, WallRoute, banner_payload,
+    fleet_watch_key, fleet_watch_state_dir, read_fleet_if_present,
 };
 use super::owner_alert::{self, Word};
 use super::wake;
@@ -3219,35 +3219,66 @@ fn unread_line(walked: &walk::Walked) -> Option<String> {
 /// One relaunch marker as the lanes pass wrote it (`ops::wall`,
 /// `write_relaunch_marker`).
 #[derive(serde::Deserialize)]
-struct Marker {
-    item: String,
+pub(super) struct Marker {
+    pub(super) item: String,
     since: u64,
     log: String,
 }
 
-/// The relaunch markers under the watch state directory, each a regular
-/// file `wall-relaunch.<lane>` in name order; an absent directory holds
-/// none.
-fn relaunch_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.to_string()),
+fn read_relaunch_marker(path: &Path) -> crate::error::Result<Marker> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| agent_runtime::Error::io("read", path, e))?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+pub(super) fn legacy_relaunch(path: &Path, scoped_dir: &Path) -> Option<Marker> {
+    // The old filename names a window, which can occur in two fleets.
+    // Its log names the state directory the writer used. An unreadable
+    // marker in the shared directory cannot establish ownership.
+    let marker = read_relaunch_marker(path).ok()?;
+    let log = Path::new(&marker.log);
+    let fleet_dir = log.parent()?;
+    let expected = wall::relaunch_log_path(fleet_dir, &marker.item);
+    (log.is_absolute()
+        && log.file_name() == expected.file_name()
+        && scoped_dir.file_name()?.to_str()? == fleet_watch_key(fleet_dir))
+    .then_some(marker)
+}
+
+type MarkerRead = (PathBuf, crate::error::Result<Marker>);
+
+pub(super) fn relaunch_markers(dir: &Path) -> crate::error::Result<Vec<MarkerRead>> {
+    let Some(legacy) = dir
+        .parent()
+        .filter(|_| crate::archive::name_of(dir).starts_with(FLEET_WATCH_PREFIX))
+    else {
+        return Err(agent_runtime::Error::refused(
+            "relaunch-state-unscoped",
+            &[("path", &dir.display().to_string())],
+        )
+        .into());
+    };
+    let paths = |dir: &Path| -> crate::error::Result<_> {
+        let mut paths = crate::archive::read_dir(dir)?;
+        paths.retain(|path| {
+            let name = crate::archive::name_of(path);
+            name.starts_with("wall-relaunch.")
+                && !name.ends_with(".exit")
+                && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        });
+        paths.sort();
+        Ok(paths)
     };
     let mut markers = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with("wall-relaunch.") || name.ends_with(".exit") {
-            continue;
-        }
-        let path = entry.path();
-        if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
-            markers.push(path);
+    for path in paths(legacy)? {
+        if let Some(marker) = legacy_relaunch(&path, dir) {
+            markers.push((path, Ok(marker)));
         }
     }
-    markers.sort();
+    for path in paths(dir)? {
+        let marker = read_relaunch_marker(&path);
+        markers.push((path, marker));
+    }
     Ok(markers)
 }
 
@@ -3316,7 +3347,7 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
     reason = "the relaunch marker and its exit status, the watch's own files written for this reader, removed once their outcome is reported"
 )]
 pub fn relaunch_outcomes(
-    watch_state_dir: &Path,
+    dir: &Path,
     fleet: &FleetState,
     prepare: Duration,
     now: u64,
@@ -3325,12 +3356,12 @@ pub fn relaunch_outcomes(
     halted: &dyn Fn(&crate::state::Lane) -> Result<bool, crate::mailbox::Refusal>,
 ) -> Produced {
     let mut out = Produced::default();
-    let markers = match relaunch_markers(watch_state_dir) {
+    let markers = match relaunch_markers(dir) {
         Ok(markers) => markers,
         Err(cause) => {
             out.failed = Some(format!(
                 "state-read-failed path={} cause={cause}",
-                watch_state_dir.display()
+                dir.display()
             ));
             return out;
         }
@@ -3341,14 +3372,11 @@ pub fn relaunch_outcomes(
             path.display()
         ));
     }
-    for marker in markers {
-        let fields = match std::fs::read_to_string(&marker)
-            .map_err(|e| e.to_string())
-            .and_then(|text| serde_json::from_str::<Marker>(&text).map_err(|e| e.to_string()))
-        {
+    for (marker, fields) in markers {
+        let fields = match fields {
             Ok(fields) => fields,
             Err(cause) => {
-                failed(&mut out, "read", &marker, cause);
+                failed(&mut out, "read", &marker, cause.to_string());
                 continue;
             }
         };
@@ -4162,7 +4190,7 @@ fn body<'a>(ctx: Observation) -> ReadBody<'a> {
         absorb(
             &mut produced,
             relaunch_outcomes(
-                watch_state_dir(&ctx.settings.claim_store),
+                &fleet_watch_state_dir(&ctx.settings.claim_store, &ctx.path),
                 &fleet,
                 watch.prepare,
                 tick.wall,
@@ -4575,7 +4603,10 @@ exit 1
             ),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let marker_path = wall::relaunch_marker_path(dir.path(), "gh-4");
+            let claims = dir.path().join("claims");
+            let fleet_path = dir.path().join("fleet.json");
+            let state = fleet_watch_state_dir(&claims, &fleet_path);
+            let marker_path = wall::relaunch_marker_path(&state, "gh-4");
             let log = dir.path().join("relaunch.log");
             let marker = Marker {
                 item: "KEN-4".to_owned(),
@@ -4594,7 +4625,7 @@ exit 1
             assert_eq!(file_stands(&exit), refused);
             let observe = || {
                 relaunch_outcomes(
-                    dir.path(),
+                    &state,
                     &fleet,
                     Duration::from_secs(60),
                     marker.since,
