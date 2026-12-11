@@ -571,7 +571,7 @@ async function deferredSteer(t, change) {
 	t.after(() => held.release());
 	__testSetSdkQueryFactory(({ options }) => {
 		queries.push(options);
-		return queries.length === 1 ? held.query : answerSdkQuery("replayed steer", sessionId);
+		return queries.length === 1 ? held.query : answerWithConnectorStatus("replayed steer", sessionId, "connected");
 	});
 	const first = user("start query");
 	const opening = terminal(start(id, [first]));
