@@ -715,7 +715,7 @@ refresh_emitted_paths() { # FILE
 # inventory, or a kendex manifest or JSON settings file as change-scope's
 # quick path names them, which leaves out the harness registries that run
 # hooks and servers. The render proof shows a rendered script equals its
-# source, but only the consumer's own checks run it there. The lock and the
+# source and runs no code. The lock and the
 # inventory are kendex bookkeeping no consumer runs, and every render
 # rewrites the lock, so neither counts. Prints nothing where no path is
 # code; fails where the path rules do not load.
@@ -743,8 +743,8 @@ refresh_first_code_path() { # FILE
 # consumer still cites, which the render proof does not read, so it keeps
 # the pull request too; a removal inside a position the lock still emits
 # lands. A render that changes code keeps the pull request as well: the
-# render proof does not run that code, and the consumer's checks run only on
-# the pull request and its merge group. No token, a held run, a class other
+# render proof does not run that code, and a landed commit enters no
+# consumer pull request or merge group. No token, a held run, a class other
 # than render, a code change, such a removal,
 # an unread lock, that coverage, and an unread or busy default-branch merge
 # queue keep the rolling pull request route.

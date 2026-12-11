@@ -130,14 +130,14 @@ The verify outcomes:
 The landing app is one GitHub App that serves this push alone.
 
 - In the vanillagreen organization it is `vanillagreen-kendex-land`, app id 5726115. The organization owns it.
-- It holds Contents read and write, Workflows read and write and Metadata read, and no other permission.
+- It needs Contents read and write and Metadata read, and no other permission. Its Workflows read and write grant is retired; the organization owner withdraws it from the app registration.
 - It is installed on the consumer repositories.
 - Never make the lanes app, or any other app that opens, arms or merges pull requests, the landing app: its ruleset bypass would then cover the pull requests that app handles.
 
 The landing token:
 
 - The pair is `KENDEX_LAND_APP_ID` / `KENDEX_LAND_APP_PRIVATE_KEY`, placed under the [caller adoption contract](#caller-adoption-contract).
-- The shared workflow mints the landing token from that pair for the consumer repository alone, with Contents write and Workflows write alone.
+- The shared workflow mints the landing token from that pair for the consumer repository alone, with Contents write alone.
 - `refresh-consumer.sh` uses that token for one `git push` of the run's commit to the default branch. Every other call in the run uses the repository token.
 - No script opens, arms or merges a pull request with the landing token.
 - Contents write is also the permission GitHub's [merge endpoint](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps#repository-permissions-for-contents) requires, so the token's permissions do not prevent a merge. Add no second use of the token.
@@ -150,7 +150,7 @@ What the run lands:
 - The proof does not run a rendered script or any other code. The run therefore lands only a commit whose every changed path is Markdown, a kendex manifest, a JSON settings file, a kendex lock file (`.kendex-lock.json`) or a generated-file inventory (`.kendex-generated.json`), as change-scope's quick path names the manifest and the settings file.
   - The lock file and the inventory are kendex bookkeeping that no consumer check runs. Every render rewrites the lock file.
   - A harness registry, such as `.claude/settings.json` or `.mcp.json`, runs hooks and servers, so it counts as code.
-  - A render that changes code keeps the rolling pull request, where the consumer's own checks run it before it merges.
+  - A render that changes code keeps the rolling pull request: the consumer approves it, and the lanes a claim or derived reach selects and the guard jobs that are not declared lanes run before it merges.
 - The run lands only where every selected project has source coverage: each enabled source is the kendex catalog, `vanillagreencom/kendex`, with no `path` and no `rev`, and no manifest holds a revision override.
 - An update in a project with a third-party catalog, a local path, a declared revision or unknown source evidence keeps the rolling pull request, where the consumer reviews it.
 - A commit that removes or renames a path against the base the run judged lands only where each such path lies at or below a path the commit's root `.kendex-lock.json` still lists in `emitted.paths`.
@@ -161,7 +161,7 @@ What the run lands:
 After a landing:
 
 - The landed commit is an ordinary push to the default branch. A consumer workflow with a `push` trigger still starts for it.
-- A landed render changes no code, so no consumer check that runs code misses it. The harness-ci package's references/wiring.md § Consumer refresh CI names the run that first executes the consumer's lanes against it.
+- A landed render changes no code. A lane that claims a non-code path the render changes still skips it, and first runs against it on the nightly full run. The harness-ci package's references/wiring.md § Consumer refresh CI names that run.
 - To undo a bad package, revert it on kendex `main`. Each consumer's next refresh renders the reverted content.
   - A revert whose render drops no emitted position lands by the same route.
   - A revert that drops a package or a per-file item the bad change added keeps the rolling pull request, and reaches the consumer only when that pull request merges.
@@ -178,7 +178,7 @@ GitHub's rulesets judge the landing push, and the run reads no ruleset first. A 
 - Until the owner sets that shape, each ruleset that holds `pull_request`, `workflows`, the merge queue or the required checks and lists no bypass for the landing app refuses the landing push, and the update keeps the rolling pull request.
 - In the vanillagreen organization the landing app passes the rulesets: on 2026-11-24 GitHub took a landing push in vgshell, whose run 45449034468 printed `refresh-state=landed pr=none class=render`.
 
-The landing token holds Workflows write because GitHub requires it of an app that edits a file under `.github/workflows` ([GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)). A render that rewrites the adopted caller `.github/workflows/kendex-refresh.yml` therefore lands like any other render. An installation keeps its old permissions until its owner accepts the new ones ([Modifying a GitHub App registration](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration#changing-the-permissions-of-a-github-app)). Where the landing app or its installation lacks Workflows write, the mint fails, the run prints `refresh-land=unavailable value=token`, and every update keeps the rolling pull request.
+A render that rewrites the adopted caller `.github/workflows/kendex-refresh.yml` changes code, so it keeps the rolling pull request like any other code render. The landing token therefore holds no Workflows write. GitHub requires that permission of an app that edits a file under `.github/workflows` ([GitHub App permissions](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/choosing-permissions-for-a-github-app)), so it refuses a landing push that changes a workflow file.
 
 A run that committed a new head and kept the pull request route prints one landing line ahead of that route's record when the caller set either landing name.
 
