@@ -1787,6 +1787,14 @@ class Watch:
                 print("watch-loop: " + line, flush=True)
             wake_failure = None
         except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError) as error:
+            cause = error.__cause__
+            if isinstance(cause, subprocess.TimeoutExpired):
+                stderr = cause.stderr
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode(errors="replace")
+                if any(line.startswith("orch-runtime: setup-building ") for line in (stderr or "").splitlines()):
+                    # Setup outlives the wake command. This pass cannot judge the wake.
+                    return reading
             wake_failure = failure("controller-wake", error).record
         return (*reading[:4], dict(rows, wake_failure=wake_failure))
 
