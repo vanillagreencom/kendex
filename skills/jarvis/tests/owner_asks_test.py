@@ -1261,6 +1261,9 @@ class PublicOwnerAsks(MailWorld):
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 self.assertNotIn("unread", page)
                 self.assertEqual([row["what"] for row in page["rows"]], expected)
+                # The name a page row shows escapes what it cannot carry.
+                self.assertEqual([row["askedBy"]["name"] for row in page["rows"]],
+                                 [ascii(name)[1:-1] + " overseer"] * len(expected))
 
     def test_checkout_supplies_data_never_code_or_settings(self):
         # The folder ends like a plain-row worktree note; the registry's

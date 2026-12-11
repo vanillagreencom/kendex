@@ -1847,8 +1847,14 @@ def asker(mailbox):
     """The name the owner knows an ask in MAILBOX by. Every owner ask is from
     an overseer, so the envelope's `from` cannot tell them apart: the home's
     own overseer is Jarvis, and any other is its repository's, named by the
-    last segment of the root."""
-    return "Jarvis" if mailbox.get("own") else mailbox["root"].rpartition("/")[2] + " overseer"
+    last segment of the root. A folder name may hold any character but a
+    slash, so each non-printable one is shown as its Python escape: the name
+    is for display, and the root itself still keys the identity and the
+    route."""
+    if mailbox.get("own"):
+        return "Jarvis"
+    segment = mailbox["root"].rpartition("/")[2]
+    return "".join(char if char.isprintable() else ascii(char)[1:-1] for char in segment) + " overseer"
 
 
 def home_copy_refs(source):
