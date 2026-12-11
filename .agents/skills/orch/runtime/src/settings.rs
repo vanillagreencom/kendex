@@ -586,16 +586,19 @@ impl ValidateSettings {
         }
     }
 
-    /// The validation declaration a commit's settings `files` make under
-    /// the caller's `environment`, the later outranking, as
-    /// [`shared::layered`] orders those rungs. No private env file and no
-    /// untracked settings file counts: a worker writes either in its
-    /// checkout without a commit.
-    pub(crate) fn committed(
-        files: BTreeMap<String, String>,
+    /// The validation declaration that judges a candidate: the settings
+    /// `files` its commit tracks, then `private`, the publisher's own
+    /// private env file, then the caller's `environment`, the later
+    /// outranking, as [`shared::layered`] orders those rungs. An untracked
+    /// settings file is no rung: a worker writes one in its checkout
+    /// without a commit.
+    pub(crate) fn judged(
+        files: &BTreeMap<String, String>,
+        private: &[(String, String)],
         environment: &[(OsString, OsString)],
     ) -> ValidateSettings {
-        let mut values = files;
+        let mut values = files.clone();
+        values.extend(private.iter().cloned());
         values.extend(
             environment
                 .iter()
@@ -801,6 +804,30 @@ impl Settings {
             .filter(|(key, _)| key == shared::ENV_FILE_KEY)
             .find_map(|(_, value)| value.to_str());
         Ok(shared::local_private_env_name(root, named)?)
+    }
+
+    /// This checkout's own private env file, read as its load named the
+    /// file, its lines in order; none under `--no-private-env`.
+    pub(crate) fn private_env_values(&self) -> Result<Vec<(String, String)>> {
+        if !self.private_env {
+            return Ok(Vec::new());
+        }
+        let named = |key: &str| {
+            self.restated
+                .iter()
+                .rev()
+                .filter(|(k, _)| k == key)
+                .find_map(|(_, value)| value.to_str())
+        };
+        let disk = |path: &Path| shared::read_text(path);
+        let rung = shared::file_rung(
+            &self.roots.project,
+            &disk,
+            Some((named(shared::ENV_FILE_KEY), named(shared::HOME_KEY))),
+            true,
+            &KEYS,
+        )?;
+        Ok(rung.private.map(|(_, env)| env.values).unwrap_or_default())
     }
 
     /// The account settings an account reading judges by: the keys the
