@@ -873,7 +873,7 @@ fn measure_login(
     clippy::disallowed_methods,
     reason = "the listing's read of a Copilot keyring login, `secret-tool search`, through the one runner under its tag, bounded; it acts on nothing"
 )]
-fn copilot_token(harness: Harness, dir: &str) -> Result<String, LoginUnread> {
+pub fn copilot_token(harness: Harness, dir: &str) -> Result<String, LoginUnread> {
     let stored = if harness == Harness::Pi {
         usage::pi_copilot_login(dir)
     } else {
@@ -991,9 +991,9 @@ fn copilot_token(harness: Harness, dir: &str) -> Result<String, LoginUnread> {
 /// `no_credentials` where the login holds none to read and a failed read's
 /// own status otherwise ([`AccountRow::usage_read_failed`]), and the keyed
 /// reason with where the login was sought.
-struct LoginUnread {
-    status: &'static str,
-    why: String,
+pub struct LoginUnread {
+    pub status: &'static str,
+    pub why: String,
 }
 
 impl LoginUnread {

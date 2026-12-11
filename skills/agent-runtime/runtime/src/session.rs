@@ -108,15 +108,23 @@ fn uuid_v4(mut bytes: [u8; 16]) -> String {
 /// The file a harness writes for a session whose id the launch fixed, under
 /// `home` for `cwd`, knowable before the harness writes it; `None` for a
 /// harness whose launch fixes no id. Claude Code names the file by the id
-/// in the project's directory.
+/// in the project's directory, Copilot CLI its session's folder by the id.
 pub fn fixed_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Option<PathBuf> {
+    if !harness.fixes_session_id() {
+        return None;
+    }
     match harness {
         Harness::Claude => Some(
             home.join(CLAUDE_PROJECTS)
                 .join(claude_slug(cwd))
                 .join(format!("{id}.jsonl")),
         ),
-        Harness::Codex | Harness::Copilot | Harness::Pi => None,
+        Harness::Copilot => Some(
+            home.join(COPILOT_SESSION_STATE)
+                .join(id)
+                .join("workspace.yaml"),
+        ),
+        Harness::Codex | Harness::Pi => None,
     }
 }
 
@@ -2656,9 +2664,14 @@ mod tests {
             Some(PathBuf::from(format!("/h/projects/-w-x/{id}.jsonl")))
         );
         assert_eq!(
-            fixed_file(Harness::Codex, Path::new("/h"), Path::new("/w"), &id),
-            None
+            fixed_file(Harness::Copilot, Path::new("/h"), Path::new("/w"), &id),
+            Some(PathBuf::from(format!(
+                "/h/session-state/{id}/workspace.yaml"
+            )))
         );
+        for h in [Harness::Codex, Harness::Pi] {
+            assert_eq!(fixed_file(h, Path::new("/h"), Path::new("/w"), &id), None);
+        }
     }
 
     #[test]

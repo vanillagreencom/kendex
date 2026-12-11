@@ -6906,7 +6906,9 @@ fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, Strin
     use agent_runtime::confine::{Word, linux_env, linux_words};
     let plain = |word| match word {
         Word::Plain(word) => word,
-        Word::Display(_) | Word::Text(_) => panic!("a shell word without its grant"),
+        Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
+            panic!("a shell word without its grant")
+        }
     };
     let env = linux_env(grants)
         .into_iter()
@@ -6944,6 +6946,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         sockets: vec![rt.join("agent.sock")],
         desktop: false,
         gh_token: None,
+        copilot_token: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -7023,6 +7026,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         sockets: Vec::new(),
         desktop: false,
         gh_token: None,
+        copilot_token: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -7099,6 +7103,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             sockets: Vec::new(),
             desktop: false,
             gh_token: None,
+            copilot_token: None,
             unconfined: None,
             file: root.join("grants.json"),
         };
@@ -7249,6 +7254,23 @@ impl ConfinedWorld {
         serde_json::Value,
         std::collections::BTreeMap<String, String>,
     ) {
+        self.launch_with(harness, window, desktop, None)
+    }
+
+    /// [`ConfinedWorld::launch`] with the grants naming `copilot_token`
+    /// where given; the report then names the token variable's length,
+    /// never its value.
+    fn launch_with(
+        &self,
+        harness: &str,
+        window: &str,
+        desktop: bool,
+        copilot_token: Option<serde_json::Value>,
+    ) -> (
+        serde_json::Value,
+        serde_json::Value,
+        std::collections::BTreeMap<String, String>,
+    ) {
         let bin = self.root.join("bin").join(window);
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join(harness);
@@ -7266,6 +7288,7 @@ tmux -S '{display}' display-message -p ok >/dev/null 2>&1 && echo display=reache
 [ -n "${{TMUX:-}}" ] && echo tmux_var=set || echo tmux_var=none
 echo "wayland_var=${{WAYLAND_DISPLAY:-none}}"
 echo "confined=${{AGENT_RUNTIME_CONFINED:-none}}"
+[ -z "${{COPILOT_GITHUB_TOKEN:-}}" ] || echo "token_length=${{#COPILOT_GITHUB_TOKEN}}"
 }} > '{report}.tmp'
 mv '{report}.tmp' '{report}'
 "#,
@@ -7275,13 +7298,16 @@ mv '{report}.tmp' '{report}'
                 report = report.display(),
             ),
         );
-        let grants = serde_json::json!({
+        let mut grants = serde_json::json!({
             "writable": [self.wt],
             "seats": [self.seat],
             "runtime_dir": self.rt,
             "desktop": desktop,
             "file": self.root.join(format!("grants-{window}.json")),
         });
+        if let Some(token) = copilot_token {
+            grants["copilot_token"] = token;
+        }
         let intent = self.root.join(format!("intent-{window}.json"));
         std::fs::write(
             &intent,
@@ -7403,13 +7429,46 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
     );
 }
 
-/// Copilot CLI's answer is unconfined: under the same grants its launch
-/// runs the harness bare, which reaches what the operator reaches, and the
-/// record names the cause.
+/// A Copilot launch whose grants name no route for its token is
+/// unconfined: under the same grants as a confined one it runs the harness
+/// bare, which reaches what the operator reaches, and the record names the
+/// cause. Its grants naming the route, the same launch runs confined, the
+/// seat's token read by this runtime's `copilot-token` as the line runs.
 #[test]
 #[cfg(target_os = "linux")]
 fn an_unconfined_harness_launches_bare_and_its_record_names_the_cause() {
+    const TOKEN: &str = "fixture-copilot-token";
     let world = ConfinedWorld::new();
+    std::fs::write(
+        world.seat.join("config.json"),
+        format!("{{\"copilotTokens\": \"{TOKEN}\"}}"),
+    )
+    .unwrap();
+    let (record, _, report) = world.launch_with(
+        "copilot",
+        "routed",
+        false,
+        Some(serde_json::json!({"program": binary(), "home": world.seat})),
+    );
+    assert_eq!(
+        record["confinement"]["state"], "confined",
+        "{}",
+        record["command_line"]
+    );
+    assert_eq!(
+        (
+            report.get("home").map(String::as_str),
+            report.get("confined").map(String::as_str),
+            report.get("token_length").cloned(),
+        ),
+        (Some("refused"), Some("1"), Some(TOKEN.len().to_string())),
+        "{}",
+        record["command_line"]
+    );
+    assert!(
+        !record.to_string().contains(TOKEN),
+        "no record holds the token"
+    );
     let (record, _, report) = world.launch("copilot", "copilot", false);
     assert_eq!(
         record["confinement"],

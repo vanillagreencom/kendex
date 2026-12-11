@@ -1,6 +1,7 @@
 //! The `agent-runtime` command: the versioned boundary other languages and
 //! hosts speak to the library through. Every verb but `session model`
-//! (lines of its own) prints one JSON reply on stdout; a refusal also
+//! (lines of its own) and `copilot-token` (the token alone) prints one JSON
+//! reply on stdout; a refusal also
 //! prints one keyed line on stderr and exits 1. A
 //! usage error prints `agent-runtime: usage` and clap's message on stderr
 //! and exits 2, clap's own convention, with no reply: there was no request
@@ -85,6 +86,19 @@ enum Verb {
         /// The Copilot model id.
         #[arg(long)]
         model: String,
+    },
+    /// Print the token the Copilot seat's login holds, alone on stdout, for
+    /// a confined Copilot launch line to hand the harness as
+    /// COPILOT_GITHUB_TOKEN outside the wrapper.
+    ///
+    /// The token is read from the seat's config.json or its keyring login.
+    /// A seat whose login yields none prints `agent-runtime:
+    /// copilot-token-unread` with its status and cause on stderr, nothing
+    /// on stdout, and exits 1.
+    CopilotToken {
+        /// The absolute path to the Copilot home whose login is read.
+        #[arg(long)]
+        home: PathBuf,
     },
     /// Print the settings and question-tool arguments for an unattended launch.
     ///
@@ -394,6 +408,37 @@ fn session_verb(op: SessionOp) -> Result<serde_json::Value> {
     }
     let _ = out.flush();
     std::process::exit(answer.exit_code());
+}
+
+/// `copilot-token`: the token alone on stdout in place of the JSON reply,
+/// since the launch line takes the whole of stdout as the variable's value.
+/// A refusal names the seat and why on stderr, never a value, and leaves
+/// stdout empty, which the line's emptiness check stops on.
+fn copilot_token(home: &Path) -> Result<serde_json::Value> {
+    match accounts::listing::copilot_token(Harness::Copilot, &home.display().to_string()) {
+        Ok(token) => {
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(token.as_bytes());
+            let _ = out.flush();
+            std::process::exit(0);
+        }
+        Err(unread) => {
+            let error = Error::refused(
+                "copilot-token-unread",
+                &[
+                    ("home", &home.display().to_string()),
+                    ("status", unread.status),
+                    ("cause", &unread.why),
+                ],
+            );
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{}",
+                protocol::diagnostic_line(&error)
+            );
+            std::process::exit(1);
+        }
+    }
 }
 
 /// The hand-over's verbs, each over the controller record `--record` names.
@@ -3218,6 +3263,7 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             Ok(serde_json::Value::Array(rows))
         }
         Verb::CopilotContextWords { home, model } => copilot_context_words(home, model),
+        Verb::CopilotToken { home } => copilot_token(&home),
         Verb::UnattendedWords {
             harness,
             controller,

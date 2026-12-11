@@ -1346,6 +1346,12 @@ pub struct Grants {
     /// text is read as the line runs, so no record holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gh_token: Option<PathBuf>,
+    /// Where the line reads the token it hands Copilot CLI as
+    /// [`COPILOT_TOKEN_VAR`]: Copilot reads a keyring login over the session
+    /// bus, which the wrapper hides. Only a Copilot launch naming one runs
+    /// confined, and no record holds the token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copilot_token: Option<CopilotToken>,
     /// The launcher found these grants cannot hold the harness: the launch
     /// runs unconfined under this cause where the harness's own answer
     /// would confine it.
@@ -1353,6 +1359,15 @@ pub struct Grants {
     pub unconfined: Option<Cause>,
     /// Where the launch writes these grants for the lane to read.
     pub file: PathBuf,
+}
+
+/// The program whose `copilot-token` verb prints the token of the Copilot
+/// seat `home` as the line runs, outside the wrapper, where the session
+/// bus stands.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CopilotToken {
+    pub program: PathBuf,
+    pub home: PathBuf,
 }
 
 /// A mount from a host path to a path inside the wrapper.
@@ -1505,14 +1520,21 @@ fn require_sqlite_wal(database: &Path, file: &mut std::fs::File) -> Result<()> {
 /// The variable `gh` takes its token from before any stored login.
 pub const GH_TOKEN_VAR: &str = "GH_TOKEN";
 
+/// The variable Copilot CLI takes its token from before any stored login,
+/// ahead of `GH_TOKEN` and `GITHUB_TOKEN` (`copilot help environment`,
+/// 1.0.124).
+pub const COPILOT_TOKEN_VAR: &str = "COPILOT_GITHUB_TOKEN";
+
+/// How long the Copilot CLI may take to print its environment help.
+const ROUTE_READ: Duration = Duration::from_secs(10);
+
 /// Why a harness runs unconfined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Cause {
-    /// Copilot CLI reads its token over the session bus the wrapper hides;
-    /// its launcher shim also locks a file in the primary home and its
-    /// settings sync renames the seat's settings file, both read-only
-    /// under the wrapper, so a wrapped Copilot lane cannot start.
+    /// Copilot CLI reads its token over the session bus the wrapper hides,
+    /// and the launch names no route that hands it the token
+    /// ([`Grants::copilot_token`]), so a wrapped Copilot lane cannot sign in.
     TokenOnSessionBus,
     /// The host is not Linux: only bwrap's words are spelled, so a launch
     /// there runs as it did before any confinement.
@@ -1561,6 +1583,41 @@ pub fn answer(host: Host, harness: Harness) -> Answer {
     }
 }
 
+/// [`answer`] for a launch whose launcher hands Copilot its token where
+/// `copilot`, the Copilot CLI it runs, names a route
+/// ([`copilot_token_route`]): Copilot confines on Linux there.
+pub fn launch_answer(host: Host, harness: Harness, copilot: Option<&Path>) -> Answer {
+    if harness == Harness::Copilot
+        && host == Host::Linux
+        && copilot.is_some_and(copilot_token_route)
+    {
+        return Answer::Confined;
+    }
+    answer(host, harness)
+}
+
+/// Whether the Copilot CLI `program` takes its token from
+/// [`COPILOT_TOKEN_VAR`]: its own `copilot help environment` text names the
+/// variable, so no version table is kept here. A CLI that cannot be run, or
+/// whose help names no such variable, names no route.
+pub fn copilot_token_route(program: &Path) -> bool {
+    match crate::host::run(
+        "copilot",
+        program,
+        "copilot-token-route",
+        &["help", "environment"],
+        ROUTE_READ,
+    ) {
+        Ok(out) => {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|word| word == COPILOT_TOKEN_VAR)
+        }
+        Err(_) => false,
+    }
+}
+
 /// One wrapper word as the pane's shell reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -1572,6 +1629,9 @@ pub enum Word {
     Display(PathBuf),
     /// This file's text, read by the pane's shell when the line runs.
     Text(PathBuf),
+    /// The token the seat's login holds, printed by agent-runtime's
+    /// `copilot-token` verb when the line runs.
+    CopilotToken(CopilotToken),
 }
 
 impl Word {
@@ -1585,6 +1645,11 @@ impl Word {
             Word::Text(file) => format!(
                 "\"$(cat {})\"",
                 crate::launch::shell_quote(&file.display().to_string())
+            ),
+            Word::CopilotToken(CopilotToken { program, home }) => format!(
+                "\"$({} copilot-token --home {})\"",
+                crate::launch::shell_quote(&program.display().to_string()),
+                crate::launch::shell_quote(&home.display().to_string())
             ),
         }
     }
@@ -1666,8 +1731,9 @@ impl Confinement {
 }
 
 /// The confinement a launch of `harness` on `host` under `grants` runs
-/// with: the answer, unconfined by the grants' own cause where the answer
-/// would confine, and for a confined one the wrapper. A relative path is
+/// with: the answer, confined for a Copilot launch on Linux whose grants
+/// name its token's route, unconfined by the grants' own cause where the
+/// answer would confine, and for a confined one the wrapper. A relative path is
 /// refused, since the pane's directory is not this process's.
 pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Confinement> {
     let shared_paths = grants
@@ -1688,6 +1754,12 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
         .chain(&grants.runtime_dir)
         .chain(&grants.sockets)
         .chain(&grants.gh_token)
+        .chain(
+            grants
+                .copilot_token
+                .iter()
+                .flat_map(|token| [&token.program, &token.home]),
+        )
         .chain([&grants.file])
         .chain(shared_paths.clone());
     for path in paths {
@@ -1717,7 +1789,13 @@ pub fn confinement(host: Host, harness: Harness, grants: &Grants) -> Result<Conf
             ));
         }
     }
-    Ok(match (answer(host, harness), grants.unconfined) {
+    let own =
+        if harness == Harness::Copilot && host == Host::Linux && grants.copilot_token.is_some() {
+            Answer::Confined
+        } else {
+            answer(host, harness)
+        };
+    Ok(match (own, grants.unconfined) {
         (Answer::Unconfined { cause }, _) | (Answer::Confined, Some(cause)) => {
             Confinement::Unconfined { cause }
         }
@@ -1993,6 +2071,12 @@ pub fn linux_env(grants: &Grants) -> Vec<(String, Word)> {
     if let Some(file) = &grants.gh_token {
         env.push((GH_TOKEN_VAR.to_owned(), Word::Text(file.clone())));
     }
+    if let Some(token) = &grants.copilot_token {
+        env.push((
+            COPILOT_TOKEN_VAR.to_owned(),
+            Word::CopilotToken(token.clone()),
+        ));
+    }
     env
 }
 
@@ -2083,6 +2167,7 @@ mod tests {
             sockets: Vec::new(),
             desktop: false,
             gh_token: None,
+            copilot_token: None,
             unconfined: None,
             file: PathBuf::from("/x/grants.json"),
         }
@@ -2260,6 +2345,267 @@ printf 'pushed and opened\n'
         assert_eq!(
             serde_json::to_value(answer(Host::Linux, Harness::Copilot)).unwrap(),
             serde_json::json!({"state": "unconfined", "cause": "token-on-session-bus"})
+        );
+    }
+
+    /// A root for a row whose files a wrapped program reads, outside `/tmp`,
+    /// which the wrapper replaces with its own: beside the test binary.
+    #[cfg(target_os = "linux")]
+    fn outside_tmp() -> (tempfile::TempDir, PathBuf) {
+        let exe = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(exe.parent().unwrap()).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        assert!(!root.starts_with("/tmp"), "{root:?}");
+        (dir, root)
+    }
+
+    /// `text` as the executable `path`, written by a child: a file this
+    /// process held open for writing is held by every other test thread's
+    /// child between its fork and its exec, which then fails to run it.
+    #[cfg(target_os = "linux")]
+    fn executable_script(path: &Path, text: &str) {
+        let status = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "write",
+            ])
+            .arg(text)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{path:?}");
+    }
+
+    /// A Copilot launch confines on Linux only where the Copilot CLI it
+    /// runs names the token variable in its own environment help and its
+    /// grants name the route; a CLI naming none, one that cannot run, no
+    /// CLI, or grants naming no route keep Copilot's own answer.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn copilot_confines_only_where_its_cli_and_grants_name_a_token_route() {
+        let (_dir, root) = outside_tmp();
+        let help = |name: &str, text: &str| {
+            let path = root.join(name);
+            executable_script(&path, &format!("#!/bin/sh\nprintf '%s\\n' '{text}'\n"));
+            path
+        };
+        let routed = help(
+            "routed",
+            "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` (in order of precedence)",
+        );
+        let unrouted = help("unrouted", "`GH_TOKEN`, `GITHUB_TOKEN`: a token");
+        let failing = root.join("failing");
+        executable_script(&failing, "#!/bin/sh\necho COPILOT_GITHUB_TOKEN\nexit 1\n");
+        let own = Answer::Unconfined {
+            cause: Cause::TokenOnSessionBus,
+        };
+        for (row, copilot, expected) in [
+            ("routed", Some(routed.as_path()), Answer::Confined),
+            ("unrouted", Some(unrouted.as_path()), own),
+            ("failing", Some(failing.as_path()), own),
+            ("absent", Some(root.join("absent").as_path()), own),
+            ("none", None, own),
+        ] {
+            assert_eq!(
+                launch_answer(Host::Linux, Harness::Copilot, copilot),
+                expected,
+                "{row}"
+            );
+        }
+        assert_eq!(
+            launch_answer(Host::Other, Harness::Copilot, Some(&routed)),
+            own
+        );
+        for h in [Harness::Claude, Harness::Codex, Harness::Pi] {
+            assert_eq!(
+                launch_answer(Host::Linux, h, Some(&unrouted)),
+                answer(Host::Linux, h),
+                "{h}"
+            );
+        }
+        assert_eq!(
+            confinement(Host::Linux, Harness::Copilot, &grants("/w/tree"))
+                .unwrap()
+                .answer(),
+            own
+        );
+    }
+
+    /// The probe row for a confined Copilot lane, run in a child under its
+    /// own home ([`copilot_probe`]): the launch line reads the seat's token
+    /// outside the wrapper, a stub Copilot takes one turn inside, which the
+    /// host reads from the session's folder; a sibling repository reads but
+    /// takes no write, and neither does the primary home. A token read that
+    /// fails stops the line before the harness starts.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_confined_copilot_lane_takes_its_token_and_a_turn_and_reaches_no_other_tree() {
+        const CASE: &str = "confine::tests::a_confined_copilot_lane_takes_its_token_and_a_turn_and_reaches_no_other_tree";
+        const ROOT_VAR: &str = "AGENT_RUNTIME_COPILOT_PROBE_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_VAR) {
+            copilot_probe(Path::new(&root));
+            return;
+        }
+        let (_dir, root) = outside_tmp();
+        let home = root.join("home");
+        let xdg = home.join("xdg");
+        let tmp = root.join("tmp");
+        for dir in [&home, &xdg, &tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let output = crate::host::run_tagged_alone(
+            "confine-test",
+            "test",
+            &std::env::current_exe().unwrap(),
+            "copilot-probe",
+            &["--exact", CASE, "--nocapture"],
+            crate::host::Place {
+                cwd: None,
+                env: &[
+                    (ROOT_VAR, root.as_os_str()),
+                    ("HOME", home.as_os_str()),
+                    ("XDG_CONFIG_HOME", xdg.as_os_str()),
+                    ("XDG_CACHE_HOME", xdg.as_os_str()),
+                    ("XDG_DATA_HOME", xdg.as_os_str()),
+                    ("XDG_STATE_HOME", xdg.as_os_str()),
+                    ("TMPDIR", tmp.as_os_str()),
+                    ("PATH", OsStr::new("/usr/bin:/bin")),
+                ],
+            },
+            TRIAL,
+        )
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The body of the probe row, under `root`, in a child whose home is
+    /// `root/home`.
+    #[cfg(target_os = "linux")]
+    fn copilot_probe(root: &Path) {
+        const SESSION: &str = "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c";
+        const TOKEN: &str = "fixture-copilot-token";
+        let home = root.join("home");
+        let [wt, sibling, seat, bin] = ["wt", "sibling", "seat", "bin"].map(|n| root.join(n));
+        for dir in [&wt, &sibling, &bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(sibling.join("README"), "another repository\n").unwrap();
+        let session = seat.join("session-state").join(SESSION);
+        std::fs::create_dir_all(&session).unwrap();
+        // The stub stands for Copilot CLI: it prints the token variable's
+        // length, never its value, probes the trees, and records one
+        // completed turn under the session id its launch fixed.
+        let copilot = bin.join("copilot");
+        executable_script(
+            &copilot,
+            &format!(
+                r#"#!/bin/sh
+id= secret=unnamed
+while [ $# -gt 0 ]; do
+  case $1 in
+    --session-id) id=$2; shift ;;
+    --secret-env-vars={var}) secret=named ;;
+  esac
+  shift
+done
+{{
+  echo "token-length=${{#{var}}}"
+  echo "secret-env=$secret"
+  cat {sibling}/README >/dev/null 2>&1 && echo sibling=read || echo sibling=hidden
+  touch {sibling}/planted 2>/dev/null && echo sibling-write=written || echo sibling-write=refused
+  touch "$HOME/planted" 2>/dev/null && echo home-write=written || echo home-write=refused
+  echo "confined=${{AGENT_RUNTIME_CONFINED:-none}}"
+}} > {wt}/probe
+state=$COPILOT_HOME/session-state/$id
+printf 'id: %s\ncwd: %s\n' "$id" "$PWD" > "$state/workspace.yaml"
+printf '%s\n' '{{"type":"user.message","data":{{"content":"go","delivery":"idle"}},"timestamp":"2026-12-11T00:00:00.000Z"}}' \
+  '{{"type":"session.task_complete","data":{{}},"timestamp":"2026-12-11T00:00:01.000Z"}}' > "$state/events.jsonl"
+"#,
+                var = COPILOT_TOKEN_VAR,
+                sibling = sibling.display(),
+                wt = wt.display(),
+            ),
+        );
+        let reader = |name: &str, text: &str| {
+            let path = bin.join(name);
+            executable_script(&path, text);
+            path
+        };
+        let run = |token: PathBuf| {
+            let mut grants = grants(wt.to_str().unwrap());
+            grants.writable.push(session.clone());
+            grants.file = wt.join("grants.json");
+            grants.copilot_token = Some(CopilotToken {
+                program: token,
+                home: seat.clone(),
+            });
+            let mut intent: crate::launch::LaunchIntent = serde_json::from_value(
+                serde_json::json!({"harness": "copilot", "cwd": wt, "home": seat}),
+            )
+            .unwrap();
+            intent.program = Some(copilot.clone());
+            intent.session_id = Some(SESSION.to_owned());
+            intent.grants = Some(grants);
+            let command = crate::launch::build(&intent).unwrap();
+            assert_eq!(
+                command.confinement.as_ref().map(Confinement::answer),
+                Some(Answer::Confined)
+            );
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &command.shell_line()])
+                .env_clear()
+                .env("HOME", &home)
+                .env("PATH", "/usr/bin:/bin")
+                .status()
+                .unwrap()
+        };
+
+        let unread = reader(
+            "unread",
+            "#!/bin/sh\necho 'agent-runtime: copilot-token-unread' >&2\nexit 1\n",
+        );
+        assert!(!run(unread).success());
+        assert!(
+            !wt.join("probe").exists(),
+            "a failed read starts no harness"
+        );
+
+        let token = reader(
+            "token",
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2 $3\" = 'copilot-token --home {}' ] && printf '%s' {TOKEN}\n",
+                seat.display()
+            ),
+        );
+        assert!(run(token).success());
+        assert_eq!(
+            std::fs::read_to_string(wt.join("probe"))
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                format!("token-length={}", TOKEN.len()).as_str(),
+                "secret-env=named",
+                "sibling=read",
+                "sibling-write=refused",
+                "home-write=refused",
+                "confined=1",
+            ]
+        );
+        assert!(!sibling.join("planted").exists() && !home.join("planted").exists());
+        assert_eq!(
+            crate::session::copilot_task_completed(&seat, SESSION, None),
+            crate::reading::Reading::Live(true)
+        );
+        assert_eq!(
+            crate::session::user_turns(Harness::Copilot, &session.join("workspace.yaml")).unwrap(),
+            1
         );
     }
 
