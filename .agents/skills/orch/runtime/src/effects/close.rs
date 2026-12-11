@@ -913,6 +913,17 @@ fn post_gap(settings: &Settings, comment: &state::BoxGapComment) -> String {
     format!("boxes-comment={posted}")
 }
 
+/// Which attempt's merge authorizes a merge close.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttemptLanding {
+    /// Merged at or after the current attempt began: this attempt landed.
+    Current,
+    /// Merged earlier in the same phase: the merge and the replacement's
+    /// close-out are proved, not that the replacement's checkout landed,
+    /// so its teardown preserves the retained tip.
+    Recovery,
+}
+
 /// One close in progress.
 struct Close<'a> {
     path: &'a Path,
@@ -2145,8 +2156,9 @@ impl Close<'_> {
         if !self.confirmed_close_out(proof)? {
             return Ok(false);
         }
-        let landed = if let Some(replacement) = replacement {
-            self.recovery_landed_at(self.lane, replacement)?.is_some()
+        let landing = if let Some(replacement) = replacement {
+            self.recovery_landed_at(self.lane, replacement)?
+                .map(|_| AttemptLanding::Recovery)
         } else if self.r.delivery.is_some() || self.delivery_proof.borrow().is_some() {
             let row = self
                 .delivery_cycle(&delivery)
@@ -2161,14 +2173,14 @@ impl Close<'_> {
             {
                 return Err(self.cycle_unrecorded(cause));
             }
-            self.attempt_landed(&delivery, &row.cycle)
+            self.merge_landing(&delivery, &row.cycle)
         } else {
             ops::cycle::current_cycle(self.lane, self.phase)
-                .is_some_and(|cycle| self.attempt_landed(&delivery, cycle))
+                .and_then(|cycle| self.merge_landing(&delivery, cycle))
         };
-        if !landed {
+        let Some(landing) = landing else {
             return Ok(false);
-        }
+        };
         let delivery = self
             .delivery_cycle
             .get()
@@ -2179,35 +2191,36 @@ impl Close<'_> {
             self.lane,
             self.phase,
             delivery,
-            self.r.recover_close_out,
+            landing == AttemptLanding::Recovery,
             self.r.delivery.is_none() && self.retry_close.is_none(),
         )));
         Ok(true)
     }
 
-    /// Whether `cycle`, the merge of `delivery`, is the current attempt's:
-    /// merged at or after the attempt began, or merged inside the phase
+    /// How `cycle`, the merge of `delivery`, authorizes the close: merged at
+    /// or after the current attempt began, or merged earlier in the phase
     /// for a relaunch whose saved wait names that same pull request. Such a
     /// relaunch was brought back to finish close-out of its own merge, and
     /// the caller has already required close-out proof bound to the
     /// current attempt and this pull request.
-    fn attempt_landed(&self, delivery: &ops::Delivery, cycle: &Value) -> bool {
+    fn merge_landing(&self, delivery: &ops::Delivery, cycle: &Value) -> Option<AttemptLanding> {
         if super::stop::attempt_landed(self.lane, cycle) {
-            return true;
+            return Some(AttemptLanding::Current);
         }
         let ops::Delivery::Pr {
             repo: Some(repo),
             pr,
         } = delivery
         else {
-            return false;
+            return None;
         };
-        own_wait(self.lane, self.who.repo.as_deref()) == Some(state::DeliveryKey::pull(repo, *pr))
+        (own_wait(self.lane, self.who.repo.as_deref()) == Some(state::DeliveryKey::pull(repo, *pr))
             && self
                 .phase
                 .filter(|phase| !phase.needs_attempt_proof())
                 .zip(super::stop::merge_epoch(cycle))
-                .is_some_and(|(phase, at)| phase.contains(at))
+                .is_some_and(|(phase, at)| phase.contains(at)))
+        .then_some(AttemptLanding::Recovery)
     }
 
     fn confirmed_close_out(&self, proof: CloseOutProof<'_>) -> Result<bool> {

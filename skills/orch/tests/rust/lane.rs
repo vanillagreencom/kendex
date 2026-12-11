@@ -7165,17 +7165,54 @@ fn a_hosted_harness_is_read_exited_after_its_provider_stop_within_the_bound() {
 /// A direct terminal close of a finished provider-hosted lane whose window
 /// is a viewer's, with no stop held from an earlier close, stops the
 /// harness its provider still reads running before the provider closes the
-/// sandbox, and ends the lane done; a stop that does not answer holds the
-/// close before that teardown, the lane still running.
+/// sandbox, whatever its screen's turn, and ends the lane done; a stop the
+/// provider does not answer holds the close before that teardown, the lane
+/// still running. A parked viewer, whose park already stopped its harness
+/// and sandbox, takes the provider's close alone.
 #[test]
 fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown() {
+    enum Expect {
+        Stopped,
+        Held,
+        CloseAlone,
+    }
+    use Expect::*;
     let idle = "❯ do the thing\n● Done.\n\n❯\u{a0}\n  ? for shortcuts\n";
-    for answered in [true, false] {
-        let mut fleet = Fleet::verb_pane(idle);
-        fleet.answer(if answered { "STOP_ENDS" } else { "STOP_STATUS" }, "1");
+    let working = "❯ do the thing\n✻ Working… (esc to interrupt)\n";
+    for (case, screen, parked, stop, expect) in [
+        (
+            "idle, its stop answered",
+            idle,
+            false,
+            ("STOP_ENDS", "1"),
+            Stopped,
+        ),
+        (
+            "working, its stop answered",
+            working,
+            false,
+            ("STOP_ENDS", "1"),
+            Stopped,
+        ),
+        (
+            "idle, its stop unanswered",
+            idle,
+            false,
+            ("STOP_STATUS", "137"),
+            Held,
+        ),
+        ("parked", idle, true, ("STOP_STATUS", "1"), CloseAlone),
+    ] {
+        let mut fleet = Fleet::verb_pane(screen);
+        fleet.answer(stop.0, stop.1);
         let mut lane = hosted_lane("KEN-1");
         lane.as_object_mut().unwrap().remove("cycle");
         lane["viewer"] = json!(true);
+        if parked {
+            lane["status"] = json!("parked");
+            lane["parked"] =
+                json!({"repo": "o/r", "head": "h2", "at": "2026-01-29T16:00:00Z", "hold": true});
+        }
         fleet.write_lanes(vec![lane]);
         fleet.plant_tracker("KEN-1", "completed");
         let answer = fleet.close(json!({
@@ -7192,23 +7229,47 @@ fn a_direct_terminal_close_of_a_hosted_viewer_stops_its_harness_before_teardown(
         let close = calls
             .iter()
             .position(|c| c.starts_with("close --item KEN-1"));
-        if answered {
-            assert_eq!(intent["outcome"], "confirmed", "{answer}");
-            let (stop, close) = (
-                stop.expect("the provider's stop"),
-                close.expect("its close"),
-            );
-            assert!(stop < close, "the stop precedes teardown: {calls:?}");
-            assert_eq!(fleet.lane("KEN-1")["status"], "done");
-        } else {
-            assert_eq!(intent["outcome"], "unconfirmed", "{answer}");
-            assert!(stop.is_some(), "{calls:?}");
-            assert_eq!(
-                intent["observation"]["close_failures"]["stop"]["host_stop"], "stop-failed",
-                "{answer}"
-            );
-            assert!(close.is_none(), "no teardown past a held stop: {calls:?}");
-            assert_eq!(fleet.lane("KEN-1")["status"], "running");
+        match expect {
+            Stopped => {
+                assert_eq!(intent["outcome"], "confirmed", "{case}: {answer}");
+                let (stop, close) = (
+                    stop.expect("the provider's stop"),
+                    close.expect("its close"),
+                );
+                assert!(
+                    stop < close,
+                    "{case}: the stop precedes teardown: {calls:?}"
+                );
+                assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
+            }
+            Held => {
+                assert_eq!(intent["outcome"], "unconfirmed", "{case}: {answer}");
+                assert!(stop.is_some(), "{case}: {calls:?}");
+                let held = &intent["observation"]["close_failures"]["stop"];
+                assert_eq!(held["host_stop"], "stop-failed", "{case}: {answer}");
+                assert!(
+                    held["cause"]
+                        .as_str()
+                        .is_some_and(|cause| cause.starts_with("stop-unanswered ")),
+                    "{case}: {answer}"
+                );
+                assert!(
+                    close.is_none(),
+                    "{case}: no teardown past a held stop: {calls:?}"
+                );
+                assert_eq!(fleet.lane("KEN-1")["status"], "running", "{case}");
+            }
+            CloseAlone => {
+                assert_eq!(intent["outcome"], "confirmed", "{case}: {answer}");
+                assert!(
+                    !calls
+                        .iter()
+                        .any(|c| c.starts_with("status ") || c.starts_with("stop ")),
+                    "{case}: no harness read or stop: {calls:?}"
+                );
+                assert!(close.is_some(), "{case}: {calls:?}");
+                assert_eq!(fleet.lane("KEN-1")["status"], "done", "{case}");
+            }
         }
     }
 }
@@ -10654,8 +10715,10 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             exited: bool,
         },
         /// Relaunched after its own queue merge to finish close-out, its
-        /// saved wait naming `wait`, closed on the merged event's request.
+        /// saved wait naming `wait`, its phase from `phase`, closed on the
+        /// merged event's request.
         Relaunched {
+            phase: &'static str,
             wait: (&'static str, u64),
         },
     }
@@ -10669,6 +10732,7 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         original,
         exited,
     };
+    let relaunched = |phase, wait| Relaunched { phase, wait };
     let original = Some(("o/r", 7));
     for (case, capture_fails, close_out, merge, closes) in [
         (
@@ -10864,28 +10928,35 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
             "a relaunch's own merged wait with its exact close-out",
             false,
             Receipt,
-            Relaunched { wait: ("o/r", 7) },
+            relaunched(phase, ("o/r", 7)),
             true,
         ),
         (
             "a relaunch's own merged wait with another pull request's receipt",
             false,
             WrongReceipt("o/r#8"),
-            Relaunched { wait: ("o/r", 7) },
+            relaunched(phase, ("o/r", 7)),
             false,
         ),
         (
             "a relaunch whose saved wait names another pull request",
             false,
             Receipt,
-            Relaunched { wait: ("o/r", 8) },
+            relaunched(phase, ("o/r", 8)),
             false,
         ),
         (
             "a relaunch's own merged wait with the outgoing attempt's receipt",
             false,
             OutgoingReceipt("2026-01-29T16:25:00Z"),
-            Relaunched { wait: ("o/r", 7) },
+            relaunched(phase, ("o/r", 7)),
+            false,
+        ),
+        (
+            "a relaunch on a new phase",
+            false,
+            Receipt,
+            relaunched(replacement, ("o/r", 7)),
             false,
         ),
         (
@@ -10965,7 +11036,10 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
         if exited {
             std::fs::write(fleet.state_dir().join("provider-harness-state"), "exited\n").unwrap();
         }
-        if matches!(merge, Recovery { .. } | LegacyNamed { .. }) {
+        if matches!(
+            merge,
+            Recovery { .. } | LegacyNamed { .. } | Relaunched { .. }
+        ) {
             fleet.answer(
                 "CAPABILITIES",
                 &format!("{VERB_PANE_LINE}\tpreserve-branch=verb"),
@@ -11022,7 +11096,11 @@ fn a_merged_hosted_lane_whose_work_left_its_host_closes_whatever_its_screen_read
                 }
                 replies["sign-in"] = json!({});
             }
-            if let Relaunched { wait: (repo, pr) } = merge {
+            if let Relaunched {
+                phase,
+                wait: (repo, pr),
+            } = merge
+            {
                 lane["phase_since"] = json!(phase);
                 lane["launch_attempt"] = json!(REPLACEMENT_ATTEMPT);
                 lane["pending_pr"] = json!({"repo": repo, "pr": pr});
@@ -11131,7 +11209,10 @@ exec '{fixture}' "$@"
             !exited,
             "{case}: {calls:?}"
         );
-        if matches!(merge, Recovery { .. } | LegacyNamed { .. }) {
+        if matches!(
+            merge,
+            Recovery { .. } | LegacyNamed { .. } | Relaunched { .. }
+        ) {
             assert!(
                 calls
                     .iter()
