@@ -2479,9 +2479,9 @@ fn a_lane_and_a_controller_are_each_charged_one_hour_whatever_the_reset() {
 /// launcher, the walk, the hook and the mark judge read the verdict in the
 /// form they parse; an integral figure is spelled as an integer, the form
 /// the mark judge's `^[0-9]{1,3}$` reads, a fraction as a fraction;
-/// `--min-headroom-pct` is the callers' trigger; `--env` is the room check
-/// a consumer's `SECOND_OPINION_<NAME>_ROOM_CMD` runs, the launch prefix on
-/// stdout at exit 0 and the keyed line at the answer's exit otherwise.
+/// `--min-headroom-pct` is the callers' trigger. The second-opinion room
+/// check reads the launch prefix for ordinary room and a keyed refusal
+/// when no account has room.
 #[test]
 fn the_pick_verb_answers_the_judgement_with_the_released_exit_by_number() {
     let mut world = World::new(&[]);
@@ -2602,6 +2602,43 @@ fn the_pick_verb_answers_the_judgement_with_the_released_exit_by_number() {
             .starts_with("account-end-contradicted aclaude "),
         "{lines:?}"
     );
+}
+
+#[test]
+fn the_env_pick_distinguishes_paced_room_without_changing_the_json_answer() {
+    let mut world = World::new(&[]);
+    let reset = stamp(now() + 15 * 86_400);
+    let prefix = format!("COPILOT_HOME={}\n", world.dir("acopilot"));
+
+    // With roughly half the billing period left, 80% remaining is ordinary
+    // room and 20% remaining is paced.
+    for (used, verdict, exit) in [(20, "room", 0), (80, "paced", 6)] {
+        let mut row = measured("acopilot", 0, 0);
+        row["harness"] = json!("copilot");
+        row["monthly_pct"] = json!(used);
+        row["resets"]["monthly"] = json!(reset);
+        world.plant_listing(&[row]);
+        // Build the command after planting, so the listing names this account.
+        let mut command = world.command();
+        command.args([
+            "accounts",
+            "pick",
+            "--harness",
+            "copilot",
+            "--max-pct",
+            "100",
+        ]);
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["result"]["answer"], "lane", "{reply}");
+        assert_eq!(reply["result"]["exit"], 0, "{reply}");
+        assert_eq!(reply["result"]["record"]["verdict"], verdict, "{reply}");
+
+        let out = command.arg("--env").output().unwrap();
+        assert_eq!(out.stdout, prefix.as_bytes(), "{verdict}: {}", stderr(&out));
+        assert_eq!(out.status.code(), Some(exit), "{verdict}: {}", stderr(&out));
+    }
 }
 
 /// The provider's `plan_ends` is held to a calendar day, as the machine's

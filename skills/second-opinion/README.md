@@ -43,8 +43,9 @@ Set shared values in `kendex.settings.toml` under `[env]` and personal overrides
   - An entry is skipped when pi is not installed, when agent-runtime is not installed in the project, when the skill is installed in no repository, such as a global install, or when the room check refuses.
   - Setting an entry's `_CMD` replaces its stock model, room check and inline diff with that entry's own settings.
 - `SECOND_OPINION_<NAME>_ROOM_CMD`: a command judging whether the account an entry spends has room, such as agent-runtime's `agent-runtime accounts pick --env`. Set empty, the entry has no check.
-  - A walled entry is skipped for the next one, so a Copilot entry can stand in while the Codex seats are walled.
-  - The entry runs on the account the check names.
+  - Exit 0 means ordinary room. Exit 6 means paced room. The entry uses the `NAME=value` env prefix the check prints. An inherited Claude OAuth token can have room by its host reading with no prefix.
+  - The roster uses entries with ordinary room first, then takes any paced entries it needs in roster order. A forced target can run paced, and its room line reports that it runs paced.
+  - Other exit statuses refuse the entry, so a Copilot entry can stand in while the Codex seats are walled.
   - A check whose program is not installed is unavailable, never room.
 - `SECOND_OPINION_<NAME>_INLINE_DIFF`: set to `1` to include the diff in a target's review prompt. Any other set value turns it off. `second-opinion --help` gives the defaults and the size cap.
 - `SECOND_OPINION_CURRENT_MODEL`: the session model, required in Pi, OpenCode, Cursor, Copilot or an undetected shell. Never store it in a project file.

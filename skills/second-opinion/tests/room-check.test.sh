@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Room checks: a target with SECOND_OPINION_<NAME>_ROOM_CMD is taken only when
-# that command exits 0, and its command then runs under the NAME=value env
+# Room checks: a target with SECOND_OPINION_<NAME>_ROOM_CMD can run when
+# that command exits 0 or 6 (paced), under the NAME=value env
 # prefix the check printed, the account it judged. A walled or unmeasured
 # target is skipped with its reason and the walk goes on, so a Copilot entry
 # stands in for a walled codex and codex is taken again once its check reads
@@ -43,6 +43,70 @@ a multi-lane review runs each lane on its own account: the lane re-judges its ro
 "
 
 run_table "room checks" "$DEFAULTS" "$ROWS" room_state
+
+echo "=== paced room checks in a multi-lane review ==="
+while IFS='|' read -r scenario copilot_model attempts seats; do
+  # shellcheck disable=SC2086 # DEFAULTS is a word list
+  build "paced-$scenario" $DEFAULTS current:none models:copilot+codex+claude count:3 \
+    "model:copilot=$copilot_model" room:copilot=room room:codex=room room:claude=room
+  printf 'exit 6\n' >>"$ROW/bin/room-room-copilot"
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$scenario: review succeeds"
+  assert_eq "$(jq -r '.qa_metadata.attempts | map(.name) | join(",")' "$ROW/out/out.json")" "$attempts" \
+    "$scenario: review attempt order"
+  assert_eq "$(room_state)" "$seats" "$scenario: selected accounts and room checks"
+done <<'ROWS'
+ordinary-before-paced|third-party-model|codex,claude,copilot|seat=claude:claude-seat,codex:codex-seat,extra:copilot-seat rooms=claude:2,codex:2,copilot:2
+ordinary-alias-of-paced|gpt-6.2-sol|codex,claude|seat=claude:claude-seat,codex:codex-seat,extra:none rooms=claude:2,codex:2,copilot:1
+ROWS
+
+echo "=== room changes between selection and launch ==="
+while IFS='|' read -r scenario world final_room expected_rc expected_metadata seats; do
+  # shellcheck disable=SC2086 # DEFAULTS and world are word lists
+  build "paced-recheck-$scenario" $DEFAULTS current:none count:2 model:copilot=third-party-model $world
+  W_ENV+=("SECOND_OPINION_COPILOT_ROOM_CMD=$ROW/bin/changing-room")
+  cat >"$ROW/bin/changing-room" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+checks=0
+if [[ -f "$ROW/rooms-copilot" ]]; then checks=\$(cat "$ROW/rooms-copilot"); fi
+checks=\$((checks + 1))
+printf '%s\n' "\$checks" >"$ROW/rooms-copilot"
+if [[ "\$checks" -eq 3 && "$final_room" == walled ]]; then
+  echo 'room-check copilot: walled' >&2
+  exit 3
+fi
+printf 'SO_TEST_SEAT=copilot-check-%s\n' "\$checks"
+if [[ "\$checks" -gt 1 ]]; then exit 6; fi
+SH
+  chmod +x "$ROW/bin/changing-room"
+  got="$(run review)"
+  assert_eq "${got%% *}" "rc=$expected_rc" "$scenario: review exit"
+  if [[ "$expected_rc" -eq 0 ]]; then
+    record="$(cat "$ROW/out/out.json")"
+  else
+    record="$(sed -n '/^{$/,/^}$/p' "$ROW/stderr")"
+  fi
+  if [[ "$expected_rc" -eq 5 ]]; then
+    assert_eq "$(files)" "-" "$scenario: no review artifact or CLI sidecar"
+  fi
+  if [[ "$final_room" == walled ]]; then
+    assert_eq "$(grep -Fxc '[copilot] room-check copilot: walled' "$ROW/stderr" || :)" 1 \
+      "$scenario: the caller receives the refused check's reason"
+  fi
+  actual="$(jq -r '(.qa_metadata // .) |
+    [.coverage // "-", .selected_count // "-",
+     (.lanes | map(.target + ":" + .status + (if .exit_code then ":\(.exit_code)" else "" end)) | join(",")),
+     (.attempts | map(.name) | join(","))] | join("/")' <<<"$record")"
+  assert_eq "$actual" "$expected_metadata" "$scenario: lane and CLI attempt metadata"
+  assert_eq "$(room_state)" "$seats" "$scenario: room checks and accounts actually used"
+done <<'ROWS'
+later-ordinary|models:codex+copilot+claude room:claude=room|paced|0|full/2/codex:ok,claude:ok/codex,claude|seat=claude:claude-seat,codex:-,extra:none rooms=claude:2,copilot:2
+fallback-runs|models:codex+copilot+claude room:claude=walled|paced|0|full/2/codex:ok,copilot:ok/codex,copilot|seat=claude:none,codex:-,extra:copilot-check-3 rooms=claude:1,copilot:3
+fallback-refuses|models:codex+copilot|walled|0|degraded/1/codex:ok,copilot:failed:5/codex|seat=claude:none,codex:-,extra:none rooms=copilot:3
+no-launch|models:copilot|walled|5|-/-/copilot:failed:5/|seat=claude:none,codex:none,extra:none rooms=copilot:3
+malformed-answer|models:copilot extra:junk|paced|4|-/-/copilot:failed:1/copilot,copilot|seat=claude:none,codex:none,extra:copilot-check-3 rooms=copilot:3
+ROWS
 
 # The stock claude and codex commands' own check: agent-runtime's account pick
 # for kendex's standard model of the harness, taken where orch is installed in
