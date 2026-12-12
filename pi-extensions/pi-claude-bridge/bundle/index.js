@@ -51031,6 +51031,10 @@ function safeRouterCall(label, call) {
 }
 function subscriberProfileEnv(profile, base = process.env) {
   const env = { ...base };
+  delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
+  if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
+  else delete env.CLAUDE_CONFIG_DIR;
+  const keepLaunchToken = (env.CLAUDE_CONFIG_DIR ?? "") === (base.CLAUDE_CONFIG_DIR ?? "") && selectClaudeCredentialStore(base).keychainSelector === selectClaudeCredentialStore(env).keychainSelector;
   const directOverrides = /* @__PURE__ */ new Set([
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -51046,12 +51050,9 @@ function subscriberProfileEnv(profile, base = process.env) {
     "AWS_BEARER_TOKEN_BEDROCK"
   ]);
   for (const key of Object.keys(env)) {
-    if (key === "CLAUDE_CODE_OAUTH_TOKEN" && (profile.configDir || void 0) === (base.CLAUDE_CONFIG_DIR || void 0)) continue;
+    if (key === "CLAUDE_CODE_OAUTH_TOKEN" && keepLaunchToken) continue;
     if (directOverrides.has(key) || key.startsWith("CLAUDE_CODE_USE_")) delete env[key];
   }
-  delete env.CLAUDE_SECURESTORAGE_CONFIG_DIR;
-  if (profile.configDir) env.CLAUDE_CONFIG_DIR = profile.configDir;
-  else delete env.CLAUDE_CONFIG_DIR;
   return env;
 }
 function claudeDirForProfile(profile) {
