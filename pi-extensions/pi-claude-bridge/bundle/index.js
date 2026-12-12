@@ -47470,26 +47470,25 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
     if (!("renewal" in inventory)) return inventory;
     if (signal.aborted || !eligible()) return authenticationFailure;
     const { renewal: rejected } = inventory;
-    const readReplacement = (afterRenewal = false) => {
-      const read = readCredentials(source);
-      if (read.kind !== "found") return read;
-      if (sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken) return read;
-      return { kind: afterRenewal && read.keychainFailed ? "keychain" : "missing" };
-    };
-    let replacement = readReplacement();
-    if (replacement.kind === "keychain") return keychainFailure;
-    if (replacement.kind !== "found") {
-      const outcome = await refresh(rejected.credentialDir, signal);
+    const replacementFrom = (read2) => read2.kind === "found" && sameCredentialStore(read2.source, rejected) && read2.source.accessToken !== rejected.accessToken ? read2 : void 0;
+    let read = readCredentials(source);
+    let replacement = replacementFrom(read);
+    let outcome;
+    if (!replacement && read.kind !== "keychain") {
+      outcome = await refresh(rejected.credentialDir, signal);
       if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-      replacement = readReplacement(true);
-      if (replacement.kind === "keychain") return keychainFailure;
-      if (replacement.kind !== "found") {
-        const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
-        return { ok: false, cause };
-      }
+      read = readCredentials(source);
+      replacement = replacementFrom(read);
     }
-    const retried = await loadConnectorServers(source, {}, replacement);
-    return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
+    if (replacement) {
+      const retried = await loadConnectorServers(source, {}, replacement);
+      if (signal.aborted) return authenticationFailure;
+      if (!("renewal" in retried)) return retried;
+    }
+    if (outcome === "launch-failed") return { ok: false, cause: "refreshLaunch" };
+    if (read.kind === "keychain" || read.kind === "found" && read.keychainFailed) return keychainFailure;
+    if (!replacement && outcome === "timeout") return { ok: false, cause: "refreshTimeout" };
+    return authenticationFailure;
   });
   return { result, release: () => renewal.abort() };
 }

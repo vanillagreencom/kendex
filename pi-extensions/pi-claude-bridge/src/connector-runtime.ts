@@ -120,30 +120,29 @@ export function prepareConnectorInventory(
 		if (!("renewal" in inventory)) return inventory;
 		if (signal.aborted || !eligible()) return authenticationFailure;
 		const { renewal: rejected } = inventory;
-		const readReplacement = (afterRenewal = false): ReturnType<typeof readClaudeOAuthSource> => {
-			const read = readCredentials(source);
-			if (read.kind !== "found") return read;
-			if (sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken) return read;
-			// A stale file can still be renewed. If it remains stale after the
-			// renewal attempt, an unreadable Keychain can hide the replacement.
-			return { kind: afterRenewal && read.keychainFailed ? "keychain" : "missing" };
-		};
-		let replacement = readReplacement();
-		if (replacement.kind === "keychain") return keychainFailure;
-		if (replacement.kind !== "found") {
+		const replacementFrom = (read: ReturnType<typeof readCredentials>) =>
+			read.kind === "found" && sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken
+				? read : undefined;
+		let read = readCredentials(source);
+		let replacement = replacementFrom(read);
+		let outcome: CredentialRefreshOutcome | undefined;
+		if (!replacement && read.kind !== "keychain") {
 			// Requests may each start a child. Claude Code locks OAuth refresh
 			// across processes, so the bridge does not add another lock.
-			const outcome = await refresh(rejected.credentialDir, signal);
+			outcome = await refresh(rejected.credentialDir, signal);
 			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-			replacement = readReplacement(true);
-			if (replacement.kind === "keychain") return keychainFailure;
-			if (replacement.kind !== "found") {
-				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
-				return { ok: false, cause };
-			}
+			read = readCredentials(source);
+			replacement = replacementFrom(read);
 		}
-		const retried = await loadConnectorServers(source, {}, replacement);
-		return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
+		if (replacement) {
+			const retried = await loadConnectorServers(source, {}, replacement);
+			if (signal.aborted) return authenticationFailure;
+			if (!("renewal" in retried)) return retried;
+		}
+		if (outcome === "launch-failed") return { ok: false, cause: "refreshLaunch" };
+		if (read.kind === "keychain" || (read.kind === "found" && read.keychainFailed)) return keychainFailure;
+		if (!replacement && outcome === "timeout") return { ok: false, cause: "refreshTimeout" };
+		return authenticationFailure;
 	});
 	return { result, release: () => renewal.abort() };
 }
