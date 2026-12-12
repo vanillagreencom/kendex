@@ -8,6 +8,7 @@ import {
 	DEFAULT_RESULT_MAX_BYTES,
 	DEFAULT_RESULT_MAX_LINES,
 	PACKAGE_ID,
+	type PaneRegistryEntry,
 	type ResultLimits,
 	type kendexConfig,
 } from "./types.js";
@@ -104,7 +105,7 @@ type ModelCapture = (command: string, args: string[], options: { cwd: string; en
 let modelWarningEmitted = false;
 const refusedModelSetting = "subagentRefusedModelSelectors";
 
-class RefusedModelError extends Error {}
+export class RefusedModelError extends Error {}
 
 function refusedModelSelectors(cwd: string): string[] {
 	const user = readPackageConfigAt(CONFIG_ID, userAndProjectSettingsPaths(undefined))[refusedModelSetting];
@@ -124,10 +125,10 @@ function checkModelPolicy(selector: string | undefined, rejected: readonly strin
 	}
 }
 
-export function checkReusableModelPolicy(agent: AgentConfig, model: string | undefined, cwd: string): void {
-	const rejected = refusedModelSelectors(cwd);
-	if (agent.callModelFallback !== undefined) checkModelPolicy(modelWithoutEffortSuffix(agent.model), rejected);
-	checkModelPolicy(modelWithoutEffortSuffix(model), rejected);
+export function checkPaneModelPolicy(entry: Pick<PaneRegistryEntry, "cwd" | "model">, agent?: AgentConfig): void {
+	const rejected = refusedModelSelectors(entry.cwd);
+	if (agent?.callModelFallback !== undefined) checkModelPolicy(modelWithoutEffortSuffix(agent.model), rejected);
+	checkModelPolicy(modelWithoutEffortSuffix(entry.model), rejected);
 }
 
 function corePolicyRefusal(stdout: string): string | undefined {
@@ -278,9 +279,6 @@ export function subagentThinkingSource(cwd?: string): "frontmatter" | "parent" {
 	return settingString("subagentThinkingSource", "frontmatter", cwd) === "parent" ? "parent" : "frontmatter";
 }
 
-// When source is "frontmatter" the parent's level is not consulted: the
-// agent's model `:effort` suffix or its `effort` key governs the child's
-// thinking level (`selectedEffortForAgent`).
 export function selectedThinkingLevelForAgent(parentThinkingLevel: string | undefined, cwd?: string, useParentThinking = false): string | undefined {
 	return useParentThinking || subagentThinkingSource(cwd) === "parent" ? parentThinkingLevel : undefined;
 }

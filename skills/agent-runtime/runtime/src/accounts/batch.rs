@@ -525,6 +525,12 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         },
     );
     finish(ctx, &mut row, pool);
+    if gateway {
+        let account = get("launch-account");
+        if !account.trim().is_empty() {
+            row["launch_account"] = json!(account);
+        }
+    }
     if facts_only {
         row[FACTS_ONLY] = Value::Bool(true);
     }

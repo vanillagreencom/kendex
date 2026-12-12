@@ -1025,7 +1025,7 @@ pub(crate) fn account_room(
         provider_key: None,
         opens_here: false,
     };
-    match super::lane_operation::pick_account(settings, fleet, host, &request, now).exit() {
+    match super::lane_operation::pick_account(settings, fleet, host, None, &request, now).exit() {
         0 => "room",
         3 => "walled",
         4 => "unlisted",

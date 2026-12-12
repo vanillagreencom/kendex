@@ -113,7 +113,7 @@ Open `/extensions:settings`; settings appear under the **Agents (tmux)** tab. Pr
 
 - `enabled`: package toggle.
 - `maxConcurrency`, `bgTaskTimeoutMs`, `subagentModelSource`, `subagentThinkingSource`: how background children run and which model and thinking level they take.
-- `subagentRefusedModelSelectors`: comma-separated exact `provider/model` selectors or prefixes ending in `*`. Matching models cannot start a helper or receive a new task in a live pane. Trusted projects can add selectors to the user list.
+- Set `subagentRefusedModelSelectors` to a comma-separated list of exact `provider/model` selectors or prefixes ending in `*`. Fresh launches refuse matching selectors. Reuse checks the live pane's recorded launch selector. Trusted projects can add selectors to the user list.
 - `bgTaskTimeoutMs` defaults to 7200000 (2 hours) and also applies to headless pane agents. Nonpositive values use the default deadline instead of disabling it.
 - `reusedSessionBudgetThreshold`, `reusedSessionContextLimitTokens`: the context estimate that starts a fresh background agent instead of reusing a saved session. These budget settings use the child working directory. The former `reusedSessionBudgetPolicy` setting is read with a migration warning; remove it.
 - `dashboard`, `quietInlineWhenDashboard`, `dashboardMaxItems`, `dashboardCollapsed`, `animateSpinners`, `collapsedItemCount`, `glyphStyle`, `treeStyle`: the dashboard card and inline rendering.

@@ -8,6 +8,8 @@ import { registerPaneSupportTools } from "../extensions/subagent/pane-support-to
 import { execCapture } from "../extensions/subagent/pane.js";
 import type { PaneTaskRecord } from "../extensions/subagent/types.js";
 import { cleanupTempRuntimes, importRuntimeCopy } from "./browser-fixture.js";
+import { createHarness, teardown } from "./extension-fixture.js";
+import { writeSettings } from "./single-agent-fixture.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const INDEX_SRC = resolve(HERE, "../extensions/subagent/index.ts");
@@ -192,6 +194,53 @@ test("steer_subagent still delivers message when dashboardStatusFor is missing (
 	assert.ok(fallbackFile && existsSync(fallbackFile), "fallback inbox file still written");
 	const contents = readFileSync(fallbackFile, "utf-8");
 	assert.ok(contents.includes("missing helper"), "steering message still reaches inbox");
+});
+
+test("a refused pane launch selector blocks every steering delivery", async () => {
+	const harness = createHarness({});
+	try {
+		const runtimeRoot = tempRuntime();
+		const model = "vercel-ai-gateway/openai/gpt-6.2-sol";
+		writeSettings(harness.cwd, { subagentRefusedModelSelectors: "vercel-ai-gateway/openai/*" });
+		const { deps, capturedTools } = buildDeps({ runtimeRoot, dashboardStatusForFn: (status) => status,
+			dashboardStatusForCallCount: { count: 0 }, updateDashboardSpy: { calls: [] } });
+		const readPaneRegistry = deps.readPaneRegistry;
+		deps.readPaneRegistry = async () => {
+			const registry = await readPaneRegistry();
+			registry.planner = { ...registry.planner, cwd: harness.cwd, model };
+			return registry;
+		};
+		const effects: string[] = [];
+		deps.createFollowUpTask = async () => {
+			effects.push("task");
+			return { taskId: "follow-up" };
+		};
+		deps.ensurePaneBridgeMetadata = async () => ({ pid: "42" });
+		deps.resolvePiBridgeBin = async () => "faux-pi-bridge";
+		deps.bridgeTargetArgs = () => ["--pid", "42"];
+		deps.execCapture = async () => {
+			effects.push("bridge");
+			return { code: 0, stdout: "", stderr: "" };
+		};
+		deps.queueSteeringFallback = async () => {
+			effects.push("inbox");
+			return "inbox.md";
+		};
+		registerPaneSupportTools(deps as Parameters<typeof registerPaneSupportTools>[0]);
+		const results = [];
+		for (const deliverAs of ["steer", "send", "follow-up"] as const) {
+			results.push(await getSteerHandler(capturedTools).execute("deny", { agent: "planner", message: "pivot", deliverAs },
+				undefined, undefined, { cwd: runtimeRoot }));
+		}
+		assert.deepEqual(effects, []);
+		for (const result of results) {
+			assert.equal(result.isError, true);
+			assert.ok(result.content[0].text.includes(`selector=${model}`));
+			assert.ok(result.content[0].text.includes("setting=subagentRefusedModelSelectors"));
+		}
+	} finally {
+		teardown(harness);
+	}
 });
 
 const deliveryRows = [

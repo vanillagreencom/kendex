@@ -37,7 +37,7 @@ export const PI_SUBAGENT_CHILD_PANE_ENV = "PI_SUBAGENT_CHILD_PANE";
 import { piUserDir, projectSettingsPath } from "./package-config.js";
 import {
 	selectedEffortForAgent,
-	checkReusableModelPolicy,
+	checkPaneModelPolicy,
 	selectedModelForAgent,
 	resolveAgentModel,
 	type AgentModelRegistry,
@@ -918,7 +918,7 @@ export async function ensurePersistentPane(
 
 		const existing = registry[agent.name];
 		if (existing && (await paneExists(existing.paneId))) {
-			checkReusableModelPolicy(agent, existing.model, cwd);
+			checkPaneModelPolicy(existing, agent);
 			await assertPaneCwdReusable(existing, cwd);
 			entry = existing;
 			reusedExisting = true;

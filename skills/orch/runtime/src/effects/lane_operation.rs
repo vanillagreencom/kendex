@@ -1969,12 +1969,13 @@ pub(super) fn apply_request(
 
 /// The accounts judge over this fleet's charges for one request, read with
 /// the kernel's readers (`agent-runtime accounts pick` in process).
-pub(super) fn pick_account(
+pub(super) fn pick_account<'a>(
     settings: &Settings,
     path: &Path,
     lane_host: &str,
+    replaces: Option<&str>,
     request: &agent_runtime::accounts::PickRequest,
-    now: u64,
+    time: impl Into<agent_runtime::accounts::ReadTime<'a>>,
 ) -> agent_runtime::accounts::PickAnswer {
     let host = ops::Host::kernel();
     ops::accounts::pick_fleet(
@@ -1982,10 +1983,10 @@ pub(super) fn pick_account(
         path,
         &host,
         Some(lane_host),
-        None,
+        replaces,
         request,
         agent_runtime::accounts::Naming::Judge,
-        now,
+        time,
     )
 }
 

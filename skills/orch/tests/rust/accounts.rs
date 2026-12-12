@@ -2629,6 +2629,27 @@ fn gateway_budget_is_never_copilot_capacity() {
     assert_eq!(pick["answer"], json!("unmeasured"), "{pick}");
 }
 
+#[test]
+fn gateway_budget_keeps_its_identity_alongside_the_providers_launch_account() {
+    let producer = Producer::new();
+    let env = producer.env(true, &[]);
+    producer.plant_provider(&format!(
+        "{GATEWAY_BUDGET_ROW}\tstatus=ok\tgateway-weekly-pct=20\tlaunch-account=1codex\n"
+    ));
+    let pick = producer.pick(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--native-model",
+            "vercel-ai-gateway/google/gemini-4-neon",
+        ],
+    );
+    assert_eq!(pick["answer"], "lane", "{pick}");
+    assert_eq!(pick["record"]["config_dir"], "vercel-ai-gateway", "{pick}");
+    assert_eq!(pick["record"]["launch_account"], "1codex", "{pick}");
+}
+
 /// One question to the judge and its answer: the question, the answer's
 /// word, the exit the shell `lanes pick` verb this judge replaces gave on
 /// the same world (`retained`, recorded from a run of that verb) and the
