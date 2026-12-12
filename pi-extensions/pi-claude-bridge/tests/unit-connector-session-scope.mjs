@@ -151,9 +151,9 @@ function assertRequiredRefusal(result, cause) {
 	if (cause !== undefined) assert.equal(result.error.requiredConnectorCause, cause);
 }
 
-function assertCalendarCounts(event, callCount, errorCount) {
+function assertCalendarCounts(event, callCount, errorCount, pendingCount = 0) {
 	const output = event.type === "error" ? event.error : event.message;
-	assert.deepEqual(output.requiredConnector, { name: calendarServer, callCount, errorCount });
+	assert.deepEqual(output.requiredConnector, { name: calendarServer, callCount, errorCount, pendingCount });
 }
 
 function assertFixturePrompt(first) {
@@ -543,16 +543,19 @@ test("required Calendar counts follow Pi terminal streams across a bridged tool"
 		{ name: "successful read then no read", firstError: false },
 		{ name: "failed read then no read", firstError: true, refusal: true },
 		{ name: "failed read then successful read", firstError: true, retry: true },
+		{ name: "failed read returns after the tool-use stream ends", firstError: true, lateResult: true, refusal: true },
 	]) {
 		await t.test(row.name, async (t) => {
 			const { start, turn } = fixture(t, [calendar]);
 			const id = "continued-calendar";
 			const echo = { type: "tool_use", id: "echo-1", name: "mcp__custom-tools__echo", input: { value: "fixture" } };
+			const [call, result] = sdkToolResultMessages("calendar-1", listCalendarEvents, row.firstError);
 			const held = heldSdkQuery([
 				{ type: "system", subtype: "init", session_id: randomUUID(), mcp_servers: [{ name: calendarServer, status: "connected" }] },
-				...sdkToolResultMessages("calendar-1", listCalendarEvents, row.firstError),
-				{ type: "assistant", message: { content: [echo] } },
+				...(row.lateResult ? [] : [call, result]),
+				{ type: "assistant", message: { content: row.lateResult ? [...call.message.content, echo] : [echo] } },
 				{ type: "stream_event", event: { type: "message_stop" } },
+				...(row.lateResult ? [result] : []),
 			]);
 			t.after(() => held.release());
 			__testSetSdkQueryFactory(() => held.query);
@@ -561,6 +564,7 @@ test("required Calendar counts follow Pi terminal streams across a bridged tool"
 			const first = await terminal(start(id, [prompt]));
 			assert.equal(first?.type, "done");
 			assert.equal(first.reason, "toolUse");
+			await held.record.entered;
 			const second = turn(id, [prompt, first.message, {
 				role: "toolResult", toolCallId: echo.id, toolName: "echo", isError: false,
 				content: [{ type: "text", text: "fixture" }], timestamp: Date.now(),
@@ -572,7 +576,7 @@ test("required Calendar counts follow Pi terminal streams across a bridged tool"
 			const event = await second;
 			if (row.refusal) assertRequiredRefusal(event, "calendar");
 			else assert.equal(event?.type, "done");
-			assertCalendarCounts(first, 1, Number(row.firstError));
+			assertCalendarCounts(first, 1, row.firstError && !row.lateResult ? 1 : 0, row.lateResult ? 1 : 0);
 			assertCalendarCounts(event, Number(Boolean(row.retry)), 0);
 		});
 	}

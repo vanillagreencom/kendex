@@ -1289,7 +1289,7 @@ function startClaudeQuery({
 	// Capture the request's context for its abort handler and deferred children.
 	const abortCtx = ctx();
 	const startScopedQuery = (input: typeof prompt, sdkOptions: typeof queryOptions, scope: ConnectorQueryScope) => {
-		abortCtx.beginConnectorAttempt(scope.requiredServer?.name);
+		abortCtx.beginConnectorAttempt(scope.requiredServer);
 		if (!scope.requiredServer) return { query: sdkQueryFactory({ prompt: input, options: sdkOptions }), required: undefined };
 		// Use the store whose token proved Calendar's inventory. The Pi launch
 		// may still carry an expired token in its environment on later turns.

@@ -126,7 +126,6 @@ export async function consumeQuery(
 	const observeRequiredResult = required && ((name: string, isError: boolean) => {
 		if (!name.startsWith(required.toolNamespace)) return;
 		if (requiredToolOutcome !== "succeeded") requiredToolOutcome = isError ? "failed" : "succeeded";
-		queryCtx.noteRequiredConnectorResult(isError);
 	});
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;

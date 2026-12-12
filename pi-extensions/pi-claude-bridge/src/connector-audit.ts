@@ -168,6 +168,7 @@ export function recordConnectorCallResult(
 	// Reached only for a child-executed connector result, so an entry this call
 	// never saw noted is a connector's.
 	queryCtx.childSideCalls.set(toolUseId, { ...pending, kind: pending?.kind ?? "connector", name, childSessionId, recorded: true });
+	queryCtx.noteRequiredConnectorResult(pending?.requiredConnectorCounts, isError);
 	observe?.(name, isError);
 	return appendConnectorCallAudit({
 		name,

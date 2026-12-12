@@ -46451,16 +46451,15 @@ var QueryContext = class {
   turnStarted = false;
   turnSawStreamEvent = false;
   turnSawToolCall = false;
-  requiredConnectorName;
+  requiredConnector;
   requiredConnectorCounts;
-  beginConnectorAttempt(name) {
-    this.requiredConnectorName = name;
+  beginConnectorAttempt(required2) {
+    this.requiredConnector = required2;
     this.currentRequiredConnectorCounts();
   }
-  noteRequiredConnectorResult(isError) {
-    const counts = this.currentRequiredConnectorCounts();
-    if (!counts) return;
-    counts.callCount++;
+  noteRequiredConnectorResult(counts, isError) {
+    if (!counts || counts !== this.requiredConnectorCounts) return;
+    counts.pendingCount--;
     if (isError) counts.errorCount++;
   }
   takeRequiredConnectorCounts() {
@@ -46469,12 +46468,12 @@ var QueryContext = class {
     return counts;
   }
   clearRequiredConnectorCounts() {
-    this.requiredConnectorName = void 0;
+    this.requiredConnector = void 0;
     this.requiredConnectorCounts = void 0;
   }
   currentRequiredConnectorCounts() {
-    if (this.requiredConnectorName !== void 0) {
-      this.requiredConnectorCounts ??= { name: this.requiredConnectorName, callCount: 0, errorCount: 0 };
+    if (this.requiredConnector !== void 0) {
+      this.requiredConnectorCounts ??= { name: this.requiredConnector.name, callCount: 0, errorCount: 0, pendingCount: 0 };
     }
     return this.requiredConnectorCounts;
   }
@@ -46521,10 +46520,16 @@ var QueryContext = class {
     if (id2 && isConnectorTool(rawName)) {
       this.childExecutedToolCalls.set(id2, rawName);
       if (!this.childSideCalls.has(id2)) {
+        const counts = this.requiredConnector && rawName.startsWith(this.requiredConnector.toolNamespace) ? this.currentRequiredConnectorCounts() : void 0;
+        if (counts) {
+          counts.callCount++;
+          counts.pendingCount++;
+        }
         this.childSideCalls.set(id2, {
           name: rawName,
           kind: "connector",
           ...this.childSessionId ? { childSessionId: this.childSessionId } : {},
+          ...counts ? { requiredConnectorCounts: counts } : {},
           recorded: false
         });
       }
@@ -47142,6 +47147,7 @@ function recordConnectorCallResult(queryCtx, toolUseId, name, isError, byteSize,
   if (pending?.recorded) return false;
   const childSessionId = pending?.childSessionId ?? queryCtx.childSessionId;
   queryCtx.childSideCalls.set(toolUseId, { ...pending, kind: pending?.kind ?? "connector", name, childSessionId, recorded: true });
+  queryCtx.noteRequiredConnectorResult(pending?.requiredConnectorCounts, isError);
   observe?.(name, isError);
   return appendConnectorCallAudit({
     name,
@@ -52544,7 +52550,6 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
   const observeRequiredResult = required2 && ((name, isError) => {
     if (!name.startsWith(required2.toolNamespace)) return;
     if (requiredToolOutcome !== "succeeded") requiredToolOutcome = isError ? "failed" : "succeeded";
-    queryCtx.noteRequiredConnectorResult(isError);
   });
   let failure2;
   let accountProbe;
@@ -53728,7 +53733,7 @@ function startClaudeQuery({
   const { queryOptions } = built;
   const abortCtx = ctx();
   const startScopedQuery = (input2, sdkOptions, scope) => {
-    abortCtx.beginConnectorAttempt(scope.requiredServer?.name);
+    abortCtx.beginConnectorAttempt(scope.requiredServer);
     if (!scope.requiredServer) return { query: sdkQueryFactory({ prompt: input2, options: sdkOptions }), required: void 0 };
     sdkOptions.env = { ...sdkOptions.env, CLAUDE_SECURESTORAGE_CONFIG_DIR: scope.requiredServer.credentialDir };
     delete sdkOptions.env.CLAUDE_CODE_OAUTH_TOKEN;
