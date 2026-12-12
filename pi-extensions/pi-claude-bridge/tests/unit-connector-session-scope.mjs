@@ -25,7 +25,7 @@ import { __testQueryLaneCount, ctx, deleteQueryLane } from "../src/query-state.t
 import { deleteSharedSessionLane, getSharedSession, setExtensionApi, setSharedSession } from "../src/bridge-state.ts";
 import { deleteBillingIdentityLane } from "../src/billing-identity.ts";
 import { runInRequestLane } from "../src/request-lane.ts";
-import { answerSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
+import { answerSdkQuery, fakeSdkQuery, heldSdkQuery } from "./lib/fake-sdk-query.mjs";
 import { simulateKeychain } from "./lib/offline-keychain.mjs";
 import { piContext } from "./lib/transcript.mjs";
 import { waitFor } from "./lib/wait-for.mjs";
@@ -40,6 +40,14 @@ const calendar = { name: "Google Calendar", installState: "connected", installed
 const gmail = { name: "Gmail", installState: "connected", installedServerId: "fixture-gmail" };
 const calendarServer = "claude.ai Google Calendar";
 const gmailServer = "claude.ai Gmail";
+const listCalendarEvents = "mcp__claude_ai_Google_Calendar__list_events";
+
+function sdkToolResultMessages(id, name, is_error) {
+	return [
+		{ type: "assistant", message: { content: [{ type: "tool_use", id, name, input: {} }] } },
+		{ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: "fixture" }] } },
+	];
+}
 
 function answerWithConnectorStatus(text, sessionId, status) {
 	const query = answerSdkQuery(text, sessionId);
@@ -141,6 +149,11 @@ function assertRequiredRefusal(result, cause) {
 		{ type: "error", reason: "required_connector_unavailable" },
 	);
 	if (cause !== undefined) assert.equal(result.error.requiredConnectorCause, cause);
+}
+
+function assertCalendarCounts(event, callCount, errorCount) {
+	const output = event.type === "error" ? event.error : event.message;
+	assert.deepEqual(output.requiredConnector, { name: calendarServer, callCount, errorCount });
 }
 
 function assertFixturePrompt(first) {
@@ -459,9 +472,8 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 });
 
 test("required Calendar terminal events report unique call and error counts", async (t) => {
-	const listEvents = "mcp__claude_ai_Google_Calendar__list_events";
-	const success = [listEvents, false];
-	const failure = [listEvents, true];
+	const success = [listCalendarEvents, false];
+	const failure = [listCalendarEvents, true];
 	for (const row of [
 		{ name: "no Calendar calls", results: [], callCount: 0, errorCount: 0 },
 		{ name: "all Calendar calls fail despite a ToolSearch success", results: [["ToolSearch", false], failure, failure], callCount: 2, errorCount: 2, refusal: true },
@@ -480,15 +492,8 @@ test("required Calendar terminal events report unique call and error counts", as
 							yield message;
 							if (message.type !== "system") continue;
 							for (const [i, [name, is_error]] of row.results.entries()) {
-								const id = `toolu_${i}`;
-								yield {
-									type: "assistant",
-									message: { content: [{ type: "tool_use", id, name, input: {} }] },
-								};
-								const result = {
-									type: "user",
-									message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: "fixture" }] },
-								};
+								const [call, result] = sdkToolResultMessages(`toolu_${i}`, name, is_error);
+								yield call;
 								yield result;
 								if (row.repeatResult && i === 0) yield result;
 							}
@@ -501,12 +506,74 @@ test("required Calendar terminal events report unique call and error counts", as
 			const result = await turn(id);
 			if (row.refusal) assertRequiredRefusal(result, "calendar");
 			else assert.equal(result?.type, "done");
-			const message = result.type === "error" ? result.error : result.message;
-			assert.deepEqual(message.requiredConnector, {
-				name: calendarServer,
-				callCount: row.callCount,
-				errorCount: row.errorCount,
-			});
+			assertCalendarCounts(result, row.callCount, row.errorCount);
+		});
+	}
+});
+
+test("required Calendar counts survive an interruption before the SDK result", { timeout: 5000 }, async (t) => {
+	for (const reason of ["error", "aborted"]) {
+		await t.test(reason, async (t) => {
+			const { turn } = fixture(t, [calendar]);
+			const id = "interrupted-calendar";
+			const messages = [
+				{ type: "system", subtype: "init", session_id: randomUUID(), mcp_servers: [{ name: calendarServer, status: "connected" }] },
+				...sdkToolResultMessages("calendar-1", listCalendarEvents, true),
+			];
+			const controller = new AbortController();
+			const held = heldSdkQuery(messages);
+			t.after(() => held.release());
+			__testSetSdkQueryFactory(() => reason === "aborted" ? held.query : fakeSdkQuery([...messages, new Error("fixture SDK exit")]));
+			setSessionConnectorScope(id, "required-google-calendar");
+			const outcome = turn(id, undefined, { signal: controller.signal });
+			if (reason === "aborted") {
+				await held.record.entered;
+				controller.abort();
+			}
+			const event = await outcome;
+			assert.equal(event?.type, "error");
+			assert.equal(event.reason, reason);
+			assertCalendarCounts(event, 1, 1);
+		});
+	}
+});
+
+test("required Calendar counts follow Pi terminal streams across a bridged tool", { timeout: 5000 }, async (t) => {
+	for (const row of [
+		{ name: "successful read then no read", firstError: false },
+		{ name: "failed read then no read", firstError: true, refusal: true },
+		{ name: "failed read then successful read", firstError: true, retry: true },
+	]) {
+		await t.test(row.name, async (t) => {
+			const { start, turn } = fixture(t, [calendar]);
+			const id = "continued-calendar";
+			const echo = { type: "tool_use", id: "echo-1", name: "mcp__custom-tools__echo", input: { value: "fixture" } };
+			const held = heldSdkQuery([
+				{ type: "system", subtype: "init", session_id: randomUUID(), mcp_servers: [{ name: calendarServer, status: "connected" }] },
+				...sdkToolResultMessages("calendar-1", listCalendarEvents, row.firstError),
+				{ type: "assistant", message: { content: [echo] } },
+				{ type: "stream_event", event: { type: "message_stop" } },
+			]);
+			t.after(() => held.release());
+			__testSetSdkQueryFactory(() => held.query);
+			setSessionConnectorScope(id, "required-google-calendar");
+			const prompt = user("fixture prompt");
+			const first = await terminal(start(id, [prompt]));
+			assert.equal(first?.type, "done");
+			assert.equal(first.reason, "toolUse");
+			const second = turn(id, [prompt, first.message, {
+				role: "toolResult", toolCallId: echo.id, toolName: "echo", isError: false,
+				content: [{ type: "text", text: "fixture" }], timestamp: Date.now(),
+			}]);
+			held.release([
+				...(row.retry ? sdkToolResultMessages("calendar-2", listCalendarEvents, false) : []),
+				{ type: "result", subtype: "success", result: "[]" },
+			]);
+			const event = await second;
+			if (row.refusal) assertRequiredRefusal(event, "calendar");
+			else assert.equal(event?.type, "done");
+			assertCalendarCounts(first, 1, Number(row.firstError));
+			assertCalendarCounts(event, Number(Boolean(row.retry)), 0);
 		});
 	}
 });

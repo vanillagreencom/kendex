@@ -14,7 +14,7 @@ import {
 	type ClaudeAccountRoute,
 	type ClaudeAccountRouterV1,
 } from "./account-router.js";
-import { ensureTurnStarted, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, updateTurnOutputModel } from "./assistant-stream.js";
+import { endCurrentStream, ensureTurnStarted, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, updateTurnOutputModel } from "./assistant-stream.js";
 import { getExtensionApi, safeNotify } from "./bridge-state.js";
 import { type Config } from "./config.js";
 import { RequiredConnectorUnavailable } from "./connector-runtime.js";
@@ -122,12 +122,11 @@ export async function consumeQuery(
 ): Promise<ConsumeQueryResult> {
 	let capturedSessionId: string | undefined;
 	let requiredServerStatus: "pending" | "connected" | undefined;
-	let requiredCallCount = 0;
-	let requiredErrorCount = 0;
+	let requiredToolOutcome: "failed" | "succeeded" | undefined;
 	const observeRequiredResult = required && ((name: string, isError: boolean) => {
 		if (!name.startsWith(required.toolNamespace)) return;
-		requiredCallCount++;
-		if (isError) requiredErrorCount++;
+		if (requiredToolOutcome !== "succeeded") requiredToolOutcome = isError ? "failed" : "succeeded";
+		queryCtx.noteRequiredConnectorResult(isError);
 	});
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
@@ -190,12 +189,9 @@ export async function consumeQuery(
 					holdFailure(undefined);
 				}
 				if (required) {
-					Object.assign(queryCtx.turnOutput, {
-						requiredConnector: { name: required.name, callCount: requiredCallCount, errorCount: requiredErrorCount },
-					});
 					try {
 						if (message.subtype === "success" && !message.is_error && !failure) {
-							if (requiredCallCount > 0 && requiredErrorCount === requiredCallCount) throw new RequiredConnectorUnavailable("calendar");
+							if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
 							if (requiredServerStatus !== "connected") {
 								const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required.name);
 								if (wasAborted()) break;
@@ -245,9 +241,7 @@ export async function consumeQuery(
 						queryCtx.handledTerminalError = true;
 						queryCtx.turnOutput.stopReason = "error";
 						queryCtx.turnOutput.errorMessage = errors;
-						queryCtx.currentPiStream?.push({ type: "error", reason: "error", error: queryCtx.turnOutput });
-						queryCtx.currentPiStream?.end();
-						queryCtx.currentPiStream = null;
+						endCurrentStream(queryCtx, { type: "error", reason: "error", error: queryCtx.turnOutput });
 					}
 					// Other non-success subtypes (error_max_turns,
 					// error_during_execution) surface at completion via the held

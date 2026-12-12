@@ -4,7 +4,7 @@
 
 ### 5.2.12
 
-- When a required Calendar query returns its result, the terminal assistant message includes `requiredConnector` with the connector `name`, `callCount`, and `errorCount`, including when no Calendar call ran.
+- Each turn of a running required Calendar query includes `requiredConnector` on its terminal assistant message, with the connector `name`, `callCount`, and `errorCount`. The counts include zero-call and interrupted turns.
 
 ### 5.2.11
 

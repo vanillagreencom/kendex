@@ -1,4 +1,4 @@
-import { calculateCost, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { calculateCost, type AssistantMessage, type AssistantMessageEvent, type Model } from "@earendil-works/pi-ai";
 import { type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { appendIntegrityEntry, safeNotify } from "./bridge-state.js";
 import { connectorResultByteSize, recordConnectorCallResult } from "./connector-audit.js";
@@ -62,8 +62,19 @@ export function finalizeCurrentStream(stopReason?: string, c: QueryContext = ctx
 	debug(() => `provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({stopReason: turnOutput.stopReason, error: turnOutput.errorMessage})}`);
 	if (!c.turnStarted) ensureTurnStarted(c);
 	const reason = stopReason === "length" ? "length" : "stop";
-	c.currentPiStream.push({ type: "done", reason, message: c.turnOutput });
-	c.currentPiStream.end();
+	endCurrentStream(c, { type: "done", reason, message: turnOutput });
+}
+
+export function endCurrentStream(c: QueryContext, event: Extract<AssistantMessageEvent, { type: "done" | "error" }>): void {
+	const stream = c.currentPiStream;
+	if (!stream) return;
+	const requiredConnector = c.takeRequiredConnectorCounts();
+	if (requiredConnector) {
+		const output = event.type === "done" ? event.message : event.error;
+		Object.assign(output, { requiredConnector });
+	}
+	stream.push(event);
+	stream.end();
 	c.currentPiStream = null;
 }
 
@@ -110,9 +121,7 @@ export function endToolUseTurn(c: QueryContext): void {
 		if (block?.type === "toolCall" && typeof block.id === "string") c.markToolCallForwarded(block.id);
 	}
 	c.turnOutput.stopReason = "toolUse";
-	c.currentPiStream.push({ type: "done", reason: "toolUse", message: c.turnOutput });
-	c.currentPiStream.end();
-	c.currentPiStream = null;
+	endCurrentStream(c, { type: "done", reason: "toolUse", message: c.turnOutput });
 }
 
 export function cancelScheduledToolUseEnd(c: QueryContext): void {

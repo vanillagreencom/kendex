@@ -470,6 +470,41 @@ export class QueryContext {
 	turnStarted = false;
 	turnSawStreamEvent = false;
 	turnSawToolCall = false;
+	private requiredConnectorName: string | undefined;
+	private requiredConnectorCounts: { name: string; callCount: number; errorCount: number } | undefined;
+
+	beginConnectorAttempt(name: string | undefined): void {
+		this.requiredConnectorName = name;
+		// A queued steer can start another child on the same Pi stream.
+		this.currentRequiredConnectorCounts();
+	}
+
+	noteRequiredConnectorResult(isError: boolean): void {
+		const counts = this.currentRequiredConnectorCounts();
+		if (!counts) return;
+		counts.callCount++;
+		if (isError) counts.errorCount++;
+	}
+
+	takeRequiredConnectorCounts() {
+		const counts = this.currentRequiredConnectorCounts();
+		// The terminal message owns these counts. Even a result that arrives
+		// before the next Pi stream opens must start a fresh report.
+		this.requiredConnectorCounts = undefined;
+		return counts;
+	}
+
+	clearRequiredConnectorCounts(): void {
+		this.requiredConnectorName = undefined;
+		this.requiredConnectorCounts = undefined;
+	}
+
+	private currentRequiredConnectorCounts() {
+		if (this.requiredConnectorName !== undefined) {
+			this.requiredConnectorCounts ??= { name: this.requiredConnectorName, callCount: 0, errorCount: 0 };
+		}
+		return this.requiredConnectorCounts;
+	}
 
 	get turnBlocks(): Array<any> {
 		if (!this.turnOutput) throw new Error("turn-state-uninitialized=turnBlocks\nturnBlocks accessed before resetTurnState");
