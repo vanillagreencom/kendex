@@ -2550,6 +2550,85 @@ fn usage_body(session: (u64, u64), weekly: (u64, u64), scoped: &[(&str, u64, u64
     })
 }
 
+const GATEWAY_BUDGET_ROW: &str = "account=vercel-ai-gateway\tharness=pi\tpool=gateway";
+
+#[test]
+fn gateway_lane_pick_judges_only_the_provider_weekly_budget() {
+    let producer = Producer::new();
+    let env = producer.env(true, &[]);
+    let reset = stamp(now() + 86_400);
+    let copilot = format!("account={}\tharness=pi\tmonthly-pct=0\n", producer.pi());
+    let rows = [
+        (
+            format!("{GATEWAY_BUDGET_ROW}\tstatus=ok\tgateway-weekly-pct=20"),
+            "lane",
+            0,
+            vec![
+                ("config_dir", json!("vercel-ai-gateway")),
+                ("pool", json!("gateway")),
+                ("binding_bucket", json!("weekly")),
+                ("binding_resets_at", Value::Null),
+            ],
+        ),
+        (
+            format!(
+                "{GATEWAY_BUDGET_ROW}\tstatus=ok\tgateway-weekly-pct=100\tgateway-weekly-resets={reset}"
+            ),
+            "none",
+            3,
+            vec![("walled_resets_at", json!(reset))],
+        ),
+        (
+            format!("{GATEWAY_BUDGET_ROW}\tstatus=no_usage_data\tdetail=budget unread"),
+            "unmeasured",
+            5,
+            vec![("provider", json!("vercel-ai-gateway"))],
+        ),
+        (
+            String::new(),
+            "unmeasured",
+            5,
+            vec![("provider", json!("vercel-ai-gateway"))],
+        ),
+    ];
+    for (row, answer, exit, fields) in rows {
+        producer.plant_provider(&format!("{copilot}{row}\n"));
+        let pick = producer.pick(
+            &env,
+            &[
+                "--harness",
+                "pi",
+                "--native-model",
+                "vercel-ai-gateway/google/gemini-4-neon",
+            ],
+        );
+        assert_eq!(pick["answer"], json!(answer), "{row}: {pick}");
+        assert_eq!(pick["exit"], json!(exit), "{row}: {pick}");
+        for (field, value) in fields {
+            assert_eq!(pick["record"][field], value, "{row}: {pick}");
+        }
+    }
+}
+
+#[test]
+fn gateway_budget_is_never_copilot_capacity() {
+    let producer = Producer::new();
+    let env = producer.env(true, &[]);
+    producer.plant_provider(&format!(
+        "{GATEWAY_BUDGET_ROW}\tstatus=ok\tgateway-weekly-pct=20\n"
+    ));
+    let pick = producer.pick(
+        &env,
+        &[
+            "--harness",
+            "pi",
+            "--native-model",
+            "github-copilot/gpt-test",
+        ],
+    );
+    assert_eq!(pick["answer"], json!("unmeasured"), "{pick}");
+}
+
 /// One question to the judge and its answer: the question, the answer's
 /// word, the exit the shell `lanes pick` verb this judge replaces gave on
 /// the same world (`retained`, recorded from a run of that verb) and the

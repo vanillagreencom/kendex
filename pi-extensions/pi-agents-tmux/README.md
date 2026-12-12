@@ -69,21 +69,22 @@ Streamed tool rows keep only the static call preview in the transcript.
 The `model` field accepts a class, `inherit`, a provider-qualified family such as `anthropic/sonnet`, or an exact Pi model id.
 
 - An exact id can contain `/` after the provider, as in `openrouter/anthropic/claude-sonnet-4`.
+- Under the built-in class table, a class request keeps the parent model and thinking level when the parent's provider has no usable class member from the same model maker.
 - Unknown model access or capacity keeps the native parent or child default and prints one warning per extension session.
 - kendex must be on Pi's PATH for class and family resolution.
 - With kendex absent, only inherit and one uniquely authenticated exact registry match can start; other requests refuse before child startup.
 
 The `subagent` tool accepts an optional `model` on a single call.
 
-- It replaces the agent file's model for that call and uses the same grammar, including `light:medium`.
-- An unresolvable call model falls back to the agent file's model and prints one warning per extension session.
-- `subagentModelSource` set to `parent` keeps parent precedence.
+- It takes precedence over the agent file and `subagentModelSource` for that call. It uses the same grammar, including `light:medium`.
+- An unresolvable call model falls back to the configured model source and prints one warning per extension session.
+- A call that names or resolves to a refused model stops before child startup and names the selector and the setting.
 - A reused live pane keeps its current model. To start fresh with the call model:
   1. Stop the pane.
   2. Use `forceSpawn`.
 - Omitting `model` keeps the agent file and settings behavior.
 
-An absent agent model or `subagentModelSource` set to `parent` requests inheritance. The parent model remains in runtime context. `/agents:start` and `/agents:send` use the same authenticated registry as tool dispatch.
+With no call model, an absent agent model or `subagentModelSource` set to `parent` requests inheritance. `/agents:start` and `/agents:send` use the same authenticated registry as tool dispatch.
 
 An agent is a markdown file whose YAML frontmatter holds `name` and `description`, and optionally `model` (with an optional `:effort` suffix), `effort` (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`; passed to the child as `--thinking` when the selected raw model carries no suffix; `off` passes nothing, so the child runs at Pi's default level), `deny-tools`, `pane`, `color` and `allowed-subagents`.
 
@@ -112,6 +113,7 @@ Open `/extensions:settings`; settings appear under the **Agents (tmux)** tab. Pr
 
 - `enabled`: package toggle.
 - `maxConcurrency`, `bgTaskTimeoutMs`, `subagentModelSource`, `subagentThinkingSource`: how background children run and which model and thinking level they take.
+- `subagentRefusedModelSelectors`: comma-separated exact `provider/model` selectors or prefixes ending in `*`. Matching models cannot start a helper or receive a new task in a live pane. Trusted projects can add selectors to the user list.
 - `bgTaskTimeoutMs` defaults to 7200000 (2 hours) and also applies to headless pane agents. Nonpositive values use the default deadline instead of disabling it.
 - `reusedSessionBudgetThreshold`, `reusedSessionContextLimitTokens`: the context estimate that starts a fresh background agent instead of reusing a saved session. These budget settings use the child working directory. The former `reusedSessionBudgetPolicy` setting is read with a migration warning; remove it.
 - `dashboard`, `quietInlineWhenDashboard`, `dashboardMaxItems`, `dashboardCollapsed`, `animateSpinners`, `collapsedItemCount`, `glyphStyle`, `treeStyle`: the dashboard card and inline rendering.

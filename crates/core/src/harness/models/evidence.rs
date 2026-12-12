@@ -8,6 +8,10 @@ use crate::model::HarnessId;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "evidence_tests.rs"]
+mod tests;
+
 /// Version required by both request transports and every response.
 pub const PROTOCOL: &str = "model-resolution-v1";
 /// One available or policy-denied chat model from a documented list.
@@ -128,7 +132,7 @@ pub struct RuntimeContext {
     pub default: HarnessModelPath,
     /// Model-specific capacity receipts supplied by the runtime's judge.
     pub capacity: Vec<ModelCapacityEvidence>,
-    /// Confirmed unavailable or walled selectors. This finite set bounds retries.
+    /// Confirmed unavailable or walled selectors. A trailing `*` matches a prefix.
     pub rejected: Vec<String>,
     /// Root native turn observation supplied by the Claude runtime caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +259,35 @@ impl RuntimeContext {
                 Some(_) => SelectorChange::Changed,
             })
     }
+    fn rejection_for(&self, selector: &str) -> Option<Diagnostic> {
+        self.rejected
+            .iter()
+            .map(|rule| rule.trim())
+            .find(|rule| {
+                *rule == selector
+                    || rule
+                        .strip_suffix('*')
+                        .is_some_and(|prefix| selector.starts_with(prefix))
+            })
+            .map(|rule| Diagnostic {
+                code: "model-rejected".into(),
+                source: Some("runtime:rejected".into()),
+                cause: Some(format!("selector={selector} rejected={rule}")),
+            })
+    }
+    fn observed_rejection(&self) -> Option<Diagnostic> {
+        let HarnessModelPath::ObservedSessionOrDefault {
+            selector,
+            provider,
+            id,
+            ..
+        } = &self.default
+        else {
+            return None;
+        };
+        self.rejection_for(selector)
+            .or_else(|| self.rejection_for(&format!("{}/{}", provider.as_ref()?, id.as_ref()?)))
+    }
     fn capacity_for(&self, selector: &str) -> ModelCapacityEvidence {
         self.capacity
             .iter()
@@ -280,6 +313,13 @@ impl RuntimeContext {
             })
     }
 }
+fn refused_by_policy(mut diagnostics: Vec<Diagnostic>, rejection: Diagnostic) -> ModelResolution {
+    diagnostics.push(rejection);
+    ModelResolution::Refused {
+        code: "model-unavailable".into(),
+        diagnostics,
+    }
+}
 fn default_result(
     request: &ModelRequest,
     context: &RuntimeContext,
@@ -295,12 +335,12 @@ fn default_result(
             }],
         },
         HarnessModelPath::NativeDefault | HarnessModelPath::ObservedSessionOrDefault { .. } => {
+            if let Some(rejection) = context.observed_rejection() {
+                return refused_by_policy(diagnostics, rejection);
+            }
             let mut path = context.default.clone();
             if let HarnessModelPath::ObservedSessionOrDefault { selector, id, .. } = &path {
-                if excluded(selector)
-                    || id.as_ref().is_some_and(|id| excluded(id))
-                    || context.rejected.contains(selector)
-                {
+                if excluded(selector) || id.as_ref().is_some_and(|id| excluded(id)) {
                     return ModelResolution::Refused {
                         code: "model-unavailable".into(),
                         diagnostics,
@@ -354,12 +394,21 @@ fn usable(context: &RuntimeContext, model: &AvailableModel) -> bool {
         && model.chat
         && context.providers.contains(&model.provider)
         && !excluded(&model.id)
-        && !context
-            .rejected
-            .contains(&native_selector(context.harness, model))
-        && !context
-            .rejected
-            .contains(&format!("{}/{}", model.provider, model.id))
+        && model_rejection(context, model).is_none()
+}
+fn model_rejection(context: &RuntimeContext, model: &AvailableModel) -> Option<Diagnostic> {
+    context
+        .rejection_for(&format!("{}/{}", model.provider, model.id))
+        .or_else(|| context.rejection_for(&native_selector(context.harness, model)))
+}
+fn rejected_member(context: &RuntimeContext, request: &ModelRequest) -> Option<Diagnostic> {
+    let ModelListEvidence::Complete { models, .. } = &context.models else {
+        return None;
+    };
+    models
+        .iter()
+        .filter(|model| requested_member(request, model).is_some())
+        .find_map(|model| model_rejection(context, model))
 }
 fn requested_member(
     request: &ModelRequest,
@@ -433,6 +482,9 @@ fn resolve_explicit(
     if let Some((model, _)) = members.first() {
         return select(request, context, model, None, source, diagnostics);
     }
+    if let Some(rejection) = rejected_member(context, request) {
+        return refused_by_policy(diagnostics, rejection);
+    }
     ModelResolution::Refused {
         code: "model-unavailable".into(),
         diagnostics,
@@ -455,8 +507,28 @@ pub(super) fn resolve(
         };
     }
     if matches!(request, ModelRequest::Inherit) {
+        if let Some(rejection) = context.observed_rejection() {
+            return refused_by_policy(diagnostics, rejection);
+        }
         return ModelResolution::Inherit;
     }
+    if matches!(
+        request,
+        ModelRequest::Exact { .. } | ModelRequest::NativeFamily { .. }
+    ) && let Some(rejection) = context.rejection_for(&request.selector())
+    {
+        return refused_by_policy(diagnostics, rejection);
+    }
+    let request = if let ModelRequest::Exact { selector } = request
+        && excluded(selector)
+    {
+        diagnostics.push(diagnostic("excluded-haiku"));
+        &ModelRequest::Class {
+            class: ModelClass::Fast,
+        }
+    } else {
+        request
+    };
     if context.harness == HarnessId::Cursor {
         return ModelResolution::Refused {
             code: "model-runtime-unsupported".into(),
@@ -509,30 +581,88 @@ pub(super) fn resolve(
             }
         }
     }
-    let mut stable = candidates;
-    stable.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
+    resolve_unclassified(request, context, source, candidates, diagnostics)
+}
+
+fn resolve_unclassified(
+    request: &ModelRequest,
+    context: &RuntimeContext,
+    source: &str,
+    mut candidates: Vec<&AvailableModel>,
+    mut diagnostics: Vec<Diagnostic>,
+) -> ModelResolution {
+    candidates.sort_by(|a, b| a.provider.cmp(&b.provider).then_with(|| a.id.cmp(&b.id)));
     let observed = context.default.selector();
-    if let Some(model) = stable
+    if let Some(model) = candidates
         .iter()
         .find(|m| m.is_default)
         .or_else(|| {
-            stable
+            candidates
                 .iter()
                 .find(|m| observed == Some(native_selector(context.harness, m).as_str()))
         })
-        .or_else(|| stable.first())
+        .or_else(|| candidates.first())
     {
         diagnostics.push(diagnostic("unclassified-model"));
         return select(request, context, model, None, source, diagnostics);
     }
     diagnostics.push(Diagnostic {
         code: "model-availability-unknown".into(),
-        source: Some(source.clone()),
+        source: Some(source.into()),
         cause: Some(
             "complete list has no usable explicit candidate; native default is separate".into(),
         ),
     });
     default_result(request, context, diagnostics)
+}
+
+fn model_maker<'a>(provider: &'a str, id: &'a str) -> &'a str {
+    if let Some((maker, _)) = id.split_once('/') {
+        return maker;
+    }
+    match family::vendor(id) {
+        Some(family::Vendor::Claude) => "anthropic",
+        Some(family::Vendor::Gpt) => "openai",
+        None => provider,
+    }
+}
+
+fn pi_parent_maker(context: &RuntimeContext) -> Option<(&str, &str)> {
+    if context.harness != HarnessId::Pi {
+        return None;
+    }
+    let HarnessModelPath::ObservedSessionOrDefault {
+        selector,
+        provider,
+        id,
+        ..
+    } = &context.default
+    else {
+        return None;
+    };
+    let (provider, id) = provider
+        .as_deref()
+        .zip(id.as_deref())
+        .or_else(|| selector.split_once('/'))?;
+    Some((provider, model_maker(provider, id)))
+}
+
+fn class_priority(
+    context: &RuntimeContext,
+    model: &AvailableModel,
+    session_vendor: Option<family::Vendor>,
+) -> (usize, bool) {
+    let provider_rank = if context.current_provider.as_ref() == Some(&model.provider) {
+        0
+    } else {
+        1 + context
+            .providers
+            .iter()
+            .position(|provider| provider == &model.provider)
+            .unwrap_or(context.providers.len())
+    };
+    let different_vendor = session_vendor.is_some() && family::vendor(&model.id) != session_vendor;
+    (provider_rank, different_vendor)
 }
 
 fn resolve_class(
@@ -546,6 +676,7 @@ fn resolve_class(
     let ModelRequest::Class { class } = request else {
         unreachable!("class walk requires a class request");
     };
+    let parent_maker = pi_parent_maker(context);
     let session_vendor = match &context.default {
         HarnessModelPath::ObservedSessionOrDefault { id, selector, .. } => {
             family::vendor(id.as_deref().unwrap_or(selector))
@@ -572,32 +703,33 @@ fn resolve_class(
         };
         let mut members: Vec<_> = candidates
             .iter()
+            .filter(|model| {
+                override_request.is_some()
+                    || parent_maker.is_none_or(|(provider, maker)| {
+                        model.provider == provider
+                            && model_maker(&model.provider, &model.id) == maker
+                    })
+            })
             .filter_map(|model| match &override_request {
                 Some(request) => requested_member(request, model).map(|release| (*model, release)),
                 None => family::matches(&model.provider, &model.id, row)
                     .map(|release| (*model, Some(release))),
             })
             .collect();
-        members.sort_by(|(a, ar), (b, br)| {
-            let priority = |model: &AvailableModel| {
-                if context.current_provider.as_ref() == Some(&model.provider) {
-                    0
+        if let Some(request) = &override_request
+            && let Some(rejection) = context.rejection_for(&request.selector()).or_else(|| {
+                if members.is_empty() {
+                    rejected_member(context, request)
                 } else {
-                    1 + context
-                        .providers
-                        .iter()
-                        .position(|p| p == &model.provider)
-                        .unwrap_or(context.providers.len())
+                    None
                 }
-            };
-            priority(a)
-                .cmp(&priority(b))
-                .then_with(|| {
-                    let preferred = |model: &AvailableModel| {
-                        session_vendor.is_some() && family::vendor(&model.id) == session_vendor
-                    };
-                    preferred(b).cmp(&preferred(a))
-                })
+            })
+        {
+            return Some(refused_by_policy(std::mem::take(diagnostics), rejection));
+        }
+        members.sort_by(|(a, ar), (b, br)| {
+            class_priority(context, a, session_vendor)
+                .cmp(&class_priority(context, b, session_vendor))
                 .then_with(|| br.cmp(ar))
                 .then_with(|| a.provider.cmp(&b.provider))
                 .then_with(|| a.id.cmp(&b.id))
@@ -626,7 +758,10 @@ fn resolve_class(
             ));
         }
     }
-    None
+    parent_maker.map(|_| {
+        diagnostics.push(diagnostic("class-maker-unavailable"));
+        default_result(request, context, std::mem::take(diagnostics))
+    })
 }
 
 /// Response envelope consumed by native dispatch and shell callers.

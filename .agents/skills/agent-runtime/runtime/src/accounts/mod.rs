@@ -210,7 +210,7 @@ pub struct AccountRow {
     session_age_s: Option<f64>,
     pub credits: Option<Value>,
     /// The pool the row spends: `plan` where the listing named none,
-    /// `copilot`, `api-credit` or `cloud-credit` for a grant.
+    /// `copilot`, `gateway`, `api-credit` or `cloud-credit` for a grant.
     pub pool: String,
     pub plan_ends: PlanEnd,
     pub reserved: bool,
@@ -301,6 +301,14 @@ pub fn names(alias: &str, config_dir: &str, name: &str) -> bool {
 }
 
 impl AccountRow {
+    fn bills(&self, harness: Harness, pool: &str) -> bool {
+        self.harness == harness
+            && match (self.pool.as_str(), pool) {
+                ("api-credit" | "gateway", _) | (_, "api-credit" | "gateway") => self.pool == pool,
+                _ => true,
+            }
+    }
+
     /// The number of lanes the provider reports across repositories.
     pub fn provider_lanes(&self) -> Option<u32> {
         self.provider_lanes
@@ -818,9 +826,7 @@ impl Roster {
     /// Whether an account bills the harness and pool a pick would judge
     /// (`owed_wall`'s roster check).
     pub fn bills(&self, billed: Harness, pool: &str) -> bool {
-        self.rows
-            .iter()
-            .any(|r| r.harness == billed && ((r.pool == "api-credit") == (pool == "api-credit")))
+        self.rows.iter().any(|row| row.bills(billed, pool))
     }
 }
 
@@ -1192,6 +1198,10 @@ fn prefer(own: AccountRow, provider: AccountRow, billed: Harness, model: &str) -
 fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountRow {
     let (through, detail) = match pool {
         "api-credit" => ("local", "no provider API-credit row"),
+        "gateway" => (
+            "local",
+            "no provider row measures the vercel-ai-gateway budget",
+        ),
         "copilot" => (
             "stated",
             "no lane host row and no AGENT_RUNTIME_COPILOT_POOL entry reads a Copilot pool for this account",
@@ -1238,7 +1248,8 @@ fn unmeasured_row(dir: &str, pool: &str, settings: &AccountSettings) -> AccountR
 
 /// A launch whose model's provider nothing bills ([`Harness::billed`]'s
 /// `None`: a Pi model naming no provider, or one other than
-/// `pi-claude/`, `openai-codex/`, `github-copilot/` and `anthropic/`) is
+/// `pi-claude/`, `openai-codex/`, `github-copilot/`, `anthropic/` and
+/// `vercel-ai-gateway/`) is
 /// refused at exit 5 in both forms before any row is read, since nothing
 /// measures what it spends and an unmeasured pool is never room. The chooser's answer
 /// carries the chooser's refusal; the named answer carries none
@@ -2394,10 +2405,15 @@ impl PickAnswer {
             PickAnswer::Retired { judged, .. } => ("retired", judged.record()),
             PickAnswer::Excluded(j) => ("excluded", j.record()),
             PickAnswer::Unmeasured(j) => ("unmeasured", j.record()),
-            PickAnswer::ProviderUnmeasured { harness, model, .. } => (
-                "unmeasured",
-                json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}}),
-            ),
+            PickAnswer::ProviderUnmeasured { harness, model, .. } => {
+                let mut record = json!({"harness": harness, "model": model, "refusal": {"cause": "provider-unmeasured", "retry_at": Value::Null}});
+                if harness.pool(model) == "gateway"
+                    && let Some((provider, _)) = model.split_once('/')
+                {
+                    record["provider"] = json!(provider);
+                }
+                ("unmeasured", record)
+            }
             PickAnswer::Unbilled { harness, model } => {
                 ("unmeasured", json!({"harness": harness, "model": model}))
             }
@@ -2855,8 +2871,7 @@ fn resolved(
 /// Whether a resolved row is billed under the launch's harness `billed`
 /// and spends the request's pool.
 fn candidate(row: &AccountRow, billed: Harness, req: &PickRequest) -> bool {
-    let api_credit = req.harness.pool(req.model.as_deref().unwrap_or("")) == "api-credit";
-    row.harness == billed && ((row.pool == "api-credit") == api_credit)
+    row.bills(billed, req.harness.pool(req.model.as_deref().unwrap_or("")))
 }
 
 /// The resolved rows a choice among accounts for `req` judges: the
@@ -2955,11 +2970,9 @@ pub fn pick(
     };
     let rows = &rows;
     let pool = req.harness.pool(model);
-    let api_credit = pool == "api-credit";
-    // A pool nobody measured is a read to repair, never a window to wait
-    // out: the API grant's and the Pi Copilot pool's answer alike. A pool
-    // whose every row was left out by name is a pool with no candidate.
-    let grant_pool = api_credit || (req.harness == Harness::Pi && pool == "copilot");
+    // The named Pi pools need a reading specific to the model's provider.
+    let provider_pool =
+        req.harness == Harness::Pi && matches!(pool, "api-credit" | "copilot" | "gateway");
     if let Some(lane) = &req.lane {
         let canon = wall::canon(lane);
         return match rows
@@ -2967,7 +2980,7 @@ pub fn pick(
             .find(|r| r.canon == canon && candidate(r, billed, req))
         {
             Some(row) => named(row, req, naming, facts, settings, now),
-            None if grant_pool => named(
+            None if provider_pool => named(
                 &unmeasured_row(lane, pool, settings),
                 req,
                 naming,
@@ -3033,7 +3046,7 @@ pub fn pick(
     }
     let walled: Vec<&Judged> = judged.iter().filter(|j| j.verdict == "walled").collect();
     let unmeasured = judged.iter().filter(|j| j.verdict == "unmeasured").count() as u32;
-    if grant_pool && walled.is_empty() && (candidates == 0 || unmeasured > 0) {
+    if provider_pool && walled.is_empty() && (candidates == 0 || unmeasured > 0) {
         return PickAnswer::ProviderUnmeasured {
             harness: req.harness,
             model: model.to_owned(),

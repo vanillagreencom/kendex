@@ -479,21 +479,7 @@ pub fn resolve_model(
             }
         }
         ResolutionContext::Runtime(context) => {
-            if let ModelRequest::Exact { selector } = request
-                && excluded(selector)
-            {
-                diagnostics.push(diagnostic("excluded-haiku"));
-                evidence::resolve(
-                    &ModelRequest::Class {
-                        class: ModelClass::Fast,
-                    },
-                    context,
-                    overrides,
-                    diagnostics,
-                )
-            } else {
-                evidence::resolve(request, context, overrides, diagnostics)
-            }
+            evidence::resolve(request, context, overrides, diagnostics)
         }
     }
 }

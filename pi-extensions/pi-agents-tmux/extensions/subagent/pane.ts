@@ -37,6 +37,7 @@ export const PI_SUBAGENT_CHILD_PANE_ENV = "PI_SUBAGENT_CHILD_PANE";
 import { piUserDir, projectSettingsPath } from "./package-config.js";
 import {
 	selectedEffortForAgent,
+	checkReusableModelPolicy,
 	selectedModelForAgent,
 	resolveAgentModel,
 	type AgentModelRegistry,
@@ -836,6 +837,7 @@ export async function writeLauncher(
 	model: string | undefined,
 	thinkingLevel: string | undefined,
 	activeTools?: string[],
+	passThinkingOff = false,
 ): Promise<{ sessionFile: string; promptFile: string; launcherFile: string }> {
 	const dir = runtimeRoot;
 	const safeName = safeFileName(agent.name);
@@ -859,7 +861,7 @@ export async function writeLauncher(
 	// The same choice the one-shot runner makes: the parent's level, the model
 	// id's `:level` suffix, or the agent's own `effort` key, in that order.
 	const effort = selectedEffortForAgent(agent, model, thinkingLevel);
-	if (effort && effort !== "off") args.push("--thinking", effort);
+	if (effort && (effort !== "off" || passThinkingOff)) args.push("--thinking", effort);
 	const selectedTools = selectedToolsForAgent(agent, cwd, ["complete_subagent"], activeTools);
 	if (selectedTools && selectedTools.length > 0) args.push("--tools", selectedTools.join(","));
 
@@ -916,16 +918,17 @@ export async function ensurePersistentPane(
 
 		const existing = registry[agent.name];
 		if (existing && (await paneExists(existing.paneId))) {
+			checkReusableModelPolicy(agent, existing.model, cwd);
 			await assertPaneCwdReusable(existing, cwd);
 			entry = existing;
 			reusedExisting = true;
 			return;
 		}
 
-		const selectedModel = await resolveAgentModel(agent, parentModel, cwd, modelRegistry, execCapture);
-		const selectedThinking = selectedThinkingLevelForAgent(parentThinkingLevel, cwd);
+		const { model: selectedModel, useParentThinking } = await resolveAgentModel(agent, parentModel, cwd, modelRegistry, execCapture);
+		const selectedThinking = selectedThinkingLevelForAgent(parentThinkingLevel, cwd, useParentThinking);
 		const selectedEffort = selectedEffortForAgent(agent, selectedModelForAgent(agent, parentModel, cwd), selectedThinking);
-		const paths = await writeLauncher(runtimeRoot, parentSessionId, cwd, agent, selectedModel, selectedEffort, activeTools);
+		const paths = await writeLauncher(runtimeRoot, parentSessionId, cwd, agent, selectedModel, selectedEffort, activeTools, selectedThinking === "off");
 		const windowName = `agent:${agent.name}`;
 		primaryPaneId = await getPrimaryPaneId();
 		layoutGroup = nextLayoutGroup(registry);

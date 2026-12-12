@@ -3039,8 +3039,8 @@ fn judge_opened(
     let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
     let hosted = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_));
     let owns = |name: &str| (hosted && name == "ssh") || target.owns(name);
-    let (foreground, state) =
-        match operation.read_pane(&pane, harness, &owns, opened.identity.as_ref())? {
+    let (foreground, mut state, screen) =
+        match operation.read_pane_screen(&pane, harness, &owns, opened.identity.as_ref())? {
             Reading::Live(read) => read,
             Reading::Gone => {
                 return launch_pane_gone(
@@ -3115,6 +3115,17 @@ fn judge_opened(
         )?;
         outcome.annotate("reconcile", json!("launch"));
         return Ok(outcome);
+    }
+    // Pi's session_start event carries session context without the terminal
+    // state needed to identify a startup screen holding the brief.
+    if harness == Harness::Pi
+        && let agent_runtime::observe::State::Unjudged { cause } = &mut state
+        && cause.as_str() == "composer-undrawn"
+        && screen.contains("Radius extends your Pi")
+        && screen.contains("enter to sign up")
+        && screen.contains("escape to return")
+    {
+        *cause = "startup-screen-blocks-brief".to_owned();
     }
     let mut observation = pending_observation(&reading, &state);
     observation["reconcile"] = json!("launch");

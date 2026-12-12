@@ -177,7 +177,8 @@ impl Harness {
     /// The kind of account a launch of this harness on `model` spends: its
     /// own, except a Pi launch, which spends what its model's provider
     /// bills: a Claude seat for `pi-claude/`, a Codex account for
-    /// `openai-codex/`, the Pi root for `github-copilot/` and `anthropic/`.
+    /// `openai-codex/`, the Pi root for `github-copilot/`, `anthropic/` and
+    /// `vercel-ai-gateway/`.
     /// A Pi model naming any other provider or none is unmeasured (`None`).
     pub fn billed(self, model: &str) -> Option<Harness> {
         match self {
@@ -185,7 +186,9 @@ impl Harness {
             Harness::Pi if model.starts_with("pi-claude/") => Some(Harness::Claude),
             Harness::Pi if model.starts_with("openai-codex/") => Some(Harness::Codex),
             Harness::Pi
-                if model.starts_with("github-copilot/") || model.starts_with("anthropic/") =>
+                if model.starts_with("github-copilot/")
+                    || model.starts_with("anthropic/")
+                    || model.starts_with("vercel-ai-gateway/") =>
             {
                 Some(Harness::Pi)
             }
@@ -210,18 +213,23 @@ impl Harness {
     }
 
     /// Whether an opted-in local task checks the credential in its Pi root.
-    /// Pi's native Codex OAuth reads that root, as do unbilled providers
-    /// (Pi 1.6.0, the package's `models.md` and `configuration.md`).
+    /// The gateway budget is measured by the fleet provider. A local task
+    /// uses Pi's credential check, as it does for native Codex OAuth and
+    /// providers with no budget reader.
     pub fn checks_pi_root_key(self, model: &str) -> bool {
-        self.names_unbilled_provider(model) || self.is_pi_codex_model(model)
+        self.names_unbilled_provider(model)
+            || self.is_pi_codex_model(model)
+            || self.pool(model) == "gateway"
     }
 
     /// The pool a launch of this harness on `model` spends: a Pi
-    /// `anthropic/` model the API credit, Copilot and a Pi `github-copilot/`
-    /// model the Copilot pool, any other launch its plan.
+    /// `anthropic/` model the API credit, a Pi `vercel-ai-gateway/` model
+    /// the gateway budget, Copilot and a Pi `github-copilot/` model the
+    /// Copilot pool, any other launch its plan.
     pub fn pool(self, model: &str) -> &'static str {
         match self {
             Harness::Pi if model.starts_with("anthropic/") => "api-credit",
+            Harness::Pi if model.starts_with("vercel-ai-gateway/") => "gateway",
             Harness::Copilot => "copilot",
             Harness::Pi if model.starts_with("github-copilot/") => "copilot",
             Harness::Claude | Harness::Codex | Harness::Pi => "plan",

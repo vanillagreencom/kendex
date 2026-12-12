@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 3.6.0
+
+- A subagent keeps the parent model and thinking level when its requested class has no usable model from the parent's maker and provider. A model named in the tool call takes precedence over the file and parent model settings.
+- Set `subagentRefusedModelSelectors` to block selected models before a subagent starts. Use a comma-separated list of exact selectors or prefixes ending in `*`.
+
 ### 3.5.3
 
 - When a pane agent finishes a turn without filing a completion, Pi wakes the parent with `needs_completion`. The child can still file its result for the same task.

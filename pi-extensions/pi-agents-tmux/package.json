@@ -1,6 +1,6 @@
 {
   "name": "@vanillagreen/pi-agents-tmux",
-  "version": "3.5.3",
+  "version": "3.6.0",
   "description": "Pi extension for delegating work to project or user agents, including persistent tmux agent panes.",
   "license": "MIT",
   "keywords": [
@@ -288,6 +288,15 @@
           "category": "Execution",
           "apply": "reload",
           "requiresReload": true
+        },
+        {
+          "key": "subagentRefusedModelSelectors",
+          "label": "Refused subagent models",
+          "description": "Comma-separated provider/model selectors that subagents cannot run. End a selector with * to match a prefix. Project settings can add to the user list.",
+          "type": "string",
+          "default": "",
+          "category": "Execution",
+          "apply": "live"
         }
       ],
       "resources": [

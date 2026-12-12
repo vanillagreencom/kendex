@@ -47,6 +47,69 @@ for (const row of [
   });
 }
 
+const gateway = "vercel-ai-gateway";
+const gemini = { provider: gateway, id: "google/gemini-4-neon", contextWindow: 123456 } as Model<Api>;
+const gpt = { ...gemini, id: "openai/gpt-6.2-sol" };
+const claude = { ...gemini, id: "anthropic/claude-sonnet-5" };
+
+test("gateway class fallback keeps the parent model and thinking, while a call model takes precedence", async () => {
+  const extension = (await import("../extensions/subagent/index.js")).default;
+  const parent = `${gemini.provider}/${gemini.id}`;
+  const explicit = `${gpt.provider}/${gpt.id}`;
+  await withExtensionTools(async (tools, ctx) => {
+    ctx.model = gemini;
+    ctx.modelRegistry = modelRegistryFixture(() => [gemini, gpt]);
+    writeProjectAgent(ctx.cwd, "gateway-helper", ["model: standard:high"]);
+    setPaneExecCaptureForTests(async (_command, args, options) => {
+      const context = JSON.parse(options!.input!);
+      expect(context.default.selector).toBe(parent);
+      expect(context.models.models.map((model: { nativeSelector: string }) => model.nativeSelector)).toContain(explicit);
+      expect(["standard", explicit]).toContain(args[3]);
+      const resolution = args[3] === "standard"
+        ? { tag: "harness-default", path: context.default, diagnostics: [{ code: "class-maker-unavailable" }] }
+        : { tag: "selected", selection: { nativeSelector: explicit }, diagnostics: [] };
+      return { code: 0, stdout: JSON.stringify({ ...selected, resolution }), stderr: "" };
+    });
+    const spawns = installMockSpawn([{}, {}]);
+    const subagent = tools.get("subagent");
+    await subagent.execute("class", { agent: "gateway-helper", task: "review" }, undefined, undefined, ctx);
+    writeSettings(ctx.cwd, { subagentModelSource: "parent" });
+    await subagent.execute("exact", { agent: "gateway-helper", task: "review", model: `${explicit}:medium` }, undefined, undefined, ctx);
+    expect(spawns.map(({ args }) => [args[args.indexOf("--model") + 1], args[args.indexOf("--thinking") + 1]]))
+      .toEqual([[parent, "low"], [explicit, "medium"]]);
+  }, pi => extension({ ...pi, getThinkingLevel: () => "low" }));
+});
+
+test("gateway policy refuses named and resolved selectors before a helper starts", async () => {
+  await withExtensionTools(async (tools, ctx) => {
+    ctx.model = gemini;
+    ctx.modelRegistry = modelRegistryFixture(() => [gemini, gpt, claude]);
+    writeProjectAgent(ctx.cwd, "gateway-helper", [`model: ${gateway}/${gemini.id}`]);
+    const openaiRule = `${gateway}/openai/*`;
+    const anthropicRule = `${gateway}/anthropic/*`;
+    writeSettings(ctx.cwd, { subagentRefusedModelSelectors: `${openaiRule}, ${anthropicRule}` });
+    const denied = `${gateway}/${claude.id}`;
+    const requests: string[] = [];
+    setPaneExecCaptureForTests(async (_command, args, options) => {
+      requests.push(args[3]);
+      expect(JSON.parse(options!.input!).rejected).toEqual([openaiRule, anthropicRule]);
+      const resolution = { tag: "refused", code: "model-unavailable", diagnostics: [{
+        code: "model-rejected", source: "runtime:rejected", cause: `selector=${denied} rejected=${anthropicRule}`,
+      }] };
+      return { code: 1, stdout: JSON.stringify({ ...selected, resolution }), stderr: "model-unavailable" };
+    });
+    const spawns = installMockSpawn([]);
+    const subagent = tools.get("subagent");
+    for (const [model, selector] of [[`${gateway}/${gpt.id}`, `${gateway}/${gpt.id}`], ["standard", denied]]) {
+      const attempt = subagent.execute("deny", { agent: "gateway-helper", task: "review", model }, undefined, undefined, ctx);
+      await expect(attempt).rejects.toThrow(`selector=${selector}`);
+      await expect(attempt).rejects.toThrow("setting=subagentRefusedModelSelectors");
+    }
+    expect(requests).toEqual(["standard"]);
+    expect(spawns).toHaveLength(0);
+  });
+});
+
 test("an unresolvable call model starts on file intent and warns once per session", async () => {
   await withExtensionTools(async (tools, ctx) => {
     writeProjectAgent(ctx.cwd, "call-model-test", ["model: standard:high"]);
@@ -81,7 +144,7 @@ test("an unresolvable call model starts on file intent and warns once per sessio
 
 test("the shared child preparation transports registry and child directory to core", async () => {
   let calls = 0;
-  const model = await resolveAgentModel(agent, undefined, process.cwd(), registry, async (command, args, options) => {
+  const { model } = await resolveAgentModel(agent, undefined, process.cwd(), registry, async (command, args, options) => {
     calls += 1;
     expect(command).toBe("kendex");
     expect(args).toEqual(["tier-model", "pi", "--model", "standard", "--runtime-context-stdin", "--json"]);
@@ -100,7 +163,7 @@ const largeRegistry = modelRegistryFixture(() => largeModels);
 
 async function largeRegistryTransport(runtime: typeof settings): Promise<string> {
   let input = "";
-  expect(await runtime.resolveAgentModel(agent, undefined, process.cwd(), largeRegistry, async (command, args, options) => {
+  const { model } = await runtime.resolveAgentModel(agent, undefined, process.cwd(), largeRegistry, async (command, args, options) => {
     expect(command).toBe("kendex");
     for (const arg of args) {
       if (Buffer.byteLength(arg) > 131072) throw new Error("model context exceeds argv limit");
@@ -113,7 +176,8 @@ async function largeRegistryTransport(runtime: typeof settings): Promise<string>
     expect(context.capacity.map((entry: { selector: string; context_window: number }) => [entry.selector, entry.context_window]))
       .toEqual(largeModels.map(model => [`custom/${model.id}`, model.contextWindow]));
     return capture();
-  })).toBe("custom/chat");
+  });
+  expect(model).toBe("custom/chat");
   return input;
 }
 
@@ -132,7 +196,7 @@ process.stdin.on("end", () => process.stdout.write(JSON.stringify({
   protocol: "model-resolution-v1", harness: "pi",
   resolution: { tag: "selected", selection: { nativeSelector: "bytes/" + bytes }, diagnostics: [] }
 })));\n`, { mode: 0o755 });
-  const model = await resolveAgentModel(agent, undefined, cwd, largeRegistry, (command, args, options) =>
+  const { model } = await resolveAgentModel(agent, undefined, cwd, largeRegistry, (command, args, options) =>
     execCapture(command, args, { ...options, env: { PATH: cwd }, timeoutMs: 1000 }));
   expect(model).toBe(`bytes/${Buffer.byteLength(input)}`);
 });
@@ -153,7 +217,7 @@ test("exact Haiku frontmatter reaches core unchanged and its warning names the o
   const warnings = spyOn(console, "warn").mockImplementation(() => undefined);
   let calls = 0;
   try {
-    const resolved = await resolveAgentModel(declared, undefined, cwd, live, async (_command, args, options) => {
+    const { model } = await resolveAgentModel(declared, undefined, cwd, live, async (_command, args, options) => {
       calls += 1;
       expect(args[3]).toBe(requested);
       expect(options.cwd).toBe(cwd);
@@ -167,7 +231,7 @@ test("exact Haiku frontmatter reaches core unchanged and its warning names the o
       } }), stderr: "" };
     });
     expect(calls).toBe(1);
-    expect(resolved).toBe(chosen);
+    expect(model).toBe(chosen);
     expect(warnings.mock.calls).toHaveLength(1);
     expect(warnings.mock.calls[0][0]).toContain(`requested=${requested} selected=${chosen} causes=excluded-haiku`);
   } finally { warnings.mockRestore(); }
@@ -177,10 +241,11 @@ for (const failed of [false, true]) {
   test(`native default retains the parent with unknown metadata, failed=${failed}`, async () => {
     const fallback = { ...selected, resolution: { tag: "harness-default", path: { tag: "native-default" }, diagnostics: [] } };
     const broken = failed ? modelRegistryFixture(() => { throw new Error("registry failed"); }) : undefined;
-    expect(await resolveAgentModel(agent, "custom/chat", process.cwd(), broken, async (_command, _args, options) => {
+    const { model } = await resolveAgentModel(agent, "custom/chat", process.cwd(), broken, async (_command, _args, options) => {
       expect(JSON.parse(options.input!).models.tag).toBe(failed ? "failed" : "unsupported");
       return { code: 0, stdout: JSON.stringify(fallback), stderr: "" };
-    })).toBe("custom/chat");
+    });
+    expect(model).toBe("custom/chat");
   });
 }
 
@@ -206,8 +271,8 @@ test("failed registry refresh is passed to core without stale model evidence", a
 async function missingCoreExactContract(runtime: typeof settings): Promise<void> {
   const error = Object.assign(new Error("spawn kendex ENOENT"), { code: "ENOENT" });
   const missing = async () => ({ code: 1, stdout: "", stderr: "missing", error });
-  expect(await runtime.resolveAgentModel({ ...agent, model: "inherit" }, "custom/chat", process.cwd(), registry, missing)).toBe("custom/chat");
-  expect(await runtime.resolveAgentModel({ ...agent, model: "custom/chat" }, undefined, process.cwd(), registry, missing)).toBe("custom/chat");
+  expect((await runtime.resolveAgentModel({ ...agent, model: "inherit" }, "custom/chat", process.cwd(), registry, missing)).model).toBe("custom/chat");
+  expect((await runtime.resolveAgentModel({ ...agent, model: "custom/chat" }, undefined, process.cwd(), registry, missing)).model).toBe("custom/chat");
   await expect(runtime.resolveAgentModel(agent, undefined, process.cwd(), registry, missing)).rejects.toThrow("resolver-missing: command=kendex");
   await expect(runtime.resolveAgentModel({ ...agent, model: "custom/unlisted" }, undefined, process.cwd(), registry, missing)).rejects.toThrow("resolver-missing: command=kendex");
   const openrouter = modelRegistryFixture(() => [{ ...nativeModel, provider: "openrouter", id: "anthropic/claude-sonnet-4" }]);
@@ -225,7 +290,7 @@ async function missingCoreExactContract(runtime: typeof settings): Promise<void>
       try { await expect(resolved).rejects.toThrow("resolver-missing: command=kendex"); }
       catch (cause) { throw new Error("Pi qualified exact identity assertion failed", { cause }); }
     } else {
-      expect(await resolved).toBe(row.selector);
+      expect((await resolved).model).toBe(row.selector);
     }
   }
 }
@@ -277,7 +342,7 @@ async function inheritContract(runtime: typeof settings): Promise<void> {
     for (const row of rows) {
       const cwd = tempRuntime();
       writeSettings(cwd, { subagentModelSource: row.source });
-      const resolved = await runtime.resolveAgentModel({ ...agent, model: row.model }, row.parent, cwd, registry, async (_command, args, options) => {
+      const { model } = await runtime.resolveAgentModel({ ...agent, model: row.model }, row.parent, cwd, registry, async (_command, args, options) => {
         try { expect(args[3]).toBe("inherit"); }
         catch (cause) { throw new Error("Pi inherited request assertion failed", { cause }); }
         const context = JSON.parse(options.input!);
@@ -287,7 +352,7 @@ async function inheritContract(runtime: typeof settings): Promise<void> {
         });
         return { code: 0, stdout: JSON.stringify({ ...selected, resolution: { tag: "inherit", diagnostics: [] } }), stderr: "" };
       });
-      expect(runtime.modelWithoutEffortSuffix(resolved)).toBe(row.parent);
+      expect(runtime.modelWithoutEffortSuffix(model)).toBe(row.parent);
     }
     expect(warnings.mock.calls).toHaveLength(0);
   } finally { warnings.mockRestore(); }
@@ -311,7 +376,7 @@ test("OpenRouter registry, parent and exact pin retain the full provider model s
   const selector = `${model.provider}/${model.id}`;
   const live = modelRegistryFixture(() => [model]);
   for (const request of ["standard", "inherit", selector]) {
-    const resolved = await resolveAgentModel({ ...agent, model: request }, selector, process.cwd(), live, async (_command, args, options) => {
+    const { model: resolved } = await resolveAgentModel({ ...agent, model: request }, selector, process.cwd(), live, async (_command, args, options) => {
       expect(args[3]).toBe(request);
       const context = JSON.parse(options.input!);
       expect(context.models.models).toEqual([{ provider: "openrouter", id: "anthropic/claude-sonnet-4", nativeSelector: selector, allowed: true, chat: true, isDefault: false }]);

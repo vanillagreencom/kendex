@@ -10,10 +10,11 @@ import * as runner from "../extensions/subagent/runner.js";
 import * as pane from "../extensions/subagent/pane.js";
 import * as agentsCommand from "../extensions/subagent/agents-command.js";
 import { runtimeDirForContext } from "../extensions/subagent/settings.js";
-import { readPaneRegistry } from "../extensions/subagent/tasks.js";
+import { readPaneRegistry, writePaneRegistry } from "../extensions/subagent/tasks.js";
 import { paneSessionPath } from "../extensions/subagent/paths.js";
 import { cleanupTempRuntimes, importRuntimeCopy, tempRuntime, withTempPiUserDir, writeProjectAgent } from "./browser-fixture.js";
-import { modelRegistryFixture } from "./single-agent-fixture.js";
+import { modelRegistryFixture, writeSettings } from "./single-agent-fixture.js";
+import { PANE_LAUNCHER_VERSION } from "../extensions/subagent/types.js";
 import { createHarness, fakeCtx, teardown } from "./extension-fixture.js";
 
 const agent: AgentConfig = { name: "resolver-test", description: "model test", model: "standard:high", pane: false, source: "project", filePath: "resolver-test.md", systemPrompt: "" };
@@ -102,12 +103,35 @@ for (const kind of ["background", "pane"] as const) {
   test(`${kind} resolves the current registry before child arguments`, async () => childPath(kind, false, kind === "background" ? runner : pane));
   test(`${kind} native default starts without inventing a model id`, async () => childPath(kind, true, kind === "background" ? runner : pane));
   test(`${kind} bypass control fails the core-call and child-argument assertions`, async () => {
-    const before = kind === "background" ? "const selectedModel = await resolveAgentModel(agent, parentModel, cwd ?? defaultCwd, modelRegistry, execCapture);"
-      : "const selectedModel = await resolveAgentModel(agent, parentModel, cwd, modelRegistry, execCapture);";
-    const mutant = await importRuntimeCopy(kind === "background" ? "runner.ts" : "pane.ts", before, "const selectedModel = agent.model;") as typeof runner | typeof pane;
+    const before = kind === "background" ? "await resolveAgentModel(agent, parentModel, cwd ?? defaultCwd, modelRegistry, execCapture)"
+      : "await resolveAgentModel(agent, parentModel, cwd, modelRegistry, execCapture)";
+    const mutant = await importRuntimeCopy(kind === "background" ? "runner.ts" : "pane.ts", before, "{ model: agent.model }") as typeof runner | typeof pane;
     await expect(childPath(kind, false, mutant)).rejects.toThrow(`${kind} model core-call assertion failed`);
   });
 }
+
+test("a live pane on a refused model cannot receive another helper task", async () => {
+  const root = tempRuntime();
+  const model = "vercel-ai-gateway/openai/gpt-6.2-sol";
+  writeSettings(root, { subagentRefusedModelSelectors: "vercel-ai-gateway/openai/*" });
+  await writePaneRegistry(root, { [agent.name]: {
+    agent: agent.name, cwd: root, model, paneId: "%42", windowName: agent.name,
+    sessionFile: paneSessionPath(root, agent.name), promptFile: "", launcherFile: "",
+    startedAt: new Date().toISOString(), launcherVersion: PANE_LAUNCHER_VERSION,
+  } });
+  process.env.TMUX = "fixture,0,0";
+  const commands: string[] = [];
+  pane.setPaneExecCaptureForTests(async (command, args) => {
+    expect(command).toBe("tmux");
+    commands.push(args[0]);
+    return { code: 0, stdout: "%42\n", stderr: "" };
+  });
+  const pi = { getActiveTools: () => [] } as unknown as ExtensionAPI;
+  await expect(pane.queuePersistentPaneTask(
+    root, "parent", root, agent, "review", undefined, "vercel-ai-gateway/google/gemini-4-neon", "low", pi,
+  )).rejects.toThrow(`selector=${model}`);
+  expect(commands).not.toContain("split-window");
+});
 
 async function commandPath(kind: "start" | "send", runtime: typeof agentsCommand): Promise<void> {
   const harness = createHarness({});

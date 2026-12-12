@@ -143,6 +143,56 @@ fn a_launch_that_never_draws_its_composer_records_unconfirmed() {
     assert_eq!(again["intent"]["observation"]["state"]["state"], "unjudged");
 }
 
+#[test]
+fn a_pi_launch_held_by_the_radius_startup_screen_names_the_blocker_on_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let pi = dir.path().join("pi");
+    write_executable(
+        &pi,
+        r#"#!/bin/bash
+printf '%s\n' '                              ⡀                  Radius extends your Pi
+                               ⠄
+  ⠠                                Curated frontier and open models, language, image              ⡀
+                        ⠈ ⠠         and decision models, from hand-picked providers
+⠐                     ⠄
+                ⠈                                   enter to sign up
+                                                                                                                     ⠠
+        ⠈                                           escape to return               ⠁                            ⢀
+                                                ⠄             ⠐                             ⠁'
+while IFS= read -r _line; do :; done
+"#,
+    );
+    runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("pi={}", pi.display()),
+    ));
+    let item = "KEN-6501";
+    let since = now_ms();
+    let pane = server.open_window(item, runner.state_dir(), &format!("exec {}", pi.display()));
+    await_drawn(&server, &pane, "escape to return");
+    let mut lane = lane(item, "preparing", &runner, Value::Null);
+    lane["harness"] = json!("pi");
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([lane]);
+    fleet["intents"] = json!([lane_intent(
+        "launch-session",
+        item,
+        "not-started",
+        Some(phase("window-opened", &server, &pane, since, None)),
+    )]);
+    runner.write_fleet(&fleet);
+
+    let report = runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["state"]["cause"], "startup-screen-blocks-brief",
+        "{report}"
+    );
+}
+
 /// A pane whose screen carries the composer marker while a shell holds its
 /// terminal never reads idle, so the launch never confirms; a reconcile
 /// reads the same. The window spans the stub's exec and the shell's first
@@ -15819,6 +15869,47 @@ fn pi_root_ready(root: &Path) {
         "export const fields = { context_window: 0 };\n",
     )
     .unwrap();
+}
+
+#[test]
+fn a_pi_launch_refuses_small_with_accepted_classes_and_confirms_standard() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = dir.path().join("pi-root");
+    pi_root_ready(&root);
+    let pi = runner.state_dir().join("pi");
+    write_executable(
+        &pi,
+        "#!/bin/bash\nprintf '%s\\n' '── ⠙ Working ──────────────────────────' '────────────────────────────────'\nwhile IFS= read -r _line; do :; done\n",
+    );
+    runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", pi.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+    ]);
+    let mut request = launch_request("KEN-6502", runner.state_dir());
+    request["harness"] = json!("pi");
+    request["model"] = json!("pi-claude/fable");
+    request["class"] = json!("small");
+    let before = runner.fleet();
+    let answer = reply(&runner.op_fleet(&request));
+    assert_eq!(answer["refusal"]["key"], "launch-class-missing", "{answer}");
+    assert!(
+        answer["refusal"]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["accepted", "top,standard,light,fast"])),
+        "{answer}"
+    );
+    assert_eq!(runner.fleet(), before);
+    request["class"] = json!("standard");
+    let report = effect_report(&runner.op_fleet(&request));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(report["lane"]["class"], "standard", "{report}");
 }
 
 /// The suite's worker-token plant writes only under the temporary root: a
