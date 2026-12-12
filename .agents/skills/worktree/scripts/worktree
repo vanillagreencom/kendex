@@ -754,20 +754,14 @@ clear_restack_push_authorization() {
 record_pending_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" expected_oid="$4"
   local original_head="$5" base_oid="$6"
-  local previous_remote="" previous_branch="" previous_expected="" previous_authorized="" state_token=""
+  local previous_authorized="" state_token=""
 
   # Per-worktree config makes the authorization durable across a paused rebase
   # while tying it to this exact checkout. Partial writes fail closed because
   # authorization is valid only when every field and authorizedHead agree.
   git -C "$PROJECT_ROOT" config extensions.worktreeConfig true
-  previous_remote="$(restack_state_get "$wt" remote)"
-  previous_branch="$(restack_state_get "$wt" branch)"
-  previous_expected="$(restack_state_get "$wt" expectedRemoteOid)"
-  previous_authorized="$(restack_state_get "$wt" authorizedHead)"
-  if [[ "$previous_remote" != "$remote" || "$previous_branch" != "$branch" || "$previous_expected" != "$expected_oid" ]] || \
-     [[ -z "$previous_authorized" ]] || \
-     ! git -C "$wt" merge-base --is-ancestor "$previous_authorized" "$original_head"; then
-    previous_authorized=""
+  if restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid" "$original_head"; then
+    previous_authorized="$(restack_state_get "$wt" authorizedHead)"
   fi
   clear_restack_push_authorization "$wt"
   git -C "$wt" config --worktree kendex-restack.remote "$remote"
@@ -800,6 +794,41 @@ cancel_pending_restack_authorization() {
   git -C "$wt" config --worktree --unset-all kendex-restack.mode >/dev/null 2>&1 || true
 }
 
+# The saved lease must have a completed map entry for its remote tip. The
+# worktree's own amend records connect the authorized landing to its replacement.
+# git reflog show's pretty format supplies the new OID only. Read the old
+# OID from the files backend so an expired reset entry cannot hide a gap.
+restack_authorized_head_reaches() {
+  local wt="$1" expected_oid="$2" authorized_head="$3" head="$4"
+  local map_file="" reflog="" rewritten="" candidate=""
+
+  [[ -n "$authorized_head" ]] || return 1
+  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$head" 2>/dev/null && return 0
+  map_file="$(restack_rebase_map_file "$wt")" || return 1
+  awk -v expected="$expected_oid" -v marker="$RESTACK_HOP_MARK" '
+    $0 == marker { hop = 1; next }
+    hop && NF == 3 && $1 == "rebase-map:" && $2 == expected &&
+      ($3 == "dropped" || (length($3) == length(expected) && $3 ~ /^[0-9a-f]+$/)) { covered = 1 }
+    END { if (!covered) exit 1 }
+  ' "$map_file" 2>/dev/null || return 1
+  reflog="$(git -C "$wt" rev-parse --path-format=absolute --git-path logs/HEAD)" || return 1
+  rewritten="$(awk -F '\t' -v authorized="$authorized_head" '
+    BEGIN { reached[authorized] = 1 }
+    $2 ~ /^commit \(amend\): / {
+      split($1, fields, " ")
+      if (reached[fields[1]]) {
+        reached[fields[2]] = 1
+        print fields[2]
+      }
+    }
+  ' "$reflog" 2>/dev/null)" || return 1
+  while IFS= read -r candidate; do
+    [[ -n "$candidate" ]] || continue
+    git -C "$wt" merge-base --is-ancestor "$candidate" "$head" 2>/dev/null && return 0
+  done <<<"$rewritten"
+  return 1
+}
+
 restack_original_head_authorized() {
   local wt="$1" expected_oid="$2" original_head="$3" pending="$4"
   local authorized_head=""
@@ -813,9 +842,7 @@ restack_original_head_authorized() {
     return 0
   fi
   authorized_head="$(restack_state_get "$wt" authorizedHead)"
-  [[ -n "$authorized_head" ]] || return 1
-  git -C "$wt" cat-file -e "${authorized_head}^{commit}" 2>/dev/null || return 1
-  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$original_head"
+  restack_authorized_head_reaches "$wt" "$expected_oid" "$authorized_head" "$original_head"
 }
 
 restack_push_authorization_matches() {
@@ -827,11 +854,9 @@ restack_push_authorization_matches() {
   stored_expected="$(restack_state_get "$wt" expectedRemoteOid)"
   authorized_head="$(restack_state_get "$wt" authorizedHead)"
 
-  [[ -n "$authorized_head" ]] || return 1
   [[ "$stored_remote" == "$remote" && "$stored_branch" == "$branch" ]] || return 1
   [[ "$stored_expected" == "$expected_oid" ]] || return 1
-  git -C "$wt" cat-file -e "${authorized_head}^{commit}" 2>/dev/null || return 1
-  git -C "$wt" merge-base --is-ancestor "$authorized_head" "$head"
+  restack_authorized_head_reaches "$wt" "$expected_oid" "$authorized_head" "$head"
 }
 
 finalize_pending_restack_authorization() {
@@ -889,17 +914,28 @@ finalize_pending_restack_authorization() {
   git -C "$wt" config --worktree --unset-all kendex-restack.mode >/dev/null 2>&1 || true
 }
 
+restack_recovery_hint() {
+  local wt="$1" remote="$2" branch="$3" expected_oid="$4" authorized_head=""
+  if authorized_head="$(restack_state_get "$wt" authorizedHead)" &&
+     [[ -n "$authorized_head" && "$(restack_state_get "$wt" remote)" == "$remote" &&
+        "$(restack_state_get "$wt" branch)" == "$branch" &&
+        "$(restack_state_get "$wt" expectedRemoteOid)" == "$expected_oid" ]]; then
+    echo "Save your changes and restore the recorded restack head $authorized_head before running worktree create <ID> --restack." >&2
+  else
+    echo "Recover the remote-only commits from '$remote/$branch' before running worktree create <ID> --restack." >&2
+  fi
+}
+
 prepare_restack_authorization() {
   local wt="$1" remote="$2" branch="$3" expected_oid="$4" base_oid="$5"
   local original_head=""
 
-  original_head="$(git -C "$wt" rev-parse HEAD)"
+  original_head="$(git -C "$wt" rev-parse HEAD)" || return 1
   if [[ -n "$expected_oid" ]] && \
      ! git -C "$wt" merge-base --is-ancestor "$expected_oid" "$original_head" && \
-     ! restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid"; then
-    clear_restack_push_authorization "$wt"
+     ! restack_push_authorization_matches "$wt" "$remote" "$branch" "$expected_oid" "$original_head"; then
     worktree_message restack-remote-uncontained "$remote/$branch" "Error: Remote '$remote/$branch' points at $expected_oid, which is not contained in local branch '$branch'." >&2
-    echo "Fetch and rebase/merge '$remote/$branch' before using create --reuse/--restack." >&2
+    restack_recovery_hint "$wt" "$remote" "$branch" "$expected_oid"
     return 1
   fi
 
@@ -1008,8 +1044,7 @@ remote_ref_lease_oid() {
       REPUBLISH_REWRITE=true
     else
       worktree_message push-remote-uncontained "$remote/$branch" "Error: Remote '$remote/$branch' points at $expected_oid, which is not contained in local branch '$branch'." >&2
-      echo "Fetch and integrate '$remote/$branch' before retrying worktree push." >&2
-      echo "For a base rewrite, use worktree create <ID> --restack or worktree create <ID> --reuse, then worktree push." >&2
+      restack_recovery_hint "$wt" "$remote" "$branch" "$expected_oid"
       return 1
     fi
   fi
