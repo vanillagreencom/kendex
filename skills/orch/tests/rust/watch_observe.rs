@@ -16838,7 +16838,8 @@ fn renewed_restack_accepts_the_zero_topic_rebase_and_rejects_a_reset() {
         &["rev-parse", "--absolute-git-dir"],
     ))
     .join("kendex-rebase-map");
-    let before = std::fs::read(&map).unwrap();
+    let before = std::fs::read_to_string(&map).unwrap();
+    let dropped = before.strip_prefix("rebase-hop:\n").unwrap();
     RestackWatch::git(
         &fixture.main,
         &["commit", "--allow-empty", "-qm", "base moves again"],
@@ -16858,9 +16859,9 @@ fn renewed_restack_accepts_the_zero_topic_rebase_and_rejects_a_reset() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(
-        std::fs::read(&map).unwrap(),
-        before,
-        "zero-topic rebase writes no new hop"
+        std::fs::read_to_string(&map).unwrap(),
+        format!("{before}rebase-hop:\nrebase-map: {prior} {next}\n{dropped}"),
+        "zero-topic rebase carries the dropped tip to the new base"
     );
     assert_eq!(
         RestackWatch::git(&fixture.tree, &["rev-parse", "HEAD"]),

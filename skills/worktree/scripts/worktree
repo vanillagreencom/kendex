@@ -1439,13 +1439,50 @@ append_rebase_hop() {
   printf '%s\n%s\n' "$RESTACK_HOP_MARK" "$map_lines" >>"$REBASE_HOP_FILE"
 }
 
+# The hop for a clean restack that replays no branch commit, printed as map
+# lines, when the map's last hop dropped the branch's tip; nothing otherwise.
+# An all-dropped hop names no commit it landed on, so orch binds that landing
+# from the branch reflog, which holds only while the drop is the branch's
+# latest move. This hop maps the move's start to the new head and drops the
+# same commits again, so the dropped tip stays the source orch walks back to,
+# and a hop carried here ends at the next move's start and carries on. The
+# start is taken as the drop's landing unproved: no supported route moves the
+# branch between the two without ending the carry, since a commit leaves a
+# range to map and a push consumes the hop.
+carried_drop_hop() {
+  local wt="$1" start="$2" map_file="" head="" line="" new="" hop="" dropped=""
+  map_file="$(restack_rebase_map_file "$wt")" || return 1
+  [[ -e "$map_file" ]] || return 0
+  head="$(git -C "$wt" rev-parse --verify HEAD)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "$RESTACK_HOP_MARK") hop="" ;;
+      "rebase-map: "*) hop="$hop$line"$'\n' ;;
+    esac
+  done <"$map_file" || return 1
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    new="${line##* }"
+    case "$new" in
+      dropped) dropped="$dropped$line"$'\n' ;;
+      "$start") ;;
+      *) return 0 ;;
+    esac
+  done <<<"$hop"
+  [[ "${hop%$'\n'}" == *" dropped" ]] || return 0
+  printf 'rebase-map: %s %s\n%s' "$start" "$head" "$dropped"
+}
+
 # A completed guarded restack rewrote the same branch commits a push
-# auto-rebase rewrites, so it reports the same map from the same emitter.
-# `baseOid` is the new base, so `baseOid..originalHead` holds exactly the
-# branch's own commits as they stood before the rewrite — the set the push
-# path snapshots as `origin/<default>..HEAD` — and `baseOid..HEAD` holds them
-# after it. Both keys are read here because
-# finalize_pending_restack_authorization unsets them.
+# auto-rebase rewrites, so it reports their map from the push path's emitter.
+# A restack that replays no branch commit can instead carry an earlier hop
+# that dropped the branch's tip, which the push path never builds;
+# `carried_drop_hop` alone decides whether there is one. `baseOid` is the
+# new base, so `baseOid..originalHead` holds exactly the branch's own commits
+# as they stood before the rewrite — the set the push path snapshots as
+# `origin/<default>..HEAD` — and `baseOid..HEAD` holds them after it. Both
+# keys are read here because finalize_pending_restack_authorization unsets
+# them.
 #
 # The map goes to stderr, not stdout: `create --reuse/--restack` hands its
 # caller the worktree path on stdout and a map printed there would be read as
@@ -1464,7 +1501,8 @@ emit_restack_rebase_map() {
      [[ -z "$base_oid" || -z "$original_head" ]] || \
      ! pre_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..$original_head")" || \
      ! post_list="$(git -C "$wt" log --reverse --format='%H %s' "$base_oid..HEAD")" || \
-     ! map_lines="$(emit_rebase_map "$pre_list" "$post_list")"; then
+     ! map_lines="$(emit_rebase_map "$pre_list" "$post_list")" || \
+     { [[ -z "$pre_list" ]] && ! map_lines="$(carried_drop_hop "$wt" "$original_head")"; }; then
     restack_map_refusal "$wt" restack-map-unreadable "$wt" \
       "Error: Could not map the restacked commits of $wt from its recorded base and original head; no rebase map was reported and no rewritten push was authorized."
     return 1
