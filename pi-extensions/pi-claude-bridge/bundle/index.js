@@ -46451,6 +46451,32 @@ var QueryContext = class {
   turnStarted = false;
   turnSawStreamEvent = false;
   turnSawToolCall = false;
+  requiredConnector;
+  requiredConnectorCounts;
+  beginConnectorAttempt(required2) {
+    this.requiredConnector = required2;
+    this.currentRequiredConnectorCounts();
+  }
+  noteRequiredConnectorResult(counts, isError) {
+    if (!counts || counts !== this.requiredConnectorCounts) return;
+    counts.pendingCount--;
+    if (isError) counts.errorCount++;
+  }
+  takeRequiredConnectorCounts() {
+    const counts = this.currentRequiredConnectorCounts();
+    this.requiredConnectorCounts = void 0;
+    return counts;
+  }
+  clearRequiredConnectorCounts() {
+    this.requiredConnector = void 0;
+    this.requiredConnectorCounts = void 0;
+  }
+  currentRequiredConnectorCounts() {
+    if (this.requiredConnector !== void 0) {
+      this.requiredConnectorCounts ??= { name: this.requiredConnector.name, callCount: 0, errorCount: 0, pendingCount: 0 };
+    }
+    return this.requiredConnectorCounts;
+  }
   get turnBlocks() {
     if (!this.turnOutput) throw new Error("turn-state-uninitialized=turnBlocks\nturnBlocks accessed before resetTurnState");
     return this.turnOutput.content;
@@ -46494,10 +46520,16 @@ var QueryContext = class {
     if (id2 && isConnectorTool(rawName)) {
       this.childExecutedToolCalls.set(id2, rawName);
       if (!this.childSideCalls.has(id2)) {
+        const counts = this.requiredConnector && rawName.startsWith(this.requiredConnector.toolNamespace) ? this.currentRequiredConnectorCounts() : void 0;
+        if (counts) {
+          counts.callCount++;
+          counts.pendingCount++;
+        }
         this.childSideCalls.set(id2, {
           name: rawName,
           kind: "connector",
           ...this.childSessionId ? { childSessionId: this.childSessionId } : {},
+          ...counts ? { requiredConnectorCounts: counts } : {},
           recorded: false
         });
       }
@@ -47110,11 +47142,13 @@ function appendConnectorCallAudit(data) {
   }
   return delivered;
 }
-function recordConnectorCallResult(queryCtx, toolUseId, name, isError, byteSize) {
+function recordConnectorCallResult(queryCtx, toolUseId, name, isError, byteSize, observe) {
   const pending = queryCtx.childSideCalls.get(toolUseId);
   if (pending?.recorded) return false;
   const childSessionId = pending?.childSessionId ?? queryCtx.childSessionId;
   queryCtx.childSideCalls.set(toolUseId, { ...pending, kind: pending?.kind ?? "connector", name, childSessionId, recorded: true });
+  queryCtx.noteRequiredConnectorResult(pending?.requiredConnectorCounts, isError);
+  observe?.(name, isError);
   return appendConnectorCallAudit({
     name,
     toolUseId,
@@ -51752,8 +51786,18 @@ function finalizeCurrentStream(stopReason, c4 = ctx()) {
   debug(() => `provider: finalizeCurrentStream called, stopReason=${stopReason}, turnOutput=${JSON.stringify({ stopReason: turnOutput.stopReason, error: turnOutput.errorMessage })}`);
   if (!c4.turnStarted) ensureTurnStarted(c4);
   const reason = stopReason === "length" ? "length" : "stop";
-  c4.currentPiStream.push({ type: "done", reason, message: c4.turnOutput });
-  c4.currentPiStream.end();
+  endCurrentStream(c4, { type: "done", reason, message: turnOutput });
+}
+function endCurrentStream(c4, event) {
+  const stream = c4.currentPiStream;
+  if (!stream) return;
+  const requiredConnector = c4.takeRequiredConnectorCounts();
+  if (requiredConnector) {
+    const output2 = event.type === "done" ? event.message : event.error;
+    Object.assign(output2, { requiredConnector });
+  }
+  stream.push(event);
+  stream.end();
   c4.currentPiStream = null;
 }
 var TOOL_USE_END_GRACE_MS = 1500;
@@ -51772,9 +51816,7 @@ function endToolUseTurn(c4) {
     if (block?.type === "toolCall" && typeof block.id === "string") c4.markToolCallForwarded(block.id);
   }
   c4.turnOutput.stopReason = "toolUse";
-  c4.currentPiStream.push({ type: "done", reason: "toolUse", message: c4.turnOutput });
-  c4.currentPiStream.end();
-  c4.currentPiStream = null;
+  endCurrentStream(c4, { type: "done", reason: "toolUse", message: c4.turnOutput });
 }
 function cancelScheduledToolUseEnd(c4) {
   if (!c4.scheduledToolUseEnd) return;
@@ -52072,9 +52114,8 @@ function noteChildExecutedToolResults(message, c4 = ctx(), observe) {
     const name = c4.childExecutedToolCalls.get(block.tool_use_id);
     if (!name) continue;
     const isError = block.is_error === true;
-    observe?.(name, isError);
     const byteSize = connectorResultByteSize(block.content);
-    const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize);
+    const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize, observe);
     debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);
   }
 }
@@ -52507,9 +52548,8 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
   let requiredServerStatus;
   let requiredToolOutcome;
   const observeRequiredResult = required2 && ((name, isError) => {
-    if (name.startsWith(required2.toolNamespace) && requiredToolOutcome !== "succeeded") {
-      requiredToolOutcome = isError ? "failed" : "succeeded";
-    }
+    if (!name.startsWith(required2.toolNamespace)) return;
+    if (requiredToolOutcome !== "succeeded") requiredToolOutcome = isError ? "failed" : "succeeded";
   });
   let failure2;
   let accountProbe;
@@ -52595,9 +52635,7 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
             queryCtx.handledTerminalError = true;
             queryCtx.turnOutput.stopReason = "error";
             queryCtx.turnOutput.errorMessage = errors;
-            queryCtx.currentPiStream?.push({ type: "error", reason: "error", error: queryCtx.turnOutput });
-            queryCtx.currentPiStream?.end();
-            queryCtx.currentPiStream = null;
+            endCurrentStream(queryCtx, { type: "error", reason: "error", error: queryCtx.turnOutput });
           }
         }
         break;
@@ -53612,6 +53650,7 @@ function startClaudeQuery({
   ctx().pendingResults.clear();
   ctx().reapedResults.clear();
   ctx().childSideCalls.clear();
+  ctx().clearRequiredConnectorCounts();
   ctx().forwardedToolCallIds.clear();
   ctx().clearPiToolResultObligations();
   ctx().deadToolCallIds.clear();
@@ -53692,7 +53731,9 @@ function startClaudeQuery({
   }
   const prompt = promptBlocks ? wrapPromptStream(promptBlocks) : promptText;
   const { queryOptions } = built;
+  const abortCtx = ctx();
   const startScopedQuery = (input2, sdkOptions, scope) => {
+    abortCtx.beginConnectorAttempt(scope.requiredServer);
     if (!scope.requiredServer) return { query: sdkQueryFactory({ prompt: input2, options: sdkOptions }), required: void 0 };
     sdkOptions.env = { ...sdkOptions.env, CLAUDE_SECURESTORAGE_CONFIG_DIR: scope.requiredServer.credentialDir };
     delete sdkOptions.env.CLAUDE_CODE_OAUTH_TOKEN;
@@ -53732,7 +53773,6 @@ function startClaudeQuery({
   const teardownDone = new Promise((resolve7) => {
     releaseTeardownWaiters = resolve7;
   });
-  const abortCtx = ctx();
   const attemptFailure = {};
   let stopConsumption;
   let releaseDeferredInventory;
@@ -53832,9 +53872,7 @@ function startClaudeQuery({
           streamIdleTimeoutMs: timeoutMs
         });
       }
-      abortCtx.currentPiStream?.push({ type: "error", reason: "error", error: abortCtx.turnOutput });
-      abortCtx.currentPiStream?.end();
-      abortCtx.currentPiStream = null;
+      endCurrentStream(abortCtx, { type: "error", reason: "error", error: abortCtx.turnOutput });
       abortSdkQuery(child);
       stopConsumption();
     },
@@ -53897,9 +53935,7 @@ function startClaudeQuery({
       abortCtx.turnOutput.errorMessage = failure2.message;
       if (failure2 instanceof RequiredConnectorUnavailable) Object.assign(abortCtx.turnOutput, failure2.streamDetails);
     }
-    abortCtx.currentPiStream?.push({ type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
-    abortCtx.currentPiStream?.end();
-    abortCtx.currentPiStream = null;
+    endCurrentStream(abortCtx, { type: "error", reason: aborted2 ? "aborted" : "error", error: abortCtx.turnOutput });
   };
   if (options?.signal) {
     if (options.signal.aborted) onAbort();

@@ -14,7 +14,7 @@ import {
 	type ClaudeAccountRoute,
 	type ClaudeAccountRouterV1,
 } from "./account-router.js";
-import { ensureTurnStarted, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, updateTurnOutputModel } from "./assistant-stream.js";
+import { endCurrentStream, ensureTurnStarted, noteChildExecutedToolResults, processAssistantMessage, processStreamEvent, updateTurnOutputModel } from "./assistant-stream.js";
 import { getExtensionApi, safeNotify } from "./bridge-state.js";
 import { type Config } from "./config.js";
 import { RequiredConnectorUnavailable } from "./connector-runtime.js";
@@ -124,9 +124,8 @@ export async function consumeQuery(
 	let requiredServerStatus: "pending" | "connected" | undefined;
 	let requiredToolOutcome: "failed" | "succeeded" | undefined;
 	const observeRequiredResult = required && ((name: string, isError: boolean) => {
-		if (name.startsWith(required.toolNamespace) && requiredToolOutcome !== "succeeded") {
-			requiredToolOutcome = isError ? "failed" : "succeeded";
-		}
+		if (!name.startsWith(required.toolNamespace)) return;
+		if (requiredToolOutcome !== "succeeded") requiredToolOutcome = isError ? "failed" : "succeeded";
 	});
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
@@ -241,9 +240,7 @@ export async function consumeQuery(
 						queryCtx.handledTerminalError = true;
 						queryCtx.turnOutput.stopReason = "error";
 						queryCtx.turnOutput.errorMessage = errors;
-						queryCtx.currentPiStream?.push({ type: "error", reason: "error", error: queryCtx.turnOutput });
-						queryCtx.currentPiStream?.end();
-						queryCtx.currentPiStream = null;
+						endCurrentStream(queryCtx, { type: "error", reason: "error", error: queryCtx.turnOutput });
 					}
 					// Other non-success subtypes (error_max_turns,
 					// error_during_execution) surface at completion via the held

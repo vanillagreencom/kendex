@@ -49,7 +49,7 @@ import { getClaudeDir } from "cc-session-io";
 import { STREAM_IDLE_BACKOFF_HINT_MS, activeStreamIdleWatchdogs, buildStreamIdleTimeoutErrorMessage, createStreamIdleWatchdog, formatDurationShort, streamIdleTimeoutMsFromEnv } from "./stream-idle-watchdog.js";
 import { RATE_LIMIT_TOKEN, formatResetTimestamp } from "./rate-limit.js";
 import { mapToolArgs } from "./tool-mapping.js";
-import { finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, scheduleToolUseTurnEnd, updateTurnOutputModel } from "./assistant-stream.js";
+import { endCurrentStream, finalizeCurrentStream, finalizeToolUseTurnFromMcpInvocation, scheduleToolUseTurnEnd, updateTurnOutputModel } from "./assistant-stream.js";
 import {
 	accountSessionScope,
 	classifyClaudeFailure,
@@ -1142,6 +1142,7 @@ function startClaudeQuery({
 	// Teardown flushed the previous query's calls; carrying them into this one
 	// would make it look like it ran child-side calls it never ran.
 	ctx().childSideCalls.clear();
+	ctx().clearRequiredConnectorCounts();
 	ctx().forwardedToolCallIds.clear();
 	ctx().clearPiToolResultObligations();
 	ctx().deadToolCallIds.clear();
@@ -1285,7 +1286,10 @@ function startClaudeQuery({
 		? wrapPromptStream(promptBlocks)
 		: promptText;
 	const { queryOptions } = built;
+	// Capture the request's context for its abort handler and deferred children.
+	const abortCtx = ctx();
 	const startScopedQuery = (input: typeof prompt, sdkOptions: typeof queryOptions, scope: ConnectorQueryScope) => {
+		abortCtx.beginConnectorAttempt(scope.requiredServer);
 		if (!scope.requiredServer) return { query: sdkQueryFactory({ prompt: input, options: sdkOptions }), required: undefined };
 		// Use the store whose token proved Calendar's inventory. The Pi launch
 		// may still carry an expired token in its environment on later turns.
@@ -1330,8 +1334,7 @@ function startClaudeQuery({
 	let releaseTeardownWaiters: () => void;
 	const teardownDone = new Promise<void>((resolve) => { releaseTeardownWaiters = resolve; });
 
-	// 4. Capture context for abort handling (must be AFTER pushContext)
-	const abortCtx = ctx();
+	// 4. Set up consumption and abort handling.
 	// Failure metadata from consumeQuery survives an iterator throw. The catch
 	// below reuses it instead of re-classifying it; see the C5 note.
 	const attemptFailure: { failure?: ClaudeAttemptFailure } = {};
@@ -1476,9 +1479,7 @@ function startClaudeQuery({
 						streamIdleTimeoutMs: timeoutMs,
 					});
 				}
-				abortCtx.currentPiStream?.push({ type: "error", reason: "error", error: abortCtx.turnOutput! });
-				abortCtx.currentPiStream?.end();
-				abortCtx.currentPiStream = null;
+				endCurrentStream(abortCtx, { type: "error", reason: "error", error: abortCtx.turnOutput! });
 				abortSdkQuery(child);
 				stopConsumption();
 			},
@@ -1548,9 +1549,7 @@ function startClaudeQuery({
 			abortCtx.turnOutput.errorMessage = failure.message;
 			if (failure instanceof RequiredConnectorUnavailable) Object.assign(abortCtx.turnOutput, failure.streamDetails);
 		}
-		abortCtx.currentPiStream?.push({ type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
-		abortCtx.currentPiStream?.end();
-		abortCtx.currentPiStream = null;
+		endCurrentStream(abortCtx, { type: "error", reason: aborted ? "aborted" : "error", error: abortCtx.turnOutput! });
 	};
 	if (options?.signal) {
 		if (options.signal.aborted) onAbort();

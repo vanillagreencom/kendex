@@ -198,6 +198,8 @@ export function takeQueuedOrParkedResult(queryCtx: QueryContext, id: string): Mc
  *  connector backs the connector audit trail. */
 export type ChildSideCallKind = "connector" | "foreign-mcp";
 
+type RequiredConnectorCounts = { name: string; callCount: number; errorCount: number; pendingCount: number };
+
 export interface ChildSideCallState {
 	name: string;
 	kind: ChildSideCallKind;
@@ -205,6 +207,7 @@ export interface ChildSideCallState {
 	 *  continuation query gets its own, and a call is audited against the session
 	 *  that actually made it. */
 	childSessionId?: string;
+	requiredConnectorCounts?: RequiredConnectorCounts;
 	recorded: boolean;
 }
 
@@ -470,6 +473,40 @@ export class QueryContext {
 	turnStarted = false;
 	turnSawStreamEvent = false;
 	turnSawToolCall = false;
+	private requiredConnector: { name: string; toolNamespace: string } | undefined;
+	private requiredConnectorCounts: RequiredConnectorCounts | undefined;
+
+	beginConnectorAttempt(required: { name: string; toolNamespace: string } | undefined): void {
+		this.requiredConnector = required;
+		// A queued steer can start another child on the same Pi stream.
+		this.currentRequiredConnectorCounts();
+	}
+
+	noteRequiredConnectorResult(counts: RequiredConnectorCounts | undefined, isError: boolean): void {
+		if (!counts || counts !== this.requiredConnectorCounts) return;
+		counts.pendingCount--;
+		if (isError) counts.errorCount++;
+	}
+
+	takeRequiredConnectorCounts() {
+		const counts = this.currentRequiredConnectorCounts();
+		// The terminal message owns this snapshot. Late results retain their
+		// call's old reference and can no longer change any turn's counts.
+		this.requiredConnectorCounts = undefined;
+		return counts;
+	}
+
+	clearRequiredConnectorCounts(): void {
+		this.requiredConnector = undefined;
+		this.requiredConnectorCounts = undefined;
+	}
+
+	private currentRequiredConnectorCounts() {
+		if (this.requiredConnector !== undefined) {
+			this.requiredConnectorCounts ??= { name: this.requiredConnector.name, callCount: 0, errorCount: 0, pendingCount: 0 };
+		}
+		return this.requiredConnectorCounts;
+	}
 
 	get turnBlocks(): Array<any> {
 		if (!this.turnOutput) throw new Error("turn-state-uninitialized=turnBlocks\nturnBlocks accessed before resetTurnState");
@@ -533,10 +570,17 @@ export class QueryContext {
 			// SDK's completed copy), so never overwrite an existing audit state —
 			// that would resurrect one already recorded.
 			if (!this.childSideCalls.has(id)) {
+				const counts = this.requiredConnector && rawName.startsWith(this.requiredConnector.toolNamespace)
+					? this.currentRequiredConnectorCounts() : undefined;
+				if (counts) {
+					counts.callCount++;
+					counts.pendingCount++;
+				}
 				this.childSideCalls.set(id, {
 					name: rawName,
 					kind: "connector",
 					...(this.childSessionId ? { childSessionId: this.childSessionId } : {}),
+					...(counts ? { requiredConnectorCounts: counts } : {}),
 					recorded: false,
 				});
 			}

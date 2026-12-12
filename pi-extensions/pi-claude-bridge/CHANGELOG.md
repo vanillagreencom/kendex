@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.12
+
+- Each turn of a running required Calendar query includes `requiredConnector` on its terminal assistant message, with the connector `name`, `callCount`, `errorCount`, and `pendingCount`. The counts cover calls issued on that turn. `pendingCount` counts calls whose results have yet to arrive when the turn ends.
+
 ### 5.2.11
 
 - Connector sign-in works with accented credential directories and with a separate storage directory when Claude keeps organization metadata in the home settings file.
