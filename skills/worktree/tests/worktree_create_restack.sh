@@ -299,9 +299,11 @@ step() {
       printf 'resolved\n' >"$WT/file.txt"
       git -C "$WT" add file.txt
       ;;
-    amend-restack)
+    amend-restack|amend-again)
+      local content=amended
+      [[ "$1" != amend-again ]] || content='amended again'
       RESTACKED="$(git -C "$WT" rev-parse HEAD)"
-      printf 'amended\n' >"$WT/file.txt"
+      printf '%s\n' "$content" >"$WT/file.txt"
       git -C "$WT" commit -qa --amend --no-edit
       AMENDED="$(git -C "$WT" rev-parse HEAD)"
       ;;
@@ -309,6 +311,9 @@ step() {
       local map_file=""
       map_file="$(git -C "$WT" rev-parse --path-format=absolute --git-path kendex-rebase-map)"
       rm -- "$map_file"
+      ;;
+    legacy-authorization)
+      git -C "$WT" config --worktree --unset-all kendex-restack.mappedHead
       ;;
     # The record of a paused restack from before token binding.
     unbind)
@@ -345,6 +350,12 @@ step() {
       RESTACKED="$(git -C "$WT" rev-parse HEAD)"
       UNEXPECTED="$(git -C "$WT" commit-tree "$(git -C "$WT" rev-parse 'origin/main^{tree}')" -p origin/main -m 'unexpected local rewrite')"
       git -C "$WT" reset -q --hard "$UNEXPECTED"
+      ;;
+    amend-unrelated)
+      git -C "$WT" commit -q --amend --allow-empty -m 'amended unrelated local rewrite'
+      ;;
+    prune-reset)
+      git -C "$WT" reflog delete 'HEAD@{1}'
       ;;
     bad-mkdirs) printf 'WORKTREE_MKDIRS="../outside"\n' >>"$MAIN/.env.local" ;;
     # A repository outside this one carrying the tool's keys; the row's
@@ -459,8 +470,9 @@ worktree_head() {
 }
 
 restack_keys() {
-  local marker="" key value out=""
+  local marker="" key value out="" authorized=""
   marker="$(head -n 1 "$(paused_state_dir)/kendex-restack-token" 2>/dev/null || true)"
+  authorized="$(git -C "$WT" config --worktree --get kendex-restack.authorizedHead 2>/dev/null || true)"
   while IFS=' ' read -r key value; do
     [[ -n "$key" ]] || continue
     key="${key#kendex-restack.}"
@@ -469,6 +481,9 @@ restack_keys() {
       originalhead) key=orig; value="$(oid_name "$value")" ;;
       baseoid) key=base; value="$(oid_name "$value")" ;;
       authorizedhead) key=authorized; value="$(oid_name "$value")" ;;
+      # The consumption rows exercise the attestation. A mismatched or orphan
+      # field still appears in the state and fails the row.
+      mappedhead) [[ -n "$authorized" && "$authorized" == "$value" ]] && continue ;;
       statetoken)
         key=token
         if [[ -n "$marker" && "$marker" == "$value" ]]; then value=bound; else value=unbound; fi
@@ -641,12 +656,14 @@ continue completes the resolved restack and authorizes its exact head|conflict p
 an unpublished completion leaves no push authorization|conflict restack resolve|restack continue topic|0|completed|map:1|engine=none branch=topic head=rebased ahead=1 dirty=- tree=file.txt:resolved,other.txt:orig restack=- remote=- map=1
 push after a completed restack publishes the head with the original lease|conflict publish restack resolve continue|push topic|0|-|skip-rebase|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:resolved,other.txt:orig restack=- remote=head map=1
 push of B preserves A authorization after a hook refusal so A can restack and publish|conflict publish restack resolve continue push-other advance-main retry-restack|push topic|0|-|skip-rebase|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:resolved,main-advanced-twice.txt:advanced twice,other.txt:orig restack=- remote=head map=1r+1s
-push after amending a resolved restack uses the original lease|conflict publish restack resolve continue amend-restack|push topic --record-attempt @attempt|0|-|skip-rebase|lease=pre engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=- remote=head map=1r
+push after amending a resolved restack can prove a legacy authorization from its map|conflict publish restack resolve continue legacy-authorization amend-restack|push topic --record-attempt @attempt|0|-|skip-rebase|lease=pre engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=- remote=head map=1r
 a resolved and amended restack can restack again and push with the original lease|conflict publish restack resolve continue amend-restack advance-main retry-restack|push topic --record-attempt @attempt|0|-|skip-rebase|lease=pre engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,main-advanced-twice.txt:advanced twice,other.txt:orig restack=- remote=head map=1r+1a
+a resolved and amended restack can restack and push after map consumption|conflict publish restack resolve continue amend-restack lose-rebase-map advance-main retry-restack amend-again lose-rebase-map|push topic --record-attempt @attempt|0|-|skip-rebase|lease=pre engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended again,main-advanced-twice.txt:advanced twice,other.txt:orig restack=- remote=head map=-
 push after amending a resolved restack keeps the old lease when the remote moves|conflict publish restack resolve continue amend-restack cloud-push|push topic --record-attempt @attempt|1|-|skip-rebase+lease-rejected|lease=pre engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=external map=1r
 restack after amending a resolved restack refuses new remote work and keeps the prior record|conflict publish restack resolve continue amend-restack cloud-push advance-main|create topic --restack|1|-|restack-not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=external map=1r
-restack refuses an unrelated reset and keeps the prior record|clean restack local-rewrite advance-main|create topic --restack|1|-|restack-not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=1r
-push after amending a resolved restack requires its rewrite map|conflict publish restack resolve continue amend-restack lose-rebase-map|push topic|1|-|not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=-
+restack refuses an amend of an unrelated reset and keeps the prior record|clean restack local-rewrite amend-unrelated advance-main|create topic --restack|1|-|restack-not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=1r
+restack refuses an amend when a pruned reset hides its predecessor|clean restack local-rewrite amend-unrelated prune-reset advance-main|create topic --restack|1|-|restack-not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=1r
+push after amending a resolved restack requires map evidence|conflict publish restack resolve continue legacy-authorization amend-restack lose-rebase-map|push topic|1|-|not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:amended,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=-
 a completed restack cannot be controlled again|conflict publish restack resolve continue push|restack continue topic|1|-|refusal:no-paused-state|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:resolved,other.txt:orig restack=- remote=head map=1
 skip over a conflict drops that commit and completes|conflict publish restack|restack skip topic|0|completed|map:1d|engine=none branch=topic head=base ahead=0 dirty=- tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:base remote=pre map=1d
 skip drops the represented commit and replays the refresh-only commit|merged restack|restack skip topic|0|completed|map:2d|engine=none branch=topic head=rebased ahead=1 dirty=- tree=file.txt:already merged plus main follow-up,other.txt:orig,refresh-only.txt:refresh only restack=remote:origin,branch:topic,expected:pre,authorized:head remote=pre map=2d
