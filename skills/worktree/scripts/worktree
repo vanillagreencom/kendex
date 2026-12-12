@@ -2280,7 +2280,7 @@ discover_ownership_remote_heads() {
   done
 }
 
-# Explicit owner reuse requires a fresh origin before rebasing.
+# Explicit owner reuse requires a fresh origin before checking the base.
 fetch_origin() {
   fetch_ownership_remote origin
 }
@@ -2395,11 +2395,9 @@ hand_back_unrebased() { # SENTENCE RESTACK_FLAGS [CONFLICT_FILES]
   exit "$REUSE_UNREBASED_EXIT"
 }
 
-# Every reuse exit that hands the tree back without a conflict. Under
-# --keep-on-conflict exit 0 means the head contains the base, so a caller
-# reading the exit alone never takes a kept tree for a rebased one. A merged
-# branch owes no restack and stays 0, and so does a tree --keep-published
-# kept at its published head.
+# Every reuse exit that reaches the base check. A pending restack refuses
+# earlier because its temporary HEAD can already contain the base. Merged
+# branches and trees kept at their published head also exit 0.
 report_reused_worktree() {
   local branch=""
   if [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_MERGED_COMMIT" && "$REUSE_KEPT_PUBLISHED" != true ]]; then
@@ -4721,6 +4719,11 @@ case "${1:-}" in
       reuse_respects_session_lease "$WT_PATH" "$(issue_session_owner "$ISSUE")" \
         || exit "$ACTIVE_WORK_EXIT"
 
+      if [[ "$KEEP_ON_CONFLICT" == true && "$(restack_state_get "$WT_PATH" pending)" == true ]]; then
+        worktree_message restack-state "path=$WT_PATH reason=pending-restack" >&2
+        hand_back_unrebased "$WT_PATH has a pending restack. Resolve its conflicts and run '$0 restack continue $ISSUE', or use 'restack abort' to restore the original branch." ""
+      fi
+
       REUSE_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
       if [[ "$REUSE_CHECKOUT_MODE" != claim && ( "$RESTACK" == true || "$REPLAY" == true ) ]]; then
         require_clean_restack "$WT_PATH" || exit 1
@@ -4740,6 +4743,9 @@ case "${1:-}" in
       REUSE_STATUS="" REUSE_MERGED_COMMIT="" REUSE_BASE_OID="" REUSE_KEPT_PUBLISHED=false
       REUSE_STATUS="$(GIT_OPTIONAL_LOCKS=0 git -C "$WT_PATH" status --porcelain 2>/dev/null)" || { worktree_message reuse-status-failed "$WT_PATH" "Error: could not read the worktree state before reusing $WT_PATH." >&2; exit 1; }
       if [[ "$REUSE" == true && "$RESTACK" != true && "$REPLAY" != true && -n "$REUSE_STATUS" ]]; then
+        if [[ "$KEEP_ON_CONFLICT" == true && "$REUSE_CHECKOUT_MODE" != claim ]]; then
+          fetch_origin || exit 1
+        fi
         if [[ "$REUSE_CHECKOUT_MODE" == claim || -n "${WORKTREE_SETUP_CMD:-}" ]]; then
           setup_app_worktree "$WT_PATH" true true || exit 1
         fi

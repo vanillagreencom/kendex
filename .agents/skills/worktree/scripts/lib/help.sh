@@ -392,22 +392,17 @@ Options:
                   cherry-pick replay with no rebase porcelain, for execution
                   policies that reject 'git rebase'
   --keep-on-conflict
-                  With --reuse, not --restack: when the rebase or replay
-                  conflicts, abort it as --reuse does and hand the tree back
-                  on its pre-rebase head, set up as a completed reuse would
-                  be. A clean tree at its remote branch's head is rebased,
-                  unless --keep-published keeps it.
-                  Every tree --reuse hands back whose head does not contain
-                  origin/<default> (a conflict, uncommitted work, a detached
-                  HEAD) then exits 76: the path on stdout, a
-                  'worktree-reuse-unrebased' notice naming the path and the
-                  cause on stderr, the
-                  conflicting files after it. A merged branch stays exit 0,
-                  so exit 0 means the head contains the base, or with
-                  --keep-published stands at its published head. For a
-                  caller that needs a session in the tree more than a
-                  rebased branch, such as a relaunch; a caller that needs
-                  the base omits it and keeps the failure
+                  Use with --reuse to attempt a rebase onto origin/<default>,
+                  including for a clean tree at its published head unless
+                  --keep-published applies. Exit 0 means HEAD contains the
+                  base, the branch already merged, or --keep-published kept
+                  the clean tree at its published head.
+                  Exit 76 returns the path on stdout and a
+                  'worktree-reuse-unrebased' notice with the cause on stderr.
+                  The causes are an aborted rebase or replay after a conflict,
+                  a pending restack, or uncommitted work or detached HEAD
+                  on a head without the base. A failed fetch exits 1.
+                  A caller that needs the base must stop on exit 76.
   --keep-published
                   With --keep-on-conflict: keep a clean tree at its remote
                   branch's head on that head, exit 0, with no rebase and no

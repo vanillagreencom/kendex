@@ -231,6 +231,16 @@ step() {
       git -C "$WT" merge -q --ff-only origin/main
       commit_wt fix.txt fix
       ;;
+    advance-origin)
+      git clone -q --branch main -- "$ROOT/origin.git" "$ROOT/upstream"
+      git -C "$ROOT/upstream" config gc.auto 0
+      git -C "$ROOT/upstream" config maintenance.auto false
+      printf 'upstream\n' >"$ROOT/upstream/upstream.txt"
+      git -C "$ROOT/upstream" add upstream.txt
+      git -C "$ROOT/upstream" -c user.name=Upstream -c user.email=upstream@example.com -c commit.gpgsign=false commit -q -m 'advance main'
+      git -C "$ROOT/upstream" push -q origin main
+      ;;
+    offline-origin) mv -- "$ROOT/origin.git" "$ROOT/origin.offline" ;;
     # Two branch commits under one subject, main landing the first one's patch:
     # the restack rewrites the branch and its map cannot say which of the pair
     # survived, so the completion refuses.
@@ -608,6 +618,7 @@ err_text() {
     aborted) printf 'worktree-rebase-failed: <wt>' ;;
     unrebased) printf 'worktree-reuse-unrebased: <wt>' ;;
     restack-not-contained) printf 'worktree-restack-remote-uncontained: origin/topic' ;;
+    fetch-failed) printf 'worktree-ownership-fetch-failed: origin' ;;
     keep-mode) printf 'worktree-keep-mode-required: --keep-on-conflict' ;;
     refusal:*) printf 'worktree-restack-state: path=<wt> reason=%s' "${spec#refusal:}" ;;
     conflicts) printf 'worktree-restack-conflicts: file.txt' ;;
@@ -640,6 +651,9 @@ out_text() {
 # label|fixture|command|rc|out|err|state
 ROWS='--reuse over a conflict aborts the rebase and names both recovery paths|conflict|create topic --reuse|1|-|aborted|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict over a conflict aborts the rebase and hands the tree back on its pre-rebase head|conflict|create topic --reuse --keep-on-conflict|76|wt|unrebased|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
+guarded reuse refuses a paused restack and preserves the conflict|conflict restack|create topic --reuse --keep-on-conflict|76|wt|refusal:pending-restack+unrebased|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:bound remote=- map=unmapped
+guarded dirty reuse refuses when a separate clone advanced origin past the cached base|contained dirty-other advance-origin|create topic --reuse --keep-on-conflict|76|wt|reuse-dirty+unrebased|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
+guarded dirty reuse refuses when origin cannot be fetched|contained dirty-other offline-origin|create topic --reuse --keep-on-conflict|1|-|fetch-failed|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict with --restack is refused before any mutation, even beside --reuse|conflict|create topic --reuse --restack --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict without --reuse is refused before any mutation|conflict|create topic --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 a merged branch is kept as it stands and rebased by nothing|conflict merged-pr|create topic --reuse|0|wt|reuse-merged|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-

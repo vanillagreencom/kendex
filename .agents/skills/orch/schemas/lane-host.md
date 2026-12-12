@@ -100,13 +100,14 @@ Each verb, its arguments, and its answer:
   - Optional: `pi-home=DIR` for a Pi lane: the absolute Pi root Pi starts from, where it differs from `pi-root`. Without it, Pi starts from `pi-root`. With neither field, Pi starts from `.pi/agent` under the host home.
   - Optional: `copilot-home=DIR` where a Copilot lane runs under a Copilot home other than `.copilot` under the host home.
   - Optional: `read-prefix=PREFIX` for a Copilot lane: the `remote-prefix` environment, its account and credential, without the step that records the lane's process group. The launch reads the host's Copilot model list under it (§ Launch on a provider).
-  - Optional: `tree=unrebased` where a reused worktree stands on the item's own head without the base: its rebase onto the base conflicted and was aborted, it holds uncommitted work, or its HEAD is detached. The launch refuses such a tree (`tree-unrebased`). A clean tree at its published head is kept there, not rebased, and carries no `tree=unrebased`, except where the clone's committed worktree command predates `--keep-published`: that command hands it back with `tree=unrebased`, and the launch refuses it.
+  - Optional: `tree=unrebased` for a pending restack, an aborted rebase or replay after a conflict, or uncommitted work or detached HEAD on a head without the current base. A clone whose committed worktree command predates `--keep-published` can also return it for a clean tree kept at its published head. The launch refuses these trees (`tree-unrebased`).
   - On `--relaunch`, reuse the worktree the host holds for the item.
   - Hold the item under a durable repository and item identity, so a retry reaches the same host.
   - Exit `75` with `state=preparing` is an accepted preparation; exit `75` without it is an item another session owns.
 - `wait --item ID`.
   - Blocks until the preparation of an accepted `create` ends.
-  - Exit `0` when the item is ready, with `tree=unrebased` on stdout where the reused tree was kept unrebased.
+  - Exit `0` when preparation ends with the worktree in place.
+  - Optional: `tree=unrebased` for a pending restack, an aborted rebase or replay after a conflict, or uncommitted work or detached HEAD on a head without the current base. A clone whose committed worktree command predates `--keep-published` can also return it for a clean tree kept at its published head. The launch refuses these trees (`tree-unrebased`).
   - For a create that opted into admission, exit `0` also returns `proof=SANDBOX_ID.GEN` for that handoff. The fields on the line are tab-separated.
   - Any other status is a failed preparation, its cause on stderr.
 - `cat --item ID PATH`.
