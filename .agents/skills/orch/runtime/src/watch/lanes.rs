@@ -1514,11 +1514,17 @@ pub(super) fn observe_with_runner(
             return out;
         }
     };
+    let mut walls = Vec::new();
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
             if let Some(cause) = pass.legacy_relaunch_hold(lane) {
                 fail(&mut out, cause);
+                walls.push(WallObservation {
+                    item: lane.item.clone(),
+                    window: lane.window.clone().unwrap_or_default(),
+                    reading: WallReading::Unavailable,
+                });
                 return None;
             }
             let mut continuation_lane = None;
@@ -1558,7 +1564,6 @@ pub(super) fn observe_with_runner(
             Some(obs)
         })
         .collect();
-    let mut walls = Vec::new();
     let mut observed_lanes = Vec::new();
     let mut hosted_exits = Vec::new();
     for obs in observed {

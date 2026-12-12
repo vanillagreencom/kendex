@@ -557,8 +557,8 @@ Tell the owner of a second failure.
 - `reason=relaunch-pending`: the watch's wall relaunch is still out.
   - Its job owns completion while it runs. Once the job ends with its launch unconfirmed, the reconcile duty owns it.
   - Once its launch ends unconfirmed and `ORCH_WATCH_START_STALL_SECS` passes from the attempt's start, § `start-stalled` reports it, and the overseer reads the pane as that section says.
-- For `relaunch-legacy-unconfirmed item=[ITEM] path=[PATH]`, confirm the old job has ended, reconcile its launch in the owning fleet, and retire the named shared files once their writer has stopped.
   - Read the log, keep the window, and start no second recovery.
+- For `relaunch-legacy-unconfirmed item=[ITEM] path=[PATH]`, confirm the old job has ended, reconcile its launch in the owning fleet, and retire the named shared files once their writer has stopped.
 - A launch the runtime holds open over an unanswered preparation step follows [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 - A record with `prepare.log` belongs to a background job.
   1. Read the log's tail.

@@ -4588,20 +4588,26 @@ mod tests {
             let mut foreign = outcomes(&other, &running);
             prune_close_markers(&other, &running.lanes, &mut foreign);
             assert!(foreign.events.is_empty(), "legacy={legacy}: {foreign:?}");
-            assert!(foreign.failed.is_none(), "legacy={legacy}: {foreign:?}");
+            let shared_hold = legacy.then(|| {
+                format!(
+                    "relaunch-legacy-unconfirmed item={item} path={}",
+                    marker.display()
+                )
+            });
+            assert_eq!(foreign.failed, shared_hold, "legacy={legacy}: {foreign:?}");
             for path in [&marker, &exit, &close, &request] {
                 assert!(path.is_file(), "missing {}", path.display());
             }
             std::fs::write(&exit, "unfinished").unwrap();
             let unreadable_foreign = outcomes(&other, &running);
             assert!(unreadable_foreign.events.is_empty());
-            assert!(unreadable_foreign.failed.is_none());
+            assert_eq!(unreadable_foreign.failed, shared_hold);
             assert_eq!(std::fs::read_to_string(&exit).unwrap(), "unfinished");
             std::fs::write(&exit, "3\n").unwrap();
 
             let mut own = outcomes(&owner, &done);
             prune_close_markers(&owner, &done.lanes, &mut own);
-            assert!(own.failed.is_none(), "legacy={legacy}: {own:?}");
+            assert_eq!(own.failed, shared_hold, "legacy={legacy}: {own:?}");
             assert!(!close.try_exists().unwrap());
             if legacy {
                 assert!(own.events.is_empty(), "{own:?}");

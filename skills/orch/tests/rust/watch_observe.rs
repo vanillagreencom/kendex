@@ -6798,12 +6798,21 @@ fn shared_relaunch_files_hold_candidate_lanes_until_settlement() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let fleet = Fleet::new(&server);
+    lane_driver!(server, fleet, readers, driver);
+    let at = clock::iso_utc(driver.now - 60);
+    let pauses = json!([{
+        "from": clock::iso_utc(driver.now - 1800),
+        "to": clock::iso_utc(driver.now - 120),
+        "cause": "walled"
+    }]);
+    let mut candidate = gone_lane(&server, "KEN-2", "gh-2", "%999", dir.path());
+    candidate["walled"] = json!({"at": at});
+    candidate["pauses"] = pauses.clone();
     fleet.set_lanes(vec![
-        gone_lane(&server, "KEN-2", "gh-2", "%999", dir.path()),
+        candidate,
         gone_lane(&server, "KEN-3", "gh-3", "%998", dir.path()),
     ]);
     let state = fleet.read();
-    lane_driver!(server, fleet, readers, driver);
     let shared = lanes::watch_state_dir(&driver.settings.claim_store);
     let log_directory = dir.path().join("configured-other-fleet");
     let (marker, _) = plant_marker(shared, &log_directory, "gh-2", "KEN-2", driver.now);
@@ -6837,6 +6846,9 @@ fn shared_relaunch_files_hold_candidate_lanes_until_settlement() {
                 driver.baseline.get("usage-limit", "gh-2"),
                 Some(RELAUNCHED_ROW)
             );
+            let recorded = fleet.runner.fleet();
+            assert_eq!(recorded["lanes"][0]["walled"]["at"], at);
+            assert_eq!(recorded["lanes"][0]["pauses"], pauses);
         } else {
             assert_eq!(pass.failed, None);
             assert_eq!(
@@ -13080,17 +13092,47 @@ fn a_wall_relaunch_whose_replacement_effect_fails_is_said_failed_not_relaunched(
             code, 0,
             "hosted={hosted}: a failed replacement is no success"
         );
-        let outcomes = overseer::relaunch_outcomes(
-            &driver.watch_files_dir(),
-            &fleet.read(),
-            driver.settings.watch.get().unwrap().prepare,
-            driver.now,
-            &driver.baseline,
-            &|_| Ok(()),
-            &driver.halted,
-        );
+        let settled = fleet.read();
+        let outcomes = || {
+            overseer::relaunch_outcomes(
+                &driver.watch_files_dir(),
+                &settled,
+                driver.settings.watch.get().unwrap().prepare,
+                driver.now,
+                &driver.baseline,
+                &|_| Ok(()),
+                &driver.halted,
+            )
+        };
+        // The released wrapper leaves these same bytes in the shared
+        // directory. The outcome duty still sees the stopped predecessor.
+        let shared = lanes::watch_state_dir(&driver.settings.claim_store);
+        let legacy = wall::relaunch_marker_path(shared, &relaunch.window);
+        let legacy_exit = overseer::relaunch_exit_path(&legacy);
+        let exit = overseer::relaunch_exit_path(&relaunch.marker);
+        let marker_bytes = std::fs::read(&relaunch.marker).unwrap();
+        let receipt_bytes = std::fs::read(&exit).unwrap();
+        std::fs::rename(&relaunch.marker, &legacy).unwrap();
+        std::fs::rename(&exit, &legacy_exit).unwrap();
+        let held = outcomes();
         assert_eq!(
-            lines(&outcomes),
+            held.failed,
+            Some(format!(
+                "relaunch-legacy-unconfirmed item=KEN-4 path={}",
+                legacy.display()
+            )),
+            "hosted={hosted}"
+        );
+        assert!(
+            held.events.is_empty() && held.changes.is_empty(),
+            "{held:?}"
+        );
+        assert_eq!(std::fs::read(&legacy).unwrap(), marker_bytes);
+        assert_eq!(std::fs::read(&legacy_exit).unwrap(), receipt_bytes);
+        std::fs::rename(&legacy, &relaunch.marker).unwrap();
+        std::fs::rename(&legacy_exit, &exit).unwrap();
+        assert_eq!(
+            lines(&outcomes()),
             vec![format!(
                 "EVENT lane-prepare-failed KEN-4 reason=relaunch-failed exit={code} log={}",
                 relaunch.log.display()

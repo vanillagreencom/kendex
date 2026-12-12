@@ -3333,7 +3333,7 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
     }
 }
 
-/// Every relaunch marker with an exit receipt beside it is read once.
+/// Every fleet-scoped relaunch marker with an exit receipt beside it is read once.
 /// A confirmed replacement is reported with its account and log. A
 /// transition refusal carries the runtime's refusal key. Other failures
 /// carry the exit and log. A marker with no status `prepare` past its start
@@ -3346,6 +3346,7 @@ pub fn relaunch_pending(marker: &Path, prepare: Duration, now: u64) -> RelaunchP
 /// intent ID reports failure. An unreadable receipt or a
 /// failed release leaves the marker for retry. A terminal event is emitted
 /// after the marker is removed, so a retry cannot repeat the event.
+/// Shared files only name an unresolved attempt to the operator.
 #[allow(
     clippy::disallowed_methods,
     reason = "the relaunch marker and its exit status, the watch's own files written for this reader, removed once their outcome is reported"
@@ -3546,6 +3547,18 @@ pub fn relaunch_outcomes(
         out.events.extend(events);
         out.changes.push(clear("wall-relaunch", &fields.item));
     }
+    out.failed = out.failed.or_else(|| {
+        let shared = dir.parent()?;
+        // The old job can leave its predecessor stopped. This duty still
+        // reads that record when the lane observation pass cannot run.
+        fleet.lanes.iter().find_map(|lane| {
+            legacy_relaunch_hold(
+                shared,
+                lane.window.as_deref().unwrap_or(&lane.item),
+                &lane.item,
+            )
+        })
+    });
     out
 }
 
