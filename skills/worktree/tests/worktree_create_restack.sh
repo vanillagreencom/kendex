@@ -610,6 +610,7 @@ err_text() {
       printf 'worktree-rebase-count: %s;%s' "${shape%%[a-z]*}" "$(map_lines "$shape")"
       ;;
     skip-rebase) printf 'worktree-rebase-skipped: topic' ;;
+    fetch-failed) printf 'worktree-ownership-fetch-failed: origin' ;;
     reuse-merged) printf 'worktree-reuse-merged: <base>' ;;
     merge-unverified) printf 'worktree-merge-unverified: topic' ;;
     reuse-dirty) printf 'worktree-reuse-dirty: <wt>' ;;
@@ -618,7 +619,6 @@ err_text() {
     aborted) printf 'worktree-rebase-failed: <wt>' ;;
     unrebased) printf 'worktree-reuse-unrebased: <wt>' ;;
     restack-not-contained) printf 'worktree-restack-remote-uncontained: origin/topic' ;;
-    fetch-failed) printf 'worktree-ownership-fetch-failed: origin' ;;
     keep-mode) printf 'worktree-keep-mode-required: --keep-on-conflict' ;;
     refusal:*) printf 'worktree-restack-state: path=<wt> reason=%s' "${spec#refusal:}" ;;
     conflicts) printf 'worktree-restack-conflicts: file.txt' ;;
