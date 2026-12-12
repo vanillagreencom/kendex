@@ -128,6 +128,7 @@ disallowed-methods = [
     { path = "orch_runtime::state::inspect", reason = "a state file is inspected only by the `state inspect` command" },
     { path = "orch_runtime::ops::apply", reason = "the store is reached only by the operation handle's writes, the recording boundary and the command" },
     { path = "orch_runtime::ops::apply_on", reason = "the store is reached only by the lane operation's one close over a superseded launch and the command" },
+    { path = "orch_runtime::ops::apply_preflighted_launch", reason = "only the relaunch command commits a replacement using the capability read before it closed the predecessor" },
     { path = "agent_runtime::effects::Operation::open", reason = "the engine's handle is opened only by the lane operation, which names the start of its set" },
     { path = "orch_runtime::ops::occupancy::Host::kernel", reason = "the kernel's readers are handed to a transition only by the command's store entry and the lane operation" },
     { path = "agent_runtime::record::locked", reason = "a record's locks are taken only by the store, the lane admission and the removal of item records (`archive::records_locked`)" },

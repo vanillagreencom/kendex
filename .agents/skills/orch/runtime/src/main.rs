@@ -4469,6 +4469,10 @@ fn relaunch_lane(
 
 /// Run a fresh local Copilot replacement with the evidence already read
 /// before its close. A relaunch has no detached launch job to wait for.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the relaunch command commits the replacement with the capability read before it closed the predecessor"
+)]
 fn relaunch_live(
     path: &Path,
     launch: Admitted,
