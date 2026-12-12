@@ -6330,6 +6330,86 @@ fn close_with_worktree(runner: &Runner, checkout: &Path, item: &str) -> Value {
     close_with_worktree_cli(runner, checkout, item, &worktree_cli())
 }
 
+#[test]
+fn a_close_releases_the_squash_merged_tip_and_keeps_a_later_commit() {
+    for (later_commit, kept) in [(false, Value::Null), (true, json!("unmerged"))] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = Server::start(&root, "fleet");
+        let mut runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        let (repo, wt) = worktree_fixture(runner.state_dir());
+        let origin = root.join("origin.git");
+        git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+        let github_origin = "https://github.com/o/repo.git";
+        git(&repo, &["remote", "set-url", "origin", github_origin]);
+        git(
+            &repo,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", origin.display()),
+                github_origin,
+            ],
+        );
+        for path in [&repo, &origin] {
+            git(path, &["config", "gc.auto", "0"]);
+            git(path, &["config", "maintenance.auto", "false"]);
+        }
+        std::fs::write(wt.join("feature.txt"), "worker change\n").unwrap();
+        git(&wt, &["add", "feature.txt"]);
+        commit(&wt, "worker change");
+        let merged_head = git(&wt, &["rev-parse", "HEAD"]);
+        git(&repo, &["merge", "--squash", "lane"]);
+        commit(&repo, "worker change from the queue");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        let tip_reaches_main = program("git")
+            .current_dir(&repo)
+            .args(["merge-base", "--is-ancestor", &merged_head, "origin/main"])
+            .output()
+            .unwrap();
+        assert_eq!(tip_reaches_main.status.code(), Some(1));
+        if later_commit {
+            std::fs::write(wt.join("follow-up.txt"), "later work\n").unwrap();
+            git(&wt, &["add", "follow-up.txt"]);
+            commit(&wt, "later work");
+        }
+        let tip = git(&wt, &["rev-parse", "HEAD"]);
+        let bin = root.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        // The forge's merge receipt continues to name the delivered head
+        // after the lane makes a new commit.
+        write_executable(
+            &bin.join("gh"),
+            format!(
+                r#"#!/bin/sh
+case "$1 $2" in
+    'auth status') exit 0 ;;
+    'api user') printf 'HTTP/2.0 200 OK\n\nfixture\n' ;;
+    'pr list')
+        case " $* " in
+            *' --state merged --head lane --base main '*) printf '%s 42\n' '{merged_head}' ;;
+        esac ;;
+    *) exit 1 ;;
+esac
+"#
+            ),
+        );
+        runner.tools = Some(bin);
+        runner.env.extend([
+            ("WORKTREE_DEFAULT_BRANCH".to_owned(), "main".to_owned()),
+            ("GIT_ALLOW_PROTOCOL".to_owned(), "file".to_owned()),
+        ]);
+
+        let report = close_lane_with_worktree(&runner, &repo, "KEN-W", &wt);
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+        assert_eq!(report["lane"]["kept"], kept, "{report}");
+        assert_eq!(wt.exists(), later_commit, "{report}");
+        if later_commit {
+            assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+        }
+    }
+}
+
 /// One unread notice a lane wrote to its mailbox under the worktree's
 /// ignored `tmp/`, where the shipped `lane-mail` writes it: the row's bytes
 /// and the file's path under `wt`.

@@ -42,8 +42,8 @@ pub(in crate::effects) enum KeptReason {
     /// worktree is never judged, as that removal refuses it and the reads
     /// are data no setting changes.
     Submodules,
-    /// `HEAD` carries commits no other local or remote ref reaches:
-    /// removal would lose them.
+    /// Neither another local or remote ref nor the worktree package's
+    /// exact-tip landing check accounts for the checkout's commits.
     Unmerged,
     /// The pinned status read of `judge_worktree` (`host.rs`) names
     /// modified or untracked files, a claim worktree's by-design deletions
@@ -148,7 +148,8 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// (`holds_submodule`), its tree is dirty (the status read below lists a
 /// line that is dirt), or its `HEAD` carries a commit no other local or
 /// remote ref reaches (`git rev-list` with every ref but its own branch
-/// negated), which removal would lose. `Err` is a read that failed.
+/// negated) and the worktree package cannot prove that exact checkout tip
+/// landed. `Err` is a required read that failed.
 ///
 /// A worktree holding a submodule is kept `submodules` and never judged:
 /// git's own unforced `worktree remove` refuses it
@@ -184,7 +185,7 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// change, a modification) still is; in any other mode, or none, every
 /// line is dirt. The mark is read with `--default ""`, so an absent key is
 /// no mode and a config that cannot be read is a failed read.
-fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, String> {
+fn judge_worktree(pinned: &Pinned, cli: &Path) -> std::result::Result<Option<KeptReason>, String> {
     if holds_submodule(pinned)? {
         return Ok(Some(KeptReason::Submodules));
     }
@@ -235,7 +236,51 @@ fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, St
         args.extend(["--branches", "--remotes"]);
     }
     let unreached = git_lines(pinned, "rev-list", &args)?;
-    Ok((!unreached.is_empty()).then_some(KeptReason::Unmerged))
+    if unreached.is_empty() || (!branch.is_empty() && checkout_merged(cli, pinned)?) {
+        return Ok(None);
+    }
+    Ok(Some(KeptReason::Unmerged))
+}
+
+fn checkout_merged(cli: &Path, pinned: &Pinned) -> std::result::Result<bool, String> {
+    let Some(root) = canonical(Path::new(pinned.root))? else {
+        return Ok(false);
+    };
+    if !registration_names(pinned, &root) {
+        return Ok(false);
+    }
+    let before = git_output(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let credential = github::renewed_credential();
+    let mut env = close_env(&credential);
+    env.extend(pinned.git_env());
+    // The package also runs Git in the lane path. Keep that Git on the
+    // same folders as the close's reads, even if discovery would differ.
+    env.extend([
+        ("GIT_CONFIG_COUNT", OsStr::new("2")),
+        ("GIT_CONFIG_KEY_0", OsStr::new("core.fsmonitor")),
+        ("GIT_CONFIG_VALUE_0", OsStr::new("false")),
+        ("GIT_CONFIG_KEY_1", OsStr::new("core.hooksPath")),
+        ("GIT_CONFIG_VALUE_1", OsStr::new("/dev/null")),
+    ]);
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "merged",
+        &["merged", "--checkout", pinned.root],
+        host::Place {
+            cwd: Some(&pinned.main),
+            env: &env,
+        },
+        CLI_TIMEOUT,
+    );
+    // An absent or unreadable supplemental proof leaves the local
+    // reachability result in force.
+    if !output.is_ok_and(|out| out.status.success() && out.stdout == before.stdout) {
+        return Ok(false);
+    }
+    let after = git_output(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    Ok(before.stdout == after.stdout)
 }
 
 /// Run the worktree package's `remove` on `path` through the one runner,
@@ -444,6 +489,23 @@ struct Pinned<'a> {
     main: PathBuf,
 }
 
+impl Pinned<'_> {
+    fn git_env(&self) -> [(&str, &OsStr); 4] {
+        [
+            ("GIT_DIR", self.admin.as_os_str()),
+            ("GIT_COMMON_DIR", self.common.as_os_str()),
+            ("GIT_WORK_TREE", OsStr::new(self.root)),
+            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+        ]
+    }
+}
+
+fn registration_names(pinned: &Pinned, root: &Path) -> bool {
+    std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
+        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
+    })
+}
+
 /// The worktree at `root` pinned to the trusted common git folder `common`,
 /// or the reason it is kept with no git run there. A confined lane may
 /// write its root's `.git` file and everything under its admin folder, so
@@ -583,12 +645,6 @@ fn git_output(
         "core.hooksPath=/dev/null",
     ];
     argv.extend_from_slice(args);
-    let env = [
-        ("GIT_DIR", pinned.admin.as_os_str()),
-        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
-        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
-        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-    ];
     let output = host::run_tagged_in(
         "worktree",
         "git",
@@ -597,7 +653,7 @@ fn git_output(
         &argv,
         host::Place {
             cwd: Some(Path::new(pinned.root)),
-            env: &env,
+            env: &pinned.git_env(),
         },
         CLI_TIMEOUT,
     )
@@ -663,7 +719,7 @@ pub(super) enum Plan {
 /// git folder the reads were pinned to: the package takes its repository
 /// from the directory it runs in, so the removal runs there, never inside
 /// the tree it deletes nor in a folder the lane's git answers named.
-pub(super) fn plan(path: &str, common: &Path) -> Plan {
+pub(super) fn plan(path: &str, common: &Path, cli: &Path) -> Plan {
     Plan::Answered(match read_worktree(path) {
         WorktreeRead::Gone => WorktreeRelease::Gone,
         WorktreeRead::Unreadable { cause } => WorktreeRelease::Held { cause },
@@ -675,7 +731,7 @@ pub(super) fn plan(path: &str, common: &Path) -> Plan {
         },
         WorktreeRead::Linked => match pin(path, common).and_then(|pinned| match pinned {
             Err(reason) => Ok(Err(reason)),
-            Ok(pinned) => Ok(match judge_worktree(&pinned)? {
+            Ok(pinned) => Ok(match judge_worktree(&pinned, cli)? {
                 Some(reason) => Err(reason),
                 None => Ok(pinned.main),
             }),
@@ -711,9 +767,7 @@ pub(super) fn reconcile_landed_map(
     if !std::fs::symlink_metadata(&map).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Ok(());
     }
-    if !std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
-        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
-    }) {
+    if !registration_names(&pinned, &root) {
         return Ok(());
     }
     let Ok(base_ref) = crate::repo::publication_base(&settings.roots.project, &pinned.main) else {
