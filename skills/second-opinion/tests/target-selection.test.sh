@@ -123,6 +123,30 @@ two opinions from a session with no model are the two Copilot entries, claude be
 
 run_table "stock Copilot entries" "$STOCK_DEFAULTS" "$STOCK_ROWS" stock_state
 
+echo "=== paced stock Copilot entries ==="
+while IFS='|' read -r scenario codex_state codex_reply command attempts seats paced; do
+  build "paced-$scenario" current:none models:pi-copilot+codex count:1 \
+    cmd:codex=codex pi:stub runtime:room "room:codex=$codex_state" "codex:$codex_reply"
+  # Model the stock pick's paced response while keeping its env prefix.
+  printf 'exit 6\n' >>"$ROW/bin/room-room-runtime"
+  got="$(run "$command")"
+  assert_eq "${got%% *}" rc=0 "$scenario: review succeeds"
+  assert_eq "$(jq -r '.qa_metadata.attempts | map(.name) | join(",")' "$ROW/out/out.json")" "$attempts" \
+    "$scenario: review attempt order"
+  assert_eq "$(room_state)" "$seats" "$scenario: selected account and room checks"
+  # The ordinary case also needs to distinguish deferral from the old
+  # refusal, since either would select Codex for this invocation.
+  assert_eq "$(grep -c -F -- '→ skipping pi-copilot: room check refused' "$ROW/stderr" || :)" 0 \
+    "$scenario: the stock pick is eligible"
+  assert_eq "$(grep -c -F -- '→ room: pi-copilot runs paced' "$ROW/stderr" || :)" "$paced" \
+    "$scenario: the selected paced lane reports its pacing"
+done <<'ROWS'
+ordinary|room|clean|review|codex|seat=claude:none,codex:codex-seat,extra:none rooms=codex:1,runtime:1|0
+walled|walled|clean|review|pi-copilot|seat=claude:none,codex:none,extra:runtime-seat rooms=codex:1,runtime:1|1
+forced|room|clean|review --target pi-copilot|pi-copilot|seat=claude:none,codex:none,extra:runtime-seat rooms=runtime:1|1
+invocation-failed|room|down|review|codex,pi-copilot|seat=claude:none,codex:codex-seat,extra:runtime-seat rooms=codex:1,runtime:1|1
+ROWS
+
 # Must-fail control: a Copilot-first package roster, in a disposable copy,
 # turns the unset-roster row red: the Claude session reaches GPT on Copilot.
 # shellcheck disable=SC2086 # STOCK_DEFAULTS is a word list

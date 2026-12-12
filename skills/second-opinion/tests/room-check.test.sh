@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Room checks: a target with SECOND_OPINION_<NAME>_ROOM_CMD is taken only when
-# that command exits 0, and its command then runs under the NAME=value env
+# Room checks: a target with SECOND_OPINION_<NAME>_ROOM_CMD can run when
+# that command exits 0 or 6 (paced), under the NAME=value env
 # prefix the check printed, the account it judged. A walled or unmeasured
 # target is skipped with its reason and the walk goes on, so a Copilot entry
 # stands in for a walled codex and codex is taken again once its check reads
@@ -43,6 +43,22 @@ a multi-lane review runs each lane on its own account: the lane re-judges its ro
 "
 
 run_table "room checks" "$DEFAULTS" "$ROWS" room_state
+
+echo "=== paced room checks in a multi-lane review ==="
+while IFS='|' read -r scenario copilot_model attempts seats; do
+  # shellcheck disable=SC2086 # DEFAULTS is a word list
+  build "paced-$scenario" $DEFAULTS current:none models:copilot+codex+claude count:3 \
+    "model:copilot=$copilot_model" room:copilot=room room:codex=room room:claude=room
+  printf 'exit 6\n' >>"$ROW/bin/room-room-copilot"
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$scenario: review succeeds"
+  assert_eq "$(jq -r '.qa_metadata.attempts | map(.name) | join(",")' "$ROW/out/out.json")" "$attempts" \
+    "$scenario: review attempt order"
+  assert_eq "$(room_state)" "$seats" "$scenario: selected accounts and room checks"
+done <<'ROWS'
+ordinary-before-paced|third-party-model|codex,claude,copilot|seat=claude:claude-seat,codex:codex-seat,extra:copilot-seat rooms=claude:2,codex:2,copilot:2
+ordinary-alias-of-paced|gpt-6.2-sol|codex,claude|seat=claude:claude-seat,codex:codex-seat,extra:none rooms=claude:2,codex:2,copilot:1
+ROWS
 
 # The stock claude and codex commands' own check: agent-runtime's account pick
 # for kendex's standard model of the harness, taken where orch is installed in

@@ -892,10 +892,11 @@ enum AccountsOp {
         /// lanes are charged; orch's own fleet where unset.
         #[arg(long)]
         record: Option<PathBuf>,
-        /// Print the launch prefix, `VAR=<config dir>`, and exit by the
-        /// answer's exit in place of the reply: the room check a consumer's
-        /// `SECOND_OPINION_<NAME>_ROOM_CMD` runs. An inherited Claude OAuth
-        /// token uses the matching host room reading and needs no prefix.
+        /// Print the launch prefix, `VAR=<config dir>`, for the
+        /// `SECOND_OPINION_<NAME>_ROOM_CMD` room check. Use exit 0 for
+        /// ordinary room, exit 6 for paced room, and the answer's exit
+        /// for refusals. An inherited Claude OAuth token uses the matching
+        /// host room reading and needs no prefix.
         #[arg(long)]
         env: bool,
     },
@@ -1259,10 +1260,7 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                 now,
             )?;
             if text {
-                // The text form a room check reads: the variable the harness
-                // launches its account under and the directory, on stdout at
-                // exit 0; any other answer its keyed line on stderr at the
-                // answer's exit.
+                // The room check reads the launch prefix for any picked lane.
                 if let accounts::PickAnswer::Lane(judged) = &answer {
                     let model = request.model.as_deref();
                     let variable = if named.is_pi_codex_model(model.unwrap_or_default())
@@ -1278,16 +1276,15 @@ fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
                         variable,
                         judged.row.config_dir
                     );
-                } else {
-                    let reply = answer.reply();
-                    account_env_refusal(
-                        named,
-                        reply["answer"].as_str().unwrap_or("unjudged"),
-                        answer.exit(),
-                        None,
-                    );
+                    std::process::exit(answer.env_exit());
                 }
-                std::process::exit(answer.exit());
+                let reply = answer.reply();
+                account_env_refusal(
+                    named,
+                    reply["answer"].as_str().unwrap_or("unjudged"),
+                    answer.exit(),
+                    None,
+                );
             }
             Ok(answer.reply())
         }

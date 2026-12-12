@@ -2375,6 +2375,15 @@ impl PickAnswer {
         }
     }
 
+    /// Exit status for the second-opinion room check's `--env` form.
+    pub fn env_exit(&self) -> i32 {
+        if matches!(self, Self::Lane(judged) if judged.pace().is_some()) {
+            6
+        } else {
+            self.exit()
+        }
+    }
+
     /// The reply a caller reads: the answer's word, the exit it maps to,
     /// and the record or the counts `agent-runtime accounts pick` prints.
     pub fn reply(&self) -> Value {

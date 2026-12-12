@@ -98,11 +98,10 @@ Options:
   --foreground      Mark this call as subject to a foreground harness cap
   -h, --help        Show this help
 With --foreground, run the printed wait command and follow Exit codes below until terminal.
-Target selection: every mode walks SECOND_OPINION_MODELS in order and takes the
-first target that is available AND runs a different model from this session,
-AND whose account has room by its room check where it has one
-(SECOND_OPINION_<NAME>_ROOM_CMD, or a stock entry's default) — the model this session runs is never dispatched to, in any mode, forced
-or not.
+Target selection walks SECOND_OPINION_MODELS in order, taking available targets
+that run a different model from this session and have room. If more opinions
+are needed after the walk, it takes paced targets in roster order. A forced
+target can run paced and must still run a different model from this session.
 A nonzero exit, per-CLI timeout or recognized quota/rate-limit refusal on
 stderr advances to the next roster name. On a zero exit the stderr refusal
 counts only when stdout holds no usable review/audit answer. Every attempt records name, cause
@@ -194,11 +193,10 @@ SECOND_OPINION_FOREGROUND_CAP, which are session-scoped:
                              not installed skips the target as room check
                              unavailable. Run from the
                              project root with stdin closed, after every other
-                             check passed. Exit 0 is room, and each stdout line
-                             is a NAME=value assignment the target command
-                             runs under, the account it judged: the env prefix
-                             `agent-runtime accounts pick --env` prints
-                             (agent-runtime skill). Any other exit
+                             check passed. Exit 0 is room and exit 6 is paced.
+                             Each stdout line is a NAME=value assignment the
+                             target command runs under, as printed by
+                             `agent-runtime accounts pick --env`. Any other exit
                              skips the target on that exit alone, the check's
                              own stderr passed through; running the setting's
                              command prints its reason again. A stdout line
@@ -1318,12 +1316,11 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 # resolving it from the working directory would run a file of the tree under
 # review, so a Copilot entry's check is unavailable there, and claude and
 # codex, whose check that project decides, have none. Exit 0 is
-# room, and the stdout lines are the NAME=value env prefix naming the account
-# the command judged, which ROOM_ENV carries to the target command: `agent-runtime
-# accounts pick --env` prints exactly that, and the pick without --env prints a
-# record, which is refused rather than exported. Any other exit is the check
-# refusing, for a
-# wall to wait out, a setting or read to fix, or a check that could not run;
+# room and exit 6 is paced. The stdout lines carry the account's NAME=value
+# env prefix, which ROOM_ENV carries to the target command. The pick without
+# --env prints a record, which is refused rather than exported. Any other exit
+# is the check refusing, for a wall to wait out, a setting or read to fix, or
+# a check that could not run;
 # the command's own stderr, passed through, says which. The skip is judged on
 # the exit alone and quotes none of that stderr, which is another tool's, its
 # notices before its reason included; it names the setting whose command prints
@@ -1332,9 +1329,12 @@ target_available() { command_program "$(target_cmd "$1")" "$CWD"; }
 # with stdin closed: the roster walk reads its remaining entries from stdin, and
 # under a forced target it is the caller's, where a prompt may still wait.
 ROOM_ENV=""
+ROOM_NOTE=""
+ROOM_PACED=6
 target_room() {
   local t="$1" var from cmd="" model harness out rc=0 line shown="" again=""
   ROOM_ENV=""
+  ROOM_NOTE=""
   var="$(target_var "$t" ROOM_CMD)"
   from="$var"
   if [[ -n "${!var+x}" ]]; then
@@ -1369,7 +1369,7 @@ target_room() {
   fi
   # shellcheck disable=SC2086
   out="$(cd -- "${PROJECT_ROOT:-.}" && $cmd </dev/null)" || rc=$?
-  if [[ "$rc" -ne 0 ]]; then
+  if [[ "$rc" -ne 0 && "$rc" -ne "$ROOM_PACED" ]]; then
     skip_target "$t" "room check refused — $from exited $rc; its own reason is on stderr above, and running $from's command prints it again$again"
     return 1
   fi
@@ -1382,17 +1382,21 @@ target_room() {
     ROOM_ENV="$ROOM_ENV$line"$'\n'
     shown="${shown:+$shown }$line"
   done <<<"$out"
-  echo "→ room: $t has room by $from${shown:+; runs under $shown}" >&2
+  if [[ "$rc" -eq "$ROOM_PACED" ]]; then
+    ROOM_NOTE="→ room: $t runs paced by $from${shown:+; runs under $shown}"
+  else
+    ROOM_NOTE="→ room: $t has room by $from${shown:+; runs under $shown}"
+  fi
+  return "$rc"
 }
 
 # --- Target selection ---------------------------------------------------------
 # One path for every mode. The roster SECOND_OPINION_MODELS is walked in
 # priority order and a target is taken when it is available, its declared
-# model differs from this session's and its room check, if any, reads room —
-# the model this session runs is never
-# dispatched to, and multi-lane cannot bypass that because it is the same walk
-# taken further: review mode takes up to SECOND_OPINION_COUNT distinct models
-# (default 1), every other mode exactly one. A forced target (--target /
+# model differs from this session's and its room check, if any, reads room.
+# Paced targets wait in roster order until the ordinary choices run out.
+# Review mode takes up to SECOND_OPINION_COUNT distinct models (default 1),
+# every other mode exactly one. A forced target (--target /
 # SECOND_OPINION_TARGET) skips the walk but not the exclusion. When nothing
 # eligible remains the run refuses and says why: a same-model review presented
 # as a second opinion is worse than no review.
@@ -1434,6 +1438,11 @@ SELECTED_MODELS=()
 # Per selected lane, the env prefix its room check printed, one NAME=value per
 # line; empty for a target with no room check.
 LANE_ENVS=()
+PACED_TARGETS=()
+PACED_MODELS=()
+PACED_ENVS=()
+PACED_NOTES=()
+PACED_INDEX=0
 # Env-var namespaces already considered: `my-model` and `my_model` are distinct
 # names but one SECOND_OPINION_MY_MODEL_* configuration, so the second is the
 # first again.
@@ -1462,12 +1471,27 @@ skip_target() {
   echo "→ skipping $1: $2" >&2
 }
 
-# Take a target if eligible. Returns 0 when taken. Dedupe is by MODEL: a
-# repeated name is a repeated model (the identity defaults to the name), and
-# two names fronting one model are one opinion — either way a second child on
-# the same lane would race on its artifact paths and duplicate its provenance.
+# Two names fronting one model are one opinion. Review adds a model only
+# after it returns an opinion, so a failed invocation leaves aliases eligible.
+skip_selected_model() {
+  local t="$1" model="$2" existing
+  for existing in ${SELECTED_MODELS[@]+"${SELECTED_MODELS[@]}"}; do
+    [[ "$existing" == "$model" ]] || continue
+    skip_target "$t" "model $model already selected"
+    return 0
+  done
+  return 1
+}
+
+take_target() {
+  REVIEW_LANES+=("$1")
+  [[ "$MODE" != "detect" ]] || SELECTED_MODELS+=("$2")
+  LANE_ENVS+=("$3")
+  [[ -z "$4" ]] || printf '%s\n' "$4" >&2
+}
+
 consider_target() {
-  local t="$1" model existing ns
+  local t="$1" model existing ns rc=0
   if ! target_name_valid "$t"; then
     # An arbitrary token would otherwise reach indirect variable expansion and
     # per-lane file paths.
@@ -1491,9 +1515,7 @@ consider_target() {
     skip_target "$t" "runs the same model as this session ($model) — a second opinion must be cross-model"
     return 1
   fi
-  for existing in ${SELECTED_MODELS[@]+"${SELECTED_MODELS[@]}"}; do
-    [[ "$existing" == "$model" ]] && { skip_target "$t" "model $model already selected"; return 1; }
-  done
+  if skip_selected_model "$t" "$model"; then return 1; fi
   if [[ -z "$(target_cmd "$t")" ]]; then
     # Configuration, not availability: an installed CLI changes nothing here.
     skip_target "$t" "no command — $t has no built-in command; set $(target_cmd_var "$t") to the command it runs, one you have checked cannot write"
@@ -1506,11 +1528,17 @@ consider_target() {
   fi
   # Last, so a target already passed over for identity or configuration never
   # spends a room check.
-  target_room "$t" || return 1
-  REVIEW_LANES+=("$t")
-  [[ "$MODE" != "detect" ]] || SELECTED_MODELS+=("$model")
-  LANE_ENVS+=("$ROOM_ENV")
-  return 0
+  target_room "$t" || rc=$?
+  if [[ "$rc" -eq "$ROOM_PACED" && "${2:-}" != forced ]]; then
+    PACED_TARGETS+=("$t")
+    PACED_MODELS+=("$model")
+    PACED_ENVS+=("$ROOM_ENV")
+    PACED_NOTES+=("$ROOM_NOTE")
+  elif [[ "$rc" -eq 0 || "$rc" -eq "$ROOM_PACED" ]]; then
+    take_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
+  else
+    return 1
+  fi
 }
 
 # Keep the cursor between attempts: a failed command is never tried again.
@@ -1521,11 +1549,18 @@ while IFS= read -r entry; do
   [[ -z "$entry" ]] || ROSTER+=("$entry")
 done <<<"$ROSTER_TEXT"
 walk_roster() {
-  local want="$1" t
+  local want="$1" t i
   while [[ $ROSTER_INDEX -lt ${#ROSTER[@]} && ${#REVIEW_LANES[@]} -lt "$want" ]]; do
     t="${ROSTER[$ROSTER_INDEX]}"
     ROSTER_INDEX=$((ROSTER_INDEX + 1))
     consider_target "$t" || true
+  done
+  while [[ $PACED_INDEX -lt ${#PACED_TARGETS[@]} && ${#REVIEW_LANES[@]} -lt "$want" ]]; do
+    i="$PACED_INDEX"
+    PACED_INDEX=$((PACED_INDEX + 1))
+    # An ordinary alias can have succeeded while this target was queued.
+    if skip_selected_model "${PACED_TARGETS[$i]}" "${PACED_MODELS[$i]}"; then continue; fi
+    take_target "${PACED_TARGETS[$i]}" "${PACED_MODELS[$i]}" "${PACED_ENVS[$i]}" "${PACED_NOTES[$i]}"
   done
 }
 
@@ -1625,7 +1660,7 @@ if [[ -n "$SESSION_SKIP_REASON" ]]; then
 elif [[ -n "$FORCED_TARGET" ]]; then
   # A force asks for exactly one opinion.
   WANT=1
-  consider_target "$FORCED_TARGET" || true
+  consider_target "$FORCED_TARGET" forced || true
 else
   if [[ "$MODE" == "detect" ]]; then walk_roster "$WANT"; else walk_roster 1; fi
   # A roster set to the empty string names no targets at all. Say so once —
