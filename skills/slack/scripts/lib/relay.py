@@ -644,6 +644,10 @@ def owner_notice(row: Dict) -> bool:
             and row.get("from") == "overseer" and row.get("to") == "owner")
 
 
+def notice_uses_thread(row: Dict) -> bool:
+    return bool(row.get("ref")) and row.get("top_level") is not True
+
+
 def closes_ask(events: EventView, env_id: str) -> bool:
     return (any(row.get("box") == "to-lane" and row.get("mail_class") == "close"
                 for row in events.find("re", env_id))
@@ -1435,7 +1439,8 @@ class RootRelay:
         closed = EventMembers(lambda key: closes_ask(events, key) or key in replacements)
 
         def unread_child(env_id):
-            return any(owner_notice(row) and row["id"] not in state.carried and row["id"] not in self.skipped
+            return any(owner_notice(row) and notice_uses_thread(row)
+                       and row["id"] not in state.carried and row["id"] not in self.skipped
                        and (row["line"] is None or row["line"] > seen)
                        and at_epoch(str(row["at"])) >= horizon and not self.started_before(row)
                        for row in events.headers("ref", env_id))
@@ -1506,8 +1511,8 @@ class RootRelay:
             # `report` a /report's COMMAND_KEY. It is a reply, posted while
             # held, and the Jarvis session reading it is no reason to skip it
             # on resume, since only Slack shows it to the owner who typed there.
-            # post_notice threads it under the message, and a /report, which
-            # has no thread, gets a new message. A forwarded owner directive
+            # post_notice threads it under the message by default. A /report
+            # has no thread and gets a new message. A forwarded owner directive
             # has no other Slack surface either: post_notice threads it under
             # a root that quotes the request, posted with its first answer.
             if owner and kind == "notice" and envelope.get("owner_followup"):
@@ -2092,23 +2097,23 @@ class RootRelay:
         self._out(reminder, "overdue", "resolved", thread=landed)
 
     def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
-        """A notice, in its reference's thread when it has one. A forwarded
-        directive's root is posted first: a root Slack refused leaves both for
-        the next poll, and one refused before sending or whose response was
-        lost leaves the notice top-level."""
-        if (record and "citation" in record and str(record["id"]) not in self.state.carried
-                and not self.post_root(record)):
-            return
-        ref = envelope.get("ref")
-        thread_ts = self.state.post_thread(str(ref)) if ref else None
-        followup = record is not None and "notice_parent" in record
-        if followup and thread_ts is None:
-            parent = record["notice_parent"]
-            state = self.state
-            if (parent is not None and ref not in state.by_envelope and ref not in state.unknown
-                    and ref not in state.refused and ref not in self.skipped):
+        """Resolve or create the reference's thread only when the notice uses it."""
+        thread_ts = None
+        followup = False
+        if notice_uses_thread(envelope):
+            if (record and "citation" in record and str(record["id"]) not in self.state.carried
+                    and not self.post_root(record)):
                 return
-            notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
+            ref = envelope["ref"]
+            thread_ts = self.state.post_thread(str(ref))
+            followup = record is not None and "notice_parent" in record
+            if followup and thread_ts is None:
+                parent = record["notice_parent"]
+                state = self.state
+                if (parent is not None and ref not in state.by_envelope and ref not in state.unknown
+                        and ref not in state.refused and ref not in self.skipped):
+                    return
+                notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
         attach = str(envelope.get("attach") or "")
         replacement = envelope.get("owner_followup") == "replacement"
         kind = "replacement-notice" if replacement else "notice"

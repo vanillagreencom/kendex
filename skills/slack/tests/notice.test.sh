@@ -168,6 +168,15 @@ forward-quote|$FWD_QUOTE|[]
 forward-null|$FWD_NULL|[]
 EOF
 
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$SLACK_REPLY" --top-level --file "$(sk_text top-level 'A top-level answer.')" >/dev/null
+TOP_LEVEL_ID="$(jq -r 'select(.text == "A top-level answer.") | .id' "$(sk_box "$ROOT")/to-overseer.jsonl")"
+sk_poll "$ROOT"
+assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.user == \"UBOT\" and .text == \"A top-level answer.\") | .thread_ts] | @json")" \
+  '0|[null]' 'a top-level answer to a Slack reply posts outside its thread'
+TOP_LEVEL_TS="$(sk_state ".messages.${CH}[] | select(.text == \"A top-level answer.\") | .ts")"
+assert_eq "$(jq -r --arg id "$TOP_LEVEL_ID" 'select(.t == "out" and .id == $id and .kind == "notice" and .state == "resolved") | .thread' "$(sk_journal "$ROOT")")" \
+  "$TOP_LEVEL_TS" 'the relay journals the new post under the notice id'
+
 sk_lm "$ROOT" notice --item overseer --to owner --file "$(sk_text stopped 'Session stopped.')" >/dev/null
 STOPPED="$(jq -r 'select(.text == "Session stopped.") | .id' "$(sk_box "$ROOT")/to-overseer.jsonl")"
 sk_lm "$ROOT" notice --item overseer --to owner --ref "$STOPPED" --file "$(sk_text resumed 'Session resumed.')" >/dev/null
@@ -176,7 +185,29 @@ STOPPED_TS="$(sk_state ".messages.${CH}[] | select(.text == \"Session stopped.\"
 assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.text == \"Session resumed.\") | .thread_ts] | @json")" \
   "0|[\"$STOPPED_TS\"]" "an owner notice follows its predecessor in the same thread"
 
-for timing in held late live read; do
+BROKEN_ROOT="$(sk_new_root notice-upload-refused)"
+sk_bind "$BROKEN_ROOT"
+BROKEN_CH="$(sk_channel "$BROKEN_ROOT")"
+sk_poll "$BROKEN_ROOT"
+mkdir -p "$BROKEN_ROOT/tmp/progress-reports"
+REPORT="$BROKEN_ROOT/tmp/progress-reports/report.md"
+printf 'Report data.\n' > "$REPORT"
+PARENT="$(sk_lm "$BROKEN_ROOT" notice --item overseer --to owner --attach "$REPORT" --file "$(sk_text upload-comment 'Report attachment.')")"
+PARENT="$(field "$PARENT" id)"
+CHILD="$(sk_lm "$BROKEN_ROOT" notice --item overseer --to owner --ref "$PARENT" --top-level --file "$(sk_text independent 'Report outcome.')")"
+CHILD="$(field "$CHILD" id)"
+sk_lm "$BROKEN_ROOT" notice --item overseer --to owner --ref "$PARENT" --file "$(sk_text dependent 'Report follow-up.')" >/dev/null
+sk_ctl /_test/fault '{"method":"files.getUploadURLExternal","error":"missing_scope","times":1}' >/dev/null
+sk_poll "$BROKEN_ROOT"
+assert_eq "$RC|$(jq -r --arg id "$PARENT" 'select(.t == "out" and .id == $id and .state == "retry") | .reason' "$(sk_journal "$BROKEN_ROOT")")" \
+  '1|slack-api-failed' 'Slack refuses the referenced upload and the relay keeps it in retry'
+assert_eq "$(sk_state "[(.messages.${BROKEN_CH} // [])[] | select(.user == \"UBOT\") | [.text, .thread_ts]] | @json")" \
+  '[["Report outcome.",null]]' 'a top-level follow-up posts even while the threaded follow-up waits for the upload'
+BROKEN_TS="$(sk_state "(.messages.${BROKEN_CH} // [])[] | select(.text == \"Report outcome.\") | .ts")"
+assert_eq "$(jq -cs --arg id "$CHILD" 'map(select(.t == "out" and .id == $id and .kind == "notice" and .state == "resolved") | .thread)' "$(sk_journal "$BROKEN_ROOT")")" \
+  "[\"$BROKEN_TS\"]" 'the independent follow-up records its own journal entry'
+
+for timing in held late live read top-level; do
   HELD_ROOT="$(sk_new_root "notice-$timing")"
   sk_bind "$HELD_ROOT"
   HELD_CH="$(sk_channel "$HELD_ROOT")"
@@ -189,7 +220,9 @@ for timing in held late live read; do
   PARENT="$(jq -r .id "$(sk_box "$HELD_ROOT")/to-overseer.jsonl")"
   sk_lm "$HELD_ROOT" events --item overseer --box to-overseer --after 0 --mark-read >/dev/null
   if [ "$timing" != late ]; then
-    sk_lm "$HELD_ROOT" notice --item overseer --to owner --ref "$PARENT" --file "$(sk_text "outcome-$timing" "Outcome $timing.")" >/dev/null
+    args=()
+    [ "$timing" != top-level ] || args=(--top-level)
+    sk_lm "$HELD_ROOT" notice --item overseer --to owner --ref "$PARENT" ${args[@]+"${args[@]}"} --file "$(sk_text "outcome-$timing" "Outcome $timing.")" >/dev/null
   fi
   if [ "$timing" = read ]; then
     sk_lm "$HELD_ROOT" events --item overseer --box to-overseer --after 0 --mark-read >/dev/null
@@ -209,6 +242,9 @@ for timing in held late live read; do
   PAIR="$(sk_state "[(.messages.${HELD_CH} // [])[] | select(.user == \"UBOT\")] | map(.thread_ts // .ts) | @json")"
   if [ "$timing" = read ]; then
     assert_eq "$PAIR" "[]" "a read follow-up keeps ordinary read suppression"
+  elif [ "$timing" = top-level ]; then
+    assert_eq "$(sk_state "[(.messages.${HELD_CH} // [])[] | select(.user == \"UBOT\") | [.text, .thread_ts]] | @json")" \
+      '[["Outcome top-level.",null]]' 'a top-level follow-up leaves its read parent suppressed after the hold'
   else
     PARENT_TS="$(sk_state ".messages.${HELD_CH}[] | select(.text == \"Stop $timing.\") | .ts")"
     assert_eq "$PAIR" "[\"$PARENT_TS\",\"$PARENT_TS\"]" "$timing: an unread follow-up posts with its read parent after the hold"
@@ -255,6 +291,10 @@ FWD="$(forward_directive forwarded "$KEY_F" 'forwarded-confirmation: caller=unpr
 request-text: "Book the dentist for \"Tuesday\".\rThen tell me."
 
 '"$(forward_line "$KEY_F" physical null)")"
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$FWD" --top-level --file "$(sk_text forward-top-level 'Forwarded top-level answer.')" >/dev/null
+sk_poll "$ROOT"
+assert_eq "$RC|$(roots | jq -r 'length')|$(threads_of 'Forwarded top-level answer.')" '0|0|[null]' \
+  "a top-level answer to a forwarded request posts without creating a thread root"
 answer "$FWD" 'Forwarded progress.'
 answer "$FWD" 'Forwarded answer.'
 sk_poll "$ROOT"
