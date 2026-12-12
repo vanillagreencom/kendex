@@ -60,6 +60,35 @@ ordinary-before-paced|third-party-model|codex,claude,copilot|seat=claude:claude-
 ordinary-alias-of-paced|gpt-6.2-sol|codex,claude|seat=claude:claude-seat,codex:codex-seat,extra:none rooms=claude:2,codex:2,copilot:1
 ROWS
 
+echo "=== room changes between selection and launch ==="
+while IFS='|' read -r claude_room expected_lanes seats; do
+  # shellcheck disable=SC2086 # DEFAULTS is a word list
+  build "paced-recheck-$claude_room" $DEFAULTS current:none models:codex+copilot+claude count:2 \
+    model:copilot=third-party-model "room:claude=$claude_room"
+  W_ENV+=("SECOND_OPINION_COPILOT_ROOM_CMD=$ROW/bin/changing-room")
+  cat >"$ROW/bin/changing-room" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+checks=0
+if [[ -f "$ROW/rooms-copilot" ]]; then checks=\$(cat "$ROW/rooms-copilot"); fi
+checks=\$((checks + 1))
+printf '%s\n' "\$checks" >"$ROW/rooms-copilot"
+printf 'SO_TEST_SEAT=copilot-check-%s\n' "\$checks"
+if [[ "\$checks" -gt 1 ]]; then exit 6; fi
+SH
+  chmod +x "$ROW/bin/changing-room"
+  got="$(run review)"
+  assert_eq "${got%% *}" rc=0 "$claude_room: review succeeds"
+  actual="$(jq -r '.qa_metadata |
+    [.coverage, .selected_count, (.lanes | map(.target + ":" + .status) | join(",")),
+     (.attempts | map(.name) | join(","))] | join("/")' "$ROW/out/out.json")"
+  assert_eq "$actual" "full/2/$expected_lanes" "$claude_room: metadata includes only the two invoked CLIs"
+  assert_eq "$(room_state)" "$seats" "$claude_room: only a paced fallback launches under the fresh prefix"
+done <<'ROWS'
+room|codex:ok,claude:ok/codex,claude|seat=claude:claude-seat,codex:-,extra:none rooms=claude:2,copilot:2
+walled|codex:ok,copilot:ok/codex,copilot|seat=claude:none,codex:-,extra:copilot-check-3 rooms=claude:1,copilot:3
+ROWS
+
 # The stock claude and codex commands' own check: agent-runtime's account pick
 # for kendex's standard model of the harness, taken where orch is installed in
 # the project and AGENT_RUNTIME_ACCOUNT_DIRS names accounts, the command then

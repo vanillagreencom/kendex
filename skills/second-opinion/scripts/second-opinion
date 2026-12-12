@@ -103,7 +103,7 @@ that run a different model from this session and have room. If more opinions
 are needed after the walk, it takes paced targets in roster order. A forced
 target can run paced and must still run a different model from this session.
 A nonzero exit, per-CLI timeout or recognized quota/rate-limit refusal on
-stderr advances to the next roster name. On a zero exit the stderr refusal
+stderr advances to the next eligible target. On a zero exit the stderr refusal
 counts only when stdout holds no usable review/audit answer. Every attempt records name, cause
 and seconds on stderr and in review/audit qa_metadata.attempts (or the failed
 record when exhausted). A Claude attempt also records account when its
@@ -111,7 +111,7 @@ CLAUDE_CONFIG_DIR is known, using the directory name only. Forced targets never 
 When no eligible target remains before execution the run refuses (exit 1).
 Review mode collects up to SECOND_OPINION_COUNT opinions (default 1; a
 shortfall is stated and stamped as degraded coverage); with 2 or more,
-the lanes run in roster order on the same derived scope and one union artifact is
+the lanes run in selection order on the same derived scope and one union artifact is
 written — findings deduplicated by normalized location, per-lane provenance in
 each finding's `sources` and in qa_metadata.lanes, lane artifacts kept beside
 it as <output>.<target>.json. Failed lanes are recorded in qa_metadata.lanes.
@@ -545,6 +545,8 @@ EXIT_NO_SCOPE=3
 EXIT_NO_REVIEW=4
 EXIT_CLI_FAILED=5
 EXIT_CLI_KILLED=6
+# An ordinary-selected child found pacing at launch, before invoking its CLI.
+EXIT_LANE_DEFERRED=7
 
 # The signal behind an exit status, as SIG<NAME>; returns 1 when the status is
 # not a signal death. 128+N is the shell's encoding for a child killed by
@@ -603,6 +605,7 @@ PARSE_ERROR=""
 # review of the reviewed repository is never left readable by every local user.
 # A caller's own --output keeps the caller's umask.
 SCRATCH_OUTPUT=false
+REQUIRE_ORDINARY_ROOM=false
 # A split-form option must be followed by a VALUE, not the next flag.
 # `review --timeout --output report.json` otherwise takes `--output` as the
 # timeout and the designated output is silently lost: never written, never
@@ -634,6 +637,7 @@ while [[ $# -gt 0 ]]; do
     # table names any variable it likes, and whether an output path belongs to
     # the caller is not something ambient configuration may decide.
     --scratch-output) SCRATCH_OUTPUT=true; shift ;;
+    --require-ordinary-room) REQUIRE_ORDINARY_ROOM=true; shift ;;
     --*)
       PARSE_ERROR="unknown flag: $1"
       # Keep parsing: a later --output still names an artifact this run must not
@@ -1438,6 +1442,7 @@ SELECTED_MODELS=()
 # Per selected lane, the env prefix its room check printed, one NAME=value per
 # line; empty for a target with no room check.
 LANE_ENVS=()
+LANE_ROOM=()
 PACED_TARGETS=()
 PACED_MODELS=()
 PACED_ENVS=()
@@ -1487,7 +1492,15 @@ take_target() {
   REVIEW_LANES+=("$1")
   [[ "$MODE" != "detect" ]] || SELECTED_MODELS+=("$2")
   LANE_ENVS+=("$3")
+  LANE_ROOM+=("${5:-ordinary}")
   [[ -z "$4" ]] || printf '%s\n' "$4" >&2
+}
+
+defer_target() {
+  PACED_TARGETS+=("$1")
+  PACED_MODELS+=("$2")
+  PACED_ENVS+=("$3")
+  PACED_NOTES+=("$4")
 }
 
 consider_target() {
@@ -1529,16 +1542,16 @@ consider_target() {
   # Last, so a target already passed over for identity or configuration never
   # spends a room check.
   target_room "$t" || rc=$?
-  if [[ "$rc" -eq "$ROOM_PACED" && "${2:-}" != forced ]]; then
-    PACED_TARGETS+=("$t")
-    PACED_MODELS+=("$model")
-    PACED_ENVS+=("$ROOM_ENV")
-    PACED_NOTES+=("$ROOM_NOTE")
-  elif [[ "$rc" -eq 0 || "$rc" -eq "$ROOM_PACED" ]]; then
-    take_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
-  else
+  if [[ "$rc" -eq "$ROOM_PACED" ]]; then
+    if $REQUIRE_ORDINARY_ROOM; then exit "$EXIT_LANE_DEFERRED"; fi
+    if [[ "${2:-}" != forced ]]; then
+      defer_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
+      return 0
+    fi
+  elif [[ "$rc" -ne 0 ]]; then
     return 1
   fi
+  take_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
 }
 
 # Keep the cursor between attempts: a failed command is never tried again.
@@ -1560,7 +1573,7 @@ walk_roster() {
     PACED_INDEX=$((PACED_INDEX + 1))
     # An ordinary alias can have succeeded while this target was queued.
     if skip_selected_model "${PACED_TARGETS[$i]}" "${PACED_MODELS[$i]}"; then continue; fi
-    take_target "${PACED_TARGETS[$i]}" "${PACED_MODELS[$i]}" "${PACED_ENVS[$i]}" "${PACED_NOTES[$i]}"
+    take_target "${PACED_TARGETS[$i]}" "${PACED_MODELS[$i]}" "${PACED_ENVS[$i]}" "${PACED_NOTES[$i]}" paced
   done
 }
 
@@ -2508,6 +2521,8 @@ if $MULTI_LANE; then
   i=0
   while [[ $i -lt ${#REVIEW_LANES[@]} ]]; do
     lane="${REVIEW_LANES[$i]}"
+    lane_room_arg=""
+    [[ "${LANE_ROOM[$i]}" != ordinary ]] || lane_room_arg=--require-ordinary-room
     lane_started=$(date +%s)
     if [[ -n "$OUTPUT_PATH" ]]; then
       lane_out="${OUTPUT_PATH}.${lane}.json"
@@ -2606,7 +2621,7 @@ if $MULTI_LANE; then
       # the lane creates.
       exec "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" review --target="$lane" --range="$REVIEW_RANGE" --cwd="$CWD" \
         --timeout="$TIMEOUT" --output="$lane_out" --scratch-output ${detached_worker_arg:+"$detached_worker_arg"} \
-        >/dev/null 2>&3 3>&-
+        ${lane_room_arg:+"$lane_room_arg"} >/dev/null 2>&3 3>&-
     ) &
     ACTIVE_LANE_PID=$!
     lane_rc=0
@@ -2631,6 +2646,15 @@ if $MULTI_LANE; then
     # further down wants the opposite order and is correct as written.
     if ! sed "s/^/[${lane}] /" "$lane_err" >&2 2>/dev/null; then
       echo "→ lane stderr replay unavailable (scratch capture unreadable): $lane" >&2
+    fi
+    if [[ $lane_rc -eq "$EXIT_LANE_DEFERRED" && -n "$lane_room_arg" ]]; then
+      echo "→ lane deferred: $lane now reads paced" >&2
+      # A deferred child spent no opinion. The fallback child checks again
+      # and uses the account prefix from that later check.
+      defer_target "$lane" "$(target_model "$lane")" "" ""
+      unset 'REVIEW_LANES[i]' 'LANE_ENVS[i]' 'LANE_ROOM[i]'
+      next_target || break
+      continue
     fi
     lane_ok=false
     # Read the artifact ONCE, into memory. Everything downstream — the wrap,

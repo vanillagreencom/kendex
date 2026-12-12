@@ -4,12 +4,12 @@
 
 # The reviewers to try, best first, separated by spaces or commas. The
 # claude, codex, pi-copilot and pi-copilot-gpt names have built-in commands;
-# any other name needs one below. A review goes to the first name that is
-# installed, has room and is not the model running this session. This is
-# also the execution fallback order: a nonzero exit, timeout or recognized
-# quota/rate-limit refusal tries the next name. A refusal on stderr counts
-# only when stdout holds no usable review answer. Each attempt reports its
-# name, cause and seconds. pi-copilot and pi-copilot-gpt, Pi on the Copilot
+# any other name needs one below. A review tries available reviewers on a
+# different model from the session's. It takes ordinary room first, then
+# paced room, each in roster order. A nonzero reviewer exit, timeout or
+# recognized quota/rate-limit refusal tries the next available reviewer.
+# A refusal on stderr counts only when stdout holds no usable review answer.
+# Each attempt reports its name, cause and seconds. pi-copilot and pi-copilot-gpt, Pi on the Copilot
 # pool running Claude Opus and GPT, are the fallbacks for claude and codex.
 SECOND_OPINION_MODELS = "claude codex pi-copilot pi-copilot-gpt"
 
@@ -47,9 +47,10 @@ SECOND_OPINION_COUNT = "1"
 # SECOND_OPINION_PI_DEEPSEEK_MODEL = "deepseek"
 
 # A reviewer can be checked for room on the account it spends before it is
-# asked. The check exits 0 when there is room and prints the account's
-# NAME=value env prefix, which the reviewer then runs under; any other exit
-# skips the reviewer for the next one. The agent-runtime skill's account
+# asked. Exit 0 means ordinary room, and exit 6 means paced room. The
+# reviewer uses the account's NAME=value env prefix from stdout. An inherited
+# Claude OAuth token can have room by its host reading with no prefix.
+# Other statuses skip the reviewer. The agent-runtime skill's account
 # judge, `agent-runtime accounts pick --env`, is that check; where orch is
 # installed in the project it counts the lanes running on each account.
 # The built-in entries come with that check, run from
