@@ -236,51 +236,62 @@ fn judge_worktree(pinned: &Pinned, cli: &Path) -> std::result::Result<Option<Kep
         args.extend(["--branches", "--remotes"]);
     }
     let unreached = git_lines(pinned, "rev-list", &args)?;
-    if unreached.is_empty() || (!branch.is_empty() && checkout_merged(cli, pinned)?) {
+    if unreached.is_empty() {
+        return Ok(None);
+    }
+    if let Some(branch) = branch.first()
+        && checkout_merged(cli, pinned, branch)?
+    {
         return Ok(None);
     }
     Ok(Some(KeptReason::Unmerged))
 }
 
-fn checkout_merged(cli: &Path, pinned: &Pinned) -> std::result::Result<bool, String> {
-    let Some(root) = canonical(Path::new(pinned.root))? else {
-        return Ok(false);
+fn checkout_merged(cli: &Path, pinned: &Pinned, branch: &str) -> std::result::Result<bool, String> {
+    let before = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let [tip] = before.as_slice() else {
+        return Err("merged:no checkout tip".to_owned());
     };
-    if !registration_names(pinned, &root) {
-        return Ok(false);
-    }
-    let before = git_output(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
-    let credential = github::renewed_credential();
-    let mut env = close_env(&credential);
-    env.extend(pinned.git_env());
-    // The package also runs Git in the lane path. Keep that Git on the
-    // same folders as the close's reads, even if discovery would differ.
-    env.extend([
-        ("GIT_CONFIG_COUNT", OsStr::new("2")),
-        ("GIT_CONFIG_KEY_0", OsStr::new("core.fsmonitor")),
-        ("GIT_CONFIG_VALUE_0", OsStr::new("false")),
-        ("GIT_CONFIG_KEY_1", OsStr::new("core.hooksPath")),
-        ("GIT_CONFIG_VALUE_1", OsStr::new("/dev/null")),
-    ]);
+    // The package reads the forge from the main checkout. Passing only the
+    // branch and tip keeps this call out of the lane's Git administration.
     let output = host::run_tagged_in(
         "worktree",
         "worktree",
         cli,
         "merged",
-        &["merged", "--checkout", pinned.root],
+        &["merged", "--branch", branch, "--tip", tip],
         host::Place {
             cwd: Some(&pinned.main),
-            env: &env,
+            env: &close_env(&github::renewed_credential()),
         },
         CLI_TIMEOUT,
-    );
-    // An absent or unreadable supplemental proof leaves the local
-    // reachability result in force.
-    if !output.is_ok_and(|out| out.status.success() && out.stdout == before.stdout) {
-        return Ok(false);
+    )
+    .map_err(|e| format!("merged:{e}"))?;
+    let stderr = host::stderr_text(&output);
+    let merged = match output.status.code() {
+        Some(0) if output.stdout.strip_suffix(b"\n") == Some(tip.as_bytes()) => true,
+        Some(0) => return Err("merged:invalid proof tip".to_owned()),
+        Some(1)
+            if output.stdout.is_empty()
+                && keyed_lines(&stderr).any(|(key, _)| key == "unmerged") =>
+        {
+            false
+        }
+        _ => {
+            let detail = stderr
+                .lines()
+                .rfind(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            return Err(format!("merged:{} {detail}", output.status));
+        }
+    };
+    let after = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let branch_after = git_lines(pinned, "branch", &["branch", "--show-current"])?;
+    if before != after || branch_after.first().map(String::as_str) != Some(branch) {
+        return Err("merged:checkout moved during proof".to_owned());
     }
-    let after = git_output(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
-    Ok(before.stdout == after.stdout)
+    Ok(merged)
 }
 
 /// Run the worktree package's `remove` on `path` through the one runner,
@@ -489,23 +500,6 @@ struct Pinned<'a> {
     main: PathBuf,
 }
 
-impl Pinned<'_> {
-    fn git_env(&self) -> [(&str, &OsStr); 4] {
-        [
-            ("GIT_DIR", self.admin.as_os_str()),
-            ("GIT_COMMON_DIR", self.common.as_os_str()),
-            ("GIT_WORK_TREE", OsStr::new(self.root)),
-            ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
-        ]
-    }
-}
-
-fn registration_names(pinned: &Pinned, root: &Path) -> bool {
-    std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
-        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
-    })
-}
-
 /// The worktree at `root` pinned to the trusted common git folder `common`,
 /// or the reason it is kept with no git run there. A confined lane may
 /// write its root's `.git` file and everything under its admin folder, so
@@ -645,6 +639,12 @@ fn git_output(
         "core.hooksPath=/dev/null",
     ];
     argv.extend_from_slice(args);
+    let env = [
+        ("GIT_DIR", pinned.admin.as_os_str()),
+        ("GIT_COMMON_DIR", pinned.common.as_os_str()),
+        ("GIT_WORK_TREE", OsStr::new(pinned.root)),
+        ("GIT_NO_LAZY_FETCH", OsStr::new("1")),
+    ];
     let output = host::run_tagged_in(
         "worktree",
         "git",
@@ -653,7 +653,7 @@ fn git_output(
         &argv,
         host::Place {
             cwd: Some(Path::new(pinned.root)),
-            env: &pinned.git_env(),
+            env: &env,
         },
         CLI_TIMEOUT,
     )
@@ -767,7 +767,9 @@ pub(super) fn reconcile_landed_map(
     if !std::fs::symlink_metadata(&map).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
         return Ok(());
     }
-    if !registration_names(&pinned, &root) {
+    if !std::fs::read(pinned.admin.join("gitdir")).is_ok_and(|link| {
+        link.strip_suffix(b"\n").unwrap_or(&link) == root.join(".git").as_os_str().as_bytes()
+    }) {
         return Ok(());
     }
     let Ok(base_ref) = crate::repo::publication_base(&settings.roots.project, &pinned.main) else {

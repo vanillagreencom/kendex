@@ -2106,8 +2106,10 @@ fn call(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Closed {
     /// The lane closed, its harness ended with its sandbox kept, or its
-    /// sandbox parked. The line carries the provider's receipt, the
-    /// recorded worktree keep reason or the item's archive, in that order.
+    /// sandbox parked. A stopped lane prints `kept=sandbox`. For a closed
+    /// or parked lane, the line carries the provider's receipt, the closed
+    /// lane's recorded worktree keep reason, or the item's archive, in that
+    /// order. With none of those it prints `kept=none`.
     /// `box_notes` reports missing evidence and the tracker comment's result.
     Closed {
         line: String,
@@ -2634,7 +2636,7 @@ fn close_once(
     Some(closed)
 }
 
-/// A confirmed close prints its archive line and evidence gaps under
+/// A confirmed close prints its detail and evidence gaps under
 /// `lane-closed`. A provider refusal prints its path.
 fn say_closed(item: &str, closed: &Closed, out: &mut Produced) {
     match closed {
