@@ -3954,7 +3954,10 @@ esac
                 json!({"body": {"issues": {"nodes": nodes}}}),
             );
             let third = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
-            assert_eq!(rendered(&third), ["EVENT lane-closed KEN-1"]);
+            assert_eq!(
+                rendered(&third),
+                ["EVENT lane-closed KEN-1", "kept=not-a-worktree"]
+            );
         } else {
             let request = serde_json::from_value(json!({"item": "KEN-1", "mode": mode})).unwrap();
             let env = agent_runtime::journal::Env {
