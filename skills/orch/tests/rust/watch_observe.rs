@@ -334,6 +334,10 @@ fn chosen(harness: Harness, model: &str, effort: &str, account: &str) -> Chosen 
 }
 
 impl LaneDriver<'_> {
+    fn watch_files_dir(&self) -> PathBuf {
+        lanes::fleet_watch_state_dir(&self.settings.claim_store, &self.fleet_path)
+    }
+
     fn pass(&mut self, fleet: &FleetState) -> Produced {
         let picked = self.pick.clone();
         self.pass_with_pick(fleet, &|_, _, _| picked.clone())
@@ -1411,12 +1415,7 @@ fn a_walled_lane_is_relaunched_once_under_auto_and_only_reported_under_ask() {
         );
         assert_eq!(
             relaunch.marker,
-            driver
-                .settings
-                .claim_store
-                .parent()
-                .unwrap()
-                .join("wall-relaunch.gh-4")
+            driver.watch_files_dir().join("wall-relaunch.gh-4")
         );
         let marker: Value =
             serde_json::from_str(&std::fs::read_to_string(&relaunch.marker).unwrap()).unwrap();
@@ -1543,12 +1542,7 @@ fn a_walled_lane_naming_no_class_or_reason_is_refused_before_anything_stops() {
                 .join(format!("wall-relaunch-KEN-4.{suffix}"));
             assert!(!file.exists(), "{name}: {}", file.display());
         }
-        let marker = driver
-            .settings
-            .claim_store
-            .parent()
-            .unwrap()
-            .join("wall-relaunch.gh-4");
+        let marker = driver.watch_files_dir().join("wall-relaunch.gh-4");
         assert!(!marker.exists(), "{name}: {}", marker.display());
     }
 }
@@ -6528,13 +6522,17 @@ fn a_cleared_start_and_a_first_turn_end_kept_on_an_item_record_are_applied_by_th
     }
 }
 
-/// One outcomes pass over the markers under `dir`, the changes applied as
+fn outcome_watch_dir(dir: &Path) -> PathBuf {
+    lanes::fleet_watch_state_dir(&dir.join("claims"), &dir.join("fleet.json"))
+}
+
+/// One outcomes pass over the fleet's markers, the changes applied as
 /// the runner commits them; the prepare bound its default, 1800 s, over a
 /// fleet holding no intent.
 fn outcomes(dir: &Path, baseline: &mut Baseline, now: u64) -> Produced {
     let fleet = FleetState::view(&dir.join("fleet.json"), &serde_json::Map::new()).unwrap();
     let produced = overseer::relaunch_outcomes(
-        dir,
+        &outcome_watch_dir(dir),
         &fleet,
         Duration::from_secs(1800),
         now,
@@ -6547,9 +6545,15 @@ fn outcomes(dir: &Path, baseline: &mut Baseline, now: u64) -> Produced {
 }
 
 /// A relaunch marker as the wall route writes it; the marker and its log.
-fn plant_marker(dir: &Path, lane: &str, item: &str, since: u64) -> (PathBuf, PathBuf) {
-    let marker = wall::relaunch_marker_path(dir, lane);
-    let log = dir.join(format!("wall-relaunch-{item}.log"));
+fn plant_marker(
+    watch_dir: &Path,
+    state_dir: &Path,
+    lane: &str,
+    item: &str,
+    since: u64,
+) -> (PathBuf, PathBuf) {
+    let marker = wall::relaunch_marker_path(watch_dir, lane);
+    let log = state_dir.join(format!("wall-relaunch-{item}.log"));
     wall::write_relaunch_marker(&marker, item, since, &log).unwrap();
     (marker, log)
 }
@@ -6561,10 +6565,11 @@ fn plant_marker(dir: &Path, lane: &str, item: &str, since: u64) -> (PathBuf, Pat
 #[test]
 fn a_failed_relaunch_is_said_once_with_its_exit_and_log_and_its_marker_leaves() {
     let dir = tempfile::tempdir().unwrap();
+    let watch_dir = outcome_watch_dir(dir.path());
     let now = 1_800_000_000;
-    let (failed, log) = plant_marker(dir.path(), "gh-2", "KEN-2", now - 60);
+    let (failed, log) = plant_marker(&watch_dir, dir.path(), "gh-2", "KEN-2", now - 60);
     std::fs::write(overseer::relaunch_exit_path(&failed), "1\n").unwrap();
-    let (ok, _) = plant_marker(dir.path(), "gh-3", "KEN-3", now - 60);
+    let (ok, _) = plant_marker(&watch_dir, dir.path(), "gh-3", "KEN-3", now - 60);
     std::fs::write(overseer::relaunch_exit_path(&ok), "0\n").unwrap();
     let mut baseline = Baseline::default();
     baseline.apply(Change::Set {
@@ -6601,9 +6606,10 @@ fn a_failed_relaunch_is_said_once_with_its_exit_and_log_and_its_marker_leaves() 
 #[test]
 fn a_relaunch_pending_past_the_prepare_bound_is_said_once_per_start() {
     let dir = tempfile::tempdir().unwrap();
+    let watch_dir = outcome_watch_dir(dir.path());
     let now = 1_800_000_000;
-    let (pending, log) = plant_marker(dir.path(), "gh-2", "KEN-2", now - 1801);
-    let (young, _) = plant_marker(dir.path(), "gh-4", "KEN-4", now);
+    let (pending, log) = plant_marker(&watch_dir, dir.path(), "gh-2", "KEN-2", now - 1801);
+    let (young, _) = plant_marker(&watch_dir, dir.path(), "gh-4", "KEN-4", now);
     let mut baseline = Baseline::default();
     let first = outcomes(dir.path(), &mut baseline, now);
     assert_eq!(
@@ -6622,7 +6628,7 @@ fn a_relaunch_pending_past_the_prepare_bound_is_said_once_per_start() {
     assert!(lines(&second).is_empty(), "{:?}", lines(&second));
     std::fs::remove_file(young).unwrap();
     let restarted = now + 240;
-    plant_marker(dir.path(), "gh-2", "KEN-2", restarted);
+    plant_marker(&watch_dir, dir.path(), "gh-2", "KEN-2", restarted);
     let third = outcomes(dir.path(), &mut baseline, restarted + 1800);
     assert_eq!(
         lines(&third),
@@ -6641,7 +6647,13 @@ fn a_relaunch_pending_past_the_prepare_bound_is_said_once_per_start() {
 fn an_unreadable_exit_status_is_the_pass_s_failure_not_a_stuck_line() {
     let dir = tempfile::tempdir().unwrap();
     let now = 1_800_000_000;
-    let (marker, _) = plant_marker(dir.path(), "gh-2", "KEN-2", now - 3600);
+    let (marker, _) = plant_marker(
+        &outcome_watch_dir(dir.path()),
+        dir.path(),
+        "gh-2",
+        "KEN-2",
+        now - 3600,
+    );
     let exit = overseer::relaunch_exit_path(&marker);
     std::fs::create_dir(&exit).unwrap();
     let mut baseline = Baseline::default();
@@ -6700,10 +6712,15 @@ fn a_gone_window_under_a_pending_relaunch_is_said_once_the_launch_ended() {
     ]);
     let state = fleet.read();
     lane_driver!(server, fleet, readers, driver);
-    let watch_dir = lanes::watch_state_dir(&driver.settings.claim_store).to_path_buf();
-    std::fs::create_dir_all(&watch_dir).unwrap();
-    let (pending, _) = plant_marker(&watch_dir, "gh-2", "KEN-2", driver.now);
-    plant_marker(&watch_dir, "gh-3", "KEN-3", driver.now - 1800);
+    let watch_dir = driver.watch_files_dir();
+    let (pending, _) = plant_marker(&watch_dir, &driver.state_dir, "gh-2", "KEN-2", driver.now);
+    plant_marker(
+        &watch_dir,
+        &driver.state_dir,
+        "gh-3",
+        "KEN-3",
+        driver.now - 1800,
+    );
     driver.baseline.apply(Change::Set {
         kind: "usage-limit".into(),
         identity: "gh-2".into(),
@@ -6751,7 +6768,7 @@ fn an_unreadable_relaunch_marker_is_the_pass_s_failure_not_a_gone_window() {
     )]);
     let state = fleet.read();
     lane_driver!(server, fleet, readers, driver);
-    let watch_dir = lanes::watch_state_dir(&driver.settings.claim_store).to_path_buf();
+    let watch_dir = driver.watch_files_dir();
     std::fs::create_dir_all(&watch_dir).unwrap();
     let marker = wall::relaunch_marker_path(&watch_dir, "gh-2");
     std::fs::write(&marker, r#"{"item":"KEN-2","since":"#).unwrap();
@@ -7223,8 +7240,7 @@ fn a_stalled_cloud_lane_whose_directive_went_unanswered_is_closed_once_with_the_
         identity: "CC-1".into(),
         value: format!("aaa111|{}|{}||", digest(""), now - 3700),
     });
-    let marker =
-        hosted::close_marker_path(lanes::watch_state_dir(&driver.settings.claim_store), "CC-1");
+    let marker = hosted::close_marker_path(&driver.watch_files_dir(), "CC-1");
     let closed = driver.pass(&state);
     assert_eq!(
         lines(&closed),
@@ -8183,7 +8199,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         ],
         "{written}"
     );
-    let watch_dir = lanes::watch_state_dir(&driver.settings.claim_store).to_path_buf();
+    let watch_dir = driver.watch_files_dir();
     let marker = |item: &str| hosted::close_marker_path(&watch_dir, item);
     assert!(
         std::fs::metadata(marker("KEN-1")).is_ok(),
@@ -12249,7 +12265,7 @@ fn run_relaunch(fleet: &Fleet, relaunch: &Relaunch) -> std::process::Output {
 
 fn settled_relaunch(fleet: &Fleet, driver: &LaneDriver<'_>) -> Produced {
     overseer::relaunch_outcomes(
-        lanes::watch_state_dir(&driver.settings.claim_store),
+        &driver.watch_files_dir(),
         &fleet.read(),
         driver.settings.watch.get().unwrap().prepare,
         driver.now,
@@ -12719,7 +12735,7 @@ exit 1
         let expected_hold = hold.map(|reason| (reason.to_owned(), until.to_owned()));
         let observe = |fleet: &FleetState| {
             overseer::relaunch_outcomes(
-                lanes::watch_state_dir(&driver.settings.claim_store),
+                &driver.watch_files_dir(),
                 fleet,
                 driver.settings.watch.get().unwrap().prepare,
                 driver.now,
@@ -12919,7 +12935,7 @@ fn a_wall_relaunch_whose_replacement_effect_fails_is_said_failed_not_relaunched(
             "hosted={hosted}: a failed replacement is no success"
         );
         let outcomes = overseer::relaunch_outcomes(
-            lanes::watch_state_dir(&driver.settings.claim_store),
+            &driver.watch_files_dir(),
             &fleet.read(),
             driver.settings.watch.get().unwrap().prepare,
             driver.now,
@@ -12995,7 +13011,7 @@ fn an_unconfirmed_wall_replacement_keeps_its_marker_until_its_launch_settles_and
         assert!(!live(identity.pid), "the close retired the walled harness");
         let outcomes = |driver: &mut LaneDriver<'_>| {
             let produced = overseer::relaunch_outcomes(
-                lanes::watch_state_dir(&driver.settings.claim_store),
+                &driver.watch_files_dir(),
                 &fleet.read(),
                 driver.settings.watch.get().unwrap().prepare,
                 driver.now,
@@ -15820,10 +15836,7 @@ fn a_hosted_exit_survives_another_lanes_unanswered_close() {
     );
     lane_driver!(server, fleet, readers, driver);
     driver.scripts = world.scripts.clone();
-    let marker = hosted::close_marker_path(
-        lanes::watch_state_dir(&driver.settings.claim_store),
-        "KEN-4",
-    );
+    let marker = hosted::close_marker_path(&driver.watch_files_dir(), "KEN-4");
     std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
     std::fs::write(
         &marker,
@@ -15899,9 +15912,13 @@ fn a_hosted_exit_requires_a_current_launch_and_a_readable_close_prerequisite() {
                 fleet.runner.write_fleet(&new);
             }
             "relaunch marker" => {
-                let watch_dir = lanes::watch_state_dir(&driver.settings.claim_store);
-                std::fs::create_dir_all(watch_dir).unwrap();
-                plant_marker(watch_dir, "gh-4", "KEN-4", driver.now);
+                plant_marker(
+                    &driver.watch_files_dir(),
+                    &driver.state_dir,
+                    "gh-4",
+                    "KEN-4",
+                    driver.now,
+                );
             }
             "close prerequisite" => {
                 driver.baseline.apply(Change::Set {
