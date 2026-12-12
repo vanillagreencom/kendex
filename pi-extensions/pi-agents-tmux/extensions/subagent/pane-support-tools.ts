@@ -2,7 +2,7 @@ import { isTaskTurnFinished, taskStatus } from "./outcomes.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
 import { discoverAgents } from "./agents.js";
-import { selectedModelForAgent } from "./settings.js";
+import { checkPaneModelPolicy, RefusedModelError, selectedModelForAgent } from "./settings.js";
 import {
 	addArtifactPathSection,
 	addWrappedSection,
@@ -256,6 +256,12 @@ export function registerPaneSupportTools(deps: PaneSupportToolDeps): void {
 			if (!entry) return { content: [{ type: "text", text: `No persistent pane registry entry for ${agentName} in runtime ${runtimeRoot}.` }], details: {}, isError: true };
 			if (!paneSessionBelongsToRuntime(runtimeRoot, entry)) return { content: [{ type: "text", text: `Refusing to steer ${agentName}: pane session file is outside this runtime. Session: ${entry.sessionFile}. Runtime: ${runtimeRoot}` }], details: {}, isError: true };
 			if (!(await paneExists(entry.paneId))) return { content: [{ type: "text", text: `Agent ${agentName} is not live.` }], details: {}, isError: true };
+			try {
+				checkPaneModelPolicy(entry);
+			} catch (error) {
+				if (!(error instanceof RefusedModelError)) throw error;
+				return { content: [{ type: "text", text: error.message }], details: {}, isError: true };
+			}
 
 			const deliverAs = params.deliverAs ?? "steer";
 			const followUpTask = isFollowUpDelivery(deliverAs) ? await createFollowUpTask(runtimeRoot, agentName, entry, params.message, deliverAs) : undefined;

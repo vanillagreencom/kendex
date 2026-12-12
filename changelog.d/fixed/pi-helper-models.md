@@ -1,0 +1,1 @@
+- Pi helpers keep the parent model when no class member is available from the same maker on the same provider. The model resolver also honors consumer-configured refusals before an inherited or explicit model starts.

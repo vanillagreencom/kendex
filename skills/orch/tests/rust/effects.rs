@@ -143,6 +143,56 @@ fn a_launch_that_never_draws_its_composer_records_unconfirmed() {
     assert_eq!(again["intent"]["observation"]["state"]["state"], "unjudged");
 }
 
+#[test]
+fn a_pi_launch_held_by_the_radius_startup_screen_names_the_blocker_on_reconcile() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let pi = dir.path().join("pi");
+    write_executable(
+        &pi,
+        r#"#!/bin/bash
+printf '%s\n' '                              ⡀                  Radius extends your Pi
+                               ⠄
+  ⠠                                Curated frontier and open models, language, image              ⡀
+                        ⠈ ⠠         and decision models, from hand-picked providers
+⠐                     ⠄
+                ⠈                                   enter to sign up
+                                                                                                                     ⠠
+        ⠈                                           escape to return               ⠁                            ⢀
+                                                ⠄             ⠐                             ⠁'
+while IFS= read -r _line; do :; done
+"#,
+    );
+    runner.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!("pi={}", pi.display()),
+    ));
+    let item = "KEN-6501";
+    let since = now_ms();
+    let pane = server.open_window(item, runner.state_dir(), &format!("exec {}", pi.display()));
+    await_drawn(&server, &pane, "escape to return");
+    let mut lane = lane(item, "preparing", &runner, Value::Null);
+    lane["harness"] = json!("pi");
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([lane]);
+    fleet["intents"] = json!([lane_intent(
+        "launch-session",
+        item,
+        "not-started",
+        Some(phase("window-opened", &server, &pane, since, None)),
+    )]);
+    runner.write_fleet(&fleet);
+
+    let report = runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "unconfirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["state"]["cause"], "startup-screen-blocks-brief",
+        "{report}"
+    );
+}
+
 /// A pane whose screen carries the composer marker while a shell holds its
 /// terminal never reads idle, so the launch never confirms; a reconcile
 /// reads the same. The window spans the stub's exec and the shell's first
@@ -11817,6 +11867,106 @@ fn a_hosted_launch_with_an_invalid_claim_bound_writes_no_intent() {
     assert!(world.calls().is_empty());
 }
 
+#[test]
+fn a_hosted_gateway_pi_lane_bills_the_budget_and_places_on_its_providers_account() {
+    let budget_account = "vercel-ai-gateway";
+    let create = "create --item KEN-2134 --repo o/r --harness pi --account 1codex";
+    let allowed = "vercel-ai-gateway/google/gemini-4-neon";
+    let refused = "vercel-ai-gateway/openai/gpt-6.2-sol";
+    for (placement, spent, model, cause, expect_create) in [
+        // At 94% one projected candidate fits below the 95% limit. Counting
+        // the preparing intent as well would wall the same launch.
+        (Some("1codex"), 94, allowed, None, true),
+        (
+            None,
+            20,
+            allowed,
+            Some("gateway-launch-account-unavailable"),
+            false,
+        ),
+        (
+            Some(budget_account),
+            20,
+            allowed,
+            Some("gateway-launch-account-unavailable"),
+            false,
+        ),
+        (
+            Some("1codex"),
+            100,
+            allowed,
+            Some("gateway-budget-unavailable"),
+            false,
+        ),
+        (Some("1codex"), 20, refused, Some("model-resolution:"), true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let record = json!({"identity_file": "/srv/clone/.git/lane-host-pid", "runtime": "/cache/bin/orch-runtime-k"});
+        let world = HostedLaunch::new(&server, dir.path(), record);
+        let worktree = world.host();
+        let placement =
+            placement.map_or_else(String::new, |name| format!("\tlaunch-account={name}"));
+        let settings = json!({
+            "compaction": {"enabled": false},
+            "packages": ["./packages/@vanillagreen/pi-hooks"],
+            "kendex": {"extensionManager": {"config": {"@vanillagreen/pi-agents-tmux": {
+                "subagentRefusedModelSelectors": "vercel-ai-gateway/openai/*"
+            }}}}
+        });
+        world.plant_detached("exec true", json!({
+            "capabilities": {"stdout": DETACHED_CAPABILITIES.replace("accounts=none", "accounts=verb")},
+            "accounts": {"stdout": format!("account={budget_account}\tharness=pi\tpool=gateway\tstatus=ok\tgateway-weekly-pct={spent}{placement}\n")},
+            (create): {"stdout": format!("ssh-target=lane.example\tpath={worktree}\tremote-prefix=exec true\n")},
+            "cat --item KEN-2134 .pi/agent/settings.json": {"stdout": settings.to_string()},
+            "cat --item KEN-2134 .pi/agent/packages/@vanillagreen/pi-hooks/package.json": {
+                "stdout": json!({"pi": {"extensions": ["./extensions/lane-mail-wake.ts"]}}).to_string()
+            },
+            "cat --item KEN-2134 .pi/agent/packages/@vanillagreen/pi-hooks/extensions/vocab.ts": {"stdout": "export const fields = { context_window: 0 };\n"},
+            format!("cat --item KEN-2134 {worktree}/.pi/settings.json"): {"exit": 2},
+            "status --item KEN-2134 --harness pi": {"stdout": "running\n"},
+            "capture --item KEN-2134": {"stdout": "pi (🌳 master) Google / Gemini / medium 1M ──────────────────────────────────────────────────────────────────────────────────────────────────────────────── 100%\nπ\n"},
+        }));
+        let mut request = world.request();
+        request["harness"] = json!("pi");
+        request["account"] = json!(budget_account);
+        request["model"] = json!(model);
+        let report = effect_report(&world.runner.op_fleet_env(
+            &request,
+            &[("AGENT_RUNTIME_ACCOUNT_BURN_PCT_PER_HOUR", "20")],
+        ));
+        let verbs = world.verbs();
+        let creates: Vec<&str> = verbs
+            .iter()
+            .map(String::as_str)
+            .filter(|verb| verb.starts_with("create "))
+            .collect();
+        let expected = if expect_create {
+            std::slice::from_ref(&create)
+        } else {
+            &[]
+        };
+        assert_eq!(creates, expected, "{report}");
+        if let Some(cause) = cause {
+            assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+            let text = report["intent"]["observation"]["cause"].as_str().unwrap();
+            assert_eq!(text.split_whitespace().next(), Some(cause), "{report}");
+            assert!(!world.tools.join("ssh.log").exists(), "{verbs:?}");
+            if model == refused {
+                assert!(text.contains("refused=model-rejected"), "{report}");
+                assert!(text.contains(refused), "{report}");
+                assert!(
+                    text.contains("setting=subagentRefusedModelSelectors"),
+                    "{report}"
+                );
+            }
+        } else {
+            assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+            assert_eq!(report["lane"]["account"], budget_account, "{report}");
+        }
+    }
+}
+
 /// A hosted launch on a provider whose harness runs in a window here
 /// (`pane=local`) runs the provider's verbs, opens and records that window
 /// on the fleet's tmux server, and confirms the harness the line started,
@@ -15973,6 +16123,47 @@ fn pi_root_ready(root: &Path) {
     .unwrap();
 }
 
+#[test]
+fn a_pi_launch_refuses_small_with_accepted_classes_and_confirms_standard() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = dir.path().join("pi-root");
+    pi_root_ready(&root);
+    let pi = runner.state_dir().join("pi");
+    write_executable(
+        &pi,
+        "#!/bin/bash\nprintf '%s\\n' '── ⠙ Working ──────────────────────────' '────────────────────────────────'\nwhile IFS= read -r _line; do :; done\n",
+    );
+    runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", pi.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+    ]);
+    let mut request = launch_request("KEN-6502", runner.state_dir());
+    request["harness"] = json!("pi");
+    request["model"] = json!("pi-claude/fable");
+    request["class"] = json!("small");
+    let before = runner.fleet();
+    let answer = reply(&runner.op_fleet(&request));
+    assert_eq!(answer["refusal"]["key"], "launch-class-missing", "{answer}");
+    assert!(
+        answer["refusal"]["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["accepted", "top,standard,light,fast"])),
+        "{answer}"
+    );
+    assert_eq!(runner.fleet(), before);
+    request["class"] = json!("standard");
+    let report = effect_report(&runner.op_fleet(&request));
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(report["lane"]["class"], "standard", "{report}");
+}
+
 /// The suite's worker-token plant writes only under the temporary root: a
 /// temporary root inside a checkout whose private file links to the
 /// operator's leaves that file's bytes, mode and inode as they stood, and a
@@ -19745,5 +19936,43 @@ fn a_lane_close_removes_its_view_through_an_in_tree_tmp_link() {
     assert_eq!(
         std::fs::read_link(wt.join("tmp")).unwrap(),
         Path::new("scratch-b")
+    );
+}
+
+#[test]
+fn a_local_pi_lane_refuses_a_model_from_its_user_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let root = dir.path().join("pi-root");
+    pi_root_ready(&root);
+    let file = root.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let selector = "vercel-ai-gateway/openai/gpt-6.2-sol";
+    settings["kendex"]["extensionManager"]["config"]["@vanillagreen/pi-agents-tmux"]["subagentRefusedModelSelectors"] =
+        json!(selector);
+    std::fs::write(&file, settings.to_string()).unwrap();
+    let pi = runner.state_dir().join("pi");
+    write_executable(&pi, "#!/bin/sh\nexit 0\n");
+    runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", pi.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+    ]);
+    let mut request = launch_request("KEN-6503", runner.state_dir());
+    request["harness"] = json!("pi");
+    request["model"] = json!(format!("{selector}:high"));
+    request["account"] = Value::Null;
+    let report = effect_report(&runner.op_fleet(&request));
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    let cause = report["intent"]["observation"]["cause"].as_str().unwrap();
+    assert!(cause.contains("refused=model-rejected"), "{report}");
+    assert!(cause.contains(selector), "{report}");
+    assert!(
+        cause.contains("setting=subagentRefusedModelSelectors"),
+        "{report}"
     );
 }

@@ -2054,22 +2054,33 @@ fn the_default_pi_root_a_pick_takes_unnamed_keeps_the_owners_exclusion() {
     world
         .env
         .push(("PI_CODING_AGENT_DIR".to_owned(), root.clone()));
-    let pick = |account: Option<&str>| {
+    let pick = |model: &str, account: Option<&str>| {
         let mut command = world.command();
         command.args(["accounts", "pick", "--harness", "pi"]);
-        command.args(["--native-model", "openai/gpt-5", "--admit-unbilled"]);
+        command.args(["--native-model", model, "--admit-unbilled"]);
         command.arg(&window).arg("--record").arg(world.fleet_path());
         if let Some(dir) = account {
             command.args(["--account", dir]);
         }
         World::reply(command)
     };
-    let unnamed = pick(None);
-    assert_eq!(unnamed["answer"], json!("excluded"), "{unnamed}");
-    assert_eq!(unnamed["exit"], json!(3), "{unnamed}");
-    let given = pick(Some(&root));
-    assert_eq!(given["answer"], json!("lane"), "{given}");
-    assert_eq!(given["record"]["config_dir"], json!(root), "{given}");
+    for model in ["openai/gpt-5", "vercel-ai-gateway/google/gemini-4-neon"] {
+        let unnamed = pick(model, None);
+        assert_eq!(unnamed["answer"], json!("excluded"), "{model}: {unnamed}");
+        assert_eq!(unnamed["exit"], json!(3), "{model}: {unnamed}");
+        let given = pick(model, Some(&root));
+        assert_eq!(given["answer"], json!("lane"), "{model}: {given}");
+        assert_eq!(
+            given["record"]["config_dir"],
+            json!(root),
+            "{model}: {given}"
+        );
+        assert_eq!(
+            given["record"]["scope"],
+            json!("unmeasured"),
+            "{model}: {given}"
+        );
+    }
 }
 
 /// `lanes --help` § pick's tier 0: a grant, the allowance that expires and

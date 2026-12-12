@@ -352,14 +352,14 @@ fn bridge_classes_use_newest_claude_release_and_aliases_stay_anthropic_only() {
 }
 
 #[test]
-fn gateway_unclassified_model_and_haiku_keep_the_existing_fallbacks() {
+fn gateway_class_walk_and_parent_fallback_stay_with_the_maker() {
     for (ids, class, expected, effective, diagnostic) in [
         (
             vec!["zai/glm-5.3"],
             "standard",
             "zai/glm-5.3",
             None,
-            "unclassified-model",
+            "class-maker-unavailable",
         ),
         (
             vec!["anthropic/claude-haiku-4.5", "anthropic/claude-sonnet-4.5"],
@@ -396,12 +396,17 @@ fn gateway_unclassified_model_and_haiku_keep_the_existing_fallbacks() {
             [diagnostic]
         );
         assert_eq!(result.warning(&request).unwrap().lines().count(), 1);
-        let selection = selected(result);
-        assert_eq!(
-            selection.native_selector,
-            format!("vercel-ai-gateway/{expected}")
-        );
-        assert_eq!(selection.effective_class, effective);
+        let selector = format!("vercel-ai-gateway/{expected}");
+        if let Some(effective) = effective {
+            let selection = selected(result);
+            assert_eq!(selection.native_selector, selector);
+            assert_eq!(selection.effective_class, Some(effective));
+        } else {
+            assert!(matches!(
+                result, ModelResolution::HarnessDefault { path, .. }
+                    if path.selector() == Some(selector.as_str())
+            ));
+        }
     }
 }
 #[test]
@@ -769,11 +774,18 @@ fn nested_provider_ids_validate_for_inventory_parent_and_exact_requests() {
         ModelResolution::Refused { code, .. } if code == "model-unavailable"
     ));
     let request = ModelRequest::parse("light").unwrap();
-    for (replacement, expected) in [(id, None), (selector.as_str(), Some(ModelClass::Light))] {
-        let policy = BTreeMap::from([("light".into(), replacement.into())]);
-        let result = resolve_model(&request, ResolutionContext::Runtime(&context), &policy);
-        assert_eq!(selected(result).effective_class, expected);
-    }
+    let id_override = BTreeMap::from([("light".into(), id.into())]);
+    let result = resolve_model(&request, ResolutionContext::Runtime(&context), &id_override);
+    assert!(matches!(
+        result, ModelResolution::HarnessDefault { path, .. } if path.selector() == Some(&selector)
+    ));
+    let selector_override = BTreeMap::from([("light".into(), selector.clone())]);
+    let result = resolve_model(
+        &request,
+        ResolutionContext::Runtime(&context),
+        &selector_override,
+    );
+    assert_eq!(selected(result).effective_class, Some(ModelClass::Light));
     let bare = self::context("custom", &["listed-model"]);
     assert_eq!(
         selected(resolve("listed-model", &bare)).native_selector,

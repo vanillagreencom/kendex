@@ -1291,6 +1291,12 @@ fn local_launch(
             return Ok(operation.settle(Word::Failed, json!({"cause": cause})));
         }
     };
+    if prep.target.harness() == Harness::Pi
+        && let Some(home) = prep.home.as_deref()
+        && let Err(cause) = gate::local_pi_model(home, r.model.as_deref())
+    {
+        return Ok(operation.settle(Word::Failed, json!({"cause": cause})));
+    }
     // The marker, the mailbox and the refresh record stand before any
     // window opens: the hook judges the lane by them from its first turn,
     // and a crash between here and the window leaves a marker the next
@@ -1449,6 +1455,49 @@ fn sandbox_kept(
         }
 }
 
+/// Before allocating a gateway lane, judge its budget again on the chosen
+/// provider. The preparing intent already reserves a slot, so leave its
+/// charge out of the projection that adds the candidate.
+fn gateway_launch_account(
+    run: &Run,
+    r: &LaunchLane,
+    provider: &str,
+    account: &str,
+) -> std::result::Result<String, Value> {
+    use agent_runtime::accounts::{PickAnswer, PickRequest, ReadTime};
+
+    let request = PickRequest {
+        model: r.model.clone(),
+        lane: Some(account.to_owned()),
+        projected: true,
+        ..PickRequest::new(Harness::Pi)
+    };
+    let answer = super::lane_operation::pick_account(
+        run.settings,
+        run.engine.path,
+        provider,
+        Some(&r.item),
+        &request,
+        ReadTime {
+            snapshot: run.engine.env.now_secs,
+            clock: run.engine.clock,
+        },
+    );
+    let PickAnswer::Lane(judged) = answer else {
+        return Err(json!({
+            "cause": "gateway-budget-unavailable",
+            "account": account,
+            "pick": answer.reply(),
+        }));
+    };
+    judged.row.raw["launch_account"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != account && *name != "vercel-ai-gateway")
+        .map(str::to_owned)
+        .ok_or_else(|| json!({"cause": "gateway-launch-account-unavailable", "account": account}))
+}
+
 /// A hosted lane: the provider's `create` (and `wait`), the launch record
 /// verified on the host, then the fleet window running the ssh client
 /// whose one typed line starts the harness under the provider's prefix, or,
@@ -1531,6 +1580,14 @@ fn hosted_launch(
         Ok(mode) => lane_brief(&opening, lane, harness, &r.item, mode),
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
     };
+    let launch_account = if harness.pool(r.model.as_deref().unwrap_or_default()) == "gateway" {
+        match gateway_launch_account(run, r, provider, account) {
+            Ok(name) => name,
+            Err(observation) => return Ok(operation.settle(Word::Failed, observation)),
+        }
+    } else {
+        account.to_owned()
+    };
     // `create --relaunch` resumes on the sandbox the item's work stands in.
     // A provider holding the stop-sandbox and start pair (`park=verb`) may
     // refuse a create over a standing sandbox no start took up as another
@@ -1583,7 +1640,7 @@ fn hosted_launch(
         &r.item,
         repo,
         &r.harness,
-        account,
+        &launch_account,
         hosted::CreateOptions {
             relaunch,
             admission: caps.admission,
@@ -1672,7 +1729,7 @@ fn hosted_launch(
     let write =
         |path: &str, text: &str| hosted::put(&scripts, provider, &r.item, path, text.as_bytes());
     let prepared = match harness {
-        Harness::Pi => gate::hosted_pi(&read, pi_root.as_ref(), &created.path),
+        Harness::Pi => gate::hosted_pi(&read, pi_root.as_ref(), &created.path, r.model.as_deref()),
         Harness::Claude if bypass && !claude_launch_consent => {
             trust::hosted_claude_consent(&read, &write)
                 .map_err(|cause| format!("{cause} host={provider}"))
@@ -3039,8 +3096,8 @@ fn judge_opened(
     let target = Target::new(&run.settings.engine.harness_binaries, harness)?;
     let hosted = matches!(surface_of(lane.host.as_deref()), Surface::Hosted(_));
     let owns = |name: &str| (hosted && name == "ssh") || target.owns(name);
-    let (foreground, state) =
-        match operation.read_pane(&pane, harness, &owns, opened.identity.as_ref())? {
+    let (foreground, mut state, screen) =
+        match operation.read_pane_screen(&pane, harness, &owns, opened.identity.as_ref())? {
             Reading::Live(read) => read,
             Reading::Gone => {
                 return launch_pane_gone(
@@ -3115,6 +3172,17 @@ fn judge_opened(
         )?;
         outcome.annotate("reconcile", json!("launch"));
         return Ok(outcome);
+    }
+    // Pi's session_start event carries session context without the terminal
+    // state needed to identify a startup screen holding the brief.
+    if harness == Harness::Pi
+        && let agent_runtime::observe::State::Unjudged { cause } = &mut state
+        && cause.as_str() == "composer-undrawn"
+        && screen.contains("Radius extends your Pi")
+        && screen.contains("enter to sign up")
+        && screen.contains("escape to return")
+    {
+        *cause = "startup-screen-blocks-brief".to_owned();
     }
     let mut observation = pending_observation(&reading, &state);
     observation["reconcile"] = json!("launch");

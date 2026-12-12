@@ -321,11 +321,15 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 
 | Field | Value |
 |---|---|
-| `account` | Required: the config directory `create --account` receives. |
+| `account` | Required: the account the judge charges. This is the config directory `create --account` receives unless the row supplies a gateway placement. |
 | `harness` | Required: `claude`, `codex`, `pi` or `copilot`. |
+| `pool` | `gateway` for the Pi Vercel AI Gateway budget. |
 | `status` | The listing's status word; `ok` when absent. |
 | `detail` | The provider's text for the status, carried into the record as written. |
 | `weekly-pct`, `model-pct`, `monthly-pct` | Whole numbers `0` to `100`. |
+| `gateway-weekly-pct` | Whole percentage of the gateway budget spent, from `0` to `100`. |
+| `gateway-weekly-resets` | The gateway budget's reset timestamp, when known. |
+| `launch-account` | The real config directory a gateway lane's `create --account` receives. The provider supplies it only when it confirms the directory has no Copilot seat. |
 | `session-5h-pct` | The 5-hour window as a whole number `0` to `100`. |
 | `model-label` | The model window's label. |
 | `weekly-resets`, `model-resets`, `monthly-resets`, `session-resets` | Each window's reset timestamp. |
@@ -351,6 +355,7 @@ The account listing asks `accounts` under `ORCH_LANE_HOST_ACCOUNTS_TIMEOUT_S` ([
 - A Codex credit sits on a `harness=codex` row: all four fields together, the balance a non-negative decimal, each flag `1` or `0`.
 - A credit field on any other row makes the line unreadable.
 - A `harness=pi` row with `monthly-pct` is a Copilot pool; its `account` is the Pi root that a Pi lane on that pool receives as `create --account`.
+- A `harness=pi` row with `pool=gateway` measures a weekly Vercel AI Gateway budget. Set `account=vercel-ai-gateway`. Use `100` when the budget is spent and at most `99` when it has headroom. If the budget read fails, report its status and detail with no percentage. The gateway fields keep older readers from treating the budget as another Pi pool's usage. When `launch-account` is absent, a gateway launch refuses before `create`. The lane record continues to charge the gateway budget.
 - A provider can append fields.
 
 ## Static SSH provider

@@ -347,9 +347,21 @@ impl LaunchLane {
             (Some(_), None) | (None, Some(_)) => None,
         };
         pair.ok_or_else(|| {
+            let accepted = [
+                ModelClass::Top,
+                ModelClass::Standard,
+                ModelClass::Light,
+                ModelClass::Fast,
+            ]
+            .map(ModelClass::word)
+            .join(",");
             Error::from(agent_runtime::Error::refused(
                 "launch-class-missing",
-                &[("item", &self.item), ("harness", &self.harness)],
+                &[
+                    ("item", &self.item),
+                    ("harness", &self.harness),
+                    ("accepted", &accepted),
+                ],
             ))
         })
     }

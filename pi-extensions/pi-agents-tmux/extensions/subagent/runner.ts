@@ -505,8 +505,8 @@ export async function runSingleAgent(
 		};
 	}
 
-	const selectedModel = await resolveAgentModel(agent, parentModel, cwd ?? defaultCwd, modelRegistry, execCapture);
-	const selectedThinking = selectedThinkingLevelForAgent(parentThinkingLevel, cwd ?? defaultCwd);
+	const { model: selectedModel, useParentThinking } = await resolveAgentModel(agent, parentModel, cwd ?? defaultCwd, modelRegistry, execCapture);
+	const selectedThinking = selectedThinkingLevelForAgent(parentThinkingLevel, cwd ?? defaultCwd, useParentThinking);
 	const selectedEffort = selectedEffortForAgent(agent, selectedModelForAgent(agent, parentModel, cwd ?? defaultCwd), selectedThinking);
 	let firstSession = resolveBgSession(runtimeRoot, agent.name, sessionKey);
 	await fs.promises.mkdir(path.dirname(firstSession.path), { recursive: true, mode: 0o700 }).catch(() => undefined);
@@ -658,7 +658,7 @@ async function runSingleAgentAttempt(
 	// The effort is the parent's level, the model id's `:level` suffix, or the
 	// agent's own `effort` key, in that order; an inherited model has no suffix
 	// to carry the key, so it reaches the child as `--thinking` or not at all.
-	if (selectedEffort && selectedEffort !== "off") args.push("--thinking", selectedEffort);
+	if (selectedEffort && (selectedEffort !== "off" || selectedThinking === "off")) args.push("--thinking", selectedEffort);
 	args.push("--exclude-tools", BG_EXCLUDED_TOOLS.join(","));
 	const inheritedActiveTools = pi.getActiveTools?.() ?? [];
 	const selectedTools = selectedToolsForAgent(agent, defaultCwd, [], activeToolsForBgAgent(inheritedActiveTools));

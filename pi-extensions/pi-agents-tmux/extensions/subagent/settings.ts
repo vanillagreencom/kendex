@@ -8,11 +8,12 @@ import {
 	DEFAULT_RESULT_MAX_BYTES,
 	DEFAULT_RESULT_MAX_LINES,
 	PACKAGE_ID,
+	type PaneRegistryEntry,
 	type ResultLimits,
 	type kendexConfig,
 } from "./types.js";
 import { glyphStyle } from "./glyphs.js";
-import { piUserDir, readPackageConfig } from "./package-config.js";
+import { piUserDir, readPackageConfig, readPackageConfigAt, userAndProjectSettingsPaths } from "./package-config.js";
 
 export const DEFAULT_BG_TASK_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
@@ -95,12 +96,54 @@ export function selectedEffortForAgent(agent: AgentConfig, selectedModel: string
 }
 
 export function selectedModelForAgent(agent: AgentConfig, parentModel: string | undefined, cwd?: string): string | undefined {
+	if (agent.callModelFallback !== undefined) return agent.model;
 	return subagentModelSource(cwd) === "parent" ? (parentModel ?? agent.model) : (agent.model ?? parentModel);
 }
 
 export type AgentModelRegistry = Pick<ExtensionContext["modelRegistry"], "refresh" | "getError" | "getAvailable">;
 type ModelCapture = (command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; input?: string }) => Promise<{ code: number; stdout: string; stderr: string; error?: unknown }>;
 let modelWarningEmitted = false;
+const refusedModelSetting = "subagentRefusedModelSelectors";
+
+export class RefusedModelError extends Error {}
+
+function refusedModelSelectors(cwd: string): string[] {
+	const user = readPackageConfigAt(CONFIG_ID, userAndProjectSettingsPaths(undefined))[refusedModelSetting];
+	const child = readkendexConfig(cwd)[refusedModelSetting];
+	return [...new Set([user, child].flatMap(value =>
+		typeof value === "string" ? value.split(",").map(selector => selector.trim()).filter(Boolean) : []))];
+}
+
+function checkModelPolicy(selector: string | undefined, rejected: readonly string[]): void {
+	if (rejected.length === 0) return;
+	if (selector === undefined) {
+		throw new RefusedModelError(`model-resolution: refused=unverified-selector setting=${refusedModelSetting}`);
+	}
+	const match = rejected.find(rule => rule.endsWith("*") ? selector.startsWith(rule.slice(0, -1)) : selector === rule);
+	if (match !== undefined) {
+		throw new RefusedModelError(`model-resolution: refused=model-rejected selector=${selector} rejected=${match} setting=${refusedModelSetting}`);
+	}
+}
+
+export function checkPaneModelPolicy(entry: Pick<PaneRegistryEntry, "cwd" | "model">, agent?: AgentConfig): void {
+	const rejected = refusedModelSelectors(entry.cwd);
+	if (agent?.callModelFallback !== undefined) checkModelPolicy(modelWithoutEffortSuffix(agent.model), rejected);
+	checkModelPolicy(modelWithoutEffortSuffix(entry.model), rejected);
+}
+
+function corePolicyRefusal(stdout: string): string | undefined {
+	try {
+		const response = modelObject(JSON.parse(stdout));
+		if (response.protocol !== "model-resolution-v1" || response.harness !== "pi") return;
+		const decision = modelObject(response.resolution);
+		if (decision.tag !== "refused" || !Array.isArray(decision.diagnostics)) return;
+		const diagnostic = decision.diagnostics.map(modelObject).find(d => d.code === "model-rejected");
+		return diagnostic && (typeof diagnostic.cause === "string" ? diagnostic.cause : "");
+	} catch {
+		// Command failures can have no response envelope.
+		return undefined;
+	}
+}
 
 /** Release the session's warning receipt when the extension session ends. */
 export function resetModelWarning(): void { modelWarningEmitted = false; }
@@ -109,11 +152,11 @@ export function resetModelWarning(): void { modelWarningEmitted = false; }
 export async function resolveAgentModel(
 	agent: AgentConfig, parentModel: string | undefined, cwd: string,
 	registry: AgentModelRegistry | undefined, capture: ModelCapture,
-): Promise<string | undefined> {
+): Promise<{ model: string | undefined; useParentThinking?: boolean }> {
 	try {
 		return await resolveAgentModelAttempt(agent, parentModel, cwd, registry, capture);
 	} catch (error) {
-		if (agent.callModelFallback === undefined) throw error;
+		if (agent.callModelFallback === undefined || error instanceof RefusedModelError) throw error;
 		if (!modelWarningEmitted) {
 			console.warn(`model-resolution: requested=${agent.model} fallback=${agent.callModelFallback.model ?? "inherit"} cause=${String(error)}`);
 			modelWarningEmitted = true;
@@ -128,10 +171,13 @@ export async function resolveAgentModel(
 async function resolveAgentModelAttempt(
 	agent: AgentConfig, parentModel: string | undefined, cwd: string,
 	registry: AgentModelRegistry | undefined, capture: ModelCapture,
-): Promise<string | undefined> {
+): Promise<{ model: string | undefined; useParentThinking?: boolean }> {
 	const raw = selectedModelForAgent(agent, parentModel, cwd);
-	const request = agent.model === undefined || subagentModelSource(cwd) === "parent"
+	const inherit = agent.model === undefined || subagentModelSource(cwd) === "parent";
+	const request = inherit && agent.callModelFallback === undefined
 		? "inherit" : modelWithoutEffortSuffix(raw) ?? raw ?? "inherit";
+	const rejected = refusedModelSelectors(cwd);
+	checkModelPolicy(request === "inherit" ? parentModel : request, rejected);
 	const account = "pi-session";
 	const host = "pi-process";
 	let available: ReturnType<AgentModelRegistry["getAvailable"]> = [];
@@ -160,16 +206,28 @@ async function resolveAgentModelAttempt(
 			id: parent?.id ?? null, account, host, source: "pi:parent-model" },
 		capacity: available.filter(model => Number.isSafeInteger(model.contextWindow) && model.contextWindow > 0).map(model => ({
 			tag: "known", selector: `${model.provider}/${model.id}`, account, host,
-			source: "pi:modelRegistry.getAvailable", context_window: model.contextWindow })), rejected: [] };
+			source: "pi:modelRegistry.getAvailable", context_window: model.contextWindow })), rejected };
 	const result = await capture("kendex", ["tier-model", "pi", "--model", request, "--runtime-context-stdin", "--json"], { cwd, env: { ...process.env }, input: JSON.stringify(context) });
 	if (result.error instanceof Error && "code" in result.error && result.error.code === "ENOENT") {
 		if (!(await stat(cwd)).isDirectory()) throw new Error("model-resolution: invalid=child-directory");
-		if (request === "inherit") return parentModel;
+		if (request === "inherit") return { model: parentModel };
 		const exact = available.filter(model => `${model.provider}/${model.id}` === request || (!request.includes("/") && model.id === request));
-		if (exact.length === 1) return `${exact[0].provider}/${exact[0].id}`;
+		if (exact.length === 1) {
+			const model = `${exact[0].provider}/${exact[0].id}`;
+			checkModelPolicy(model, rejected);
+			return { model };
+		}
 		throw new Error("resolver-missing: command=kendex\nInstall kendex to resolve this model request.");
 	}
-	if (result.code !== 0 || result.error !== undefined) throw new Error(`model-resolution: core-exit=${result.code} cause=${result.stderr || String(result.error)}`);
+	if (result.code !== 0 || result.error !== undefined) {
+		// Refusals still have a JSON envelope. A policy refusal must survive the
+		// tool's usual retry with the agent file's model.
+		const refusal = corePolicyRefusal(result.stdout);
+		if (refusal !== undefined) {
+			throw new RefusedModelError(`model-resolution: refused=model-rejected ${refusal || `selector=${request}`} setting=${refusedModelSetting}`);
+		}
+		throw new Error(`model-resolution: core-exit=${result.code} cause=${result.stderr || String(result.error)}`);
+	}
 	const response = modelObject(JSON.parse(result.stdout));
 	if (response.protocol !== "model-resolution-v1" || response.harness !== "pi") throw new Error("model-resolution: invalid=protocol");
 	const decision = modelObject(response.resolution);
@@ -188,20 +246,23 @@ async function resolveAgentModelAttempt(
 		case "inherit": selector = parentModel; break;
 		default: throw new Error("model-resolution: invalid=child-result");
 	}
+	checkModelPolicy(selector, rejected);
+	let useParentThinking = false;
 	if (decision.diagnostics !== undefined) {
 		if (!Array.isArray(decision.diagnostics)) throw new Error("model-resolution: invalid=diagnostics");
 		const diagnostics = decision.diagnostics.map(modelObject);
 		const codes = diagnostics.map(d => modelSelector(d.code));
+		useParentThinking = codes.includes("class-maker-unavailable");
 		if (decision.diagnostics.length > 0 && !modelWarningEmitted) {
 			console.warn(`model-resolution: requested=${request} selected=${selector ?? "native-default"} causes=${codes.join(",")} source=${diagnostics.map(d => d.source ?? "").join(",")} cause=${diagnostics.map(d => d.cause ?? "").join(";")}`);
 			modelWarningEmitted = true;
 		}
 	}
 	// A core-selected model reaches Pi with effort supplied by --thinking.
-	if (decision.tag === "selected") return selector;
+	if (decision.tag === "selected" || useParentThinking) return { model: selector, useParentThinking };
 	// Native defaults and inherited models keep the caller's thinking suffix.
 	const effort = effortFromModelId(raw);
-	return selector && effort ? `${modelWithoutEffortSuffix(selector)}:${effort}` : selector;
+	return { model: selector && effort ? `${modelWithoutEffortSuffix(selector)}:${effort}` : selector };
 }
 
 function modelObject(value: unknown): Record<string, unknown> {
@@ -218,11 +279,8 @@ export function subagentThinkingSource(cwd?: string): "frontmatter" | "parent" {
 	return settingString("subagentThinkingSource", "frontmatter", cwd) === "parent" ? "parent" : "frontmatter";
 }
 
-// When source is "frontmatter" the parent's level is not consulted: the
-// agent's model `:effort` suffix or its `effort` key governs the child's
-// thinking level (`selectedEffortForAgent`).
-export function selectedThinkingLevelForAgent(parentThinkingLevel: string | undefined, cwd?: string): string | undefined {
-	return subagentThinkingSource(cwd) === "parent" ? parentThinkingLevel : undefined;
+export function selectedThinkingLevelForAgent(parentThinkingLevel: string | undefined, cwd?: string, useParentThinking = false): string | undefined {
+	return useParentThinking || subagentThinkingSource(cwd) === "parent" ? parentThinkingLevel : undefined;
 }
 
 export function normalizedPiToolName(tool: string): string {

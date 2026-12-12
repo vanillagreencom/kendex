@@ -85,6 +85,7 @@ struct Line {
     has_usage: bool,
     /// The line carries a Pi API grant.
     grant: bool,
+    gateway: bool,
     /// Seconds since the provider read the figures (`observed-age`), where
     /// the line states it.
     age: Option<u64>,
@@ -183,9 +184,10 @@ pub fn retain_plan_ends(previous: &str, current: String) -> String {
         });
     }
     rows.extend(ended.into_values().map(|row| {
+        let pool = if row.gateway { "\tpool=gateway" } else { "" };
         carry(
             &row,
-            &format!("account={}\tharness={}", row.account, row.harness),
+            &format!("account={}\tharness={}{pool}", row.account, row.harness),
         )
     }));
     rows.join("\n")
@@ -210,8 +212,13 @@ fn words_line(text: &str) -> Option<Line> {
     if account.is_empty() || words.is_empty() {
         return None;
     }
+    let pool = if get("pool") == "gateway" {
+        "\tpool=gateway"
+    } else {
+        ""
+    };
     line(&format!(
-        "account={account}\tharness={harness}\t{}",
+        "account={account}\tharness={harness}{pool}\t{}",
         words.join("\t")
     ))
     .ok()
@@ -238,9 +245,15 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
     let has = |keys: &[&str]| keys.iter().any(|k| fields.contains_key(*k));
     let account = get("account");
     let harness = Harness::parse(&get("harness"));
+    let gateway = get("pool") == "gateway";
+    let (weekly_pct, weekly_resets) = if gateway {
+        ("gateway-weekly-pct", "gateway-weekly-resets")
+    } else {
+        ("weekly-pct", "weekly-resets")
+    };
     let mut bad: Option<&'static str> = None;
     let mut pcts: [(&'static str, Option<u64>); 4] = [
-        ("weekly-pct", None),
+        (weekly_pct, None),
         ("model-pct", None),
         ("monthly-pct", None),
         ("session-5h-pct", None),
@@ -330,6 +343,26 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
         bad = bad.or(Some("credit-fields"));
         Value::Null
     };
+    let has_usage = pcts.iter().any(|(_, value)| value.is_some()) || !credits.is_null();
+    let [weekly, model, monthly, session] = pcts.map(|(_, v)| v);
+    if gateway {
+        if harness != Some(Harness::Pi)
+            || has(&["weekly-pct", "weekly-resets"])
+            || model.is_some()
+            || monthly.is_some()
+            || session.is_some()
+            || !credits.is_null()
+        {
+            bad = bad.or(Some("pool"));
+        }
+        let reset = get(weekly_resets);
+        if !reset.is_empty() && clock::epoch_secs(&reset).is_none() {
+            bad = bad.or(Some(weekly_resets));
+        }
+        if weekly.is_some() && !matches!(get("status").as_str(), "" | "ok") {
+            bad = bad.or(Some("status"));
+        }
+    }
     let (None, Some(harness)) = (bad, harness) else {
         return Err(Unreadable {
             account,
@@ -345,8 +378,6 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
             Value::from(v)
         }
     };
-    let has_usage = pcts.iter().any(|(_, value)| value.is_some()) || !credits.is_null();
-    let [weekly, model, monthly, session] = pcts.map(|(_, v)| v);
     let legacy = harness == Harness::Claude
         && session.is_none()
         && model.is_some()
@@ -368,7 +399,7 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
             None => json!([]),
             Some(pct) => json!([{"label": nz("model-label"), "pct": pct, "resets_at": model_resets}]),
         },
-        "resets": {"weekly": nz("weekly-resets"), "model": model_resets,
+        "resets": {"weekly": nz(weekly_resets), "model": model_resets,
                    "monthly": nz("monthly-resets"), "session": session_resets},
     });
     Ok(Line {
@@ -378,6 +409,7 @@ fn line(text: &str) -> std::result::Result<Line, Unreadable> {
         buckets,
         has_usage,
         grant,
+        gateway,
         age,
     })
 }
@@ -424,6 +456,7 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         buckets,
         has_usage,
         grant,
+        gateway,
         age,
     } = read;
     let get = |key: &str| {
@@ -456,6 +489,7 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         !has_usage && age.is_none() && status == "ok" && detail.is_empty() && !words.is_empty();
     let grant = grant || detail.starts_with("api-credit-");
     let pool = match harness {
+        Harness::Pi if gateway => "gateway",
         Harness::Pi if grant => "api-credit",
         Harness::Pi | Harness::Copilot => "copilot",
         Harness::Claude if host_pool == "cloud-credit" => "cloud-credit",
@@ -491,6 +525,12 @@ fn line_row(ctx: &Ctx, read: Line, host_pool: &str, through: &str) -> Value {
         },
     );
     finish(ctx, &mut row, pool);
+    if gateway {
+        let account = get("launch-account");
+        if !account.trim().is_empty() {
+            row["launch_account"] = json!(account);
+        }
+    }
     if facts_only {
         row[FACTS_ONLY] = Value::Bool(true);
     }
