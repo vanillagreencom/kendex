@@ -2106,10 +2106,11 @@ fn call(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Closed {
     /// The lane closed, its harness ended with its sandbox kept, or its
-    /// sandbox parked; `line` is the provider's `kept=` or `closed=absent`
-    /// line, else `kept=` the item's own archive, `kept=none` with neither,
-    /// and `kept=sandbox` for a sandbox kept. `box_notes` reports missing
-    /// evidence and the tracker comment's result.
+    /// sandbox parked. A stopped lane prints `kept=sandbox`. For a closed
+    /// or parked lane, the line carries the provider's receipt, the closed
+    /// lane's recorded worktree keep reason, or the item's archive, in that
+    /// order. With none of those it prints `kept=none`.
+    /// `box_notes` reports missing evidence and the tracker comment's result.
     Closed {
         line: String,
         box_notes: Vec<String>,
@@ -2274,7 +2275,8 @@ fn closed_of(reply: &Value) -> Closed {
     let observation = result.and_then(|r| r.get("observation"));
     let seen = |key: &str| text(observation.and_then(|o| o.get(key)));
     let host_close = seen("host_close");
-    match text(result.and_then(|r| r.get("word"))).as_str() {
+    let word = text(result.and_then(|r| r.get("word")));
+    match word.as_str() {
         // The harness ended with its sandbox kept.
         "stopped" => Closed::Closed {
             line: "kept=sandbox".to_owned(),
@@ -2282,9 +2284,15 @@ fn closed_of(reply: &Value) -> Closed {
         },
         "closed" | "parked" => {
             let archive = seen("archive");
+            let kept = result
+                .filter(|_| word == "closed")
+                .and_then(|r| r.pointer("/effect/report/lane/kept"))
+                .and_then(Value::as_str);
             let line = if host_close.starts_with("kept=") || host_close.starts_with("closed=absent")
             {
                 host_close
+            } else if let Some(kept) = kept {
+                format!("kept={kept}")
             } else if !archive.is_empty() {
                 format!("kept={archive}")
             } else {
@@ -2628,7 +2636,7 @@ fn close_once(
     Some(closed)
 }
 
-/// A confirmed close prints its archive line and evidence gaps under
+/// A confirmed close prints its detail and evidence gaps under
 /// `lane-closed`. A provider refusal prints its path.
 fn say_closed(item: &str, closed: &Closed, out: &mut Produced) {
     match closed {
@@ -4427,6 +4435,48 @@ fn park_result(item: &str, closed: &Closed) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watch_prints_the_worktree_keep_reason_from_the_closed_lane() {
+        let reply = serde_json::json!({
+            "ok": true,
+            "result": {
+                "word": "closed",
+                "observation": {"worktree": "kept"},
+                "effect": {
+                    "kind": "fleet",
+                    "report": {
+                        "op": "record-outcome",
+                        "lane": {"item": "KEN-1", "status": "done", "kept": "unmerged"}
+                    }
+                }
+            }
+        });
+        for (word, host_close, expected) in [
+            ("closed", None, "kept=unmerged"),
+            (
+                "closed",
+                Some("kept=/archive/provider"),
+                "kept=/archive/provider",
+            ),
+            ("parked", None, "kept=none"),
+        ] {
+            let mut reply = reply.clone();
+            reply["result"]["word"] = serde_json::json!(word);
+            reply["result"]["observation"]["host_close"] = serde_json::json!(host_close);
+            let mut out = Produced::default();
+            say_closed("KEN-1", &closed_of(&reply), &mut out);
+            assert_eq!(
+                out.events,
+                [
+                    Event::LaneClosed {
+                        item: "KEN-1".to_owned()
+                    },
+                    Event::Tail(expected.to_owned()),
+                ]
+            );
+        }
+    }
 
     #[test]
     #[allow(

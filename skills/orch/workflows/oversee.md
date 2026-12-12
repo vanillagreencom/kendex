@@ -211,7 +211,7 @@ On every surface the watch reports a lane's questions as `lane-question` and unh
    ```
 
 5. An item whose `worktree create` exits 75 belongs to another session: skip it, and launch its siblings.
-   - On the tmux surface the overseer's own `worktree create` in [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive) step 4 makes that claim; a cloud lane's launch makes its own.
+   - On the tmux surface the overseer's own `worktree create` in [lane-launch.md § Lane directive](../references/lane-launch.md#lane-directive) step 4 checks ownership before launch. The create step takes no session lease.
    - A surface that creates its own worktree environment, such as Codex app threads, records the claim in the fleet state before launch.
 
 ## 3. Launch

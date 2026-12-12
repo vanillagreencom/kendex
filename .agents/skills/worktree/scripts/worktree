@@ -2830,16 +2830,20 @@ open_pr_for_branch() {
 # is an unavailable or unreadable lookup. 1 and 2 leave a one-line reason
 # in GITHUB_ANSWER. Exit 0 alone authorizes a delete.
 #
-# A caller supplying a checkout tip asks about its branch on the same
-# repository. Only the branch-ref lookup recognizes fork inspection names.
-merged_pr_for_branch() { # BRANCH [CHECKOUT_TIP]
-  local branch="$1" checkout_tip="${2:-}" tip="${2:-}"
+# The hosted checkout's fallback uses only same-repository PRs.
+# A branch lookup can also resolve a fork inspection name.
+merged_pr_for_branch() { # BRANCH [TIP [same-repository]]
+  local branch="$1" tip="${2:-}" scope="${3:-}"
   local rows="" err_file="" detail="" oid="" number="" seen="" rc=0 origin_status=0
   github_ownership_repo || origin_status=$?
   case "$origin_status" in
     1) GITHUB_ANSWER='origin has no selected GitHub repository'; return 1 ;;
     2) GITHUB_ANSWER="$GITHUB_ORIGIN_ERROR"; return 2 ;;
   esac
+  if ! resolve_default_branch optional; then
+    GITHUB_ANSWER='could not resolve the base branch from GitHub or origin/HEAD'
+    return 2
+  fi
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
@@ -2855,7 +2859,7 @@ merged_pr_for_branch() { # BRANCH [CHECKOUT_TIP]
   # A fork inspection branch is named fork-pr-<n> (see resolve_pr_head), and
   # GitHub files that PR under the contributor's head name, so a --head query
   # can never find it. The number in the name is the lookup key instead.
-  if [[ -z "$checkout_tip" && "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
+  if [[ "$scope" != same-repository && "$branch" =~ ^fork-pr-([0-9]+)$ ]]; then
     merged_fork_pr_at_tip "${BASH_REMATCH[1]}" "$tip"
     return $?
   fi
@@ -5606,7 +5610,22 @@ case "${1:-}" in
     ;;
 
   merged)
-    if [[ "${2:-}" == --checkout ]]; then
+    if [[ "${2:-}" == --branch ]]; then
+      if [[ $# -ne 5 || "${4:-}" != --tip || ! "${5:-}" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+         ! git check-ref-format "refs/heads/${3:-}"; then
+        worktree_message merge-unverified "${3:-}" "Expected merged --branch BRANCH --tip FULL_OID." >&2
+        exit 2
+      fi
+      MERGED_BRANCH="$3"
+      MERGED_TIP="$5"
+      MERGED_RC=0
+      merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || MERGED_RC=$?
+      case "$MERGED_RC" in
+        0) printf '%s\n' "$MERGED_TIP"; exit 0 ;;
+        1) worktree_message unmerged "$MERGED_BRANCH" "$GITHUB_ANSWER" >&2; exit 1 ;;
+        *) worktree_message merge-unverified "$MERGED_BRANCH" "$GITHUB_ANSWER" >&2; exit 2 ;;
+      esac
+    elif [[ "${2:-}" == --checkout ]]; then
       if [[ $# -ne 3 ]] || ! require_non_main_project_worktree "${3:-}" "check its landing"; then
         exit 2
       fi
@@ -5617,7 +5636,7 @@ case "${1:-}" in
          ! git -C "$3" merge-base --is-ancestor "$MERGED_TIP" "refs/remotes/origin/$DEFAULT_BRANCH"; then
         MERGED_BRANCH="$(git -C "$3" branch --show-current)" || exit 1
         [[ -n "$MERGED_BRANCH" ]] || exit 1
-        merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || exit 1
+        merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" same-repository || exit 1
       fi
       printf '%s\n' "$MERGED_TIP"
       exit 0

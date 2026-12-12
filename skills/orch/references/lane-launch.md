@@ -155,7 +155,7 @@ A local tmux launch or a provider-hosted launch takes these steps in order. A ho
 
 4. **Launch.** Send one request per item.
    - Choose the host under **Placement** below.
-   - For a lane on this host, first create the item's worktree, the claim [oversee.md § 2](../workflows/oversee.md#2-select-work) step 5 names; it prints its path, the request's `mail_root`.
+   - For a lane on this host, first run the worktree creation and ownership check in [oversee.md § 2](../workflows/oversee.md#2-select-work) step 5. The command prints the path to use as the request's `mail_root`.
    - A hosted or `claude-cloud` request names this checkout as `mail_root`; the launch creates the lane's worktree and records its path.
    - Write the brief under [lane-directive.md § Brief file](lane-directive.md#brief-file), then write the request with the harness file tool.
 

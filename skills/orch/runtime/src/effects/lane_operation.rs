@@ -1435,8 +1435,8 @@ impl<'a> LaneOperation<'a> {
     /// Release the lane's worktree the set records, or keep it with its
     /// reason, by this operation's own reads: the path gone discharges
     /// `worktree-gone`; a linked worktree (its `.git` a file,
-    /// git-worktree(1) § DETAILS) with a dirty tree or commits no other ref
-    /// reaches is kept `dirty` or `unmerged`; a clean, merged one is
+    /// git-worktree(1) § DETAILS) with a dirty tree or commits whose landing
+    /// is unproved is kept `dirty` or `unmerged`; a clean, merged one is
     /// removed, after the engine's signal is written, by the worktree
     /// package's `remove`, the one owner of what a removal must preserve (it
     /// moves every lane mailbox under the worktree to the main checkout's
@@ -1456,7 +1456,7 @@ impl<'a> LaneOperation<'a> {
             return Ok(None);
         };
         let common = self.checkout_common(lane);
-        let release = match worktree::plan(&path, &common) {
+        let release = match worktree::plan(&path, &common, &self.run.settings.worktree_cli) {
             worktree::Plan::Answered(release) => {
                 self.discharge_read(LaneDischarge::Worktree {
                     path,

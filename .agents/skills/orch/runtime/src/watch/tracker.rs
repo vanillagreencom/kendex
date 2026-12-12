@@ -2149,11 +2149,11 @@ fn close_terminal_lanes(
                     &mut produced.changes,
                 );
                 match closed {
-                    Closed::Confirmed => {
+                    Closed::Confirmed { kept } => {
                         produced.events.extend(notes.into_iter().map(Event::Tail));
-                        Ok(true)
+                        Ok(Some(kept))
                     }
-                    Closed::Open => Ok(false),
+                    Closed::Open => Ok(None),
                     Closed::Failed(cause) => Err(Error::Runtime(agent_runtime::Error::refused(
                         "close-failed",
                         &[("cause", &cause)],
@@ -2162,11 +2162,14 @@ fn close_terminal_lanes(
             },
         );
         match closed {
-            Ok(true) => {
+            Ok(Some(kept)) => {
                 produced.events.extend(lines.into_iter().map(Event::Tail));
                 produced.events.push(Event::LaneClosed {
                     item: lane.item.clone(),
                 });
+                if let Some(kept) = kept {
+                    produced.events.push(Event::Tail(format!("kept={kept}")));
+                }
                 produced.changes.push(Change::Clear {
                     kind: TERMINAL_CLOSE_ROW.to_owned(),
                     identity: lane.item.clone(),
@@ -2174,7 +2177,7 @@ fn close_terminal_lanes(
             }
             // The close's intent stands open, and the next pass's request,
             // this watch's own, reconciles it: nothing is said of it yet.
-            Ok(false) => {
+            Ok(None) => {
                 let _ = writeln!(
                     std::io::stderr(),
                     "lane-close-pending item={} outcome=unconfirmed",
@@ -2346,11 +2349,26 @@ fn cycle_of(
 
 /// How a close's effect ended, by the outcome it recorded.
 enum Closed {
-    Confirmed,
+    Confirmed {
+        kept: Option<String>,
+    },
     /// Failed, with the intent's note.
     Failed(String),
     /// Unconfirmed, the intent left open.
     Open,
+}
+
+fn close_kept(report: &ops::Report) -> Option<String> {
+    let ops::Report::RecordOutcome(outcome) = report else {
+        return None;
+    };
+    outcome
+        .lane
+        .as_ref()?
+        .extra
+        .get("kept")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 type CloseAnswer = (Closed, Option<serde_json::Value>, Vec<String>);
@@ -2394,7 +2412,14 @@ fn close_one(
             tick.clock,
         )?;
         let ended = match close.word {
-            crate::effects::CloseWord::Closed => Closed::Confirmed,
+            crate::effects::CloseWord::Closed => Closed::Confirmed {
+                kept: match &close.effect {
+                    Some(crate::effects::Effected::Recorded(recorded)) => {
+                        close_kept(&recorded.report)
+                    }
+                    Some(crate::effects::Effected::Started(_)) | None => None,
+                },
+            },
             crate::effects::CloseWord::Unconfirmed => Closed::Open,
             crate::effects::CloseWord::Failed
             | crate::effects::CloseWord::Stopped
@@ -2472,7 +2497,13 @@ fn close_one(
         return Ok((Closed::Open, observation, Vec::new()));
     }
     if intent.outcome == agent_runtime::protocol::Outcome::Confirmed {
-        return Ok((Closed::Confirmed, observation, Vec::new()));
+        return Ok((
+            Closed::Confirmed {
+                kept: close_kept(&recorded.report),
+            },
+            observation,
+            Vec::new(),
+        ));
     }
     let note = intent
         .observation

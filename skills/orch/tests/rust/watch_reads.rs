@@ -2794,6 +2794,38 @@ fn cycle_lane(world: &World, hosted: bool) -> Value {
     lane
 }
 
+fn dirty_close_checkout(world: &World, lane: &mut Value) -> PathBuf {
+    let root = world.dir.path().canonicalize().unwrap();
+    let repo = root.join("close-project");
+    let worktree = root.join("dirty-lane");
+    git_checkout(&repo);
+    let git = |args: &[&str]| {
+        let out = program("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+    };
+    git(&["config", "gc.auto", "0"]);
+    git(&["config", "maintenance.auto", "false"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "base",
+    ]);
+    git(&["worktree", "add", "-qb", "lane", worktree.to_str().unwrap()]);
+    std::fs::write(worktree.join("draft.txt"), "work in progress\n").unwrap();
+    lane["mail_root"] = json!(worktree);
+    lane["checkout_common"] = json!(repo.join(".git"));
+    worktree
+}
+
 /// A merged pull request `number` of `owner/repo` in the shape the merged
 /// index reads it.
 fn merged_pull(number: u64, branch: &str) -> Value {
@@ -2915,6 +2947,7 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
     ] {
         let mut world = World::new();
         let mut lane = cycle_lane(&world, hosted);
+        let dirty = (!hosted).then(|| dirty_close_checkout(&world, &mut lane));
         let replacement = case == "a stopped lane's replacement";
         let dependency_park = case == "a dependency-only park before wake";
         let pending = json!({"pr": 5, "repo": "owner/repo", "head": "old-head",
@@ -3078,12 +3111,21 @@ fn an_ended_lanes_merge_cycle_is_recorded_before_its_close() {
             assert_eq!(lane["status"], "parked", "{case}: {lane}");
             continue;
         }
-        assert_eq!(said.len(), 2, "{case}: {said:?}");
         assert!(
             said[0].starts_with("cycle item=KEN-1 pr=7 "),
             "{case}: {said:?}"
         );
-        assert_eq!(said[1], "EVENT lane-closed KEN-1", "{case}: {said:?}");
+        if let Some(worktree) = dirty {
+            assert_eq!(
+                &said[1..],
+                ["EVENT lane-closed KEN-1", "kept=dirty"],
+                "{case}"
+            );
+            assert_eq!(lane["kept"], "dirty", "{case}: {lane}");
+            assert!(worktree.join("draft.txt").is_file());
+        } else {
+            assert_eq!(&said[1..], ["EVENT lane-closed KEN-1"], "{case}");
+        }
         assert_eq!(lane["cycle"]["pr"], json!(7), "{case}: {lane}");
         assert_eq!(lane["cycle"]["repo"], json!("owner/repo"), "{case}: {lane}");
         assert_eq!(lane["status"], "done", "{case}: {lane}");
@@ -3581,17 +3623,24 @@ fn a_lane_carrying_an_open_joined_item_is_not_closed_until_that_item_ends() {
 
 #[test]
 fn an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass() {
+    if !isolated_row("an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass") {
+        return;
+    }
     let harness = Owned::sleep();
     // A live process that is no tmux server stands at the recorded server
     // pid: the pane cannot be read, so the close's effect stays open.
     let mut not_a_server = Some(Owned::sleep());
     let server_pid = not_a_server.as_ref().unwrap().pid();
     let mut world = World::new();
-    world.write_fleet(&json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
-        "lanes": [{"item": "KEN-3", "tracker": "linear", "repo": "owner/repo", "harness": "claude",
-            "window": null, "host": null, "mail_root": "/srv/lane/x", "status": "stopped",
-            "session_since": "2026-10-09T00:00:00Z",
-            "launch": {"pane": "%7", "server": server_pid, "pid": harness.pid(), "start": harness.start()}}]}));
+    let mut lane = json!({"item": "KEN-3", "tracker": "linear", "repo": "owner/repo", "harness": "claude",
+        "window": null, "host": null, "status": "stopped",
+        "session_since": "2026-10-09T00:00:00Z",
+        "launch": {"pane": "%7", "server": server_pid, "pid": harness.pid(), "start": harness.start()}});
+    let worktree = dirty_close_checkout(&world, &mut lane);
+    world.write_fleet(
+        &json!({"issue_id": "oversee", "triaged": [], "launch_queue": [], "fleet_log": [],
+        "lanes": [lane]}),
+    );
     world.linear("statuses list", statuses());
     world.linear("issues list", json!({"body": []}));
     world.linear("issues bulk-get", json!({"body": {"issues": {"nodes": [
@@ -3629,8 +3678,10 @@ fn an_open_terminal_close_the_watch_asked_is_settled_by_its_own_next_pass() {
     // the watch's own next pass settles its close.
     not_a_server.take();
     let second = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1240).unwrap();
-    assert_eq!(rendered(&second), vec!["EVENT lane-closed KEN-3"]);
+    assert_eq!(rendered(&second), ["EVENT lane-closed KEN-3", "kept=dirty"]);
     assert_eq!(close(&world)["outcome"], "confirmed", "{}", close(&world));
+    assert_eq!(world.fleet()["lanes"][0]["kept"], "dirty");
+    assert!(worktree.join("draft.txt").is_file());
 }
 
 #[test]
@@ -3903,7 +3954,10 @@ esac
                 json!({"body": {"issues": {"nodes": nodes}}}),
             );
             let third = pass(&mut body, &mut baseline, &clock, SINCE_EPOCH + 1480).unwrap();
-            assert_eq!(rendered(&third), ["EVENT lane-closed KEN-1"]);
+            assert_eq!(
+                rendered(&third),
+                ["EVENT lane-closed KEN-1", "kept=not-a-worktree"]
+            );
         } else {
             let request = serde_json::from_value(json!({"item": "KEN-1", "mode": mode})).unwrap();
             let env = agent_runtime::journal::Env {

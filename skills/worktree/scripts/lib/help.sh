@@ -1146,6 +1146,7 @@ Usage: worktree path <ID>
        worktree exists <ID>
        worktree merged <ID>
        worktree merged --checkout <path>
+       worktree merged --branch <branch> --tip <full-oid>
 
 path prints the worktree path derived for an issue ID (the configured base
 dir, falling back to the worktree registered for the issue branch). exists
@@ -1183,6 +1184,14 @@ cannot answer or the detached checkout has no branch to look up. An unread
 or unowned checkout or a failure to resolve the default branch exits 2.
 The SSH provider runs this check under its ownership lock before removing
 the checkout.
+
+merged --branch checks the supplied branch and exact commit against merged
+pull requests into WORKTREE_DEFAULT_BRANCH, or the resolved repository
+default when that setting is unset. It also recognizes fork-pr-N
+inspection branches. The command reads from the repository where it runs
+and neither opens the lane checkout nor fetches refs. Exit 0 prints the
+supplied tip on stdout. Exit 1 reports worktree-unmerged when the lookup
+finds no match. Exit 2 reports a diagnostic when the lookup cannot answer.
 
 create --reuse asks the same question before its rebase and skips the rebase
 on a merged branch; create --restack and create --replay refuse there

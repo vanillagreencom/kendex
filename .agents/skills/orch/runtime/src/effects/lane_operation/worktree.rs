@@ -42,8 +42,8 @@ pub(in crate::effects) enum KeptReason {
     /// worktree is never judged, as that removal refuses it and the reads
     /// are data no setting changes.
     Submodules,
-    /// `HEAD` carries commits no other local or remote ref reaches:
-    /// removal would lose them.
+    /// Neither another local or remote ref nor the worktree package's
+    /// exact-tip landing check accounts for the checkout's commits.
     Unmerged,
     /// The pinned status read of `judge_worktree` (`host.rs`) names
     /// modified or untracked files, a claim worktree's by-design deletions
@@ -148,7 +148,8 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// (`holds_submodule`), its tree is dirty (the status read below lists a
 /// line that is dirt), or its `HEAD` carries a commit no other local or
 /// remote ref reaches (`git rev-list` with every ref but its own branch
-/// negated), which removal would lose. `Err` is a read that failed.
+/// negated) and the worktree package cannot prove that exact checkout tip
+/// landed. `Err` is a required read that failed.
 ///
 /// A worktree holding a submodule is kept `submodules` and never judged:
 /// git's own unforced `worktree remove` refuses it
@@ -184,7 +185,7 @@ fn read_worktree(path: &str) -> WorktreeRead {
 /// change, a modification) still is; in any other mode, or none, every
 /// line is dirt. The mark is read with `--default ""`, so an absent key is
 /// no mode and a config that cannot be read is a failed read.
-fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, String> {
+fn judge_worktree(pinned: &Pinned, cli: &Path) -> std::result::Result<Option<KeptReason>, String> {
     if holds_submodule(pinned)? {
         return Ok(Some(KeptReason::Submodules));
     }
@@ -235,7 +236,62 @@ fn judge_worktree(pinned: &Pinned) -> std::result::Result<Option<KeptReason>, St
         args.extend(["--branches", "--remotes"]);
     }
     let unreached = git_lines(pinned, "rev-list", &args)?;
-    Ok((!unreached.is_empty()).then_some(KeptReason::Unmerged))
+    if unreached.is_empty() {
+        return Ok(None);
+    }
+    if let Some(branch) = branch.first()
+        && checkout_merged(cli, pinned, branch)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(KeptReason::Unmerged))
+}
+
+fn checkout_merged(cli: &Path, pinned: &Pinned, branch: &str) -> std::result::Result<bool, String> {
+    let before = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let [tip] = before.as_slice() else {
+        return Err("merged:no checkout tip".to_owned());
+    };
+    // The package reads the forge from the main checkout. Passing only the
+    // branch and tip keeps this call out of the lane's Git administration.
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "merged",
+        &["merged", "--branch", branch, "--tip", tip],
+        host::Place {
+            cwd: Some(&pinned.main),
+            env: &close_env(&github::renewed_credential()),
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| format!("merged:{e}"))?;
+    let stderr = host::stderr_text(&output);
+    let merged = match output.status.code() {
+        Some(0) if output.stdout.strip_suffix(b"\n") == Some(tip.as_bytes()) => true,
+        Some(0) => return Err("merged:invalid proof tip".to_owned()),
+        Some(1)
+            if output.stdout.is_empty()
+                && keyed_lines(&stderr).any(|(key, _)| key == "unmerged") =>
+        {
+            false
+        }
+        _ => {
+            let detail = stderr
+                .lines()
+                .rfind(|line| !line.trim().is_empty())
+                .unwrap_or_default()
+                .trim();
+            return Err(format!("merged:{} {detail}", output.status));
+        }
+    };
+    let after = git_lines(pinned, "head", &["rev-parse", "--verify", "HEAD"])?;
+    let branch_after = git_lines(pinned, "branch", &["branch", "--show-current"])?;
+    if before != after || branch_after.first().map(String::as_str) != Some(branch) {
+        return Err("merged:checkout moved during proof".to_owned());
+    }
+    Ok(merged)
 }
 
 /// Run the worktree package's `remove` on `path` through the one runner,
@@ -663,7 +719,7 @@ pub(super) enum Plan {
 /// git folder the reads were pinned to: the package takes its repository
 /// from the directory it runs in, so the removal runs there, never inside
 /// the tree it deletes nor in a folder the lane's git answers named.
-pub(super) fn plan(path: &str, common: &Path) -> Plan {
+pub(super) fn plan(path: &str, common: &Path, cli: &Path) -> Plan {
     Plan::Answered(match read_worktree(path) {
         WorktreeRead::Gone => WorktreeRelease::Gone,
         WorktreeRead::Unreadable { cause } => WorktreeRelease::Held { cause },
@@ -675,7 +731,7 @@ pub(super) fn plan(path: &str, common: &Path) -> Plan {
         },
         WorktreeRead::Linked => match pin(path, common).and_then(|pinned| match pinned {
             Err(reason) => Ok(Err(reason)),
-            Ok(pinned) => Ok(match judge_worktree(&pinned)? {
+            Ok(pinned) => Ok(match judge_worktree(&pinned, cli)? {
                 Some(reason) => Err(reason),
                 None => Ok(pinned.main),
             }),
