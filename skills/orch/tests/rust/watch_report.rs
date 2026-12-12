@@ -6575,11 +6575,11 @@ fn report_settings_are_judged_by_the_report_alone() {
 /// field, as the released report refused each, so no report is judged or
 /// rendered from a fleet or a repository nobody named.
 #[test]
-fn report_render_and_write_refuse_without_a_repository() {
+fn report_refuses_invalid_arguments() {
     let world = World::new();
     let fleet = world.fleet_path().display().to_string();
     let f = fleet.as_str();
-    let cases: [(&[&str], &str, Value); 14] = [
+    let cases: &[(&[&str], &str, Value)] = &[
         (
             &[
                 "write",
@@ -6589,7 +6589,7 @@ fn report_render_and_write_refuse_without_a_repository() {
                 "/nonexistent",
             ],
             "report-args",
-            json!([["action", "write"]]),
+            json!([["action", "write"], ["cause", "--session-start"]]),
         ),
         (
             &["render"],
@@ -6637,15 +6637,35 @@ fn report_render_and_write_refuse_without_a_repository() {
                 "owner/repo",
             ],
             "report-args",
-            json!([["action", "render"]]),
+            json!([["action", "render"], ["cause", "--session-start"]]),
+        ),
+        (
+            &[
+                "render",
+                "--state",
+                f,
+                "--repo",
+                "owner/repo",
+                "--summary-file",
+                "/nonexistent",
+            ],
+            "report-args",
+            json!([["action", "render"], ["cause", "--summary-file"]]),
         ),
         (
             &["due", "--state", f, "--repo", "owner/repo", "--succession"],
             "report-args",
-            json!([["action", "due"]]),
+            json!([["action", "due"], ["cause", "--succession"]]),
         ),
         (
-            &["write", "--state", f, "--repo", "owner/repo"],
+            &[
+                "write",
+                "--state",
+                f,
+                "--repo",
+                "owner/repo",
+                "--succession",
+            ],
             "report-summary",
             json!([["cause", "missing"]]),
         ),
@@ -6657,15 +6677,15 @@ fn report_render_and_write_refuse_without_a_repository() {
         (
             &["quiet", "--at", "5", "--state", f],
             "report-args",
-            json!([["action", "quiet"]]),
+            json!([["action", "quiet"], ["cause", "--state"]]),
         ),
         (
             &["due", "--state", f, "--repo", "owner/repo", "--at", "5"],
             "report-args",
-            json!([["action", "due"]]),
+            json!([["action", "due"], ["cause", "--at"]]),
         ),
     ];
-    for (args, key, fields) in cases {
+    for &(args, key, ref fields) in cases {
         let out = isolated()
             .arg("--state-dir")
             .arg(world.path())
@@ -6677,7 +6697,7 @@ fn report_render_and_write_refuse_without_a_repository() {
             .unwrap();
         let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(reply["refusal"]["key"], key, "{args:?} {reply}");
-        assert_eq!(reply["refusal"]["fields"], fields, "{args:?} {reply}");
+        assert_eq!(&reply["refusal"]["fields"], fields, "{args:?} {reply}");
     }
 }
 

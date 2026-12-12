@@ -1855,47 +1855,42 @@ fn run(cli: Cli) -> Result<serde_json::Value> {
             repo,
             summary_file,
             succession,
-            credential_selected: _,
-        } if action == "quiet" => {
-            if state.is_some()
-                || !repo.is_empty()
-                || session_start.is_some()
-                || summary_file.is_some()
-                || succession
-            {
-                return Err(
-                    agent_runtime::Error::refused("report-args", &[("action", &action)]).into(),
-                );
-            }
-            let at = at.ok_or_else(|| {
-                agent_runtime::Error::refused(
-                    "report-args",
-                    &[("action", &action), ("cause", "missing-at")],
-                )
-            })?;
-            let settings = resolve_settings(&flags)?;
-            serde_json::json!({"quiet": watch::report::Policy::of(&settings)?.quiet_at(at)?})
-        }
-        Verb::Report {
-            action,
-            at,
-            state,
-            session_start,
-            repo,
-            summary_file,
-            succession,
             credential_selected,
         } => {
-            let invalid = at.is_some()
-                || match action.as_str() {
-                    "due" => summary_file.is_some() || succession,
-                    "render" => summary_file.is_some() || succession || session_start.is_some(),
-                    "write" => session_start.is_some(),
-                    _ => unreachable!("clap checks report actions; quiet answers above"),
-                };
-            if invalid {
-                return Err(
-                    agent_runtime::Error::refused("report-args", &[("action", &action)]).into(),
+            let quiet = action == "quiet";
+            let rejected = [
+                (!quiet && at.is_some(), "--at"),
+                (quiet && state.is_some(), "--state"),
+                (quiet && !repo.is_empty(), "--repo"),
+                (
+                    action != "due" && session_start.is_some(),
+                    "--session-start",
+                ),
+                (
+                    action != "write" && summary_file.is_some(),
+                    "--summary-file",
+                ),
+                (action != "write" && succession, "--succession"),
+            ]
+            .into_iter()
+            .find_map(|(rejected, flag)| rejected.then_some(flag));
+            if let Some(flag) = rejected {
+                return Err(agent_runtime::Error::refused(
+                    "report-args",
+                    &[("action", &action), ("cause", flag)],
+                )
+                .into());
+            }
+            if quiet {
+                let at = at.ok_or_else(|| {
+                    agent_runtime::Error::refused(
+                        "report-args",
+                        &[("action", &action), ("cause", "missing-at")],
+                    )
+                })?;
+                let settings = resolve_settings(&flags)?;
+                return Ok(
+                    serde_json::json!({"quiet": watch::report::Policy::of(&settings)?.quiet_at(at)?}),
                 );
             }
             // A session's due names its start alone; every fleet request
