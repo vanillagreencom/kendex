@@ -512,7 +512,7 @@ pub fn last_pass(worktree: &Path) -> Result<LastPass> {
                 unordered_pass = true;
                 continue;
             };
-            latest_pass = Some(start);
+            latest_pass = latest_pass.max(Some(start));
             if mode != ValidateMode::Ci
                 && !run.get("tree").is_empty()
                 && !run.get("head").is_empty()
@@ -522,7 +522,7 @@ pub fn last_pass(worktree: &Path) -> Result<LastPass> {
             }
         } else if !is_ci_only(mode, run.get("scoped") == "true") {
             match start {
-                Ok(start) => red = Some((start, run.dir)),
+                Ok(start) => red = red.max(Some((start, run.dir))),
                 Err(_) => unknown = Some(run.dir),
             }
         }

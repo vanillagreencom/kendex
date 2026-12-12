@@ -3493,12 +3493,13 @@ fn last_pass_reads_recorded_snapshots_and_later_red_or_unknown_order_invalidates
 
 #[test]
 fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
-    for (case, local, ci, red_start, stopped, cause) in [
+    for (case, local, ci, red_start, older_start, stopped, cause) in [
         (
             "CI-only pass after a stopped run",
             false,
             ("3", ""),
             "2",
+            None,
             true,
             "no-passing-run",
         ),
@@ -3507,6 +3508,7 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
             false,
             ("3", "scoped=true\n"),
             "2",
+            None,
             false,
             "no-passing-run",
         ),
@@ -3515,6 +3517,7 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
             true,
             ("2", ""),
             "3",
+            None,
             false,
             "newer-red",
         ),
@@ -3523,6 +3526,16 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
             true,
             ("3", ""),
             "2",
+            None,
+            false,
+            "red-run",
+        ),
+        (
+            "newest red between local and CI passes despite directory names",
+            true,
+            ("4", ""),
+            "3",
+            Some("2"),
             false,
             "red-run",
         ),
@@ -3531,6 +3544,7 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
             false,
             ("3", ""),
             "unknown",
+            None,
             false,
             "red-order-unproved",
         ),
@@ -3539,6 +3553,7 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
             true,
             ("unknown", ""),
             "2",
+            None,
             false,
             "red-order-unproved",
         ),
@@ -3564,6 +3579,10 @@ fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
         }
         write_run("ci", "ci", ci.0, ci.1, 0);
         let red = write_run("red", "full", red_start, "", 1);
+        if let Some(start) = older_start {
+            write_run("ci-z-older", "ci", start, "", 0);
+            write_run("red-z-older", "full", start, "", 1);
+        }
         if stopped {
             fs::write(red.join("stop"), "stop-requested\n").unwrap();
         }
