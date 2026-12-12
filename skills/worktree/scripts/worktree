@@ -4721,7 +4721,7 @@ case "${1:-}" in
 
       if [[ "$KEEP_ON_CONFLICT" == true && "$(restack_state_get "$WT_PATH" pending)" == true ]]; then
         worktree_message restack-state "path=$WT_PATH reason=pending-restack" >&2
-        hand_back_unrebased "$WT_PATH has a pending restack. Resolve its conflicts and run '$0 restack continue $ISSUE', or use 'restack abort' to restore the original branch." ""
+        hand_back_unrebased "$WT_PATH has a pending restack record. If Git is paused, resolve and stage conflicts before running '$0 restack continue $ISSUE'. If Git has ended the operation, check that the recorded branch still points to its pre-restack commit before running '$0 restack abort $ISSUE'." ""
       fi
 
       REUSE_CHECKOUT_MODE="$(worktree_checkout_mode "$WT_PATH")" || exit 1
