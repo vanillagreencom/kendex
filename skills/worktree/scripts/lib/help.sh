@@ -392,11 +392,14 @@ Options:
                   cherry-pick replay with no rebase porcelain, for execution
                   policies that reject 'git rebase'
   --keep-on-conflict
-                  Use with --reuse to attempt a rebase onto origin/<default>,
-                  including for a clean tree at its published head unless
-                  --keep-published applies. Exit 0 means HEAD contains the
-                  base, the branch already merged, or --keep-published kept
-                  the clean tree at its published head.
+                  Use with --reuse to bring the tree onto origin/<default>.
+                  A clean branch proved to have no local or published
+                  commits beyond the fetched base fast-forwards locally.
+                  Other clean branches rebase when they need the base,
+                  unless --keep-published applies or the branch already
+                  merged. Exit 0 means HEAD contains the base, the branch
+                  already merged, or --keep-published kept the clean tree
+                  at its published head.
                   Exit 76 returns the path on stdout and a
                   'worktree-reuse-unrebased' notice with the cause on stderr.
                   The causes are an aborted rebase or replay after a conflict,
@@ -404,10 +407,9 @@ Options:
                   on a head without the base. A failed fetch exits 1.
                   A caller that needs the base must stop on exit 76.
   --keep-published
-                  With --keep-on-conflict: keep a clean tree at its remote
-                  branch's head on that head, exit 0, with no rebase and no
-                  rebase map, since no merge of that head would consume
-                  the map and remove refuses on one
+                  With --keep-on-conflict: keep a clean tree at its
+                  published head when it carries work beyond the fetched
+                  base. Exit 0 skips the rebase and leaves no rebase map
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside

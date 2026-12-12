@@ -2422,6 +2422,25 @@ report_reused_worktree() {
   exit 0
 }
 
+fast_forward_reused_worktree() { # TARGET_REF TARGET_OID
+  local ref="$1" tip="$2" output=""
+  if ! output="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$tip" 2>&1)"; then
+    worktree_message reuse-fast-forward-failed "$ref" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $tip:" >&2
+    sed 's/^/  git: /' <<<"$output" >&2
+    return 1
+  fi
+  worktree_message reuse-fast-forward "$ref" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $tip." >&2
+}
+
+published_tips_in_base() {
+  local branch="$1" base="$2" remote="" tip=""
+  for remote in "${OWNERSHIP_REMOTE_HEAD_NAMES[@]}"; do
+    if tip="$(remote_branch_oid_discovered "$remote" "$branch")" && ! tip_in_base "$tip" "$base"; then
+      return 1
+    fi
+  done
+}
+
 recorded_worktree_issue() { # WT
   local git_dir=""
   git_dir="$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)" || return 1
@@ -4783,12 +4802,7 @@ case "${1:-}" in
         if [[ -n "$REUSE_EXPECTED_OID" && -z "$REUSE_STATUS" ]] \
           && [[ "$(git -C "$WT_PATH" rev-parse HEAD)" != "$REUSE_EXPECTED_OID" ]] \
           && git -C "$WT_PATH" merge-base --is-ancestor HEAD "$REUSE_EXPECTED_OID" 2>/dev/null; then
-          if ! REUSE_FF_OUTPUT="$(without_committed_settings git -C "$WT_PATH" merge --ff-only "$REUSE_EXPECTED_OID" 2>&1)"; then
-            worktree_message reuse-fast-forward-failed "$REUSE_REMOTE/$CURRENT_BRANCH" "Error: Could not fast-forward '$CURRENT_BRANCH' in $WT_PATH to $REUSE_EXPECTED_OID:" >&2
-            sed 's/^/  git: /' <<<"$REUSE_FF_OUTPUT" >&2
-            exit 1
-          fi
-          worktree_message reuse-fast-forward "$REUSE_REMOTE/$CURRENT_BRANCH" "Fast-forwarded '$CURRENT_BRANCH' to the remote's $REUSE_EXPECTED_OID." >&2
+          fast_forward_reused_worktree "$REUSE_REMOTE/$CURRENT_BRANCH" "$REUSE_EXPECTED_OID" || exit 1
         fi
         REUSE_BASE_OID="$(git -C "$WT_PATH" rev-parse --verify "origin/$DEFAULT_BRANCH^{commit}")" || exit 1
         # Read with its status checked: an unread head compared with an
@@ -4800,6 +4814,17 @@ case "${1:-}" in
         fi
         if git -C "$WT_PATH" merge-base --is-ancestor "$REUSE_BASE_OID" HEAD; then
           : # origin/$DEFAULT_BRANCH already contained — nothing to rebase
+        elif [[ "$KEEP_ON_CONFLICT" == true && -z "$REUSE_STATUS" ]] &&
+          tip_in_base "$REUSE_HEAD_OID" "$REUSE_BASE_OID" &&
+          ownership_heads_for_remote "$REUSE_REMOTE" >/dev/null &&
+          published_tips_in_base "$CURRENT_BRANCH" "$REUSE_BASE_OID"; then
+          # There are no item commits to rewrite, including on a remote.
+          # Advance the local tree without creating a restack record.
+          if ! unshadow_tracked_symlink_paths "$WT_PATH" restore ||
+             ! fast_forward_reused_worktree "origin/$DEFAULT_BRANCH" "$REUSE_BASE_OID"; then
+            restore_unshadowed_worktree_setup "$WT_PATH"
+            exit 1
+          fi
         elif merged_branch_commit "$CURRENT_BRANCH"; then
           REUSE_MERGED_COMMIT="$GITHUB_ANSWER"
           # The work landed. A squash merge rewrites the branch into a fresh

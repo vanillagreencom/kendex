@@ -615,6 +615,7 @@ err_text() {
     merge-unverified) printf 'worktree-merge-unverified: topic' ;;
     reuse-dirty) printf 'worktree-reuse-dirty: <wt>' ;;
     fast-forward) printf 'worktree-reuse-fast-forward: origin/topic' ;;
+    fast-forward-base) printf 'worktree-reuse-fast-forward: origin/main' ;;
     paused) printf 'worktree-rebase-conflicts: <wt>' ;;
     aborted) printf 'worktree-rebase-failed: <wt>' ;;
     unrebased) printf 'worktree-reuse-unrebased: <wt>' ;;
@@ -654,6 +655,7 @@ ROWS='--reuse over a conflict aborts the rebase and names both recovery paths|co
 guarded reuse refuses a paused restack and preserves the conflict|conflict restack|create topic --reuse --keep-on-conflict|76|wt|refusal:pending-restack+unrebased|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:bound remote=- map=unmapped
 guarded dirty reuse refuses when a separate clone advanced origin past the cached base|contained dirty-other advance-origin|create topic --reuse --keep-on-conflict|76|wt|reuse-dirty+unrebased|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
 guarded dirty reuse refuses when origin cannot be fetched|contained dirty-other offline-origin|create topic --reuse --keep-on-conflict|1|-|fetch-failed|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
+guarded reuse fast-forwards a clean published branch with no commits beyond main|cloud advance-main|create topic --reuse --keep-on-conflict --keep-published|0|wt|fast-forward-base|engine=none branch=topic head=base ahead=0 dirty=- tree=file.txt:orig,main-advanced-twice.txt:advanced twice,other.txt:orig restack=- remote=pre map=-
 --keep-on-conflict with --restack is refused before any mutation, even beside --reuse|conflict|create topic --reuse --restack --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict without --reuse is refused before any mutation|conflict|create topic --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 a merged branch is kept as it stands and rebased by nothing|conflict merged-pr|create topic --reuse|0|wt|reuse-merged|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
