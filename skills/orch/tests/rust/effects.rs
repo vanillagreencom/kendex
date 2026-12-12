@@ -18806,7 +18806,9 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
         format!("{{\"copilotTokens\": \"{TOKEN}\"}}\n"),
     )
     .unwrap();
-    std::fs::write(seat.join("settings.json"), "{\"model\": \"seat\"}\n").unwrap();
+    let linked_settings = world.runner.state_dir().join("copilot-seat-settings.json");
+    std::fs::write(&linked_settings, "{\"model\": \"seat\"}\n").unwrap();
+    std::os::unix::fs::symlink(&linked_settings, seat.join("settings.json")).unwrap();
     let other = seat.join("session-state/other");
     std::fs::create_dir_all(other.join("lane-status")).unwrap();
     std::fs::write(other.join("events.jsonl"), "{}\n").unwrap();
@@ -18858,6 +18860,7 @@ w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; 
   w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" start' lead
   w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" compact' compact
   w 'printf "{}\n" > "$COPILOT_HOME/settings.json.new" && mv "$COPILOT_HOME/settings.json.new" "$COPILOT_HOME/settings.json"' settings
+  w 'printf "{}\n" > "$PWD/copilot-seat-settings.json"' linked-settings
   w 'mkdir -p "$COPILOT_HOME/logs" && : > "$COPILOT_HOME/logs/probe"' logs
   w ': >> "$COPILOT_HOME/config.json"' config
   echo gh=probed
@@ -18904,6 +18907,7 @@ while IFS= read -r _line; do :; done
             "lead=written",
             "compact=written",
             "settings=written",
+            "linked-settings=refused",
             "logs=written",
             "config=refused",
             "gh=probed",

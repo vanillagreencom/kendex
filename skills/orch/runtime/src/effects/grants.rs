@@ -961,6 +961,7 @@ impl SeatViews {
             HomeWrites::Folders(folders) if kind == Harness::Claude => folders,
             HomeWrites::Folders(_) | HomeWrites::Whole(_) => &[],
         };
+        let own_copilot = matches!(own, SeatOwn::CopilotSession(_));
         for path in seat_entries(seat)? {
             let name = path.file_name().and_then(|name| name.to_str());
             if matches!(own, SeatOwn::ClaudeState(_)) && name == Some(CLAUDE_STATE_FILE) {
@@ -975,15 +976,14 @@ impl SeatViews {
                 self.bind_claude_credentials(&backing, &home, seat);
                 continue;
             }
-            if name.is_some_and(|name| local.contains(&name)) {
+            let copied_settings = own_copilot && name == Some(COPILOT_SETTINGS);
+            if copied_settings || name.is_some_and(|name| local.contains(&name)) {
                 if let Some(target) = resolved(&path).filter(|target| !target.starts_with(seat)) {
                     self.private_targets.push(target);
                 }
                 continue;
             }
-            if matches!(own, SeatOwn::CopilotSession(_))
-                && name.is_some_and(|name| COPILOT_OWN_ENTRIES.contains(&name))
-            {
+            if own_copilot && name.is_some_and(|name| COPILOT_OWN_ENTRIES.contains(&name)) {
                 continue;
             }
             self.bind(read_only_bind(path.clone())?, path, false);
