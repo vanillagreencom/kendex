@@ -483,7 +483,7 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         write_executable(
             &cli,
             format!(
-                "#!/bin/sh\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) echo '{help}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
+                "#!/bin/sh\n[ \"$1\" = --no-auto-update ] || exit 3\nshift\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) echo '{help}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
             ),
         );
         format!("copilot={}", cli.display())
@@ -602,6 +602,8 @@ fn read_only_copilot_admission_records_one_unlocked_probe_and_its_program() {
         &cli,
         format!(
             r#"#!/bin/sh
+[ "$1" = --no-auto-update ] || exit 3
+shift
 case "$1" in
 --help) printf '%s\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
 help)
@@ -625,12 +627,21 @@ esac
     let report = &answer["result"]["persisted"]["report"];
     assert_eq!(report["lane"]["read_only"], true, "{report}");
     assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
-    let intent = fleet.fleet()["intents"].as_array().unwrap()[0].clone();
+    let intent = &report["effect"]["intent"];
     assert_eq!(
         intent["copilot_launch"]["program"],
         cli.to_str().unwrap(),
         "{intent}"
     );
+    // A process can end after persisting the launch and before running
+    // its effect. Replay must use that exact persisted attempt.
+    fleet.write_lanes_and_intents(vec![report["lane"].clone()], vec![intent.clone()]);
+    write_executable(&cli, "#!/bin/sh\nexit 12\n");
+    let replay = reply(&fleet.op_with(&request, &[("PATH", &path)]));
+    let effect = &replay["result"]["persisted"]["report"]["effect"];
+    assert_eq!(effect["effect"], "reconciled", "{replay}");
+    assert_eq!(effect["intent"]["id"], intent["id"], "{replay}");
+    assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
 }
 
 /// Run git in `repo` as a test child: the fixed identity and no operator

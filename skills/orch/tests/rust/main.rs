@@ -99,6 +99,8 @@ fn copilot_cli(root: &Path, routed: bool) -> PathBuf {
         &path,
         format!(
             "#!/bin/sh
+[ \"$1\" = --no-auto-update ] || exit 3
+shift
 case \"$1\" in
 --help) printf '%s\\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
 help) echo '{help}' ;;

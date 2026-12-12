@@ -1008,6 +1008,12 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         "touched": ["src/a.sh"],
     }));
     let unadmitted = [("ORCH_LANE_OUTPUT", "bogus")];
+    let mut copilot = accountless.clone();
+    copilot["lanes"][0]["harness"] = json!("copilot");
+    let unread = dir.path().join("copilot-unread");
+    write_executable(&unread, "#!/bin/sh\nexit 12\n");
+    let binaries = format!("copilot={}", unread.display());
+    let capability_unread = [("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_str())];
     let shut = dir.path().join("shut");
     std::fs::create_dir(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1026,7 +1032,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 7] = [
+    let rows: [Row; 8] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1056,6 +1062,13 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             &unadmitted,
             "setting-invalid",
             Some(json!(["key", "ORCH_LANE_OUTPUT"])),
+        ),
+        (
+            "KEN-1",
+            &copilot,
+            &capability_unread,
+            "copilot-capability-unread",
+            Some(json!(["cause", "exit-12"])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
@@ -18802,6 +18815,7 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     write_executable(
         &copilot,
         r#"#!/bin/bash
+[ "${1:-}" != --no-auto-update ] || shift
 [ "${1:-} ${2:-}" != 'help environment' ] || { echo '`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`'; exit 0; }
 [ "${1:-}" != --help ] || { printf '%s\n' '  --secret-env-vars [<vars>...]' '  --session-id <id>'; exit 0; }
 [ "${1:-}" != --headless ] || exit 1

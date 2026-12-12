@@ -16,6 +16,7 @@
 # (`--headless`): it answers at once with no list, so a launch's read
 # never waits out its bound.
 [ "$1" = --headless ] && exit 1
+[ "$1" != --no-auto-update ] || shift
 [ "$1" = --help ] && { printf '%s\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]'; exit 0; }
 # A launch's token-route read (`help environment`) gets no environment
 # text, so it opens no session and the launch keeps Copilot's own answer.

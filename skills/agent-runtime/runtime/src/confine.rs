@@ -1625,7 +1625,7 @@ impl CopilotLaunch {
         })?;
         let program = std::path::absolute(&program)
             .map_err(|e| Error::io("resolve Copilot executable", &program, e))?;
-        let options = copilot_help(&program, "options", &["--help"])?;
+        let options = copilot_help(&program, "options", &["--no-auto-update", "--help"])?;
         let has_option = |name| {
             options
                 .lines()
@@ -1635,7 +1635,11 @@ impl CopilotLaunch {
         let host = Host::this();
         let mut confinement = answer(host, harness);
         if worker && host == Host::Linux && fixed_id && has_option("--secret-env-vars") {
-            let environment = copilot_help(&program, "environment", &["help", "environment"])?;
+            let environment = copilot_help(
+                &program,
+                "environment",
+                &["--no-auto-update", "help", "environment"],
+            )?;
             if environment
                 .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .any(|word| word == COPILOT_TOKEN_VAR)
@@ -2451,7 +2455,7 @@ printf 'pushed and opened\n'
             executable_script(
                 &path,
                 &format!(
-                    "#!/bin/sh\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) printf '%s\\n' '{env}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
+                    "#!/bin/sh\n[ \"$1\" = --no-auto-update ] || exit 3\nshift\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) printf '%s\\n' '{env}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
                 ),
             );
             path

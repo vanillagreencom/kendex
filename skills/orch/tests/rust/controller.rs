@@ -3038,7 +3038,7 @@ fn copilot_controller_start(fixed_id: bool) {
             ),
         )
         .unwrap();
-        "[ \"$1\" = --help ] && { echo '  --resume <id>'; exit 0; }\n"
+        "[ \"$1 ${2:-}\" = '--no-auto-update --help' ] && { echo '  --resume <id>'; exit 0; }\n"
     };
     write_executable(
         &copilot,
@@ -17393,6 +17393,7 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
         &copilot_bin,
         "#!/bin/bash\n\
          [ \"$1\" = --headless ] && exit 1\n\
+         [ \"$1\" != --no-auto-update ] || shift\n\
          [ \"$1\" = --help ] && { echo '  --session-id <id>'; exit 0; }\n\
          [ \"$1\" = help ] && exit 0\n\
          while [ $# -gt 0 ]; do [ \"$1\" = --session-id ] && id=$2; shift; done\n\

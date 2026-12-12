@@ -16032,7 +16032,7 @@ fn copilot_stub(dir: &Path) -> PathBuf {
     write_executable(
         &path,
         format!(
-            "#!/bin/bash\ncase \"${{1:-}}\" in --headless) exit 1 ;; --help|help) exit 0 ;; esac\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --session-id ] && {{ id=\"${{2:-$id}}\"; shift; }}\n  shift\ndone\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
+            "#!/bin/bash\n[ \"${{1:-}}\" != --no-auto-update ] || shift\ncase \"${{1:-}}\" in --headless) exit 1 ;; --help|help) exit 0 ;; esac\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --session-id ] && {{ id=\"${{2:-$id}}\"; shift; }}\n  shift\ndone\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
         ),
     );
     path
