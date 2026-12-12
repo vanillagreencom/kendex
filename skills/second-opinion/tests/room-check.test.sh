@@ -61,10 +61,9 @@ ordinary-alias-of-paced|gpt-6.2-sol|codex,claude|seat=claude:claude-seat,codex:c
 ROWS
 
 echo "=== room changes between selection and launch ==="
-while IFS='|' read -r claude_room expected_lanes seats; do
-  # shellcheck disable=SC2086 # DEFAULTS is a word list
-  build "paced-recheck-$claude_room" $DEFAULTS current:none models:codex+copilot+claude count:2 \
-    model:copilot=third-party-model "room:claude=$claude_room"
+while IFS='|' read -r scenario world final_room expected_rc expected_metadata seats; do
+  # shellcheck disable=SC2086 # DEFAULTS and world are word lists
+  build "paced-recheck-$scenario" $DEFAULTS current:none count:2 model:copilot=third-party-model $world
   W_ENV+=("SECOND_OPINION_COPILOT_ROOM_CMD=$ROW/bin/changing-room")
   cat >"$ROW/bin/changing-room" <<SH
 #!/usr/bin/env bash
@@ -73,20 +72,40 @@ checks=0
 if [[ -f "$ROW/rooms-copilot" ]]; then checks=\$(cat "$ROW/rooms-copilot"); fi
 checks=\$((checks + 1))
 printf '%s\n' "\$checks" >"$ROW/rooms-copilot"
+if [[ "\$checks" -eq 3 && "$final_room" == walled ]]; then
+  echo 'room-check copilot: walled' >&2
+  exit 3
+fi
 printf 'SO_TEST_SEAT=copilot-check-%s\n' "\$checks"
 if [[ "\$checks" -gt 1 ]]; then exit 6; fi
 SH
   chmod +x "$ROW/bin/changing-room"
   got="$(run review)"
-  assert_eq "${got%% *}" rc=0 "$claude_room: review succeeds"
-  actual="$(jq -r '.qa_metadata |
-    [.coverage, .selected_count, (.lanes | map(.target + ":" + .status) | join(",")),
-     (.attempts | map(.name) | join(","))] | join("/")' "$ROW/out/out.json")"
-  assert_eq "$actual" "full/2/$expected_lanes" "$claude_room: metadata includes only the two invoked CLIs"
-  assert_eq "$(room_state)" "$seats" "$claude_room: only a paced fallback launches under the fresh prefix"
+  assert_eq "${got%% *}" "rc=$expected_rc" "$scenario: review exit"
+  if [[ "$expected_rc" -eq 0 ]]; then
+    record="$(cat "$ROW/out/out.json")"
+  else
+    record="$(sed -n '/^{$/,/^}$/p' "$ROW/stderr")"
+  fi
+  if [[ "$expected_rc" -eq 5 ]]; then
+    assert_eq "$(files)" "-" "$scenario: no review artifact or CLI sidecar"
+  fi
+  if [[ "$final_room" == walled ]]; then
+    assert_eq "$(grep -Fxc '[copilot] room-check copilot: walled' "$ROW/stderr" || :)" 1 \
+      "$scenario: the caller receives the refused check's reason"
+  fi
+  actual="$(jq -r '(.qa_metadata // .) |
+    [.coverage // "-", .selected_count // "-",
+     (.lanes | map(.target + ":" + .status + (if .exit_code then ":\(.exit_code)" else "" end)) | join(",")),
+     (.attempts | map(.name) | join(","))] | join("/")' <<<"$record")"
+  assert_eq "$actual" "$expected_metadata" "$scenario: lane and CLI attempt metadata"
+  assert_eq "$(room_state)" "$seats" "$scenario: room checks and accounts actually used"
 done <<'ROWS'
-room|codex:ok,claude:ok/codex,claude|seat=claude:claude-seat,codex:-,extra:none rooms=claude:2,copilot:2
-walled|codex:ok,copilot:ok/codex,copilot|seat=claude:none,codex:-,extra:copilot-check-3 rooms=claude:1,copilot:3
+later-ordinary|models:codex+copilot+claude room:claude=room|paced|0|full/2/codex:ok,claude:ok/codex,claude|seat=claude:claude-seat,codex:-,extra:none rooms=claude:2,copilot:2
+fallback-runs|models:codex+copilot+claude room:claude=walled|paced|0|full/2/codex:ok,copilot:ok/codex,copilot|seat=claude:none,codex:-,extra:copilot-check-3 rooms=claude:1,copilot:3
+fallback-refuses|models:codex+copilot|walled|0|degraded/1/codex:ok,copilot:failed:5/codex|seat=claude:none,codex:-,extra:none rooms=copilot:3
+no-launch|models:copilot|walled|5|-/-/copilot:failed:5/|seat=claude:none,codex:none,extra:none rooms=copilot:3
+malformed-answer|models:copilot extra:junk|paced|4|-/-/copilot:failed:1/copilot,copilot|seat=claude:none,codex:none,extra:copilot-check-3 rooms=copilot:3
 ROWS
 
 # The stock claude and codex commands' own check: agent-runtime's account pick

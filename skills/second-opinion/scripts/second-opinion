@@ -545,8 +545,9 @@ EXIT_NO_SCOPE=3
 EXIT_NO_REVIEW=4
 EXIT_CLI_FAILED=5
 EXIT_CLI_KILLED=6
-# An ordinary-selected child found pacing at launch, before invoking its CLI.
+# Pre-launch room outcomes consumed by the multi-lane parent.
 EXIT_LANE_DEFERRED=7
+EXIT_LANE_ROOM_REFUSED=8
 
 # The signal behind an exit status, as SIG<NAME>; returns 1 when the status is
 # not a signal death. 128+N is the shell's encoding for a child killed by
@@ -605,7 +606,7 @@ PARSE_ERROR=""
 # review of the reviewed repository is never left readable by every local user.
 # A caller's own --output keeps the caller's umask.
 SCRATCH_OUTPUT=false
-REQUIRE_ORDINARY_ROOM=false
+LANE_ROOM_POLICY=""
 # A split-form option must be followed by a VALUE, not the next flag.
 # `review --timeout --output report.json` otherwise takes `--output` as the
 # timeout and the designated output is silently lost: never written, never
@@ -637,7 +638,7 @@ while [[ $# -gt 0 ]]; do
     # table names any variable it likes, and whether an output path belongs to
     # the caller is not something ambient configuration may decide.
     --scratch-output) SCRATCH_OUTPUT=true; shift ;;
-    --require-ordinary-room) REQUIRE_ORDINARY_ROOM=true; shift ;;
+    --lane-room=ordinary|--lane-room=paced) LANE_ROOM_POLICY="${1#*=}"; shift ;;
     --*)
       PARSE_ERROR="unknown flag: $1"
       # Keep parsing: a later --output still names an artifact this run must not
@@ -1543,12 +1544,13 @@ consider_target() {
   # spends a room check.
   target_room "$t" || rc=$?
   if [[ "$rc" -eq "$ROOM_PACED" ]]; then
-    if $REQUIRE_ORDINARY_ROOM; then exit "$EXIT_LANE_DEFERRED"; fi
+    if [[ "$LANE_ROOM_POLICY" == ordinary ]]; then exit "$EXIT_LANE_DEFERRED"; fi
     if [[ "${2:-}" != forced ]]; then
       defer_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
       return 0
     fi
   elif [[ "$rc" -ne 0 ]]; then
+    [[ -z "$LANE_ROOM_POLICY" ]] || exit "$EXIT_LANE_ROOM_REFUSED"
     return 1
   fi
   take_target "$t" "$model" "$ROOM_ENV" "$ROOM_NOTE"
@@ -2518,11 +2520,11 @@ if $MULTI_LANE; then
   ANY_LANE_EXIT4=false
   ANY_LANE_KILLED=false
   ATTEMPTS_JSON="[]"
+  room_refusals=0
   i=0
   while [[ $i -lt ${#REVIEW_LANES[@]} ]]; do
     lane="${REVIEW_LANES[$i]}"
-    lane_room_arg=""
-    [[ "${LANE_ROOM[$i]}" != ordinary ]] || lane_room_arg=--require-ordinary-room
+    lane_room="${LANE_ROOM[$i]}"
     lane_started=$(date +%s)
     if [[ -n "$OUTPUT_PATH" ]]; then
       lane_out="${OUTPUT_PATH}.${lane}.json"
@@ -2621,7 +2623,7 @@ if $MULTI_LANE; then
       # the lane creates.
       exec "$SCRIPT_DIR/${BASH_SOURCE[0]##*/}" review --target="$lane" --range="$REVIEW_RANGE" --cwd="$CWD" \
         --timeout="$TIMEOUT" --output="$lane_out" --scratch-output ${detached_worker_arg:+"$detached_worker_arg"} \
-        ${lane_room_arg:+"$lane_room_arg"} >/dev/null 2>&3 3>&-
+        --lane-room="$lane_room" >/dev/null 2>&3 3>&-
     ) &
     ACTIVE_LANE_PID=$!
     lane_rc=0
@@ -2647,7 +2649,7 @@ if $MULTI_LANE; then
     if ! sed "s/^/[${lane}] /" "$lane_err" >&2 2>/dev/null; then
       echo "→ lane stderr replay unavailable (scratch capture unreadable): $lane" >&2
     fi
-    if [[ $lane_rc -eq "$EXIT_LANE_DEFERRED" && -n "$lane_room_arg" ]]; then
+    if [[ $lane_rc -eq "$EXIT_LANE_DEFERRED" && "$lane_room" == ordinary ]]; then
       echo "→ lane deferred: $lane now reads paced" >&2
       # A deferred child spent no opinion. The fallback child checks again
       # and uses the account prefix from that later check.
@@ -2739,6 +2741,7 @@ if $MULTI_LANE; then
       echo "→ lane exited 0 without a usable artifact: $lane" >&2
       lane_rc="$EXIT_CLI_FAILED"
     fi
+    lane_attempts=""
     if ! $lane_ok; then
       # Exit-code contract: 4 = the lane ANSWERED but unusably. A lane's own
       # exit 1 after the availability check is a response-level defect too
@@ -2756,6 +2759,11 @@ if $MULTI_LANE; then
         lane_kill_why="its CLI died to a signal; the lane's own log above names it"
         [[ -z "$lane_signal" ]] || lane_kill_why="an external signal, not a review refusal"
         echo "→ lane killed: $lane (${lane_signal:+$lane_signal, }exit $lane_rc) — $lane_kill_why" >&2
+      elif [[ $lane_rc -eq "$EXIT_LANE_ROOM_REFUSED" ]]; then
+        # The child's room diagnostic was replayed above. It invoked no CLI.
+        lane_rc="$EXIT_CLI_FAILED"
+        lane_attempts="[]"
+        room_refusals=$((room_refusals + 1))
       else
         [[ $lane_rc -eq "$EXIT_NO_REVIEW" || $lane_rc -eq 1 ]] && ANY_LANE_EXIT4=true
         echo "→ lane failed: $lane (exit $lane_rc)" >&2
@@ -2773,7 +2781,6 @@ if $MULTI_LANE; then
     fi
     # Keep actual child invocations, including its format retry. Only a child
     # killed before writing a record needs the parent's elapsed-time record.
-    lane_attempts=""
     if [[ -n "$lane_raw" ]]; then
       lane_attempts=$(jq -ce '.qa_metadata.attempts | select(type == "array")' <<<"$lane_raw" 2>/dev/null) || lane_attempts=""
     fi
@@ -2792,7 +2799,7 @@ if $MULTI_LANE; then
     if [[ ${#LANE_WRAPS[@]} -ge $REQUESTED_COUNT ]] || ! next_target; then break; fi
     i=$((i + 1))
   done
-  SELECTED_COUNT=${#REVIEW_LANES[@]}
+  SELECTED_COUNT=$((${#REVIEW_LANES[@]} - room_refusals))
   if [[ ${#LANE_WRAPS[@]} -lt $REQUESTED_COUNT ]]; then
     echo "→ requested $REQUESTED_COUNT opinions, collected ${#LANE_WRAPS[@]} — the roster has no further eligible model (coverage degraded)" >&2
   fi
