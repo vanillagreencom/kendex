@@ -2840,6 +2840,10 @@ merged_pr_for_branch() { # BRANCH [TIP [same-repository]]
     1) GITHUB_ANSWER='origin has no selected GitHub repository'; return 1 ;;
     2) GITHUB_ANSWER="$GITHUB_ORIGIN_ERROR"; return 2 ;;
   esac
+  if ! resolve_default_branch optional; then
+    GITHUB_ANSWER='could not resolve the base branch from GitHub or origin/HEAD'
+    return 2
+  fi
   [[ -n "$branch" ]] || { GITHUB_ANSWER='no branch to look up'; return 2; }
   if ! command -v gh >/dev/null 2>&1; then
     GITHUB_ANSWER='gh is not installed'
@@ -5614,7 +5618,6 @@ case "${1:-}" in
       fi
       MERGED_BRANCH="$3"
       MERGED_TIP="$5"
-      resolve_default_branch || exit 2
       MERGED_RC=0
       merged_pr_for_branch "$MERGED_BRANCH" "$MERGED_TIP" || MERGED_RC=$?
       case "$MERGED_RC" in

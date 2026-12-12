@@ -6447,6 +6447,41 @@ esac
     }
 }
 
+#[test]
+fn a_close_keeps_unmerged_work_with_a_local_origin_and_no_origin_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let (repo, wt) = worktree_fixture(runner.state_dir());
+    git(&repo, &["config", "gc.auto", "0"]);
+    git(&repo, &["config", "maintenance.auto", "false"]);
+    git(
+        &repo,
+        &["config", "remote.origin.followRemoteHEAD", "never"],
+    );
+    git(&repo, &["remote", "set-head", "origin", "--delete"]);
+    let origin_head = program("git")
+        .current_dir(&repo)
+        .args(["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .status()
+        .unwrap();
+    assert_eq!(origin_head.code(), Some(1));
+    std::fs::write(wt.join("unpublished.txt"), "lane work\n").unwrap();
+    git(&wt, &["add", "unpublished.txt"]);
+    commit(&wt, "unpublished work");
+    let tip = git(&wt, &["rev-parse", "HEAD"]);
+
+    // The runner clears the inherited environment. This repository has
+    // neither a WORKTREE_DEFAULT_BRANCH setting nor a GitHub origin.
+    let report = close_lane_with_worktree(&runner, &repo, "KEN-W", &wt);
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(report["lane"]["status"], "done", "{report}");
+    assert_eq!(report["lane"]["kept"], "unmerged", "{report}");
+    assert_eq!(git(&wt, &["rev-parse", "HEAD"]), tip);
+}
+
 /// One unread notice a lane wrote to its mailbox under the worktree's
 /// ignored `tmp/`, where the shipped `lane-mail` writes it: the row's bytes
 /// and the file's path under `wt`.

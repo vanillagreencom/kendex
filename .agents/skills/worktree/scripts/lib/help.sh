@@ -1186,7 +1186,8 @@ The SSH provider runs this check under its ownership lock before removing
 the checkout.
 
 merged --branch checks the supplied branch and exact commit against merged
-pull requests on the origin's default branch. It also recognizes fork-pr-N
+pull requests into WORKTREE_DEFAULT_BRANCH, or the resolved repository
+default when that setting is unset. It also recognizes fork-pr-N
 inspection branches. The command reads from the repository where it runs
 and neither opens the lane checkout nor fetches refs. Exit 0 prints the
 supplied tip on stdout. Exit 1 reports worktree-unmerged when the lookup
