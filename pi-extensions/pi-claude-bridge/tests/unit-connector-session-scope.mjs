@@ -253,23 +253,39 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 	for (const row of [
 		{ name: "renewal joins a background inventory read", prime: true, renew: true, calendar: true },
 		{ name: "managed renewal ignores the previous account’s secure-store override", unreadable: true, renew: true, calendar: true, retainedOverride: true },
+		{ name: "renewal can move the login from a file to Keychain", renew: true, calendar: true, keychain: "renewed" },
+		{ name: "renewal can use a fresh file login when Keychain becomes unavailable", renew: true, calendar: true, keychain: "unavailable-after-renewal" },
+		{ name: "renewal reports unavailable Keychain when the remaining file token was rejected", cause: "keychain", keychain: "unavailable-after-renewal" },
+		{ name: "renewal reports unavailable Keychain when the replacement file token is rejected", renew: true, replacementStatus: 401, cause: "keychain", keychain: "unavailable-after-renewal" },
+		{ name: "the retry reports inventory failure despite unavailable Keychain", renew: true, replacementStatus: 503, cause: "inventory", keychain: "unavailable-after-renewal" },
 		{ name: "the credential owner rejects the login", sdkRejection: true, cause: "authentication" },
 		{ name: "the renewed login has no Calendar", renew: true, cause: "calendar" },
-		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, cause: "authentication" },
+		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, replacementStatus: 401, unreadable: true, cause: "authentication" },
 		{ name: "the configured Claude executable is missing", missingExecutable: true, cause: "refreshLaunch" },
+		{ name: "a failed launch takes precedence over unavailable Keychain", missingExecutable: true, cause: "refreshLaunch", keychain: "unavailable" },
 		{ name: "the Claude renewal command reaches its deadline", deadline: true, cause: "refreshTimeout" },
 	]) {
 		await t.test(row.name, async (t) => {
 			const entered = Promise.withResolvers();
 			const rejected = Promise.withResolvers();
+			let renewalFinished = false;
+			const readKeychain = row.keychain ? () => {
+				if (row.keychain === "unavailable" || (row.keychain === "unavailable-after-renewal" && renewalFinished)) {
+					return { error: Object.assign(new Error(), { code: "ETIMEDOUT" }), status: null };
+				}
+				if (row.keychain === "renewed" && renewalFinished) return keychainLogin("renewed-fixture");
+				return { status: 44 };
+			} : undefined;
 			const { root, turn, fetch, setEnv, setProvider } = fixture(t, [calendar], (_url, { headers }) => {
 				if (headers.Authorization === "Bearer offline-fixture" || headers.Authorization === "Bearer alternate-fixture") {
 					entered.resolve();
 					return rejected.promise;
 				}
 				assert.equal(headers.Authorization, "Bearer renewed-fixture");
-				return row.rejectReplacement ? rejectedInventory(row.unreadable) : Response.json({ results: row.calendar ? [calendar] : [gmail] });
-			});
+				if (row.replacementStatus === 401) return rejectedInventory(row.unreadable);
+				if (row.replacementStatus) return new Response(null, { status: row.replacementStatus });
+				return Response.json({ results: row.calendar ? [calendar] : [gmail] });
+			}, readKeychain);
 			const other = join(root, "different-profile");
 			mkdirSync(other);
 			setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture" });
@@ -301,7 +317,10 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 								throw new Error("fixture renewal process exited");
 							}
 							yield { type: "result", subtype: "success" };
-							if (row.renew) writeFileSync(join(options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+							renewalFinished = true;
+							if (row.renew && row.keychain !== "renewed") {
+								writeFileSync(join(options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+							}
 						},
 					};
 				}
@@ -633,6 +652,23 @@ test("inventory command and ordinary query follow the secure store instead of th
 			}
 		});
 	}
+});
+
+test("a decomposed config directory keeps its version-2 connector snapshot", async (t) => {
+	simulateKeychain(t, { platform: "linux" });
+	const { root, fetch, setEnv } = fixture(t, undefined, () => Response.json({ results: [calendar] }));
+	const rawDir = join(root, "cafe\u0301");
+	const storeDir = join(root, "caf\u00e9");
+	mkdirSync(storeDir);
+	writeFileSync(join(storeDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "normalized-fixture" } }));
+	writeFileSync(join(storeDir, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: "fixture-org" } }));
+	setEnv({ CLAUDE_CONFIG_DIR: rawDir });
+	assert.equal(writeCachedConnectors([gmail], rawDir), true);
+	assert.equal(connectorServersSnapshot(rawDir)[gmailServer]?.id, gmail.installedServerId);
+	assert.ok(await waitFor(() => readCachedConnectors(rawDir)?.[0]?.name === calendar.name));
+	assert.equal(fetch.mock.callCount(), 1);
+	assert.equal(fetch.mock.calls[0].arguments[1].headers.Authorization, "Bearer normalized-fixture");
+	assert.equal(readCachedConnectors(storeDir), undefined);
 });
 
 test("required Calendar signals an unavailable Keychain before inventory or after renewal", async (t) => {

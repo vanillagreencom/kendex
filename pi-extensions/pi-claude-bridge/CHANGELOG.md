@@ -2,6 +2,11 @@
 
 ## Consumer-impacting changes
 
+### 5.2.11
+
+- Connector sign-in works with accented credential directories and with a separate storage directory when Claude keeps organization metadata in the home settings file.
+- On macOS, connectors can use the selected store's sign-in file if Keychain cannot supply it. Required Calendar turns accept a renewed sign-in saved to Keychain.
+
 ### 5.2.10
 
 - Managed Claude turns no longer reuse the launch account's sign-in when the two accounts share a settings directory but use different credential stores.

@@ -89,7 +89,7 @@ export type ClaudeOAuthCredentials = {
 
 export type ClaudeOAuthSource = ClaudeOAuthCredentials & { credentialDir: string; credentialPath?: string };
 type KeychainRead = { kind: "found"; raw: string } | { kind: "missing" } | { kind: "unavailable" };
-type ClaudeOAuthRead = { kind: "found"; source: ClaudeOAuthSource } | { kind: "missing" } | { kind: "keychain" };
+type ClaudeOAuthRead = { kind: "found"; source: ClaudeOAuthSource; keychainFailed?: true } | { kind: "missing" } | { kind: "keychain" };
 type ClaudeOAuthReadOptions = { platform?: NodeJS.Platform; readKeychain?: (service: string) => KeychainRead; store?: ClaudeCredentialStore };
 export const CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 
@@ -152,15 +152,19 @@ export function connectorServerNamespace(connectorName: string): string {
 export function selectClaudeCredentialStore(env: NodeJS.ProcessEnv = process.env) {
 	const home = env.HOME || env.USERPROFILE || homedir();
 	const defaultDir = join(home, ".claude");
-	const configDir = resolve(env.CLAUDE_CONFIG_DIR || defaultDir);
+	const configSelector = env.CLAUDE_CONFIG_DIR ?? "";
 	// Claude Code treats a defined empty secure-storage override as an explicit
 	// choice of the default store, not as permission to try the config dir.
-	const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+	const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
+	const keychainSelector = selector.normalize("NFC");
+	const fileDir = resolve(keychainSelector || defaultDir.normalize("NFC"));
 	return {
+		selector,
 		keychainSelector,
-		fileDir: resolve(keychainSelector || defaultDir),
-		configDir,
-		legacyMetadataPath: keychainSelector === "" ? resolve(home, ".claude.json") : undefined,
+		fileDir,
+		// Claude Code keeps global metadata under the original config spelling.
+		configDir: resolve(configSelector || defaultDir),
+		legacyMetadataPath: !configSelector || !selector ? resolve(home, ".claude.json") : undefined,
 	};
 }
 
@@ -246,20 +250,18 @@ export function readClaudeOAuthSource(
 ): ClaudeOAuthRead {
 	let token: { accessToken: string; credentialPath: string } | undefined;
 	let organizationUuid: string | undefined;
-	const credentialDir = store.keychainSelector;
+	let keychainFailed = false;
+	const { selector: credentialDir, keychainSelector } = store;
 	if (platform === "darwin") {
 		// An unset dir selects the unsuffixed service. An explicit default path
 		// is still a separate store. Hash the literal NFC-normalized selector.
-		const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+		const suffix = keychainSelector ? `-${createHash("sha256").update(keychainSelector).digest("hex").slice(0, 8)}` : "";
 		const result = readKeychain(`Claude Code-credentials${suffix}`);
-		if (result.kind === "unavailable") return { kind: "keychain" };
-		if (result.kind === "found") {
-			const parsed = parseCredential(result.raw);
-			if (!parsed) return { kind: "keychain" };
-			const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
-			if (accessToken) token = { accessToken, credentialPath: undefined };
-			organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
-		}
+		const parsed = result.kind === "found" ? parseCredential(result.raw) : undefined;
+		keychainFailed = result.kind === "unavailable" || (result.kind === "found" && !parsed);
+		const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+		if (accessToken) token = { accessToken, credentialPath: undefined };
+		organizationUuid = nonEmptyString(parsed?.oauthAccount?.organizationUuid);
 	}
 
 	for (const path of pathsForStore(store)) {
@@ -272,7 +274,8 @@ export function readClaudeOAuthSource(
 		organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
 	}
 
-	if (!token) return { kind: "missing" };
+	const missing = keychainFailed ? "keychain" : "missing";
+	if (!token) return { kind: missing };
 	if (token.credentialPath === undefined) {
 		return { kind: "found", source: {
 			accessToken: token.accessToken, credentialDir,
@@ -280,10 +283,12 @@ export function readClaudeOAuthSource(
 			organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000",
 		} };
 	}
-	if (!organizationUuid) return { kind: "missing" };
-	return { kind: "found", source: {
-		...token, organizationUuid, credentialDir,
-	} };
+	if (!organizationUuid) return { kind: missing };
+	return {
+		kind: "found",
+		source: { ...token, organizationUuid, credentialDir },
+		...(keychainFailed ? { keychainFailed: true } : {}),
+	};
 }
 
 function nonEmptyString(value: unknown): string | undefined {

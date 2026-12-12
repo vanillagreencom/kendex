@@ -20,13 +20,17 @@ function connectorServerNamespace(connectorName) {
 function selectClaudeCredentialStore(env = process.env) {
   const home = env.HOME || env.USERPROFILE || homedir();
   const defaultDir = join(home, ".claude");
-  const configDir = resolve(env.CLAUDE_CONFIG_DIR || defaultDir);
-  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  const configSelector = env.CLAUDE_CONFIG_DIR ?? "";
+  const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
+  const keychainSelector = selector.normalize("NFC");
+  const fileDir = resolve(keychainSelector || defaultDir.normalize("NFC"));
   return {
+    selector,
     keychainSelector,
-    fileDir: resolve(keychainSelector || defaultDir),
-    configDir,
-    legacyMetadataPath: keychainSelector === "" ? resolve(home, ".claude.json") : void 0
+    fileDir,
+    // Claude Code keeps global metadata under the original config spelling.
+    configDir: resolve(configSelector || defaultDir),
+    legacyMetadataPath: !configSelector || !selector ? resolve(home, ".claude.json") : void 0
   };
 }
 function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
@@ -73,18 +77,16 @@ function resolveClaudeOAuthSource(readFile, env, options) {
 function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  const credentialDir = store.keychainSelector;
+  let keychainFailed = false;
+  const { selector: credentialDir, keychainSelector } = store;
   if (platform === "darwin") {
-    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const suffix = keychainSelector ? `-${createHash("sha256").update(keychainSelector).digest("hex").slice(0, 8)}` : "";
     const result = readKeychain(`Claude Code-credentials${suffix}`);
-    if (result.kind === "unavailable") return { kind: "keychain" };
-    if (result.kind === "found") {
-      const parsed = parseCredential(result.raw);
-      if (!parsed) return { kind: "keychain" };
-      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
-      if (accessToken) token = { accessToken, credentialPath: void 0 };
-      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
-    }
+    const parsed = result.kind === "found" ? parseCredential(result.raw) : void 0;
+    keychainFailed = result.kind === "unavailable" || result.kind === "found" && !parsed;
+    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+    if (accessToken) token = { accessToken, credentialPath: void 0 };
+    organizationUuid = nonEmptyString(parsed?.oauthAccount?.organizationUuid);
   }
   for (const path of pathsForStore(store)) {
     if (token && organizationUuid) break;
@@ -95,7 +97,8 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
   }
-  if (!token) return { kind: "missing" };
+  const missing = keychainFailed ? "keychain" : "missing";
+  if (!token) return { kind: missing };
   if (token.credentialPath === void 0) {
     return { kind: "found", source: {
       accessToken: token.accessToken,
@@ -104,12 +107,12 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
       organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
     } };
   }
-  if (!organizationUuid) return { kind: "missing" };
-  return { kind: "found", source: {
-    ...token,
-    organizationUuid,
-    credentialDir
-  } };
+  if (!organizationUuid) return { kind: missing };
+  return {
+    kind: "found",
+    source: { ...token, organizationUuid, credentialDir },
+    ...keychainFailed ? { keychainFailed: true } : {}
+  };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;

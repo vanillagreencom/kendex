@@ -120,28 +120,29 @@ export function prepareConnectorInventory(
 		if (!("renewal" in inventory)) return inventory;
 		if (signal.aborted || !eligible()) return authenticationFailure;
 		const { renewal: rejected } = inventory;
-		const readReplacement = (): ReturnType<typeof readClaudeOAuthSource> => {
-			const read = readCredentials(source);
-			if (read.kind !== "found") return read;
-			return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken
-				? read : { kind: "missing" };
-		};
-		let replacement = readReplacement();
-		if (replacement.kind === "keychain") return keychainFailure;
-		if (replacement.kind !== "found") {
+		const replacementFrom = (read: ReturnType<typeof readCredentials>) =>
+			read.kind === "found" && sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken
+				? read : undefined;
+		let read = readCredentials(source);
+		let replacement = replacementFrom(read);
+		let outcome: CredentialRefreshOutcome | undefined;
+		if (!replacement && read.kind !== "keychain") {
 			// Requests may each start a child. Claude Code locks OAuth refresh
 			// across processes, so the bridge does not add another lock.
-			const outcome = await refresh(rejected.credentialDir, signal);
+			outcome = await refresh(rejected.credentialDir, signal);
 			if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-			replacement = readReplacement();
-			if (replacement.kind === "keychain") return keychainFailure;
-			if (replacement.kind !== "found") {
-				const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";
-				return { ok: false, cause };
-			}
+			read = readCredentials(source);
+			replacement = replacementFrom(read);
 		}
-		const retried = await loadConnectorServers(source, {}, replacement);
-		return signal.aborted || "renewal" in retried ? authenticationFailure : retried;
+		if (replacement) {
+			const retried = await loadConnectorServers(source, {}, replacement);
+			if (signal.aborted) return authenticationFailure;
+			if (!("renewal" in retried)) return retried;
+		}
+		if (outcome === "launch-failed") return { ok: false, cause: "refreshLaunch" };
+		if (read.kind === "keychain" || (read.kind === "found" && read.keychainFailed)) return keychainFailure;
+		if (!replacement && outcome === "timeout") return { ok: false, cause: "refreshTimeout" };
+		return authenticationFailure;
 	});
 	return { result, release: () => renewal.abort() };
 }
@@ -200,7 +201,8 @@ type PreparedConnectorInventory = {
 	release(): void;
 };
 function sameCredentialStore(a: ClaudeOAuthSource, b: ClaudeOAuthSource): boolean {
-	return a.credentialDir === b.credentialDir && a.credentialPath === b.credentialPath;
+	// Claude Code may move a login from a file to Keychain during renewal.
+	return a.credentialDir === b.credentialDir;
 }
 // A consumer's own version-2 snapshot: where it lives and the key it is saved
 // under. Consumers that share one inventory read can differ in Pi directory and
@@ -240,14 +242,14 @@ export type PrimeConnectorOverrides = {
 };
 
 function connectorMemoryKey({ store }: ConnectorInventorySource): string {
-	return JSON.stringify([store.keychainSelector, store.fileDir]);
+	return JSON.stringify([store.selector, store.fileDir]);
 }
 
 function connectorDiskKey({ env, store }: ConnectorInventorySource): string | undefined {
 	const configDir = env.CLAUDE_CONFIG_DIR ?? "";
 	// The version-2 disk key is shared with readers that know only the config
-	// directory. A different credential store must not read or write that key.
-	if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return undefined;
+	// directory and hash its original spelling.
+	if (configDir !== store.selector || configDir !== configDir.trim()) return undefined;
 	return connectorCacheScopeKey(env);
 }
 
