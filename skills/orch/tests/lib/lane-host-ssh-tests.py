@@ -5579,6 +5579,115 @@ exec {script} "$@"
         result = self.call("close", "--item", "TEST-1")
         self.assertNotEqual(result.returncode, 3)
 
+    def validation_fixture(self):
+        clone = Path(self.row["clone"])
+        self.inventory.write_text(json.dumps([{**self.row, "item": "validation"}]))
+        self.copy_tree(PACKAGE.parent / "mailbox/scripts", self.root / "mailbox/scripts")
+        source = self._source
+        source.mkdir()
+        self.executable(source / ".agents/skills/github/scripts/git-https-auth", "#!/bin/sh\nexec git \"$@\"\n")
+
+        def git(*args):
+            return subprocess.check_output([self.env["REAL_GIT"], *args], cwd=source, env=self.git_env).decode().strip()
+
+        git("init", "-q")
+        git("config", "gc.auto", "0")
+        git("config", "maintenance.auto", "false")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "seed")
+        git("clone", "-q", str(source), str(clone))
+        git("-C", str(clone), "config", "gc.auto", "0")
+        git("-C", str(clone), "config", "maintenance.auto", "false")
+        source.joinpath("run").mkdir()
+        origin = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", str(clone))
+        git("fetch", "-q", "origin")
+        args = ["--commit", origin, "--source", str(source),
+                "--run-dir", str(source / "run"), "--into", str(self.root / "result")]
+        return clone / "tmp/validate-host/TEST-1", args
+
+    def validation_command(self, name, *args):
+        return [str(self.script), "validate", "--item", "TEST-1", "--run-id", name, *args]
+
+    def validation(self, name, *args, **env):
+        return subprocess.run(self.validation_command(name, *args), cwd=self.root,
+                              env={**self.env, **env}, capture_output=True, timeout=15)
+
+    def test_validation_stop_prevents_prepare_already_in_flight(self):
+        units, args = self.validation_fixture()
+        entered = self.root / "preparing"
+        release = self.root / "release"
+        os.mkfifo(release)
+        descriptor = os.open(release, os.O_RDWR | os.O_NONBLOCK)
+        self.executable(self.bin / "git", '''#!/usr/bin/env bash
+set -euo pipefail
+if [[ "$3" == rev-list ]]; then
+    : > "$PREPARE_ENTERED"
+    read -r _ < "$PREPARE_RELEASE"
+fi
+exec "$REAL_GIT" "$@"
+''')
+        env = {**self.env, "PREPARE_ENTERED": str(entered), "PREPARE_RELEASE": str(release)}
+        with subprocess.Popen(self.validation_command("held", *args), cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as held:
+            try:
+                deadline = monotonic() + 10
+                while not entered.exists():
+                    self.assertIsNone(held.poll(), "prepare exited before acknowledging the gate")
+                    self.assertLess(monotonic(), deadline, "prepare did not reach the gate")
+                    time.sleep(0.01)
+                stop = self.validation("held", "--stop")
+                self.assertEqual(stop.returncode, 0, stop.stderr)
+                self.assertEqual(stop.stdout, b"host=lane.example stopped item=TEST-1 run-id=held\n")
+                os.write(descriptor, b"continue\n")
+                _, stderr = held.communicate(timeout=15)
+            finally:
+                os.close(descriptor)
+                if held.poll() is None:
+                    os.killpg(held.pid, signal.SIGKILL)
+                    held.communicate(timeout=10)
+        self.assertFalse((units / "held").exists(), stderr)
+        self.assertEqual(held.returncode, 4, stderr)
+
+    def test_validation_stop_retries_partial_worktree_removal(self):
+        units, args = self.validation_fixture()
+        prepared = self.validation("old", *args)
+        self.assertEqual(prepared.returncode, 3, prepared.stderr)
+        old = units / "old"
+        self.executable(self.bin / "git", '''#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${DENY_REMOVE:-}" == yes && "$3" == worktree && "$4" == remove ]]; then
+    mv -- "${!#}" "$REMOVED_TREE"
+    printf 'remove-injected\n' >&2
+    exit 1
+fi
+exec "$REAL_GIT" "$@"
+''')
+        removed_tree = self.root / "removed-tree"
+        refused = self.validation("old", "--stop", DENY_REMOVE="yes", REMOVED_TREE=str(removed_tree))
+        self.assertTrue(removed_tree.is_dir(), refused.stderr)
+        self.assertTrue(old.is_dir(), refused.stderr)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        self.assertEqual(refused.stdout, b"", refused.stderr)
+        recovered = self.validation("old", "--stop")
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(old.exists())
+        registrations = subprocess.check_output(
+            [self.env["REAL_GIT"], "-C", self.row["clone"], "worktree", "list", "--porcelain"], env=self.git_env)
+        self.assertNotIn(os.fsencode(old / "tree"), registrations)
+
+    def test_validation_prepare_recovers_a_unit_marked_by_a_lost_waiter(self):
+        units, args = self.validation_fixture()
+        prepared = self.validation("old", *args)
+        self.assertEqual(prepared.returncode, 3, prepared.stderr)
+        old = units / "old"
+        # The retired cleanup waiter wrote this mark before doing any removal.
+        (old / "stopping").touch()
+        prepared = self.validation("new", *args)
+        self.assertEqual(prepared.returncode, 3, prepared.stderr)
+        self.assertTrue((units / "new/tree/.git").is_file(), prepared.stderr)
+        self.assertFalse(old.exists(), prepared.stderr)
+
     def test_worker_inventory_refuses_without_crossing_static_transport(self):
         disabled = {**self.row, "item": "TEST-2", "mode": "worker", "target": "worker.example"}
         validation = {**disabled, "item": "validation"}

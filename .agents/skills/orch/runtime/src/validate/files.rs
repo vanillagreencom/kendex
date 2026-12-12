@@ -36,6 +36,16 @@ pub fn fields(path: &Path) -> Result<BTreeMap<String, String>> {
         .collect())
 }
 
+/// The provider's reported target, kept apart from the routing fields in start.
+pub(super) const HOST_TARGET: &str = "host-target";
+
+pub(super) fn host_target_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 /// The battery's selection line opens with this, its own form: a refusal or
 /// notice of the entry also opens `validate:` and can land in a run's log
 /// after it.
@@ -323,6 +333,17 @@ impl RunFile {
         }
         for key in ["scoped", "ci-fallback", "host"] {
             self.append(&mut line, key);
+        }
+        match fs::read_to_string(self.dir.join(HOST_TARGET)) {
+            Ok(text) => {
+                let target = text.strip_suffix('\n').unwrap_or(&text);
+                if !host_target_word(target) {
+                    return Err(unreadable(HOST_TARGET, self.dir.display()));
+                }
+                line.push_str(&format!(" {HOST_TARGET}={target}"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(unreadable(HOST_TARGET, e)),
         }
         if self.get("ci-event") == "merge_group" {
             self.append(&mut line, "ci-event");
