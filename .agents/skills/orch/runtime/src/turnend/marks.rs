@@ -1115,7 +1115,7 @@ impl<'a> Judge<'a> {
             Ok(false) => {}
             Err((path, cause)) => return Err(self.refuse_record(turn, path, &cause)),
         }
-        let pending = Leads::under(&self.vars.home).pending(session);
+        let pending = Leads::for_copilot(&self.vars.home).pending(session);
         if turn.arm == Some(Arm::Deliver)
             && pending
                 .as_ref()
@@ -1177,7 +1177,7 @@ impl<'a> Judge<'a> {
             Err(cause) => {
                 let record = match self.own_box(mailbox) {
                     Some(mailbox) => mailbox.join(CONTEXT_RECORD),
-                    None => Leads::under(&self.vars.home)
+                    None => Leads::for_copilot(&self.vars.home)
                         .file(session)
                         .unwrap_or_default(),
                 };
@@ -1219,7 +1219,7 @@ impl<'a> Judge<'a> {
                 (path, read)
             }
             None => {
-                let leads = Leads::under(&self.vars.home);
+                let leads = Leads::for_copilot(&self.vars.home);
                 let session = &self.payload.session;
                 let (Some(path), Some(read)) =
                     (leads.file(session), leads.reading(session).transpose())

@@ -272,13 +272,16 @@ fn read_receipt_on_gone_server(
     obligations: &mut Obligations,
     role: Role,
     harness: Option<Harness>,
-) -> Result<()> {
-    match receipt::read(path, intent_id)? {
+    pane: Option<&str>,
+) -> Result<Option<&'static str>> {
+    Ok(match receipt::read(path, intent_id)? {
         receipt::Reading::Absent => {
             obligations.discharge(Discharge::Receipt(ReceiptEnd::Absent));
+            None
         }
         receipt::Reading::Invalid { cause } => {
             obligations.discharge(Discharge::Receipt(ReceiptEnd::Invalid { cause }));
+            None
         }
         receipt::Reading::Present(registered) => {
             obligations.discharge(Discharge::Receipt(ReceiptEnd::Read));
@@ -293,9 +296,11 @@ fn read_receipt_on_gone_server(
                 pid: registered.pid,
                 read: process::identity(registered.pid),
             });
+            registered
+                .refusal()
+                .filter(|_| pane.is_none_or(|id| id == registered.pane))
         }
-    }
-    Ok(())
+    })
 }
 
 impl Operation<'_> {
@@ -867,6 +872,17 @@ impl Operation<'_> {
     /// terminal settles over an unread receipt.
     pub fn read_receipt(&mut self) -> Result<()> {
         self.read_receipt_with(None)
+    }
+
+    /// A startup refusal from this operation's own pane. The caller still
+    /// settles the receipt and any resources through the ordinary reads.
+    pub fn startup_refusal(&self, pane: &str) -> Option<&'static str> {
+        match receipt::read(&self.receipt_path(), &self.intent_id) {
+            Ok(receipt::Reading::Present(registered)) if registered.pane == pane => {
+                registered.refusal()
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn read_receipt_with(&mut self, runner: Option<(&Pane, &Identity)>) -> Result<()> {
@@ -1724,14 +1740,22 @@ impl Operation<'_> {
                         },
                         Err(_) => "pane-unrecorded",
                     };
-                    recovered_failed("harness-exited", Some(cause), &self.obligations)
+                    recovered_failed(
+                        "harness-exited",
+                        registered.refusal().or(Some(cause)),
+                        &self.obligations,
+                    )
                 }
                 Reading::Gone => {
                     self.discharge(Discharge::Pane {
                         pane: registered_pane,
                         end: PaneEnd::Gone,
                     })?;
-                    recovered_failed("harness-exited", Some("pane-gone"), &self.obligations)
+                    recovered_failed(
+                        "harness-exited",
+                        registered.refusal().or(Some("pane-gone")),
+                        &self.obligations,
+                    )
                 }
                 Reading::Unreadable { cause } => ControllerRecovered::Pending {
                     note: "harness-exited",
@@ -1755,12 +1779,13 @@ impl Operation<'_> {
         cause: &'static str,
     ) -> Result<ControllerRecovered> {
         let role = self.principal_role();
-        read_receipt_on_gone_server(
+        let startup_refusal = read_receipt_on_gone_server(
             &self.receipt_path(),
             &self.intent_id,
             &mut self.obligations,
             role,
             self.harness,
+            tmux.pane.as_deref(),
         )?;
         match self.obligations.pane(role) {
             Some(pane) => self.obligations.discharge(Discharge::Pane {
@@ -1772,7 +1797,11 @@ impl Operation<'_> {
                 server_start: tmux.server_start,
             }),
         }
-        let recovered = recovered_failed("nothing-opened", Some(cause), &self.obligations);
+        let recovered = recovered_failed(
+            "nothing-opened",
+            startup_refusal.or(Some(cause)),
+            &self.obligations,
+        );
         self.write()?;
         Ok(recovered)
     }
@@ -2175,6 +2204,105 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_copilot_token_read_failure_is_recovered_from_the_pane_receipt() {
+        use crate::confine::{Confinement, CopilotToken, Word, Wrapper};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = host::Private::start(&root);
+        let settings = crate::effects::testing::settings(&root);
+        let env = crate::journal::Env::system().unwrap();
+        let path = root.join(crate::record::FLEET_FILE_NAME);
+        let run = crate::effects::testing::run(
+            &path,
+            &settings,
+            &env,
+            &root,
+            root.join("lane-mail"),
+            &crate::clock::SystemClock,
+        );
+        let intent = json!({
+            "id": "launch-session:KEN-T:1-1", "op": "launch-session", "target": "KEN-T",
+            "revision": 0, "created_at": "2026-01-29T15:20:00Z", "outcome": "unconfirmed"
+        });
+        let mut fleet: Value = serde_json::from_str(crate::effects::testing::FLEET).unwrap();
+        fleet["intents"] = json!([intent]);
+        std::fs::write(&path, fleet.to_string()).unwrap();
+        let intent = serde_json::from_value(intent).unwrap();
+        let mut operation = Operation::open(
+            &run,
+            &intent,
+            crate::effects::Bootstrap::Launch {
+                launch: None,
+                harness: Some(Harness::Copilot),
+                auxiliary: None,
+            },
+        )
+        .unwrap();
+        let opening = operation
+            .opening(
+                &server.0,
+                &SessionFloor::Baseline(vec![]),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        let started = root.join("harness-started");
+        let command = LaunchCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), ": > harness-started".into()],
+            env: Default::default(),
+            env_remove: vec![],
+            env_files: Default::default(),
+            cwd: root.clone(),
+            brief_arg: None,
+            brief_path: None,
+            confinement: Some(Confinement::Confined {
+                wrapper: Wrapper {
+                    program: "/usr/bin/env".into(),
+                    env: vec![(
+                        "COPILOT_GITHUB_TOKEN".into(),
+                        Word::CopilotToken(CopilotToken {
+                            program: "/usr/bin/false".into(),
+                            home: root.clone(),
+                        }),
+                    )],
+                    words: vec![],
+                    file: root.join("grants.json"),
+                    text: "{}".into(),
+                },
+            }),
+            copilot_model_list_unavailable: None,
+        };
+        let pane = operation
+            .open_controller_window(&server.0, "t", "refused", &command, &opening)
+            .unwrap()
+            .ok()
+            .expect("a pane opened for the launch");
+        let Some(Phase::Opening { opening }) = operation.controller_phase().cloned() else {
+            panic!("the intent is still opening");
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while !matches!(host::pane_fields(&server.0, &pane.id), Reading::Gone) {
+            assert!(Instant::now() < deadline, "the refused launch ends");
+            std::thread::sleep(POLL);
+        }
+        assert_eq!(
+            operation.startup_refusal(&pane.id),
+            Some("copilot-token-unread")
+        );
+        assert!(matches!(
+            operation.recover_opening(&opening).unwrap(),
+            Recovered::Failed {
+                cause: Some("copilot-token-unread"),
+                ..
+            }
+        ));
+        assert!(!started.exists());
     }
 
     #[test]

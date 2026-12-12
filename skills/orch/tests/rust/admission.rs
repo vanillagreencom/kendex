@@ -476,14 +476,29 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         "#!/bin/sh\necho 'uid map refused' >&2\nexit 1\n",
     );
     let path = tool_path(&[&bin]);
-    // A Copilot launch confines where its CLI names a token route.
-    let copilot = |name: &str, help: &str| {
+    // Only a successful read of the confined launch's whole interface
+    // asks for the wrapper. An unread probe refuses before admission.
+    let copilot = |name: &str, options: &str, help: &str, exit: u8| {
         let cli = fleet.dir.path().join(name);
-        write_executable(&cli, format!("#!/bin/sh\necho '{help}'\n"));
+        write_executable(
+            &cli,
+            format!(
+                "#!/bin/sh\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) echo '{help}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
+            ),
+        );
         format!("copilot={}", cli.display())
     };
-    let unrouted = copilot("copilot-unrouted", "`GH_TOKEN`, `GITHUB_TOKEN`");
-    let routed = copilot("copilot-routed", "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`");
+    let options = "  --session-id <id>\n  --secret-env-vars [<vars>...]";
+    let token = "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`";
+    let unrouted = copilot("copilot-unrouted", options, "`GH_TOKEN`, `GITHUB_TOKEN`", 0);
+    let routed = copilot("copilot-routed", options, token, 0);
+    let unread = copilot("copilot-unread", options, token, 9);
+    let no_fixed_id = copilot(
+        "copilot-no-fixed-id",
+        "  --secret-env-vars [<vars>...]",
+        token,
+        0,
+    );
     let before = std::fs::read(fleet.fleet_path()).unwrap();
     for (harness, host, permission, binaries, expected) in [
         (
@@ -501,6 +516,20 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
             "launch-class-missing",
         ),
         ("copilot", None, "--allow-all", &routed, "unready"),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &unread,
+            "copilot-capability-unread",
+        ),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &no_fixed_id,
+            "launch-class-missing",
+        ),
         (
             "claude",
             Some("/fixture/provider"),
@@ -536,8 +565,72 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
                 "{fields:?}"
             );
         }
+        if expected == "copilot-capability-unread" {
+            assert!(
+                fields.contains(&("help".to_owned(), "environment".to_owned())),
+                "{fields:?}"
+            );
+            assert!(
+                fields.contains(&("cause".to_owned(), "exit-9".to_owned())),
+                "{fields:?}"
+            );
+        }
         assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
     }
+}
+
+/// A read-only lane uses the capability read before the launch lock. Its
+/// help stub can take that lock only while the launch does not hold it.
+#[test]
+#[cfg(target_os = "linux")]
+fn read_only_copilot_admission_records_one_unlocked_probe_and_its_program() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    fleet.item("KEN-C", "`src/lib.rs`", 0, &[]);
+    let checkout = fleet.checkout("copilot", None);
+    let root = std::fs::canonicalize(fleet.dir.path()).unwrap();
+    let bin = root.join("tools");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("bwrap"), "#!/bin/sh\nexit 0\n");
+    let cli = bin.join("copilot");
+    let lock = format!(
+        "{}.launch.lock",
+        std::fs::canonicalize(fleet.fleet_path()).unwrap().display()
+    );
+    let reads = root.join("copilot-help-reads");
+    write_executable(
+        &cli,
+        format!(
+            r#"#!/bin/sh
+case "$1" in
+--help) printf '%s\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
+help)
+    printf '%s\n' environment >> '{reads}'
+    flock -n '{lock}' -c ':' || exit 8
+    printf '%s\n' COPILOT_GITHUB_TOKEN ;;
+*) exit 2 ;;
+esac
+"#,
+            reads = reads.display()
+        ),
+    );
+    let mut request = launch("KEN-C", &checkout);
+    request["harness"] = json!("copilot");
+    request["permission"] = json!("--allow-all");
+    request["read_only"] = json!(true);
+    let path = tool_path(&[&bin]);
+    let out = fleet.op_with(&request, &[("PATH", &path)]);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    let report = &answer["result"]["persisted"]["report"];
+    assert_eq!(report["lane"]["read_only"], true, "{report}");
+    assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
+    let intent = fleet.fleet()["intents"].as_array().unwrap()[0].clone();
+    assert_eq!(
+        intent["copilot_launch"]["program"],
+        cli.to_str().unwrap(),
+        "{intent}"
+    );
 }
 
 /// Run git in `repo` as a test child: the fixed identity and no operator

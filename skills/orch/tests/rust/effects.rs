@@ -18762,8 +18762,8 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
 /// its own seat, which is also a review seat: the line hands it the seat's
 /// token and the one-word secret option, and it fixes its session id. Its
 /// settings, a copy of the seat's, and its logs are the view's own; its
-/// session's folder and its status records are the host's; the rest of
-/// the store, another session included, and `config.json` take no write.
+/// session's folder carries its status and hook records on the host.
+/// Another session's records and `config.json` take no write.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() {
@@ -18779,8 +18779,14 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     .unwrap();
     std::fs::write(seat.join("settings.json"), "{\"model\": \"seat\"}\n").unwrap();
     let other = seat.join("session-state/other");
-    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(other.join("lane-status")).unwrap();
     std::fs::write(other.join("events.jsonl"), "{}\n").unwrap();
+    let sibling_status = other.join("lane-status/other.json");
+    let shared_status = seat.join("lane-status/other.json");
+    std::fs::create_dir_all(shared_status.parent().unwrap()).unwrap();
+    for record in [&sibling_status, &shared_status] {
+        std::fs::write(record, "standing status\n").unwrap();
+    }
     plant_hooks_off(
         world.runner.tools.as_deref().unwrap(),
         json!({"stdout": r#"{"switched_off_by": null}"#}),
@@ -18789,10 +18795,15 @@ fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() 
     // and its run probes the seat, printing the token's length alone.
     let copilot = world.runner.state_dir().join("copilot-bin").join("copilot");
     std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
+    let statusline =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/copilot-statusline");
+    world.probe_env("PROBE_STATUSLINE", statusline.to_str().unwrap());
+    world.probe_env("PROBE_TURNEND", binary().to_str().unwrap());
     write_executable(
         &copilot,
         r#"#!/bin/bash
 [ "${1:-} ${2:-}" != 'help environment' ] || { echo '`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`'; exit 0; }
+[ "${1:-}" != --help ] || { printf '%s\n' '  --secret-env-vars [<vars>...]' '  --session-id <id>'; exit 0; }
 [ "${1:-}" != --headless ] || exit 1
 id= prev= secret=unnamed
 for arg; do
@@ -18809,7 +18820,13 @@ w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; 
   w 'printf "id: %s\ncwd: %s\n" "$id" "$PWD" > "$COPILOT_HOME/session-state/$id/workspace.yaml"' session
   w ': > "$COPILOT_HOME/session-state/other/probe"' other-session
   w ': > "$COPILOT_HOME/session-state/probe"' store
-  w ': > "$COPILOT_HOME/lane-status/$id.json"' status
+  w 'printf "{\"session_id\":\"%s\",\"allow_all_enabled\":false}\n" "$id" | "$PROBE_STATUSLINE" >/dev/null' status
+  w ': > "$COPILOT_HOME/session-state/other/lane-status/other.json"' other-status
+  # The statusLine path can only create files in this session's mount.
+  printf '\n' > "$COPILOT_HOME/lane-status/other.json"
+  payload=$(printf '{"sessionId":"%s","timestamp":1,"trigger":"auto"}' "$id")
+  w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" start' lead
+  w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" compact' compact
   w 'printf "{}\n" > "$COPILOT_HOME/settings.json.new" && mv "$COPILOT_HOME/settings.json.new" "$COPILOT_HOME/settings.json"' settings
   w 'mkdir -p "$COPILOT_HOME/logs" && : > "$COPILOT_HOME/logs/probe"' logs
   w ': >> "$COPILOT_HOME/config.json"' config
@@ -18853,6 +18870,9 @@ while IFS= read -r _line; do :; done
             "other-session=refused",
             "store=refused",
             "status=written",
+            "other-status=refused",
+            "lead=written",
+            "compact=written",
             "settings=written",
             "logs=written",
             "config=refused",
@@ -18864,11 +18884,29 @@ while IFS= read -r _line; do :; done
         .join(&session)
         .join("workspace.yaml");
     assert!(workspace.is_file(), "the host reads the session by its id");
+    let own_status = workspace.parent().unwrap().join("lane-status");
+    assert!(own_status.join(format!("{session}.json")).is_file());
     assert!(
-        seat.join("lane-status")
-            .join(format!("{session}.json"))
+        own_status
+            .join(".lane-mail/copilot-leads")
+            .join(&session)
             .is_file()
     );
+    assert!(
+        !seat
+            .join("lane-status")
+            .join(format!("{session}.json"))
+            .exists()
+    );
+    for record in [&sibling_status, &shared_status] {
+        assert_eq!(
+            std::fs::read_to_string(record).unwrap(),
+            "standing status\n"
+        );
+    }
+    let flag = worktree.join("tmp/lane-mail/KEN-2195/compaction.json");
+    let flag: Value = serde_json::from_slice(&std::fs::read(&flag).unwrap()).unwrap();
+    assert_eq!(flag["session_id"], session);
     // The seat's settings as the launch left them are the view's first
     // copy, and the lane's own rename over its copy leaves them so.
     assert_eq!(

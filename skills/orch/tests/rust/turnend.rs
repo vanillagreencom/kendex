@@ -3711,14 +3711,25 @@ fn a_copilot_lanes_extension_reading_comes_first_and_its_compaction_flag_holds()
     // A reading still on its way: its pending marker outlasts the wait, and
     // the record past the mark is not judged in its place.
     world.status_line(650_000, 1_000_000, Some(&folder), None);
-    let marker = world.usage().join("s1");
-    plant(&marker);
-    let out = world.copilot_stop(&[]);
-    assert_eq!((out.code, out.stdout.as_str()), (0, ""), "{}", out.stderr);
-    assert_eq!(
-        out.first(),
-        format!("lane-mail-check: reading-pending={}", marker.display())
-    );
+    let confined = [("AGENT_RUNTIME_CONFINED", "1")];
+    for (env, marker) in [
+        (&[][..], world.usage().join("s1")),
+        (
+            &confined[..],
+            world
+                .copilot_home()
+                .join("lane-status/.lane-mail/copilot-usage/s1"),
+        ),
+    ] {
+        plant(&marker);
+        let out = world.copilot_stop(env);
+        assert_eq!((out.code, out.stdout.as_str()), (0, ""), "{}", out.stderr);
+        assert_eq!(
+            out.first(),
+            format!("lane-mail-check: reading-pending={}", marker.display())
+        );
+        fs::remove_file(marker).unwrap();
+    }
     // A payload naming no session has no reading on its way, whatever
     // markers other sessions left.
     let home = world.copilot_home().display().to_string();

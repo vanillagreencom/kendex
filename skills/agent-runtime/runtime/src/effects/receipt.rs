@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::launch::{LaunchCommand, shell_quote};
+use crate::launch::{COPILOT_TOKEN_UNREAD, LaunchCommand, shell_quote};
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -33,6 +33,15 @@ pub(super) struct Receipt {
     /// When the pane wrote it, by the pane's own clock, UTC; carried into
     /// the adoption's observation.
     pub written_at: String,
+    refusal: Option<StartupRefusal>,
+}
+
+impl Receipt {
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        self.refusal.map(|refusal| match refusal {
+            StartupRefusal::CopilotTokenUnread => COPILOT_TOKEN_UNREAD,
+        })
+    }
 }
 
 /// What a read of the receipt path found.
@@ -48,7 +57,7 @@ pub(super) enum Reading {
     Present(Receipt),
 }
 
-/// The receipt's wire form; every field is required and no other is read.
+/// The receipt's wire form; older registrations carry no startup refusal.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wire {
@@ -56,6 +65,13 @@ struct Wire {
     pane: String,
     pid: u64,
     written_at: String,
+    refusal: Option<StartupRefusal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum StartupRefusal {
+    CopilotTokenUnread,
 }
 
 /// Read and validate the receipt at `path` for `intent_id`.
@@ -92,6 +108,7 @@ pub(super) fn read(path: &Path, intent_id: &str) -> Result<Reading> {
         pane: wire.pane,
         pid,
         written_at: wire.written_at,
+        refusal: wire.refusal,
     }))
 }
 
@@ -169,14 +186,19 @@ fn launch_path(receipt: &Path) -> PathBuf {
 /// bytes of one line and drops the rest, and a confined command's line runs
 /// past that. The typed line is short whatever the command.
 pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand) -> Result<String> {
-    let script = format!(
-        "{} && {}\n",
+    let registration = |refusal| {
         receipt_line(
             &path.display().to_string(),
             &shell_quote(intent_id),
-            "\"$TMUX_PANE\""
-        ),
-        command.shell_line(),
+            "\"$TMUX_PANE\"",
+            refusal,
+        )
+    };
+    let token_unread = format!("{}; exit 1", registration(Some(COPILOT_TOKEN_UNREAD)));
+    let script = format!(
+        "{} && {}\n",
+        registration(None),
+        command.receipt_shell_line(&token_unread),
     );
     let file = launch_path(path);
     fs::write(&file, script).map_err(|e| crate::Error::io("write-launch", &file, e))?;
@@ -186,11 +208,12 @@ pub(super) fn launch_line(path: &Path, intent_id: &str, command: &LaunchCommand)
     ))
 }
 
-fn receipt_line(path: &str, intent: &str, pane: &str) -> String {
+fn receipt_line(path: &str, intent: &str, pane: &str, refusal: Option<&str>) -> String {
     let temp = shell_quote(&format!("{path}.tmp"));
     let receipt = shell_quote(path);
+    let refusal = refusal.map_or_else(String::new, |key| format!(",\"refusal\":\"{key}\""));
     format!(
-        "printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"written_at\":\"%s\"}}\\n' \
+        "printf '{{\"intent\":\"%s\",\"pane\":\"%s\",\"pid\":%s,\"written_at\":\"%s\"{refusal}}}\\n' \
          {intent} {pane} \"$$\" \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > {temp} && mv {temp} {receipt}"
     )
 }
@@ -217,6 +240,7 @@ struct HerdrWire {
 enum HerdrOutcome {
     Opened,
     SocketDirectoryUnsafe,
+    CopilotTokenUnread,
 }
 
 pub enum HerdrOpened {
@@ -306,9 +330,19 @@ impl HerdrReceipt {
             return Err(crate::Error::refused("receipt-terminal-mismatch", &[]));
         }
         match wire.outcome {
-            HerdrOutcome::Opened => {
+            HerdrOutcome::Opened | HerdrOutcome::CopilotTokenUnread => {
                 let disposition =
                     terminal.launch_disposition(&self.attempt, wire.pid, self.controller)?;
+                if matches!(wire.outcome, HerdrOutcome::CopilotTokenUnread) {
+                    // The receipt is written before exit. The existing
+                    // attempt proof still owns the terminal until it ends.
+                    return Ok(match disposition {
+                        host::HerdrLaunchDisposition::Live(_) => None,
+                        host::HerdrLaunchDisposition::Ended(_) => Some(HerdrOpened::Ended {
+                            cause: COPILOT_TOKEN_UNREAD,
+                        }),
+                    });
+                }
                 Ok(Some(match disposition {
                     host::HerdrLaunchDisposition::Live(original) => {
                         HerdrOpened::Live { terminal, original }
@@ -389,6 +423,7 @@ mod tests {
                     pane: "%7".to_owned(),
                     pid: 4242,
                     written_at: "2026-10-26T10:00:00Z".to_owned(),
+                    refusal: None,
                 }),
             ),
             (

@@ -280,7 +280,8 @@ impl Harness {
     /// Code and Copilot CLI take one (`--session-id <uuid>`, which Copilot
     /// 1.0.124's `--help` gives as setting a new session's UUID); Codex and
     /// Pi mint their own, and a launch of those binds the file that appears
-    /// instead.
+    /// instead. Callers use the Copilot executable's help to establish
+    /// whether that installed version accepts the option.
     pub fn session_id_words(self, id: &str) -> Option<Vec<String>> {
         match self {
             Harness::Claude | Harness::Copilot => {
@@ -290,7 +291,7 @@ impl Harness {
         }
     }
 
-    /// Whether a launch of this harness can fix its session id.
+    /// Whether this harness has a spelling for a fixed session id.
     pub fn fixes_session_id(self) -> bool {
         self.session_id_words("").is_some()
     }

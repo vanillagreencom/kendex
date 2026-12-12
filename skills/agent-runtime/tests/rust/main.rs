@@ -3589,6 +3589,50 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
+    if !herdr_available() {
+        assert!(std::env::var_os("AGENT_RUNTIME_REQUIRE_HERDR_CONFINEMENT").is_none());
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let root = core.root.path();
+    let home = root.join("copilot-seat");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), "{").unwrap();
+    let program = root.join("copilot");
+    write_executable(&program, "#!/bin/sh\n: > harness-started\n");
+    let intent = root.join("intent.json");
+    std::fs::write(
+        &intent,
+        serde_json::json!({
+            "harness": "copilot", "home": home, "cwd": root, "program": program,
+            "grants": {
+                "writable": [root], "file": root.join("grants.json"),
+                "copilot_token": {"program": binary(), "home": home},
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let record = root.join("record.json");
+    let reply = core.cli(
+        &[
+            "launch",
+            "--intent",
+            intent.to_str().unwrap(),
+            "--window-name",
+            "fixture",
+        ],
+        &record,
+    );
+    assert_eq!(reply["refusal"]["key"], "copilot-token-unread", "{reply}");
+    assert!(!record.exists());
+    assert!(!root.join("harness-started").exists());
+}
+
+#[test]
 #[cfg(unix)]
 fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     if !herdr_available() {
@@ -7144,6 +7188,84 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
     let (key, fields) = refusal(Vec::new());
     assert_eq!(key, "runtime-unbuilt", "{fields:?}");
     assert_eq!(field(&fields, "detail"), "setup: failed");
+}
+
+#[test]
+#[cfg(unix)]
+fn only_the_final_copilot_command_reads_and_receives_the_seat_token() {
+    use agent_runtime::confine::{Confinement, CopilotToken, Word, Wrapper};
+    use agent_runtime::effects::prepare::build_runtimes;
+    use agent_runtime::launch::LaunchCommand;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let reader = root.join("reader");
+    let wrapper = root.join("wrapper");
+    let harness = root.join("copilot");
+    let brief = root.join("brief");
+    std::fs::write(&brief, "fixture prompt\n").unwrap();
+    write_executable(
+        &reader,
+        "#!/bin/sh\n: > read-token\nprintf '%s' fixture-seat-login\n",
+    );
+    write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+case "$1" in
+*/setup|/bin/sh) [ -z "${COPILOT_GITHUB_TOKEN:-}" ] || exit 10;;
+esac
+[ "$1" != /bin/sh ] || : > wrapper-tried
+exec "$@"
+"#,
+    );
+    write_executable(&root.join("setup"), "#!/bin/sh\n: > setup-ran\nexit 3\n");
+    write_executable(
+        &harness,
+        "#!/bin/sh\n[ \"${COPILOT_GITHUB_TOKEN:-}\" = fixture-seat-login ] && [ \"$1\" = 'fixture prompt' ]\n",
+    );
+    let command = LaunchCommand {
+        program: harness.display().to_string(),
+        args: vec!["{brief}".into()],
+        env: Default::default(),
+        env_remove: vec!["COPILOT_GITHUB_TOKEN".into()],
+        env_files: Default::default(),
+        cwd: root.clone(),
+        brief_arg: Some(0),
+        brief_path: Some(brief),
+        confinement: Some(Confinement::Confined {
+            wrapper: Wrapper {
+                program: wrapper.display().to_string(),
+                env: vec![(
+                    "COPILOT_GITHUB_TOKEN".into(),
+                    Word::CopilotToken(CopilotToken {
+                        program: reader,
+                        home: root.clone(),
+                    }),
+                )],
+                words: vec![],
+                file: root.join("grants.json"),
+                text: "{}".into(),
+            },
+        }),
+        copilot_model_list_unavailable: None,
+    };
+    assert_eq!(
+        build_runtimes(&["setup"], &command).unwrap_err().key(),
+        "runtime-unbuilt"
+    );
+    assert!(root.join("setup-ran").is_file());
+    assert!(root.join("wrapper-tried").is_file());
+    assert!(!root.join("read-token").exists());
+
+    let line = command.shell_line();
+    let out = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .env("COPILOT_GITHUB_TOKEN", "fixture-inherited-login")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(root.join("read-token").is_file());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
 /// The probe judges the `PATH` the launch's shell searches: no `bwrap`

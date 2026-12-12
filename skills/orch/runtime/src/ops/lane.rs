@@ -35,7 +35,7 @@ use super::{
     string_or_null,
 };
 use crate::error::{Error, Result, RetiredEnd, WalledWindow};
-use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY, Settings};
+use crate::settings::{CLOUD_LANE_CAP_KEY, LANE_CAP_KEY};
 use crate::state::{
     self, CloseGround, CloseKind, DoneSandbox, FleetState, Lane, LaneMembers, LaneStatus,
     ModelClass, Reservation, Selection, TerminalVerdict,
@@ -203,20 +203,26 @@ impl LaunchLane {
         self.host().is_some_and(|host| host != CLOUD_KIND)
     }
 
+    pub(crate) fn local_copilot(&self) -> bool {
+        self.host().is_none() && Harness::parse(&self.harness) == Some(Harness::Copilot)
+    }
+
     /// Why the launch's harness runs outside this machine's confinement,
     /// `None` where it runs inside: a hosted or cloud lane runs under its
     /// host's, and a local one under the launch's answer for its harness
-    /// here ([`crate::ready::launch_answer`]), or the harness's own answer
-    /// where no `settings` name the programs a launch runs.
-    pub(crate) fn unconfined_cause(&self, settings: Option<&Settings>) -> Result<Option<String>> {
+    /// here, with Copilot's capability read before the transition.
+    pub(crate) fn unconfined_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.host().is_some() {
             return Ok(Some("hosted".to_owned()));
         }
         let harness = Harness::named(&self.harness)?;
-        let answer = match settings {
-            Some(settings) => crate::ready::launch_answer(settings, harness)?,
-            None => confine::answer(confine::Host::this(), harness),
-        };
+        let answer = copilot.map_or_else(
+            || confine::answer(confine::Host::this(), harness),
+            confine::CopilotLaunch::confinement,
+        );
         Ok(match answer {
             confine::Answer::Confined => None,
             confine::Answer::Unconfined { cause } => Some(
@@ -234,13 +240,16 @@ impl LaunchLane {
     /// `record-push` refuses its publishing modes, an advisory hold a
     /// direct `git push` passes, and a local one is held by this machine's
     /// confinement.
-    fn read_only_unheld_cause(&self, settings: Option<&Settings>) -> Result<Option<String>> {
+    fn read_only_unheld_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.kind() == CLOUD_KIND {
             return Ok(Some("cloud".to_owned()));
         }
         match self.host() {
             Some(_) => Ok(None),
-            None => self.unconfined_cause(settings),
+            None => self.unconfined_cause(copilot),
         }
     }
 
@@ -1661,6 +1670,7 @@ pub(super) fn launch_lane(
     r: &LaunchLane,
     env: &Env,
     host: &Host,
+    copilot: Option<&confine::CopilotLaunch>,
 ) -> Result<Report> {
     // A lane runs in a tmux window, on this machine or over ssh, or as a
     // cloud session; a kind nothing builds or another surface is refused
@@ -1817,7 +1827,7 @@ pub(super) fn launch_lane(
         Some(index) => lanes[index].read_only,
         None => r.read_only,
     };
-    if read_only && let Some(cause) = r.read_only_unheld_cause(host.accounts)? {
+    if read_only && let Some(cause) = r.read_only_unheld_cause(copilot)? {
         return Err(Error::from(agent_runtime::Error::refused(
             "read-only-unconfined",
             &[
@@ -2121,6 +2131,13 @@ pub(super) fn launch_lane(
     if let Some(root) = kept {
         record::set(&mut intent.extra, KEPT_ROOT, root);
     }
+    if let Some(copilot) = copilot {
+        record::set(
+            &mut intent.extra,
+            COPILOT_LAUNCH,
+            serde_json::to_value(copilot)?,
+        );
+    }
     push_intent(path, doc, &intent)?;
     Ok(Report::LaunchLane(Box::new(LaneLaunched {
         lane: lane_at(path, doc, index)?,
@@ -2132,6 +2149,7 @@ pub(super) fn launch_lane(
 const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
+pub(crate) const COPILOT_LAUNCH: &str = "copilot_launch";
 
 /// The exact endpoint a live lane's confirmed launch saved: the one reading
 /// of `tmux_reach`. A `done` row names none; a value that does not decode

@@ -842,6 +842,14 @@ fn checked_export(name: &str, value: &str) -> String {
     format!("{name}={value} && [ -n \"${name}\" ] && export {name} && ")
 }
 
+pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
+
+#[derive(Default)]
+struct Startup<'a> {
+    register: &'a str,
+    token_unread: &'a str,
+}
+
 impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
@@ -859,9 +867,13 @@ impl LaunchCommand {
                 crate::host::HERDR_SOCKET_REFUSAL_EXIT
             ));
         }
-        let line = self.shell_line_for(Some(terminal));
-        script.push_str("herdr_launch_receipt opened && ");
-        script.push_str(&line);
+        script.push_str(&self.shell_line_for(
+            Some(terminal),
+            Some(Startup {
+                register: "herdr_launch_receipt opened",
+                token_unread: &format!("herdr_launch_receipt {COPILOT_TOKEN_UNREAD}; exit 1"),
+            }),
+        ));
         ["/bin/sh".into(), "-c".into(), script]
     }
 
@@ -875,43 +887,79 @@ impl LaunchCommand {
     /// process, and runs the wrapper as the program, the harness its
     /// command: the wrapper's process holds the pane, the harness below it.
     /// A launch variable of a name the wrapper sets is left out, so the
-    /// wrapper's value stands. A variable read from a file, and the
-    /// wrapper's Copilot token, is assigned, checked and exported
-    /// ([`checked_export`]), so its value reaches `env` and the harness
-    /// through the environment alone; a name it sets is left out of the
-    /// `env` words, since `env -u` would clear what the export set.
+    /// wrapper's value stands. The Copilot token is read and checked at
+    /// execution. The shell exports it only after preparing the brief and
+    /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
-        self.shell_line_for(None)
+        self.shell_line_for(None, Some(Startup::default()))
     }
 
-    fn shell_line_for(&self, terminal_var: Option<&str>) -> String {
+    pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {
+        self.shell_line_for(
+            None,
+            Some(Startup {
+                token_unread,
+                ..Startup::default()
+            }),
+        )
+    }
+
+    /// Setup and the wrapper trial share the confinement grants. They
+    /// must never read or inherit the Copilot seat's token.
+    pub(crate) fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
+        Self {
+            program,
+            args,
+            brief_arg: None,
+            brief_path: None,
+            ..self.clone()
+        }
+        .shell_line_for(None, None)
+    }
+
+    fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
         let mut line = String::new();
-        line.push_str("cd ");
-        line.push_str(&shell_quote(&self.cwd.display().to_string()));
-        line.push_str(" && ");
         let wrapper = match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
             Some(Confinement::Unconfined { .. }) | None => None,
         };
+        let copilot_token = wrapper.and_then(|wrapper| {
+            wrapper
+                .env
+                .iter()
+                .find(|(_, value)| matches!(value, Word::CopilotToken(_)))
+        });
+        let register = startup
+            .as_ref()
+            .map(|startup| startup.register)
+            .unwrap_or("");
+        if copilot_token.is_none() && !register.is_empty() {
+            line.push_str(&format!("{register} && "));
+        }
+        if let Some((name, _)) = copilot_token {
+            // Assignment would retain an inherited variable's export flag.
+            line.push_str(&format!("unset {name} && "));
+        }
+        line.push_str("cd ");
+        line.push_str(&shell_quote(&self.cwd.display().to_string()));
+        line.push_str(" && ");
         if let Some(wrapper) = wrapper {
             line.push_str(&format!(
                 "printf '%s\\n' {} > {} && ",
                 shell_quote(&wrapper.text),
                 shell_quote(&wrapper.file.display().to_string())
             ));
-            let (checked, exported): (Vec<_>, Vec<_>) = wrapper
+            let mut exported = wrapper
                 .env
                 .iter()
-                .partition(|(_, value)| matches!(value, Word::CopilotToken(_)));
-            if !exported.is_empty() {
+                .filter(|(_, value)| !matches!(value, Word::CopilotToken(_)))
+                .peekable();
+            if exported.peek().is_some() {
                 line.push_str("export");
                 for (name, value) in exported {
                     line.push_str(&format!(" {name}={}", value.shell()));
                 }
                 line.push_str(" && ");
-            }
-            for (name, value) in checked {
-                line.push_str(&checked_export(name, &value.shell()));
             }
         }
         for (name, file) in &self.env_files {
@@ -919,6 +967,30 @@ impl LaunchCommand {
                 name,
                 &format!("\"$(cat {})\"", shell_quote(&file.display().to_string())),
             ));
+        }
+        let read_brief = self
+            .brief_path
+            .as_ref()
+            .map(|path| format!("\"$(cat {})\"", shell_quote(&path.display().to_string())));
+        let mut brief = read_brief.as_deref().unwrap_or("\"\"");
+        if let (Some((name, value)), Some(startup)) = (copilot_token, startup) {
+            if self.brief_arg.is_some() {
+                line.push_str(&format!("copilot_launch_brief={brief} && "));
+                brief = "\"$copilot_launch_brief\"";
+            }
+            let read = format!("{name}={} && [ -n \"${name}\" ]", value.shell());
+            if startup.token_unread.is_empty() {
+                line.push_str(&format!("{read} && "));
+            } else {
+                line.push_str(&format!(
+                    "{{ {read} || {{ {}; }}; }} && ",
+                    startup.token_unread
+                ));
+            }
+            if !register.is_empty() {
+                line.push_str(&format!("{register} && "));
+            }
+            line.push_str(&format!("export {name} && "));
         }
         let set = |name: &str| {
             terminal_var == Some(name)
@@ -958,15 +1030,15 @@ impl LaunchCommand {
         for (index, arg) in self.args.iter().enumerate() {
             line.push(' ');
             if Some(index) == self.brief_arg {
-                let path = self
-                    .brief_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                line.push_str(&format!("\"$(cat {})\"", shell_quote(&path)));
+                line.push_str(brief);
             } else {
                 line.push_str(&shell_quote(arg));
             }
+        }
+        if copilot_token.is_some() && !register.is_empty() {
+            // A different preparation failure still leaves Herdr a receipt
+            // by which to settle its terminal.
+            line.push_str(&format!(" || {{ {register}; exit 1; }}"));
         }
         line
     }

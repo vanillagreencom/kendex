@@ -14,6 +14,7 @@ use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{
     self, Answer, Cause, CopilotToken, Grants, Host, SeatMount, SharedSqlite,
 };
+use agent_runtime::context::COPILOT_STATUS_DIR;
 use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::session::{
@@ -859,13 +860,10 @@ const COPILOT_OWN_ENTRIES: [&str; 4] = [
     COPILOT_SETTINGS,
     COPILOT_LOGS,
     COPILOT_SESSION_STATE,
-    COPILOT_LANE_STATUS,
+    COPILOT_STATUS_DIR,
 ];
 const COPILOT_SETTINGS: &str = "settings.json";
 const COPILOT_LOGS: &str = "logs";
-/// Where the status-line command keeps each session's record
-/// (agent-runtime `context.rs` `copilot_record`).
-const COPILOT_LANE_STATUS: &str = "lane-status";
 
 #[derive(Default)]
 struct SeatViews {
@@ -1011,10 +1009,9 @@ impl SeatViews {
 
     /// A Copilot lane's own seat: the settings copied into the view's home
     /// and its own `logs/` there, the store read-only but for the session's
-    /// folder, which the host binds and reads the session by, and the
-    /// status-line records shared writable, which the turn end measures the
-    /// session by. Each shared folder is made before the window where
-    /// absent, so its mount point stands inside the read-only store.
+    /// folder. The status-line command sees its usual path, backed by a
+    /// directory inside that session's folder so it can replace its
+    /// record atomically without reaching the seat's status records.
     fn copilot_own(&mut self, seat: &Path, home: &Path, id: &str) -> Result<()> {
         self.copies
             .push((seat.join(COPILOT_SETTINGS), home.join(COPILOT_SETTINGS)));
@@ -1022,11 +1019,12 @@ impl SeatViews {
         let store_at = seat.join(COPILOT_SESSION_STATE);
         let store = seat_folder(store_at.clone(), &mut self.shared_dirs)?;
         self.bind(store.clone(), store_at.clone(), false);
-        let session = seat_folder(store.join(id), &mut self.shared_dirs)?;
+        let session = store.join(id);
+        let status = session.join(COPILOT_STATUS_DIR);
+        // Neither folder may be a link to state outside this session.
+        self.directories.extend([session.clone(), status.clone()]);
         self.bind(session, store_at.join(id), true);
-        let status_at = seat.join(COPILOT_LANE_STATUS);
-        let status = seat_folder(status_at.clone(), &mut self.shared_dirs)?;
-        self.bind(status, status_at, true);
+        self.bind(status, seat.join(COPILOT_STATUS_DIR), true);
         Ok(())
     }
 
@@ -1140,23 +1138,38 @@ fn seat_read_failed(path: &Path, e: std::io::Error) -> crate::error::Error {
     )
 }
 
-/// `own_session` is where a Copilot lane's view binds its own session's
-/// folder writable, the one mount inside a store it may hold.
+/// A Copilot lane may bind its own session and remap its scoped status
+/// directory. Other grants must leave both the store and the legacy
+/// status directory read-only.
 fn check_copilot_stores(
     seats: &[PathBuf],
     writable: &[PathBuf],
     views: &SeatViews,
     view_root: &Path,
     databases: &[PathBuf],
-    own_session: Option<&Path>,
+    own: Option<(&Path, &str)>,
 ) -> Result<()> {
     for seat in seats {
         let store = seat.join(COPILOT_SESSION_STATE);
-        let target = crate::archive::resolve(&read_only_bind(store.clone())?);
-        let mounts = views
-            .mounts
-            .iter()
-            .filter(|mount| mount.writable && Some(mount.destination.as_path()) != own_session);
+        let store_source = read_only_bind(store.clone())?;
+        let status = seat.join(COPILOT_STATUS_DIR);
+        let own_mounts = own.filter(|(home, _)| *home == seat).map(|(_, id)| {
+            [
+                (store_source.join(id), store.join(id)),
+                (
+                    store_source.join(id).join(COPILOT_STATUS_DIR),
+                    status.clone(),
+                ),
+            ]
+        });
+        let mounts = views.mounts.iter().filter(|mount| {
+            mount.writable
+                && !own_mounts.as_ref().is_some_and(|mounts| {
+                    mounts.iter().any(|(source, destination)| {
+                        mount.source == *source && mount.destination == *destination
+                    })
+                })
+        });
         let destinations = mounts
             .clone()
             .filter(|mount| mount.destination != *seat || !mount.source.starts_with(view_root))
@@ -1164,34 +1177,35 @@ fn check_copilot_stores(
         // The view's private home changes what the lane sees at the seat.
         // Every other writable mount must be disjoint from the host store
         // and its entry so the lane can neither write it nor move it aside.
-        for grant in writable
-            .iter()
-            .chain(mounts.map(|mount| &mount.source))
-            .chain(destinations)
-            .cloned()
-            .chain(
-                databases
-                    .iter()
-                    .flat_map(|path| confine::sqlite_files(path)),
-            )
-        {
-            let physical = crate::archive::resolve(&grant);
-            if [grant.as_path(), physical.as_path()]
-                .into_iter()
-                .any(|path| {
-                    [&store, &target]
+        let status_source = read_only_bind(status.clone())?;
+        for (protected, source) in [(&store, store_source), (&status, status_source)] {
+            let target = crate::archive::resolve(&source);
+            for grant in writable
+                .iter()
+                .chain(mounts.clone().map(|mount| &mount.source))
+                .chain(destinations.clone())
+                .cloned()
+                .chain(
+                    databases
+                        .iter()
+                        .flat_map(|path| confine::sqlite_files(path)),
+                )
+            {
+                let physical = crate::archive::resolve(&grant);
+                if [&grant, &physical].into_iter().any(|path| {
+                    [protected, &target]
                         .into_iter()
                         .any(|protected| path.starts_with(protected) || protected.starts_with(path))
-                })
-            {
-                return Err(refused(
-                    "grant-copilot-store-overlap",
-                    &[
-                        ("path", &store.display().to_string()),
-                        ("target", &target.display().to_string()),
-                        ("grant", &grant.display().to_string()),
-                    ],
-                ));
+                }) {
+                    return Err(refused(
+                        "grant-copilot-store-overlap",
+                        &[
+                            ("path", &protected.display().to_string()),
+                            ("target", &target.display().to_string()),
+                            ("grant", &grant.display().to_string()),
+                        ],
+                    ));
+                }
             }
         }
     }
@@ -1208,6 +1222,7 @@ pub(super) struct LaneLaunch<'a> {
     /// launch, the route's for a resume. A confined Copilot lane shares
     /// only that session's folder of its own seat's store with the host.
     pub session_id: Option<&'a str>,
+    pub confinement: Answer,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
@@ -1232,6 +1247,7 @@ pub(super) fn of(
         homes,
         lane,
         session_id,
+        confinement,
     }: &LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
@@ -1255,7 +1271,7 @@ pub(super) fn of(
         (Harness::Copilot, Some(seat), Some(id)) => Some((seat, copilot_session_id(id)?)),
         _ => None,
     };
-    let answer = match crate::ready::launch_answer(settings, harness)? {
+    let answer = match confinement {
         Answer::Confined if harness == Harness::Copilot && own_copilot.is_none() => {
             Answer::Unconfined {
                 cause: Cause::TokenOnSessionBus,
@@ -1370,12 +1386,8 @@ pub(super) fn of(
         codex_links = CodexSeatLinks::read(&seat, &known, account.as_deref())?;
     }
     let review = review_harnesses(settings.review_targets.as_deref(), harness);
-    let mut copilot_seats = Vec::new();
     for (dir, kind) in configured {
         if review.contains(&kind) {
-            if kind == Harness::Copilot {
-                copilot_seats.push(dir.clone());
-            }
             seats.push((dir, kind));
         }
     }
@@ -1602,16 +1614,17 @@ pub(super) fn of(
         }
         codex_links.mount_read_only(&mut read_only, &mut views.mounts);
         let databases = codex_links.mount_shared_files(&writable, &mut views.mounts);
-        let own_session = own_copilot
-            .as_ref()
-            .map(|(seat, id)| seat.join(COPILOT_SESSION_STATE).join(id));
+        let copilot_seats = seats
+            .iter()
+            .filter_map(|(seat, kind)| (*kind == Harness::Copilot).then_some(seat.clone()))
+            .collect::<Vec<_>>();
         check_copilot_stores(
             &copilot_seats,
             &writable,
             &views,
             &view_root,
             &databases,
-            own_session.as_deref(),
+            own_copilot.as_ref().map(|(seat, id)| (seat.as_path(), *id)),
         )?;
         databases
     } else {
@@ -2378,6 +2391,9 @@ impl Granted {
             std::fs::create_dir_all(usage).map_err(|e| failed(usage, e))?;
         }
         std::fs::create_dir_all(&self.item_dir).map_err(|e| failed(&self.item_dir, e))?;
+        for dir in &self.kept {
+            std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
+        }
         if !self.view_dirs.is_empty() {
             own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
             for dir in &self.view_dirs {
@@ -2395,9 +2411,6 @@ impl Granted {
                         && std::fs::read_link(link).is_ok_and(|old| old == *target) => {}
                 Err(e) => return Err(failed(link, e)),
             }
-        }
-        for dir in &self.kept {
-            std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
         }
         for (file, empty) in &self.missing {
             match std::fs::OpenOptions::new()

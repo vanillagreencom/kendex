@@ -1236,6 +1236,10 @@ pub const COPILOT_STATUS_LINE_SOURCE: &str =
 /// with room for as long as it stood.
 pub const COPILOT_RECORD_MAX_AGE: u64 = 120;
 
+/// The statusLine writer's directory. A confined seat maps this name to
+/// the bound session's own directory of the same name.
+pub const COPILOT_STATUS_DIR: &str = "lane-status";
+
 /// A Copilot session's status-line record: the figures the CLI handed its
 /// `statusLine` command, as `copilot-statusline` stored them under the
 /// account directory, each `None` or empty where the CLI sent none or sent
@@ -1268,11 +1272,27 @@ pub fn copilot_record(
     if !session_bound(session) {
         return Err("unbound");
     }
-    let path = home.join("lane-status").join(format!("{session}.json"));
-    if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
-        return Err("missing");
-    }
-    let text = std::fs::read_to_string(&path).map_err(|_| "unreadable")?;
+    let name = format!("{session}.json");
+    let scoped = home
+        .join(crate::session::COPILOT_SESSION_STATE)
+        .join(session)
+        .join(COPILOT_STATUS_DIR)
+        .join(&name);
+    let shared = home.join(COPILOT_STATUS_DIR).join(name);
+    let modified = |path: &Path| match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => meta.modified().map(Some).map_err(|_| "unreadable"),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(_) | Err(_) => Err("unreadable"),
+    };
+    // An unconfined resume can write in the seat's directory again. Use
+    // the latest replacement, preferring the scoped path on a tie (the
+    // wrapper exposes two names for that file), then check its bindings.
+    let path = match (modified(&scoped)?, modified(&shared)?) {
+        (None, None) => return Err("missing"),
+        (scoped_time, shared_time) if shared_time > scoped_time => shared,
+        _ => scoped,
+    };
+    let text = std::fs::read_to_string(path).map_err(|_| "unreadable")?;
     let Ok(Value::Object(record)) = serde_json::from_str::<Value>(&text) else {
         return Err("unreadable");
     };
@@ -1866,6 +1886,36 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn copilot_status_line_reads_the_latest_location_before_validating_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("account");
+        let scoped = home.join("session-state/s1/lane-status/s1.json");
+        let shared = home.join("lane-status/s1.json");
+        let stamp = std::time::UNIX_EPOCH;
+        let now = 1_000_000;
+        let write = |path: &Path, seconds, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            File::open(path)
+                .unwrap()
+                .set_modified(stamp + Duration::from_secs(seconds))
+                .unwrap();
+        };
+        let record = |model| {
+            let status = serde_json::json!({"session_id": "s1", "model": {"id": model}});
+            status_record(&home, Value::from(now), status).to_string()
+        };
+        let read = || copilot_record(&home, "s1", "", now).map(|record| record.model);
+        write(&scoped, 2, &record("scoped"));
+        write(&shared, 2, &record("shared"));
+        assert_eq!(read(), Ok("scoped".to_owned()));
+        write(&shared, 3, &record("shared"));
+        assert_eq!(read(), Ok("shared".to_owned()));
+        write(&scoped, 4, "broken");
+        assert_eq!(read(), Err("unreadable"));
     }
 
     #[test]

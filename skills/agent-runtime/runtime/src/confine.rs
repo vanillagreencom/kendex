@@ -1525,8 +1525,10 @@ pub const GH_TOKEN_VAR: &str = "GH_TOKEN";
 /// 1.0.124).
 pub const COPILOT_TOKEN_VAR: &str = "COPILOT_GITHUB_TOKEN";
 
-/// How long the Copilot CLI may take to print its environment help.
-const ROUTE_READ: Duration = Duration::from_secs(10);
+/// How long a Copilot CLI help command may take to answer.
+const COPILOT_HELP_READ: Duration = Duration::from_secs(10);
+
+pub const COPILOT_CAPABILITY_UNREAD: &str = "copilot-capability-unread";
 
 /// Why a harness runs unconfined.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1583,39 +1585,99 @@ pub fn answer(host: Host, harness: Harness) -> Answer {
     }
 }
 
-/// [`answer`] for a launch whose launcher hands Copilot its token where
-/// `copilot`, the Copilot CLI it runs, names a route
-/// ([`copilot_token_route`]): Copilot confines on Linux there.
-pub fn launch_answer(host: Host, harness: Harness, copilot: Option<&Path>) -> Answer {
-    if harness == Harness::Copilot
-        && host == Host::Linux
-        && copilot.is_some_and(copilot_token_route)
-    {
-        return Answer::Confined;
-    }
-    answer(host, harness)
+/// The executable a local Copilot launch uses and the capabilities read
+/// from that same program. Orch carries this evidence on its launch intent
+/// so a pane's PATH cannot choose a different CLI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopilotLaunch {
+    program: PathBuf,
+    fixed_id: bool,
+    confinement: Answer,
 }
 
-/// Whether the Copilot CLI `program` takes its token from
-/// [`COPILOT_TOKEN_VAR`]: its own `copilot help environment` text names the
-/// variable, so no version table is kept here. A CLI that cannot be run, or
-/// whose help names no such variable, names no route.
-pub fn copilot_token_route(program: &Path) -> bool {
-    match crate::host::run(
+impl CopilotLaunch {
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    pub fn fixes_session_id(&self) -> bool {
+        self.fixed_id
+    }
+
+    pub fn confinement(&self) -> Answer {
+        self.confinement
+    }
+
+    /// On the worker route, Linux can confine only where the CLI advertises
+    /// the token, the fixed session ID and the child secret filter. The
+    /// controller reads the fixed-ID option alone.
+    pub(crate) fn read(configured: Option<&Path>, worker: bool) -> Result<Self> {
+        let harness = Harness::Copilot;
+        let binary = harness.binary();
+        let program = configured
+            .map(Path::to_path_buf)
+            .or_else(|| find(std::env::var_os("PATH").as_deref(), binary));
+        let program = program.ok_or_else(|| {
+            Error::refused(
+                COPILOT_CAPABILITY_UNREAD,
+                &[("program", binary), ("cause", "executable-missing")],
+            )
+        })?;
+        let program = std::path::absolute(&program)
+            .map_err(|e| Error::io("resolve Copilot executable", &program, e))?;
+        let options = copilot_help(&program, "options", &["--help"])?;
+        let has_option = |name| {
+            options
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name))
+        };
+        let fixed_id = has_option("--session-id");
+        let host = Host::this();
+        let mut confinement = answer(host, harness);
+        if worker && host == Host::Linux && fixed_id && has_option("--secret-env-vars") {
+            let environment = copilot_help(&program, "environment", &["help", "environment"])?;
+            if environment
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == COPILOT_TOKEN_VAR)
+            {
+                confinement = Answer::Confined;
+            }
+        }
+        Ok(Self {
+            program,
+            fixed_id,
+            confinement,
+        })
+    }
+}
+
+fn copilot_help(program: &Path, topic: &'static str, args: &[&str]) -> Result<String> {
+    let refusal = |cause: &str| {
+        Error::refused(
+            COPILOT_CAPABILITY_UNREAD,
+            &[
+                ("program", &program.display().to_string()),
+                ("help", topic),
+                ("cause", cause),
+            ],
+        )
+    };
+    let output = crate::host::run(
         "copilot",
         program,
-        "copilot-token-route",
-        &["help", "environment"],
-        ROUTE_READ,
-    ) {
-        Ok(out) => {
-            out.status.success()
-                && String::from_utf8_lossy(&out.stdout)
-                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                    .any(|word| word == COPILOT_TOKEN_VAR)
-        }
-        Err(_) => false,
+        "capability-help",
+        args,
+        COPILOT_HELP_READ,
+    )
+    .map_err(|e| refusal(e.key()))?;
+    if !output.status.success() {
+        let status = output
+            .status
+            .code()
+            .map_or_else(|| output.status.to_string(), |code| format!("exit-{code}"));
+        return Err(refusal(&status));
     }
+    String::from_utf8(output.stdout).map_err(|_| refusal("non-utf8-help"))
 }
 
 /// One wrapper word as the pane's shell reads it.
@@ -2377,51 +2439,58 @@ printf 'pushed and opened\n'
         assert!(status.success(), "{path:?}");
     }
 
-    /// A Copilot launch confines on Linux only where the Copilot CLI it
-    /// runs names the token variable in its own environment help and its
-    /// grants name the route; a CLI naming none, one that cannot run, no
-    /// CLI, or grants naming no route keep Copilot's own answer.
+    /// Only the CLI whose help shows all three capabilities can confine.
+    /// A successful read without one preserves the legacy answer. A failed
+    /// read refuses, even if it printed the expected words before failing.
     #[test]
     #[cfg(target_os = "linux")]
     fn copilot_confines_only_where_its_cli_and_grants_name_a_token_route() {
         let (_dir, root) = outside_tmp();
-        let help = |name: &str, text: &str| {
+        let help = |name: &str, options: &str, env: &str, exit: u8| {
             let path = root.join(name);
-            executable_script(&path, &format!("#!/bin/sh\nprintf '%s\\n' '{text}'\n"));
+            executable_script(
+                &path,
+                &format!(
+                    "#!/bin/sh\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) printf '%s\\n' '{env}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
+                ),
+            );
             path
         };
-        let routed = help(
-            "routed",
-            "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` (in order of precedence)",
-        );
-        let unrouted = help("unrouted", "`GH_TOKEN`, `GITHUB_TOKEN`: a token");
-        let failing = root.join("failing");
-        executable_script(&failing, "#!/bin/sh\necho COPILOT_GITHUB_TOKEN\nexit 1\n");
+        let current = "      --secret-env-vars [<vars>...]\n      --session-id <id>";
+        let token = "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN` (in order of precedence)";
         let own = Answer::Unconfined {
             cause: Cause::TokenOnSessionBus,
         };
-        for (row, copilot, expected) in [
-            ("routed", Some(routed.as_path()), Answer::Confined),
-            ("unrouted", Some(unrouted.as_path()), own),
-            ("failing", Some(failing.as_path()), own),
-            ("absent", Some(root.join("absent").as_path()), own),
-            ("none", None, own),
+        for (row, options, environment, fixed_id, confinement) in [
+            ("routed", current, token, true, Answer::Confined),
+            (
+                "no-token",
+                current,
+                "`GH_TOKEN`, `GITHUB_TOKEN`: a token",
+                true,
+                own,
+            ),
+            (
+                "no-fixed-id",
+                "--secret-env-vars [<vars>...]",
+                token,
+                false,
+                own,
+            ),
+            ("no-secret-filter", "--session-id <id>", token, true, own),
         ] {
-            assert_eq!(
-                launch_answer(Host::Linux, Harness::Copilot, copilot),
-                expected,
-                "{row}"
-            );
+            let path = help(row, options, environment, 0);
+            let launch = CopilotLaunch::read(Some(&path), true).unwrap();
+            assert_eq!(launch.program(), path, "{row}");
+            assert_eq!(launch.fixes_session_id(), fixed_id, "{row}");
+            assert_eq!(launch.confinement(), confinement, "{row}");
         }
-        assert_eq!(
-            launch_answer(Host::Other, Harness::Copilot, Some(&routed)),
-            own
-        );
-        for h in [Harness::Claude, Harness::Codex, Harness::Pi] {
+        let failed = help("failing", current, token, 1);
+        for path in [failed, root.join("absent")] {
             assert_eq!(
-                launch_answer(Host::Linux, h, Some(&unrouted)),
-                answer(Host::Linux, h),
-                "{h}"
+                CopilotLaunch::read(Some(&path), true).unwrap_err().key(),
+                COPILOT_CAPABILITY_UNREAD,
+                "{path:?}"
             );
         }
         assert_eq!(

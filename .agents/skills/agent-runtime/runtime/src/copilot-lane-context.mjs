@@ -33,15 +33,13 @@
 // The hook runs apart from the session, so nothing orders its run before the
 // session's next agentStop, whose turn end would read the earlier record. So
 // every root event on a session whose hook scope resolves first leaves the
-// session's pending marker, `~/.cache/lane-mail/copilot-usage/<session id>`,
-// beside the lead records lane-mail-check keeps under `~/.cache/lane-mail`,
+// session's pending marker beside the lead records lane-mail-check keeps,
 // before any branch that can return, an unreadable reading included; the turn
 // end judges a session whose marker stands unmeasured, never its earlier
-// record as room. That directory is orch lib/lane-context.sh's
-// lane_context_copilot_pending_dir, which agent-runtime's trust step makes
-// and proves writable before a fleet lane starts, spelled again here as
-// PENDING_DIR; skills/orch/tests/copilot-lane-context.sh holds the two
-// spellings to the same directory. Only a run that exits 0 carrying the
+// record as room. Confined Copilot lanes use `.lane-mail` under the
+// session's mounted status directory. Other sessions use
+// `~/.cache/lane-mail`, which the trust step proves writable locally.
+// Only a run that exits 0 carrying the
 // newest root event removes the marker: a run that fails, or one a later event
 // overtook, readable or not, leaves it standing until a later reading is
 // recorded.
@@ -78,7 +76,11 @@ const HOOK_TIMEOUT_MS = 30000;
 
 const session = await joinSession({});
 const cwd = process.cwd();
-const PENDING_DIR = join(homedir(), ".cache", "lane-mail", "copilot-usage");
+const account = process.env.COPILOT_HOME;
+const cache = process.env.AGENT_RUNTIME_CONFINED === "1" && account
+  ? join(account, "lane-status", ".lane-mail")
+  : join(homedir(), ".cache", "lane-mail");
+const PENDING_DIR = join(cache, "copilot-usage");
 const pending = join(PENDING_DIR, session.sessionId);
 
 const logged = new Set();

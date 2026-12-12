@@ -2700,12 +2700,30 @@ impl Operation<'_> {
         Ok(())
     }
 
-    /// Mint the session id where the harness takes one, else read the
+    /// The absolute local CLI and the help facts that permit a worker's
+    /// confined route. Read before orch takes its admission lock.
+    pub fn copilot_launch(configured: Option<&Path>) -> Result<crate::confine::CopilotLaunch> {
+        crate::confine::CopilotLaunch::read(configured, true)
+    }
+
+    /// Mint the session id where the harness and its executable take one, else read the
     /// baseline of lead sessions for `cwd` under `home`. A store with no root
     /// is an empty baseline; one that could not be read refuses before any
     /// window opens.
-    pub fn session_floor(&self, harness: Harness, home: &Path, cwd: &Path) -> Result<SessionFloor> {
-        if harness.fixes_session_id() {
+    pub fn session_floor(
+        &self,
+        harness: Harness,
+        home: &Path,
+        cwd: &Path,
+        copilot: Option<&crate::confine::CopilotLaunch>,
+    ) -> Result<SessionFloor> {
+        let fixed = match harness {
+            Harness::Copilot => {
+                copilot.is_some_and(crate::confine::CopilotLaunch::fixes_session_id)
+            }
+            Harness::Claude | Harness::Codex | Harness::Pi => harness.fixes_session_id(),
+        };
+        if fixed {
             return Ok(SessionFloor::Fixed(session::fresh_session_id()?));
         }
         match session::lead_ids(harness, home, cwd) {

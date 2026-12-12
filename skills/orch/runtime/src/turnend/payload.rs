@@ -1,9 +1,8 @@
 //! The harness payload a turn end reads, and who made the call it
 //! describes: the lead, a subagent, or a caller the payload cannot name.
 //! Copilot's payloads name no agent, so its lead sessions are recorded,
-//! one file per session id under the user's cache, outside every source
-//! tree: a custom subagent's tool-call payloads carry its own session id and
-//! nothing else that names it.
+//! one file per session id: a custom subagent's tool-call payloads carry
+//! its own session id and nothing else that names it.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -249,9 +248,7 @@ fn session_alphabet(session: String) -> String {
 }
 
 /// Copilot's lead records and the pending reading markers its context
-/// extension leaves, both under the user's cache. An environment variable
-/// names no session here: a CLI launched from another Copilot session
-/// inherits that session's.
+/// extension leaves, keyed by the payload's session in the hook cache.
 pub struct Leads {
     dir: PathBuf,
     usage: PathBuf,
@@ -264,9 +261,17 @@ pub struct Note {
 }
 
 impl Leads {
-    /// The records under `home`, empty where `HOME` is unset.
-    pub fn under(home: &str) -> Leads {
-        let cache = PathBuf::from(format!("{home}/.cache/lane-mail"));
+    /// The context reader and turn end use the same cache: in a confined
+    /// Copilot lane its status directory belongs to its bound session.
+    /// Other callers keep their records in the user's cache.
+    pub(super) fn for_copilot(home: &str) -> Leads {
+        let account = std::env::var_os("COPILOT_HOME").filter(|value| !value.is_empty());
+        let cache = match (agent_runtime::confine::confined(), account) {
+            (true, Some(account)) => PathBuf::from(account)
+                .join(agent_runtime::context::COPILOT_STATUS_DIR)
+                .join(".lane-mail"),
+            _ => PathBuf::from(format!("{home}/.cache/lane-mail")),
+        };
         Leads {
             dir: cache.join("copilot-leads"),
             usage: cache.join("copilot-usage"),
@@ -275,7 +280,7 @@ impl Leads {
 
     /// The lead record of `session`; none for a payload naming no session.
     pub fn file(&self, session: &str) -> Option<PathBuf> {
-        (!session.is_empty()).then(|| self.dir.join(session))
+        agent_runtime::context::session_bound(session).then(|| self.dir.join(session))
     }
 
     /// The context reading `session`'s lead record keeps, the box of a
@@ -320,7 +325,7 @@ impl Leads {
     /// `session` is on its way to the record; none for a payload naming no
     /// session.
     pub fn pending(&self, session: &str) -> Option<PathBuf> {
-        (!session.is_empty()).then(|| self.usage.join(session))
+        agent_runtime::context::session_bound(session).then(|| self.usage.join(session))
     }
 
     /// Whether `session` is a lead this install recorded.
@@ -369,7 +374,7 @@ impl Leads {
 /// stands, which is what the prune reads.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the Copilot lead record's identity writer: the user's cache, outside every source tree and every workflow record"
+    reason = "the Copilot lead record's identity writer, outside every workflow record"
 )]
 fn touch(dir: &Path, file: &Path, now: SystemTime) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -387,7 +392,7 @@ fn touch(dir: &Path, file: &Path, now: SystemTime) -> Result<(), String> {
 /// names the file and the cause where it could not be emptied.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the emptying of a Copilot lead record whose reading could not be replaced, in the user's cache, outside every source tree and every workflow record"
+    reason = "the emptying of a Copilot lead record whose reading could not be replaced, outside every workflow record"
 )]
 fn empty(file: &Path) -> Result<(), String> {
     std::fs::File::create(file)
@@ -401,7 +406,7 @@ fn empty(file: &Path) -> Result<(), String> {
 /// cause in `causes`, and the walk goes on.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the prune of the Copilot lead records and pending markers in the user's cache, which no workflow record holds"
+    reason = "the prune of the Copilot lead records and pending markers, which no workflow record holds"
 )]
 fn prune_older(dir: &Path, now: SystemTime, causes: &mut Vec<String>) {
     let entries = match std::fs::read_dir(dir) {

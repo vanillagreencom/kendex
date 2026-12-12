@@ -99,7 +99,11 @@ fn copilot_cli(root: &Path, routed: bool) -> PathBuf {
         &path,
         format!(
             "#!/bin/sh
-echo '{help}'
+case \"$1\" in
+--help) printf '%s\\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
+help) echo '{help}' ;;
+*) exit 2 ;;
+esac
 "
         ),
     );
@@ -171,12 +175,24 @@ fn ready_names_a_host_without_the_confinement_and_its_fix() {
 fn ready_names_copilot_unconfined_only_where_its_cli_names_no_token_route() {
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    support::write_executable(&bin.join("bwrap"), "#!/bin/sh\nexit 0\n");
+    let path = support::tool_path(&[&bin]);
     for routed in [true, false] {
         let binaries = format!("copilot={}", copilot_cli(&root, routed).display());
-        let (lines, _) = ready_in(
+        let (lines, code) = ready_in(
             &root,
             &["--duty", "launch"],
-            &[("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_ref())],
+            &[
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_ref()),
+                ("PATH", path.as_ref()),
+            ],
+        );
+        assert_eq!(code, 0, "routed={routed}: {lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "ready duty=launch"),
+            "routed={routed}: {lines:?}"
         );
         assert_eq!(
             lines
@@ -186,6 +202,34 @@ fn ready_names_copilot_unconfined_only_where_its_cli_names_no_token_route() {
             "routed={routed}: {lines:?}"
         );
     }
+    let failed = root.join("copilot-failed");
+    support::write_executable(&failed, "#!/bin/sh\nexit 12\n");
+    let binaries = format!("copilot={}", failed.display());
+    let (lines, code) = ready_in(
+        &root,
+        &["--duty", "launch"],
+        &[
+            ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_ref()),
+            ("PATH", path.as_ref()),
+        ],
+    );
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line == "ready duty=launch"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line
+            .starts_with("confinement=refused harness=copilot cause=copilot-capability-unread ")
+            && line.ends_with("probe=exit-12")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("confinement=off harness=copilot ")),
+        "{lines:?}"
+    );
 }
 
 /// Readiness names the outside state link and its target. A stow-style

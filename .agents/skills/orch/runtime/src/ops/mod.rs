@@ -444,13 +444,29 @@ fn apply_request(
     transition_item: impl Fn(&mut Document) -> Result<Report>,
 ) -> Result<Applied> {
     let kind = target_kind(path, request)?;
+    // Keep the CLI's help process and wrapper trial outside the launch
+    // lock. The transition records the same program and capability the
+    // effect will use, including for a read-only lane.
+    let copilot = match (request, host.and_then(|host| host.accounts)) {
+        (Request::LaunchLane(r), Some(settings)) if r.local_copilot() => {
+            let copilot = crate::ready::copilot_launch(settings)?;
+            crate::ready::admit_launch(r, settings, Some(&copilot))?;
+            Some(copilot)
+        }
+        _ => None,
+    };
     let transition = || -> Result<Result<Applied>> {
         let joined = std::cell::Cell::new(false);
         let applied = journal::commit_with_handoff(path, locking, between, |doc| match kind {
             Kind::Item => transition_item(doc).map(|report| (report, None)),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
-                let report = fleet_transition(path, doc, request, env, host)?;
+                let report = match (request, host, &copilot) {
+                    (Request::LaunchLane(r), Some(host), Some(copilot)) => {
+                        lane::launch_lane(path, doc, r, env, host, Some(copilot))?
+                    }
+                    _ => fleet_transition(path, doc, request, env, host)?,
+                };
                 joined.set(matches!(report, Report::Joined(_)));
                 let handoff = match (request, &report) {
                     (Request::RequestTransfer(request), Report::RequestTransfer(transfer))
@@ -653,7 +669,11 @@ pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
     let duty = match request {
         Request::LaunchLane(r) => {
             admit_launch_key(&r.item, r.tracker.as_deref())?;
-            crate::ready::admit_launch(r, settings)?;
+            // A local Copilot admission passes the CLI read straight to
+            // its launch transition; all other launches keep their duty check here.
+            if !r.local_copilot() {
+                crate::ready::admit_launch(r, settings, None)?;
+            }
             None
         }
         Request::StartController(_) => Some(crate::ready::Duty::Controller),
@@ -865,7 +885,7 @@ pub fn fleet_transition(
     let host = || host.ok_or(Error::OpNotTransition { op: request.name() });
     match request {
         Request::CloseLane(_) => Err(Error::OpNotTransition { op: request.name() }),
-        Request::LaunchLane(r) => lane::launch_lane(path, doc, r, env, host()?),
+        Request::LaunchLane(r) => lane::launch_lane(path, doc, r, env, host()?, None),
         Request::ParkLane(r) => Ok(Report::ParkLane(Box::new(lane::park_lane(
             path, doc, r, env,
         )?))),

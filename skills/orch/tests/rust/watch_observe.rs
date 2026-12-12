@@ -16032,7 +16032,7 @@ fn copilot_stub(dir: &Path) -> PathBuf {
     write_executable(
         &path,
         format!(
-            "#!/bin/bash\n[ \"$1\" = --headless ] && exit 1\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --session-id ] && {{ id=\"${{2:-$id}}\"; shift; }}\n  shift\ndone\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
+            "#!/bin/bash\ncase \"${{1:-}}\" in --headless) exit 1 ;; --help|help) exit 0 ;; esac\nhome=\"${{COPILOT_HOME:-$HOME/.copilot}}\"\nid=\"s-$(basename \"$PWD\")\"\nwhile [ $# -gt 0 ]; do\n  [ \"$1\" = --session-id ] && {{ id=\"${{2:-$id}}\"; shift; }}\n  shift\ndone\nmkdir -p \"$home/session-state/$id\"\nprintf 'id: %s\\ncwd: %s\\n' \"$id\" \"$(pwd -P)\" > \"$home/session-state/$id/workspace.yaml\"\nprintf '%s\\n' '{{\"type\":\"user.message\"}}' > \"$home/session-state/$id/events.jsonl\"\nprintf '%s\\n' ' ~/work [⎇ main]' '{rule}' '❯ ' '{rule}'\nwhile IFS= read -r _line; do :; done\n"
         ),
     );
     path
@@ -16213,9 +16213,14 @@ fn a_copilot_lanes_prompt_carries_the_policy_cause_its_session_record_reports() 
     lane_driver!(server, fleet, readers, driver);
     // The pass's clock is the records' own stamp.
     let stamp = |granted: bool| -> u64 {
+        let previous = account.join("lane-status/s2.json");
+        let scoped = session.join("lane-status/s2.json");
+        std::fs::create_dir_all(scoped.parent().unwrap()).unwrap();
+        let s2 = write_record(&account, "s2", false);
+        std::fs::rename(previous, scoped).unwrap();
         [
             write_record(&account, "s1", granted),
-            write_record(&account, "s2", false),
+            s2,
             write_record(&account, &bound_session, false),
             write_record(&copilot_home, &homed_session, false),
         ]

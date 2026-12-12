@@ -2998,6 +2998,12 @@ fn start_controller_opens_the_first_controller_and_refuses_over_a_live_one() {
 /// into it and confirms the brief as that session's own first turn.
 #[test]
 fn a_copilot_controller_start_binds_the_session_it_opened_and_delivers_the_brief() {
+    for fixed_id in [true, false] {
+        copilot_controller_start(fixed_id);
+    }
+}
+
+fn copilot_controller_start(fixed_id: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = suite_runner(&server, "stub-confirm");
@@ -3019,11 +3025,26 @@ fn a_copilot_controller_start_binds_the_session_it_opened_and_delivers_the_brief
     let copilot = dir.path().join("copilot-bin").join("copilot");
     std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
     let argv = dir.path().join("copilot-argv");
+    let legacy_help = if fixed_id {
+        ""
+    } else {
+        let old = seat.join("session-state/0199c002-0000-7000-8000-000000000001");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(
+            old.join("workspace.yaml"),
+            format!(
+                "id: 0199c002-0000-7000-8000-000000000001\ncwd: {}\n",
+                cwd.display()
+            ),
+        )
+        .unwrap();
+        "[ \"$1\" = --help ] && { echo '  --resume <id>'; exit 0; }\n"
+    };
     write_executable(
         &copilot,
         format!(
             r#"#!/bin/bash
-{model_list}printf '%s\n' "$@" > '{argv}'
+{legacy_help}{model_list}printf '%s\n' "$@" > '{argv}'
 exec '{stub}' "$@"
 "#,
             model_list = copilot_at_par_model_list(None),
@@ -3060,6 +3081,11 @@ exec '{stub}' "$@"
         .collect();
     assert_eq!(turns, vec![json!("START HERE")], "{report}");
     let words = std::fs::read_to_string(&argv).unwrap();
+    assert_eq!(
+        words.lines().any(|word| word == "--session-id"),
+        fixed_id,
+        "{words}"
+    );
     assert!(
         words
             .lines()
@@ -17367,6 +17393,7 @@ fn a_copilot_successor_not_ready_records_the_session_it_opened() {
         &copilot_bin,
         "#!/bin/bash\n\
          [ \"$1\" = --headless ] && exit 1\n\
+         [ \"$1\" = --help ] && { echo '  --session-id <id>'; exit 0; }\n\
          [ \"$1\" = help ] && exit 0\n\
          while [ $# -gt 0 ]; do [ \"$1\" = --session-id ] && id=$2; shift; done\n\
          s=\"$COPILOT_HOME/session-state/$id\"\n\

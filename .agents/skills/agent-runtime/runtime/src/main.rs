@@ -424,7 +424,7 @@ fn copilot_token(home: &Path) -> Result<serde_json::Value> {
         }
         Err(unread) => {
             let error = Error::refused(
-                "copilot-token-unread",
+                launch::COPILOT_TOKEN_UNREAD,
                 &[
                     ("home", &home.display().to_string()),
                     ("status", unread.status),
