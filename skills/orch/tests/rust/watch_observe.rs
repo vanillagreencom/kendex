@@ -1354,6 +1354,7 @@ fn a_walled_lane_is_relaunched_once_under_auto_and_only_reported_under_ask() {
     );
     assert!(reset.relaunches.borrow().is_empty());
     let since = driver.now;
+    let baseline = driver.baseline.clone();
     let shared = lanes::watch_state_dir(&driver.settings.claim_store);
     let (legacy, _) = plant_marker(shared, &driver.state_dir, "gh-4", "KEN-4", since);
     let held = driver.pass(&state);
@@ -1373,6 +1374,8 @@ fn a_walled_lane_is_relaunched_once_under_auto_and_only_reported_under_ask() {
     );
     // The operator settled the old job, so the next wall can recover.
     std::fs::remove_file(&legacy).unwrap();
+    driver.now = since;
+    driver.baseline = baseline;
     lane_driver!(
         server,
         fleet,
@@ -7346,6 +7349,7 @@ fn a_stalled_cloud_lane_whose_directive_went_unanswered_is_closed_once_with_the_
         value: format!("aaa111|{}|{}||", digest(""), now - 3700),
     });
     let marker = hosted::close_marker_path(&driver.watch_files_dir(), "CC-1");
+    let baseline = driver.baseline.clone();
     let shared = lanes::watch_state_dir(&driver.settings.claim_store);
     let legacy = hosted::close_marker_path(shared, "CC-1");
     let request = shared.join("close-request.CC-1.json");
@@ -7376,6 +7380,8 @@ fn a_stalled_cloud_lane_whose_directive_went_unanswered_is_closed_once_with_the_
     }
     let past = json!({"item": "CC-1", "reason": "cloud-stall", "at": now, "launch": "2000-01-01T00:00:00Z"}).to_string();
     std::fs::write(&legacy, &past).unwrap();
+    driver.now = now;
+    driver.baseline = baseline;
     let closed = driver.pass(&state);
     assert_eq!(
         lines(&closed),
