@@ -6658,7 +6658,14 @@ fn report_refuses_invalid_arguments() {
             json!([["action", "due"], ["cause", "--succession"]]),
         ),
         (
-            &["write", "--state", f, "--repo", "owner/repo"],
+            &[
+                "write",
+                "--state",
+                f,
+                "--repo",
+                "owner/repo",
+                "--succession",
+            ],
             "report-summary",
             json!([["cause", "missing"]]),
         ),
