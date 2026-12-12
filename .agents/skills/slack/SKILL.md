@@ -69,7 +69,7 @@ What each verb does, every setting, and every keyed line: `slack --help`.
 
 ## Owner asks
 
-The owner answers an admitted ask in its Slack thread. Notices that reference a bound ask post there, including requests to explain a bare Linear close. A mailbox resolution closes the question. A delegated replacement can reuse the thread. Replies reach the latest question posted before them. [Journal parent pointers](schemas/journal.md#parent-pointers)
+The owner answers an admitted ask in its Slack thread. Notices that reference a bound ask post there by default, including requests to explain a bare Linear close. Use `--top-level` to post a linked notice at channel top level. A mailbox resolution closes the question. A delegated replacement can reuse the thread. Replies reach the latest question posted before them. [Journal parent pointers](schemas/journal.md#parent-pointers)
 
 [Set up `/asks` and App Home](README.md#slash-commands-and-the-home-tab) to use Jarvis's `owner-asks render`. App Home reads on open. A `/asks` reply is a snapshot.
 

@@ -457,12 +457,17 @@ class OwnerUnanswered(MailWorld):
 
     def test_top_level_progress_keeps_a_request_until_a_final_notice(self):
         text = "request for a top-level answer"
+        self.env = self.clocked(-180)
         request = self.owner(text, "--directive", "--delivery-id", "C1:1.0")
-        for message, options, listed in (("looking it up", ("--progress",), [text]),
-                                         ("here is the answer", (), [])):
+        since = datetime.datetime.fromtimestamp(self.base - 120, datetime.timezone.utc)
+        args = ("--root", self.home, "--since", since.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        self.assertEqual(self.check(*args), [])
+        for message, offset, options, listed in (("looking it up", -60, ("--progress",), [text]),
+                                                 ("here is the answer", -30, (), [])):
             with self.subTest(message=message):
+                self.env = self.clocked(offset)
                 self.mail(self.home, "notice", message, "--to", "owner", "--ref", request, "--top-level", *options)
-                self.assertEqual(self.check("--root", self.home), listed)
+                self.assertEqual(self.check(*args), listed)
 
     def test_a_file_in_the_window_represents_its_older_caption_with_progress(self):
         plain, self.env = self.env, self.clocked(-100)
