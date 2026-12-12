@@ -23,12 +23,13 @@ function selectClaudeCredentialStore(env = process.env) {
   const configSelector = env.CLAUDE_CONFIG_DIR ?? "";
   const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
   const keychainSelector = selector.normalize("NFC");
-  const fileDir = resolve(keychainSelector || defaultDir);
+  const fileDir = resolve(keychainSelector || defaultDir.normalize("NFC"));
   return {
     selector,
     keychainSelector,
     fileDir,
-    configDir: selector === configSelector ? fileDir : resolve(configSelector || defaultDir),
+    // Claude Code keeps global metadata under the original config spelling.
+    configDir: resolve(configSelector || defaultDir),
     legacyMetadataPath: !configSelector || !selector ? resolve(home, ".claude.json") : void 0
   };
 }
@@ -107,11 +108,11 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
     } };
   }
   if (!organizationUuid) return { kind: missing };
-  return { kind: "found", source: {
-    ...token,
-    organizationUuid,
-    credentialDir
-  } };
+  return {
+    kind: "found",
+    source: { ...token, organizationUuid, credentialDir },
+    ...keychainFailed ? { keychainFailed: true } : {}
+  };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;

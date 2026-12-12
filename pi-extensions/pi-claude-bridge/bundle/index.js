@@ -45261,12 +45261,13 @@ function selectClaudeCredentialStore(env = process.env) {
   const configSelector = env.CLAUDE_CONFIG_DIR ?? "";
   const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
   const keychainSelector = selector.normalize("NFC");
-  const fileDir = resolve2(keychainSelector || defaultDir);
+  const fileDir = resolve2(keychainSelector || defaultDir.normalize("NFC"));
   return {
     selector,
     keychainSelector,
     fileDir,
-    configDir: selector === configSelector ? fileDir : resolve2(configSelector || defaultDir),
+    // Claude Code keeps global metadata under the original config spelling.
+    configDir: resolve2(configSelector || defaultDir),
     legacyMetadataPath: !configSelector || !selector ? resolve2(home, ".claude.json") : void 0
   };
 }
@@ -45345,11 +45346,11 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
     } };
   }
   if (!organizationUuid) return { kind: missing };
-  return { kind: "found", source: {
-    ...token,
-    organizationUuid,
-    credentialDir
-  } };
+  return {
+    kind: "found",
+    source: { ...token, organizationUuid, credentialDir },
+    ...keychainFailed ? { keychainFailed: true } : {}
+  };
 }
 function nonEmptyString(value) {
   return typeof value === "string" && value.trim() ? value.trim() : void 0;
@@ -47469,17 +47470,18 @@ function prepareConnectorInventory(scope, connectorsEnabled, source, refresh) {
     if (!("renewal" in inventory)) return inventory;
     if (signal.aborted || !eligible()) return authenticationFailure;
     const { renewal: rejected } = inventory;
-    const readReplacement = () => {
+    const readReplacement = (afterRenewal = false) => {
       const read = readCredentials(source);
       if (read.kind !== "found") return read;
-      return sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken ? read : { kind: "missing" };
+      if (sameCredentialStore(read.source, rejected) && read.source.accessToken !== rejected.accessToken) return read;
+      return { kind: afterRenewal && read.keychainFailed ? "keychain" : "missing" };
     };
     let replacement = readReplacement();
     if (replacement.kind === "keychain") return keychainFailure;
     if (replacement.kind !== "found") {
       const outcome = await refresh(rejected.credentialDir, signal);
       if (signal.aborted || outcome === "cancelled") return authenticationFailure;
-      replacement = readReplacement();
+      replacement = readReplacement(true);
       if (replacement.kind === "keychain") return keychainFailure;
       if (replacement.kind !== "found") {
         const cause = outcome === "launch-failed" ? "refreshLaunch" : outcome === "timeout" ? "refreshTimeout" : "authentication";

@@ -80,11 +80,11 @@ describe("credential resolution", () => {
 		assert.deepEqual(reads, [join(accountStore, ".credentials.json"), join(accountStore, ".claude.json"), join(home, ".claude.json")]);
 	});
 
-	it("uses the NFC selector for Keychain and file paths", () => {
+	it("uses the NFC selector for credentials and the original config spelling for metadata", () => {
 		const decomposed = "/cafe\u0301";
 		const composed = resolve("/caf\u00e9");
 		const credentialPath = join(composed, ".credentials.json");
-		const metadataPath = join(composed, ".claude.json");
+		const metadataPath = join(resolve(decomposed), ".claude.json");
 		const env = { HOME: home, CLAUDE_CONFIG_DIR: decomposed };
 		const files = {
 			[credentialPath]: JSON.stringify({ claudeAiOauth: { accessToken: "normalized-tok" } }),
@@ -102,7 +102,25 @@ describe("credential resolution", () => {
 			accessToken: "normalized-tok", organizationUuid: "normalized-org", credentialDir: decomposed, credentialPath,
 		} });
 		assert.deepEqual(reads, ["Claude Code-credentials-a434c8fb"]);
-		assert.deepEqual(credentialCandidatePaths(env), [credentialPath, metadataPath]);
+		assert.deepEqual(credentialCandidatePaths(env), [credentialPath, join(composed, ".claude.json"), metadataPath]);
+	});
+
+	describe("normalizes the default credential directory when HOME is decomposed", () => {
+		const decomposedHome = resolve("/ho\u0301me");
+		const credentialPath = join(resolve("/h\u00f3me"), ".claude", ".credentials.json");
+		const files = {
+			[credentialPath]: JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
+			[join(decomposedHome, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "legacy-org" } }),
+		};
+		for (const [name, selectors] of [
+			["with both selectors unset", {}],
+			["with an empty secure-storage override", { CLAUDE_CONFIG_DIR: accountStore, CLAUDE_SECURESTORAGE_CONFIG_DIR: "" }],
+		]) {
+			it(name, () => {
+				const got = resolveFileOAuth((path) => files[path], { HOME: decomposedHome, ...selectors });
+				assert.deepEqual(got, { accessToken: "default-tok", organizationUuid: "legacy-org" });
+			});
+		}
 	});
 
 	it("uses the selected files when the macOS Keychain read fails", () => {
@@ -117,9 +135,11 @@ describe("credential resolution", () => {
 				[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
 				[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "default-org" } }),
 			};
-			assert.deepEqual(readClaudeOAuthSource((path) => files[path], env, options), { kind: "found", source: {
+			const result = readClaudeOAuthSource((path) => files[path], env, options);
+			assert.equal(result.kind, "found", keychain.kind);
+			assert.deepEqual(result.source, {
 				accessToken: "file-tok", organizationUuid: "file-org", credentialDir: accountStore, credentialPath,
-			} }, keychain.kind);
+			}, keychain.kind);
 			delete files[metadataPath];
 			assert.deepEqual(readClaudeOAuthSource((path) => files[path], env, options), { kind: "keychain" }, keychain.kind);
 			delete files[credentialPath];

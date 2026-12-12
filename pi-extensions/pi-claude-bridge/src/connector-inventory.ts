@@ -89,7 +89,7 @@ export type ClaudeOAuthCredentials = {
 
 export type ClaudeOAuthSource = ClaudeOAuthCredentials & { credentialDir: string; credentialPath?: string };
 type KeychainRead = { kind: "found"; raw: string } | { kind: "missing" } | { kind: "unavailable" };
-type ClaudeOAuthRead = { kind: "found"; source: ClaudeOAuthSource } | { kind: "missing" } | { kind: "keychain" };
+type ClaudeOAuthRead = { kind: "found"; source: ClaudeOAuthSource; keychainFailed?: true } | { kind: "missing" } | { kind: "keychain" };
 type ClaudeOAuthReadOptions = { platform?: NodeJS.Platform; readKeychain?: (service: string) => KeychainRead; store?: ClaudeCredentialStore };
 export const CLAUDE_KEYCHAIN_UNAVAILABLE = "Could not read your Claude sign-in from Keychain. Try again.";
 
@@ -157,12 +157,13 @@ export function selectClaudeCredentialStore(env: NodeJS.ProcessEnv = process.env
 	// choice of the default store, not as permission to try the config dir.
 	const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
 	const keychainSelector = selector.normalize("NFC");
-	const fileDir = resolve(keychainSelector || defaultDir);
+	const fileDir = resolve(keychainSelector || defaultDir.normalize("NFC"));
 	return {
 		selector,
 		keychainSelector,
 		fileDir,
-		configDir: selector === configSelector ? fileDir : resolve(configSelector || defaultDir),
+		// Claude Code keeps global metadata under the original config spelling.
+		configDir: resolve(configSelector || defaultDir),
 		legacyMetadataPath: !configSelector || !selector ? resolve(home, ".claude.json") : undefined,
 	};
 }
@@ -283,9 +284,11 @@ export function readClaudeOAuthSource(
 		} };
 	}
 	if (!organizationUuid) return { kind: missing };
-	return { kind: "found", source: {
-		...token, organizationUuid, credentialDir,
-	} };
+	return {
+		kind: "found",
+		source: { ...token, organizationUuid, credentialDir },
+		...(keychainFailed ? { keychainFailed: true } : {}),
+	};
 }
 
 function nonEmptyString(value: unknown): string | undefined {

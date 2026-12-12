@@ -253,7 +253,9 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 	for (const row of [
 		{ name: "renewal joins a background inventory read", prime: true, renew: true, calendar: true },
 		{ name: "managed renewal ignores the previous account’s secure-store override", unreadable: true, renew: true, calendar: true, retainedOverride: true },
-		{ name: "renewal can move the login from a file to Keychain", renew: true, calendar: true, keychain: true },
+		{ name: "renewal can move the login from a file to Keychain", renew: true, calendar: true, keychainAfterRenewal: "login" },
+		{ name: "renewal can use a fresh file login when Keychain becomes unavailable", renew: true, calendar: true, keychainAfterRenewal: "unavailable" },
+		{ name: "renewal reports unavailable Keychain when the remaining file token was rejected", cause: "keychain", keychainAfterRenewal: "unavailable" },
 		{ name: "the credential owner rejects the login", sdkRejection: true, cause: "authentication" },
 		{ name: "the renewed login has no Calendar", renew: true, cause: "calendar" },
 		{ name: "the renewed token is also rejected with an unreadable 401 body", renew: true, rejectReplacement: true, unreadable: true, cause: "authentication" },
@@ -263,7 +265,12 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 		await t.test(row.name, async (t) => {
 			const entered = Promise.withResolvers();
 			const rejected = Promise.withResolvers();
-			let renewedInKeychain = false;
+			let renewalFinished = false;
+			const readKeychain = row.keychainAfterRenewal ? () => {
+				if (!renewalFinished) return { status: 44 };
+				if (row.keychainAfterRenewal === "login") return keychainLogin("renewed-fixture");
+				return { error: Object.assign(new Error(), { code: "ETIMEDOUT" }), status: null };
+			} : undefined;
 			const { root, turn, fetch, setEnv, setProvider } = fixture(t, [calendar], (_url, { headers }) => {
 				if (headers.Authorization === "Bearer offline-fixture" || headers.Authorization === "Bearer alternate-fixture") {
 					entered.resolve();
@@ -271,7 +278,7 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 				}
 				assert.equal(headers.Authorization, "Bearer renewed-fixture");
 				return row.rejectReplacement ? rejectedInventory(row.unreadable) : Response.json({ results: row.calendar ? [calendar] : [gmail] });
-			}, row.keychain ? () => renewedInKeychain ? keychainLogin("renewed-fixture") : { status: 44 } : undefined);
+			}, readKeychain);
 			const other = join(root, "different-profile");
 			mkdirSync(other);
 			setEnv({ CLAUDE_CODE_OAUTH_TOKEN: "offline-fixture" });
@@ -303,8 +310,10 @@ test("required Calendar renews a rejected Claude token before resolving the inve
 								throw new Error("fixture renewal process exited");
 							}
 							yield { type: "result", subtype: "success" };
-							if (row.keychain) renewedInKeychain = true;
-							else if (row.renew) writeFileSync(join(options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+							renewalFinished = true;
+							if (row.renew && row.keychainAfterRenewal !== "login") {
+								writeFileSync(join(options.env.CLAUDE_SECURESTORAGE_CONFIG_DIR, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "renewed-fixture" } }));
+							}
 						},
 					};
 				}
