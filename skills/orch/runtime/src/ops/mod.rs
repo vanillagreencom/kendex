@@ -431,6 +431,7 @@ pub fn preflight_local_copilot(
 }
 
 fn read_copilot_launch(launch: &LaunchLane, settings: &Settings) -> Result<CopilotLaunch> {
+    lane::check_launch_fields(launch)?;
     let copilot = crate::ready::copilot_launch(settings)?;
     crate::ready::admit_launch(launch, settings, Some(&copilot))?;
     Ok(copilot)

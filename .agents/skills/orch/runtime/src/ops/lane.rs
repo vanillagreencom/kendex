@@ -1687,14 +1687,8 @@ fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
     no_live_harness(lane, ids)
 }
 
-pub(super) fn launch_lane(
-    path: &Path,
-    doc: &mut Document,
-    r: &LaunchLane,
-    env: &Env,
-    host: &Host,
-    copilot: Option<&confine::CopilotLaunch>,
-) -> Result<Report> {
+/// The request's stated fields can be judged before running any local CLI.
+pub(super) fn check_launch_fields(r: &LaunchLane) -> Result<(Harness, &str)> {
     // A lane runs in a tmux window, on this machine or over ssh, or as a
     // cloud session; a kind nothing builds or another surface is refused
     // before any intent persists.
@@ -1729,6 +1723,18 @@ pub(super) fn launch_lane(
     // The repository a lane records reaches `repos/<repo>/` paths and a
     // provider's clone: one GitHub never issues is refused before any intent.
     launch_repo(r.repo.as_deref())?;
+    Ok((harness, kind))
+}
+
+pub(super) fn launch_lane(
+    path: &Path,
+    doc: &mut Document,
+    r: &LaunchLane,
+    env: &Env,
+    host: &Host,
+    copilot: Option<&confine::CopilotLaunch>,
+) -> Result<Report> {
+    let (harness, kind) = check_launch_fields(r)?;
     let cloud = kind == CLOUD_KIND;
     // The cap the request's kind is bounded by: a cloud session the cloud
     // cap, every other lane the lane cap, judged here before the transition

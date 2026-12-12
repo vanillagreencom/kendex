@@ -252,11 +252,10 @@ fn a_launch_never_confirms_when_its_harness_execs_a_shell_before_capture() {
 
     // The harness stays foreground until the test releases it through the
     // terminal. The shell that replaces it draws Copilot's framed composer.
-    // This stand-in is its own, not a fixture, so it answers the launch's
-    // model-list read (`--headless`) itself, as every Copilot fixture does.
-    write_executable(
+    // The stand-in answers the model-list read before it waits for input.
+    write_copilot_survivor(
         &dir.path().join("copilot-bin/copilot"),
-        "#!/bin/bash\n[ \"$1\" = --headless ] && exit 1\nread -r _ || exit 1\nPS1=$'❯\\n──────────' exec bash --noprofile --norc -i\n",
+        "[ \"$1\" = --headless ] && exit 1\nread -r _ || exit 1\nPS1=$'❯\\n──────────' exec bash --noprofile --norc -i\n",
     );
     let fifo = dir.path().join("capture.fifo");
     mkfifo(&fifo);
@@ -4875,6 +4874,21 @@ fn a_close_whose_validation_root_is_unreadable_holds_the_validation_owed() {
     }
 }
 
+fn write_copilot_survivor(path: &Path, body: &str) {
+    // A legacy Copilot launch still exercises the unconfined pane path.
+    write_executable(
+        path,
+        format!(
+            r#"#!/bin/bash
+if [ "${{1:-}} ${{2:-}}" = '--no-auto-update --help' ]; then
+  printf '%s\n' '  --resume <id>'
+  exit 0
+fi
+{body}"#
+        ),
+    );
+}
+
 /// A Copilot CLI lane's launch world for a row whose harness must outlive
 /// its killed pane: only an unconfined harness can, since a confined one
 /// ends with its wrapper. The account with its lane-mail hooks, hooks
@@ -4891,10 +4905,11 @@ fn copilot_survivor(
     plant_hooks_off(tools, json!({"stdout": r#"{"switched_off_by": null}"#}));
     let bin = dir.join("copilot-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_executable(
-        &bin.join("copilot"),
-        std::fs::read_to_string(stub("stub-survivor")).unwrap(),
-    );
+    let survivor = std::fs::read_to_string(stub("stub-survivor")).unwrap();
+    let body = survivor
+        .strip_prefix("#!/bin/bash\n")
+        .expect("the survivor fixture runs under Bash");
+    write_copilot_survivor(&bin.join("copilot"), body);
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     fleet_origin(&[runner.state_dir()]);
@@ -15383,6 +15398,11 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-record");
     runner.init_fleet();
+    let copilot = format!(
+        "copilot={}",
+        fixtures().join("stub-confirm/copilot").display()
+    );
+    let copilot_env = [("AGENT_RUNTIME_HARNESS_BINARIES", copilot.as_str())];
     // Each home is refused by agent-runtime's trust preparation over its
     // planted file. A Claude config that is not JSON names the parser's cause
     // and no detail of its own. A Copilot home whose `EXTENSIONS` flag is off,
@@ -15429,7 +15449,12 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
         request["harness"] = json!(harness);
         request["account"] = json!(account.display().to_string());
         let panes_before = server.panes().len();
-        let report = effect_report(&runner.op_fleet(&request));
+        let env = if harness == "copilot" {
+            copilot_env.as_slice()
+        } else {
+            &[]
+        };
+        let report = effect_report(&runner.op_fleet_env(&request, env));
         let observation = &report["intent"]["observation"];
         assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
         assert_eq!(observation["cause"], key, "{item}: {report}");
