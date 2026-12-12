@@ -297,7 +297,7 @@ Record whether `autoMergeRequest` is set.
    ```
 
    - `args` are the worktree skill's own push flags, passed as written.
-   - The branch push rebases onto the updated base where that base needs it. Where the candidate's judged declaration, the settings files its commit tracks or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
+   - The branch push rebases onto the updated base where that base needs it. Where the candidate's judged declaration, its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
    - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 

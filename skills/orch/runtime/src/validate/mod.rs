@@ -776,11 +776,12 @@ fn committed_files(
     Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
 }
 
-/// The rungs a candidate `commit` is judged from: the settings files it
-/// tracks, the private env file of the checkout `settings` were read in
+/// The rungs a candidate `commit` is judged from: its tracked settings,
+/// the publisher's untracked .kendex/settings.toml and private env file,
 /// and the caller's environment.
 struct Rungs {
     files: std::collections::BTreeMap<String, String>,
+    local: Vec<(String, String)>,
     private: Vec<(String, String)>,
     environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
@@ -789,6 +790,7 @@ impl Rungs {
     fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
         Ok(Rungs {
             files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
+            local: publisher_settings_override(settings)?,
             private: settings.private_env_values()?,
             environment: std::env::vars_os().collect(),
         })
@@ -800,11 +802,10 @@ impl Rungs {
     /// and memory cap stay the publisher's: a candidate tree or settings
     /// file that names another never runs under the publisher.
     fn declaration(&self, settings: &Settings) -> Settings {
-        let declared = crate::settings::ValidateSettings::judged(
-            &self.files,
-            &self.private,
-            &self.environment,
-        );
+        let mut files = self.files.clone();
+        files.extend(self.local.iter().cloned());
+        let declared =
+            crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment);
         let publisher = &settings.validate;
         let mut judged = settings.clone();
         judged.validate = crate::settings::ValidateSettings {
@@ -818,13 +819,39 @@ impl Rungs {
     }
 }
 
+/// The publisher's untracked project override. A tracked file supplies
+/// validation settings through the candidate commit.
+fn publisher_settings_override(settings: &Settings) -> Result<Vec<(String, String)>> {
+    use agent_runtime::settings::{read_text, settings_text};
+
+    const NAME: &str = ".kendex/settings.toml";
+    let publisher = &settings.roots.project;
+    let path = publisher.join(NAME);
+    if !settings.private_env {
+        return Ok(Vec::new());
+    }
+    let Some(text) = read_text(&path)? else {
+        return Ok(Vec::new());
+    };
+    let read = "publisher-settings-unreadable";
+    let mut diagnostic = String::new();
+    let listed = git(publisher, read, &["ls-files", "--", NAME], &mut diagnostic)?.ok_or(
+        Error::ValidateUnreadable {
+            read,
+            cause: diagnostic,
+        },
+    )?;
+    if listed.is_empty() {
+        Ok(settings_text(&path, &text)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 /// The publisher's settings judging the candidate `commit` checked out at
-/// `worktree` ([`Rungs`]). An untracked settings file is never read. The
-/// private env file read is the one in the checkout `settings` were read
-/// in: where that is another checkout, the candidate's own is never read;
-/// where it is the candidate's own checkout, that file is the publisher's,
-/// and a gated branch publication from there refuses
-/// `publisher-is-candidate`.
+/// `worktree` ([`Rungs`]). Local overrides come from the checkout
+/// `settings` were read in. A gated branch publication from the
+/// candidate's own checkout refuses `publisher-is-candidate`.
 pub(crate) fn candidate_settings(
     settings: &Settings,
     worktree: &Path,

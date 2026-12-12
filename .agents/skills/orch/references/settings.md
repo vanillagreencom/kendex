@@ -17,9 +17,11 @@ The runtime reads each key from the first of these that sets it:
 - Commit shared defaults in `kendex.settings.toml`.
 - Put a secret or a personal override in the private env file.
 
-A publication judges the candidate's validation keys (`DEV_VALIDATE_*`) and its delivery from these layers as the candidate's worktree holds them. Every program the publication runs stays the publisher's.
+A publication proof check reads each validation key (`DEV_VALIDATE_*`) from the first source that sets it. It reads the caller's environment, the publisher's private env file, the publisher's untracked `.kendex/settings.toml` and the candidate commit's tracked settings files in that order. With `--no-private-env` it reads only the caller's environment. Delivery and the programs the publisher runs come from the publisher's settings.
 
-A branch publication sent from the candidate's own worktree first reads only the settings files the candidate's commit tracks, under the caller's own environment, with `--no-private-env` reading only the environment. Where they declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, it refuses `selector-worker-unproved` with `cause=publisher-is-candidate`, whatever the worktree's private env file or untracked settings files say.
+For an ordinary branch push, the selector gate holds if the judged declaration, the candidate commit's tracked settings, the base tip's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`. The publisher reads the base at its remote-tracking tip. A failed GitHub default-branch lookup refuses `selector-worker-unproved` with `cause=unread` and names the `publication-base` read.
+
+When the candidate worktree sends the request, its settings are the publisher's settings. A gated branch push from there refuses `selector-worker-unproved` with `cause=publisher-is-candidate`.
 
 The private env file is read as data and never run, one `KEY=VALUE` line at a time, with an optional leading `export`. Its two readers differ on a value outside a plain form:
 

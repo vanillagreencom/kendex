@@ -2024,6 +2024,90 @@ esac
     }
 
     #[test]
+    fn the_publishers_untracked_settings_can_supply_the_selector() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        let local = repo.main.join(".kendex");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(
+            local.join("settings.toml"),
+            "[env]\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n",
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let request = json!({
+            "op": "record-push",
+            "mode": "branch",
+            "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line
+                    .split_whitespace()
+                    .any(|field| field == "cause=unproved"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
+    fn an_unreadable_github_default_branch_cannot_open_the_publication_gate() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        let original_base = git(&repo.wt, &["rev-parse", "origin/main"]);
+        let settings = "kendex.settings.toml";
+        let names = "[env]\nWORKTREE_BASE_DIR = \"../trees\"\n";
+        let gated = format!(
+            "{names}DEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n"
+        );
+        git(&repo.main, &["branch", "old-default", &original_base]);
+        git(&repo.main, &["push", "-q", "origin", "old-default"]);
+        commit(&repo.main, settings, &gated, "adopt the selector");
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        // The publisher's settings do not declare the gate. Its only
+        // declaration is on the new default branch's tracked settings.
+        fs::write(repo.main.join(settings), names).unwrap();
+        commit(&repo.wt, settings, names, "drop the branch override");
+        git(&repo.wt, &["fetch", "-q", "origin"]);
+        git(
+            &repo.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/old-default",
+            ],
+        );
+        write_executable(
+            &repo.root.join("bin/gh"),
+            "#!/bin/sh\ncase \"$1 $2\" in\n'repo view') echo fixture/publication ;;\n'pr list') exit 0 ;;\n*) exit 1 ;;\nesac\n",
+        );
+        repo.record(json!({}));
+        let request = json!({
+            "op": "record-push",
+            "mode": "branch",
+            "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line.contains("cause=unread")
+                && line.contains("publication-base:")
+                && line.contains("default-branch: unreadable repo=fixture/publication"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
     fn a_field_the_mode_cannot_honour_refuses_before_any_push() {
         let repo = Repo::new("KEN-1", "");
         repo.record(json!({}));

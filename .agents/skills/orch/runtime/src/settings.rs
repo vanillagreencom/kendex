@@ -586,12 +586,9 @@ impl ValidateSettings {
         }
     }
 
-    /// The validation declaration that judges a candidate: the settings
-    /// `files` its commit tracks, then `private`, the publisher's own
-    /// private env file, then the caller's `environment`, the later
-    /// outranking, as [`shared::layered`] orders those rungs. An untracked
-    /// settings file is no rung: a worker writes one in its checkout
-    /// without a commit.
+    /// The validation declaration from `files`, then `private`, then the
+    /// caller's `environment`, the later outranking, as [`shared::layered`]
+    /// orders those rungs.
     pub(crate) fn judged(
         files: &BTreeMap<String, String>,
         private: &[(String, String)],
