@@ -974,10 +974,6 @@ fn a_restack_check_skips_only_a_clean_or_changelog_only_merge_of_the_passed_tree
         w.restack_check(&base, &[]),
         retest("path-unconflicted path=upstream.txt")
     );
-    let red = w.local(&["--fresh"], &[("DEV_VALIDATE_CMD", "false")]);
-    assert_eq!(red.status.code(), Some(1), "{}", stderr(&red));
-    assert_eq!(w.restack_check(&base, &[]), retest("newer-red"));
-
     // A changelog conflict, each side's entry kept.
     let w = World::new();
     let fork = w.commit_files(&[("CHANGELOG.md", CHANGELOG)]);
@@ -3496,6 +3492,125 @@ fn last_pass_reads_recorded_snapshots_and_later_red_or_unknown_order_invalidates
 }
 
 #[test]
+fn a_ci_pass_dates_red_runs_without_proving_a_restack() {
+    for (case, local, ci, red_start, older_start, stopped, cause) in [
+        (
+            "CI-only pass after a stopped run",
+            false,
+            ("3", ""),
+            "2",
+            None,
+            true,
+            "no-passing-run",
+        ),
+        (
+            "scoped CI pass after a failed run",
+            false,
+            ("3", "scoped=true\n"),
+            "2",
+            None,
+            false,
+            "no-passing-run",
+        ),
+        (
+            "red after local and CI passes",
+            true,
+            ("2", ""),
+            "3",
+            None,
+            false,
+            "newer-red",
+        ),
+        (
+            "red between local and CI passes",
+            true,
+            ("3", ""),
+            "2",
+            None,
+            false,
+            "red-run",
+        ),
+        (
+            "newest red between local and CI passes despite directory names",
+            true,
+            ("4", ""),
+            "3",
+            Some("2"),
+            false,
+            "red-run",
+        ),
+        (
+            "red with unreadable start",
+            false,
+            ("3", ""),
+            "unknown",
+            None,
+            false,
+            "red-order-unproved",
+        ),
+        (
+            "CI pass with unreadable start",
+            true,
+            ("unknown", ""),
+            "2",
+            None,
+            false,
+            "red-order-unproved",
+        ),
+    ] {
+        let w = World::new();
+        let write_run = |name, mode, start, scope, exit| {
+            let dir = w.worktree.join(format!("tmp/dev-validate-{name}"));
+            fs::create_dir(&dir).unwrap();
+            fs::write(
+                dir.join("start"),
+                format!("validate-mode={mode}\nstart={start}\nhead=H\ntree=T\n{scope}"),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("exit"),
+                format!("guard-exit={exit} at=2026-01-01T00:00:00Z\n"),
+            )
+            .unwrap();
+            dir
+        };
+        if local {
+            write_run("local", "full", "1", "", 0);
+        }
+        write_run("ci", "ci", ci.0, ci.1, 0);
+        let red = write_run("red", "full", red_start, "", 1);
+        if let Some(start) = older_start {
+            write_run("ci-z-older", "ci", start, "", 0);
+            write_run("red-z-older", "full", start, "", 1);
+        }
+        if stopped {
+            fs::write(red.join("stop"), "stop-requested\n").unwrap();
+        }
+
+        let wt = w.worktree.to_str().unwrap();
+        let restack = w.entry(
+            &["--restack-check", "--worktree", wt, "--base", "HEAD"],
+            &[],
+        );
+        let last = w.entry(&["--last-pass", "--worktree", wt], &[]);
+        let answer = text(&restack);
+        let last_answer = text(&last);
+        let (pass_state, dir) = if cause == "no-passing-run" {
+            ("none", "")
+        } else {
+            ("red", red.to_str().unwrap())
+        };
+        assert_eq!(restack.status.code(), Some(1), "{case}: {answer}");
+        assert_eq!(field(&answer, "restack"), "retest", "{case}: {answer}");
+        assert_eq!(field(&answer, "cause"), cause, "{case}: {answer}");
+        assert_eq!(field(&answer, "run-dir"), dir, "{case}: {answer}");
+        assert_eq!(last.status.code(), Some(1), "{case}: {last_answer}");
+        assert_eq!(field(&last_answer, "last-pass"), pass_state, "{case}");
+        assert_eq!(field(&last_answer, "run-dir"), dir, "{case}: {last_answer}");
+    }
+}
+
+#[test]
 fn reuse_of_the_real_pass_ends_after_a_later_failed_or_unfinished_attempt_on_that_tree() {
     for missing in ["cmd", "paths", "start"] {
         let w = World::new();
@@ -3716,7 +3831,12 @@ fn conflict_worker_failures_veto_reuse_and_restack_skip() {
         let answer = text(&restack);
         if veto {
             assert_eq!(restack.status.code(), Some(1), "{case}: {answer}");
-            assert_eq!(field(&answer, "cause"), "newer-red", "{case}: {answer}");
+            let cause = if later {
+                "newer-red"
+            } else {
+                "red-order-unproved"
+            };
+            assert_eq!(field(&answer, "cause"), cause, "{case}: {answer}");
             assert_eq!(
                 field(&answer, "run-dir"),
                 attempted.to_str().unwrap(),

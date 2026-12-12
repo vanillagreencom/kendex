@@ -934,7 +934,7 @@ pub fn restack(
     };
     let run = match files::last_pass(worktree)? {
         files::LastPass::Pass(run) => run,
-        files::LastPass::Red(dir) => return Ok(retest("newer-red", None, Some(&dir))),
+        files::LastPass::Red { dir, cause } => return Ok(retest(cause, None, Some(&dir))),
         files::LastPass::None => return Ok(retest("no-passing-run", None, None)),
     };
     let dir = Some(run.dir.as_path());
