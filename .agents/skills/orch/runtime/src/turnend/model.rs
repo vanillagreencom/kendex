@@ -367,8 +367,12 @@ pub(super) struct HostedCaller {
     pub leader: agent_runtime::process::Identity,
 }
 
-/// The hosted launch, only when its live recorded group serves this caller.
-pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String> {
+pub(super) struct HostedLaunch {
+    record: serde_json::Map<String, Value>,
+    pub file: PathBuf,
+}
+
+pub(super) fn hosted_launch(lane: &Lane) -> Result<Option<HostedLaunch>, String> {
     let Some(record) = launch_record(lane)? else {
         return Ok(None);
     };
@@ -378,6 +382,14 @@ pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String>
     if !std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()) {
         return Err(format!("{}: no regular identity file", file.display()));
     }
+    Ok(Some(HostedLaunch { record, file }))
+}
+
+/// The hosted launch, only when its live recorded group serves this caller.
+pub(super) fn hosted_caller(lane: &Lane) -> Result<Option<HostedCaller>, String> {
+    let Some(HostedLaunch { record, file }) = hosted_launch(lane)? else {
+        return Ok(None);
+    };
     let reading = agent_runtime::group::reading(&file, Some(std::process::id()))
         .map_err(|e| e.to_string())?;
     if reading["reading"] != "live" || reading["member"] != true {

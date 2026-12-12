@@ -10,16 +10,19 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::effects::Target;
+use agent_runtime::harness::Harness as NativeHarness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::journal::Env;
-use agent_runtime::process::Identity;
-use agent_runtime::reading::Reading;
+use agent_runtime::process::{self, Identity};
+use agent_runtime::reading::{Reading, Unreadable};
 use agent_runtime::record::Locking;
+use agent_runtime::{group, rows};
 
-use super::answer::Said;
-use super::marks;
+use super::answer::{Harness, Said};
 use super::payload::{Caller, Payload};
 use super::{Answer, Arm, Flow, Turn, Vars};
+use super::{marks, model};
 use crate::marker;
 use crate::ops::store::{self, Write};
 use crate::send;
@@ -220,12 +223,11 @@ impl Lane {
     /// record's launch process stands on the call's ancestor chain with no
     /// other harness process between and still runs, so a native session
     /// change in that process keeps the lane's mail and a job the lead's
-    /// shell started gets none. A record naming no session, no fleet record
-    /// and no record for the item leave the call the lead's, since the
-    /// launch binds it; a launch naming no process while the record names a
-    /// session is a relaunch in flight, whose mail waits for its confirm. A
-    /// process table that cannot be read leaves the call the lead's, noted,
-    /// so a host fault never silences the lane. The lead's own session start
+    /// shell started gets none. Hosted Claude and Codex launches record
+    /// their lead on the worker, where fleet state may be absent. Before a
+    /// fleet binds a native session, its recorded Claude or Codex process
+    /// can already identify the lead. A relaunch with a recorded session
+    /// and no process waits for confirmation. The lead's own session start
     /// from a cleared session is kept on the item record for the watch to
     /// bind the lane record to.
     pub(super) fn seat(&self, turn: &mut Turn, vars: &Vars, payload: &Payload) -> Flow<Seat> {
@@ -234,6 +236,23 @@ impl Lane {
         };
         if !self.launched(turn)? {
             return Ok(Seat::Lead);
+        }
+        let native = match (turn.harness, &turn.arm) {
+            // A model switch has its own predecessor check and diagnostics.
+            (_, Some(Arm::ModelSwitch)) => None,
+            (Harness::Claude, _) => Some(NativeHarness::Claude),
+            (Harness::Codex, _) => Some(NativeHarness::Codex),
+            (Harness::Pi | Harness::Copilot | Harness::Unlisted, _) => None,
+        };
+        if let Some(harness) = native {
+            match hosted_seat(self, turn, vars, harness) {
+                Ok(Some(seat)) => return Ok(seat),
+                Ok(None) => {}
+                Err(cause) => {
+                    turn.note(&Said::LaneLeadUnjudged, &cause);
+                    return Ok(Seat::Elsewhere);
+                }
+            }
         }
         let settings = match marks::marks_settings(turn, &self.root, vars.private_env) {
             Ok(settings) => settings,
@@ -244,18 +263,16 @@ impl Lane {
             Ok(None) => return Ok(Seat::Lead),
             Err(e) => return Ok(Seat::Unread(e.to_string())),
         };
-        let Some(bound) = record
-            .session_id
-            .as_deref()
-            .filter(|bound| !bound.is_empty())
-        else {
-            return Ok(Seat::Lead);
-        };
-        if bound == payload.session {
+        let bound = record.session_id.as_deref().filter(|id| !id.is_empty());
+        if bound == Some(payload.session.as_str()) || (bound.is_none() && native.is_none()) {
             return Ok(Seat::Lead);
         }
         let Some(served) = send::lead_call(&settings, &record) else {
-            return Ok(Seat::Elsewhere);
+            return Ok(if bound.is_none() {
+                Seat::Lead
+            } else {
+                Seat::Elsewhere
+            });
         };
         let launch = match served {
             Reading::Live(launch) => launch,
@@ -265,7 +282,7 @@ impl Lane {
                 return Ok(Seat::Lead);
             }
         };
-        if cleared_start(turn, payload) && !payload.session.is_empty() {
+        if bound.is_some() && cleared_start(turn, payload) && !payload.session.is_empty() {
             rebind(turn, &settings, &self.root, item, &payload.session, &launch);
         }
         Ok(Seat::Lead)
@@ -313,6 +330,51 @@ impl Lane {
             }
         }
     }
+}
+
+/// The worker's launch records the harness it execs. Group membership alone
+/// also includes a session started by the lead's shell, so use the first
+/// harness on this hook's parent chain and verify the recorded start.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the recorded hosted lead's liveness; this hook signals nothing"
+)]
+fn hosted_seat(
+    lane: &Lane,
+    turn: &mut Turn,
+    vars: &Vars,
+    harness: NativeHarness,
+) -> Result<Option<Seat>, String> {
+    let Some(model::HostedLaunch { file, .. }) = model::hosted_launch(lane)? else {
+        return Ok(None);
+    };
+    let Some(leader) = group::read(&file).map_err(|error| error.to_string())? else {
+        return Ok(Some(Seat::Elsewhere));
+    };
+    let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
+    if !served_by_harness(&settings, harness, leader.pid).map_err(|error| error.cause.to_owned())? {
+        return Ok(Some(Seat::Elsewhere));
+    }
+    match process::still_runs(&leader) {
+        Reading::Live(_) => Ok(Some(Seat::Lead)),
+        Reading::Gone => Ok(Some(Seat::Elsewhere)),
+        Reading::Unreadable { cause } => Err(cause.to_owned()),
+    }
+}
+
+pub(super) fn served_by_harness(
+    settings: &Settings,
+    harness: NativeHarness,
+    pid: u32,
+) -> Result<bool, Unreadable> {
+    let target = Target::new(&settings.engine.harness_binaries, harness).ok();
+    let is_harness = |name: &str| {
+        NativeHarness::ALL
+            .iter()
+            .any(|harness| harness.owns_process(name))
+            || target.as_ref().is_some_and(|target| target.owns(name))
+    };
+    rows::served_by_here(pid, &is_harness)
 }
 
 fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {
