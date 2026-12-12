@@ -364,11 +364,11 @@ Options:
                   clean tree whose branch is an ancestor of its remote
                   branch, whose commits another machine pushed, first
                   fast-forwards to it (worktree-reuse-fast-forward).
-                  A clean tree at its remote branch's head stays there,
-                  unrebased, until the next push rebases it; --restack,
-                  --replay and --keep-on-conflict without --keep-published
-                  rebase it. Any other clean
-                  tree rebases onto origin/<default>. A clean tree also
+                  With plain --reuse, a clean tree at its published head
+                  stays there until the next push rebases it. Plain reuse
+                  rebases other clean trees onto origin/<default>.
+                  --restack and --replay request a rewrite. See
+                  --keep-on-conflict for guarded reuse. A clean tree also
                   refreshes setup. With
                   WORKTREE_SETUP_CMD set, a dirty tree refreshes setup and
                   runs that command before returning, without rebasing. The
@@ -393,8 +393,9 @@ Options:
                   policies that reject 'git rebase'
   --keep-on-conflict
                   Use with --reuse to bring the tree onto origin/<default>.
-                  A clean branch proved to have no local or published
-                  commits beyond the fetched base fast-forwards locally.
+                  A clean branch behind the fetched base fast-forwards
+                  locally when every configured remote answers and the
+                  base contains its local tip and all published tips.
                   Other clean branches rebase when they need the base,
                   unless --keep-published applies or the branch already
                   merged. Exit 0 means HEAD contains the base, the branch
@@ -408,8 +409,9 @@ Options:
                   A caller that needs the base must stop on exit 76.
   --keep-published
                   With --keep-on-conflict: keep a clean tree at its
-                  published head when it carries work beyond the fetched
-                  base. Exit 0 skips the rebase and leaves no rebase map
+                  published head when guarded reuse cannot prove all its
+                  tips are in the fetched base. This kept-head case exits
+                  0 and creates no rebase map. --replay requests a rewrite
   --hosted        The create runs for a hosted lane, on a clone that holds one
                   lane worktree: a new tree lands at
                   ../.worktrees/<checkout-name>/<WORKTREE_HOSTED_NAME> beside

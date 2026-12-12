@@ -2232,6 +2232,7 @@ fetch_ownership_remote() {
 # arrays scanned linearly; it stays tiny (one entry per reachable remote).
 OWNERSHIP_REMOTE_HEAD_NAMES=()
 OWNERSHIP_REMOTE_HEAD_REFS=()
+OWNERSHIP_REMOTE_HEADS_COMPLETE=false
 
 ownership_heads_for_remote() {
   local remote="$1" i
@@ -2246,14 +2247,16 @@ ownership_heads_for_remote() {
 
 discover_ownership_remote_heads() {
   local remotes=()
-  local remote="" output="" have_origin=false i
+  local remote="" output="" configured_remotes="" have_origin=false complete=true i
+  OWNERSHIP_REMOTE_HEADS_COMPLETE=false
+  configured_remotes="$(git -C "$PROJECT_ROOT" remote)" || complete=false
   while IFS= read -r remote; do
     [[ -n "$remote" ]] || continue
     remotes+=("$remote")
     if [[ "$remote" == "origin" ]]; then
       have_origin=true
     fi
-  done < <(git -C "$PROJECT_ROOT" remote)
+  done <<<"$configured_remotes"
   if [[ "$have_origin" != true ]]; then
     worktree_message origin-required "origin" "Error: Remote 'origin' is required for authoritative worktree ownership discovery." >&2
     return 1
@@ -2269,15 +2272,16 @@ discover_ownership_remote_heads() {
         [[ -n "$output" ]] && sed 's/^/  /' <<<"$output" >&2
         return 1
       fi
-      # An unreachable secondary remote cannot receive another session's
-      # pushes, so skipping it cannot hide active ownership; only origin is
-      # authoritative for initial-work claims.
+      # Initial-work claims use origin as their authority. Guarded reuse's
+      # local fast-forward needs the branch tips from every remote.
       worktree_message remote-unreachable "$remote" "warning: skipping unreachable remote '$remote' for ownership discovery" >&2
+      complete=false
       continue
     fi
     OWNERSHIP_REMOTE_HEAD_NAMES+=("$remote")
     OWNERSHIP_REMOTE_HEAD_REFS+=("$output")
   done
+  OWNERSHIP_REMOTE_HEADS_COMPLETE="$complete"
 }
 
 # Explicit owner reuse requires a fresh origin before checking the base.
@@ -2434,6 +2438,7 @@ fast_forward_reused_worktree() { # TARGET_REF TARGET_OID
 
 published_tips_in_base() {
   local branch="$1" base="$2" remote="" tip=""
+  [[ "$OWNERSHIP_REMOTE_HEADS_COMPLETE" == true ]] || return 1
   for remote in "${OWNERSHIP_REMOTE_HEAD_NAMES[@]}"; do
     if tip="$(remote_branch_oid_discovered "$remote" "$branch")" && ! tip_in_base "$tip" "$base"; then
       return 1

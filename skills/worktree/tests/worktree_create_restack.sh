@@ -241,6 +241,15 @@ step() {
       git -C "$ROOT/upstream" push -q origin main
       ;;
     offline-origin) mv -- "$ROOT/origin.git" "$ROOT/origin.offline" ;;
+    secondary-work)
+      git init -q --bare "$ROOT/secondary.git"
+      git -C "$ROOT/secondary.git" config gc.auto 0
+      git -C "$ROOT/secondary.git" config maintenance.auto false
+      git -C "$MAIN" remote add secondary "$ROOT/secondary.git"
+      EXTERNAL="$(external_commit cloud.txt)"
+      git --git-dir="$ROOT/origin.git" push -q "$ROOT/secondary.git" "$EXTERNAL:refs/heads/$ISSUE"
+      ;;
+    offline-secondary) mv -- "$ROOT/secondary.git" "$ROOT/secondary.offline" ;;
     # Two branch commits under one subject, main landing the first one's patch:
     # the restack rewrites the branch and its map cannot say which of the pair
     # survived, so the completion refuses.
@@ -616,6 +625,7 @@ err_text() {
     reuse-dirty) printf 'worktree-reuse-dirty: <wt>' ;;
     fast-forward) printf 'worktree-reuse-fast-forward: origin/topic' ;;
     fast-forward-base) printf 'worktree-reuse-fast-forward: origin/main' ;;
+    skipped-remote:*) printf 'worktree-remote-unreachable: %s' "${spec#skipped-remote:}" ;;
     paused) printf 'worktree-rebase-conflicts: <wt>' ;;
     aborted) printf 'worktree-rebase-failed: <wt>' ;;
     unrebased) printf 'worktree-reuse-unrebased: <wt>' ;;
@@ -656,6 +666,7 @@ guarded reuse refuses a paused restack and preserves the conflict|conflict resta
 guarded dirty reuse refuses when a separate clone advanced origin past the cached base|contained dirty-other advance-origin|create topic --reuse --keep-on-conflict|76|wt|reuse-dirty+unrebased|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
 guarded dirty reuse refuses when origin cannot be fetched|contained dirty-other offline-origin|create topic --reuse --keep-on-conflict|1|-|fetch-failed|engine=none branch=topic head=pre ahead=1 dirty= M other.txt tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced,other.txt:orig restack=- remote=- map=-
 guarded reuse fast-forwards a clean published branch with no commits beyond main|cloud advance-main|create topic --reuse --keep-on-conflict --keep-published|0|wt|fast-forward-base|engine=none branch=topic head=base ahead=0 dirty=- tree=file.txt:orig,main-advanced-twice.txt:advanced twice,other.txt:orig restack=- remote=pre map=-
+guarded reuse keeps the published head when a secondary with its own work is unavailable|cloud advance-main secondary-work offline-secondary|create topic --reuse --keep-on-conflict --keep-published|0|wt|skipped-remote:secondary|engine=none branch=topic head=pre ahead=0 dirty=- tree=file.txt:orig,other.txt:orig restack=- remote=pre map=-
 --keep-on-conflict with --restack is refused before any mutation, even beside --reuse|conflict|create topic --reuse --restack --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict without --reuse is refused before any mutation|conflict|create topic --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 a merged branch is kept as it stands and rebased by nothing|conflict merged-pr|create topic --reuse|0|wt|reuse-merged|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
