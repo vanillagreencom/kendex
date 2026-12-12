@@ -47110,11 +47110,12 @@ function appendConnectorCallAudit(data) {
   }
   return delivered;
 }
-function recordConnectorCallResult(queryCtx, toolUseId, name, isError, byteSize) {
+function recordConnectorCallResult(queryCtx, toolUseId, name, isError, byteSize, observe) {
   const pending = queryCtx.childSideCalls.get(toolUseId);
   if (pending?.recorded) return false;
   const childSessionId = pending?.childSessionId ?? queryCtx.childSessionId;
   queryCtx.childSideCalls.set(toolUseId, { ...pending, kind: pending?.kind ?? "connector", name, childSessionId, recorded: true });
+  observe?.(name, isError);
   return appendConnectorCallAudit({
     name,
     toolUseId,
@@ -52072,9 +52073,8 @@ function noteChildExecutedToolResults(message, c4 = ctx(), observe) {
     const name = c4.childExecutedToolCalls.get(block.tool_use_id);
     if (!name) continue;
     const isError = block.is_error === true;
-    observe?.(name, isError);
     const byteSize = connectorResultByteSize(block.content);
-    const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize);
+    const audited = recordConnectorCallResult(c4, block.tool_use_id, name, isError, byteSize, observe);
     debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);
   }
 }
@@ -52505,11 +52505,12 @@ async function requiredServerConnected(sdkQuery, name) {
 async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridgeConfig, wasAborted, recordBillingIdentity, account, router, attemptFailureBox, required2) {
   let capturedSessionId;
   let requiredServerStatus;
-  let requiredToolOutcome;
+  let requiredCallCount = 0;
+  let requiredErrorCount = 0;
   const observeRequiredResult = required2 && ((name, isError) => {
-    if (name.startsWith(required2.toolNamespace) && requiredToolOutcome !== "succeeded") {
-      requiredToolOutcome = isError ? "failed" : "succeeded";
-    }
+    if (!name.startsWith(required2.toolNamespace)) return;
+    requiredCallCount++;
+    if (isError) requiredErrorCount++;
   });
   let failure2;
   let accountProbe;
@@ -52555,9 +52556,12 @@ async function consumeQuery(sdkQuery, queryCtx, customToolNameToPi, model, bridg
           holdFailure(void 0);
         }
         if (required2) {
+          Object.assign(queryCtx.turnOutput, {
+            requiredConnector: { name: required2.name, callCount: requiredCallCount, errorCount: requiredErrorCount }
+          });
           try {
             if (message.subtype === "success" && !message.is_error && !failure2) {
-              if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
+              if (requiredCallCount > 0 && requiredErrorCount === requiredCallCount) throw new RequiredConnectorUnavailable("calendar");
               if (requiredServerStatus !== "connected") {
                 const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required2.name);
                 if (wasAborted()) break;

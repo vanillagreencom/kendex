@@ -151,7 +151,8 @@ export function appendConnectorCallAudit(data: ConnectorCallAuditData): boolean 
  *
  * Keyed on the tool_use id rather than on the call site: the SDK can re-yield a
  * `user` message, and an audit trail that counts one call twice is worse than
- * one that counts it not at all. Returns whether an entry was appended.
+ * one that counts it not at all. The turn observer sees each result once,
+ * even without an audit sink. Returns whether the audit record was delivered.
  */
 export function recordConnectorCallResult(
 	queryCtx: QueryContext,
@@ -159,6 +160,7 @@ export function recordConnectorCallResult(
 	name: string,
 	isError: boolean,
 	byteSize: number | undefined,
+	observe?: (name: string, isError: boolean) => void,
 ): boolean {
 	const pending = queryCtx.childSideCalls.get(toolUseId);
 	if (pending?.recorded) return false;
@@ -166,6 +168,7 @@ export function recordConnectorCallResult(
 	// Reached only for a child-executed connector result, so an entry this call
 	// never saw noted is a connector's.
 	queryCtx.childSideCalls.set(toolUseId, { ...pending, kind: pending?.kind ?? "connector", name, childSessionId, recorded: true });
+	observe?.(name, isError);
 	return appendConnectorCallAudit({
 		name,
 		toolUseId,

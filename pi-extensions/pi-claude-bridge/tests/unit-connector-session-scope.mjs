@@ -458,13 +458,18 @@ test("required Calendar fails when the SDK cannot attach the declared server", a
 	}
 });
 
-test("a successful SDK result cannot hide failed required Calendar calls", async (t) => {
-	for (const [name, results, refusal] of [
-		["all Calendar results failed, even with a ToolSearch success", [["ToolSearch", false], ["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", true]], true],
-		["a later Calendar call succeeds", [["mcp__claude_ai_Google_Calendar__list_events", true], ["mcp__claude_ai_Google_Calendar__list_events", false]], false],
-		["a later Calendar call fails after a successful read", [["mcp__claude_ai_Google_Calendar__list_events", false], ["mcp__claude_ai_Google_Calendar__list_events", true]], false],
+test("required Calendar terminal events report unique call and error counts", async (t) => {
+	const listEvents = "mcp__claude_ai_Google_Calendar__list_events";
+	const success = [listEvents, false];
+	const failure = [listEvents, true];
+	for (const row of [
+		{ name: "no Calendar calls", results: [], callCount: 0, errorCount: 0 },
+		{ name: "all Calendar calls fail despite a ToolSearch success", results: [["ToolSearch", false], failure, failure], callCount: 2, errorCount: 2, refusal: true },
+		{ name: "a later Calendar call succeeds", results: [failure, success], callCount: 2, errorCount: 1, repeatResult: true },
+		{ name: "a later Calendar call fails after a successful read", results: [success, failure], callCount: 2, errorCount: 1 },
+		{ name: "all Calendar calls succeed", results: [success, success], callCount: 2, errorCount: 0 },
 	]) {
-		await t.test(name, async (t) => {
+		await t.test(row.name, async (t) => {
 			const { turn } = fixture(t, [calendar]);
 			__testSetSdkQueryFactory(() => {
 				const answer = answerWithConnectorStatus("[]", randomUUID(), "connected");
@@ -474,16 +479,18 @@ test("a successful SDK result cannot hide failed required Calendar calls", async
 						for await (const message of answer) {
 							yield message;
 							if (message.type !== "system") continue;
-							for (const [i, [name, is_error]] of results.entries()) {
+							for (const [i, [name, is_error]] of row.results.entries()) {
 								const id = `toolu_${i}`;
 								yield {
 									type: "assistant",
 									message: { content: [{ type: "tool_use", id, name, input: {} }] },
 								};
-								yield {
+								const result = {
 									type: "user",
 									message: { content: [{ type: "tool_result", tool_use_id: id, is_error, content: "fixture" }] },
 								};
+								yield result;
+								if (row.repeatResult && i === 0) yield result;
 							}
 						}
 					},
@@ -492,8 +499,14 @@ test("a successful SDK result cannot hide failed required Calendar calls", async
 			const id = "calendar-tool-results";
 			setSessionConnectorScope(id, "required-google-calendar");
 			const result = await turn(id);
-			if (refusal) assertRequiredRefusal(result, "calendar");
+			if (row.refusal) assertRequiredRefusal(result, "calendar");
 			else assert.equal(result?.type, "done");
+			const message = result.type === "error" ? result.error : result.message;
+			assert.deepEqual(message.requiredConnector, {
+				name: calendarServer,
+				callCount: row.callCount,
+				errorCount: row.errorCount,
+			});
 		});
 	}
 });

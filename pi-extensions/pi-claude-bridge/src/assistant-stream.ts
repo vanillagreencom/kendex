@@ -598,9 +598,8 @@ export function noteChildExecutedToolResults(
 		const name = c.childExecutedToolCalls.get(block.tool_use_id);
 		if (!name) continue;
 		const isError = block.is_error === true;
-		observe?.(name, isError);
 		const byteSize = connectorResultByteSize(block.content);
-		const audited = recordConnectorCallResult(c, block.tool_use_id, name, isError, byteSize);
+		const audited = recordConnectorCallResult(c, block.tool_use_id, name, isError, byteSize, observe);
 		debug(`child-executed tool result: ${name} [${block.tool_use_id}] isError=${isError} byteSize=${byteSize ?? "unknown"} audited=${audited}`);
 	}
 }

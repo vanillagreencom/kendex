@@ -122,11 +122,12 @@ export async function consumeQuery(
 ): Promise<ConsumeQueryResult> {
 	let capturedSessionId: string | undefined;
 	let requiredServerStatus: "pending" | "connected" | undefined;
-	let requiredToolOutcome: "failed" | "succeeded" | undefined;
+	let requiredCallCount = 0;
+	let requiredErrorCount = 0;
 	const observeRequiredResult = required && ((name: string, isError: boolean) => {
-		if (name.startsWith(required.toolNamespace) && requiredToolOutcome !== "succeeded") {
-			requiredToolOutcome = isError ? "failed" : "succeeded";
-		}
+		if (!name.startsWith(required.toolNamespace)) return;
+		requiredCallCount++;
+		if (isError) requiredErrorCount++;
 	});
 	let failure: ClaudeAttemptFailure | undefined;
 	let accountProbe: Promise<void> | undefined;
@@ -189,9 +190,12 @@ export async function consumeQuery(
 					holdFailure(undefined);
 				}
 				if (required) {
+					Object.assign(queryCtx.turnOutput, {
+						requiredConnector: { name: required.name, callCount: requiredCallCount, errorCount: requiredErrorCount },
+					});
 					try {
 						if (message.subtype === "success" && !message.is_error && !failure) {
-							if (requiredToolOutcome === "failed") throw new RequiredConnectorUnavailable("calendar");
+							if (requiredCallCount > 0 && requiredErrorCount === requiredCallCount) throw new RequiredConnectorUnavailable("calendar");
 							if (requiredServerStatus !== "connected") {
 								const ready = requiredServerStatus === "pending" && await requiredServerConnected(sdkQuery, required.name);
 								if (wasAborted()) break;

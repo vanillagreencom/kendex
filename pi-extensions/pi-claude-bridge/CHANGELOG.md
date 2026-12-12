@@ -2,6 +2,10 @@
 
 ## Consumer-impacting changes
 
+### 5.2.12
+
+- When a required Calendar query returns its result, the terminal assistant message includes `requiredConnector` with the connector `name`, `callCount`, and `errorCount`, including when no Calendar call ran.
+
 ### 5.2.11
 
 - Connector sign-in works with accented credential directories and with a separate storage directory when Claude keeps organization metadata in the home settings file.
