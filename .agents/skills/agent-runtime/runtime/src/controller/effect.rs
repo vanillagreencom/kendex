@@ -780,7 +780,12 @@ impl Successor {
     /// harness's own resume form and fixes no fresh id. The account's
     /// sign-in rides to the builder, which clears what would outrank it and
     /// exports a declared token file for the harness alone.
-    fn command(&self, settings: &Settings, session_id: Option<&str>) -> Result<LaunchCommand> {
+    fn command(
+        &self,
+        settings: &Settings,
+        session_id: Option<&str>,
+        copilot: Option<&crate::confine::CopilotLaunch>,
+    ) -> Result<LaunchCommand> {
         let compaction = match self.harness.compaction_off_words() {
             Some(_) => Compaction::Off,
             None => Compaction::Native,
@@ -809,6 +814,9 @@ impl Successor {
                 claude_sign_in: self.claude_sign_in.clone(),
             },
         )?;
+        if let Some(copilot) = copilot {
+            intent.program = Some(copilot.program().to_owned());
+        }
         if self.cleared {
             intent.env_remove.push(self.harness.home_var().to_owned());
             // The implicit default is read under `HOME`: a resumed session
@@ -1356,6 +1364,21 @@ fn succeed(
             ));
         }
     };
+    let copilot = if successor.harness == Harness::Copilot && successor.resume.is_none() {
+        let read = || {
+            let binaries = run.settings.engine.harness_binaries.get()?;
+            crate::confine::CopilotLaunch::read(
+                binaries.get(&Harness::Copilot).map(PathBuf::as_path),
+                false,
+            )
+        };
+        match read() {
+            Ok(launch) => Some(launch),
+            Err(error) => return Ok(failed_before_retirement_refused(operation, &error)),
+        }
+    } else {
+        None
+    };
     // The runner's session is fixed, or the sessions that already stand
     // are read, before the window opens. A resume's session is the fixed
     // one, and its file must already stand under the home: a session the
@@ -1393,7 +1416,12 @@ fn succeed(
                 }
             }
         }
-        None => match operation.session_floor(successor.harness, &successor.home, &successor.cwd) {
+        None => match operation.session_floor(
+            successor.harness,
+            &successor.home,
+            &successor.cwd,
+            copilot.as_ref(),
+        ) {
             Ok(floor) => floor,
             Err(e) => return Ok(failed_before_retirement_refused(operation, &e)),
         },
@@ -1402,7 +1430,7 @@ fn succeed(
     // opens at its prompt and is delivered the handoff there, so its own
     // session file is bound before the turn that proves it.
     let command = match successor
-        .command(run.settings, floor.session_id())
+        .command(run.settings, floor.session_id(), copilot.as_ref())
         .and_then(|command| {
             build_runtimes(run.settings.inherited().setups, &command).map(|()| command)
         })

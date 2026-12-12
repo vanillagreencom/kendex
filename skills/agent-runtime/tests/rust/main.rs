@@ -3589,6 +3589,50 @@ fn standalone_herdr_checks_the_guard_core_and_original_process() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn standalone_herdr_reports_an_unreadable_copilot_token_as_a_launch_refusal() {
+    if !herdr_available() {
+        assert!(std::env::var_os("AGENT_RUNTIME_REQUIRE_HERDR_CONFINEMENT").is_none());
+        return;
+    }
+    let core = PrivateHerdr::start();
+    core.guard();
+    let root = core.root.path();
+    let home = root.join("copilot-seat");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.json"), "{").unwrap();
+    let program = root.join("copilot");
+    write_executable(&program, "#!/bin/sh\n: > harness-started\n");
+    let intent = root.join("intent.json");
+    std::fs::write(
+        &intent,
+        serde_json::json!({
+            "harness": "copilot", "home": home, "cwd": root, "program": program,
+            "grants": {
+                "writable": [root], "file": root.join("grants.json"),
+                "copilot_token": {"program": binary(), "home": home},
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let record = root.join("record.json");
+    let reply = core.cli(
+        &[
+            "launch",
+            "--intent",
+            intent.to_str().unwrap(),
+            "--window-name",
+            "fixture",
+        ],
+        &record,
+    );
+    assert_eq!(reply["refusal"]["key"], "copilot-token-unread", "{reply}");
+    assert!(!record.exists());
+    assert!(!root.join("harness-started").exists());
+}
+
+#[test]
 #[cfg(unix)]
 fn standalone_herdr_recovers_a_lost_launch_reply_without_opening_again() {
     if !herdr_available() {
@@ -6906,7 +6950,9 @@ fn plain_wrapper(grants: &agent_runtime::confine::Grants) -> (Vec<(String, Strin
     use agent_runtime::confine::{Word, linux_env, linux_words};
     let plain = |word| match word {
         Word::Plain(word) => word,
-        Word::Display(_) | Word::Text(_) => panic!("a shell word without its grant"),
+        Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
+            panic!("a shell word without its grant")
+        }
     };
     let env = linux_env(grants)
         .into_iter()
@@ -6944,6 +6990,7 @@ fn a_program_under_the_words_writes_its_worktree_and_is_refused_its_home_and_the
         sockets: vec![rt.join("agent.sock")],
         desktop: false,
         gh_token: None,
+        copilot_token: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -7023,6 +7070,7 @@ fn a_program_under_the_words_whose_tmpdir_is_outside_the_grants_writes_its_scrat
         sockets: Vec::new(),
         desktop: false,
         gh_token: None,
+        copilot_token: None,
         unconfined: None,
         file: root.join("grants.json"),
     };
@@ -7099,6 +7147,7 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
             sockets: Vec::new(),
             desktop: false,
             gh_token: None,
+            copilot_token: None,
             unconfined: None,
             file: root.join("grants.json"),
         };
@@ -7139,6 +7188,84 @@ fn a_confined_setup_whose_words_fail_names_the_wrapper_and_one_that_fails_itself
     let (key, fields) = refusal(Vec::new());
     assert_eq!(key, "runtime-unbuilt", "{fields:?}");
     assert_eq!(field(&fields, "detail"), "setup: failed");
+}
+
+#[test]
+#[cfg(unix)]
+fn only_the_final_copilot_command_reads_and_receives_the_seat_token() {
+    use agent_runtime::confine::{Confinement, CopilotToken, Word, Wrapper};
+    use agent_runtime::effects::prepare::build_runtimes;
+    use agent_runtime::launch::LaunchCommand;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let reader = root.join("reader");
+    let wrapper = root.join("wrapper");
+    let harness = root.join("copilot");
+    let brief = root.join("brief");
+    std::fs::write(&brief, "fixture prompt\n").unwrap();
+    write_executable(
+        &reader,
+        "#!/bin/sh\n: > read-token\nprintf '%s' fixture-seat-login\n",
+    );
+    write_executable(
+        &wrapper,
+        r#"#!/bin/sh
+case "$1" in
+*/setup|/bin/sh) [ -z "${COPILOT_GITHUB_TOKEN:-}" ] || exit 10;;
+esac
+[ "$1" != /bin/sh ] || : > wrapper-tried
+exec "$@"
+"#,
+    );
+    write_executable(&root.join("setup"), "#!/bin/sh\n: > setup-ran\nexit 3\n");
+    write_executable(
+        &harness,
+        "#!/bin/sh\n[ \"${COPILOT_GITHUB_TOKEN:-}\" = fixture-seat-login ] && [ \"$1\" = 'fixture prompt' ]\n",
+    );
+    let command = LaunchCommand {
+        program: harness.display().to_string(),
+        args: vec!["{brief}".into()],
+        env: Default::default(),
+        env_remove: vec!["COPILOT_GITHUB_TOKEN".into()],
+        env_files: Default::default(),
+        cwd: root.clone(),
+        brief_arg: Some(0),
+        brief_path: Some(brief),
+        confinement: Some(Confinement::Confined {
+            wrapper: Wrapper {
+                program: wrapper.display().to_string(),
+                env: vec![(
+                    "COPILOT_GITHUB_TOKEN".into(),
+                    Word::CopilotToken(CopilotToken {
+                        program: reader,
+                        home: root.clone(),
+                    }),
+                )],
+                words: vec![],
+                file: root.join("grants.json"),
+                text: "{}".into(),
+            },
+        }),
+        copilot_model_list_unavailable: None,
+    };
+    assert_eq!(
+        build_runtimes(&["setup"], &command).unwrap_err().key(),
+        "runtime-unbuilt"
+    );
+    assert!(root.join("setup-ran").is_file());
+    assert!(root.join("wrapper-tried").is_file());
+    assert!(!root.join("read-token").exists());
+
+    let line = command.shell_line();
+    let out = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .env("COPILOT_GITHUB_TOKEN", "fixture-inherited-login")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(root.join("read-token").is_file());
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
 }
 
 /// The probe judges the `PATH` the launch's shell searches: no `bwrap`
@@ -7249,6 +7376,23 @@ impl ConfinedWorld {
         serde_json::Value,
         std::collections::BTreeMap<String, String>,
     ) {
+        self.launch_with(harness, window, desktop, None)
+    }
+
+    /// [`ConfinedWorld::launch`] with the grants naming `copilot_token`
+    /// where given; the report then names the token variable's length,
+    /// never its value.
+    fn launch_with(
+        &self,
+        harness: &str,
+        window: &str,
+        desktop: bool,
+        copilot_token: Option<serde_json::Value>,
+    ) -> (
+        serde_json::Value,
+        serde_json::Value,
+        std::collections::BTreeMap<String, String>,
+    ) {
         let bin = self.root.join("bin").join(window);
         std::fs::create_dir_all(&bin).unwrap();
         let program = bin.join(harness);
@@ -7266,6 +7410,7 @@ tmux -S '{display}' display-message -p ok >/dev/null 2>&1 && echo display=reache
 [ -n "${{TMUX:-}}" ] && echo tmux_var=set || echo tmux_var=none
 echo "wayland_var=${{WAYLAND_DISPLAY:-none}}"
 echo "confined=${{AGENT_RUNTIME_CONFINED:-none}}"
+[ -z "${{COPILOT_GITHUB_TOKEN:-}}" ] || echo "token_length=${{#COPILOT_GITHUB_TOKEN}}"
 }} > '{report}.tmp'
 mv '{report}.tmp' '{report}'
 "#,
@@ -7275,13 +7420,16 @@ mv '{report}.tmp' '{report}'
                 report = report.display(),
             ),
         );
-        let grants = serde_json::json!({
+        let mut grants = serde_json::json!({
             "writable": [self.wt],
             "seats": [self.seat],
             "runtime_dir": self.rt,
             "desktop": desktop,
             "file": self.root.join(format!("grants-{window}.json")),
         });
+        if let Some(token) = copilot_token {
+            grants["copilot_token"] = token;
+        }
         let intent = self.root.join(format!("intent-{window}.json"));
         std::fs::write(
             &intent,
@@ -7403,13 +7551,46 @@ fn a_confined_launch_refuses_home_child_tmux_and_display_and_a_desktop_grant_rea
     );
 }
 
-/// Copilot CLI's answer is unconfined: under the same grants its launch
-/// runs the harness bare, which reaches what the operator reaches, and the
-/// record names the cause.
+/// A Copilot launch whose grants name no route for its token is
+/// unconfined: under the same grants as a confined one it runs the harness
+/// bare, which reaches what the operator reaches, and the record names the
+/// cause. Its grants naming the route, the same launch runs confined, the
+/// seat's token read by this runtime's `copilot-token` as the line runs.
 #[test]
 #[cfg(target_os = "linux")]
 fn an_unconfined_harness_launches_bare_and_its_record_names_the_cause() {
+    const TOKEN: &str = "fixture-copilot-token";
     let world = ConfinedWorld::new();
+    std::fs::write(
+        world.seat.join("config.json"),
+        format!("{{\"copilotTokens\": \"{TOKEN}\"}}"),
+    )
+    .unwrap();
+    let (record, _, report) = world.launch_with(
+        "copilot",
+        "routed",
+        false,
+        Some(serde_json::json!({"program": binary(), "home": world.seat})),
+    );
+    assert_eq!(
+        record["confinement"]["state"], "confined",
+        "{}",
+        record["command_line"]
+    );
+    assert_eq!(
+        (
+            report.get("home").map(String::as_str),
+            report.get("confined").map(String::as_str),
+            report.get("token_length").cloned(),
+        ),
+        (Some("refused"), Some("1"), Some(TOKEN.len().to_string())),
+        "{}",
+        record["command_line"]
+    );
+    assert!(
+        !record.to_string().contains(TOKEN),
+        "no record holds the token"
+    );
     let (record, _, report) = world.launch("copilot", "copilot", false);
     assert_eq!(
         record["confinement"],

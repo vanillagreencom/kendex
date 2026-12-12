@@ -232,7 +232,12 @@ The keys' rules, in the table's order:
 - `SECOND_OPINION_MODELS`: a confined lane's grants bind each listed harness's accounts.
 - `ORCH_MODEL_RECOVERY_LIMIT`: the recovery that would reach it is refused and logged.
 
-A local lane on Linux runs confined, except a Copilot CLI lane and a Codex lane whose home holds a link leading outside its grants, named `linked-seat` in its launch record and in `orch-runtime ready`. Every lane on macOS runs unconfined.
+A local lane on Linux runs confined, with two exceptions:
+
+- To run confined, a Copilot CLI lane needs `COPILOT_GITHUB_TOKEN` in `copilot help environment` and both `--session-id` and `--secret-env-vars` in `copilot --help`. The check uses the same executable that starts the lane. If a successful check shows that support is missing, the lane runs unconfined with cause `token-on-session-bus`. If a required check fails, launch refuses with `copilot-capability-unread`.
+- A Codex lane runs unconfined, named `linked-seat`, where its home holds a link leading outside its grants.
+
+The launch record and `orch-runtime ready` name each exception. If the Copilot capability check fails, `orch-runtime ready --duty launch` reports `confinement=refused harness=copilot cause=copilot-capability-unread` with details of the failed check. Every lane on macOS runs unconfined.
 
 ## Accounts
 

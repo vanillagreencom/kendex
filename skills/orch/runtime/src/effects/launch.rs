@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use agent_runtime::confine::{self, CopilotLaunch};
 use agent_runtime::harness::Harness;
 use agent_runtime::host::{self, Place};
 use agent_runtime::launch::{
@@ -31,7 +32,9 @@ use serde_json::{Value, json};
 use super::{Run, Target, fleet_tmux_session, lane_for_intent, pane_harness, refused};
 use crate::error::{Error, Result};
 use crate::marker;
-use crate::ops::lane::{PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute};
+use crate::ops::lane::{
+    COPILOT_LAUNCH, PRIVATE_SETTINGS_BINDS, TMUX_LAUNCH_ROUTE, TmuxLaunchRoute,
+};
 use crate::ops::{CLOUD_KIND, LaunchLane, Relaunch};
 use crate::policy::{Stage, Stages};
 use crate::settings::{LaneOutput, Settings};
@@ -636,6 +639,7 @@ fn prepare_launch(
     lane: &Lane,
     fleet: Fleet,
     route: &Route,
+    copilot: Option<&CopilotLaunch>,
 ) -> std::result::Result<LaunchPrep, Unready> {
     let harness = Harness::parse(&r.harness)
         .ok_or_else(|| refused("harness-unknown", &[("harness", &r.harness)]))?;
@@ -714,6 +718,10 @@ fn prepare_launch(
         ),
     };
     let permission = r.permission_words();
+    let confinement = copilot.map_or_else(
+        || confine::answer(confine::Host::this(), harness),
+        CopilotLaunch::confinement,
+    );
     let homes = launch_home(
         &settings.inherited(),
         harness,
@@ -722,6 +730,8 @@ fn prepare_launch(
         kept.as_ref(),
         &cwd,
         LaunchPurpose::Lane {
+            copilot_confined: harness == Harness::Copilot
+                && confinement == confine::Answer::Confined,
             bypass: agent_runtime::launch::full_bypass(
                 harness,
                 settings.launch.permission.get()?,
@@ -731,7 +741,9 @@ fn prepare_launch(
     )?;
     let floor = match (route, &homes.sessions) {
         (Route::Resume { session_id, .. }, _) => SessionFloor::Fixed(session_id.clone()),
-        (Route::Fresh { .. }, Some(home)) => operation.session_floor(harness, home, &cwd)?,
+        (Route::Fresh { .. }, Some(home)) => {
+            operation.session_floor(harness, home, &cwd, copilot)?
+        }
         (Route::Fresh { .. }, None) => SessionFloor::Baseline(Vec::new()),
         (Route::Refuse { .. }, _) => {
             unreachable!("a refuse route fails before prepare_launch")
@@ -761,6 +773,9 @@ fn prepare_launch(
             claude_sign_in: lane_sign_in(settings, harness, r, operation.wall_secs())?,
         },
     )?;
+    if let Some(copilot) = copilot {
+        intent.program = Some(copilot.program().to_owned());
+    }
     lane_words(
         &mut intent,
         &cwd,
@@ -780,10 +795,14 @@ fn prepare_launch(
         operation,
         settings,
         &cwd,
-        harness,
-        r.account.as_deref().map(Path::new),
-        &homes,
-        lane,
+        &super::grants::LaneLaunch {
+            harness,
+            account: r.account.as_deref().map(Path::new),
+            homes: &homes,
+            lane,
+            session_id: floor.session_id(),
+            confinement,
+        },
     )?;
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
@@ -927,6 +946,10 @@ fn launch_pane_gone(
     observation: Value,
 ) -> Result<EffectOutcome> {
     let mut observation = observation;
+    let cause = opened
+        .tmux()
+        .and_then(|tmux| operation.startup_refusal(&tmux.pane))
+        .unwrap_or(cause);
     observation["cause"] = json!(cause);
     if let Some(identity) = &opened.identity {
         observation["identity"] = json!(match operation.read_process(identity)? {
@@ -1024,7 +1047,7 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
         .selection
         .is_some_and(|s| s.relaunch);
     let mut outcome = match surface {
-        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route)?,
+        Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
         Surface::Hosted(provider) => {
             let mut sandbox = HostSandbox::default();
             let mut outcome =
@@ -1278,9 +1301,28 @@ fn local_launch(
     lane: &Lane,
     fleet: Fleet,
     route: &Route,
+    intent: &Intent,
 ) -> Result<EffectOutcome> {
     let cwd = PathBuf::from(&r.mail_root);
-    let prep = match prepare_launch(&operation, run.settings, r, lane, fleet, route) {
+    let admitted = record::field(run.engine.path, &intent.extra, COPILOT_LAUNCH)?;
+    let copilot = match (Harness::parse(&r.harness), admitted) {
+        (Some(Harness::Copilot), None) => match crate::ready::copilot_launch(run.settings) {
+            Ok(launch) => Some(launch),
+            Err(error) => {
+                return Ok(operation.settle(Word::Failed, refusal_observation(&error)));
+            }
+        },
+        (_, admitted) => admitted,
+    };
+    let prep = match prepare_launch(
+        &operation,
+        run.settings,
+        r,
+        lane,
+        fleet,
+        route,
+        copilot.as_ref(),
+    ) {
         Ok(prep) => prep,
         // A harness, session, directory, program or brief the effect cannot
         // resolve: `failed` before anything opens, never a bare refusal.

@@ -86,7 +86,7 @@ pub struct Prepared {
 /// that exists and cannot be read or parsed, and the write's own failure
 /// otherwise.
 pub fn prepare(harness: Harness, home: &Path, launch_dir: &Path, bypass: bool) -> Result<Prepared> {
-    prepare_launch(harness, home, launch_dir, bypass, false)
+    prepare_launch(harness, home, launch_dir, bypass, false, false)
 }
 
 pub(crate) fn prepare_launch(
@@ -95,11 +95,19 @@ pub(crate) fn prepare_launch(
     launch_dir: &Path,
     bypass: bool,
     lane: bool,
+    copilot_confined: bool,
 ) -> Result<Prepared> {
     match harness {
         Harness::Codex => codex(home, launch_dir),
         Harness::Claude => claude(home, launch_dir, bypass),
-        Harness::Copilot => copilot(home, pending_dir().as_deref(), lane),
+        Harness::Copilot => {
+            let pending = if copilot_confined {
+                Pending::SessionMount
+            } else {
+                Pending::UserCache(pending_dir())
+            };
+            copilot(home, pending, lane)
+        }
         Harness::Pi => pi(home, launch_dir),
     }
 }
@@ -791,11 +799,15 @@ fn launcher_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// The directory the context reader leaves each session's pending marker
-/// in, under the launcher's own home; the extension spells it again from
-/// its own `os.homedir()`.
+/// Unconfined sessions keep pending markers under the launcher's home.
 fn pending_dir() -> Option<PathBuf> {
     launcher_home().map(|home| home.join(".cache/lane-mail/copilot-usage"))
+}
+
+enum Pending {
+    /// The launch grants make the session's writable directory before the window.
+    SessionMount,
+    UserCache(Option<PathBuf>),
 }
 
 fn reader_refused(detail: &str, file: &Path, cause: Option<&str>) -> Error {
@@ -821,10 +833,10 @@ fn reader_refused(detail: &str, file: &Path, cause: Option<&str>) -> Error {
 /// `extensions/kendex-lane-context/`, rewritten only where its content
 /// differs, and `enabledFeatureFlags.EXTENSIONS` set true where unset. A
 /// lane can also seed the screen-reader preference in its own settings.
-/// Then the pending directory is made and proved writable. Where the
-/// operator set `EXTENSIONS` to false, launch needs the home's status line
-/// to write the fallback session record.
-fn copilot(home: &Path, pending: Option<&Path>, lane: bool) -> Result<Prepared> {
+/// For an unconfined launch, make and check the pending directory. Where
+/// the operator set `EXTENSIONS` to false, launch needs the home's status
+/// line to write the fallback session record.
+fn copilot(home: &Path, pending: Pending, lane: bool) -> Result<Prepared> {
     if !home.is_absolute() {
         return Err(Error::refused(
             "home-relative",
@@ -867,6 +879,17 @@ fn copilot(home: &Path, pending: Option<&Path>, lane: bool) -> Result<Prepared> 
             Err(cause) => Err(reader_refused("disabled", &target, Some(cause))),
         };
     }
+    if let Pending::UserCache(pending) = pending {
+        probe_pending(pending.as_deref())?;
+    }
+    Ok(Prepared {
+        route: Route::AllowAllEnv,
+        home: home.to_path_buf(),
+        screen_reader_seed_skipped,
+    })
+}
+
+fn probe_pending(pending: Option<&Path>) -> Result<()> {
     let Some(pending) = pending else {
         return Err(reader_refused(
             "pending-unwritable",
@@ -889,11 +912,7 @@ fn copilot(home: &Path, pending: Option<&Path>, lane: bool) -> Result<Prepared> 
             Some(&e.to_string()),
         ));
     }
-    Ok(Prepared {
-        route: Route::AllowAllEnv,
-        home: home.to_path_buf(),
-        screen_reader_seed_skipped,
-    })
+    Ok(())
 }
 
 /// Where the context reader's extension stands under a Copilot home.
@@ -1584,7 +1603,7 @@ mod tests {
         let pending = root.path().join("cache/copilot-usage");
         let home = root.path().join(".1copilot");
         fs::create_dir_all(&home).unwrap();
-        let prepared = copilot(&home, Some(&pending), true).unwrap();
+        let prepared = copilot(&home, Pending::UserCache(Some(pending.clone())), true).unwrap();
         assert_eq!(prepared.route, Route::AllowAllEnv);
         assert_eq!(prepared.home, home);
         let dest = home.join("extensions/kendex-lane-context/extension.mjs");
@@ -1609,7 +1628,7 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-            let prepared = copilot(&home, Some(&pending), true).unwrap();
+            let prepared = copilot(&home, Pending::UserCache(Some(pending.clone())), true).unwrap();
             assert!(!prepared.screen_reader_seed_skipped);
             let settings: Value =
                 serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1631,7 +1650,7 @@ mod tests {
         fs::write(&shared, shared_settings).unwrap();
         fs::set_permissions(&shared, fs::Permissions::from_mode(0o600)).unwrap();
         symlink(&shared, linked.join("settings.json")).unwrap();
-        let prepared = copilot(&linked, Some(&pending), true).unwrap();
+        let prepared = copilot(&linked, Pending::UserCache(Some(pending.clone())), true).unwrap();
         assert!(prepared.screen_reader_seed_skipped);
         assert_eq!(
             fs::read_to_string(linked.join("extensions/kendex-lane-context/extension.mjs"))
@@ -1659,7 +1678,7 @@ mod tests {
             "{\"enabledFeatureFlags\": {\"EXTENSIONS\": false}}\n",
         )
         .unwrap();
-        let e = copilot(&off, Some(&pending), true).unwrap_err();
+        let e = copilot(&off, Pending::UserCache(Some(pending.clone())), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail"), field(&e, "cause")),
             ("no-context-reader", "disabled", "no-status-line")
@@ -1676,7 +1695,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            copilot(&off, Some(&pending), true).unwrap().route,
+            copilot(&off, Pending::UserCache(Some(pending.clone())), true)
+                .unwrap()
+                .route,
             Route::AllowAllEnv
         );
         let settings: Value =
@@ -1690,7 +1711,7 @@ mod tests {
         let odd = root.path().join(".4copilot");
         fs::create_dir_all(&odd).unwrap();
         fs::write(odd.join("settings.json"), "[]\n").unwrap();
-        let e = copilot(&odd, Some(&pending), true).unwrap_err();
+        let e = copilot(&odd, Pending::UserCache(Some(pending.clone())), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail")),
             ("no-context-reader", "unreadable")
@@ -1700,7 +1721,7 @@ mod tests {
         let sealed = root.path().join(".5copilot");
         fs::create_dir_all(&sealed).unwrap();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o500)).unwrap();
-        let e = copilot(&sealed, Some(&pending), true).unwrap_err();
+        let e = copilot(&sealed, Pending::UserCache(Some(pending.clone())), true).unwrap_err();
         fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(
             (key(&e), field(&e, "detail")),
@@ -1715,13 +1736,18 @@ mod tests {
         );
         let blocked = root.path().join("blocked-pending");
         fs::write(&blocked, "").unwrap();
-        let e = copilot(&home, Some(&blocked), true).unwrap_err();
+        let e = copilot(&home, Pending::UserCache(Some(blocked)), true).unwrap_err();
         assert_eq!(
             (key(&e), field(&e, "detail")),
             ("no-context-reader", "pending-unwritable")
         );
         assert_eq!(
-            key(&copilot(Path::new("rel/.copilot"), Some(&pending), true).unwrap_err()),
+            key(&copilot(
+                Path::new("rel/.copilot"),
+                Pending::UserCache(Some(pending.clone())),
+                true
+            )
+            .unwrap_err()),
             "home-relative"
         );
     }

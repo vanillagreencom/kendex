@@ -490,7 +490,7 @@ fn caller(turn: &mut Turn, arm: &Arm, vars: &Vars, payload: &Payload) -> Caller 
     if payload.caller != Caller::Lead || turn.harness != Harness::Copilot {
         return payload.caller;
     }
-    let leads = Leads::under(&vars.home);
+    let leads = Leads::for_copilot(&vars.home);
     let session = &payload.session;
     let record = |turn: &mut Turn, prune: bool| {
         for note in leads.record(session, prune, wall_now()) {
@@ -523,7 +523,7 @@ fn caller(turn: &mut Turn, arm: &Arm, vars: &Vars, payload: &Payload) -> Caller 
 /// The wall clock a lead record is stamped with and pruned against.
 #[allow(
     clippy::disallowed_methods,
-    reason = "the turn end's one wall-clock read: the Copilot lead record's stamp and its prune, in the user's cache"
+    reason = "the turn end's one wall-clock read: the Copilot lead record's stamp and its prune"
 )]
 fn wall_now() -> SystemTime {
     SystemTime::now()

@@ -315,8 +315,13 @@ pub struct LaunchHome {
 
 /// Lane preparation can set the defaults of its Copilot seat.
 pub enum LaunchPurpose {
-    Lane { bypass: bool },
-    Controller { bypass: bool },
+    Lane {
+        bypass: bool,
+        copilot_confined: bool,
+    },
+    Controller {
+        bypass: bool,
+    },
 }
 
 /// The home a harness runs under where its launch names no account, read as
@@ -418,12 +423,15 @@ pub fn launch_home(
         model,
         kept.map(|k| k.home.as_path()),
     )?;
-    let (bypass, lane) = match purpose {
-        LaunchPurpose::Lane { bypass } => (bypass, true),
-        LaunchPurpose::Controller { bypass } => (bypass, false),
+    let (bypass, lane, copilot_confined) = match purpose {
+        LaunchPurpose::Lane {
+            bypass,
+            copilot_confined,
+        } => (bypass, true, copilot_confined),
+        LaunchPurpose::Controller { bypass } => (bypass, false, false),
     };
     let trusted = home
-        .map(|home| prepare_trust(harness, &home, cwd, bypass, lane))
+        .map(|home| prepare_trust(harness, &home, cwd, bypass, lane, copilot_confined))
         .transpose()?;
     let mut named = trusted.as_ref().map(|t| t.home.clone());
     let mut cleared = false;
@@ -461,7 +469,7 @@ pub fn opener_home(
     {
         return Ok(None);
     }
-    prepare_trust(harness, account, cwd, bypass, false).map(|trusted| Some(trusted.home))
+    prepare_trust(harness, account, cwd, bypass, false, false).map(|trusted| Some(trusted.home))
 }
 
 /// The shell a confined setup's line runs in, as the pane's does.
@@ -473,9 +481,9 @@ const SHELL: &str = "/bin/sh";
 /// sources unbuilt; a key already built builds nothing. A directory where
 /// the first setup does not stand builds nothing here: the install its
 /// harness runs is not this launch's. The setups are the tree's code, so a
-/// confined command runs each by its own line, under the wrapper's words
-/// and with the command's environment: the setup reaches what the harness
-/// will and nothing more. An unconfined command runs each as the launcher.
+/// confined command runs each under the wrapper's words, with the
+/// Copilot token excluded from the environment. An unconfined command
+/// runs each as the launcher.
 /// A setup that refuses, or gives no answer within its bound, refuses the
 /// launch `runtime-unbuilt` with the setup's last line; a confined setup
 /// whose words fail with nothing under them refuses `confinement-failed`
@@ -500,14 +508,7 @@ pub fn build_runtimes(setups: &[&str], command: &LaunchCommand) -> Result<()> {
         let at = setup.display().to_string();
         let out = match &command.confinement {
             Some(Confinement::Confined { .. }) => {
-                let line = LaunchCommand {
-                    program: at.clone(),
-                    args: Vec::new(),
-                    brief_arg: None,
-                    brief_path: None,
-                    ..command.clone()
-                }
-                .shell_line();
+                let line = command.setup_shell_line(at.clone(), Vec::new());
                 host::run_tagged_in(
                     "launch",
                     "setup",
@@ -564,14 +565,7 @@ fn wrapper_refusal(command: &LaunchCommand, place: Place) -> Option<String> {
         Some(Confinement::Confined { .. }) => {}
         Some(Confinement::Unconfined { .. }) | None => return None,
     }
-    let line = LaunchCommand {
-        program: SHELL.to_owned(),
-        args: vec!["-c".to_owned(), ":".to_owned()],
-        brief_arg: None,
-        brief_path: None,
-        ..command.clone()
-    }
-    .shell_line();
+    let line = command.setup_shell_line(SHELL.to_owned(), vec!["-c".to_owned(), ":".to_owned()]);
     let out = host::run_tagged_in(
         "launch",
         "wrapper-trial",
@@ -602,8 +596,9 @@ fn prepare_trust(
     cwd: &Path,
     bypass: bool,
     lane: bool,
+    copilot_confined: bool,
 ) -> Result<trust::Prepared> {
-    trust::prepare_launch(harness, home, cwd, bypass, lane)
+    trust::prepare_launch(harness, home, cwd, bypass, lane, copilot_confined)
 }
 
 #[cfg(test)]

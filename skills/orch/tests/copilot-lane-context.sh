@@ -59,14 +59,15 @@ mkdir -p "$USER_HOME"
 
 # The hook each run records: its scope, argument, directory, stdin, and
 # whether session s1's pending marker stood as it started, one TAB line per
-# run. FAKE_HOOK_SLEEP holds a run in flight, FAKE_HOOK_EXIT and
-# FAKE_HOOK_STDERR are what it answers.
+# run. FAKE_PENDING_MARKER names the expected path for a scoped case.
+# FAKE_HOOK_SLEEP holds a run in flight, FAKE_HOOK_EXIT and FAKE_HOOK_STDERR
+# are what it answers.
 FAKE_HOOK="$TMP_ROOT/fake-hook.sh"
 cat > "$FAKE_HOOK" <<'HOOK'
 #!/usr/bin/env bash
-payload=$(cat)
 marker=unmarked
-[ ! -e "$HOME/.cache/lane-mail/copilot-usage/s1" ] || marker=marked
+[ ! -e "${FAKE_PENDING_MARKER:-$HOME/.cache/lane-mail/copilot-usage/s1}" ] || marker=marked
+payload=$(cat)
 printf '%s\t%s\t%s\t%s\t%s\n' "${BASH_SOURCE[0]%/*}" "$1" "$PWD" "$payload" "$marker" >> "$FAKE_HOOK_LOG"
 [ "${FAKE_HOOK_SLEEP:-0}" = 0 ] || exec sleep "$FAKE_HOOK_SLEEP"
 [ -z "${FAKE_HOOK_STDERR:-}" ] || printf '%s\n' "$FAKE_HOOK_STDERR" >&2
@@ -230,6 +231,13 @@ ROWS
 # The bound shortened as above: a run stopped by it leaves the marker.
 EXT="$TMP_ROOT/short-bound.mjs" run_ext pending-timeout "$(events "$(event 0 1 100)")" FAKE_HOOK_SLEEP=5
 assert_eq "after=$PENDING" "after=marked" "a run stopped at the bound leaves the marker standing"
+clear_scopes
+hooks_in "$COP_HOME/hooks"
+scoped_marker="$COP_HOME/lane-status/.lane-mail/copilot-usage/s1"
+PENDING_MARKER="$scoped_marker" run_ext pending-confined "$(events "$(event 0 10 100)")" \
+  AGENT_RUNTIME_CONFINED=1 "FAKE_PENDING_MARKER=$scoped_marker"
+assert_eq "rc=$RC marks=$(run_marks) after=$PENDING" "rc=0 marks=marked after=unmarked" \
+  "a confined reading marks its seat before the hook and clears after recording" "$TMP_ROOT/ext/pending-confined/out"
 # A cache the marker directory cannot be made under: the reading still runs,
 # and the gap is named.
 clear_scopes

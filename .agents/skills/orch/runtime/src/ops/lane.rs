@@ -203,25 +203,35 @@ impl LaunchLane {
         self.host().is_some_and(|host| host != CLOUD_KIND)
     }
 
+    pub(crate) fn local_copilot(&self) -> bool {
+        self.host().is_none() && Harness::parse(&self.harness) == Some(Harness::Copilot)
+    }
+
     /// Why the launch's harness runs outside this machine's confinement,
     /// `None` where it runs inside: a hosted or cloud lane runs under its
-    /// host's, and a local one under agent-runtime's answer for its harness
-    /// here.
-    pub(crate) fn unconfined_cause(&self) -> Result<Option<String>> {
+    /// host's, and a local one under the launch's answer for its harness
+    /// here, with Copilot's capability read before the transition.
+    pub(crate) fn unconfined_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.host().is_some() {
             return Ok(Some("hosted".to_owned()));
         }
-        Ok(
-            match confine::answer(confine::Host::this(), Harness::named(&self.harness)?) {
-                confine::Answer::Confined => None,
-                confine::Answer::Unconfined { cause } => Some(
-                    serde_json::to_value(cause)?
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                ),
-            },
-        )
+        let harness = Harness::named(&self.harness)?;
+        let answer = copilot.map_or_else(
+            || confine::answer(confine::Host::this(), harness),
+            confine::CopilotLaunch::confinement,
+        );
+        Ok(match answer {
+            confine::Answer::Confined => None,
+            confine::Answer::Unconfined { cause } => Some(
+                serde_json::to_value(cause)?
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+        })
     }
 
     /// Why nothing holds a read-only launch to shipping no repository
@@ -230,14 +240,40 @@ impl LaunchLane {
     /// `record-push` refuses its publishing modes, an advisory hold a
     /// direct `git push` passes, and a local one is held by this machine's
     /// confinement.
-    fn read_only_unheld_cause(&self) -> Result<Option<String>> {
+    fn read_only_unheld_cause(
+        &self,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<Option<String>> {
         if self.kind() == CLOUD_KIND {
             return Ok(Some("cloud".to_owned()));
         }
         match self.host() {
             Some(_) => Ok(None),
-            None => self.unconfined_cause(),
+            None => self.unconfined_cause(copilot),
         }
+    }
+
+    /// A relaunch keeps the lane's admitted read-only status. Only a first
+    /// launch or a new phase may take that status from the request.
+    pub(super) fn judged_read_only(
+        &self,
+        recorded: Option<&Lane>,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<bool> {
+        let read_only = recorded
+            .filter(|lane| lane.status != LaneStatus::Done)
+            .map_or(self.read_only, |lane| lane.read_only);
+        if read_only && let Some(cause) = self.read_only_unheld_cause(copilot)? {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "read-only-unconfined",
+                &[
+                    ("item", &self.item),
+                    ("harness", &self.harness),
+                    ("cause", &cause),
+                ],
+            )));
+        }
+        Ok(read_only)
     }
 
     /// The host kind the record carries: the request's word, else the one
@@ -1651,13 +1687,8 @@ fn launch_idle(lane: &Lane, ids: &Identities) -> Result<()> {
     no_live_harness(lane, ids)
 }
 
-pub(super) fn launch_lane(
-    path: &Path,
-    doc: &mut Document,
-    r: &LaunchLane,
-    env: &Env,
-    host: &Host,
-) -> Result<Report> {
+/// The request's stated fields can be judged before running any local CLI.
+pub(super) fn check_launch_fields(r: &LaunchLane) -> Result<(Harness, &str)> {
     // A lane runs in a tmux window, on this machine or over ssh, or as a
     // cloud session; a kind nothing builds or another surface is refused
     // before any intent persists.
@@ -1692,6 +1723,18 @@ pub(super) fn launch_lane(
     // The repository a lane records reaches `repos/<repo>/` paths and a
     // provider's clone: one GitHub never issues is refused before any intent.
     launch_repo(r.repo.as_deref())?;
+    Ok((harness, kind))
+}
+
+pub(super) fn launch_lane(
+    path: &Path,
+    doc: &mut Document,
+    r: &LaunchLane,
+    env: &Env,
+    host: &Host,
+    copilot: Option<&confine::CopilotLaunch>,
+) -> Result<Report> {
+    let (harness, kind) = check_launch_fields(r)?;
     let cloud = kind == CLOUD_KIND;
     // The cap the request's kind is bounded by: a cloud session the cloud
     // cap, every other lane the lane cap, judged here before the transition
@@ -1804,25 +1847,7 @@ pub(super) fn launch_lane(
     if let (Some(index), Some(ids)) = (position, &own) {
         launch_idle(&lanes[index], ids)?;
     }
-    // A read-only lane holds no path, which stands only where something
-    // holds it to shipping no change, on an ssh host `record-push` alone: a
-    // launch nothing holds would ship one under an empty touched set. It is
-    // decided where the launch is judged: a relaunch keeps the record's,
-    // so a writing record never turns read-only over the set it holds.
-    let read_only = match relaunch {
-        Some(index) => lanes[index].read_only,
-        None => r.read_only,
-    };
-    if read_only && let Some(cause) = r.read_only_unheld_cause()? {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "read-only-unconfined",
-            &[
-                ("item", &r.item),
-                ("harness", &r.harness),
-                ("cause", &cause),
-            ],
-        )));
-    }
+    let read_only = r.judged_read_only(record, copilot)?;
     // The admission judgement, under the same launch lock and before the
     // account's room and the cap, so one transition admits, joins or
     // refuses with one cause: a first launch is judged on its item, its
@@ -2117,6 +2142,13 @@ pub(super) fn launch_lane(
     if let Some(root) = kept {
         record::set(&mut intent.extra, KEPT_ROOT, root);
     }
+    if let Some(copilot) = copilot {
+        record::set(
+            &mut intent.extra,
+            COPILOT_LAUNCH,
+            serde_json::to_value(copilot)?,
+        );
+    }
     push_intent(path, doc, &intent)?;
     Ok(Report::LaunchLane(Box::new(LaneLaunched {
         lane: lane_at(path, doc, index)?,
@@ -2128,6 +2160,7 @@ pub(super) fn launch_lane(
 const TMUX_REACH: &str = "tmux_reach";
 const LEGACY_TMUX_REACH: &str = "legacy_tmux_reach";
 pub(crate) const TMUX_LAUNCH_ROUTE: &str = "tmux_launch_route";
+pub(crate) const COPILOT_LAUNCH: &str = "copilot_launch";
 
 /// The exact endpoint a live lane's confirmed launch saved: the one reading
 /// of `tmux_reach`. A `done` row names none; a value that does not decode

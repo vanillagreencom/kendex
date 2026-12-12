@@ -63,9 +63,15 @@ fn version_prints_the_protocol_reply() {
 }
 
 /// `orch-runtime ready` in `root` under `env`, its stdout lines and exit.
+/// The Copilot CLI a launch runs is [`copilot_cli`] naming no token route,
+/// unless `env` names another, so no row reads this host's install.
 fn ready_in(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> (Vec<String>, i32) {
     let mut command = support::isolated();
     command.arg("ready").args(args).current_dir(root);
+    command.env(
+        "AGENT_RUNTIME_HARNESS_BINARIES",
+        format!("copilot={}", copilot_cli(root, false).display()),
+    );
     for (name, value) in env {
         command.env(name, value);
     }
@@ -77,9 +83,38 @@ fn ready_in(root: &Path, args: &[&str], env: &[(&str, &std::ffi::OsStr)]) -> (Ve
     (lines, out.status.code().unwrap_or(-1))
 }
 
+/// A stub Copilot CLI under `root` whose environment help names
+/// `COPILOT_GITHUB_TOKEN` where `routed`, as 1.0.124's does.
+fn copilot_cli(root: &Path, routed: bool) -> PathBuf {
+    let (name, help) = if routed {
+        (
+            "copilot-routed",
+            "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`",
+        )
+    } else {
+        ("copilot-unrouted", "`GH_TOKEN`, `GITHUB_TOKEN`")
+    };
+    let path = root.join(name);
+    support::write_executable(
+        &path,
+        format!(
+            "#!/bin/sh
+[ \"$1\" = --no-auto-update ] || exit 3
+shift
+case \"$1\" in
+--help) printf '%s\\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
+help) echo '{help}' ;;
+*) exit 2 ;;
+esac
+"
+        ),
+    );
+    path
+}
+
 /// The lines `ready` says beside the launch duty: each harness a launch
-/// runs unconfined by name on this host, Copilot CLI's on every host and
-/// every harness's off Linux.
+/// runs unconfined by name on this host, Copilot CLI's where it names no
+/// token route and every harness's off Linux.
 fn unconfined() -> Vec<&'static str> {
     if cfg!(target_os = "linux") {
         vec!["confinement=off harness=copilot cause=token-on-session-bus"]
@@ -132,6 +167,70 @@ fn ready_names_a_host_without_the_confinement_and_its_fix() {
             ],
             1
         )
+    );
+}
+
+/// `ready` names Copilot lanes unconfined only where the Copilot CLI a
+/// launch runs names no token route.
+#[test]
+#[cfg(target_os = "linux")]
+fn ready_names_copilot_unconfined_only_where_its_cli_names_no_token_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    support::write_executable(&bin.join("bwrap"), "#!/bin/sh\nexit 0\n");
+    let path = support::tool_path(&[&bin]);
+    for routed in [true, false] {
+        let binaries = format!("copilot={}", copilot_cli(&root, routed).display());
+        let (lines, code) = ready_in(
+            &root,
+            &["--duty", "launch"],
+            &[
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_ref()),
+                ("PATH", path.as_ref()),
+            ],
+        );
+        assert_eq!(code, 0, "routed={routed}: {lines:?}");
+        assert!(
+            lines.iter().any(|line| line == "ready duty=launch"),
+            "routed={routed}: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .any(|line| line == "confinement=off harness=copilot cause=token-on-session-bus"),
+            !routed,
+            "routed={routed}: {lines:?}"
+        );
+    }
+    let failed = root.join("copilot-failed");
+    support::write_executable(&failed, "#!/bin/sh\nexit 12\n");
+    let binaries = format!("copilot={}", failed.display());
+    let (lines, code) = ready_in(
+        &root,
+        &["--duty", "launch"],
+        &[
+            ("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_ref()),
+            ("PATH", path.as_ref()),
+        ],
+    );
+    assert_eq!(code, 0, "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line == "ready duty=launch"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line
+            .starts_with("confinement=refused harness=copilot cause=copilot-capability-unread ")
+            && line.ends_with("probe=exit-12")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("confinement=off harness=copilot ")),
+        "{lines:?}"
     );
 }
 
@@ -368,6 +467,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             sockets: Vec::new(),
             desktop: false,
             gh_token: None,
+            copilot_token: None,
             unconfined: None,
             file: root.join("grants.json"),
         };
@@ -381,7 +481,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sync:
             .into_iter()
             .map(|word| match word {
                 Word::Plain(word) => word.into(),
-                Word::Display(_) | Word::Text(_) => panic!("expected a plain wrapper word"),
+                Word::Display(_) | Word::Text(_) | Word::CopilotToken(_) => {
+                    panic!("expected a plain wrapper word")
+                }
             })
             .collect();
         // Keep the fixture visible below Bubblewrap's private /tmp.

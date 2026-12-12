@@ -4390,8 +4390,9 @@ fn relaunch_lane(
         effects::relaunch::Close::Confirmed(id) => Retire::Sent(id),
     };
     let launch = admitted(path, read_request(&relaunch.launch)?, &settings)?;
-    let close_id = match close {
+    let (close_id, preflight) = match close {
         Retire::Send(close) => {
+            let preflight = ops::preflight_local_copilot(path, &launch.request, &settings)?;
             let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
             let mut close_settings = settings.clone();
             close_settings.reach = Some(agent_runtime::effects::Reach {
@@ -4400,18 +4401,18 @@ fn relaunch_lane(
             });
             let id = relaunch_closed(path, item, *close, &close_settings, locking)?;
             settings.lane_relaunch = Some(effects::relaunch::LaunchReach::Preflight(server));
-            id
+            (id, preflight)
         }
         // The lane is already closed: the launch resolves its own server and
         // session, so a refusal there is a failed launch naming that close.
         Retire::Sent(id) => {
             settings.lane_relaunch = Some(effects::relaunch::LaunchReach::AfterClose);
-            id
+            (id, None)
         }
     };
     // The lane is closed: a refusal of its launch from here on is a failed
     // launch, never an exit 1 that reads as nothing done.
-    let launched = match applied_live(path, launch, &settings, locking) {
+    let launched = match relaunch_live(path, launch, &settings, locking, preflight.as_ref()) {
         Ok(launched) => launched,
         Err(Error::Persisted { intent, error }) => answered(
             false,
@@ -4464,6 +4465,60 @@ fn relaunch_lane(
             status,
         ),
     }
+}
+
+/// Run a fresh local Copilot replacement with the evidence already read
+/// before its close. A relaunch has no detached launch job to wait for.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the relaunch command commits the replacement with the capability read before it closed the predecessor"
+)]
+fn relaunch_live(
+    path: &Path,
+    launch: Admitted,
+    settings: &Settings,
+    locking: Locking,
+    preflight: Option<&confine::CopilotLaunch>,
+) -> Result<controller_run::Settled> {
+    let Some(copilot) = preflight else {
+        return applied_live(path, launch, settings, locking);
+    };
+    let env = Env::system()?;
+    let Admitted {
+        request,
+        held_brief,
+    } = launch;
+    effects::send_owed_notices(path, &request, settings, &env, locking, &SystemClock)?;
+    let host = kernel_host(settings);
+    let applied = ops::apply_preflighted_launch(path, &request, &env, locking, &host, copilot)?;
+    let effected = || -> Result<_> {
+        if let Some(held) = &held_brief {
+            held.write()?;
+        }
+        let Some(effects::Effected::Recorded(outcome)) = effects::run(
+            path,
+            &request,
+            &applied.report,
+            settings,
+            &env,
+            locking,
+            &SystemClock,
+        )?
+        else {
+            unreachable!("a local replacement settles its live launch effect")
+        };
+        let ops::Report::RecordOutcome(outcome) = outcome.report else {
+            unreachable!("record-outcome returns its own report")
+        };
+        Ok(controller_run::Settled::Recorded(outcome.intent))
+    };
+    effected().map_err(|error| match effects::persisted_intent(&applied.report) {
+        Some(intent) => Error::Persisted {
+            intent: intent.to_owned(),
+            error: Box::new(error),
+        },
+        None => error,
+    })
 }
 
 /// A relaunch's close: one to send before its launch, or the confirmed

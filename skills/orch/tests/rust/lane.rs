@@ -11334,6 +11334,13 @@ fn a_recorded_landing_brings_the_base_checkout_to_the_landed_base() {
 fn a_named_paced_account_can_launch_and_reports_its_pace() {
     let mut fleet = Fleet::new(4);
     fleet.init_fleet();
+    fleet.env.push((
+        "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+        format!(
+            "copilot={}",
+            fixtures().join("stub-confirm/copilot").display()
+        ),
+    ));
     let account = "/accounts/.copilot";
     let reset = clock::iso_utc(epoch_now() + 17 * 86_400);
     fleet.plant_listing(&[json!({

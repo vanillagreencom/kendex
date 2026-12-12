@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::confine::{Confinement, Grants};
+use crate::confine::{Confinement, Grants, Word};
 use crate::error::{Error, Result};
 use crate::harness::{
     COPILOT_LONG_TIER, COPILOT_SERVER_WORDS, Harness, PermissionMeaning, copilot_long_tier_at_par,
@@ -561,7 +561,18 @@ fn build_command(intent: &LaunchIntent, hosted_claude_consent: bool) -> Result<L
                 if full_bypass { "true" } else { "" }.to_owned(),
             );
             // The lane's own gh commands use GH_TOKEN and GITHUB_TOKEN.
-            env_remove.push("COPILOT_GITHUB_TOKEN".to_owned());
+            env_remove.push(crate::confine::COPILOT_TOKEN_VAR.to_owned());
+            // A confined launch hands Copilot its token through the
+            // environment, which Copilot passes to every shell command and
+            // MCP server it starts unless this option names the variable
+            // (`copilot --help`, 1.0.124). The option takes several names,
+            // so the one-word form keeps it from taking the next word.
+            if let Some(Confinement::Confined { .. }) = &confinement {
+                args.push(format!(
+                    "--secret-env-vars={}",
+                    crate::confine::COPILOT_TOKEN_VAR
+                ));
+            }
             env.entry("COPILOT_SKILLS_DIRS".to_owned())
                 .or_insert_with(|| COPILOT_SKILLS_DIRS.to_owned());
         }
@@ -821,6 +832,24 @@ fn env_word(name: &str, value: &str) -> String {
     }
 }
 
+/// `NAME=VALUE && [ -n "$NAME" ] && export NAME && `, for a secret whose
+/// `VALUE` is a command substitution. A plain assignment exits with its
+/// substitution's status, where `export NAME="$(...)"` exits 0 whatever the
+/// command did: a read that fails or prints nothing stops the line, never
+/// starting the harness on an empty token with every other credential
+/// cleared.
+fn checked_export(name: &str, value: &str) -> String {
+    format!("{name}={value} && [ -n \"${name}\" ] && export {name} && ")
+}
+
+pub const COPILOT_TOKEN_UNREAD: &str = "copilot-token-unread";
+
+#[derive(Default)]
+struct Startup<'a> {
+    register: &'a str,
+    token_unread: &'a str,
+}
+
 impl LaunchCommand {
     /// The launch preparation runs as argv inside the host's first-start
     /// guard. Herdr supplies the local terminal id only after spawning it.
@@ -838,9 +867,13 @@ impl LaunchCommand {
                 crate::host::HERDR_SOCKET_REFUSAL_EXIT
             ));
         }
-        let line = self.shell_line_for(Some(terminal));
-        script.push_str("herdr_launch_receipt opened && ");
-        script.push_str(&line);
+        script.push_str(&self.shell_line_for(
+            Some(terminal),
+            Some(Startup {
+                register: "herdr_launch_receipt opened",
+                token_unread: &format!("herdr_launch_receipt {COPILOT_TOKEN_UNREAD}; exit 1"),
+            }),
+        ));
         ["/bin/sh".into(), "-c".into(), script]
     }
 
@@ -854,46 +887,110 @@ impl LaunchCommand {
     /// process, and runs the wrapper as the program, the harness its
     /// command: the wrapper's process holds the pane, the harness below it.
     /// A launch variable of a name the wrapper sets is left out, so the
-    /// wrapper's value stands. A variable read from a file is exported the
-    /// same way, as `NAME="$(cat FILE)"`, so its value reaches `env` and the
-    /// harness through the environment alone; a name it sets is left out of
-    /// the `env` words, since `env -u` would clear what the export set.
+    /// wrapper's value stands. The Copilot token is read and checked at
+    /// execution. The shell exports it only after preparing the brief and
+    /// writing any startup receipt, so these commands cannot inherit it.
     pub fn shell_line(&self) -> String {
-        self.shell_line_for(None)
+        self.shell_line_for(None, Some(Startup::default()))
     }
 
-    fn shell_line_for(&self, terminal_var: Option<&str>) -> String {
+    pub(crate) fn receipt_shell_line(&self, token_unread: &str) -> String {
+        self.shell_line_for(
+            None,
+            Some(Startup {
+                token_unread,
+                ..Startup::default()
+            }),
+        )
+    }
+
+    /// Setup and the wrapper trial share the confinement grants. They
+    /// must never read or inherit the Copilot seat's token.
+    pub(crate) fn setup_shell_line(&self, program: String, args: Vec<String>) -> String {
+        Self {
+            program,
+            args,
+            brief_arg: None,
+            brief_path: None,
+            ..self.clone()
+        }
+        .shell_line_for(None, None)
+    }
+
+    fn shell_line_for(&self, terminal_var: Option<&str>, startup: Option<Startup<'_>>) -> String {
         let mut line = String::new();
-        line.push_str("cd ");
-        line.push_str(&shell_quote(&self.cwd.display().to_string()));
-        line.push_str(" && ");
         let wrapper = match &self.confinement {
             Some(Confinement::Confined { wrapper }) => Some(wrapper),
             Some(Confinement::Unconfined { .. }) | None => None,
         };
+        let copilot_token = wrapper.and_then(|wrapper| {
+            wrapper
+                .env
+                .iter()
+                .find(|(_, value)| matches!(value, Word::CopilotToken(_)))
+        });
+        let register = startup
+            .as_ref()
+            .map(|startup| startup.register)
+            .unwrap_or("");
+        if copilot_token.is_none() && !register.is_empty() {
+            line.push_str(&format!("{register} && "));
+        }
+        if let Some((name, _)) = copilot_token {
+            // Assignment would retain an inherited variable's export flag.
+            line.push_str(&format!("unset {name} && "));
+        }
+        line.push_str("cd ");
+        line.push_str(&shell_quote(&self.cwd.display().to_string()));
+        line.push_str(" && ");
         if let Some(wrapper) = wrapper {
             line.push_str(&format!(
                 "printf '%s\\n' {} > {} && ",
                 shell_quote(&wrapper.text),
                 shell_quote(&wrapper.file.display().to_string())
             ));
-            if !wrapper.env.is_empty() {
+            let mut exported = wrapper
+                .env
+                .iter()
+                .filter(|(_, value)| !matches!(value, Word::CopilotToken(_)))
+                .peekable();
+            if exported.peek().is_some() {
                 line.push_str("export");
-                for (name, value) in &wrapper.env {
+                for (name, value) in exported {
                     line.push_str(&format!(" {name}={}", value.shell()));
                 }
                 line.push_str(" && ");
             }
         }
-        // A plain assignment exits with its substitution's status, where
-        // `export NAME="$(cat FILE)"` exits 0 whatever `cat` did: a file gone
-        // or emptied since it was judged stops the line, never starting the
-        // harness on an empty token with every other credential cleared.
         for (name, file) in &self.env_files {
-            line.push_str(&format!(
-                "{name}=\"$(cat {})\" && [ -n \"${name}\" ] && export {name} && ",
-                shell_quote(&file.display().to_string())
+            line.push_str(&checked_export(
+                name,
+                &format!("\"$(cat {})\"", shell_quote(&file.display().to_string())),
             ));
+        }
+        let read_brief = self
+            .brief_path
+            .as_ref()
+            .map(|path| format!("\"$(cat {})\"", shell_quote(&path.display().to_string())));
+        let mut brief = read_brief.as_deref().unwrap_or("\"\"");
+        if let (Some((name, value)), Some(startup)) = (copilot_token, startup) {
+            if self.brief_arg.is_some() {
+                line.push_str(&format!("copilot_launch_brief={brief} && "));
+                brief = "\"$copilot_launch_brief\"";
+            }
+            let read = format!("{name}={} && [ -n \"${name}\" ]", value.shell());
+            if startup.token_unread.is_empty() {
+                line.push_str(&format!("{read} && "));
+            } else {
+                line.push_str(&format!(
+                    "{{ {read} || {{ {}; }}; }} && ",
+                    startup.token_unread
+                ));
+            }
+            if !register.is_empty() {
+                line.push_str(&format!("{register} && "));
+            }
+            line.push_str(&format!("export {name} && "));
         }
         let set = |name: &str| {
             terminal_var == Some(name)
@@ -933,15 +1030,15 @@ impl LaunchCommand {
         for (index, arg) in self.args.iter().enumerate() {
             line.push(' ');
             if Some(index) == self.brief_arg {
-                let path = self
-                    .brief_path
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default();
-                line.push_str(&format!("\"$(cat {})\"", shell_quote(&path)));
+                line.push_str(brief);
             } else {
                 line.push_str(&shell_quote(arg));
             }
+        }
+        if copilot_token.is_some() && !register.is_empty() {
+            // A different preparation failure still leaves Herdr a receipt
+            // by which to settle its terminal.
+            line.push_str(&format!(" || {{ {register}; exit 1; }}"));
         }
         line
     }
@@ -1185,14 +1282,23 @@ mod tests {
     /// no such word refuses the intent before anything runs.
     #[test]
     fn a_fixed_session_id_precedes_the_brief_and_is_refused_where_unspelled() {
-        let mut i = intent(Harness::Claude);
-        i.session_id = Some("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c".into());
-        let cmd = build(&i).unwrap();
-        let at = cmd.args.iter().position(|a| a == "--session-id").unwrap();
-        assert_eq!(cmd.args[at + 1], "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c");
-        assert_eq!(cmd.args.last().unwrap(), "{brief}");
-        assert!(at + 1 < cmd.brief_arg.unwrap());
-        for h in [Harness::Codex, Harness::Copilot, Harness::Pi] {
+        for h in [Harness::Claude, Harness::Copilot] {
+            let mut i = intent(h);
+            i.session_id = Some("0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c".into());
+            let cmd = build(&i).unwrap();
+            let at = cmd.args.iter().position(|a| a == "--session-id").unwrap();
+            assert_eq!(cmd.args[at + 1], "0f6e2c1a-7d1b-4a0e-9f3c-2b5d8e1f4a6c");
+            assert_eq!(cmd.args.last().unwrap(), "{brief}");
+            // Copilot's brief is the word after its `-i`.
+            let brief = cmd.brief_arg.unwrap();
+            let opening = if h == Harness::Copilot {
+                brief - 1
+            } else {
+                brief
+            };
+            assert!(at + 1 < opening, "{h}");
+        }
+        for h in [Harness::Codex, Harness::Pi] {
             let mut i = intent(h);
             i.home = None;
             i.session_id = Some("0f6e".into());
@@ -1823,6 +1929,7 @@ cat > /dev/null
             sockets: Vec::new(),
             desktop: false,
             gh_token: Some(token),
+            copilot_token: None,
             unconfined: None,
             file: file.clone(),
         });

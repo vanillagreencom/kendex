@@ -103,6 +103,7 @@ use crate::state::{self, Kind, Lane, Snapshot};
 use crate::watch::tracker::linear_identifier;
 use crate::watch::verifying::{ReadingKey, reading_key};
 use crate::watch::{claim, program};
+use agent_runtime::confine::CopilotLaunch;
 use agent_runtime::controller::ControllerAdopted;
 use agent_runtime::controller::transition::{
     self as controller, ControllerStarted, RequestTransfer, StartController, StopController,
@@ -404,6 +405,58 @@ pub fn apply_on(
     apply_host(path, request, env, locking, Some(host))
 }
 
+/// The manual relaunch reads this before it can close the previous lane.
+/// The capability stays in this process until the launch transition.
+pub fn preflight_local_copilot(
+    path: &Path,
+    request: &Request,
+    settings: &Settings,
+) -> Result<Option<CopilotLaunch>> {
+    match request {
+        Request::LaunchLane(launch) if launch.local_copilot() => {
+            let copilot = read_copilot_launch(launch, settings)?;
+            let fleet = loaded(path)?.into_fleet(path)?;
+            let lane = fleet
+                .lanes
+                .iter()
+                .find(|lane| lane.item == launch.item)
+                .ok_or_else(|| Error::LaneMissing {
+                    item: launch.item.clone(),
+                })?;
+            launch.judged_read_only(Some(lane), Some(&copilot))?;
+            Ok(Some(copilot))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn read_copilot_launch(launch: &LaunchLane, settings: &Settings) -> Result<CopilotLaunch> {
+    lane::check_launch_fields(launch)?;
+    let copilot = crate::ready::copilot_launch(settings)?;
+    crate::ready::admit_launch(launch, settings, Some(&copilot))?;
+    Ok(copilot)
+}
+
+/// Apply the replacement using the preflight that authorized its close.
+pub fn apply_preflighted_launch(
+    path: &Path,
+    request: &Request,
+    env: &Env,
+    locking: Locking,
+    host: &Host,
+    copilot: &CopilotLaunch,
+) -> Result<Applied> {
+    apply_request_with_launch(
+        path,
+        request,
+        env,
+        locking,
+        (Some(host), Some(copilot)),
+        &|| {},
+        |doc| item_transition(path, doc, request, env),
+    )
+}
+
 fn apply_host(
     path: &Path,
     request: &Request,
@@ -430,10 +483,6 @@ fn apply_interleaved(
     })
 }
 
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the journal's one store write of every request and of a refused relaunch's capacity wait, and the lane and path admissions' fleet launch lock, held around those writes"
-)]
 fn apply_request(
     path: &Path,
     request: &Request,
@@ -443,14 +492,102 @@ fn apply_request(
     between: &dyn Fn(),
     transition_item: impl Fn(&mut Document) -> Result<Report>,
 ) -> Result<Applied> {
+    apply_request_with_launch(
+        path,
+        request,
+        env,
+        locking,
+        (host, None),
+        between,
+        transition_item,
+    )
+}
+
+/// An open launch can be reported from the same snapshot that proved it
+/// open, even when today's executable cannot answer its capability probe.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a local Copilot replay checks its exact launch intent under the same fleet launch lock and store compare as an admission"
+)]
+fn replay_copilot_launch(
+    path: &Path,
+    launch: &LaunchLane,
+    env: &Env,
+    locking: Locking,
+    host: &Host,
+) -> Result<Option<Applied>> {
+    record::locked(&occupancy::launch_lock_base(path), locking, || {
+        require_current_watch(path)?;
+        record::reread(
+            || {
+                journal::commit(path, locking, &|| {}, |doc| {
+                    state::queue_read(path, doc)?;
+                    let intents = journal::intents(path, doc)?;
+                    if journal::open_intent(&intents, EffectOp::LaunchSession, &launch.item)?
+                        .is_none()
+                    {
+                        return Ok(None);
+                    }
+                    let report = lane::launch_lane(path, doc, launch, env, host, None)?;
+                    Ok(Some(Applied {
+                        kind: Kind::Fleet,
+                        report,
+                    }))
+                })
+            },
+            Error::key,
+        )
+    })
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the journal's one store write of every request and of a refused relaunch's capacity wait, and the lane and path admissions' fleet launch lock, held around those writes"
+)]
+fn apply_request_with_launch(
+    path: &Path,
+    request: &Request,
+    env: &Env,
+    locking: Locking,
+    launch_inputs: (Option<&Host>, Option<&CopilotLaunch>),
+    between: &dyn Fn(),
+    transition_item: impl Fn(&mut Document) -> Result<Report>,
+) -> Result<Applied> {
     let kind = target_kind(path, request)?;
+    let (host, prepared_copilot) = launch_inputs;
+    // Keep the CLI's help process and wrapper trial outside the launch
+    // lock. The transition records the same program and capability the
+    // effect will use, including for a read-only lane.
+    let copilot = if let (Request::LaunchLane(launch), Some(host), None) =
+        (request, host, prepared_copilot)
+        && launch.local_copilot()
+        && let Some(settings) = host.accounts
+    {
+        if let Some(applied) = replay_copilot_launch(path, launch, env, locking, host)? {
+            return Ok(applied);
+        }
+        match read_copilot_launch(launch, settings) {
+            Ok(copilot) => Some(copilot),
+            Err(error) => {
+                return replay_copilot_launch(path, launch, env, locking, host)?.ok_or(error);
+            }
+        }
+    } else {
+        None
+    };
+    let copilot = prepared_copilot.or(copilot.as_ref());
     let transition = || -> Result<Result<Applied>> {
         let joined = std::cell::Cell::new(false);
         let applied = journal::commit_with_handoff(path, locking, between, |doc| match kind {
             Kind::Item => transition_item(doc).map(|report| (report, None)),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
-                let report = fleet_transition(path, doc, request, env, host)?;
+                let report = match (request, host, copilot) {
+                    (Request::LaunchLane(r), Some(host), Some(copilot)) => {
+                        lane::launch_lane(path, doc, r, env, host, Some(copilot))?
+                    }
+                    _ => fleet_transition(path, doc, request, env, host)?,
+                };
                 joined.set(matches!(report, Report::Joined(_)));
                 let handoff = match (request, &report) {
                     (Request::RequestTransfer(request), Report::RequestTransfer(transfer))
@@ -653,7 +790,11 @@ pub fn admit(request: &Request, settings: &Settings) -> Result<()> {
     let duty = match request {
         Request::LaunchLane(r) => {
             admit_launch_key(&r.item, r.tracker.as_deref())?;
-            crate::ready::admit_launch(r, settings)?;
+            // A local Copilot admission passes the CLI read straight to
+            // its launch transition; all other launches keep their duty check here.
+            if !r.local_copilot() {
+                crate::ready::admit_launch(r, settings, None)?;
+            }
             None
         }
         Request::StartController(_) => Some(crate::ready::Duty::Controller),
@@ -865,7 +1006,7 @@ pub fn fleet_transition(
     let host = || host.ok_or(Error::OpNotTransition { op: request.name() });
     match request {
         Request::CloseLane(_) => Err(Error::OpNotTransition { op: request.name() }),
-        Request::LaunchLane(r) => lane::launch_lane(path, doc, r, env, host()?),
+        Request::LaunchLane(r) => lane::launch_lane(path, doc, r, env, host()?, None),
         Request::ParkLane(r) => Ok(Report::ParkLane(Box::new(lane::park_lane(
             path, doc, r, env,
         )?))),

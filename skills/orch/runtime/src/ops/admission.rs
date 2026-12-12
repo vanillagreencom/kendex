@@ -2683,6 +2683,7 @@ fn join_checkout(
     let launch = intents
         .iter()
         .rfind(|i| i.op == EffectOp::LaunchSession && i.target == holder.item);
+    let host = confine::Host::this();
     let confinement = match launch {
         Some(intent)
             if intent.reconciled.is_none()
@@ -2695,12 +2696,14 @@ fn join_checkout(
                 .and_then(|value| serde_json::from_value::<Confinement>(value.clone()).ok())
         }
         // Before the fleet recorded launch intents, the platform can still
-        // prove a harness whose launcher never confines it here.
+        // prove a harness whose launcher never confines it here. On Linux,
+        // Copilot's confinement depends on the CLI the launch selected.
         None if holder.status != LaneStatus::Preparing => holder
             .harness
             .as_deref()
             .and_then(|name| Harness::named(name).ok())
-            .map(|harness| confine::answer(confine::Host::this(), harness))
+            .filter(|harness| host != confine::Host::Linux || *harness != Harness::Copilot)
+            .map(|harness| confine::answer(host, harness))
             .filter(|answer| matches!(answer, Confinement::Unconfined { .. })),
         _ => None,
     };

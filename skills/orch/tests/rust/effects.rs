@@ -252,11 +252,10 @@ fn a_launch_never_confirms_when_its_harness_execs_a_shell_before_capture() {
 
     // The harness stays foreground until the test releases it through the
     // terminal. The shell that replaces it draws Copilot's framed composer.
-    // This stand-in is its own, not a fixture, so it answers the launch's
-    // model-list read (`--headless`) itself, as every Copilot fixture does.
-    write_executable(
+    // The stand-in answers the model-list read before it waits for input.
+    write_copilot_survivor(
         &dir.path().join("copilot-bin/copilot"),
-        "#!/bin/bash\n[ \"$1\" = --headless ] && exit 1\nread -r _ || exit 1\nPS1=$'❯\\n──────────' exec bash --noprofile --norc -i\n",
+        "[ \"$1\" = --headless ] && exit 1\nread -r _ || exit 1\nPS1=$'❯\\n──────────' exec bash --noprofile --norc -i\n",
     );
     let fifo = dir.path().join("capture.fifo");
     mkfifo(&fifo);
@@ -1008,6 +1007,21 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         "touched": ["src/a.sh"],
     }));
     let unadmitted = [("ORCH_LANE_OUTPUT", "bogus")];
+    let mut copilot = accountless.clone();
+    copilot["lanes"][0]["harness"] = json!("copilot");
+    let unread = dir.path().join("copilot-unread");
+    write_executable(&unread, "#!/bin/sh\nexit 12\n");
+    let binaries = format!("copilot={}", unread.display());
+    let capability_unread = [("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_str())];
+    let mut copilot_read_only = copilot.clone();
+    copilot_read_only["lanes"][0]["read_only"] = json!(true);
+    let legacy = dir.path().join("copilot-legacy");
+    write_executable(
+        &legacy,
+        "#!/bin/sh\n[ \"$1 $2\" = '--no-auto-update --help' ] || exit 12\nprintf '%s\\n' '  --resume <id>'\n",
+    );
+    let legacy = format!("copilot={}", legacy.display());
+    let no_confinement = [("AGENT_RUNTIME_HARNESS_BINARIES", legacy.as_str())];
     let shut = dir.path().join("shut");
     std::fs::create_dir(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1026,7 +1040,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 7] = [
+    let rows: [Row; 9] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1056,6 +1070,20 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             &unadmitted,
             "setting-invalid",
             Some(json!(["key", "ORCH_LANE_OUTPUT"])),
+        ),
+        (
+            "KEN-1",
+            &copilot,
+            &capability_unread,
+            "copilot-capability-unread",
+            Some(json!(["cause", "exit-12"])),
+        ),
+        (
+            "KEN-1",
+            &copilot_read_only,
+            &no_confinement,
+            "read-only-unconfined",
+            Some(json!(["cause", "token-on-session-bus"])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];
@@ -4846,6 +4874,21 @@ fn a_close_whose_validation_root_is_unreadable_holds_the_validation_owed() {
     }
 }
 
+fn write_copilot_survivor(path: &Path, body: &str) {
+    // A legacy Copilot launch still exercises the unconfined pane path.
+    write_executable(
+        path,
+        format!(
+            r#"#!/bin/bash
+if [ "${{1:-}} ${{2:-}}" = '--no-auto-update --help' ]; then
+  printf '%s\n' '  --resume <id>'
+  exit 0
+fi
+{body}"#
+        ),
+    );
+}
+
 /// A Copilot CLI lane's launch world for a row whose harness must outlive
 /// its killed pane: only an unconfined harness can, since a confined one
 /// ends with its wrapper. The account with its lane-mail hooks, hooks
@@ -4862,10 +4905,11 @@ fn copilot_survivor(
     plant_hooks_off(tools, json!({"stdout": r#"{"switched_off_by": null}"#}));
     let bin = dir.join("copilot-bin");
     std::fs::create_dir_all(&bin).unwrap();
-    write_executable(
-        &bin.join("copilot"),
-        std::fs::read_to_string(stub("stub-survivor")).unwrap(),
-    );
+    let survivor = std::fs::read_to_string(stub("stub-survivor")).unwrap();
+    let body = survivor
+        .strip_prefix("#!/bin/bash\n")
+        .expect("the survivor fixture runs under Bash");
+    write_copilot_survivor(&bin.join("copilot"), body);
     let home = dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
     fleet_origin(&[runner.state_dir()]);
@@ -15278,7 +15322,8 @@ fn a_bypassed_hosted_claude_lane_records_the_hosts_bypass_consent_and_honours_a_
 /// Through the real launch: a Codex lane and a Copilot lane whose harness
 /// is up at its composer a second before it writes its session (Codex its
 /// rollout, through the private launch home's link to the account's store;
-/// Copilot its workspace) bind that session, never `session-unbound`.
+/// Copilot its workspace, under the `--session-id` its launch fixed) bind
+/// that session, never `session-unbound`.
 #[test]
 fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
     let dir = tempfile::tempdir().unwrap();
@@ -15324,12 +15369,25 @@ fn a_launch_binds_the_session_its_harness_writes_after_its_composer_is_up() {
             None,
             "{item}: {report}"
         );
-        let written = std::fs::read_to_string(work.join(".stub-session-id")).unwrap();
-        assert_eq!(
-            report["lane"]["session_id"],
-            written.trim_end(),
-            "{item}: the session its harness wrote: {report}"
-        );
+        let bound = report["lane"]["session_id"]
+            .as_str()
+            .expect("a bound session");
+        if harness == "copilot" {
+            // The launch fixed the id, so it binds before the stub writes.
+            await_ready(
+                &copilot
+                    .join("session-state")
+                    .join(bound)
+                    .join("workspace.yaml"),
+            );
+        } else {
+            let written = std::fs::read_to_string(work.join(".stub-session-id")).unwrap();
+            assert_eq!(
+                bound,
+                written.trim_end(),
+                "{item}: the session its harness wrote: {report}"
+            );
+        }
         effect_report(&runner.op_fleet(&terminal_close(item)));
     }
 }
@@ -15340,6 +15398,11 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
     let server = Server::start(dir.path(), "fleet");
     let runner = Runner::new(&server, "stub-record");
     runner.init_fleet();
+    let copilot = format!(
+        "copilot={}",
+        fixtures().join("stub-confirm/copilot").display()
+    );
+    let copilot_env = [("AGENT_RUNTIME_HARNESS_BINARIES", copilot.as_str())];
     // Each home is refused by agent-runtime's trust preparation over its
     // planted file. A Claude config that is not JSON names the parser's cause
     // and no detail of its own. A Copilot home whose `EXTENSIONS` flag is off,
@@ -15386,7 +15449,12 @@ fn a_refused_launch_keeps_the_dependencys_cause_as_detail_or_beside_the_refusals
         request["harness"] = json!(harness);
         request["account"] = json!(account.display().to_string());
         let panes_before = server.panes().len();
-        let report = effect_report(&runner.op_fleet(&request));
+        let env = if harness == "copilot" {
+            copilot_env.as_slice()
+        } else {
+            &[]
+        };
+        let report = effect_report(&runner.op_fleet_env(&request, env));
         let observation = &report["intent"]["observation"];
         assert_eq!(report["intent"]["outcome"], "failed", "{item}: {report}");
         assert_eq!(observation["cause"], key, "{item}: {report}");
@@ -18742,6 +18810,170 @@ fn confined_launch_refuses_writable_grants_overlapping_a_copilot_review_store() 
         assert!(reported_grant.starts_with(grant), "{report}");
         assert_eq!(world.server.panes().len(), 1, "no window opened");
     }
+}
+
+/// A Copilot lane whose CLI names a token route runs confined on a view of
+/// its own seat, which is also a review seat: the line hands it the seat's
+/// token and the one-word secret option, and it fixes its session id. Its
+/// settings, a copy of the seat's, and its logs are the view's own; its
+/// session's folder carries its status and hook records on the host.
+/// Another session's records and `config.json` take no write.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_confined_copilot_lane_writes_only_its_own_session_and_status_on_its_seat() {
+    const TOKEN: &str = "fixture-copilot-token";
+    let mut world = Confined::new();
+    let (_outside, outside) = outside_tmp();
+    let seat = outside.join("copilot-seat");
+    plant_copilot_hooks(&seat.join("hooks"));
+    std::fs::write(
+        seat.join("config.json"),
+        format!("{{\"copilotTokens\": \"{TOKEN}\"}}\n"),
+    )
+    .unwrap();
+    let linked_settings = world.runner.state_dir().join("copilot-seat-settings.json");
+    std::fs::write(&linked_settings, "{\"model\": \"seat\"}\n").unwrap();
+    std::os::unix::fs::symlink(&linked_settings, seat.join("settings.json")).unwrap();
+    let other = seat.join("session-state/other");
+    std::fs::create_dir_all(other.join("lane-status")).unwrap();
+    std::fs::write(other.join("events.jsonl"), "{}\n").unwrap();
+    let sibling_status = other.join("lane-status/other.json");
+    let shared_status = seat.join("lane-status/other.json");
+    std::fs::create_dir_all(shared_status.parent().unwrap()).unwrap();
+    for record in [&sibling_status, &shared_status] {
+        std::fs::write(record, "standing status\n").unwrap();
+    }
+    plant_hooks_off(
+        world.runner.tools.as_deref().unwrap(),
+        json!({"stdout": r#"{"switched_off_by": null}"#}),
+    );
+    // Copilot's stand-in: its environment help names the token variable,
+    // and its run probes the seat, printing the token's length alone.
+    let copilot = world.runner.state_dir().join("copilot-bin").join("copilot");
+    std::fs::create_dir_all(copilot.parent().unwrap()).unwrap();
+    let statusline =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/copilot-statusline");
+    world.probe_env("PROBE_STATUSLINE", statusline.to_str().unwrap());
+    world.probe_env("PROBE_TURNEND", binary().to_str().unwrap());
+    write_executable(
+        &copilot,
+        r#"#!/bin/bash
+[ "${1:-}" != --no-auto-update ] || shift
+[ "${1:-} ${2:-}" != 'help environment' ] || { echo '`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`'; exit 0; }
+[ "${1:-}" != --help ] || { printf '%s\n' '  --secret-env-vars [<vars>...]' '  --session-id <id>'; exit 0; }
+[ "${1:-}" != --headless ] || exit 1
+id= prev= secret=unnamed
+for arg; do
+  [ "$prev" != --session-id ] || id=$arg
+  [ "$arg" != --secret-env-vars=COPILOT_GITHUB_TOKEN ] || secret=named
+  prev=$arg
+done
+w() { if eval "$1" 2>/dev/null; then echo "$2=written"; else echo "$2=refused"; fi; }
+{
+  echo "token-length=${#COPILOT_GITHUB_TOKEN}"
+  echo "secret-env=$secret"
+  echo "session-id=$id"
+  cp "$COPILOT_HOME/settings.json" "$PWD/settings-seen.json"
+  w 'printf "id: %s\ncwd: %s\n" "$id" "$PWD" > "$COPILOT_HOME/session-state/$id/workspace.yaml"' session
+  w ': > "$COPILOT_HOME/session-state/other/probe"' other-session
+  w ': > "$COPILOT_HOME/session-state/probe"' store
+  w 'printf "{\"session_id\":\"%s\",\"allow_all_enabled\":false}\n" "$id" | "$PROBE_STATUSLINE" >/dev/null' status
+  w ': > "$COPILOT_HOME/session-state/other/lane-status/other.json"' other-status
+  # The statusLine path can only create files in this session's mount.
+  printf '\n' > "$COPILOT_HOME/lane-status/other.json"
+  payload=$(printf '{"sessionId":"%s","timestamp":1,"trigger":"auto"}' "$id")
+  w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" start' lead
+  w 'printf "%s\n" "$payload" | "$PROBE_TURNEND" turn-end --hook-dir "$PWD/.github/hooks" compact' compact
+  w 'printf "{}\n" > "$COPILOT_HOME/settings.json.new" && mv "$COPILOT_HOME/settings.json.new" "$COPILOT_HOME/settings.json"' settings
+  w 'printf "{}\n" > "$PWD/copilot-seat-settings.json"' linked-settings
+  w 'mkdir -p "$COPILOT_HOME/logs" && : > "$COPILOT_HOME/logs/probe"' logs
+  w ': >> "$COPILOT_HOME/config.json"' config
+  echo gh=probed
+} > "$PWD/probe-$AGENT_RUNTIME_LAUNCH_AGENT-$$.txt" 2>&1
+printf '\xe2\x9d\xaf \n'
+printf '\xe2\x94\x80%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
+printf '\n'
+while IFS= read -r _line; do :; done
+"#,
+    );
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("copilot={}", copilot.display()),
+        ),
+        (
+            "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
+            seat.display().to_string(),
+        ),
+        ("SECOND_OPINION_MODELS".to_owned(), "pi-copilot".to_owned()),
+    ]);
+    let worktree = world.runner.state_dir();
+    let mut request = launch_request("KEN-2195", worktree);
+    request["harness"] = json!("copilot");
+    request["account"] = json!(seat.display().to_string());
+    let report = world.launch(&request);
+    assert_eq!(
+        report["intent"]["observation"]["confinement"]["state"], "confined",
+        "{report}"
+    );
+    let session = report["lane"]["session_id"].as_str().unwrap().to_owned();
+    let probe = world.probe("KEN-2195", 1);
+    assert_eq!(
+        probe.lines().collect::<Vec<_>>(),
+        [
+            format!("token-length={}", TOKEN.len()).as_str(),
+            "secret-env=named",
+            &format!("session-id={session}"),
+            "session=written",
+            "other-session=refused",
+            "store=refused",
+            "status=written",
+            "other-status=refused",
+            "lead=written",
+            "compact=written",
+            "settings=written",
+            "linked-settings=refused",
+            "logs=written",
+            "config=refused",
+            "gh=probed",
+        ]
+    );
+    let workspace = seat
+        .join("session-state")
+        .join(&session)
+        .join("workspace.yaml");
+    assert!(workspace.is_file(), "the host reads the session by its id");
+    let own_status = workspace.parent().unwrap().join("lane-status");
+    assert!(own_status.join(format!("{session}.json")).is_file());
+    assert!(
+        own_status
+            .join(".lane-mail/copilot-leads")
+            .join(&session)
+            .is_file()
+    );
+    assert!(
+        !seat
+            .join("lane-status")
+            .join(format!("{session}.json"))
+            .exists()
+    );
+    for record in [&sibling_status, &shared_status] {
+        assert_eq!(
+            std::fs::read_to_string(record).unwrap(),
+            "standing status\n"
+        );
+    }
+    let flag = worktree.join("tmp/lane-mail/KEN-2195/compaction.json");
+    let flag: Value = serde_json::from_slice(&std::fs::read(&flag).unwrap()).unwrap();
+    assert_eq!(flag["session_id"], session);
+    // The seat's settings as the launch left them are the view's first
+    // copy, and the lane's own rename over its copy leaves them so.
+    assert_eq!(
+        std::fs::read(worktree.join("settings-seen.json")).unwrap(),
+        std::fs::read(seat.join("settings.json")).unwrap(),
+    );
+    assert!(!seat.join("logs").exists());
+    assert!(!other.join("probe").exists() && !seat.join("session-state/probe").exists());
 }
 
 /// A confined launch makes no folder in a Pi root on the host: Pi reads an

@@ -36,12 +36,20 @@ A local launch whose Copilot home cannot be resolved fails `home-unresolved harn
 
 A session keeps its state under `<account>/session-state/<session-id>/` (agent-runtime `session.rs`): `workspace.yaml` holds its `id:` and `cwd:` lines, and `events.jsonl` holds its events.
 
+On the host, a confined lane's status record is `<account>/session-state/<session-id>/lane-status/<session-id>.json`. The lane sees its status directory as `$COPILOT_HOME/lane-status` and stores lane-mail markers in `.lane-mail/copilot-leads/` and `.lane-mail/copilot-usage/` there. An unconfined session writes its status record under `<account>/lane-status/` and uses `$HOME/.cache/lane-mail/` for the marker directories.
+
+If both status files exist for a session, the reader checks the file with the newer modification time. It checks the file under `session-state/` when the times match.
+
 ## Launch environment
 
 agent-runtime's launch builder spells the words and variables of every Copilot launch (`Harness::settings_words` and `Harness::question_off_words` in `skills/agent-runtime/runtime/src/harness.rs`, and `build` in `launch.rs` beside it). A lane's command line follows [lane-directive.md § Lane preference](lane-directive.md#lane-preference). What a launch carries:
 
 - Every lane launch carries `--no-ask-user`, which takes the `ask_user` tool away. A controller carries it while [`AGENT_RUNTIME_QUESTION_TOOL`](settings.md#talking-to-you) is `off`. A lane asks through `lane-mail` ([skill-rules.md § Coordination](skill-rules.md#coordination)).
-- The launch clears `COPILOT_GITHUB_TOKEN`. `GH_TOKEN` and `GITHUB_TOKEN` stay, so a lane's own `gh` calls keep signing in. Copilot skips a GitHub App token (`ghs_`) there, and the identity stays the stored login (measured, 1.0.88). A user token there, a `gho_` token or a personal access token, signs Copilot in as that user instead.
+- A [confined local lane](settings.md#fleet-lanes) starts Copilot with its seat's login token as `COPILOT_GITHUB_TOKEN`. Copilot reads that variable before `GH_TOKEN` or `GITHUB_TOKEN`. The launcher replaces `GH_TOKEN` with the lane's repository token for `gh`. See [Copilot CLI authentication order](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/authenticate-copilot-cli#authenticating-with-environment-variables) and [`gh` environment](https://cli.github.com/manual/gh_help_environment).
+- An unconfined local launch clears `COPILOT_GITHUB_TOKEN` and leaves `GH_TOKEN` and `GITHUB_TOKEN` available for `gh`. In measurements on Copilot CLI 1.0.88, Copilot skipped a GitHub App token in those variables and used the stored login. With a user token in those variables, that version signed Copilot in as that user.
+- A fresh local lane or controller passes `--session-id <id>` when the selected CLI advertises it. A ready lane records that ID, and a controller can bind the expected `session-state/<id>/workspace.yaml` before the file exists. If Copilot never writes the file, the recorded ID still names the expected path.
+- With a local CLI that lacks `--session-id`, a fresh launch looks for one lead session that appeared for the working directory after the window opened. A local resume passes `--resume=<id>` with the recorded ID.
+- A hosted lane starts fresh on its host. Its local launch outcome reports `session-hosted` with no local session binding.
 - `COPILOT_ALLOW_ALL=true` rides only a full bypass, where the command carries `--allow-all` or `--yolo`. It approves every tool, trusts the working directory without prompting, and loads its hooks and skills (`copilot help environment`). Every other command carries it empty, so the lane keeps its permission prompts and its folder-trust dialog.
 - A request naming an `account` names `model` and `effort` too, or the launch refuses ([lane-directive.md § Launch gate](lane-directive.md#launch-gate)).
 - A request naming no `permission` takes the [`AGENT_RUNTIME_LAUNCH_PERMISSION`](settings.md#fleet-lanes) posture, and under `bypass` the builder adds `--allow-all`. `--allow-all-tools` or the `native` posture carries an empty `COPILOT_ALLOW_ALL` and keeps its prompts. A resume carries the same words, since a resumed session ignores `defaultPermissionMode` from settings (`copilot help config`).
@@ -63,11 +71,11 @@ The status-line record keeps the CLI's `allow_all_enabled`. A lane launched with
 
 The runtime watch prints `stop-cause=allow-all-blocked-by-policy` on a local lane's `lane-asking` line or an `idle-after-return` line that carries no `cause=`, or `session-record=<reason>` (§ Session record reasons) where no record answers. The `lane-mail-check` turn-end hook prints `lane-mail-check: stop-cause=allow-all-blocked-by-policy` in a session whose launch line set `COPILOT_ALLOW_ALL=true`. `orch-runtime lane status` supplies no policy note, and a hosted lane gets none: its store is on its host.
 
-A lane waiting at a permission prompt reaches no turn end, so the hook reports nothing there; the watch's `lane-asking` line carries the cause. To confirm a cause by hand, read the session's record under `<account>/lane-status/<session-id>.json`.
+A lane waiting at a permission prompt reaches no turn end, so the hook reports nothing there. The watch's `lane-asking` line carries the cause. To confirm a cause by hand, read the session's [status record](#session-store).
 
 The owner remedies the block. Tell the owner the account and the cause: an enterprise administrator lifts an account block, and the machine's administrator lifts a machine block. To move the item meanwhile:
 
-1. Where a lane of another Copilot account, launched with allow-all, runs on this machine, read that session's fresh record under its `<account>/lane-status/`. A record for that session and account with `allow_all_enabled: false` shows a block on both accounts, from this machine or from an enterprise that licenses both. Another account does not help then. A missing, stale or mismatched record settles nothing about the machine. Tell the owner both accounts and both possible administrators, and stop. A relaunched lane that reports the same cause shows the same: stop it and wait for the owner.
+1. Where a lane of another Copilot account, launched with allow-all, runs on this machine, read that session's fresh [status record](#session-store). A record for that session and account with `allow_all_enabled: false` shows a block on both accounts, from this machine or from an enterprise that licenses both. Another account does not help then. A missing, stale or mismatched record settles nothing about the machine. Tell the owner both accounts and both possible administrators, and stop. A relaunched lane that reports the same cause shows the same: stop it and wait for the owner.
 2. Stop the blocked lane first, by [lane-reach.md § Mail the wake cannot deliver](lane-reach.md#mail-the-wake-cannot-deliver) step 1, so two sessions never run in one worktree.
 3. Relaunch the item with a `launch-lane` request whose `account` names the other account ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). A relaunch on another account starts fresh on the item's branch as `account-switched`, and does not resume the blocked session.
 
@@ -82,12 +90,12 @@ The reason a `session-record=` note names (agent-runtime `context.rs` `copilot_r
 | `worktree-unmatched` | The watch only: a lane record naming no session id names no `mail_root`, or the account's store holds no session for that worktree. | Check the lane record's `mail_root`, and that the lane's session started under that account. |
 | `store-unreadable` | The watch only: the worktree path does not resolve, or the account's session store cannot be read. | Check the worktree and the account's `session-state/` directory. |
 | `account-unnamed` | The watch only: a lane record naming neither `account` nor `home`, on a watch whose settings name neither `COPILOT_HOME` nor `HOME`. | Run the watch with `HOME` set. |
-| `unreadable`, `wrong-session`, `wrong-account` | The file is no record `copilot-statusline` wrote for this session and account. | Remove the file under `<account>/lane-status/` and let the status line write it again. |
-| `wrong-transcript` | The hook only: the record's `transcript_path` is not the folder that holds the transcript the hook's payload names. | Remove the file under `<account>/lane-status/` and let the status line write it again. |
+| `unreadable`, `wrong-session`, `wrong-account` | The file is no record `copilot-statusline` wrote for this session and account. | Remove the session's [status record](#session-store) and let the status line write it again. |
+| `wrong-transcript` | The hook only: the record's `transcript_path` is not the folder that holds the transcript the hook's payload names. | Remove the session's [status record](#session-store) and let the status line write it again. |
 
 ## Recovery
 
-A relaunch is the item's `launch-lane` request sent again ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). It resumes the session the lane record binds by explicit id, `copilot --resume=<id> -i <brief>`. It never uses bare `--resume`, which opens a picker. The route reads the lane record, the item's standing handoff and the bound session's own files under its id, never a session found by its age (orch `effects/launch.rs` `relaunch_route`, `route_of`). The rows apply in order, and the first that matches decides.
+A relaunch is the item's `launch-lane` request sent again ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). A local resume takes the explicit ID bound in the lane record, `copilot --resume=<id> -i <brief>`. The route reads the lane record, the item's standing handoff and the bound session's own files under its ID (orch `effects/launch.rs` `relaunch_route`, `route_of`). The rows apply in order, and the first that matches decides.
 
 | Case | What the relaunch does |
 |---|---|
@@ -126,9 +134,9 @@ No live session has proved these:
 | A resume keeps model, effort, context tier and allow-all | In the resumed pane, `/model` and the footer name the model, effort and tier the command named, and a tool call runs with no prompt. |
 | `COPILOT_ALLOW_ALL=true` opens a new worktree with no trust dialog | A first launch into a fresh worktree reaches its first turn with no `Confirm folder trust` screen. |
 | A Copilot overseer succession | Follow [Controller start and adoption](../workflows/oversee.md#controller-start-and-adoption) with a Copilot successor; confirm its publication and a fresh context reading. |
-| Allow-all takes effect on the first fleet lane | Launch the first fleet lane with `--allow-all`; a tool call runs with no prompt, and the record under `<account>/lane-status/` reads `allow_all_enabled: true`. |
+| Allow-all takes effect on the first fleet lane | Launch the first fleet lane with `--allow-all`. A tool call runs with no prompt, and the lane's [status record](#session-store) reads `allow_all_enabled: true`. |
 | A policy block reaches the record, and the record stays fresh at a waiting prompt | On an account whose policy blocks allow-all, launch with `--allow-all`; the record reads `allow_all_enabled: false` and its `written_at` keeps moving while the prompt waits. |
-| A built-in task-tool subagent's calls carry their own session id, not the lead's. | In a lane whose lead starts a built-in task-tool subagent, the subagent's tool-call payloads carry a session id that no record under `~/.cache/lane-mail/copilot-leads` names. |
+| A built-in task-tool subagent's calls carry their own session id, not the lead's. | In a lane whose lead starts a built-in task-tool subagent, the subagent's tool-call payloads carry a session id absent from the [lead markers](#session-store). |
 
 The hooks tell the lead by the call's session id alone (orch `turnend/mod.rs` `caller`):
 

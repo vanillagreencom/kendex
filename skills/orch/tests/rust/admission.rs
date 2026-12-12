@@ -316,6 +316,20 @@ impl Fleet {
         self.write_lanes_and_intents(lanes, Vec::new());
     }
 
+    fn write_unconfined_holder(&self, lane: Value) {
+        let item = lane["item"].as_str().unwrap();
+        let launch = json!({
+            "id": format!("launch-session:{item}:1-1"),
+            "op": "launch-session",
+            "target": item,
+            "created_at": lane["session_since"],
+            "lane_since": lane["session_since"],
+            "outcome": "confirmed",
+            "observation": {"confinement": {"state": "unconfined", "cause": "token-on-session-bus"}},
+        });
+        self.write_lanes_and_intents(vec![lane], vec![launch]);
+    }
+
     fn write_lanes_and_intents(&self, lanes: Vec<Value>, intents: Vec<Value>) {
         let mut fleet = self.fleet();
         fleet["lanes"] = Value::Array(lanes);
@@ -343,8 +357,8 @@ impl Fleet {
 }
 
 /// A holder's lane record: `process` its harness, `touched` its recorded
-/// set, `None` for a record the admission reads from its item. The default
-/// harness is unconfined so the other admission gates can be tested alone.
+/// set, `None` for a record the admission reads from its item. A fixture
+/// joining across checkouts supplies the holder's confinement observation.
 fn holder(item: &str, status: &str, process: Option<&Owned>, touched: Option<&[&str]>) -> Value {
     let launch = match process {
         Some(p) => json!({"pane": "%7", "server": 41020, "pid": p.pid(), "start": p.start()}),
@@ -476,20 +490,72 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         "#!/bin/sh\necho 'uid map refused' >&2\nexit 1\n",
     );
     let path = tool_path(&[&bin]);
+    // Only a successful read of the confined launch's whole interface
+    // asks for the wrapper. An unread probe refuses before admission.
+    let copilot = |name: &str, options: &str, help: &str, exit: u8| {
+        let cli = fleet.dir.path().join(name);
+        write_executable(
+            &cli,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = --no-auto-update ] || exit 3\nshift\ncase \"$1\" in\n--help) printf '%s\\n' '{options}' ;;\nhelp) echo '{help}'; exit {exit} ;;\n*) exit 2 ;;\nesac\n"
+            ),
+        );
+        format!("copilot={}", cli.display())
+    };
+    let options = "  --session-id <id>\n  --secret-env-vars [<vars>...]";
+    let token = "`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`";
+    let unrouted = copilot("copilot-unrouted", options, "`GH_TOKEN`, `GITHUB_TOKEN`", 0);
+    let routed = copilot("copilot-routed", options, token, 0);
+    let unread = copilot("copilot-unread", options, token, 9);
+    let no_fixed_id = copilot(
+        "copilot-no-fixed-id",
+        "  --secret-env-vars [<vars>...]",
+        token,
+        0,
+    );
     let before = std::fs::read(fleet.fleet_path()).unwrap();
-    for (harness, host, permission, expected) in [
-        ("claude", None, "--dangerously-skip-permissions", "unready"),
-        ("copilot", None, "--allow-all", "launch-class-missing"),
+    for (harness, host, permission, binaries, expected) in [
+        (
+            "claude",
+            None,
+            "--dangerously-skip-permissions",
+            &unrouted,
+            "unready",
+        ),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &unrouted,
+            "launch-class-missing",
+        ),
+        ("copilot", None, "--allow-all", &routed, "unready"),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &unread,
+            "copilot-capability-unread",
+        ),
+        (
+            "copilot",
+            None,
+            "--allow-all",
+            &no_fixed_id,
+            "launch-class-missing",
+        ),
         (
             "claude",
             Some("/fixture/provider"),
             "--dangerously-skip-permissions",
+            &unrouted,
             "launch-class-missing",
         ),
         (
             "claude",
             Some("claude-cloud"),
             "--dangerously-skip-permissions",
+            &unrouted,
             "launch-class-missing",
         ),
     ] {
@@ -499,7 +565,13 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
         request["host"] = json!(host);
         request.as_object_mut().unwrap().remove("class");
         request.as_object_mut().unwrap().remove("class_reason");
-        let (key, fields) = refusal(&fleet.op_with(&request, &[("PATH", &path)]));
+        let (key, fields) = refusal(&fleet.op_with(
+            &request,
+            &[
+                ("PATH", &path),
+                ("AGENT_RUNTIME_HARNESS_BINARIES", binaries),
+            ],
+        ));
         assert_eq!(key, expected, "harness={harness} host={host:?}: {fields:?}");
         if expected == "unready" {
             assert!(
@@ -507,8 +579,83 @@ fn launch_readiness_probes_only_the_requests_local_confined_harness() {
                 "{fields:?}"
             );
         }
+        if expected == "copilot-capability-unread" {
+            assert!(
+                fields.contains(&("help".to_owned(), "environment".to_owned())),
+                "{fields:?}"
+            );
+            assert!(
+                fields.contains(&("cause".to_owned(), "exit-9".to_owned())),
+                "{fields:?}"
+            );
+        }
         assert_eq!(std::fs::read(fleet.fleet_path()).unwrap(), before);
     }
+}
+
+/// A read-only lane uses the capability read before the launch lock. Its
+/// help stub can take that lock only while the launch does not hold it.
+#[test]
+#[cfg(target_os = "linux")]
+fn read_only_copilot_admission_records_one_unlocked_probe_and_its_program() {
+    let fleet = Fleet::new();
+    fleet.init_fleet();
+    fleet.item("KEN-C", "`src/lib.rs`", 0, &[]);
+    let checkout = fleet.checkout("copilot", None);
+    let root = std::fs::canonicalize(fleet.dir.path()).unwrap();
+    let bin = root.join("tools");
+    std::fs::create_dir_all(&bin).unwrap();
+    write_executable(&bin.join("bwrap"), "#!/bin/sh\nexit 0\n");
+    let cli = bin.join("copilot");
+    let lock = format!(
+        "{}.launch.lock",
+        std::fs::canonicalize(fleet.fleet_path()).unwrap().display()
+    );
+    let reads = root.join("copilot-help-reads");
+    write_executable(
+        &cli,
+        format!(
+            r#"#!/bin/sh
+[ "$1" = --no-auto-update ] || exit 3
+shift
+case "$1" in
+--help) printf '%s\n' '  --session-id <id>' '  --secret-env-vars [<vars>...]' ;;
+help)
+    printf '%s\n' environment >> '{reads}'
+    flock -n '{lock}' -c ':' || exit 8
+    printf '%s\n' COPILOT_GITHUB_TOKEN ;;
+*) exit 2 ;;
+esac
+"#,
+            reads = reads.display()
+        ),
+    );
+    let mut request = launch("KEN-C", &checkout);
+    request["harness"] = json!("copilot");
+    request["permission"] = json!("--allow-all");
+    request["read_only"] = json!(true);
+    let path = tool_path(&[&bin]);
+    let out = fleet.op_with(&request, &[("PATH", &path)]);
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{}", stderr(&out));
+    let report = &answer["result"]["persisted"]["report"];
+    assert_eq!(report["lane"]["read_only"], true, "{report}");
+    assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
+    let intent = &report["effect"]["intent"];
+    assert_eq!(
+        intent["copilot_launch"]["program"],
+        cli.to_str().unwrap(),
+        "{intent}"
+    );
+    // A process can end after persisting the launch and before running
+    // its effect. Replay must use that exact persisted attempt.
+    fleet.write_lanes_and_intents(vec![report["lane"].clone()], vec![intent.clone()]);
+    write_executable(&cli, "#!/bin/sh\nexit 12\n");
+    let replay = reply(&fleet.op_with(&request, &[("PATH", &path)]));
+    let effect = &replay["result"]["persisted"]["report"]["effect"];
+    assert_eq!(effect["effect"], "reconciled", "{replay}");
+    assert_eq!(effect["intent"]["id"], intent["id"], "{replay}");
+    assert_eq!(std::fs::read_to_string(&reads).unwrap(), "environment\n");
 }
 
 /// Run git in `repo` as a test child: the fixed identity and no operator
@@ -2437,7 +2584,7 @@ fn a_holder_owning_an_open_pull_request_is_in_its_review_and_never_joined() {
     let mut t = holder("KEN-T", "running", Some(&harness), Some(&["docs/x.md"]));
     t["repo"] = json!("o/r");
     t["mail_root"] = json!(root.display().to_string());
-    fleet.write_lanes(vec![t]);
+    fleet.write_unconfined_holder(t);
     let mut request = launch("KEN-N", &fleet.checkout("n", None));
     request["repo"] = json!("o/r");
     fleet.gh_api(&gh_map(&[fake_pull(8, "KEN-T", &["docs/x.md"])]));
@@ -2568,7 +2715,7 @@ fn inferred_test_companions_fit_both_first_and_joined_launch_tiers() {
     for field in ["mail_root", "tier", "touched"] {
         carrier[field] = recorded[field].clone();
     }
-    fleet.write_lanes(vec![carrier]);
+    fleet.write_unconfined_holder(carrier);
     fleet.item_under_at("KEN-N", "", &["KEN-H"], "`src/module.rs`, `src/extra.rs`");
     let out = fleet.op(&launch("KEN-N", &n));
     let answer = reply(&out);
@@ -2818,7 +2965,7 @@ fn the_fleets_own_repository_is_read_from_its_checkout_by_gh_then_by_its_origin(
         Some(&["src/a.sh", "src/m.sh"]),
     );
     held["mail_root"] = json!(root.display().to_string());
-    fleet.write_lanes(vec![held]);
+    fleet.write_unconfined_holder(held);
     let repo = fleet.dir.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main", "."]);
@@ -3062,7 +3209,8 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     held["mail_root"] = json!(root.display().to_string());
     held["tier"] = json!("micro");
-    fleet.write_lanes(vec![held]);
+    fleet.write_unconfined_holder(held);
+    let holder_intents = fleet.fleet()["intents"].clone();
     fleet.item("KEN-L", "`src/a.sh`", 0, &[]);
     let brief = fleet.dir.path().join("brief.md");
     std::fs::write(&brief, "Change `src/a.sh` and `src/b.sh` for KEN-L.\n").unwrap();
@@ -3099,7 +3247,7 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
         ("KEN-L", "KEN-H")
     );
     assert_eq!(fleet.lane_count(), 1, "no record is the candidate's");
-    assert_eq!(fleet.fleet()["intents"], json!([]), "no intent");
+    assert_eq!(fleet.fleet()["intents"], holder_intents, "no new intent");
     let lane = fleet.lane("KEN-H");
     assert_eq!(lane["carried"].as_array().unwrap().len(), 1, "{lane}");
     assert_eq!(
@@ -3134,7 +3282,7 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
     let mut reopened = fleet.lane("KEN-H");
     reopened["phase_since"] = json!(stamp(IN_SESSION + 1));
     reopened["session_since"] = reopened["phase_since"].clone();
-    fleet.write_lanes(vec![reopened]);
+    fleet.write_unconfined_holder(reopened);
     join(IN_SESSION + 2);
     let rejoined = fleet.lane("KEN-H");
     assert_eq!(rejoined["carried"][0]["at"], stamp(IN_SESSION + 2));
@@ -3155,7 +3303,7 @@ fn a_launch_with_a_carried_blocker_joins_its_lane_and_delivers_once() {
         "repo": "owner/repo", "pr": 7, "stamps": {"merged": stamp(IN_SESSION + 2)}
     });
     reopened["session_since"] = json!(stamp(IN_SESSION + 4));
-    fleet.write_lanes(vec![reopened]);
+    fleet.write_unconfined_holder(reopened);
     join(IN_SESSION + 5);
     let rejoined = fleet.lane("KEN-H");
     assert_eq!(rejoined["carried"][0]["at"], stamp(IN_SESSION + 5));
@@ -3219,7 +3367,7 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     let harness = Owned::sleep();
     let mut held = holder("KEN-H", "running", Some(&harness), Some(&["src/a.sh"]));
     held["mail_root"] = json!(root.display().to_string());
-    fleet.write_lanes(vec![held.clone()]);
+    fleet.write_unconfined_holder(held.clone());
     fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
     let request = launch("KEN-L", &fleet.checkout("l", None));
     let cap = [("ORCH_OVERSEER_LANES", "1")];
@@ -3232,7 +3380,7 @@ fn a_join_to_a_fresh_record_at_a_root_whose_row_retention_dropped_delivers_its_b
     let mut fresh = held;
     fresh["session_since"] = json!("2026-02-03T09:00:00Z");
     fresh["launched_at"] = json!("2026-02-03T09:00:00Z");
-    fleet.write_lanes(vec![fresh]);
+    fleet.write_unconfined_holder(fresh);
 
     let out = fleet.op_with(&request, &cap);
     let answer = reply(&out);
@@ -3287,7 +3435,7 @@ fn an_unjoined_item_leaves_its_holder_with_its_paths_and_launches_its_own_lane()
     held["mail_root"] = json!(root.display().to_string());
     held["tier"] = json!("standard");
     held["touched_excluded"] = json!(["ui/x.sh"]);
-    fleet.write_lanes(vec![held]);
+    fleet.write_unconfined_holder(held);
     fleet.item("KEN-H", "`src/a.sh`", 0, &[]);
     fleet.item_under_at("KEN-L", "", &["KEN-H"], "`src/a.sh`");
     fleet.item_under_at("KEN-N", "", &["KEN-H"], "`web/b.rs`");
@@ -3593,8 +3741,8 @@ fn a_hosted_holder_refuses_a_shared_path_naming_its_head_verdict() {
 /// records a writing lane. The tier still classifies the Location paths: a
 /// read-only brief requesting `micro` over a workflow file is refused
 /// `tier-narrower`. A read-only lane nothing holds to changing no file, on
-/// a Copilot harness here or in a cloud session, is refused
-/// `read-only-unconfined`. Each refusal writes nothing.
+/// a Copilot harness whose CLI names no token route here or in a cloud
+/// session, is refused `read-only-unconfined`. Each refusal writes nothing.
 #[test]
 fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refused() {
     let fleet = Fleet::new();
@@ -3619,6 +3767,9 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
     assert_eq!(key, "join-unreachable", "{fields:?}");
     assert_eq!(fleet.fleet(), before, "nothing written");
 
+    let unrouted = fleet.dir.path().join("copilot-unrouted");
+    write_executable(&unrouted, "#!/bin/sh\necho '`GH_TOKEN`, `GITHUB_TOKEN`'\n");
+    let binaries = format!("copilot={}", unrouted.display());
     for (fields, harness, cause) in [
         (
             json!({"harness": "copilot", "permission": "--allow-all"}),
@@ -3627,7 +3778,10 @@ fn a_read_only_lane_meets_no_holder_and_one_this_machine_cannot_confine_is_refus
         ),
         (json!({"host": "claude-cloud"}), "claude", "cloud"),
     ] {
-        let (key, refused) = refusal(&fleet.op(&read_only(fields)));
+        let (key, refused) = refusal(&fleet.op_with(
+            &read_only(fields),
+            &[("AGENT_RUNTIME_HARNESS_BINARIES", &binaries)],
+        ));
         assert_eq!(key, "read-only-unconfined", "{harness}: {refused:?}");
         assert_eq!(
             refused,
@@ -3787,16 +3941,30 @@ fn a_preparing_lane_holds_its_directory_against_a_first_launch() {
 fn a_join_respects_the_current_holders_confinement() {
     let unconfined = json!({"state": "unconfined", "cause": "linked-seat"});
     let confined = json!({"state": "confined"});
-    for (row, same_checkout, answer, refusal_cause) in [
+    for (row, same_checkout, legacy, answer, refusal_cause) in [
         (
             "confined across worktrees",
+            false,
             false,
             Some(&confined),
             Some("worktree-outside-holder"),
         ),
-        ("opening again", false, None, Some("confinement-unproved")),
-        ("linked seat", false, Some(&unconfined), None),
-        ("same checkout", true, Some(&confined), None),
+        (
+            "opening again",
+            false,
+            false,
+            None,
+            Some("confinement-unproved"),
+        ),
+        ("linked seat", false, false, Some(&unconfined), None),
+        ("same checkout", true, false, Some(&confined), None),
+        (
+            "legacy Copilot",
+            false,
+            true,
+            None,
+            cfg!(target_os = "linux").then_some("confinement-unproved"),
+        ),
     ] {
         let fleet = Fleet::new();
         fleet.init_fleet();
@@ -3832,7 +4000,7 @@ fn a_join_respects_the_current_holders_confinement() {
             linked("candidate")
         };
         let harness = Owned::sleep();
-        let status = if answer.is_some() {
+        let status = if legacy || answer.is_some() {
             "running"
         } else {
             "preparing"
@@ -3840,10 +4008,12 @@ fn a_join_respects_the_current_holders_confinement() {
         let mut held = holder(
             "KEN-H",
             status,
-            answer.map(|_| &harness),
+            (status == "running").then_some(&harness),
             Some(&["src/a.sh"]),
         );
-        held["harness"] = json!(if answer == Some(&confined) {
+        held["harness"] = json!(if legacy {
+            "copilot"
+        } else if answer == Some(&confined) {
             "claude"
         } else {
             "codex"
@@ -3858,7 +4028,7 @@ fn a_join_respects_the_current_holders_confinement() {
         if let Some(answer) = answer {
             current["outcome"] = json!("confirmed");
             current["observation"] = json!({"confinement": answer});
-        } else {
+        } else if !legacy {
             // Whole-second stamps can collide on a relaunch. The prior
             // unconfined observation belongs to the earlier intent.
             let mut earlier = current.clone();
@@ -3867,7 +4037,9 @@ fn a_join_respects_the_current_holders_confinement() {
             earlier["observation"] = json!({"confinement": unconfined});
             intents.push(earlier);
         }
-        intents.push(current);
+        if !legacy {
+            intents.push(current);
+        }
         fleet.write_lanes_and_intents(vec![held], intents);
         fleet.item_under_at("KEN-C", "", &["KEN-H"], "`src/a.sh`");
         let before = std::fs::read(fleet.fleet_path()).unwrap();
@@ -3973,7 +4145,11 @@ fn a_candidate_tied_to_a_running_lane_joins_it_unless_it_is_in_review_or_read_on
             }
             ReadOnly::Neither | ReadOnly::Candidate => {}
         }
-        fleet.write_lanes(vec![held]);
+        if read_only == ReadOnly::Holder {
+            fleet.write_lanes(vec![held]);
+        } else {
+            fleet.write_unconfined_holder(held);
+        }
         let location = match scope {
             Scope::NoPath => "",
             Scope::SharedPath => "`src/a.sh`",
@@ -4052,7 +4228,9 @@ fn a_holder_that_opened_unbounded_stays_so_through_every_join_and_its_relaunch()
             fleet.item_under(item, "", &["KEN-H"]);
             let brief = fleet.dir.path().join(format!("{item}.md"));
             std::fs::write(&brief, format!("Change `{file}` for {item}.\n")).unwrap();
-            let mut request = launch(item, &fleet.checkout(item, None));
+            // Keep the legacy record without an intent. Its own checkout
+            // can accept a join without a cross-checkout claim.
+            let mut request = launch(item, &root);
             request["repo"] = json!("o/r");
             request["brief_file"] = json!(brief.display().to_string());
             let out = fleet.op(&request);

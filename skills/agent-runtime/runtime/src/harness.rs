@@ -276,18 +276,22 @@ impl Harness {
     }
 
     /// The words that fix the session id a fresh launch records under, so
-    /// the session's own native file is known before it is written. Only
-    /// Claude Code takes one (`--session-id <uuid>`); Codex, Copilot and Pi
-    /// mint their own, and a launch of those binds the file that appears
-    /// instead.
+    /// the session's own native file is known before it is written. Claude
+    /// Code and Copilot CLI take one (`--session-id <uuid>`, which Copilot
+    /// 1.0.124's `--help` gives as setting a new session's UUID); Codex and
+    /// Pi mint their own, and a launch of those binds the file that appears
+    /// instead. Callers use the Copilot executable's help to establish
+    /// whether that installed version accepts the option.
     pub fn session_id_words(self, id: &str) -> Option<Vec<String>> {
         match self {
-            Harness::Claude => Some(vec!["--session-id".to_owned(), id.to_owned()]),
-            Harness::Codex | Harness::Copilot | Harness::Pi => None,
+            Harness::Claude | Harness::Copilot => {
+                Some(vec!["--session-id".to_owned(), id.to_owned()])
+            }
+            Harness::Codex | Harness::Pi => None,
         }
     }
 
-    /// Whether a launch of this harness can fix its session id.
+    /// Whether this harness has a spelling for a fixed session id.
     pub fn fixes_session_id(self) -> bool {
         self.session_id_words("").is_some()
     }
@@ -1268,13 +1272,16 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_takes_a_fixed_session_id() {
-        assert_eq!(
-            Harness::Claude.session_id_words("5c3b"),
-            Some(vec!["--session-id".to_owned(), "5c3b".to_owned()])
-        );
-        assert!(Harness::Claude.fixes_session_id());
-        for h in [Harness::Codex, Harness::Copilot, Harness::Pi] {
+    fn claude_and_copilot_take_a_fixed_session_id() {
+        for h in [Harness::Claude, Harness::Copilot] {
+            assert_eq!(
+                h.session_id_words("5c3b"),
+                Some(vec!["--session-id".to_owned(), "5c3b".to_owned()]),
+                "{h}"
+            );
+            assert!(h.fixes_session_id(), "{h}");
+        }
+        for h in [Harness::Codex, Harness::Pi] {
             assert_eq!(h.session_id_words("5c3b"), None, "{h}");
             assert!(!h.fixes_session_id(), "{h}");
         }
