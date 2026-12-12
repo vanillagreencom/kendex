@@ -119,7 +119,11 @@ pub fn item_of(path: &Path) -> Option<&str> {
 /// The status file a lane writes under its root `root`: every reader in
 /// this runtime names the file through this one function.
 pub fn status_file(root: &Path, item: &str) -> PathBuf {
-    root.join("tmp").join(format!("lane-status-{item}.md"))
+    root.join("tmp").join(status_file_name(item))
+}
+
+pub(crate) fn status_file_name(item: &str) -> String {
+    format!("lane-status-{item}.md")
 }
 
 /// The directive id of an owner-directed micro change's item, keyed

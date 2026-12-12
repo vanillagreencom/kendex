@@ -1673,20 +1673,12 @@ fn lane_snapshot_for_intent(path: &Path, intent_id: &str) -> Result<LaneIntentSn
     })
 }
 
-/// The lane's open launch intent, else its latest: the one whose selection
-/// names what runs in the lane's pane, since a relaunch writes the pane and
-/// the harness word on the lane only when it confirms.
-fn launch_intent_of(path: &Path, item: &str) -> Result<Option<Intent>> {
-    let launches = load(path)?
+fn launch_intents_of(path: &Path, item: &str) -> Result<Vec<Intent>> {
+    Ok(load(path)?
         .into_fleet_matching(path, |intent| {
             intent.op == EffectOp::LaunchSession && intent.target == item
         })?
-        .intents;
-    let open = launches.iter().position(Intent::open);
-    Ok(match open {
-        Some(index) => launches.into_iter().nth(index),
-        None => launches.into_iter().next_back(),
-    })
+        .intents)
 }
 
 /// Which harness runs the lane's pane: the one its launch intent selected,

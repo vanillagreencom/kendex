@@ -6425,6 +6425,126 @@ fn close_with_worktree(runner: &Runner, checkout: &Path, item: &str) -> Value {
 }
 
 #[test]
+fn a_close_removes_the_recorded_view_after_a_later_launch_failed_without_one() {
+    for blocked_at_close in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = Server::start(&root, "fleet");
+        let runner = Runner::new(&server, "stub-confirm");
+        let repo = runner.state_dir().to_path_buf();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        seed_release_repository(&repo);
+        runner.init_fleet();
+        let wt = root.join("wt");
+        add_fixture_worktree(&repo, &wt);
+        let item = "KEN-5974";
+        let mail = Path::new("tmp/lane-mail").join(item);
+        let view = wt.join(&mail).join("seat-views");
+        let held = wt.join(&mail).join("held");
+        std::fs::create_dir_all(held.join("fixture-seat")).unwrap();
+        std::fs::write(held.join("fixture-seat/session.txt"), "fixture session\n").unwrap();
+        std::fs::write(wt.join(&mail).join("note.txt"), "keep this mail\n").unwrap();
+        std::os::unix::fs::symlink(&held, &view).unwrap();
+
+        // The view was recorded and written before the launch opened a pane.
+        // The linked replacement causes the failed launch's rollback to refuse.
+        let mut first = lane_intent("launch-session", item, "unconfirmed", None);
+        first["seat_view"] = json!(view);
+        let mut fleet = runner.fleet();
+        let mut lane = worktree_lane(item, &runner, &wt);
+        lane["status"] = json!("preparing");
+        fleet["lanes"] = json!([lane]);
+        fleet["intents"] = json!([first]);
+        runner.write_fleet(&fleet);
+        let failed = runner.reconcile_one();
+        assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+        assert_eq!(
+            failed["intent"]["observation"]["seat_view_cleanup"]["cause"],
+            "grant-view-remove-failed",
+            "{failed}"
+        );
+        std::fs::remove_file(&view).unwrap();
+        std::fs::rename(&held, &view).unwrap();
+
+        let missing = format!("claude={}", root.join("missing-claude").display());
+        let failed = effect_report(&runner.op_fleet_in(
+            &repo,
+            &launch_request(item, &wt),
+            &[("AGENT_RUNTIME_HARNESS_BINARIES", &missing)],
+        ));
+        assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+        assert!(failed["intent"]["seat_view"].is_null(), "{failed}");
+        assert!(view.join("fixture-seat/session.txt").is_file());
+
+        if blocked_at_close {
+            std::fs::rename(&view, &held).unwrap();
+            std::os::unix::fs::symlink(&held, &view).unwrap();
+            let blocked = reply(&runner.op_fleet_in(
+                &repo,
+                &terminal_close(item),
+                &[("WORKTREE_CLI", &worktree_cli())],
+            ));
+            assert_eq!(
+                blocked["refusal"]["key"], "grant-view-remove-failed",
+                "{blocked}"
+            );
+            assert_eq!(
+                refusal_field(&blocked, "path"),
+                Some(view.display().to_string())
+            );
+            assert!(wt.is_dir(), "release waits for view cleanup");
+            assert!(held.join("fixture-seat/session.txt").is_file());
+            std::fs::remove_file(&view).unwrap();
+            std::fs::rename(&held, &view).unwrap();
+        }
+
+        let closed = close_with_worktree(&runner, &repo, item);
+        assert_released(&closed, &wt);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(&mail).join("note.txt")).unwrap(),
+            "keep this mail\n"
+        );
+        assert!(!view.exists());
+        assert!(!repo.join(mail).join("seat-views").exists(), "{closed}");
+    }
+}
+
+#[test]
+fn state_remove_keeps_the_lane_status_file_in_worktree_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (_, wt) = worktree_fixture(&root);
+    let state = wt.join("tmp");
+    let item = "KEN-STATUS";
+    let record = item_record(&state, item);
+    let status = state.join("lane-status-KEN-STATUS.md");
+    let extra = wt.join("tmp/close-evidence.txt");
+    std::fs::write(&record, "{}\n").unwrap();
+    std::fs::write(&status, "Status: done\n").unwrap();
+    std::fs::write(&extra, "fixture evidence\n").unwrap();
+    let out = isolated()
+        .current_dir(&wt)
+        .env("ORCH_ARCHIVE_ROOT", root.join("archive"))
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "state",
+            "remove",
+            "--item",
+            item,
+            "--archive",
+            "tmp/close-evidence.txt",
+        ])
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(Path::new(answer["result"]["kept"].as_str().unwrap()).is_file());
+    assert!(!record.exists());
+    assert_eq!(std::fs::read_to_string(status).unwrap(), "Status: done\n");
+}
+
+#[test]
 fn a_close_releases_the_squash_merged_tip_and_keeps_a_later_commit() {
     for (branch, later_commit, unread) in [
         ("lane", false, false),

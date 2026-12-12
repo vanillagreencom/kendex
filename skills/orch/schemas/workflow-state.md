@@ -617,6 +617,7 @@ The watch's own logs:
 These stay:
 
 - The item's lane mailbox, the fleet record and the watch's records.
+- The lane status file, `tmp/lane-status-[ITEM].md` in its worktree.
 - A caller's own entry whose name holds the key: a file that begins with `[ITEM]-` or `[ITEM]_`, and any other folder, such as `[ITEM]-final/` or `final-[ITEM]/`.
 - A lane's round artifacts, which live under its worktree's `tmp/` and leave with the worktree.
 

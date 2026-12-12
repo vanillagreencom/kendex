@@ -30,7 +30,7 @@ use super::lane_operation::{
     BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
 };
 use super::{
-    LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intent_of, pane_harness,
+    LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intents_of, pane_harness,
 };
 use crate::error::Result;
 use crate::ops::{LaneObligation, LaneObligationRecord};
@@ -46,12 +46,17 @@ use agent_runtime::effects::{
 };
 use agent_runtime::intent::Intent;
 
-fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()> {
+fn remove_local_grant_files(lane: &Lane, launches: &[Intent]) -> Result<()> {
     if lane.host.is_none()
         && let Some(root) = lane.mail_root.as_deref()
     {
         let root = Path::new(root);
-        if let Some(view) = seat_view {
+        // A launch can fail before it records a view, leaving an earlier
+        // attempt's view for this close to remove.
+        for view in launches
+            .iter()
+            .filter_map(|launch| launch.seat_view.as_deref())
+        {
             grants::remove_views(root, &lane.item, view)?;
         }
         let private = grants::folder(root, &lane.item);
@@ -84,8 +89,12 @@ pub(super) fn stop_effect(
         }
         return done_close(run, &intent, &lane, target, reads);
     }
-    let launch = launch_intent_of(run.engine.path, item)?;
-    let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
+    let launches = launch_intents_of(run.engine.path, item)?;
+    let launch = launches
+        .iter()
+        .find(|intent| intent.open())
+        .or(launches.last());
+    let harness = pane_harness(run.engine.path, &lane, launch)?;
     // The lane's recorded handles as the durable set, read from the intent
     // where it stands, else bootstrapped from the lane's launch record and
     // written before the first signal. This is the one read of the launch
@@ -96,9 +105,7 @@ pub(super) fn stop_effect(
         settings: run.settings,
         item,
         lane: &lane,
-        seat_view: launch
-            .as_ref()
-            .and_then(|launch| launch.seat_view.as_deref()),
+        launches: &launches,
         target: harness
             .map(|h| Target::new(&run.settings.engine.harness_binaries, h))
             .transpose()?,
@@ -648,7 +655,7 @@ struct Close<'a> {
     settings: &'a Settings,
     item: &'a str,
     lane: &'a Lane,
-    seat_view: Option<&'a Path>,
+    launches: &'a [Intent],
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
     close_attempt: Option<&'a crate::state::CloseAttempt>,
@@ -1169,7 +1176,7 @@ impl Close<'_> {
         }
         // The close-out and worktree release can carry the mailbox into
         // the main checkout. The lane's credential must leave first.
-        remove_local_grant_files(self.lane, self.seat_view)?;
+        remove_local_grant_files(self.lane, self.launches)?;
         // The item's files leave before the provider's close, so a close
         // that stops past this point repeats whole, the removal included.
         let ends_item = self.ground.is_some_and(CloseGround::ends_item);
@@ -1744,13 +1751,7 @@ pub(super) fn reconcile_close(
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
         }
-        let launch = launch_intent_of(run.engine.path, item)?;
-        remove_local_grant_files(
-            &lane,
-            launch
-                .as_ref()
-                .and_then(|launch| launch.seat_view.as_deref()),
-        )?;
+        remove_local_grant_files(&lane, &launch_intents_of(run.engine.path, item)?)?;
         let mut outcome =
             operation.settle(Word::Confirmed, reconcile_observation(item, observation));
         // A recorded handle still standing after every read is the repeated

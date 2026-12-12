@@ -946,9 +946,8 @@ pub(crate) fn close_out_receipt(record: &Path) -> PathBuf {
 /// caller removes after. The archive's `records.json` declares each path
 /// it packs as `members`, role `state` for the item's record and `along`
 /// for the rest, so its reader never chooses among nested copies of the
-/// record. Nothing is removed until the archive stands. A
-/// status file the lane's hook writes again after the removal stands until
-/// the item's next close-out.
+/// record. Nothing is removed until the archive stands. The lane status
+/// file stays with the worktree.
 ///
 /// The snapshot and the removal run under the item record's lock
 /// ([`records_locked`]). A close of an existing state directory takes the
@@ -1131,12 +1130,14 @@ fn items_record(name: &str, item: &str, directory: bool) -> bool {
 /// The entries of the state directory that are `item`'s: each entry of its
 /// own folder, each direct entry named for it and each file under
 /// `handoffs/` named for it, but the mailbox, the fleet's and the runner's
-/// own records (the runner's share the log's stem) and a caller's own
-/// entries ([`items_record`]).
-fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
+/// own records (the runner's share the log's stem), the status file in
+/// checkout scratch and a caller's own entries ([`items_record`]).
+fn lane_paths(paths: &Paths, project: &Path, item: &str) -> Result<Vec<PathBuf>> {
     let fleet_name = name_of(&paths.state);
     let fleet_lock = format!("{fleet_name}.lock");
     let runner = paths.runner_prefix();
+    let lane_status = state::status_file_name(item);
+    let checkout_scratch = paths.dir.ends_with("tmp") || paths.dir == resolve(&project.join("tmp"));
     let mut out = read_dir(&state::item_dir(&paths.dir, item))?;
     for entry in read_dir(&paths.dir)? {
         let name = name_of(&entry);
@@ -1144,6 +1145,7 @@ fn lane_paths(paths: &Paths, item: &str) -> Result<Vec<PathBuf>> {
             || name == fleet_lock
             || name.starts_with(&runner)
             || name == "lane-mail"
+            || (checkout_scratch && name == lane_status)
             || entry == state::items_dir(&paths.dir)
         {
             continue;
@@ -1194,9 +1196,10 @@ fn prepare_close_out(
     let record = state::item_path(state_dir, item);
     let receipt = close_out_receipt(&record);
     if let Some(paths) = paths {
-        for path in
-            without_record_locks(lane_paths(paths, item)?, &[record.clone(), receipt.clone()])
-        {
+        for path in without_record_locks(
+            lane_paths(paths, project, item)?,
+            &[record.clone(), receipt.clone()],
+        ) {
             if path == receipt {
                 continue;
             }
