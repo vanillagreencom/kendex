@@ -558,6 +558,7 @@ Tell the owner of a second failure.
   - Its job owns completion while it runs. Once the job ends with its launch unconfirmed, the reconcile duty owns it.
   - Once its launch ends unconfirmed and `ORCH_WATCH_START_STALL_SECS` passes from the attempt's start, § `start-stalled` reports it, and the overseer reads the pane as that section says.
   - Read the log, keep the window, and start no second recovery.
+- For `relaunch-legacy-unconfirmed item=[ITEM] path=[PATH]`, confirm the old job has ended, reconcile its launch in the owning fleet, and retire the named shared files once their writer has stopped.
 - A launch the runtime holds open over an unanswered preparation step follows [lane-directive.md § Launch gate](lane-directive.md#launch-gate).
 - A record with `prepare.log` belongs to a background job.
   1. Read the log's tail.
@@ -601,7 +602,7 @@ Keep no stall count per repository. A fleet whose cloud lanes keep stalling drop
 
 The watch asks for a close once per lane, by a marker `lane-close.[ITEM]` under its own state directory.
 
-A marker beside a lane whose record still reads open is a close the watch cannot confirm. Each pass, the duty's failure line then says `lane-close-unconfirmed item=[ITEM] marker=[PATH]`. Close that lane yourself, then remove the marker at the named path.
+A marker beside a lane whose record still reads open is a close the watch cannot confirm. Each pass, the duty's failure line then says `lane-close-unconfirmed item=[ITEM] marker=[PATH]`. Verify the earlier close and its owning launch before settling it and removing the named marker, including a marker shared across fleets before refresh.
 
 1. Archive nothing yourself. Report the session id to the owner, who archives it.
 2. Relaunch the item as a hosted lane on its branch.
