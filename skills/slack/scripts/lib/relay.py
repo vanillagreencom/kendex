@@ -1506,8 +1506,8 @@ class RootRelay:
             # `report` a /report's COMMAND_KEY. It is a reply, posted while
             # held, and the Jarvis session reading it is no reason to skip it
             # on resume, since only Slack shows it to the owner who typed there.
-            # post_notice threads it under the message, and a /report, which
-            # has no thread, gets a new message. A forwarded owner directive
+            # post_notice threads it under the message by default. A /report
+            # has no thread and gets a new message. A forwarded owner directive
             # has no other Slack surface either: post_notice threads it under
             # a root that quotes the request, posted with its first answer.
             if owner and kind == "notice" and envelope.get("owner_followup"):
@@ -2092,7 +2092,7 @@ class RootRelay:
         self._out(reminder, "overdue", "resolved", thread=landed)
 
     def post_notice(self, envelope: Dict, record: Optional[Dict] = None) -> None:
-        """A notice, in its reference's thread when it has one. A forwarded
+        """A notice, in its reference's thread by default. A forwarded
         directive's root is posted first: a root Slack refused leaves both for
         the next poll, and one refused before sending or whose response was
         lost leaves the notice top-level."""
@@ -2109,6 +2109,8 @@ class RootRelay:
                     and ref not in state.refused and ref not in self.skipped):
                 return
             notice("notice-parent-unavailable", f"id={envelope['id']} ref={ref}", file=sys.stderr)
+        if envelope.get("top_level") is True:
+            thread_ts = None
         attach = str(envelope.get("attach") or "")
         replacement = envelope.get("owner_followup") == "replacement"
         kind = "replacement-notice" if replacement else "notice"

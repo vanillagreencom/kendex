@@ -455,6 +455,15 @@ class OwnerUnanswered(MailWorld):
         self.mail(self.home, "notice", "the answer", "--to", "owner", "--ref", progress)
         self.assertEqual(self.check("--root", self.home), ["owner correction"])
 
+    def test_top_level_progress_keeps_a_request_until_a_final_notice(self):
+        text = "request for a top-level answer"
+        request = self.owner(text, "--directive", "--delivery-id", "C1:1.0")
+        for message, options, listed in (("looking it up", ("--progress",), [text]),
+                                         ("here is the answer", (), [])):
+            with self.subTest(message=message):
+                self.mail(self.home, "notice", message, "--to", "owner", "--ref", request, "--top-level", *options)
+                self.assertEqual(self.check("--root", self.home), listed)
+
     def test_a_file_in_the_window_represents_its_older_caption_with_progress(self):
         plain, self.env = self.env, self.clocked(-100)
         request = self.owner("caption", "--directive", "--delivery-id", "C1:1000.0")

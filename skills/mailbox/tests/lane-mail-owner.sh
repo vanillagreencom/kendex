@@ -180,12 +180,15 @@ REF_ROWS="$(jq -rs 'map(.id) | join(" ")' < "$BOX/to-lane.jsonl")" || exit 1
 read -r -a REFS <<<"$REF_ROWS"
 FIRST_ID=""
 PROGRESS_ASSERTION='a progress notice carries true and its request reference'
-while IFS='|' read -r audience ref words want progress; do
-  progress_args=(); progress_receipt=""; progress_field=""
+while IFS='|' read -r audience ref words want progress top_level; do
+  args=(); progress_receipt=""; progress_field=""; top_level_field=""
   if [[ "$progress" == yes ]]; then
-    progress_args=(--progress); progress_receipt=' progress=1'; progress_field=',"progress":true'
+    args+=(--progress); progress_receipt=' progress=1'; progress_field=',"progress":true'
   fi
-  lm notice --item overseer --to "$audience" --ref "${REFS[$ref]}" --file "$(text n "$words")" ${progress_args[@]+"${progress_args[@]}"}
+  if [[ "$top_level" == yes ]]; then
+    args+=(--top-level); top_level_field=',"top_level":true'
+  fi
+  lm notice --item overseer --to "$audience" --ref "${REFS[$ref]}" --file "$(text n "$words")" ${args[@]+"${args[@]}"}
   if [[ "$want" == progress ]]; then
     PROGRESS_WANT="true|${REFS[$ref]}"
     assert_eq "$(field "$BOX/to-overseer.jsonl" '[.progress, .ref] | map(tostring) | join("|")')" \
@@ -203,7 +206,7 @@ while IFS='|' read -r audience ref words want progress; do
     assert_eq "$RC=$OUT" "0=lane-mail: sent item=overseer id=$ID bytes=6 to=$audience ref=${REFS[$ref]}$progress_receipt" \
       "notice $want prints its appended receipt"
     assert_eq "$(field "$BOX/to-overseer.jsonl" 'del(.id, .at) | tojson' | tail -n 1)" \
-      "{\"kind\":\"notice\",\"from\":\"overseer\",\"to\":\"$audience\",\"ref\":\"${REFS[$ref]}\"$progress_field,\"re_delivery_id\":\"first\",\"text\":\"$words\"}" \
+      "{\"kind\":\"notice\",\"from\":\"overseer\",\"to\":\"$audience\",\"ref\":\"${REFS[$ref]}\"$progress_field$top_level_field,\"re_delivery_id\":\"first\",\"text\":\"$words\"}" \
       "notice $want keeps exactly its envelope fields"
     [[ "$want" != first ]] || FIRST_ID="$ID"
   fi
@@ -213,6 +216,8 @@ owner|0|Reply.|first|no
 owner|0|Reply.|duplicate|no
 owner|1|Reply.|repeated|no
 owner|0|Other.|changed-text|no
+owner|0|Final.|top-level|no|yes
+owner|0|Check.|top-level-progress|yes|yes
 ROWS
 # The same first-row assertion must reject a notice whose marker is dropped.
 new_repo control_progress
@@ -500,12 +505,12 @@ while IFS='|' read -r args want; do
   # shellcheck disable=SC2086  # a row's arguments are its own words.
   lm $args
   assert_eq "$RC=$ERR" "$want" "refused: $args"
-  if [[ "$args" == *--progress* ]]; then
-    assert_eq "$(cat "$BOX/to-overseer.jsonl")" "$before" "a refused progress notice writes no owner envelope"
+  if [[ "$args" == *--progress* || "$args" == *--top-level* ]]; then
+    assert_eq "$(cat "$BOX/to-overseer.jsonl")" "$before" "a refused notice option writes no owner envelope"
     lane_write=empty
     [[ ! -s "$LANE/tmp/lane-mail/KEN-1/to-overseer.jsonl" ]] || lane_write=written
     assert_eq "$lane_write" "empty" \
-      "a refused progress option writes no lane envelope"
+      "a refused notice option writes no lane envelope"
   fi
 done <<ROWS
 ask --item overseer --file $F|2=lane-mail: option-required=--to
@@ -532,6 +537,11 @@ notice --item KEN-1 --progress --file $F|2=lane-mail: option-unknown=--progress
 notice --item overseer --progress --ref $OWNER_NOTE --file $F|2=lane-mail: option-unknown=--progress
 ask --item overseer --to owner --ref $OWNER_NOTE --progress --options a,b --recommend a --effect none --file $F|2=lane-mail: option-unknown=--progress
 send --item overseer --directive --progress --file $F|2=lane-mail: option-unknown=--progress
+notice --item overseer --to owner --top-level --file $F|2=lane-mail: top-level-needs-ref=--top-level
+notice --item KEN-1 --top-level --file $F|2=lane-mail: option-unknown=--top-level
+notice --item overseer --top-level --ref $OWNER_NOTE --file $F|2=lane-mail: option-unknown=--top-level
+ask --item overseer --to owner --ref $OWNER_NOTE --top-level --options a,b --recommend a --effect none --file $F|2=lane-mail: option-unknown=--top-level
+send --item overseer --directive --top-level --file $F|2=lane-mail: option-unknown=--top-level
 notice --item overseer --to owner --ref no/such --file $F|2=lane-mail: ref-invalid=no/such
 notice --item overseer --to owner --ref 1790000000-1-1 --file $F|2=lane-mail: ref-unknown=1790000000-1-1
 notice --item overseer --to owner --ref $PEER_ASK --file $F|2=lane-mail: ref-unknown=$PEER_ASK

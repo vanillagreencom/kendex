@@ -340,13 +340,14 @@ Owner channel, the overseer's own mailbox from any of its checkouts:
               text_hash, the lowercase hex SHA-256 of text's UTF-8 bytes
               that lane-mail computes. The Jarvis session sends only when the
               approval it holds for that ask id names the same text_hash
-  notice --item overseer --to owner --file PATH [--ref MSGID [--progress]] [--attach PATH] [--open URL]
+  notice --item overseer --to owner --file PATH [--ref MSGID [--progress] [--top-level]] [--attach PATH] [--open URL]
               a note for the owner. --ref names the envelope it answers,
               an owner note in to-lane.jsonl, one the owner wrote and not a
               peer's line or a resolution, or an owner ask in
               to-overseer.jsonl whose ruling it reports, or a previous
-              owner notice from the overseer, so a relay puts the reply in
-              the original thread. Under that
+              owner notice from the overseer. The relay uses the original
+              thread when available. --top-level requires --ref and posts
+              at channel top level while keeping the reference. Under that
               file's mailbox lock, the notice copies the reference's
               delivery_id, when present, as re_delivery_id. This field is
               copied, never authored by a caller. --progress requires --ref
@@ -559,6 +560,7 @@ Options:
   --ref MSGID   ask and notice --to owner only: the owner note or owner ask
                 answered
   --progress    notice --to owner with --ref only: mark a step report
+  --top-level   notice --to owner with --ref only: post at channel top level
   --purpose memory
                 ask --to owner only: a memory proposal, at most 256 UTF-8 bytes
   --open URL    notice --to owner only: exactly one https URL; writes the optional
@@ -619,7 +621,7 @@ Envelope, one JSON object per line: id, kind, at, from, re (answers and closes),
 source (a data notice only: the program or origin its text came from),
 halt (true on a directive sent with --halt), text and options (asks with
 choices), and the owner-channel fields each verb above writes: to, ref, progress
-(true only with --progress), open, purpose,
+(true only with --progress), top_level (true only with --top-level), open, purpose,
 attach, recommend, wait, deadline (UTC, at plus wait minutes), delivery_id,
 re_delivery_id (an ask's or notice's copy of its --ref envelope's
 delivery_id), thread_ts and parent (threaded owner directives only),
@@ -745,7 +747,7 @@ call `orch-runtime host` refused at the per-home bound on provider calls; 124
 `wait` reached --timeout with no answer. Refusal
 keys, first line `lane-mail: <key>=<value>`: verb-invalid, option-unknown,
 option-conflict, missing-value, option-required, item-invalid, after-invalid, box-invalid, lock-deadline-invalid,
-seconds-invalid, minutes-invalid, to-invalid, ref-invalid, ref-unknown, progress-needs-ref,
+seconds-invalid, minutes-invalid, to-invalid, ref-invalid, ref-unknown, progress-needs-ref, top-level-needs-ref,
 recommend-invalid, recommend-missing, recommend-required, effect-required, ask-reserved-effect, draft-field,
 draft-medium, attach-outside, attach-repeated,
 ask-unknown, ask-reserved, answer-present, resolved-already, delivery-repeated, owner-notice-repeated,
@@ -878,6 +880,7 @@ terminal='"${LM_READER_TERMINAL:-none}" ;;
     forwarded-invalid) text='--forwarded takes a JSON array of objects, each holding exactly kind, a string, and options, true or false, one per forwarded row.' ;;
     source-invalid) text='--data names the source of a data notice as one word of printable ASCII, with no space or control character, so the watch reports it as one field.' ;;
     progress-needs-ref) text='A progress notice requires --ref to bind the step report to its request.' ;;
+    top-level-needs-ref) text='Use --ref with --top-level to name the request this notice answers.' ;;
     ref-unknown) text='No message this reply may answer carries exactly that id, so nothing here can be answered by it. A --ref names an owner note in to-lane.jsonl or an owner ask in to-overseer.jsonl; a line a peer overseer sent and a resolution there are neither. A peer send --re names a line a peer overseer sent to this overseer'"'"'s own to-lane.jsonl. Read the message again and pass the whole id it carries.' ;;
     recommend-invalid) text='--recommend names one of the choices --options lists, and an ask with no choices has nothing to recommend.' ;;
     recommend-missing) text='The ask carries no recommendation, so no default can stand for it: close it without --default.' ;;
@@ -973,6 +976,7 @@ CHECK_UNSEEN=0
 TO=""
 REF=""
 PROGRESS=0
+TOP_LEVEL=0
 ATTACH=""
 OPEN=""
 PURPOSE=""
@@ -1069,6 +1073,7 @@ while [ "$#" -gt 0 ]; do
     --open) need_val "$@"; OPEN="$2"; shift 2 ;;
     --ref) need_val "$@"; REF="$2"; shift 2 ;;
     --progress) PROGRESS=1; shift ;;
+    --top-level) TOP_LEVEL=1; shift ;;
     --attach)
       need_val "$@"
       [ -z "$ATTACH" ] || refuse attach-repeated --attach
@@ -1207,6 +1212,9 @@ for given in $OPTS_GIVEN; do
     --progress)
       [ "$VERB:$ITEM:$TO" = notice:overseer:owner ] || refuse option-unknown --progress
       [ -n "$REF" ] || refuse progress-needs-ref --progress ;;
+    --top-level)
+      [ "$VERB:$ITEM:$TO" = notice:overseer:owner ] || refuse option-unknown --top-level
+      [ -n "$REF" ] || refuse top-level-needs-ref --top-level ;;
     --attach) case "$VERB:$ITEM" in notice:overseer | attach-check:) ;; *) refuse option-unknown --attach ;; esac ;;
     --recommend | --effect | --wait | --draft) [ "$VERB:$ITEM" = ask:overseer ] || refuse option-unknown "$given" ;;
     --reserved) case "$VERB:$ITEM" in ask:overseer | present:overseer) ;; *) refuse option-unknown "$given" ;; esac ;;
@@ -2748,6 +2756,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
   line="$(jq -cn --arg id "$id" --arg kind "$1" --argjson now "$now" --arg re "${2:-}" \
     --arg from "$FROM" --arg halt "$HALT" --arg options "$OPTIONS" \
     --arg to "$TO" --arg ref "$REF" --arg progress "$PROGRESS" --arg attach "$ATTACH" --arg recommend "$RECOMMEND" \
+    --arg top_level "$TOP_LEVEL" \
     --arg purpose "$PURPOSE" --arg open "$OPEN" --arg reserved "$RESERVED" --arg issue "$ISSUE" --arg action "$OWNER_DO" \
     --arg wait "$WAIT" --arg delivery "$DELIVERY_ID" --arg re_delivery "$RE_DELIVERY_ID" --arg by "$BY" --arg verb "$VERB" \
     --arg re_owner_notice "$RE_OWNER_NOTICE" --slurpfile question "$OWNER_QUESTION_RECORD" \
@@ -2776,6 +2785,7 @@ lm_envelope() { # KIND [RE] — prints the line; the id lands in WORK_DIR/id
       + (if $replaces == [] then {} else {replaces: $replaces} end)
       + (if $ref == "" then {} else {ref: $ref} end)
       + (if $progress == "1" then {progress: true} else {} end)
+      + (if $top_level == "1" then {top_level: true} else {} end)
       + (if $attach == "" then {} else {attach: $attach} end)
       + (if $open == "" then {} else {open: $open} end)
       + (if $purpose == "" then {} else {purpose: $purpose} end)

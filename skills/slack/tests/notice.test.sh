@@ -168,6 +168,15 @@ forward-quote|$FWD_QUOTE|[]
 forward-null|$FWD_NULL|[]
 EOF
 
+sk_lm "$ROOT" notice --item overseer --to owner --ref "$SLACK_REPLY" --top-level --file "$(sk_text top-level 'A top-level answer.')" >/dev/null
+TOP_LEVEL_ID="$(jq -r 'select(.text == "A top-level answer.") | .id' "$(sk_box "$ROOT")/to-overseer.jsonl")"
+sk_poll "$ROOT"
+assert_eq "$RC|$(sk_state "[.messages.${CH}[] | select(.user == \"UBOT\" and .text == \"A top-level answer.\") | .thread_ts] | @json")" \
+  '0|[null]' 'a top-level answer to a Slack reply posts outside its thread'
+TOP_LEVEL_TS="$(sk_state ".messages.${CH}[] | select(.text == \"A top-level answer.\") | .ts")"
+assert_eq "$(jq -r --arg id "$TOP_LEVEL_ID" 'select(.t == "out" and .id == $id and .kind == "notice" and .state == "resolved") | .thread' "$(sk_journal "$ROOT")")" \
+  "$TOP_LEVEL_TS" 'the relay journals the new post under the notice id'
+
 sk_lm "$ROOT" notice --item overseer --to owner --file "$(sk_text stopped 'Session stopped.')" >/dev/null
 STOPPED="$(jq -r 'select(.text == "Session stopped.") | .id' "$(sk_box "$ROOT")/to-overseer.jsonl")"
 sk_lm "$ROOT" notice --item overseer --to owner --ref "$STOPPED" --file "$(sk_text resumed 'Session resumed.')" >/dev/null
