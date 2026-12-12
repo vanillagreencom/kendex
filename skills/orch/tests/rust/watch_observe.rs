@@ -1354,6 +1354,44 @@ fn a_walled_lane_is_relaunched_once_under_auto_and_only_reported_under_ask() {
     );
     assert!(reset.relaunches.borrow().is_empty());
     let since = driver.now;
+    let shared = lanes::watch_state_dir(&driver.settings.claim_store);
+    let (legacy, _) = plant_marker(shared, &driver.state_dir, "gh-4", "KEN-4", since);
+    let held = driver.pass(&state);
+    assert_eq!(
+        held.failed,
+        Some(format!(
+            "relaunch-legacy-unconfirmed item=KEN-4 path={}",
+            legacy.display()
+        ))
+    );
+    assert!(driver.relaunches.borrow().is_empty());
+    assert!(
+        !driver
+            .state_dir
+            .join("wall-relaunch-KEN-4.close.json")
+            .exists()
+    );
+    // The operator settled the old job, so the next wall can recover.
+    std::fs::remove_file(&legacy).unwrap();
+    lane_driver!(
+        server,
+        fleet,
+        split_readers,
+        split,
+        &[("ORCH_WALL_RELAUNCH", "auto")]
+    );
+    split.pick = driver.pick.clone();
+    split.state_dir = dir.path().join("other-state");
+    std::fs::create_dir(&split.state_dir).unwrap();
+    let refused = split.pass(&state);
+    assert!(
+        lines(&refused)
+            .iter()
+            .any(|line| line.contains("watch-effect-fleet-mismatch")),
+        "{refused:?}"
+    );
+    assert!(split.relaunches.borrow().is_empty());
+    assert_eq!(std::fs::read_dir(&split.state_dir).unwrap().count(), 0);
     let first = driver.pass(&state);
     assert!(lines(&first).is_empty(), "{:?}", lines(&first));
     {
@@ -6752,6 +6790,73 @@ fn a_gone_window_under_a_pending_relaunch_is_said_once_the_launch_ended() {
     );
 }
 
+#[test]
+fn shared_relaunch_files_hold_candidate_lanes_until_settlement() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let fleet = Fleet::new(&server);
+    fleet.set_lanes(vec![
+        gone_lane(&server, "KEN-2", "gh-2", "%999", dir.path()),
+        gone_lane(&server, "KEN-3", "gh-3", "%998", dir.path()),
+    ]);
+    let state = fleet.read();
+    lane_driver!(server, fleet, readers, driver);
+    let shared = lanes::watch_state_dir(&driver.settings.claim_store);
+    let log_directory = dir.path().join("configured-other-fleet");
+    let (marker, _) = plant_marker(shared, &log_directory, "gh-2", "KEN-2", driver.now);
+    // The same window name with an unrelated item and no receipt cannot
+    // describe the current lane.
+    plant_marker(shared, &log_directory, "gh-3", "OTHER-8", driver.now);
+    let marker_bytes = std::fs::read(&marker).unwrap();
+    let receipt = overseer::relaunch_exit_path(&marker);
+    driver.baseline.apply(Change::Set {
+        kind: "usage-limit".into(),
+        identity: "gh-2".into(),
+        value: RELAUNCHED_ROW.into(),
+    });
+    for (present, finished, held) in [
+        (true, false, Some(&marker)),
+        (true, true, Some(&marker)),
+        (false, true, Some(&receipt)),
+        (false, false, None),
+    ] {
+        let pass = driver.pass(&state);
+        if let Some(path) = held {
+            assert_eq!(
+                pass.failed,
+                Some(format!(
+                    "relaunch-legacy-unconfirmed item=KEN-2 path={}",
+                    path.display()
+                ))
+            );
+            assert_eq!(event_lines(&pass), ["EVENT window-gone gh-3"]);
+            assert_eq!(
+                driver.baseline.get("usage-limit", "gh-2"),
+                Some(RELAUNCHED_ROW)
+            );
+        } else {
+            assert_eq!(pass.failed, None);
+            assert_eq!(
+                event_lines(&pass),
+                ["EVENT window-gone gh-2", "EVENT window-gone gh-3"]
+            );
+            assert_eq!(driver.baseline.get("usage-limit", "gh-2"), None);
+        }
+        if present {
+            assert_eq!(std::fs::read(&marker).unwrap(), marker_bytes);
+        }
+        if finished {
+            assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "0\n");
+        }
+        match (present, finished) {
+            (true, false) => std::fs::write(&receipt, "0\n").unwrap(),
+            (true, true) => std::fs::remove_file(&marker).unwrap(),
+            (false, true) => std::fs::remove_file(&receipt).unwrap(),
+            (false, false) => {}
+        }
+    }
+}
+
 /// A torn marker is the pass's partial failure naming it, never a pending
 /// relaunch absent: no line, no row moved, and the next pass asks again.
 #[test]
@@ -7241,6 +7346,36 @@ fn a_stalled_cloud_lane_whose_directive_went_unanswered_is_closed_once_with_the_
         value: format!("aaa111|{}|{}||", digest(""), now - 3700),
     });
     let marker = hosted::close_marker_path(&driver.watch_files_dir(), "CC-1");
+    let shared = lanes::watch_state_dir(&driver.settings.claim_store);
+    let legacy = hosted::close_marker_path(shared, "CC-1");
+    let request = shared.join("close-request.CC-1.json");
+    std::fs::create_dir_all(shared).unwrap();
+    std::fs::write(&request, r#"{"op":"close-lane","item":"CC-1"}"#).unwrap();
+    let launch = lane["launched_at"].as_str().unwrap();
+    for earlier in [None, Some(launch)] {
+        let bytes = json!({"item": "CC-1", "reason": "cloud-stall", "at": now, "launch": earlier})
+            .to_string();
+        std::fs::write(&legacy, &bytes).unwrap();
+        let held = driver.pass(&state);
+        let expected = format!(
+            "lane-close-unconfirmed item=CC-1 marker={}",
+            legacy.display()
+        );
+        assert!(
+            held.failed
+                .as_deref()
+                .is_some_and(|line| line.starts_with(&expected))
+        );
+        assert_eq!(closes(&fleet, "CC-1"), 0);
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read_to_string(&legacy).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read_to_string(&request).unwrap(),
+            r#"{"op":"close-lane","item":"CC-1"}"#
+        );
+    }
+    let past = json!({"item": "CC-1", "reason": "cloud-stall", "at": now, "launch": "2000-01-01T00:00:00Z"}).to_string();
+    std::fs::write(&legacy, &past).unwrap();
     let closed = driver.pass(&state);
     assert_eq!(
         lines(&closed),
@@ -7254,6 +7389,11 @@ fn a_stalled_cloud_lane_whose_directive_went_unanswered_is_closed_once_with_the_
     );
     assert_eq!(closed.failed, None);
     assert_eq!(closes(&fleet, "CC-1"), 1);
+    assert_eq!(std::fs::read_to_string(&legacy).unwrap(), past);
+    assert_eq!(
+        std::fs::read_to_string(&request).unwrap(),
+        r#"{"op":"close-lane","item":"CC-1"}"#
+    );
     assert_eq!(fleet.read().lanes[0].status, state::LaneStatus::Done);
     assert!(
         std::fs::metadata(&marker).is_ok(),

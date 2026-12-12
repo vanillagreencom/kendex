@@ -1372,20 +1372,38 @@ impl Pass<'_> {
         fleet_watch_state_dir(self.claim_store, self.fleet_path)
     }
 
-    fn pending_relaunch(&self, lane: &str) -> RelaunchPending {
-        let dir = self.lane_files_dir();
-        let marker = wall::relaunch_marker_path(&dir, lane);
-        match relaunch_pending(&marker, self.settings.prepare, self.now) {
-            RelaunchPending::None => {
-                let legacy = wall::relaunch_marker_path(watch_state_dir(self.claim_store), lane);
-                if super::overseer::legacy_relaunch(&legacy, &dir).is_some() {
-                    relaunch_pending(&legacy, self.settings.prepare, self.now)
-                } else {
-                    RelaunchPending::None
-                }
-            }
-            reading @ (RelaunchPending::Pending | RelaunchPending::Unreadable { .. }) => reading,
+    pub(super) fn legacy_relaunch_hold(&self, lane: &Lane) -> Option<String> {
+        super::overseer::legacy_relaunch_hold(
+            watch_state_dir(self.claim_store),
+            lane.window.as_deref().unwrap_or(&lane.item),
+            &lane.item,
+        )
+    }
+
+    pub(super) fn require_effect_fleet(&self) -> Result<(), String> {
+        let target = agent_runtime::record::fleet_path(self.state_dir);
+        if crate::archive::resolve(self.fleet_path) != crate::archive::resolve(&target) {
+            return Err(format!(
+                "watch-effect-fleet-mismatch observed={} target={}",
+                self.fleet_path.display(),
+                target.display()
+            ));
         }
+        Ok(())
+    }
+
+    fn require_recovery_fleet(&self, lane: &Lane) -> Result<(), String> {
+        self.require_effect_fleet()?;
+        let shared = watch_state_dir(self.claim_store);
+        match hosted::legacy_close_hold(shared, lane).or_else(|| self.legacy_relaunch_hold(lane)) {
+            Some(cause) => Err(cause),
+            None => Ok(()),
+        }
+    }
+
+    fn pending_relaunch(&self, lane: &str) -> RelaunchPending {
+        let marker = wall::relaunch_marker_path(&self.lane_files_dir(), lane);
+        relaunch_pending(&marker, self.settings.prepare, self.now)
     }
 }
 
@@ -1499,6 +1517,10 @@ pub(super) fn observe_with_runner(
     let observed: Vec<Observed> = in_flight
         .iter()
         .filter_map(|lane| {
+            if let Some(cause) = pass.legacy_relaunch_hold(lane) {
+                fail(&mut out, cause);
+                return None;
+            }
             let mut continuation_lane = None;
             let mut host = match hosts.of(lane) {
                 // This kind has no harness for this duty to judge.
@@ -2546,6 +2568,9 @@ fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
     let refused = |out: &mut Produced, reason: &str| refused_as(out, reason, reason);
     if let Some(halt) = halt_reason(obs, pass) {
         return refused_as(out, &halt.mark, &halt.reason);
+    }
+    if let Err(cause) = pass.require_recovery_fleet(obs.lane) {
+        return refused(out, &cause);
     }
     let RecordRelaunch {
         close,
@@ -3621,6 +3646,7 @@ fn relaunch_request(
     exclude: Option<&str>,
     pass: &Pass,
 ) -> Result<Recovery, String> {
+    pass.require_recovery_fleet(lane)?;
     let mut moved = lane.clone();
     moved.model.clone_from(&to.model);
     moved.effort.clone_from(&to.effort);

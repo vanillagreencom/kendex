@@ -491,13 +491,19 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     Ok(Some(files))
 }
 
-/// An old relaunch marker still names the launch result until the observer
-/// reads and clears it.
-fn relaunching(dir: &Path) -> Result<BTreeSet<String>> {
-    super::overseer::relaunch_markers(dir)?
+/// A scoped marker holds its item until settlement. A shared file can
+/// hold a candidate lane, whose record the operator needs to settle it.
+fn relaunching(dir: &Path, shared: &Path, lanes: &[Value]) -> Result<BTreeSet<String>> {
+    let mut items = super::overseer::relaunch_markers(dir)?
         .into_iter()
         .map(|(_, marker)| marker.map(|marker| marker.item))
-        .collect()
+        .collect::<Result<BTreeSet<_>>>()?;
+    items.extend(lanes.iter().filter_map(|lane| {
+        let item = field(lane, "item")?;
+        let window = field(lane, "window").unwrap_or(item);
+        super::overseer::legacy_relaunch_hold(shared, window, item).map(|_| item.to_owned())
+    }));
+    Ok(items)
 }
 
 /// The last launches and transitions support the lane's pane identity,
@@ -743,7 +749,11 @@ fn plan(
     let fleet_log = array(record, "fleet_log");
     let lanes = array(record, "lanes");
     let relaunching = match places.baseline {
-        Some(_) => relaunching(&fleet_watch_state_dir(places.claim_store, fleet))?,
+        Some(_) => relaunching(
+            &fleet_watch_state_dir(places.claim_store, fleet),
+            super::lanes::watch_state_dir(places.claim_store),
+            lanes,
+        )?,
         None => BTreeSet::new(),
     };
     let held: BTreeSet<&str> = prune::queue(record)
@@ -1603,6 +1613,15 @@ mod tests {
         assert_eq!(protected["intents"], json!([launch]));
 
         std::fs::remove_file(marker).unwrap();
+        let legacy = crate::ops::wall::relaunch_marker_path(&watch_dir, item);
+        let legacy_exit = super::super::overseer::relaunch_exit_path(&legacy);
+        std::fs::write(&legacy_exit, "0\n").unwrap();
+        prune(&ctx, &tick).unwrap();
+        let protected = state::load(&fleet).unwrap().unwrap().doc;
+        assert_eq!(protected["lanes"], json!([anchor, lane]));
+        assert_eq!(protected["intents"], json!([launch]));
+        assert_eq!(std::fs::read_to_string(&legacy_exit).unwrap(), "0\n");
+        std::fs::remove_file(legacy_exit).unwrap();
         prune(&ctx, &tick).unwrap();
         let released = state::load(&fleet).unwrap().unwrap().doc;
         assert_eq!(released["lanes"], json!([anchor]));

@@ -3231,55 +3231,59 @@ fn read_relaunch_marker(path: &Path) -> crate::error::Result<Marker> {
     Ok(serde_json::from_str(&text)?)
 }
 
-pub(super) fn legacy_relaunch(path: &Path, scoped_dir: &Path) -> Option<Marker> {
-    // The old filename names a window, which can occur in two fleets.
-    // Its log names the state directory the writer used. An unreadable
-    // marker in the shared directory cannot establish ownership.
-    let marker = read_relaunch_marker(path).ok()?;
-    let log = Path::new(&marker.log);
-    let fleet_dir = log.parent()?;
-    let expected = wall::relaunch_log_path(fleet_dir, &marker.item);
-    (log.is_absolute()
-        && log.file_name() == expected.file_name()
-        && scoped_dir.file_name()?.to_str()? == fleet_watch_key(fleet_dir))
-    .then_some(marker)
+/// A released writer keyed its marker on the window, and its log names
+/// the configured state directory, which need not be the watched fleet.
+/// A matching item or unreadable marker leaves ownership unresolved. An
+/// exit receipt can outlive its marker or be from a previous writer of
+/// the shared pathname, so its presence alone also holds this window.
+pub(super) fn legacy_relaunch_hold(dir: &Path, window: &str, item: &str) -> Option<String> {
+    let held = |path: &Path| {
+        format!(
+            "relaunch-legacy-unconfirmed item={item} path={}",
+            path.display()
+        )
+    };
+    let marker = wall::relaunch_marker_path(dir, window);
+    let unresolved = match std::fs::read_to_string(&marker) {
+        Ok(text) => {
+            serde_json::from_str::<Marker>(&text).map_or(true, |marker| marker.item == item)
+        }
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    };
+    if unresolved {
+        return Some(held(&marker));
+    }
+    let exit = relaunch_exit_path(&marker);
+    (!std::fs::symlink_metadata(&exit)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+    .then(|| held(&exit))
 }
 
 type MarkerRead = (PathBuf, crate::error::Result<Marker>);
 
 pub(super) fn relaunch_markers(dir: &Path) -> crate::error::Result<Vec<MarkerRead>> {
-    let Some(legacy) = dir
-        .parent()
-        .filter(|_| crate::archive::name_of(dir).starts_with(FLEET_WATCH_PREFIX))
-    else {
+    if !crate::archive::name_of(dir).starts_with(FLEET_WATCH_PREFIX) {
         return Err(agent_runtime::Error::refused(
             "relaunch-state-unscoped",
             &[("path", &dir.display().to_string())],
         )
         .into());
-    };
-    let paths = |dir: &Path| -> crate::error::Result<_> {
-        let mut paths = crate::archive::read_dir(dir)?;
-        paths.retain(|path| {
-            let name = crate::archive::name_of(path);
-            name.starts_with("wall-relaunch.")
-                && !name.ends_with(".exit")
-                && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-        });
-        paths.sort();
-        Ok(paths)
-    };
-    let mut markers = Vec::new();
-    for path in paths(legacy)? {
-        if let Some(marker) = legacy_relaunch(&path, dir) {
-            markers.push((path, Ok(marker)));
-        }
     }
-    for path in paths(dir)? {
-        let marker = read_relaunch_marker(&path);
-        markers.push((path, marker));
-    }
-    Ok(markers)
+    let mut paths = crate::archive::read_dir(dir)?;
+    paths.retain(|path| {
+        let name = crate::archive::name_of(path);
+        name.starts_with("wall-relaunch.")
+            && !name.ends_with(".exit")
+            && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    });
+    paths.sort();
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let marker = read_relaunch_marker(&path);
+            (path, marker)
+        })
+        .collect())
 }
 
 /// Whether a lane's gone window is a relaunch the route started still
@@ -3414,6 +3418,16 @@ pub fn relaunch_outcomes(
         let mut events = Vec::new();
         match outcome {
             RelaunchOutcome::Continue(lane) => {
+                if let Some(cause) = dir.parent().and_then(|shared| {
+                    legacy_relaunch_hold(
+                        shared,
+                        lane.window.as_deref().unwrap_or(&lane.item),
+                        &lane.item,
+                    )
+                }) {
+                    out.failed.get_or_insert(cause);
+                    continue;
+                }
                 match halted(lane) {
                     Ok(false) => {}
                     Ok(true) => continue,
@@ -3428,6 +3442,17 @@ pub fn relaunch_outcomes(
                 let (Some(destination), Some(continuation)) = (destination, continuation) else {
                     unreachable!("continuation requires a versioned close receipt");
                 };
+                if dir.file_name().and_then(|name| name.to_str())
+                    != Some(fleet_watch_key(Path::new(&continuation.state)).as_str())
+                {
+                    failed(
+                        &mut out,
+                        "read",
+                        &exit,
+                        "relaunch-fleet-mismatch".to_owned(),
+                    );
+                    continue;
+                }
                 match continue_relaunch(&fields, &marker, &destination, continuation, now) {
                     Ok(started) => {
                         out.changes.push(clear("wall-relaunch", &fields.item));

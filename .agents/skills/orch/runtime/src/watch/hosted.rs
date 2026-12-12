@@ -2448,6 +2448,25 @@ pub fn close_marker(path: &Path) -> Answer<CloseMarker> {
     }
 }
 
+pub(super) fn legacy_close_hold(dir: &Path, lane: &Lane) -> Option<String> {
+    let path = close_marker_path(dir, &lane.item);
+    match close_marker(&path) {
+        Answer::Gone => None,
+        Answer::Live(marker)
+            if marker.item != lane.item
+                || matches!(
+                    (&marker.launch, &lane.launched_at),
+                    (Some(previous), Some(current)) if previous != current
+                ) =>
+        {
+            None
+        }
+        // A matching launch time can keep a close on hold, but cannot
+        // identify the writer. Only the operator settles a shared file.
+        Answer::Live(_) | Answer::Unreadable { .. } => Some(unconfirmed(&lane.item, &path)),
+    }
+}
+
 /// The markers under the watch's state directory, sorted; an absent
 /// directory holds none.
 fn close_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
@@ -2483,6 +2502,16 @@ fn close_markers(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// pass's failure and never closed again; a directory or a marker that
 /// cannot be read is the pass's failure and never "no marker".
 pub(super) fn prune_close_markers(dir: &Path, lanes: &[Lane], out: &mut Produced) {
+    if let Some(shared) = dir.parent() {
+        for lane in lanes
+            .iter()
+            .filter(|lane| lane.status.in_flight() || owes_park(lane))
+        {
+            if let Some(cause) = legacy_close_hold(shared, lane) {
+                fail(out, cause);
+            }
+        }
+    }
     let markers = match close_markers(dir) {
         Ok(markers) => markers,
         Err(cause) => {
@@ -2566,6 +2595,16 @@ fn close_once(
     out: &mut Produced,
 ) -> Option<Closed> {
     let item = &lane.item;
+    let shared = super::lanes::watch_state_dir(pass.claim_store);
+    if let Some(cause) = legacy_close_hold(shared, lane).or_else(|| pass.legacy_relaunch_hold(lane))
+    {
+        fail(out, cause);
+        return None;
+    }
+    if let Err(cause) = pass.require_effect_fleet() {
+        fail(out, cause);
+        return None;
+    }
     let dir = pass.lane_files_dir();
     let path = close_marker_path(&dir, item);
     let marker = CloseMarker {
@@ -4562,6 +4601,14 @@ mod tests {
 
             let mut own = outcomes(&owner, &done);
             prune_close_markers(&owner, &done.lanes, &mut own);
+            assert!(own.failed.is_none(), "legacy={legacy}: {own:?}");
+            assert!(!close.try_exists().unwrap());
+            if legacy {
+                assert!(own.events.is_empty(), "{own:?}");
+                assert!(marker.try_exists().unwrap());
+                assert_eq!(std::fs::read_to_string(&exit).unwrap(), "3\n");
+                continue;
+            }
             let [
                 Event::LanePrepareFailed {
                     item: reported,
@@ -4575,8 +4622,7 @@ mod tests {
             };
             assert_eq!(reported, item);
             assert_eq!(Path::new(reported_log), log);
-            assert!(own.failed.is_none(), "legacy={legacy}: {own:?}");
-            for path in [&marker, &exit, &close] {
+            for path in [&marker, &exit] {
                 assert!(
                     !path.try_exists().unwrap(),
                     "still present {}",
