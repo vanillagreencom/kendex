@@ -1014,6 +1014,15 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
     write_executable(&unread, "#!/bin/sh\nexit 12\n");
     let binaries = format!("copilot={}", unread.display());
     let capability_unread = [("AGENT_RUNTIME_HARNESS_BINARIES", binaries.as_str())];
+    let mut copilot_read_only = copilot.clone();
+    copilot_read_only["lanes"][0]["read_only"] = json!(true);
+    let legacy = dir.path().join("copilot-legacy");
+    write_executable(
+        &legacy,
+        "#!/bin/sh\n[ \"$1 $2\" = '--no-auto-update --help' ] || exit 12\nprintf '%s\\n' '  --resume <id>'\n",
+    );
+    let legacy = format!("copilot={}", legacy.display());
+    let no_confinement = [("AGENT_RUNTIME_HARNESS_BINARIES", legacy.as_str())];
     let shut = dir.path().join("shut");
     std::fs::create_dir(&shut).unwrap();
     std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -1032,7 +1041,7 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
         &'a str,
         Option<Value>,
     );
-    let rows: [Row; 8] = [
+    let rows: [Row; 9] = [
         (
             "KEN-1",
             &unrecorded,
@@ -1069,6 +1078,13 @@ fn lane_relaunch_refuses_by_key_with_nothing_closed() {
             &capability_unread,
             "copilot-capability-unread",
             Some(json!(["cause", "exit-12"])),
+        ),
+        (
+            "KEN-1",
+            &copilot_read_only,
+            &no_confinement,
+            "read-only-unconfined",
+            Some(json!(["cause", "token-on-session-bus"])),
         ),
         ("KEN-1", &unserved, &[], "tmux-server-absent", None),
     ];

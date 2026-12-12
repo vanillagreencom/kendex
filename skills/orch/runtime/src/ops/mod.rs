@@ -408,12 +408,23 @@ pub fn apply_on(
 /// The manual relaunch reads this before it can close the previous lane.
 /// The capability stays in this process until the launch transition.
 pub fn preflight_local_copilot(
+    path: &Path,
     request: &Request,
     settings: &Settings,
 ) -> Result<Option<CopilotLaunch>> {
     match request {
         Request::LaunchLane(launch) if launch.local_copilot() => {
-            read_copilot_launch(launch, settings).map(Some)
+            let copilot = read_copilot_launch(launch, settings)?;
+            let fleet = loaded(path)?.into_fleet(path)?;
+            let lane = fleet
+                .lanes
+                .iter()
+                .find(|lane| lane.item == launch.item)
+                .ok_or_else(|| Error::LaneMissing {
+                    item: launch.item.clone(),
+                })?;
+            launch.judged_read_only(Some(lane), Some(&copilot))?;
+            Ok(Some(copilot))
         }
         _ => Ok(None),
     }

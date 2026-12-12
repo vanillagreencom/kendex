@@ -253,6 +253,29 @@ impl LaunchLane {
         }
     }
 
+    /// A relaunch keeps the lane's admitted read-only status. Only a first
+    /// launch or a new phase may take that status from the request.
+    pub(super) fn judged_read_only(
+        &self,
+        recorded: Option<&Lane>,
+        copilot: Option<&confine::CopilotLaunch>,
+    ) -> Result<bool> {
+        let read_only = recorded
+            .filter(|lane| lane.status != LaneStatus::Done)
+            .map_or(self.read_only, |lane| lane.read_only);
+        if read_only && let Some(cause) = self.read_only_unheld_cause(copilot)? {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "read-only-unconfined",
+                &[
+                    ("item", &self.item),
+                    ("harness", &self.harness),
+                    ("cause", &cause),
+                ],
+            )));
+        }
+        Ok(read_only)
+    }
+
     /// The host kind the record carries: the request's word, else the one
     /// its host implies.
     fn kind(&self) -> &str {
@@ -1818,25 +1841,7 @@ pub(super) fn launch_lane(
     if let (Some(index), Some(ids)) = (position, &own) {
         launch_idle(&lanes[index], ids)?;
     }
-    // A read-only lane holds no path, which stands only where something
-    // holds it to shipping no change, on an ssh host `record-push` alone: a
-    // launch nothing holds would ship one under an empty touched set. It is
-    // decided where the launch is judged: a relaunch keeps the record's,
-    // so a writing record never turns read-only over the set it holds.
-    let read_only = match relaunch {
-        Some(index) => lanes[index].read_only,
-        None => r.read_only,
-    };
-    if read_only && let Some(cause) = r.read_only_unheld_cause(copilot)? {
-        return Err(Error::from(agent_runtime::Error::refused(
-            "read-only-unconfined",
-            &[
-                ("item", &r.item),
-                ("harness", &r.harness),
-                ("cause", &cause),
-            ],
-        )));
-    }
+    let read_only = r.judged_read_only(record, copilot)?;
     // The admission judgement, under the same launch lock and before the
     // account's room and the cap, so one transition admits, joins or
     // refuses with one cause: a first launch is judged on its item, its

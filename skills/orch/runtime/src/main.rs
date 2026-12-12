@@ -4392,7 +4392,7 @@ fn relaunch_lane(
     let launch = admitted(path, read_request(&relaunch.launch)?, &settings)?;
     let (close_id, preflight) = match close {
         Retire::Send(close) => {
-            let preflight = ops::preflight_local_copilot(&launch.request, &settings)?;
+            let preflight = ops::preflight_local_copilot(path, &launch.request, &settings)?;
             let server = effects::relaunch::launch_server(&settings, path, item, locking)?;
             let mut close_settings = settings.clone();
             close_settings.reach = Some(agent_runtime::effects::Reach {
