@@ -1412,6 +1412,13 @@ for merge_base in contained advanced control; do
   assert_eq "$(git --git-dir="$ROOT/origin.git" rev-parse main)" "$(git -C "$MAIN" rev-parse HEAD)" "$merge_base: refusal preserves the remote base"
 done
 
+fold_authorization_snapshot() {
+  local config="" status=0
+  config="$(git -C "$WT" config --worktree --get-regexp '^kendex-restack\.')" || status=$?
+  [[ "$status" == 0 || "$status" == 1 ]] || return "$status"
+  LC_ALL=C sort <<<"$config"
+}
+
 for fold_history in unpublished published authorized unread; do
   build "fold-refused-$fold_history" pair fix
   commit_wt second.txt second
@@ -1423,7 +1430,7 @@ for fold_history in unpublished published authorized unread; do
     (cd "$MAIN" && "$WORKTREE_SCRIPT" create "$ISSUE" --restack >"$ROOT/restack.out" 2>"$ROOT/restack.err")
   fi
   fold_before="$(git -C "$WT" rev-parse HEAD)"
-  fold_authorization="$(git -C "$WT" config --worktree --get-regexp '^kendex-restack\.' || true)"
+  fold_authorization="$(fold_authorization_snapshot)"
   fold_remote="$(remote_oid origin)"
   fold_options=()
   if [[ "$fold_history" == unread ]]; then
@@ -1440,7 +1447,8 @@ SH
   assert_eq "$fold_rc" 1 "$fold_history: a normal commit hook can refuse the fold"
   assert_eq "$(git -C "$WT" rev-parse HEAD)" "$fold_before" "$fold_history: a refused fold restores the item branch head"
   assert_eq "$(git -C "$WT" status --porcelain)" "" "$fold_history: a refused fold preserves the original work"
-  assert_eq "$(git -C "$WT" config --worktree --get-regexp '^kendex-restack\.' || true)" "$fold_authorization" \
+  fold_after_authorization="$(fold_authorization_snapshot)"
+  assert_eq "$fold_after_authorization" "$fold_authorization" \
     "$fold_history: a refused fold restores the prior authorization"
   assert_eq "$(remote_oid origin)" "$fold_remote" "$fold_history: a refused fold preserves the remote branch"
   assert_eq "$(git --git-dir="$ROOT/origin.git" rev-parse main)" "$(git -C "$MAIN" rev-parse HEAD)" \
