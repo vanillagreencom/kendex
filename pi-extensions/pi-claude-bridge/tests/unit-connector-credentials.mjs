@@ -1,8 +1,12 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { join, resolve } from "node:path";
 import { credentialCandidatePaths, readClaudeOAuthSource, resolveClaudeOAuth } from "../src/connector-inventory.ts";
 
 const resolveFileOAuth = (read, env) => resolveClaudeOAuth(read, env, { platform: "linux" });
+const home = resolve("/h");
+const homeStore = join(home, ".claude");
+const accountStore = resolve("/acct-b");
 
 describe("credential resolution", () => {
 	it("reads only the selected macOS Keychain login when the credential files are absent", () => {
@@ -38,12 +42,12 @@ describe("credential resolution", () => {
 
 	it("reads token and org UUID from separate files", () => {
 		const files = {
-			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }),
-			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "org" } }),
+			[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }),
+			[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "org" } }),
 		};
 		for (const env of [
-			{ HOME: "/h" },
-			{ HOME: "/h", CLAUDE_CONFIG_DIR: "/separate", CLAUDE_SECURESTORAGE_CONFIG_DIR: "" },
+			{ HOME: home },
+			{ HOME: home, CLAUDE_CONFIG_DIR: resolve("/separate"), CLAUDE_SECURESTORAGE_CONFIG_DIR: "" },
 		]) {
 			const got = resolveFileOAuth((p) => files[p], env);
 			assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" }, JSON.stringify(env));
@@ -52,34 +56,96 @@ describe("credential resolution", () => {
 
 	it("prefers CLAUDE_CONFIG_DIR over HOME so per-account sidecars stay isolated", () => {
 		const files = {
-			"/acct-b/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "b-tok" } }),
-			"/acct-b/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "b-org" } }),
-			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "a-tok" } }),
-			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "a-org" } }),
+			[join(accountStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "b-tok" } }),
+			[join(accountStore, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "b-org" } }),
+			[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "a-tok" } }),
+			[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "a-org" } }),
 		};
-		const got = resolveFileOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/acct-b" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: home, CLAUDE_CONFIG_DIR: accountStore });
 		assert.deepEqual(got, { accessToken: "b-tok", organizationUuid: "b-org" });
+	});
+
+	it("reads legacy home metadata with only the secure-storage override set", () => {
+		const files = {
+			[join(accountStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "selected-tok" } }),
+			[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
+			[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "legacy-org" } }),
+		};
+		const reads = [];
+		const got = resolveFileOAuth((path) => {
+			reads.push(path);
+			return files[path];
+		}, { HOME: home, CLAUDE_SECURESTORAGE_CONFIG_DIR: accountStore });
+		assert.deepEqual(got, { accessToken: "selected-tok", organizationUuid: "legacy-org" });
+		assert.deepEqual(reads, [join(accountStore, ".credentials.json"), join(accountStore, ".claude.json"), join(home, ".claude.json")]);
+	});
+
+	it("uses the NFC selector for Keychain and file paths", () => {
+		const decomposed = "/cafe\u0301";
+		const composed = resolve("/caf\u00e9");
+		const credentialPath = join(composed, ".credentials.json");
+		const metadataPath = join(composed, ".claude.json");
+		const env = { HOME: home, CLAUDE_CONFIG_DIR: decomposed };
+		const files = {
+			[credentialPath]: JSON.stringify({ claudeAiOauth: { accessToken: "normalized-tok" } }),
+			[metadataPath]: JSON.stringify({ oauthAccount: { organizationUuid: "normalized-org" } }),
+		};
+		const reads = [];
+		const got = readClaudeOAuthSource((path) => files[path], env, {
+			platform: "darwin",
+			readKeychain: (service) => {
+				reads.push(service);
+				return { kind: "missing" };
+			},
+		});
+		assert.deepEqual(got, { kind: "found", source: {
+			accessToken: "normalized-tok", organizationUuid: "normalized-org", credentialDir: decomposed, credentialPath,
+		} });
+		assert.deepEqual(reads, ["Claude Code-credentials-a434c8fb"]);
+		assert.deepEqual(credentialCandidatePaths(env), [credentialPath, metadataPath]);
+	});
+
+	it("uses the selected files when the macOS Keychain read fails", () => {
+		const credentialPath = join(accountStore, ".credentials.json");
+		const metadataPath = join(accountStore, ".claude.json");
+		const env = { HOME: home, CLAUDE_CONFIG_DIR: accountStore };
+		for (const keychain of [{ kind: "unavailable" }, { kind: "found", raw: "{ not json" }]) {
+			const options = { platform: "darwin", readKeychain: () => keychain };
+			const files = {
+				[credentialPath]: JSON.stringify({ claudeAiOauth: { accessToken: "file-tok" } }),
+				[metadataPath]: JSON.stringify({ oauthAccount: { organizationUuid: "file-org" } }),
+				[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
+				[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "default-org" } }),
+			};
+			assert.deepEqual(readClaudeOAuthSource((path) => files[path], env, options), { kind: "found", source: {
+				accessToken: "file-tok", organizationUuid: "file-org", credentialDir: accountStore, credentialPath,
+			} }, keychain.kind);
+			delete files[metadataPath];
+			assert.deepEqual(readClaudeOAuthSource((path) => files[path], env, options), { kind: "keychain" }, keychain.kind);
+			delete files[credentialPath];
+			assert.deepEqual(readClaudeOAuthSource((path) => files[path], env, options), { kind: "keychain" }, keychain.kind);
+		}
 	});
 
 	it("skips a corrupt file instead of letting it mask a later good one", () => {
 		const files = {
-			"/h/.claude/.credentials.json": "{ not json",
-			"/h/.claude/.claude.json": JSON.stringify({
+			[join(homeStore, ".credentials.json")]: "{ not json",
+			[join(homeStore, ".claude.json")]: JSON.stringify({
 				claudeAiOauth: { accessToken: "tok" },
 				oauthAccount: { organizationUuid: "org" },
 			}),
 		};
-		const got = resolveFileOAuth((p) => files[p], { HOME: "/h" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: home });
 		assert.deepEqual(got, { accessToken: "tok", organizationUuid: "org" });
 	});
 
 	it("returns undefined when either half is missing", () => {
 		for (const [name, files] of [
-			["token only", { "/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }) }],
-			["organization only", { "/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "org" } }) }],
+			["token only", { [join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "tok" } }) }],
+			["organization only", { [join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "org" } }) }],
 			["empty", {}],
 		]) {
-			assert.equal(resolveFileOAuth((p) => files[p], { HOME: "/h" }), undefined, name);
+			assert.equal(resolveFileOAuth((p) => files[p], { HOME: home }), undefined, name);
 		}
 	});
 
@@ -87,27 +153,28 @@ describe("credential resolution", () => {
 		// A managed profile with a missing .credentials.json must NOT silently
 		// borrow the default account's token — that is a confident, well-formed
 		// answer for the wrong account.
-		const paths = credentialCandidatePaths({ HOME: "/h", CLAUDE_CONFIG_DIR: "/cfg" });
-		assert.deepEqual(paths, ["/cfg/.credentials.json", "/cfg/.claude.json"]);
+		const configDir = resolve("/cfg");
+		const paths = credentialCandidatePaths({ HOME: home, CLAUDE_CONFIG_DIR: configDir });
+		assert.deepEqual(paths, [join(configDir, ".credentials.json"), join(configDir, ".claude.json")]);
 	});
 
 	it("reads alternate HOME metadata but never probes an alternate credential file", () => {
-		const paths = credentialCandidatePaths({ HOME: "/h" });
+		const paths = credentialCandidatePaths({ HOME: home });
 		assert.deepEqual(paths, [
-			"/h/.claude/.credentials.json",
-			"/h/.claude/.claude.json",
-			"/h/.claude.json",
+			join(homeStore, ".credentials.json"),
+			join(homeStore, ".claude.json"),
+			join(home, ".claude.json"),
 		]);
 	});
 
 	it("a managed profile missing its credentials resolves nothing rather than the default account", () => {
 		const files = {
 			// Default account fully present under HOME…
-			"/h/.claude/.credentials.json": JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
-			"/h/.claude.json": JSON.stringify({ oauthAccount: { organizationUuid: "default-org" } }),
+			[join(homeStore, ".credentials.json")]: JSON.stringify({ claudeAiOauth: { accessToken: "default-tok" } }),
+			[join(home, ".claude.json")]: JSON.stringify({ oauthAccount: { organizationUuid: "default-org" } }),
 		};
 		// …but the selected profile dir is empty: no borrowing.
-		const got = resolveFileOAuth((p) => files[p], { HOME: "/h", CLAUDE_CONFIG_DIR: "/profiles/b" });
+		const got = resolveFileOAuth((p) => files[p], { HOME: home, CLAUDE_CONFIG_DIR: accountStore });
 		assert.equal(got, undefined);
 	});
 });

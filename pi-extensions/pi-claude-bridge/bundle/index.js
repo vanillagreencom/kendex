@@ -45258,13 +45258,16 @@ function connectorServerNamespace(connectorName) {
 function selectClaudeCredentialStore(env = process.env) {
   const home = env.HOME || env.USERPROFILE || homedir3();
   const defaultDir = join4(home, ".claude");
-  const configDir = resolve2(env.CLAUDE_CONFIG_DIR || defaultDir);
-  const keychainSelector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? env.CLAUDE_CONFIG_DIR ?? "";
+  const configSelector = env.CLAUDE_CONFIG_DIR ?? "";
+  const selector = env.CLAUDE_SECURESTORAGE_CONFIG_DIR ?? configSelector;
+  const keychainSelector = selector.normalize("NFC");
+  const fileDir = resolve2(keychainSelector || defaultDir);
   return {
+    selector,
     keychainSelector,
-    fileDir: resolve2(keychainSelector || defaultDir),
-    configDir,
-    legacyMetadataPath: keychainSelector === "" ? resolve2(home, ".claude.json") : void 0
+    fileDir,
+    configDir: selector === configSelector ? fileDir : resolve2(configSelector || defaultDir),
+    legacyMetadataPath: !configSelector || !selector ? resolve2(home, ".claude.json") : void 0
   };
 }
 function pathsForStore({ fileDir, configDir, legacyMetadataPath }) {
@@ -45311,18 +45314,16 @@ function resolveClaudeOAuthSource(readFile, env, options) {
 function readClaudeOAuthSource(readFile, env, { platform = process.platform, readKeychain = readClaudeKeychain, store = selectClaudeCredentialStore(env) } = {}) {
   let token;
   let organizationUuid;
-  const credentialDir = store.keychainSelector;
+  let keychainFailed = false;
+  const { selector: credentialDir, keychainSelector } = store;
   if (platform === "darwin") {
-    const suffix = credentialDir ? `-${createHash("sha256").update(credentialDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+    const suffix = keychainSelector ? `-${createHash("sha256").update(keychainSelector).digest("hex").slice(0, 8)}` : "";
     const result = readKeychain(`Claude Code-credentials${suffix}`);
-    if (result.kind === "unavailable") return { kind: "keychain" };
-    if (result.kind === "found") {
-      const parsed = parseCredential(result.raw);
-      if (!parsed) return { kind: "keychain" };
-      const accessToken = nonEmptyString(parsed.claudeAiOauth?.accessToken);
-      if (accessToken) token = { accessToken, credentialPath: void 0 };
-      organizationUuid = nonEmptyString(parsed.oauthAccount?.organizationUuid);
-    }
+    const parsed = result.kind === "found" ? parseCredential(result.raw) : void 0;
+    keychainFailed = result.kind === "unavailable" || result.kind === "found" && !parsed;
+    const accessToken = nonEmptyString(parsed?.claudeAiOauth?.accessToken);
+    if (accessToken) token = { accessToken, credentialPath: void 0 };
+    organizationUuid = nonEmptyString(parsed?.oauthAccount?.organizationUuid);
   }
   for (const path of pathsForStore(store)) {
     if (token && organizationUuid) break;
@@ -45333,7 +45334,8 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
     }
     organizationUuid ??= nonEmptyString(parsed?.oauthAccount?.organizationUuid);
   }
-  if (!token) return { kind: "missing" };
+  const missing = keychainFailed ? "keychain" : "missing";
+  if (!token) return { kind: missing };
   if (token.credentialPath === void 0) {
     return { kind: "found", source: {
       accessToken: token.accessToken,
@@ -45342,7 +45344,7 @@ function readClaudeOAuthSource(readFile, env, { platform = process.platform, rea
       organizationUuid: organizationUuid ?? "00000000-0000-0000-0000-000000000000"
     } };
   }
-  if (!organizationUuid) return { kind: "missing" };
+  if (!organizationUuid) return { kind: missing };
   return { kind: "found", source: {
     ...token,
     organizationUuid,
@@ -47527,7 +47529,7 @@ function readCredentialFile(path) {
 var authenticationFailure = { ok: false, cause: "authentication" };
 var keychainFailure = { ok: false, cause: "keychain" };
 function sameCredentialStore(a3, b4) {
-  return a3.credentialDir === b4.credentialDir && a3.credentialPath === b4.credentialPath;
+  return a3.credentialDir === b4.credentialDir;
 }
 var connectorServerCache = /* @__PURE__ */ new Map();
 var connectorServerPending = /* @__PURE__ */ new Map();
@@ -47535,11 +47537,11 @@ var connectorServerFailureAt = /* @__PURE__ */ new Map();
 var CONNECTOR_PRIME_TIMEOUT_MS = 1e4;
 var CONNECTOR_PRIME_FAILURE_COOLDOWN_MS = 6e4;
 function connectorMemoryKey({ store }) {
-  return JSON.stringify([store.keychainSelector, store.fileDir]);
+  return JSON.stringify([store.selector, store.fileDir]);
 }
 function connectorDiskKey({ env, store }) {
   const configDir = env.CLAUDE_CONFIG_DIR ?? "";
-  if (configDir !== store.keychainSelector || configDir !== configDir.trim()) return void 0;
+  if (configDir !== store.selector || configDir !== configDir.trim()) return void 0;
   return connectorCacheScopeKey(env);
 }
 function snapshotTarget(source) {

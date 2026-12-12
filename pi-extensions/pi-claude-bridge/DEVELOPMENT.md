@@ -109,7 +109,8 @@ A host with no Pi session (`extensionApi` undefined) gets no entry and cannot te
   - `tests/unit-isolation.mjs`.
 - `listAccountConnectors` and `resolveClaudeOAuth` are the programmatic form of `/pi-claude:connectors`, on the `./connector-inventory` entry point and re-exported from the package root for hosts whose vendored manifest has a closed exports map.
   - The result is discriminated: an account with no connectors is a successful empty list, and a failure is never an empty inventory.
-  - Credentials resolve from `CLAUDE_CONFIG_DIR` before `$HOME`.
+  - `CLAUDE_SECURESTORAGE_CONFIG_DIR` selects the credential store when set. An empty override selects the default store. With the override unset, the bridge uses `CLAUDE_CONFIG_DIR` or defaults to `$HOME/.claude`.
+  - On macOS the bridge checks the selected Keychain item first, then reads files as needed for the token or organization metadata. When `CLAUDE_CONFIG_DIR` is unset, legacy organization metadata can come from `$HOME/.claude.json`.
   - The entry point is a separate esbuild output, since `bundle/index.js` is tree-shaken against what `src/index.ts` calls; `tests/unit-connector-inventory-artifact.mjs` loads the built artifacts so a source change without a rebuild fails.
 - `bundle/index.js` keeps `@earendil-works/pi-ai` and `@earendil-works/pi-coding-agent` external, so a root import resolves only from a tree that declares them. From anywhere else it fails with `ERR_MODULE_NOT_FOUND`, which reads exactly like a missing export; run the import from the consuming directory before reporting one.
 - Startup preflight (`src/claude-executable.ts::preflightClaudeExecutable`) preserves `code`, `errno`, `syscall`, `path`, `cwd` and the detected executable file type on the error it hands the SDK.
