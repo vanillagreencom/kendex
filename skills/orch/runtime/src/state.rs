@@ -2319,9 +2319,7 @@ impl LaunchCheckout {
             .filter(|root| matches(root) || (same_attempt && view.starts_with(root)))
             .map(|root| Self {
                 root: root.clone(),
-                common: common
-                    .or_else(|| (root == overseer).then_some(overseer_common.as_path()))
-                    .map(Path::to_path_buf),
+                common: common.map(Path::to_path_buf),
             });
         if let Some(checkout) = bound_current.as_ref().filter(|c| c.common.is_some()) {
             return Some(checkout.clone());

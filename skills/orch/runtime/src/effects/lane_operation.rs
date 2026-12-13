@@ -51,7 +51,7 @@ use agent_runtime::journal::{OutcomeWritten, Progress, RecordOutcome};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Locking};
 
-pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
+pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, ViewCheckout, WorktreeRelease};
 
 use lane_obligations::{LaneDischarge, LaneObligations, ValidationEnd, WorktreeEnd};
 
@@ -1432,15 +1432,25 @@ impl<'a> LaneOperation<'a> {
             )
     }
 
-    pub(super) fn mailbox_main(common: &Path) -> Option<&Path> {
+    pub(super) fn mailbox_main<'common>(
+        common: &'common Path,
+        view: &Path,
+    ) -> Result<Option<&'common Path>> {
         worktree::mailbox_main(common)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn view_checkout(root: &Path, view: &Path) -> Result<ViewCheckout> {
+        worktree::view_checkout(root)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
     }
 
     pub(super) fn view_mailbox_destination<'checkout>(
         checkout: &'checkout LaunchCheckout,
+        git: &ViewCheckout,
         view: &Path,
     ) -> Result<Option<&'checkout Path>> {
-        worktree::mailbox_destination(&checkout.root, checkout.common.as_deref())
+        worktree::mailbox_destination(&checkout.root, checkout.common.as_deref(), git)
             .map_err(|cause| super::grants::view_remove_failed(view, &cause))
     }
 

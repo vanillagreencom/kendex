@@ -27,7 +27,8 @@ use serde_json::{Value, json};
 use super::close::{FailedLaunchClose, StopRead, read_stop};
 use super::grants;
 use super::lane_operation::{
-    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
+    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, ViewCheckout,
+    WorktreeRelease,
 };
 use super::{
     LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intents_of, pane_harness,
@@ -55,9 +56,6 @@ fn close_view_checkout(
     bindings: &[Option<LaunchCheckout>],
     view: &Path,
 ) -> Result<LaunchCheckout> {
-    if let Some(checkout) = recorded.filter(|c| c.common.is_some()) {
-        return Ok(checkout.clone());
-    }
     let overseer = &settings.roots.common;
     let legacy = LaunchCheckout::legacy(lane, overseer, launch, view)
         .filter(|c| recorded.is_none_or(|original| original.root == c.root));
@@ -94,7 +92,7 @@ fn close_view_checkout(
         .collect::<BTreeSet<_>>();
     let mut found = None;
     for common in commons {
-        let Some(main) = LaneOperation::mailbox_main(&common) else {
+        let Some(main) = LaneOperation::mailbox_main(&common, view)? else {
             continue;
         };
         let trees = crate::archive::linked_worktrees(main)
@@ -150,18 +148,22 @@ fn remove_local_grant_files(
             continue;
         };
         let item = crate::marker::item_name(&lane.item)?;
-        let checkout = close_view_checkout(
-            settings,
-            lane,
-            launch,
-            bindings[index].as_ref(),
-            &bindings,
-            view,
-        )?;
+        let saved = bindings[index]
+            .clone()
+            .or_else(|| LaunchCheckout::legacy(lane, &settings.roots.common, launch, view));
+        let mut checkout = match saved {
+            Some(checkout) => checkout,
+            None => close_view_checkout(settings, lane, launch, None, &bindings, view)?,
+        };
         grants::remove_views(&checkout.root, item, view)?;
+        let git = LaneOperation::view_checkout(&checkout.root, view)?;
+        if checkout.common.is_none() && !matches!(git, ViewCheckout::Direct(_)) {
+            checkout =
+                close_view_checkout(settings, lane, launch, Some(&checkout), &bindings, view)?;
+        }
         // Worktree release moves the mailbox before unlinking its checkout.
         // Check its bounded destination even while the source checkout stands.
-        if let Some(main) = LaneOperation::view_mailbox_destination(&checkout, view)?
+        if let Some(main) = LaneOperation::view_mailbox_destination(&checkout, &git, view)?
             && recovered.insert(main.to_path_buf())
         {
             operation.recover_view_mailbox(main, item, view)?;

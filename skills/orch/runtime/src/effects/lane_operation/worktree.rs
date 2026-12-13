@@ -342,12 +342,62 @@ fn keyed_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|line| line.strip_prefix("worktree-")?.split_once(": "))
 }
 
-pub(super) fn mailbox_main(common: &Path) -> Option<&Path> {
-    let main = common.parent()?;
-    (common.ends_with(".git")
-        && canonical(common).ok().flatten().as_deref() == Some(common)
-        && std::fs::symlink_metadata(common).is_ok_and(|meta| meta.is_dir()))
-    .then_some(main)
+pub(in crate::effects) enum ViewCheckout {
+    Direct(PathBuf),
+    Linked(PathBuf),
+    Absent,
+}
+
+fn checkout_git(root: &Path) -> std::result::Result<Option<marker::Checkout>, String> {
+    match marker::located(root) {
+        Ok(Ok(git)) => Ok(Some(git)),
+        Ok(Err(words))
+            if words.starts_with("fatal: not a git repository (or any ")
+                && std::fs::symlink_metadata(root.join(".git"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Ok(Err(words)) => Err(format!("checkout-git-unreadable: {words}")),
+        Err(error) => Err(format!("checkout-git-unreadable: {error}")),
+    }
+}
+
+pub(super) fn view_checkout(root: &Path) -> std::result::Result<ViewCheckout, String> {
+    let Some(physical) = canonical(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if physical != root {
+        return Err("checkout-path-changed".to_owned());
+    }
+    let Some(git) = checkout_git(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if git.git_dir == git.common && root.starts_with(&git.root) {
+        Ok(ViewCheckout::Direct(git.common))
+    } else if git.root == root {
+        Ok(ViewCheckout::Linked(git.common))
+    } else {
+        Err("checkout-root-changed".to_owned())
+    }
+}
+
+pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, String> {
+    let Some(main) = common.parent() else {
+        return Ok(None);
+    };
+    if canonical(common)?.as_deref() != Some(common)
+        || !std::fs::symlink_metadata(common)
+            .map_err(|e| format!("common-git-dir:{}:{}", common.display(), e.kind()))?
+            .is_dir()
+    {
+        return Ok(None);
+    }
+    // A common directory can sit inside its direct checkout under a name
+    // other than .git. Its parent still needs to be Git's checkout root.
+    Ok(checkout_git(main)?
+        .filter(|git| git.root == main && git.git_dir == common && git.common == common)
+        .map(|_| main))
 }
 
 /// Git determines whether a standing checkout shares its admin data.
@@ -355,24 +405,23 @@ pub(super) fn mailbox_main(common: &Path) -> Option<&Path> {
 pub(super) fn mailbox_destination<'a>(
     root: &Path,
     common: Option<&'a Path>,
+    checkout: &ViewCheckout,
 ) -> std::result::Result<Option<&'a Path>, String> {
-    let destination = common.and_then(mailbox_main).filter(|main| *main != root);
-    if let Some(physical) = canonical(root)? {
-        if physical != root {
-            return Err("checkout-path-changed".to_owned());
-        }
-        let git = marker::located(root).map_err(|e| e.to_string())?;
-        if let Ok(git) = git
-            && (git.root == root || (common.is_none() && root.starts_with(&git.root)))
-            && git.git_dir == git.common
-            && common.is_none_or(|saved| git.common == saved)
-        {
+    let unproved = || "mailbox-destination-unproved".to_owned();
+    match checkout {
+        ViewCheckout::Direct(actual) if common.is_none_or(|saved| saved == actual) => {
             return Ok(None);
         }
+        ViewCheckout::Direct(_) => return Err("checkout-common-changed".to_owned()),
+        ViewCheckout::Linked(actual) if common.is_some_and(|saved| saved != actual) => {
+            return Err("checkout-common-changed".to_owned());
+        }
+        ViewCheckout::Linked(_) | ViewCheckout::Absent => {}
     }
-    destination
+    mailbox_main(common.ok_or_else(unproved)?)?
+        .filter(|main| *main != root)
         .map(Some)
-        .ok_or_else(|| "mailbox-destination-unproved".to_owned())
+        .ok_or_else(unproved)
 }
 
 pub(super) struct MailboxRecoveryError {
