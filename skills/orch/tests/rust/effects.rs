@@ -1573,6 +1573,40 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
     assert!(current.is_dir(), "the new tmp location is left intact");
 }
 
+fn interrupted_hosted_merge_close(world: &HostedLaunch, item: &str) -> Value {
+    let mut record = lane(item, "running", &world.runner, Value::Null);
+    record["host"] = json!(world.provider());
+    record["kind"] = json!("ssh");
+    record["repo"] = json!("o/r");
+    record["mail_root"] = Value::Null;
+    let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
+    intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
+    intent["lane_obligations"] = json!({
+        "standing": [],
+        "discharged": [{"obligation": {"kind": "validation"}, "by": "validation-stopped"}],
+    });
+    intent["close"] = json!({"ground": "ended", "source": "merged"});
+    intent["close_attempt"] = json!({
+        "keys": {"since": intent["lane_since"]},
+        "status": "running",
+        "host": record["host"],
+        "authorization": {
+            "basis": "merge", "recovering": false, "implicit": false,
+            "delivery": {"pr": {"pr": 7, "repo": "o/r"}},
+        },
+        "stop_host": true,
+    });
+    intent["checklist_pending"] = json!(false);
+    intent["cycle"] = json!({
+        "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
+        "lines": [],
+    });
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"] = json!([record]);
+    fleet["intents"] = json!([intent]);
+    fleet
+}
+
 #[test]
 fn a_hosted_full_close_reconciles_only_on_provider_absence() {
     let item = "KEN-H";
@@ -1588,47 +1622,96 @@ fn a_hosted_full_close_reconciles_only_on_provider_absence() {
     ] {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(dir.path(), "fleet");
-        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        let mut world = HostedLaunch::new(&server, dir.path(), json!({}));
         world.plant_detached("exec true", json!({"list": listing}));
-        let mut record = lane(item, "running", &world.runner, Value::Null);
-        record["host"] = json!(world.provider());
-        record["kind"] = json!("ssh");
-        record["repo"] = json!("o/r");
-        record["mail_root"] = Value::Null;
+        git(
+            world.runner.state_dir(),
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        let worktree = world.tools.join("worktree");
+        write_executable(
+            &worktree,
+            r#"#!/bin/sh
+[ "$*" = 'release-branches KEN-H' ] || exit 2
+jq -e '.intents[0].outcome == "unconfirmed"' workflow-state-oversee.json >/dev/null || exit 2
+printf '%s\n' release >> close-finish.log
+printf '%s\n' 'worktree-branch-deleted: ken-h'
+"#,
+        );
+        world
+            .runner
+            .env
+            .push(("WORKTREE_CLI".to_owned(), worktree.display().to_string()));
+        write_executable(
+            &world.scripts.join("sync-base"),
+            r#"#!/bin/sh
+jq -e '.intents[0].outcome == "unconfirmed"' workflow-state-oversee.json >/dev/null || exit 2
+printf '%s\n' sync >> close-finish.log
+printf '%s\n' main
+"#,
+        );
         // The runtime lost the close's answer after dispatch. No local
         // identity, pane, validation or other handle is left to discharge.
-        let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
-        intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
-        intent["lane_obligations"] = json!({
-            "standing": [],
-            "discharged": [{"obligation": {"kind": "validation"}, "by": "validation-stopped"}],
-        });
-        intent["close"] = json!({"ground": "ended", "source": "merged"});
-        intent["close_attempt"] = json!({
-            "keys": {"since": intent["lane_since"]},
-            "status": "running",
-            "host": record["host"],
-            "authorization": {
-                "basis": "merge", "recovering": false, "implicit": false,
-                "delivery": {"pr": {"pr": 7, "repo": "o/r"}},
-            },
-            "stop_host": true,
-        });
-        intent["checklist_pending"] = json!(false);
-        intent["cycle"] = json!({
-            "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
-            "lines": [],
-        });
-        let mut fleet = world.runner.fleet();
-        fleet["lanes"] = json!([record]);
-        fleet["intents"] = json!([intent]);
-        world.runner.write_fleet(&fleet);
+        world
+            .runner
+            .write_fleet(&interrupted_hosted_merge_close(&world, item));
 
         let report = world.runner.reconcile_one();
         assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
         assert_eq!(world.runner.fleet()["lanes"][0]["status"], status, "{case}");
         assert_eq!(world.verbs(), ["list"], "{case}");
+        let finished = world.runner.state_dir().join("close-finish.log");
+        if case == "absent" {
+            assert_eq!(
+                report["intent"]["observation"]["branches"]["deleted"],
+                json!(["ken-h"]),
+                "{report}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(finished).unwrap(),
+                "release\nsync\n"
+            );
+        } else {
+            assert!(!finished.exists(), "{case}: {report}");
+        }
     }
+}
+
+#[test]
+fn a_hosted_full_close_reconciles_with_its_provider_archive_receipt() {
+    let item = "KEN-H";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    world.plant_detached("exec true", json!({"list": {"stdout": ""}}));
+    let pane = tmux(
+        &server.socket,
+        &["new-window", "-d", "-P", "-F", "#{pane_id}"],
+    );
+    assert!(pane.status.success(), "{}", stderr(&pane));
+    let pane = String::from_utf8(pane.stdout).unwrap();
+    let pane = pane.trim();
+    let archive = "kept=/archives/KEN-H.bundle";
+    let mut fleet = interrupted_hosted_merge_close(&world, item);
+    fleet["lanes"][0]["launch"] = json!({"pane": pane, "server": server.pid});
+    let intent = &mut fleet["intents"][0];
+    intent["close_attempt"]["keys"]["keys"] =
+        json!([{"kind": "pane", "pane": pane, "server": server.pid}]);
+    intent["obligations"]["standing"] =
+        json!([{"kind": "pane", "pane": pane, "server": server.pid, "role": "harness"}]);
+    // The foreground close received its archive path but held on the window.
+    intent["observation"] = json!({"host_close": archive, "window": "unobservable"});
+    world.runner.write_fleet(&fleet);
+
+    let ended = tmux(&server.socket, &["kill-pane", "-t", pane]);
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    let report = world.runner.reconcile_one();
+    assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    assert_eq!(
+        report["intent"]["observation"]["host_close"], archive,
+        "{report}"
+    );
+    assert_eq!(world.verbs(), ["list"], "{report}");
 }
 
 #[test]
