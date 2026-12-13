@@ -99,6 +99,20 @@ A full close that answered `unconfirmed` leaves its intent open, and a keep refu
 
 A manual confirmation retains the checklist gap in `result.report.intent.box_gap` and the fleet log's `close` row. The gap's `comment_at_confirmation` is `not-attempted`. Use the retained gap to follow up on the Linear item. An automatic close reports its one comment attempt in `result.notes` after confirmation.
 
+### Stated grounds
+
+When the lane's phase has finished and the item stays open, use the `ended` ground. Set `source` to the evidence that the phase finished. The close records the lane as `done` and keeps the item's files so the next phase can start.
+
+```json
+{"op":"close-owned-resources","item":"[ITEM_KEY]","ended":{"source":"[SOURCE]"}}
+```
+
+When the tracker has ended the item, use the `terminal` ground with the observed verdict, `completed` or `canceled`.
+
+```json
+{"op":"close-owned-resources","item":"[ITEM_KEY]","terminal":{"verdict":"completed","source":"[SOURCE]"}}
+```
+
 ### The answer
 
 `result.word` says how far the close got:

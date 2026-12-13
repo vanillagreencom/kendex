@@ -1027,9 +1027,11 @@ impl Close<'_> {
         match &state {
             LaneState::Exited | LaneState::Gone => Ok(()),
             LaneState::Unjudged { cause } if hosted::status_unowned(cause, self.item) => Ok(()),
-            LaneState::Unreadable { cause } => Err(("harness-unreadable", json!({"cause": cause}))),
+            LaneState::Unreadable { cause } => {
+                Err(("harness-unreadable", json!({"harness_read": cause})))
+            }
             LaneState::Unjudged { cause } if cause.starts_with("harness-probe-failed") => {
-                Err(("harness-unreadable", json!({"cause": cause})))
+                Err(("harness-unreadable", json!({"harness_read": cause})))
             }
             // The provider read it running: its screen's state, judged or not.
             LaneState::Unjudged { .. }
