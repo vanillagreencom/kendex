@@ -6686,11 +6686,16 @@ def worker_fleet_route(entry, words):
 def run_isolated_ssh_case(method):
     output = io.StringIO()
     result = unittest.TestResult()
+    test = SshHostTests(method)
     with redirect_stdout(output), redirect_stderr(output):
-        SshHostTests(method).run(result)
-    return (output.getvalue(), [reason for _, reason in result.skipped],
-            [trace for _, trace in result.failures], [trace for _, trace in result.errors],
-            [trace for _, trace in result.expectedFailures], bool(result.unexpectedSuccesses))
+        test.run(result)
+
+    # The parent reports against the method, so carry each subtest ID in its detail.
+    def describe(details):
+        return [detail if row is test else f"{row.id()}: {detail}" for row, detail in details]
+
+    return (output.getvalue(), describe(result.skipped), describe(result.failures),
+            describe(result.errors), describe(result.expectedFailures), bool(result.unexpectedSuccesses))
 
 
 class ParallelSshCases(unittest.TestSuite):
