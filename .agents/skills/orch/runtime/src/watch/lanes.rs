@@ -81,10 +81,7 @@ use serde_json::{Value, json};
 use super::Produced;
 use super::baseline::{Baseline, Change};
 use super::events::Event;
-use super::hosted::{
-    self, Answer, Capabilities, Files, FinishAuthority, FinishedRead, HostStatus, Hosts, PaneKind,
-    Status,
-};
+use super::hosted::{self, Answer, Capabilities, Files, HostStatus, Hosts, PaneKind, Status};
 use super::overseer::{RelaunchPending, RelaunchRoute, relaunch_command, relaunch_pending};
 use super::verifying::is_reading_lane;
 use super::wake;
@@ -1577,19 +1574,18 @@ pub(super) fn observe_with_runner(
             hosted_exits.push(obs);
             continue;
         }
-        let finished = FinishedRead::default();
-        let reading = observe_one(&obs, pass, &hosts, &finished, cap, &mut out);
+        let reading = observe_one(&obs, pass, &hosts, cap, &mut out);
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
             reading,
         });
         if !obs.hosted_unreadable() {
-            observed_lanes.push((obs.lane, finished));
+            observed_lanes.push(obs.lane);
         }
     }
-    for (lane, finished) in observed_lanes {
-        hosted::retry_pending_close(lane, pass, &hosts, &finished, None, &mut out);
+    for lane in observed_lanes {
+        hosted::retry_pending_close(lane, pass, &hosts, None, &mut out);
     }
     hosted::prepare(pass, &mut out);
     hosted::cloud_stalls(pass, &hosts, &mut out);
@@ -1632,7 +1628,7 @@ pub(super) fn observe_with_runner(
         walls.push(WallObservation {
             item: obs.lane.item.clone(),
             window: obs.lane.window.clone().unwrap_or_default(),
-            reading: observe_one(&obs, pass, &hosts, &FinishedRead::default(), cap, &mut out),
+            reading: observe_one(&obs, pass, &hosts, cap, &mut out),
         });
     }
     wall_pauses(&walls, pass, &mut out);
@@ -1906,7 +1902,6 @@ fn observe_one(
     obs: &Observed,
     pass: &Pass,
     hosts: &Hosts,
-    finished: &FinishedRead,
     cap: usize,
     out: &mut Produced,
 ) -> WallReading {
@@ -1951,20 +1946,13 @@ fn observe_one(
                 obs.lane,
                 pass,
                 hosts,
-                finished,
-                ("lane-exited", &exit_key),
+                "lane-exited",
+                &exit_key,
                 false,
                 &mut close,
             )
         } else if hosted && reported {
-            hosted::retry_pending_close(
-                obs.lane,
-                pass,
-                hosts,
-                finished,
-                Some(&exit_key),
-                &mut close,
-            )
+            hosted::retry_pending_close(obs.lane, pass, hosts, Some(&exit_key), &mut close)
         } else {
             None
         };
@@ -1990,7 +1978,7 @@ fn observe_one(
         out.events.extend(close.events);
         out.changes.extend(close.changes);
         if confirm || reported {
-            restart_exited(obs, pass, finished, out);
+            restart_exited(obs, pass, out);
         }
         return WallReading::Clear;
     }
@@ -2030,7 +2018,7 @@ fn observe_one(
         )
     {
         let key = format!("{pane_key}|{}", hash_of(&slice));
-        hosted::close_left(obs.lane, pass, hosts, finished, &key, out);
+        hosted::close_left(obs.lane, pass, hosts, &key, out);
     }
     match &state {
         LaneState::Gone => {
@@ -2062,7 +2050,7 @@ fn observe_one(
             }
             // A launched harness execs in its window's shell, so its exit
             // closes the window: the commonest exit reads gone.
-            restart_exited(obs, pass, finished, out);
+            restart_exited(obs, pass, out);
             return reading;
         }
         LaneState::Unreadable { cause } => return unread_exit(out, cause),
@@ -2185,7 +2173,8 @@ fn observe_one(
                         wake::can_continue(harness, cause, is_reading_lane(&obs.lane.item))
                     })
             });
-            // Only a finished item's merged lane whose work left its host
+            // Only a lane whose merge landed and whose work has left its
+            // host ([`hosted::work_left`], the finished close's own read)
             // takes the line and the close below, never a resume or a move,
             // a merge read after this turn's continuation was asked
             // included: the rows it clears are its mark of being told. A
@@ -2203,10 +2192,7 @@ fn observe_one(
                         hosted::work_left(obs.lane, pass, &caps)
                     };
                     matches!(work, Some(Answer::Gone))
-                }) && matches!(
-                    finished.authority(obs.lane, pass),
-                    FinishAuthority::Terminal
-                )
+                })
             } else {
                 false
             };
@@ -2252,8 +2238,8 @@ fn observe_one(
                 obs.lane,
                 pass,
                 hosts,
-                finished,
-                ("lane-idle", close_key),
+                "lane-idle",
+                close_key,
                 already_reported,
                 out,
             );
@@ -2529,7 +2515,7 @@ fn continue_lane(
 }
 
 /// An exited local lane, its harness gone under a live window or with its
-/// window, and with its item still open, is started again under
+/// window, and its item not merged, is started again under
 /// `ORCH_WALL_RELAUNCH=auto` with no halt standing: the record's own
 /// relaunch on its own account, which `effects::relaunch::composed` judges
 /// ended by the record's process identity and judges room on, resuming
@@ -2540,13 +2526,13 @@ fn continue_lane(
 /// `second-death` once and relaunches nothing. A hosted lane's exit is its
 /// provider's close's ([`hosted::close_finished`]). A refusal is said
 /// under the `lane-exited` or `window-gone` line.
-fn restart_exited(obs: &Observed, pass: &Pass, finished: &FinishedRead, out: &mut Produced) {
+fn restart_exited(obs: &Observed, pass: &Pass, out: &mut Produced) {
     if pass.route.relaunch != WallRelaunch::Auto
         || hosted::host_of(obs.lane) != "local"
         || !matches!(
             super::github::finished_merge(pass.baseline, obs.lane),
             super::github::FinishedMerge::None
-        ) && !matches!(finished.authority(obs.lane, pass), FinishAuthority::Open)
+        )
     {
         return;
     }
@@ -6644,7 +6630,7 @@ mod tests {
                 server: None,
             };
             let mut out = Produced::default();
-            observe_one(&obs, &pass, &hosts, &FinishedRead::default(), 20, &mut out);
+            observe_one(&obs, &pass, &hosts, 20, &mut out);
             assert_eq!(out.failed, None, "pass {n}");
             told += out
                 .events

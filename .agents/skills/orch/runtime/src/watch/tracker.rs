@@ -963,19 +963,80 @@ pub enum TerminalState {
 pub(crate) enum VerdictUnread {
     Cause(&'static str),
     Linear(Error),
+    Carried {
+        target: (&'static str, String),
+        tracker: String,
+        cause: &'static str,
+        detail: Option<Box<Error>>,
+    },
+}
+
+impl VerdictUnread {
+    pub(crate) fn refusal(&self, lane_item: &str, tracker: &str, source: &str) -> Error {
+        let (target, tracker, source, cause, detail) = match self {
+            Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
+            Self::Linear(error) => (
+                ("item", lane_item),
+                tracker,
+                source,
+                linear_verdict_cause(error),
+                Some(error),
+            ),
+            Self::Carried {
+                target,
+                tracker,
+                cause,
+                detail,
+            } => (
+                (target.0, target.1.as_str()),
+                tracker.as_str(),
+                "carried",
+                *cause,
+                detail.as_deref(),
+            ),
+        };
+        let detail = detail.map(ToString::to_string);
+        let mut fields = vec![
+            target,
+            ("tracker", tracker),
+            ("source", source),
+            ("cause", cause),
+        ];
+        if matches!(self, Self::Carried { .. }) {
+            fields.push(("lane_item", lane_item));
+        }
+        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
+        refused("tracker-read-failed", &fields)
+    }
+}
+
+fn linear_verdict_cause(error: &Error) -> &'static str {
+    if error.key() == "supersession-unsettled" {
+        "quota"
+    } else {
+        "read-failed"
+    }
 }
 
 pub(super) fn running_verdict(
     reads: &ReadSettings,
     gh: &Path,
     lane: &Lane,
-) -> std::result::Result<TerminalState, VerdictUnread> {
-    let tracker = tracker_of(
-        lane.tracker.as_deref().filter(|word| !word.is_empty()),
-        &lane.item,
-    );
+) -> Result<TerminalState> {
+    let recorded = lane.tracker.as_deref().filter(|word| !word.is_empty());
+    let tracker = tracker_of(recorded, &lane.item);
     let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
-    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref())
+    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref()).map_err(|error| {
+        error.refusal(
+            &lane.item,
+            tracker,
+            if recorded.is_some() {
+                "given"
+            } else {
+                "derived"
+            },
+        )
+    })
 }
 
 pub(crate) fn assignment_verdict(
@@ -990,15 +1051,30 @@ pub(crate) fn assignment_verdict(
         return Ok(primary);
     }
     for carried in &lane.carried {
-        let ended = match tracker_of(carried.tracker.as_deref(), &carried.item) {
+        let tracker = tracker_of(carried.tracker.as_deref(), &carried.item);
+        let unread = |target, cause, detail: Option<Error>| VerdictUnread::Carried {
+            target,
+            tracker: tracker.to_owned(),
+            cause,
+            detail: detail.map(Box::new),
+        };
+        let carried_item = || ("item", carried.item.clone());
+        let ended = match tracker {
             "linear" => {
                 let node = read
                     .read()
-                    .map_err(VerdictUnread::Linear)?
+                    .map_err(|error| {
+                        let batch = if read.settlement.len() > 1 {
+                            ("items", read.settlement.join(","))
+                        } else {
+                            carried_item()
+                        };
+                        unread(batch, linear_verdict_cause(&error), Some(error))
+                    })?
                     .node(&carried.item)
-                    .ok_or(VerdictUnread::Cause("carried-item-unread"))?;
+                    .ok_or_else(|| unread(carried_item(), "tracker-item-unread", None))?;
                 if node.state.kind.is_empty() {
-                    return Err(VerdictUnread::Cause("no-state-type"));
+                    return Err(unread(carried_item(), "no-state-type", None));
                 }
                 finished(&node.state.kind)
             }
@@ -1010,10 +1086,10 @@ pub(crate) fn assignment_verdict(
                     ..lane.clone()
                 },
             )
-            .map_err(|_| VerdictUnread::Cause("carried-item-unread"))?
+            .map_err(|error| unread(carried_item(), "read-failed", Some(error)))?
             .verdict()
             .is_some(),
-            _ => return Err(VerdictUnread::Cause("carried-tracker-unknown")),
+            _ => return Err(unread(carried_item(), "tracker-unknown", None)),
         };
         if !ended {
             return Ok(TerminalState::Open);

@@ -8366,7 +8366,19 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
     world.plant_gh(Value::Object(
         [7, 9, 10].into_iter().map(timeline).collect(),
     ));
-    let tracker = world.plant_linear(&items, "", None).join("linear.sh");
+    let tracker_dir = world.plant_linear(&items, "", None);
+    let replies = tracker_dir.join("linear.json");
+    let mut issues: Value = serde_json::from_slice(&std::fs::read(&replies).unwrap()).unwrap();
+    let nodes = issues["issues bulk-get"]["body"]["issues"]["nodes"]
+        .as_array_mut()
+        .unwrap();
+    let verifying = nodes
+        .iter_mut()
+        .find(|node| node["identifier"] == "KEN-2")
+        .unwrap();
+    verifying["state"] = json!({"type": "started", "name": "Verifying"});
+    std::fs::write(replies, issues.to_string()).unwrap();
+    let tracker = tracker_dir.join("linear.sh");
     lane_driver!(
         server,
         fleet,
@@ -8416,6 +8428,7 @@ fn a_merged_hosted_lane_whose_work_left_nothing_on_its_host_is_closed_at_lane_ex
         second.failed
     );
     assert_eq!(second.failed, None);
+    assert!(owed.is_file(), "{}", owed.display());
     // The records the real close wrote: each merge its request named
     // recorded as the lane's cycle, the keep stopped, the refused and the
     // standing ones open.
@@ -10062,7 +10075,9 @@ fn a_merged_local_lane_whose_worktree_cannot_be_read_keeps_its_running_harness()
 /// item is unmerged and, once the GitHub duty's merged row stands, told
 /// (`idle-after-return`) and closed with no resume left; and one whose
 /// harness ended and whose pane holds only its shell, read exited on two
-/// passes (`lane-exited`) under its merged row. Each item's live state
+/// passes (`lane-exited`) under its merged row. The reported exit stays
+/// eligible for close while the item is open, so tracker completion can
+/// close it without another exit. Each item's live state
 /// record is gone from the fleet's state directory, so each lane is asked
 /// closed through the real close verb with its merge as the delivery; the
 /// pass says `lane-closed` for each, the records read done, the idle
@@ -10148,17 +10163,14 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     let scripts = real_close_scripts(dir.path(), &server, &fleet);
     let mut eight = pull_seven_timeline();
     eight["body"]["data"]["repository"]["pullRequest"]["number"] = json!(8);
-    std::fs::write(
-        dir.path().join("bin/gh.json"),
-        json!({
-            "graphql number=7 cursor=": pull_seven_timeline(),
-            "graphql number=8 cursor=": eight,
-            "repos/o/r/issues/1": github_close_issue(1, true),
-            "repos/o/r/issues/2": github_close_issue(2, true)
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let gh_replies = dir.path().join("bin/gh.json");
+    let mut replies = json!({
+        "graphql number=7 cursor=": pull_seven_timeline(),
+        "graphql number=8 cursor=": eight,
+        "repos/o/r/issues/1": github_close_issue(1, true),
+        "repos/o/r/issues/2": github_close_issue(2, false)
+    });
+    std::fs::write(&gh_replies, replies.to_string()).unwrap();
     let before = charges(&fleet);
     assert_eq!(
         (
@@ -10183,13 +10195,14 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     assert!(event_lines(&first).is_empty(), "{:?}", lines(&first));
     let second = driver.pass(&state);
     let said = event_lines(&second);
-    for line in ["EVENT lane-exited gh-2", "EVENT lane-closed issue-2"] {
-        assert!(
-            said.contains(&line.to_owned()),
-            "{line}: {said:?} {:?}",
-            second.failed
-        );
-    }
+    assert!(
+        said.contains(&"EVENT lane-exited gh-2".to_owned()),
+        "{said:?}"
+    );
+    assert_eq!(second.failed, None);
+    assert_eq!(closes(&fleet, "issue-2"), 0, "{said:?}");
+    assert!(driver.baseline.get("close-pending", "gh-2").is_some());
+    assert!(driver.relaunches.borrow().is_empty(), "{said:?}");
     assert!(
         driver.baseline.get("resume", "gh-1").is_some(),
         "the unmerged stop is resumed: {said:?}"
@@ -10198,11 +10211,14 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
     // its finished line and the close, never the resume.
     remove_close_out_state(&fleet, state_dir, "issue-1", "o/r#7");
     merge(&mut driver, "issue-1", "o/r#7");
+    replies["repos/o/r/issues/2"] = github_close_issue(2, true);
+    std::fs::write(gh_replies, replies.to_string()).unwrap();
     let third = driver.pass(&state);
     let said = event_lines(&third);
     for line in [
         "EVENT idle-after-return gh-1 cause=server_error",
         "EVENT lane-closed issue-1",
+        "EVENT lane-closed issue-2",
     ] {
         assert!(
             said.contains(&line.to_owned()),
@@ -10210,6 +10226,10 @@ fn a_merged_local_lane_read_idle_or_exited_is_closed_by_the_watch_and_frees_its_
             third.failed
         );
     }
+    assert!(
+        !said.contains(&"EVENT lane-exited gh-2".to_owned()),
+        "{said:?}"
+    );
     assert_eq!(driver.baseline.get("resume", "gh-1"), None);
     let closed = fleet.read();
     for item in ["issue-1", "issue-2"] {

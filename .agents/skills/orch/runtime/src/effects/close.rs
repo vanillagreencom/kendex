@@ -32,7 +32,7 @@ use crate::watch::hosted::{
     PaneKind, ParkKind, ParkWorktree, SandboxProof, Status, StopKind, WorktreeHead,
 };
 use crate::watch::lanes::{self, LaneState};
-use crate::watch::tracker::{self, CloseRead, TerminalState, VerdictUnread};
+use crate::watch::tracker::{self, CloseRead, TerminalState};
 use agent_runtime::clock::Clock;
 use agent_runtime::harness::Harness;
 use agent_runtime::intent::Intent;
@@ -267,28 +267,14 @@ fn verdict(
             waits,
         )
     };
-    state.map_err(|error| {
-        let (cause, detail) = match error {
-            VerdictUnread::Cause(cause) => (cause, None),
-            VerdictUnread::Linear(error) => {
-                // Keep the quota cause callers defer on, with the read's own refusal.
-                let cause = if error.key() == "supersession-unsettled" {
-                    "quota"
-                } else {
-                    "read-failed"
-                };
-                (cause, Some(error.to_string()))
-            }
-        };
-        let mut fields = vec![
-            ("item", lane.item.as_str()),
-            ("tracker", who.tracker.as_str()),
-            ("source", who.source()),
-            ("cause", cause),
-        ];
-        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
-        refused("tracker-read-failed", &fields)
-    })
+    state.map_err(|error| error.refusal(&lane.item, &who.tracker, who.source()))
+}
+
+fn has_merge_binding(members: &state::LaneMembers) -> bool {
+    members
+        .close_attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.proven_delivery().is_some() || attempt.tokenless_exit())
 }
 
 /// The close ground a tracker verdict gives, the cause word an unread or
@@ -431,12 +417,23 @@ pub fn close_lane(
             &[("item", &r.item), ("field", "mail_root")],
         ));
     }
+    let open_intent = intents.iter().find(|intent| {
+        intent.open() && intent.op == agent_runtime::intent::EffectOp::CloseResources
+    });
+    let terminal_retry = if r.mode == CloseMode::IfTerminal {
+        open_intent
+            .map(|intent| state::LaneMembers::of(path, intent))
+            .transpose()?
+    } else {
+        None
+    };
+    let assignment = requires_merge || terminal_retry.as_ref().is_some_and(has_merge_binding);
     let mut prechecked = None;
     let read = CloseRead::new(
         &settings.reads,
         &lane,
         who.may_have_linear_primary(&r.item),
-        if requires_merge {
+        if assignment {
             &CloseMode::Close
         } else {
             &r.mode
@@ -450,7 +447,7 @@ pub fn close_lane(
             return Ok(closed);
         }
         CloseMode::IfTerminal => {
-            let state = verdict(&read, &lane, &who, true, requires_merge)?;
+            let state = verdict(&read, &lane, &who, true, assignment)?;
             if state == TerminalState::Open {
                 return Err(refused("item-open", &[("item", &r.item)]));
             }
@@ -536,14 +533,15 @@ pub fn close_lane(
             )
         })?
     };
-    let open = intents
-        .iter()
-        .find(|i| {
-            replace_preservation.is_none()
-                && i.open()
-                && i.op == agent_runtime::intent::EffectOp::CloseResources
+    let open = open_intent
+        .filter(|_| replace_preservation.is_none())
+        .map(|intent| {
+            let members = match terminal_retry {
+                Some(members) => members,
+                None => state::LaneMembers::of(path, intent)?,
+            };
+            Ok::<_, Error>((intent, members))
         })
-        .map(|intent| Ok::<_, Error>((intent, state::LaneMembers::of(path, intent)?)))
         .transpose()?;
     let retry_mail_guard = open
         .as_ref()
@@ -648,11 +646,10 @@ pub fn close_lane(
             None
         };
         close.delivery_proof.replace(proof);
-        let held_merge = members
-            .close_attempt
-            .as_ref()
-            .is_some_and(|attempt| attempt.proven_delivery().is_some() || attempt.tokenless_exit());
-        if requires_merge && !held_merge && close.legacy_recovery.borrow().is_none() {
+        if requires_merge
+            && !has_merge_binding(&members)
+            && close.legacy_recovery.borrow().is_none()
+        {
             let original = close.close_attempt.take();
             let checked = close.merged_and_done();
             if let Some(original) = original {

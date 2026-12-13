@@ -3199,7 +3199,8 @@ type CloseCase<'a> = (
 /// failure or no answer of the close itself leaves the lane running and the
 /// close unconfirmed with what it read, the item's files already gone. A
 /// confirmed stop followed by `close-unpushed` allows an explicit keep
-/// to retire the stopped attempt and preserve the sandbox for relaunch.
+/// to retire the stopped attempt and preserve the sandbox for relaunch
+/// only when every provider close has answered.
 #[test]
 fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_items_files() {
     let cause_prefix = "lane-host-ssh: close-unpushed unpushed=stash:644c8259";
@@ -3288,7 +3289,8 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
         fleet.write_lanes(vec![hosted_lane("KEN-1")]);
         fleet.plant_tracker("KEN-1", "completed");
         let item_state = plant(fleet.state_dir(), "items/KEN-1/workflow-state-KEN-1.json");
-        let answer = fleet.close(json!({"op": "close-lane", "item": "KEN-1"}));
+        let full = json!({"op": "close-lane", "item": "KEN-1"});
+        let answer = fleet.close(full.clone());
         assert_eq!(answer["ok"], true, "{case}: {answer}");
         let result = &answer["result"];
         assert_eq!(result["word"], word, "{case}: {result}");
@@ -3328,6 +3330,35 @@ fn a_hosted_close_stops_through_its_provider_and_closes_its_sandbox_after_the_it
                 .any(|line| line.contains(&format!("{REMOTE_ROOT}/tmp/lane-mail/KEN-1/"))),
             "{case}: the mailbox was read on the record's host: {mail:?}"
         );
+        if case == "unanswered" {
+            let id = fleet.fleet()["intents"][0]["id"].clone();
+            fleet.answer("CLOSE_STATUS", "3");
+            fleet.answer("CLOSE_ERROR", &short_stderr);
+            let retry = fleet.close(full);
+            assert_eq!(retry["result"]["word"], "unconfirmed", "{retry}");
+            let observation = &retry["result"]["observation"];
+            assert_eq!(observation["host_close"], "refused", "{retry}");
+            assert_eq!(observation["cause"], short_cause, "{retry}");
+            let calls = fleet.provider_calls();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|call| call.starts_with("close "))
+                    .count(),
+                2,
+                "{calls:?}"
+            );
+
+            let keep = fleet.close(json!({
+                "op": "close-lane", "item": "KEN-1", "mode": "keep-sandbox"
+            }));
+            assert_eq!(keep["refusal"]["key"], "close-kind-differs", "{keep}");
+            assert_eq!(refusal_fields(&keep)["intent"], id.as_str().unwrap());
+            let saved = fleet.fleet();
+            assert_eq!(saved["intents"][0]["id"], id, "{saved}");
+            assert_eq!(saved["intents"][0]["outcome"], "unconfirmed", "{saved}");
+            assert_eq!(fleet.provider_calls(), calls, "{keep}");
+        }
         if case == "refused" {
             let keep = fleet.close(json!({
                 "op": "close-lane", "item": "KEN-1", "mode": "keep-sandbox"
@@ -5768,7 +5799,7 @@ fn a_stale_wall_under_a_failed_or_busy_accounts_read_keeps_the_lane_and_stops_no
 
 /// One close-lane case over a hosted world: the records, the provider's
 /// answers, the world's environment, the lane's mailbox on its host (the
-/// envelopes its `to-overseer.jsonl` holds, none when empty), the
+/// envelopes its `to-overseer.jsonl` holds, none when empty), a close-out receipt, the
 /// tracker's state type (`None`
 /// plants no answer), the request, and the provider-call slots under the
 /// world's own home bound to one call: every slot held from the start
@@ -5780,6 +5811,7 @@ struct CloseCase2 {
     answers: Vec<(&'static str, &'static str)>,
     env: Vec<(&'static str, &'static str)>,
     mail: &'static str,
+    close_out: Option<Value>,
     tracker: Option<&'static str>,
     request: Value,
     slots: Option<Slots>,
@@ -5799,6 +5831,7 @@ impl CloseCase2 {
             answers: Vec::new(),
             env: Vec::new(),
             mail: "",
+            close_out: None,
             tracker: Some("completed"),
             request: json!({"op": "close-lane", "item": "KEN-1"}),
             slots: None,
@@ -5824,6 +5857,12 @@ impl CloseCase2 {
         }
         if !self.mail.is_empty() {
             fleet.disk(MAILBOX, &format!("{}\n", self.mail));
+        }
+        if let Some(receipt) = &self.close_out {
+            fleet.disk(
+                "/w/ken-1/tmp/items/KEN-1/close-out.json",
+                &receipt.to_string(),
+            );
         }
         fleet.write_lanes(self.lanes.clone());
         if let Some(state) = self.tracker {
@@ -5959,6 +5998,14 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
             vec![],
         ),
         (
+            CloseCase2::new(
+                "if-terminal with a merge on an open item",
+                vec![with("launch_attempt", json!(OUTGOING_ATTEMPT))],
+            ),
+            "item-open",
+            vec![("item", "KEN-1")],
+        ),
+        (
             CloseCase2::new("tracker unread", vec![hosted_lane("KEN-1")]),
             "tracker-read-failed",
             vec![("cause", "read-failed")],
@@ -6044,6 +6091,17 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
                 case.tracker = Some("started");
                 case.request = json!({"op": "close-lane", "item": "KEN-1", "mode": "if-terminal"});
             }
+            "if-terminal with a merge on an open item" => {
+                case.tracker = Some("started");
+                case.request = json!({
+                    "op": "close-lane", "item": "KEN-1", "mode": "if-terminal", "require_merge": true
+                });
+                case.close_out = Some(json!({
+                    "closed_out_at": "2026-01-29T15:20:00Z",
+                    "close_out_attempt": OUTGOING_ATTEMPT,
+                    "close_out_delivery": {"repo": "o/r", "pr": 7}
+                }));
+            }
             "tracker unread" => {
                 case.tracker = None;
                 case.request =
@@ -6110,14 +6168,13 @@ fn a_close_refuses_each_read_that_does_not_answer_by_its_key() {
         for lane in fleet.fleet()["lanes"].as_array().unwrap() {
             assert_eq!(lane["status"], status, "{}: the record stands", case.name);
         }
+        let calls = fleet.provider_calls();
         assert!(
-            !fleet
-                .provider_calls()
+            !calls
                 .iter()
-                .any(|c| c.starts_with("close ")),
-            "{}: {:?}",
+                .any(|c| c.starts_with("close ") || key == "item-open" && c.starts_with("stop ")),
+            "{}: {calls:?}",
             case.name,
-            fleet.provider_calls()
         );
     }
 }
@@ -9916,6 +9973,9 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
         lane.as_object_mut().unwrap().remove("cycle");
         if bind_attempt {
             lane["launch_attempt"] = json!(OUTGOING_ATTEMPT);
+            if restore_update {
+                lane["pending_pr"] = json!({"repo": "o/r", "pr": 7});
+            }
             let remote = fleet.state_dir().join("provider-disk/w/ken-1/tmp");
             let item = support::item_record(&remote, "KEN-1");
             std::fs::create_dir_all(item.parent().unwrap()).unwrap();
@@ -10017,6 +10077,17 @@ fn operator_confirmation_reports_the_current_named_delivery_evidence_gap() {
             let recheck = if bind_attempt {
                 assert!(fleet.lane("KEN-1")["cycle"].is_null());
                 let mut retry = bare.clone();
+                if restore_update {
+                    retry["mode"] = json!("if-terminal");
+                    let mut reopened = initial_issue.clone();
+                    reopened["state"] = json!({"name": "Verifying", "type": "started"});
+                    std::fs::write(&issue_file, reopened.to_string()).unwrap();
+                    let calls = fleet.provider_calls();
+                    let refused = fleet.close(retry.clone());
+                    assert_eq!(refused["refusal"]["key"], "item-open", "{refused}");
+                    assert_eq!(fleet.provider_calls(), calls);
+                    std::fs::write(&issue_file, initial_issue.to_string()).unwrap();
+                }
                 retry["landing"] = json!({"disposed": {
                     "by": "overseer", "id": "d-1", "reason": "retry the held check", "of": "boxes",
                 }});
