@@ -329,6 +329,13 @@ step() {
       commit_wt file.txt "$(printf 'inserted\nreplacement\n'; park_file before bottom)"
       ;;
     park-insert-after-drop) commit_wt file.txt "$(printf 'inserted\nunrelated\n'; park_file before bottom)" ;;
+    park-insert-unwitnessed)
+      build_park insertion $'inserted\nsecond'
+      git -C "$WT" reset -q --hard "$PRE1"
+      commit_wt file.txt "$(printf 'inserted\nreplacement\nextra\n'; park_file before bottom)"
+      commit_wt file.txt "$(printf 'inserted\nreplacement\n'; park_file before bottom)"
+      commit_wt feature.txt feature
+      ;;
     park-duplicate)
       build_park duplicate
       git -C "$WT" reset -q --hard "$PRE1"
@@ -932,6 +939,7 @@ a rebuilt park can carry a later committed replacement|park park-replaced|recove
 a rebuilt pure insertion survives at its original location|park-insert|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=- map=-
 a later commit that drops one line of a two-line park insertion is refused|park-insert-shortened|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 an unrelated insertion cannot mask an earlier drop|park-insert-shortened park-insert-after-drop|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=5 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
+a replacement block never committed with the parked text cannot prove it|park-insert-unwitnessed|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=pre map=-
 a neighboring insertion cannot mask a drop in the same commit|park-insert-neighbor|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:neighboring,other.txt:orig restack=- remote=pre map=-
 a later replacement carries a parked line within a multiline insertion|park-insert-replacement|recover-park topic @park|0|park|-|engine=none branch=topic head=end ahead=4 dirty=- tree=feature.txt:feature,file.txt:inserted,other.txt:orig restack=- remote=- map=-
 a duplicate outside the park span cannot prove recovery|park-duplicate|recover-park topic @park|1|-|park-content|engine=none branch=topic head=end ahead=3 dirty=- tree=feature.txt:feature,file.txt:begin,other.txt:orig restack=- remote=pre map=-

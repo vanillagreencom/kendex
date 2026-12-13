@@ -1001,6 +1001,8 @@ park_hunks_carried() { # PARK_DIFF LOCAL_DIFF TRANSITION_DIFF PENDING
         }
       } else {
         for (i in newer) {
+          # Reading older[i] would create it and pass the END witness check.
+          if (!(i in older)) continue
           old_lo = older[i]; new_lo = newer[i]; len = inserted[i]
           if (!(count && start < old_lo + len && old_lo < start + count) &&
               !(adds && dest < new_lo + len && new_lo < dest + adds)) continue
