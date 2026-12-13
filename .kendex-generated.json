@@ -932,6 +932,7 @@
   ".agents/skills/orch/runtime/src/watch/report.rs",
   ".agents/skills/orch/runtime/src/watch/retention.rs",
   ".agents/skills/orch/runtime/src/watch/retention/inventory.rs",
+  ".agents/skills/orch/runtime/src/watch/retention_tests/tests.rs",
   ".agents/skills/orch/runtime/src/watch/scratch.rs",
   ".agents/skills/orch/runtime/src/watch/security.rs",
   ".agents/skills/orch/runtime/src/watch/tracker.rs",

@@ -78,6 +78,20 @@ pub(crate) use lane_operation::{
 };
 pub(crate) use launch::start_brief;
 
+pub(crate) fn legacy_mailbox_root<'a>(
+    checkout: &'a crate::state::LaunchCheckout,
+    view: &Path,
+) -> Result<Option<&'a Path>> {
+    use lane_operation::{LaneOperation, ViewCheckout};
+
+    let git = LaneOperation::view_checkout(&checkout.root, view)?;
+    if checkout.common.is_none() && !matches!(git, ViewCheckout::Direct(_)) {
+        return Ok(None);
+    }
+    LaneOperation::view_mailbox_destination(&checkout.root, checkout.common.as_deref(), &git, view)
+        .map(|destination| Some(destination.unwrap_or(&checkout.root)))
+}
+
 use std::path::{Path, PathBuf};
 
 use agent_runtime::harness::Harness;

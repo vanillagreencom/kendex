@@ -494,6 +494,63 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     Ok(Some(files))
 }
 
+fn legacy_view_gone(view: &state::LegacySeatView) -> Result<bool> {
+    use agent_runtime::confine::{pi_sign_in_backing, pi_sign_in_path};
+
+    // A legacy close could confirm with both the checkout and its view
+    // missing, before it checked the Pi backing for this grants receipt.
+    let Some(root) = pi_sign_in_path() else {
+        return Ok(false);
+    };
+    let backing = pi_sign_in_backing(&root, &view.path.with_file_name("grants.json"));
+    let gone = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(agent_runtime::Error::io("inspect legacy seat view", path, e).into()),
+        }
+    };
+    if !gone(&view.path)? || !gone(&backing)? {
+        return Ok(false);
+    }
+    let Some(main) = crate::effects::legacy_mailbox_root(&view.checkout, &view.path)? else {
+        return Ok(false);
+    };
+    if main == view.checkout.root {
+        return Ok(true);
+    }
+    let moved = crate::effects::seat_view_path(main, &view.item);
+    if !gone(&moved)? {
+        return Ok(false);
+    }
+    // Removal moves a colliding mailbox into a held stage beside its final
+    // destination. A removal scoped to another item can hold this box too.
+    let prefix = format!(".{}.", view.item);
+    let mailboxes = moved
+        .parent()
+        .and_then(Path::parent)
+        .expect("view is in its mailbox");
+    for stage in read_dir(mailboxes)? {
+        let name = name_of(&stage);
+        if !name.starts_with(".remove-") && !name.starts_with(&prefix) {
+            continue;
+        }
+        let is_directory = |path: &Path| -> Result<bool> {
+            std::fs::symlink_metadata(path)
+                .map(|meta| meta.is_dir())
+                .map_err(|e| agent_runtime::Error::io("inspect held mailbox", path, e).into())
+        };
+        if !is_directory(&stage)? || !gone(&stage.join(&view.item))? {
+            return Ok(false);
+        }
+        let boxes = read_dir(&stage)?;
+        if boxes.len() > 1 || (boxes.len() == 1 && !is_directory(&boxes[0])?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// A scoped marker holds its item until settlement. A shared file can
 /// hold a candidate lane, whose record the operator needs to settle it.
 fn relaunching(dir: &Path, shared: &Path, lanes: &[Value]) -> Result<BTreeSet<String>> {
@@ -734,18 +791,31 @@ struct Checkout {
 }
 
 /// The judgement: the records at `fleet`, the directory beside it and the
-/// [`Places`], at `now`. The fleet is read once, before every selection
-/// read, and a record's stamp is taken before the read that selects it.
+/// [`Places`], at `now`. Stamp each record before it is read for selection.
 fn plan(
     fleet: &Path,
     paths: &Paths,
     project: &Path,
     places: &Places<'_>,
+    locking: Locking,
     days: u32,
     now: u64,
 ) -> Result<Plan> {
     let cutoff = cutoff(now, days);
-    let doc = load(fleet)?;
+    let mut doc = load(fleet)?;
+    if let Some(doc) = doc.as_mut().filter(|_| places.baseline.is_some()) {
+        let mut cleaned = Vec::new();
+        for (index, view) in
+            state::legacy_cleaned_seat_views(fleet, array(doc, "lanes"), array(doc, "intents"))
+        {
+            if legacy_view_gone(&view)? {
+                cleaned.push(index);
+            }
+        }
+        if !cleaned.is_empty() {
+            prune::record_cleaned_seat_views(fleet, locking, doc, &cleaned)?;
+        }
+    }
     let empty = Document::new();
     let record = doc.as_ref().unwrap_or(&empty);
     let intents = array(record, "intents");
@@ -1081,6 +1151,7 @@ fn judged_pass(
                 }),
             baseline: watch.map(|pass| pass.baseline),
         },
+        locking,
         settings.retention_days.get()?,
         now,
     )?;
@@ -1546,6 +1617,7 @@ mod tests {
         })
     }
 
+    include!("retention_tests/tests.rs");
     #[test]
     fn retention_holds_rows_only_for_its_fleets_relaunch_markers() {
         let world = tempfile::tempdir().unwrap();
