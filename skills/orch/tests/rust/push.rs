@@ -2328,12 +2328,10 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             assert_eq!(repo.remote("ken-1"), previous);
         }
 
-        // An older range pass over a sibling can prove that comparison's
-        // tree for an ordinary read, but cannot anchor this fix's push.
-        let tree = git(
-            &repo.wt,
-            &["rev-parse", &format!("{source_head}~1^{{tree}}")],
-        );
+        // The fix's comparison is on the branch, but the earlier range
+        // proof leads through a sibling with the same tree as an ancestor.
+        let ancestor = git(&repo.wt, &["rev-parse", &format!("{source_head}~1")]);
+        let tree = git(&repo.wt, &["rev-parse", &format!("{ancestor}^{{tree}}")]);
         assert_ne!(tree, previous_tree);
         assert_ne!(stage["proof"]["tree"], tree);
         let sibling = git(
@@ -2371,7 +2369,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
         earlier["proof"]["base"] = json!(landing);
         earlier["proof"]["class_base"] = json!(landing);
         stages.push(earlier);
-        repo.record(state);
+        repo.record(state.clone());
         let partial = push_command(&path)
             .env("DEV_VALIDATE_RANGE_CMD", "true")
             .output()
@@ -2383,6 +2381,31 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             "{refused}"
         );
         assert_eq!(repo.remote("ken-1"), previous);
+        let read_proof = |head: &str, tree: &str| {
+            result(
+                &isolated()
+                    .args(["--state-dir", repo.state.to_str().unwrap()])
+                    .args([
+                        "read-proof",
+                        "--item",
+                        "KEN-1",
+                        "--need",
+                        "submit",
+                        "--head",
+                        head,
+                        "--tree",
+                        tree,
+                        "--base",
+                        &landing,
+                    ])
+                    .current_dir(&repo.wt)
+                    .envs(env)
+                    .env("DEV_VALIDATE_RANGE_CMD", "true")
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let sibling_proof = read_proof(&previous, &previous_tree);
         repo.record(checked);
 
         let bin = repo.root.join("bin-proof-git");
@@ -2421,7 +2444,46 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             assert_eq!(repo.remote("ken-1"), previous);
         }
 
-        let sent = result(&push(&path));
+        let fixed_tree = stage["proof"]["tree"].as_str().unwrap();
+        let original = read_proof(&fixed, fixed_tree);
+        assert_eq!(original["proof"], "pending");
+        assert_eq!(original["rows"][0]["worker_pass"], true);
+        assert_eq!(original["rows"][1]["head"], previous);
+
+        // Change only the older comparison's commit. The tree and the runs
+        // stay the same, and both recursive comparisons are now on the branch.
+        for proof in state["stages"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter_map(|stage| stage.get_mut("proof"))
+        {
+            if proof["base"] == sibling {
+                proof["base"] = json!(ancestor);
+                proof["class_base"] = json!(ancestor);
+            }
+            if proof["head"] == sibling {
+                proof["head"] = json!(ancestor);
+            }
+        }
+        repo.record(state);
+        let covered = read_proof(&fixed, fixed_tree);
+        let sent = push_command(&path)
+            .env("DEV_VALIDATE_RANGE_CMD", "true")
+            .output()
+            .unwrap();
+        let reply = support::reply(&sent);
+        assert_eq!(
+            (sibling_proof["proof"].as_str(), reply["ok"].as_bool()),
+            (Some("missing"), Some(true)),
+            "direct sibling proof: {sibling_proof}\nguarded ancestor push: {}",
+            stderr(&sent)
+        );
+        assert_eq!(covered["proof"], "pending");
+        assert_eq!(covered["rows"][0]["worker_pass"], true);
+        assert_eq!(covered["rows"][1]["head"], previous);
+        assert_eq!(covered["rows"][2]["head"], ancestor);
+        let sent = &reply["result"];
         assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
         assert_eq!(sent["attempt"]["commit"], fixed);
         assert_eq!(repo.remote("ken-1"), fixed);
