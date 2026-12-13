@@ -19937,7 +19937,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         if let Some(body) = history {
             assert_eq!(std::fs::read_to_string(&standing).unwrap(), body);
         }
-        let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+        let closed = close_with_worktree(&world.runner, world.runner.state_dir(), item);
         assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
     }
     let foreign_history = neighbour_row("user", &unicode);
