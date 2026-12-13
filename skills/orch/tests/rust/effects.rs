@@ -6425,6 +6425,78 @@ fn close_with_worktree(runner: &Runner, checkout: &Path, item: &str) -> Value {
 }
 
 #[test]
+fn state_remove_keeps_the_lane_status_file_in_worktree_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (_, wt) = worktree_fixture(&root);
+    let state = wt.join("tmp");
+    let item = "KEN-STATUS";
+    let record = item_record(&state, item);
+    let status = state.join("lane-status-KEN-STATUS.md");
+    let extra = wt.join("tmp/close-evidence.txt");
+    std::fs::write(&record, "{}\n").unwrap();
+    std::fs::write(&status, "Status: done\n").unwrap();
+    std::fs::write(&extra, "fixture evidence\n").unwrap();
+    let out = isolated()
+        .current_dir(&wt)
+        .env("ORCH_ARCHIVE_ROOT", root.join("archive"))
+        .args([
+            "--state-dir",
+            state.to_str().unwrap(),
+            "state",
+            "remove",
+            "--item",
+            item,
+            "--archive",
+            "tmp/close-evidence.txt",
+        ])
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(Path::new(answer["result"]["kept"].as_str().unwrap()).is_file());
+    assert!(!record.exists());
+    assert_eq!(std::fs::read_to_string(status).unwrap(), "Status: done\n");
+}
+
+#[test]
+fn state_remove_from_main_keeps_the_status_in_a_linked_worktree_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (repo, wt) = worktree_fixture(&root);
+    let tmp = wt.join("tmp");
+    std::os::unix::fs::symlink("scratch", &tmp).unwrap();
+    std::fs::create_dir(wt.join("scratch")).unwrap();
+    let item = "KEN-5974";
+    let record = item_record(&tmp, item);
+    let status = tmp.join("lane-status-KEN-5974.md");
+    let extra = wt.join("scratch/close-evidence.txt");
+    std::fs::write(&record, "{}\n").unwrap();
+    std::fs::write(&status, "Status: done\n").unwrap();
+    std::fs::write(&extra, "fixture evidence\n").unwrap();
+    let out = isolated()
+        .current_dir(&repo)
+        .env("ORCH_ARCHIVE_ROOT", root.join("archive"))
+        .args([
+            "--state-dir",
+            tmp.to_str().unwrap(),
+            "state",
+            "remove",
+            "--item",
+            item,
+            "--archive",
+            extra.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let answer = reply(&out);
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(Path::new(answer["result"]["kept"].as_str().unwrap()).is_file());
+    assert!(!record.exists());
+    assert_eq!(std::fs::read_to_string(status).unwrap(), "Status: done\n");
+}
+
+#[test]
 fn a_close_releases_the_squash_merged_tip_and_keeps_a_later_commit() {
     for (branch, later_commit, unread) in [
         ("lane", false, false),
