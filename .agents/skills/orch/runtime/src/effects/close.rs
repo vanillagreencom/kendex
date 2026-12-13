@@ -1347,7 +1347,12 @@ impl Close<'_> {
         let ground = match &judged {
             LaneState::Exited => self.by_verdict(Ground::Exited, &mut notes)?,
             LaneState::Gone if !self.hosted() => {
-                self.by_verdict(Ground::Ended("pane-gone"), &mut notes)?
+                if let Some(ground) = self.finished(&mut notes)? {
+                    ground
+                } else {
+                    notes.push("item-files-kept cause=open".to_owned());
+                    Ground::Ended("pane-gone")
+                }
             }
             LaneState::Gone => self.windowless(&mut notes)?,
             LaneState::Unjudged { cause } if cause == "pane-unrecorded" => {

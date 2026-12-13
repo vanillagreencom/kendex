@@ -8058,7 +8058,7 @@ struct MergedLane {
     record: PathBuf,
     saw: PathBuf,
     cli: String,
-    _server: Server,
+    server: Server,
     _dir: tempfile::TempDir,
 }
 
@@ -8144,7 +8144,7 @@ impl MergedLane {
             record,
             saw,
             cli: cli.display().to_string(),
-            _server: server,
+            server,
             _dir: dir,
         }
     }
@@ -8190,22 +8190,29 @@ impl MergedLane {
 /// the close ends the lane on its merge.
 #[test]
 fn a_merged_lane_whose_close_out_is_done_is_stopped_before_its_worktree_is_released() {
-    let lane = MergedLane::new();
-    lane.assert_refused("the record standing", &lane.close());
-    let removed = lane.runner.run_in(
-        &lane.repo,
-        &["state", "remove", "--item", "KEN-2139", "--merged", "o/r#7"],
-        &[
-            ("AGENT_RUNTIME_CONFINED", "0"),
-            ("KENDEX_LANE_ATTEMPT", &lane.attempt),
-        ],
-    );
-    assert!(
-        removed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&removed.stderr)
-    );
-    lane.assert_closed(&lane.close());
+    for pane_gone in [false, true] {
+        let lane = MergedLane::new();
+        lane.assert_refused("the record standing", &lane.close());
+        let removed = lane.runner.run_in(
+            &lane.repo,
+            &["state", "remove", "--item", "KEN-2139", "--merged", "o/r#7"],
+            &[
+                ("AGENT_RUNTIME_CONFINED", "0"),
+                ("KENDEX_LANE_ATTEMPT", &lane.attempt),
+            ],
+        );
+        assert!(removed.status.success(), "{}", stderr(&removed));
+        if pane_gone {
+            let fleet = lane.runner.fleet();
+            let pane = fleet["lanes"][0]["launch"]["pane"].as_str().unwrap();
+            let killed = tmux(&lane.server.socket, &["kill-pane", "-t", pane]);
+            assert!(killed.status.success(), "{}", stderr(&killed));
+        }
+        let answer = lane.close();
+        lane.assert_closed(&answer);
+        let close = &answer["result"]["effect"]["report"]["intent"]["close"];
+        assert_eq!(close["source"], "merged", "{answer}");
+    }
 }
 
 /// A confined lane's close-out stamps its item's record, which its grants
