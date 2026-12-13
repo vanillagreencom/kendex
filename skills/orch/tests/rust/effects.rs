@@ -6718,6 +6718,23 @@ fn close_keeps_worktree_with_external_git_storage(storage_finds_unrelated_checko
     assert!(!removed.status.success());
     assert!(view.is_dir());
 
+    let candidate_mail = storage.join("tmp/lane-mail");
+    let unrelated_mail = storage_finds_unrelated_checkout.then(|| {
+        std::fs::create_dir_all(&candidate_mail).unwrap();
+        let foreign_mail = surrounding.join("tmp/lane-mail");
+        let held = foreign_mail.join(format!(".remove-{item}.ABC123")).join(item);
+        let destination = foreign_mail.join(item);
+        std::fs::create_dir_all(&held).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        let held_notice = held.join("to-overseer.jsonl");
+        let notice = format!(
+            "{}\n",
+            json!({"kind": "notice", "id": "foreign-notice", "item": item, "text": "keep foreign mail"})
+        );
+        std::fs::write(&held_notice, &notice).unwrap();
+        (held_notice, destination.join("to-overseer.jsonl"), notice)
+    });
+
     let mut lane = worktree_lane(item, &runner, &wt);
     lane["checkout_common"] = json!(common);
     let mut fleet = runner.fleet();
@@ -6735,7 +6752,17 @@ fn close_keeps_worktree_with_external_git_storage(storage_finds_unrelated_checko
     assert!(!view.exists());
     assert!(wt.join(".git").is_file());
     assert_eq!(std::fs::read_to_string(note).unwrap(), "keep mail\n");
-    assert!(!storage.join("tmp/lane-mail").exists());
+    if let Some((held_notice, merged_notice, original)) = unrelated_mail {
+        assert_eq!(
+            std::fs::read_to_string(&held_notice).ok(),
+            Some(original),
+            "close changed the unrelated repository's held mail at {}",
+            held_notice.display()
+        );
+        assert!(!merged_notice.exists(), "close merged unrelated held mail");
+    } else {
+        assert!(!candidate_mail.exists());
+    }
 }
 
 #[test]
