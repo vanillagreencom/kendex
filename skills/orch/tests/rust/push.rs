@@ -1845,17 +1845,16 @@ esac
                 .unwrap()
                 .clone()
         };
-        let push = |path: &str| {
-            repo.op_command_at(
+        let push_command = |path: &str| {
+            let mut command = repo.op_command_at(
                 &repo.main,
                 &repo.item,
                 &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
-            )
-            .envs(env)
-            .env("PATH", path)
-            .output()
-            .unwrap()
+            );
+            command.envs(env).env("PATH", path);
+            command
         };
+        let push = |path: &str| push_command(path).output().unwrap();
         let accept = |round: &str| {
             result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
         };
@@ -1938,7 +1937,7 @@ esac
         if prior_docs {
             let checked = repo.read();
             let after_fix = stage["start"].as_u64().unwrap() + 1;
-            for case in ["unadmitted", "later pass", "later failure"] {
+            for case in ["missing proof", "unadmitted", "later pass", "later failure"] {
                 let mut state = checked.clone();
                 let stages = state["stages"].as_array_mut().unwrap();
                 let prior = stages
@@ -1948,6 +1947,7 @@ esac
                     })
                     .unwrap();
                 match case {
+                    "missing proof" => prior["proof"] = Value::Null,
                     "unadmitted" => prior["round_id"] = Value::Null,
                     "later pass" => {
                         prior["start"] = json!(after_fix);
@@ -1972,6 +1972,23 @@ esac
                 assert_eq!(repo.remote("ken-1"), previous, "{case}");
             }
             repo.record(checked);
+            let classifier = repo.root.join("failing-docs-classifier");
+            write_executable(
+                &classifier,
+                "#!/bin/sh\nprintf 'fixture classifier failed\\n' >&2\nexit 19\n",
+            );
+            let unread = push_command(&path)
+                .env("CHANGE_SCOPE_PATHS_CLI", &classifier)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&unread).contains("docs-reader-exit")
+                    && stderr(&unread).contains("fixture classifier failed"),
+                "{}",
+                stderr(&unread)
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
             let sent = result(&push(&path));
             assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
             assert_eq!(sent["attempt"]["commit"], fixed);

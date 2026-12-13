@@ -402,9 +402,8 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
 }
 
-/// The admitted worker's result for the requested tree and landing base.
-/// A narrower comparison needs an earlier proof of its committed tree
-/// over the landing base.
+/// The admitted worker's result that authorizes publishing `tree` judged
+/// from `base`. A narrower comparison needs earlier proof of its tree.
 ///
 /// Only the controller's admission records a round on a validate stage: a
 /// run imported from its directory records none, and the worker can write
@@ -419,19 +418,21 @@ fn worker_result(
     if request.tree.is_empty() {
         return None;
     }
-    let mut rows: Vec<_> = reader
-        .stages
+    let stages = reader.stages;
+    let mut rows: Vec<_> = stages
         .iter()
         .enumerate()
+        .filter(|(_, stage)| {
+            stage.kind == StageKind::Validate
+                && stage.round_id.is_some()
+                && stage.end.is_some()
+                && stage.outcome == Some(StageOutcome::Pass)
+        })
         .filter_map(|(index, stage)| {
-            let proof = stage.proof.as_ref()?;
-            if stage.round_id.is_none()
-                || stage.end.is_none()
-                || stage.outcome != Some(StageOutcome::Pass)
-                || proof.reused.is_some()
-            {
-                return None;
-            }
+            let proof = stage
+                .proof
+                .as_ref()
+                .filter(|proof| proof.reused.is_none())?;
             let selected = proof.class_base.as_deref().filter(|from| {
                 proof.scoped
                     && proof.cmd == selector
@@ -465,19 +466,15 @@ fn worker_result(
             }
             let head = head?;
             for from in comparisons.iter().copied().flatten() {
-                let Some(prior_tree) = comparison_tree(from, head) else {
+                let Some(tree) = comparison_tree(from, head) else {
                     continue;
                 };
                 let before = Some((row.start, row.index));
-                let complete = reader.covers(
-                    &prior_tree,
-                    Some(from),
-                    Some(base),
-                    Coverage::Direct(before),
-                    &mut vec![prior_tree.clone()],
-                );
+                let coverage = Coverage::Direct(before);
+                let mut seen = vec![tree.clone()];
+                let complete = reader.covers(&tree, Some(from), Some(base), coverage, &mut seen);
                 if let Some(mut prior) = complete.or_else(|| {
-                    let snapshot = (prior_tree.as_str(), Some(from));
+                    let snapshot = (tree.as_str(), Some(from));
                     chain(reader, rows, snapshot, base, before, comparison_tree)
                 }) {
                     prior.insert(0, row.clone());
@@ -610,9 +607,16 @@ fn partial_base(row: &ProofRow) -> Option<&str> {
 /// as a fix round's head at delegation.
 pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 
-/// The committed tree of a comparison strictly between the landing base
-/// and the head whose validation used that comparison.
+/// The committed tree of a comparison strictly between the base and head.
 pub type ComparisonTree<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
+
+pub(crate) struct ReadContext<'a>(pub Option<usize>, pub Option<&'a mut ComparisonTree<'a>>);
+
+impl From<Option<usize>> for ReadContext<'_> {
+    fn from(bound_run: Option<usize>) -> Self {
+        Self(bound_run, None)
+    }
+}
 
 /// The reader. `tree_of` reads a base commit's committed tree, the one
 /// read a chain across rounds needs; `None` is a base that cannot be read,
@@ -631,37 +635,16 @@ pub fn read(
 
 /// Also report an uncovered range base for the bound stage when it passed
 /// admission and was not voided, but the round's tree remains unproved.
-pub(super) fn read_with_bound_run(
+pub(crate) fn read_with_bound_run<'a>(
     stages: &[Stage],
     restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
     docs_only: &mut DocsOnly,
-    bound_run: Option<usize>,
+    context: impl Into<ReadContext<'a>>,
 ) -> (ProofRead, Option<String>) {
-    let mut no_comparison = |_: &str, _: &str| None;
-    let context = (bound_run, &mut no_comparison as &mut ComparisonTree<'_>);
-    read_with_context(
-        stages,
-        restacks,
-        r,
-        declaration,
-        tree_of,
-        docs_only,
-        context,
-    )
-}
-
-pub(crate) fn read_with_context(
-    stages: &[Stage],
-    restacks: &[RestackEvidence<'_>],
-    r: &ReadProof,
-    declaration: &Declaration,
-    tree_of: &mut dyn FnMut(&str) -> Option<String>,
-    docs_only: &mut DocsOnly,
-    (bound_run, comparison_tree): (Option<usize>, &mut ComparisonTree<'_>),
-) -> (ProofRead, Option<String>) {
+    let ReadContext(bound_run, comparison_tree) = context.into();
     let current = if r.need == Need::Round && r.round.is_some() && r.exception.is_some() {
         tree_of("HEAD")
     } else {
@@ -718,7 +701,12 @@ pub(crate) fn read_with_context(
     if matches!(r.need, Need::Submit | Need::Restack)
         && declaration.gates_publication()
         && let Some(selector) = declaration.selector_cmd.as_deref()
-        && let Some(rows) = worker_result(&mut reader, r, selector, comparison_tree)
+        && let Some(rows) = worker_result(
+            &mut reader,
+            r,
+            selector,
+            comparison_tree.unwrap_or(&mut |_, _| None),
+        )
     {
         return (answer(Verdict::Pending, rows, None), None);
     }
