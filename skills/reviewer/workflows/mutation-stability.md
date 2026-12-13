@@ -7,26 +7,21 @@ Read [Mutation-Stability Pairing](../SKILL.md#mutation-stability-pairing) before
 - For a probe that needs any revision's files, create a directory of your own outside the worktree and the common Git directory with `dir=$(mktemp -d "${TMPDIR:-/tmp}/review-copy.XXXXXX")`.
 - Use `/tmp` in place of a `TMPDIR` that resolves inside `git rev-parse --show-toplevel` or `--git-common-dir`.
 - Redirect `git show REV:PATH` to a file there for a single file, or extract tracked files there with `git archive REV | tar -x -C "$dir"`.
-- Before extracting, compare the free space `df -Pk "$dir"` reports with the tracked files and directories (`git ls-tree -r -t -l REV`). For a compiled control, include the output bound below and leave 1 GiB of headroom.
+- Before extracting a copy yourself, compare the free space `df -Pk "$dir"` reports with the tracked files and directories (`git ls-tree -r -t -l REV`). For a compiled control, also estimate its build output and leave 1 GiB of headroom as described in [code-quality § Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards).
 - Take a copy only if it fits.
 - Keep other revisions' bytes out of the shared tree throughout the probe.
-- For controls, apply [code-quality § Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards).
 - Remove the probe directory and its build output before returning.
 
 `mutation-stability` takes the worktree itself as `--worktree`. It extracts a clean and a mutant copy of `--sha` under its own `mktemp -d` on the base above, runs the test in each, and removes them on exit unless `--keep` or a cleanup that reports `workspace kept`.
 
-Set `MUTATION_STABILITY_BUILD_OUTPUT_KIB` to an upper bound in KiB for peak extra space used in and beside either isolated copy. Include the fresh build, rebuild after mutation, test compilation, temporary files and retained logs. For Cargo, set `CARGO_TARGET_DIR` under each copy in both commands. Include its peak allocated size (`du -sk`) and any other generated output on the workspace volume. Use zero only when the probe writes no extra data for a copy.
+The script estimates the tracked files and directories for both copies before the first extraction and requires 1 GiB of headroom. It samples free space during each build and test and again when the command exits. A reading below 1 GiB stops the probe and cleans up its workspace. A write between readings can cross the reserve before the probe stops.
 
-- For a first run, use a conservative bound from a measured build that covers the same toolchain, profile, dependencies and rebuild. You can also run a pilot with one copy on a volume with a hard write limit. Check free space before the pilot and set the limit to leave 1 GiB free on the backing volume. Keep all pilot writes within that limit and use a measurement only from a completed pilot. Allow for temporary allocations between samples.
-- Leave the probe pending if you cannot establish a bound.
-
-The script checks the sum for both copies before extracting either one. It reports the need and free space as `disk-space-fit` or refuses with `disk-space-short`.
+Before extracting the second copy, the script measures the first workspace's allocated size with `du -sk`, including the first archive, generated output and captured logs. It requires that much free space plus 1 GiB, with the tracked tree estimate as the minimum copy size. It reports the measured size, need and free space as `disk-space-fit`, or refuses with `disk-space-short`. Set Cargo's `CARGO_TARGET_DIR` under each copy in both commands so that its output contributes to the measurement. The script measures build output without a caller-supplied estimate.
 
 ## 2. Run the probe
 
 ```bash
-env MUTATION_STABILITY_BUILD_OUTPUT_KIB=[BUILD_OUTPUT_KIB] \
-  .agents/skills/reviewer/scripts/mutation-stability --worktree [WORKTREE_PATH] --sha [SHA] --test '[TEST_CMD]' --build '[BUILD_CMD]' --mutate '[MUTATE_CMD]' --stability [SAMPLE_COUNT]
+.agents/skills/reviewer/scripts/mutation-stability --worktree [WORKTREE_PATH] --sha [SHA] --test '[TEST_CMD]' --build '[BUILD_CMD]' --mutate '[MUTATE_CMD]' --stability [SAMPLE_COUNT]
 ```
 
 - Use `--stability 1` for a missing control.
