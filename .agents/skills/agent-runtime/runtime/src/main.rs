@@ -488,6 +488,9 @@ enum ControllerOp {
         /// `AGENT_RUNTIME_CONTROLLER_PREFERENCE`.
         #[arg(long, conflicts_with = "recover")]
         preference: Option<String>,
+        /// Omit this account directory from this choice. Repeat for more.
+        #[arg(long, conflicts_with_all = ["recover", "resume"])]
+        omit_account: Vec<String>,
         /// The recorded controller's own launch continuing its native
         /// session, for a start once the session running it ended.
         #[arg(long, conflicts_with_all = ["predecessor", "handoff", "preference"])]
@@ -1025,9 +1028,15 @@ impl AccountSettings {
         let values = settings::layered(&roots.project, &environment, true, &keys)?;
         let skipped = values.skipped();
         let controller = settings::ControllerSettings::read(&values);
+        let policy_file = settings::account_policy_file(&environment);
+        let policy = settings::account_policy(policy_file.as_deref(), || Ok(values.clone()))?;
         let loaded = AccountSettings {
             skipped,
-            accounts: settings::AccountSettings::read(&values),
+            accounts: settings::Judged {
+                read: Ok(settings::AccountSettings::read_without_policy(&values)
+                    .get()?
+                    .with_policy(&policy)?),
+            },
             state: settings::account_state_dir(&values),
             home: values.get(settings::HOME_KEY).map(str::to_owned),
             copilot_home: values.get(COPILOT_HOME_KEY).map(str::to_owned),
@@ -1043,7 +1052,6 @@ impl AccountSettings {
         };
         // Every verb reads the account keys first: a value outside its form
         // refuses before anything is read.
-        loaded.accounts.get()?;
         loaded.state.get()?;
         Ok(loaded)
     }
@@ -4113,6 +4121,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             last,
             handoff,
             preference,
+            omit_account,
             resume,
         } => {
             let Some(cwd) = cwd.filter(|_| !resume) else {
@@ -4139,6 +4148,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                 launch: &loaded.launch,
                 controller: called.as_ref().unwrap_or(&loaded.controller),
                 wall_minutes: &no_wall,
+                omit_accounts: &omit_account,
             };
             let project = loaded.accounts.project.clone();
             let mut walk = |request: &accounts::walk::WalkRequest| {

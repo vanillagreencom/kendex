@@ -1090,6 +1090,47 @@ fn each_pick_reads_the_stated_ends_as_they_stand_at_that_pick() {
         Ok(Some("stated".to_owned())),
         "the passed-over line assigns nothing, as at the load: the settings file's end stands"
     );
+
+    // One already-loaded picker on either side of a live file edit.
+    let mut environment = environment;
+    environment.push((
+        "AGENT_RUNTIME_ACCOUNT_RETIRE".into(),
+        format!("stated={yesterday}").into(),
+    ));
+    let policy = agent_runtime::settings::account_policy_file(&environment).unwrap();
+    std::fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    let write = |date: &str| {
+        std::fs::write(
+            &policy,
+            format!("AGENT_RUNTIME_ACCOUNT_RETIRE=stated={date}\n"),
+        )
+        .unwrap()
+    };
+    write(&yesterday);
+    let loaded = settings::load(
+        &roots,
+        &environment,
+        &SettingsFlags {
+            state_dir: Some(world.path().to_path_buf()),
+            private_env: true,
+        },
+    )
+    .unwrap();
+    let pick = || {
+        orch_runtime::ops::accounts::pick_fleet(
+            &loaded,
+            &fleet_path,
+            &kernel,
+            None,
+            None,
+            &claude(None),
+            accounts::Naming::Judge,
+            now(),
+        )
+    };
+    assert!(matches!(pick(), accounts::PickAnswer::None { .. }));
+    write(&tomorrow);
+    assert!(matches!(pick(), accounts::PickAnswer::Lane(j) if j.row.alias == "stated"));
 }
 
 /// The provider's row of an account of `harness` at `used` percent of the
@@ -2172,7 +2213,7 @@ fn a_statement_nobody_can_read_is_refused_by_key_and_value() {
         vec![("/h/.pi1", 100_000, 1_000_000), ("/h/.pi2", 10, 10)]
     );
     assert_eq!(
-        world.settings.accounts.get().unwrap().exclude,
+        world.settings.accounts_now().unwrap().accounts.exclude,
         vec!["sclaude", "pi2"]
     );
     // The alias overlay as a pick reads it: an item without `=` or with
@@ -2180,9 +2221,9 @@ fn a_statement_nobody_can_read_is_refused_by_key_and_value() {
     assert_eq!(
         world
             .settings
-            .accounts
-            .get()
+            .accounts_now()
             .unwrap()
+            .accounts
             .aliases
             .iter()
             .map(|a| (a.name.as_str(), a.alias.as_str()))

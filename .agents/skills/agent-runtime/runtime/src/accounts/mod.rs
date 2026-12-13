@@ -3002,7 +3002,15 @@ pub fn pick(
     }
     let candidates = rows.iter().filter(|r| candidate(r, billed, req)).count();
     let judged: Vec<Judged> = choosable(rows, billed, req)
-        .map(|r| judge(r, req, facts, settings, &today, now))
+        .map(|row| {
+            let judged = judge(row, req, facts, settings, &today, now);
+            if judged.verdict == "retired"
+                && let Standing::Retired { date, source } = standing_for(row, req, &today)
+            {
+                retirement_notice(row, &date, source);
+            }
+            judged
+        })
         .collect();
     let mut room: Vec<_> = judged
         .iter()
@@ -3221,11 +3229,14 @@ fn keyed(answer: PickAnswer, key: &ProviderKey) -> PickAnswer {
 fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
     match standing_for(&judged.row, req, today) {
         Standing::Reserved => PickAnswer::Reserved(judged),
-        Standing::Retired { date, source } => PickAnswer::Retired {
-            judged,
-            ends: date,
-            source,
-        },
+        Standing::Retired { date, source } => {
+            retirement_notice(&judged.row, &date, source);
+            PickAnswer::Retired {
+                judged,
+                ends: date,
+                source,
+            }
+        }
         Standing::EndUnread { value } => PickAnswer::Unjudged {
             cause: format!("plan-end-invalid alias={} value={value}", judged.row.alias),
         },
@@ -3236,6 +3247,16 @@ fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
             _ => PickAnswer::Walled(judged),
         },
     }
+}
+
+fn retirement_notice(row: &AccountRow, date: &str, source: EndSource) {
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "agent-runtime: account-retired account={} ends={date} source={}",
+        row.alias,
+        source.stated_by()
+    );
 }
 
 #[cfg(test)]

@@ -305,6 +305,14 @@ impl World {
     /// from a file in the world, or from stdin where `stdin` is set: the
     /// reply's `result`.
     fn judge(&self, lines: &str, flags: &[&str], stdin: bool) -> Value {
+        let out = self.judge_output(lines, flags, stdin);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        reply["result"].clone()
+    }
+
+    fn judge_output(&self, lines: &str, flags: &[&str], stdin: bool) -> std::process::Output {
         let mut command = self.command();
         command.args(["accounts", "judge", "--record"]);
         command.arg(self.fleet_path()).args(flags);
@@ -312,7 +320,7 @@ impl World {
             let file = self.path().join("batch.txt");
             std::fs::write(&file, lines).unwrap();
             command.arg("--rows").arg(file);
-            return World::reply(command);
+            return command.output().unwrap();
         }
         command
             .args(["--rows", "-"])
@@ -322,12 +330,53 @@ impl World {
             .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().unwrap();
         std::io::Write::write_all(&mut child.stdin.take().unwrap(), lines.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
-        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        reply["result"].clone()
+        child.wait_with_output().unwrap()
     }
+}
+
+#[test]
+fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
+    let world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "remote")]);
+    world.write_fleet(Vec::new(), None);
+    let path = world.path().join("home/.config/kendex/account-policy.env");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let rows = "account=/home/provider/.remote\tharness=codex\tweekly-pct=10\n";
+
+    let judge = |verdict, warning| {
+        let out = world.judge_output(rows, &[], true);
+        let text = stderr(&out);
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["rows"][0]["verdict"],
+            json!(verdict),
+            "{reply}"
+        );
+        assert_eq!(
+            text.matches("account-policy-legacy").count(),
+            usize::from(warning),
+            "{text}"
+        );
+        if warning {
+            assert!(text.contains(path.to_str().unwrap()), "{text}");
+        }
+    };
+    judge("excluded", true);
+    std::fs::write(&path, "").unwrap();
+    judge("room", false);
+    std::fs::write(
+        &path,
+        "AGENT_RUNTIME_ACCOUNT_ALIASES=remote=owner\nAGENT_RUNTIME_ACCOUNT_EXCLUDE=owner\n",
+    )
+    .unwrap();
+    judge("excluded", false);
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(path.with_file_name("missing"), &path).unwrap();
+    let out = world.judge_output(rows, &[], true);
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["refusal"]["key"], "settings-invalid", "{reply}");
+    assert!(stderr(&out).contains("unresolved-link"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("account-policy-legacy"));
 }
 
 /// The instant every row plants its stamps against, read once per process:

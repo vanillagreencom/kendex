@@ -223,9 +223,9 @@ class TaskContract(unittest.TestCase):
         (self.home / "kendex.settings.toml").write_text("[env]\n" + "".join(
             key + " = " + json.dumps(value) + "\n" for key, value in settings.items()))
 
-    def tmux(self, *args):
+    def tmux(self, *args, timeout=10):
         return subprocess.run(["tmux", "-L", self.label, "-f", os.devnull, *args],
-                              env=self.env, capture_output=True, text=True, timeout=10, check=True)
+                              env=self.env, capture_output=True, text=True, timeout=timeout, check=True)
 
     def call(self, verb, *args, success=True, cwd=None):
         result = subprocess.run([str(self.script), verb, "--home", str(self.home), *map(str, args)],
@@ -947,7 +947,7 @@ sys.exit(task.main())
                     self.assertEqual(self.tmux("list-windows", "-t", "=jarvis", "-F", "#{window_id}").stdout.splitlines(),
                                      [self.terminal["window"]])
 
-    def test_automatic_pick_excludes_accounts_named_by_the_user_manager(self):
+    def test_automatic_pick_uses_published_exclusions_without_a_policy_file(self):
         excluded = self.accounts["codex"]
         manager = self.bin / "systemctl"
         assignment = "AGENT_RUNTIME_ACCOUNT_EXCLUDE=" + excluded.name
@@ -965,6 +965,42 @@ sys.exit(task.main())
             record = self.call("launch", *launch)
             self.assertEqual(record["account"], str(backup))
             self.assertIn(record, self.saved_tasks())
+
+    def test_automatic_pick_reads_a_renewal_from_the_same_tmux_server(self):
+        preferred = self.accounts["codex"]
+        backup = self.plant("codex", 20, self.root / "backup-codex")
+        self.accounts["backup"] = backup
+        self.configure(listed=("codex", "backup"))
+        key = "AGENT_RUNTIME_ACCOUNT_RETIRE"
+        expired = "2001-01-01"
+        old = preferred.name + "=" + expired
+        # Both long-lived launch sources keep the old date through renewal.
+        self.tmux("set-environment", "-g", key, old)
+        self.bin.joinpath("systemctl").write_text(
+            "#!" + self.env["JARVIS_TEST_BASH"] + "\nprintf '%s\\n' " + shlex.quote(key + "=" + old) + "\n")
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex/account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        # The task command delivers this diagnostic on stderr even when it starts a fallback.
+        notice = "agent-runtime: account-retired account=" + preferred.name + " ends=" + expired + " source=" + key
+        for date, expected, notices in ((expired, backup, [notice]), ("2099-01-01", preferred, [])):
+            with self.subTest(date=date):
+                policy.write_text(key + "=" + preferred.name + "=" + date + "\n")
+                launch = (self.script, "launch", "--home", self.home, "--name", "automatic " + date,
+                          "--harness", "codex", "--model", "gpt-5", "--task-file", self.task_file,
+                          "--result-file", self.home / (date + ".md"))
+                stdout, stderr = self.root / "launch.stdout", self.root / "launch.stderr"
+                command = ('(test "${AGENT_RUNTIME_ACCOUNT_RETIRE-}" = ' + shlex.quote(old) + " && exec "
+                           + shlex.join(map(str, launch)) + ") >" + shlex.quote(str(stdout)) + " 2>" + shlex.quote(str(stderr)))
+                self.tmux("run-shell", command, timeout=60)
+                errors = stderr.read_text()
+                output = stdout.read_text()
+                self.assertTrue(output, errors)
+                answer = json.loads(output)
+                self.assertEqual((answer["account"], answer["terminal"]["server"]),
+                                 (str(expected), self.terminal["server"]), errors)
+                self.assertEqual([line for line in errors.splitlines() if line.startswith("agent-runtime: account-retired ")],
+                                 notices, errors)
+        self.assertEqual(self.tmux("show-environment", "-g", key).stdout.strip(), key + "=" + old)
 
     def test_automatic_pi_pick_uses_the_unmeasured_providers_key(self):
         self.env.pop("PI_CODING_AGENT_DIR", None)
@@ -1729,6 +1765,7 @@ HERDR_TASK_SKIPS = {
         "tmux-only: a person closing a task's window; a guarded Herdr terminal recovers its program",
     "test_an_unconfirmed_close_keeps_the_cleanup_pending": "tmux-only fault: the planted close refusal is tmux's kill-window",
     "test_expired_launch_retains_rollback_ownership": "tmux-only fault: the planted close refusal is tmux's kill-window",
+    "test_automatic_pick_reads_a_renewal_from_the_same_tmux_server": "tmux-only: both picks run under its persistent environment",
     "test_regression_controls": "host-neutral, runs on tmux",
     "test_launch_directory_control": "host-neutral, runs on tmux",
     "test_browser_profile_control": "host-neutral, runs on tmux",

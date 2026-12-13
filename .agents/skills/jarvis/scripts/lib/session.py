@@ -849,9 +849,9 @@ class Session:
             return None
         return (seat and seat.intent_socket(None)) or self.server(harness)
 
-    def ready_successor(self, *args, recorded=None):
+    def ready_successor(self, *args):
         words = list(args)
-        mark_index = words.index("--mark") + 1 if "--mark" in words else None
+        omitted = set()
         while True:
             result, code, refusal, errors = self.runtime(*words)
             successor = (result or {}).get("successor")
@@ -861,18 +861,12 @@ class Session:
             problem = setup_problem(successor["harness"], account)
             if not problem:
                 return result, code, refusal, errors
-            name = Path(account).name
-            excluded = self.env.get("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "").split(",")
-            if name in excluded:
+            if account in omitted:
                 raise Refusal("selection-conflict", "The setup exclusion did not reach " + account + ".")
-            self.env["AGENT_RUNTIME_ACCOUNT_EXCLUDE"] = ",".join([*filter(None, excluded), name])
+            omitted.add(account)
+            words.extend(("--omit-account", account))
             print("jarvis-session: successor-lane-excluded account=" + account
                   + " reason=harness-setup-pending fix=" + problem, file=sys.stderr)
-            # The dead mark judges the recorded account with this exclusion.
-            # Marks that keep the caller unpicked need a headroom walk instead.
-            if (account == (recorded or {}).get("account") and mark_index is not None
-                    and words[mark_index] != "dead"):
-                words[mark_index] = "headroom"
 
     def choose(self, args, recorded, resume_only=False):
         """The pending a start opens: the recorded launch resumed where the
@@ -1263,7 +1257,7 @@ class Session:
     def wall_choice(self, recorded, mark, handoff):
         choice, code, refusal, errors = self.ready_successor(
             "controller", "successor", "--record", self.fleet(), "--cwd", self.home,
-            "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff, recorded=recorded)
+            "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff)
         if code:
             sys.stderr.write(errors)
             raise Refusal("handover-failed", "The successor could not be chosen: " + str(refusal) + ".", "failed")
@@ -1346,7 +1340,7 @@ class Session:
         def decide(recorded):
             decision, code, refusal, errors = self.ready_successor(
                 "controller", "successor", "--record", self.fleet(), "--cwd", self.home, "--predecessor",
-                predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff, recorded=recorded)
+                predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff)
             if code:
                 sys.stderr.write(errors)
                 raise Refusal("handover-failed", "The provider stop was not decided: " + str(refusal) + ".", "failed")

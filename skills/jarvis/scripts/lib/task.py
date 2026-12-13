@@ -449,8 +449,8 @@ class Task(Session):
         if args.short:
             pick += ["--max-pct", "100"] + (["--projected"] if args.account else [])
         result, code, refusal, errors = self.runtime(*pick)
+        sys.stderr.write(errors)
         if code or (result or {}).get("answer") != "lane":
-            sys.stderr.write(errors)
             answer = (result or {}).get("answer") or refusal or "unjudged"
             raise Refusal("account-" + answer, json.dumps((result or {}).get("record"), separators=(",", ":")))
         return result["record"]["config_dir"], result["record"].get("scope", "measured")
