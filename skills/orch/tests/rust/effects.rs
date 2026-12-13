@@ -1574,6 +1574,64 @@ fn reconcile_close_marks_done_only_when_the_identity_is_confirmed_gone() {
 }
 
 #[test]
+fn a_hosted_full_close_reconciles_only_on_provider_absence() {
+    let item = "KEN-H";
+    for (case, listing, outcome, status) in [
+        ("absent", json!({"stdout": ""}), "confirmed", "done"),
+        (
+            "present",
+            json!({"stdout": format!("o/r/{item}\tstopped\t-\tsandbox-a\n")}),
+            "unconfirmed",
+            "running",
+        ),
+        ("unreadable", json!({"exit": 1}), "unconfirmed", "running"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let world = HostedLaunch::new(&server, dir.path(), json!({}));
+        world.plant_detached("exec true", json!({"list": listing}));
+        let mut record = lane(item, "running", &world.runner, Value::Null);
+        record["host"] = json!(world.provider());
+        record["kind"] = json!("ssh");
+        record["repo"] = json!("o/r");
+        record["mail_root"] = Value::Null;
+        // The runtime lost the close's answer after dispatch. No local
+        // identity, pane, validation or other handle is left to discharge.
+        let mut intent = lane_intent("close-resources", item, "unconfirmed", None);
+        intent["obligations"] = json!({"standing": [], "discharged": [], "signalled": true});
+        intent["lane_obligations"] = json!({
+            "standing": [],
+            "discharged": [{"obligation": {"kind": "validation"}, "by": "validation-stopped"}],
+        });
+        intent["close"] = json!({"ground": "ended", "source": "merged"});
+        intent["close_attempt"] = json!({
+            "keys": {"since": intent["lane_since"]},
+            "status": "running",
+            "host": record["host"],
+            "authorization": {
+                "basis": "merge", "recovering": false, "implicit": false,
+                "delivery": {"pr": {"pr": 7, "repo": "o/r"}},
+            },
+            "stop_host": true,
+        });
+        intent["checklist_pending"] = json!(false);
+        intent["cycle"] = json!({
+            "cycle": {"pr": 7, "repo": "o/r", "stamps": {"merged": "2026-01-29T16:20:00Z"}},
+            "lines": [],
+        });
+        let mut fleet = world.runner.fleet();
+        fleet["lanes"] = json!([record]);
+        fleet["intents"] = json!([intent]);
+        world.runner.write_fleet(&fleet);
+
+        let report = world.runner.reconcile_one();
+        assert_eq!(report["intent"]["outcome"], outcome, "{case}: {report}");
+        assert_eq!(world.runner.fleet()["lanes"][0]["status"], status, "{case}");
+        assert_eq!(world.verbs(), ["list"], "{case}");
+    }
+}
+
+#[test]
 fn a_close_stops_the_detached_wake_turn_before_the_lane_reads_done() {
     // The lane's `wake` turn runs outside the pane's process tree, so the
     // close stops it by the identity the record names before the lane reads
