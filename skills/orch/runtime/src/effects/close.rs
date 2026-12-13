@@ -252,6 +252,9 @@ fn verdict(
         let (cause, detail) = match error {
             VerdictUnread::Cause(cause) => (cause, None),
             VerdictUnread::Linear(error) => {
+                if tracker::Quota::of_close_error(&error).is_some() {
+                    return error;
+                }
                 // Keep the quota cause callers defer on, with the read's own refusal.
                 let cause = if error.key() == "supersession-unsettled" {
                     "quota"
@@ -1519,17 +1522,19 @@ impl Close<'_> {
                         && own_wait(self.lane, self.who.repo.as_deref()).as_ref()
                             == Some(&proof.key)
             });
+        let ends_lane = !matches!(
+            ground,
+            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
+        );
+        let proof_owed = completed || ends_lane && self.read.approval_observed();
         let direct_or_no_pr = match &delivery {
             // An inferred PR supplies attribution. It cannot replace the
             // approval gate unless the close already has a checklist binding.
             Some(ops::Delivery::Pr { .. }) => {
-                completed && !named && !own_for_boxes && !held_for_boxes
+                proof_owed && !named && !own_for_boxes && !held_for_boxes
             }
-            Some(ops::Delivery::Commit { .. }) => !matches!(
-                ground,
-                Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
-            ),
-            None => completed,
+            Some(ops::Delivery::Commit { .. }) => ends_lane,
+            None => proof_owed,
         };
         if self.who.tracker == "linear" && direct_or_no_pr {
             let item = self.item();
@@ -1538,7 +1543,7 @@ impl Close<'_> {
             if self.who.may_have_linear_primary(item)
                 && !linear_cli_absent(&self.settings.reads.tracker_cli)
             {
-                self.read.approved_settlement()?;
+                self.read.require_approved_proof(self.terminal_recovery())?;
             } else if let Some(scope) =
                 boxes::approved_checklist_at(self.path, item, None).map_err(unread)?
             {
@@ -1597,10 +1602,6 @@ impl Close<'_> {
         // sandbox ends no lane; a canceled item is judged by its tracker
         // state where the boxes are read ([`Self::boxes`]).
         let merge_proved = delivery.is_some() && (named || own_for_boxes || held_for_boxes);
-        let ends_lane = !matches!(
-            ground,
-            Ground::Keep(_) | Ground::Held(state::CloseGround::NoLanding { .. })
-        );
         let cause = if host_absent {
             boxes::Cause::SandboxGone
         } else {
@@ -1807,19 +1808,35 @@ impl Close<'_> {
             pr,
             explicit: self.named_delivery() == Some(true),
         };
-        let recovery = self.terminal_recovery();
-        let result = if recovery && self.read.approved_settlement()? {
-            boxes::Completion::Settled(None)
-        } else {
-            boxes::complete_for(
+        let result = match self.read.approved_primary()? {
+            Some((TerminalState::Completed, _)) => boxes::Completion::Settled(None),
+            Some((_, Some(cause)))
+                if done
+                    || self.terminal_recovery()
+                    || item != self.item()
+                    || !crate::watch::claim::same_file(
+                        self.path,
+                        &state::item_path(&self.settings.state_dir, state::FLEET_KEY),
+                    ) =>
+            {
+                return Err(refused(
+                    "boxes-unsettled",
+                    &[("item", self.item()), ("cause", cause)],
+                ));
+            }
+            approval => boxes::complete_for(
                 self.settings,
                 self.gh,
                 item,
                 &merged,
                 cause,
                 done,
-                !recovery,
-            )
+                if approval.is_some() {
+                    boxes::ApprovalMode::Approved
+                } else {
+                    boxes::ApprovalMode::Ordinary
+                },
+            ),
         };
         let bound = merged.explicit || self.delivery_proof.borrow().is_some();
         Ok(Some(BoxCompletion {

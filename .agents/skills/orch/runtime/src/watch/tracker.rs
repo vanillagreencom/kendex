@@ -294,6 +294,17 @@ pub struct Quota {
 }
 
 impl Quota {
+    pub(crate) fn of_close_error(error: &Error) -> Option<Self> {
+        if error.key() != "boxes-unsettled" {
+            return None;
+        }
+        let (_, cause) = error
+            .fields()
+            .into_iter()
+            .find(|(field, _)| field == "cause")?;
+        Self::of_stderr(&cause)
+    }
+
     fn well_formed(&self) -> bool {
         match self.status {
             QuotaStatus::Future | QuotaStatus::Elapsed => self
@@ -792,26 +803,35 @@ fn terminal_items(lane: &Lane) -> impl Iterator<Item = &str> {
 
 fn approved_scope(
     fleet: &Path,
+    item: &str,
     node: &BulkNode,
 ) -> std::result::Result<Option<boxes::ApprovedChecklist>, String> {
-    boxes::approved_checklist_at(fleet, &node.identifier, node.id.as_deref())
+    let approval = boxes::approved_checklist_at(fleet, &node.identifier, node.id.as_deref())?;
+    if approval.is_none()
+        && item != node.identifier
+        && boxes::approved_checklist_at(fleet, item, None)?.is_some()
+    {
+        return Err("approved-triage-binding-unverified".to_owned());
+    }
+    Ok(approval)
 }
 
 const APPROVED_TRACKER_NOT_DONE: &str = "approved-triage-tracker-not-done";
 
-type ApprovedVerdict = (TerminalState, Option<&'static str>);
+pub(crate) type ApprovedVerdict = (TerminalState, Option<&'static str>);
 
 fn approved_verdict(
     settings: &Settings,
     fleet: &Path,
+    item: &str,
     node: &BulkNode,
 ) -> std::result::Result<Option<ApprovedVerdict>, String> {
-    if node.state.kind.is_empty() || dropped(&node.state.kind) {
-        return Ok(None);
-    }
-    let Some(scope) = approved_scope(fleet, node)? else {
+    let Some(scope) = approved_scope(fleet, item, node)? else {
         return Ok(None);
     };
+    if node.state.kind.is_empty() {
+        return Err("approved-triage-tracker-unread".to_owned());
+    }
     let verdict = if !scope.is_complete(settings, &node.identifier)? {
         (TerminalState::Open, Some("approved-triage-checklist-open"))
     } else if node.state.kind == "completed" {
@@ -939,20 +959,30 @@ impl<'a> CloseRead<'a> {
         Ok(&self.primary_node()?.identifier)
     }
 
-    fn approved_primary(&self, node: &BulkNode) -> Result<Option<ApprovedVerdict>> {
+    pub(crate) fn approved_primary(&self) -> Result<Option<ApprovedVerdict>> {
+        let node = self.primary_node()?;
         self.approval
-            .get_or_init(|| approved_verdict(self.settings, self.fleet, node))
+            .get_or_init(|| approved_verdict(self.settings, self.fleet, self.item, node))
             .as_ref()
             .copied()
             .map_err(|cause| approved_unread(self.item, cause))
     }
 
-    /// Whether the mirror's approved verification already settles the boxes.
-    pub(crate) fn approved_settlement(&self) -> Result<bool> {
-        match self.approved_primary(self.primary_node()?)? {
-            None => Ok(false),
-            Some((_, None)) => Ok(true),
+    pub(crate) fn approval_observed(&self) -> bool {
+        self.approval
+            .get()
+            .is_some_and(|read| !matches!(read, Ok(None)))
+    }
+
+    /// Require complete proof for an approved mirror, with Done required for terminal recovery.
+    pub(crate) fn require_approved_proof(&self, terminal: bool) -> Result<()> {
+        if terminal && self.primary_dropped()? {
+            return Ok(());
+        }
+        match self.approved_primary()? {
+            Some((_, Some(APPROVED_TRACKER_NOT_DONE))) if !terminal => Ok(()),
             Some((_, Some(cause))) => Err(approved_unread(self.item, cause)),
+            Some((_, None)) | None => Ok(()),
         }
     }
 
@@ -1002,7 +1032,7 @@ impl<'a> CloseRead<'a> {
                 return Err(invalid("terminal-supersessions", "state_type", key));
             }
             if node.may_owe_supersession()
-                && approved_scope(self.fleet, node)
+                && approved_scope(self.fleet, item, node)
                     .map_err(|cause| approved_unread(item, &cause))?
                     .is_none()
                 && let Nullable::Present(description) = &node.description
@@ -1077,7 +1107,10 @@ pub(crate) fn lane_verdict(
     match tracker {
         "linear" => {
             let node = read.primary_node().map_err(VerdictUnread::Linear)?;
-            if let Some((state, _)) = read.approved_primary(node).map_err(VerdictUnread::Linear)? {
+            if !node.state.kind.is_empty()
+                && !dropped(&node.state.kind)
+                && let Some((state, _)) = read.approved_primary().map_err(VerdictUnread::Linear)?
+            {
                 return Ok(state);
             }
             match node.state.kind.as_str() {
@@ -1278,6 +1311,18 @@ struct TrackerRead {
     unread: Vec<String>,
 }
 
+fn hold_quota(produced: &mut Produced, held: &mut Option<Quota>, quota: Quota, wall: u64) {
+    produced.events.push(Event::TrackerQuota {
+        line: quota.line(wall),
+    });
+    produced.changes.push(Change::Set {
+        kind: QUOTA_ROW.to_owned(),
+        identity: FLEET.to_owned(),
+        value: quota.row_value(),
+    });
+    *held = Some(quota);
+}
+
 fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     // Keep the last good inventory for display, not for deferring a launch.
     ctx.shared
@@ -1324,17 +1369,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
         ) {
             Ok(Answered::Value(read)) => tracker = read,
             Ok(Answered::Quota(quota)) => {
-                // The one limit event: printed when the receipt is taken,
-                // held as the row until its reset.
-                produced.events.push(Event::TrackerQuota {
-                    line: quota.line(tick.wall),
-                });
-                produced.changes.push(Change::Set {
-                    kind: QUOTA_ROW.to_owned(),
-                    identity: FLEET.to_owned(),
-                    value: quota.row_value(),
-                });
-                held = Some(quota);
+                hold_quota(&mut produced, &mut held, quota, tick.wall);
             }
             Err(cause) if owner.changes.is_empty() && owner.events.is_empty() => {
                 return Err(cause);
@@ -1397,7 +1432,7 @@ fn run(ctx: &Context, tick: &Tick) -> Result<Produced> {
     // The closes, last: every parked or stopped lane whose item the tracker
     // shows ended, with no refused close recorded under the same key.
     let supersessions = tracker.as_ref().map(|read| &read.supersessions);
-    let closes = close_terminal_lanes(ctx, tick, &fleet, &terminal, supersessions)?;
+    let closes = close_terminal_lanes(ctx, tick, &fleet, &terminal, supersessions, &mut held)?;
     produced.events.extend(closes.events);
     produced.changes.extend(closes.changes);
     // A refused terminal read, due-ask close or owner-ask mailbox read is
@@ -1466,7 +1501,8 @@ fn idle_probe_cutoff<'a>(
     fleet_inputs: &FleetInventoryInputs,
     tick: &Tick,
 ) -> Option<(u64, BTreeSet<&'a str>)> {
-    if !fleet.intents.is_empty()
+    if tick.baseline.get(QUOTA_ROW, FLEET).is_some()
+        || !fleet.intents.is_empty()
         || fleet
             .lanes
             .iter()
@@ -1596,7 +1632,12 @@ fn read_tracker(
             let Some(node) = reply.node(item) else {
                 return Err(refused("tracker-item-unread", &[("item", item)]));
             };
-            match approved_verdict(&ctx.settings, &ctx.fleet, node) {
+            let approved = if node.state.kind.is_empty() || dropped(&node.state.kind) {
+                Ok(None)
+            } else {
+                approved_verdict(&ctx.settings, &ctx.fleet, item, node)
+            };
+            match approved {
                 Ok(Some((state, cause))) => {
                     if cause == Some(APPROVED_TRACKER_NOT_DONE) {
                         owner
@@ -2098,6 +2139,7 @@ fn close_terminal_lanes(
     fleet: &FleetState,
     terminal: &BTreeMap<String, TerminalState>,
     supersessions: Option<&BTreeMap<String, ReplayEligibility>>,
+    quota_hold: &mut Option<Quota>,
 ) -> Result<Produced> {
     let mut produced = Produced::default();
     let mut carried: BTreeSet<String> = BTreeSet::new();
@@ -2242,6 +2284,12 @@ fn close_terminal_lanes(
                 }
             },
         );
+        if let Err(cause) = &closed
+            && let Some(quota) = Quota::of_close_error(cause)
+        {
+            hold_quota(&mut produced, quota_hold, quota, tick.wall);
+            return Ok(produced);
+        }
         match closed {
             Ok(Some(kept)) => {
                 produced.events.extend(lines.into_iter().map(Event::Tail));

@@ -590,7 +590,22 @@ pub fn complete(
     cause: Cause,
     done: bool,
 ) -> Completion {
-    complete_for(settings, gh, item, merged, cause, done, true)
+    complete_for(
+        settings,
+        gh,
+        item,
+        merged,
+        cause,
+        done,
+        ApprovalMode::Lookup,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalMode {
+    Lookup,
+    Ordinary,
+    Approved,
 }
 
 pub(crate) fn complete_for(
@@ -600,9 +615,9 @@ pub(crate) fn complete_for(
     merged: &Merged<'_>,
     cause: Cause,
     done: bool,
-    automatic_approval: bool,
+    approval_mode: ApprovalMode,
 ) -> Completion {
-    match settle(settings, gh, item, merged, cause, automatic_approval) {
+    match settle(settings, gh, item, merged, cause, approval_mode) {
         None => Completion::Settled(None),
         Some(Outcome::Ticked(note)) => Completion::Settled(Some(note)),
         Some(Outcome::Supersession(retry)) => Completion::Supersession(retry),
@@ -782,7 +797,7 @@ fn settle(
     item: &str,
     merged: &Merged<'_>,
     cause: Cause,
-    automatic_approval: bool,
+    approval_mode: ApprovalMode,
 ) -> Option<Outcome> {
     let unsettled = |note: &str| {
         Some(Outcome::Unsettled {
@@ -806,11 +821,17 @@ fn settle(
         return unsettled("boxes-unticked cause=item-unread");
     };
     let delivery = state::DeliveryKey::pull(merged.repo, merged.pr);
-    let approval = match automatic_approval
-        .then(|| automatic_checklist(settings, item, Some(&delivery)))
-        .transpose()
-    {
-        Ok(approval) => approval.flatten(),
+    let approval = match approval_mode {
+        ApprovalMode::Ordinary => Ok(None),
+        ApprovalMode::Lookup | ApprovalMode::Approved => {
+            automatic_checklist(settings, item, Some(&delivery))
+        }
+    };
+    let approval = match approval {
+        Ok(None) if approval_mode == ApprovalMode::Approved => {
+            return unsettled("boxes-unticked cause=approved-triage-binding-unverified");
+        }
+        Ok(approval) => approval,
         Err(mut cause) => {
             if cause == SHARED_MIRROR {
                 let manual = approved_checklist(settings, item).and_then(|scope| {

@@ -3348,7 +3348,7 @@ fn approved_terminal_recovery() {
         return;
     }
     use agent_runtime::journal::Env;
-    use orch_runtime::effects::{CloseWord, close_lane};
+    use orch_runtime::effects::{CloseWord, close_lane, owned_landing};
     use orch_runtime::ops::{CloseIdentity, CloseLane, CloseMode};
 
     let uuid = "939b478f-071c-42eb-8dc3-1f9a80f4cc84";
@@ -3359,6 +3359,7 @@ fn approved_terminal_recovery() {
         ("watch-synced", json!("Done"), "completed", true, None),
         ("watch-null", Value::Null, "completed", false, None),
         ("watch-quota", Value::Null, "completed", false, None),
+        ("close-quota", json!("Done"), "completed", true, None),
         (
             "watch-unread",
             Value::Null,
@@ -3377,6 +3378,9 @@ fn approved_terminal_recovery() {
         ("carried", Value::Null, "completed", false, None),
         ("explicit-fleet", json!("Done"), "completed", true, None),
         ("moved-delivery", json!("Done"), "completed", true, None),
+        ("manual-direct", json!("Done"), "started", true, None),
+        ("manual-merged", json!("Done"), "completed", true, None),
+        ("manual-unsettled", Value::Null, "completed", false, None),
         (
             "moved-conflict",
             json!("Done"),
@@ -3386,9 +3390,12 @@ fn approved_terminal_recovery() {
         ),
     ] {
         let mut world = World::new();
-        let moved = case.starts_with("moved-");
-        let delivery = case == "moved-delivery";
+        let moved = case.starts_with("moved-") || case == "manual-unsettled";
+        let close_quota = case == "close-quota";
+        let delivery = case == "moved-delivery" || close_quota;
+        let manual = case.starts_with("manual-");
         let wall = SINCE_EPOCH + 1000;
+        let reset = wall + 5000;
         let carried = case == "carried";
         let primary = if carried { "KEN-2" } else { "KEN-1" };
         let live = if moved { "NEW-1" } else { "KEN-1" };
@@ -3403,6 +3410,15 @@ fn approved_terminal_recovery() {
         };
         let mut lane = if delivery {
             cycle_lane(&world, true)
+        } else if manual {
+            let mut lane = cycle_lane(&world, false);
+            let stamps = json!({"merged": "2026-09-20T11:20:00Z"});
+            lane["cycle"] = if case == "manual-direct" {
+                json!({"repo": "owner/repo", "commit": "a".repeat(40), "stamps": stamps})
+            } else {
+                json!({"repo": "owner/repo", "pr": 7, "stamps": stamps})
+            };
+            lane
         } else {
             simple_lane(primary)
         };
@@ -3411,7 +3427,11 @@ fn approved_terminal_recovery() {
                 json!([{"item": "KEN-1", "tracker": "linear", "at": "2026-09-20T08:51:00Z"}]);
         }
         let mut fleet = world.fleet();
-        fleet["lanes"] = json!([lane, simple_lane("KEN-3")]);
+        fleet["lanes"] = if close_quota {
+            json!([simple_lane("KEN-3"), lane, simple_lane("KEN-4")])
+        } else {
+            json!([lane, simple_lane("KEN-3")])
+        };
         let launch = if case == "location" {
             json!({"kind": "location"})
         } else {
@@ -3421,11 +3441,9 @@ fn approved_terminal_recovery() {
         };
         fleet["triage_decisions"] =
             json!({"KEN-1": {"phase": "verified", "uuid": uuid, "launch": launch}});
-        if moved {
+        if case == "moved-conflict" {
             fleet["triage_decisions"][live] = fleet["triage_decisions"]["KEN-1"].clone();
-            if case == "moved-conflict" {
-                fleet["triage_decisions"]["KEN-1"]["launch"] = json!({"kind": "location"});
-            }
+            fleet["triage_decisions"]["KEN-1"]["launch"] = json!({"kind": "location"});
         }
         let fleet_path = if moved || case == "explicit-fleet" {
             let selected = world.dir.path().join("selected");
@@ -3439,7 +3457,7 @@ fn approved_terminal_recovery() {
         };
         let synced = match case {
             "location" => Value::Null,
-            "watch-null" | "carried" => {
+            "watch-null" | "carried" | "manual-unsettled" => {
                 json!("## Done when\n\n- [x] synced check\n  Evidence: proof\n")
             }
             "watch-synced" => json!(
@@ -3454,6 +3472,10 @@ fn approved_terminal_recovery() {
             json!({"identifier": "KEN-3", "state": {"type": "completed"}}),
         ];
         let mut refs = json!({"KEN-1": live, "KEN-3": "KEN-3"});
+        if close_quota {
+            nodes.push(json!({"identifier": "KEN-4", "state": {"type": "completed"}}));
+            refs["KEN-4"] = json!("KEN-4");
+        }
         if carried {
             nodes.push(json!({"identifier": "KEN-2", "state": {"type": "completed"}}));
             refs["KEN-2"] = json!("KEN-2");
@@ -3468,10 +3490,12 @@ fn approved_terminal_recovery() {
             json!({"body": {"refs": refs, "issues": {"nodes": nodes}}}),
         );
         world.linear("approved target", json!({"item": live, "uuid": uuid}));
+        let receipt = json!({"code": "RATELIMITED", "quota": {"limit": "requests", "status": "future",
+            "reset": agent_runtime::clock::iso_utc(reset), "reset_epoch": reset}});
+        if close_quota {
+            std::fs::write(world.dir.path().join("close-quota"), receipt.to_string()).unwrap();
+        }
         let read = if case == "watch-quota" {
-            let reset = wall + 5000;
-            let receipt = json!({"code": "RATELIMITED", "quota": {"limit": "requests", "status": "future",
-                "reset": agent_runtime::clock::iso_utc(reset), "reset_epoch": reset}});
             json!({"stderr": receipt.to_string(), "exit": 1})
         } else if case == "watch-unread" {
             json!({"stderr": r#"{"error":"approved-triage-binding-unverified"}"#, "exit": 1})
@@ -3480,7 +3504,7 @@ fn approved_terminal_recovery() {
                 "description": "## Done when\n\n- [x] approved check\n  Evidence: verified\n"}})
         };
         world.linear("issues get", read);
-        if delivery {
+        if delivery || manual {
             world.linear(
                 "graphql BoxItem",
                 json!({"body": {"issue": {
@@ -3533,7 +3557,16 @@ case "$1 ${2-}" in
     [ "$#" -eq 5 ] && [ "$4" = --approved-triage-file ] && [ -s "$5" ] || exit 64
     jq -e --arg item "$3" --slurpfile approval "$5" '
       .["approved target"] | .item == $item and .uuid == $approval[0].uuid
-    ' "$dir/linear.json" >/dev/null || exit 64 ;;
+    ' "$dir/linear.json" >/dev/null || exit 64
+    if [ -f "$dir/close-quota" ]; then
+      if [ -f "$dir/proof-read" ]; then
+        printf 'approved close quota\n' >> "$dir/linear.log"
+        cat "$dir/close-quota" >&2
+        rm "$dir/close-quota"
+        exit 1
+      fi
+      touch "$dir/proof-read"
+    fi ;;
 esac
 exec "$dir/linear" "$@"
 "#,
@@ -3542,12 +3575,23 @@ exec "$dir/linear" "$@"
         let mut ctx = world.context(settings, None);
         ctx.fleet = fleet_path.clone();
         let clock = FakeClock::new();
-        if matches!(case, "explicit-fleet" | "watch-null") {
+        let env = Env {
+            now_secs: wall,
+            now_nanos: u128::from(wall) * 1_000_000_000,
+            nonce: ctx.nonce,
+            owner: ctx.owner.clone(),
+        };
+        if matches!(case, "explicit-fleet" | "watch-null" | "manual-direct") {
+            let direct = case == "manual-direct";
             let result = close_lane(
                 &ctx.fleet,
                 &CloseLane {
                     item: primary.to_owned(),
-                    mode: CloseMode::TerminalState,
+                    mode: if direct {
+                        CloseMode::Close
+                    } else {
+                        CloseMode::TerminalState
+                    },
                     identity: CloseIdentity::default(),
                     delivery: None,
                     recover_close_out: false,
@@ -3555,16 +3599,21 @@ exec "$dir/linear" "$@"
                     landing: None,
                 },
                 &ctx.settings,
-                &Env {
-                    now_secs: wall,
-                    now_nanos: u128::from(wall) * 1_000_000_000,
-                    nonce: ctx.nonce,
-                    owner: ctx.owner.clone(),
-                },
+                &env,
                 ctx.locking,
                 &clock,
             )
             .unwrap();
+            if direct {
+                assert_eq!(result.word, CloseWord::Closed, "{case}");
+                assert!(
+                    world
+                        .linear_calls()
+                        .iter()
+                        .any(|call| call.starts_with("issues get KEN-1 "))
+                );
+                continue;
+            }
             assert_eq!(result.word, CloseWord::State, "{case}");
             let expected = if case == "watch-null" {
                 "open"
@@ -3573,11 +3622,42 @@ exec "$dir/linear" "$@"
             };
             assert_eq!(result.state, Some(expected), "{case}");
         }
+        if matches!(case, "manual-merged" | "manual-unsettled") {
+            let request = serde_json::from_value(json!({"item": primary, "terminal": {
+                "verdict": "completed", "source": "tracker"
+            }}))
+            .unwrap();
+            let result = owned_landing(
+                &ctx.fleet,
+                &request,
+                &ctx.settings,
+                &env,
+                ctx.locking,
+                &clock,
+                &ctx.gh,
+            );
+            if case == "manual-merged" {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("approved-triage-checklist-open")
+                );
+            }
+            assert!(
+                world
+                    .linear_calls()
+                    .iter()
+                    .any(|call| call.starts_with(&format!("issues get {live} ")))
+            );
+        }
         let shared = ctx.shared.clone();
         let mut body = tracker::body(ctx);
         let mut baseline = Baseline::default();
-        let produced = pass(&mut body, &mut baseline, &clock, wall).unwrap();
-        if case == "watch-quota" {
+        let mut produced = pass(&mut body, &mut baseline, &clock, wall).unwrap();
+        if close_quota || case == "watch-quota" {
             assert!(
                 produced
                     .events
@@ -3585,9 +3665,24 @@ exec "$dir/linear" "$@"
                     .any(|event| matches!(event, Event::TrackerQuota { .. }))
             );
             let calls = world.linear_calls();
+            if close_quota {
+                assert_eq!(
+                    calls.last().map(String::as_str),
+                    Some("approved close quota")
+                );
+                assert!(
+                    produced.events.iter().any(
+                        |event| matches!(event, Event::LaneClosed { item } if item == "KEN-3")
+                    )
+                );
+                assert_eq!(baseline.get(tracker::TERMINAL_CLOSE_ROW, primary), None);
+            }
             pass(&mut body, &mut baseline, &clock, wall + 240).unwrap();
             assert_eq!(world.linear_calls(), calls);
-            continue;
+            if !close_quota {
+                continue;
+            }
+            produced = pass(&mut body, &mut baseline, &clock, reset).unwrap();
         }
         if case == "watch-mismatch" {
             assert_eq!(
@@ -3601,10 +3696,18 @@ exec "$dir/linear" "$@"
                 .iter()
                 .any(|event| matches!(event, Event::LaneClosed { item } if item == key))
         };
-        assert!(closed("KEN-3"), "{case}: {:?}", produced.failed);
+        assert!(
+            closed(if close_quota { "KEN-4" } else { "KEN-3" }),
+            "{case}: {:?}",
+            produced.failed
+        );
         assert_eq!(closed(primary), closes, "{case}: {:?}", rendered(&produced));
         let fleet: Value = serde_json::from_slice(&std::fs::read(&fleet_path).unwrap()).unwrap();
-        assert_eq!(fleet["lanes"][0]["status"] == "done", closes, "{case}");
+        assert_eq!(
+            fleet["lanes"][usize::from(close_quota)]["status"] == "done",
+            closes,
+            "{case}"
+        );
         if let Some(cause) = failure {
             let failed = produced.failed.as_deref().expect(case);
             assert!(
