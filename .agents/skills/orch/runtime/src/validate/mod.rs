@@ -1896,7 +1896,7 @@ struct Settled {
     /// The queue policy left an admitted round's selected suites to
     /// required merge-group CI: the start ran nothing and recorded CI
     /// pending over its base.
-    queue_deferred: bool,
+    queue_deferred: Option<String>,
     cmd: String,
     preview: Preview,
     merge_group: Option<std::result::Result<MergeGroupContext, String>>,
@@ -2260,7 +2260,17 @@ fn settle(
         };
         ci_fallback = None;
     }
-    let queue_deferred = deferred && mode == ValidateMode::Ci && !scoped;
+    // A default dev request carries no base. The deferral proves the
+    // comparison captured for the selector preview.
+    let queue_deferred = if deferred
+        && mode == ValidateMode::Ci
+        && !scoped
+        && let Some(Ok(context)) = &merge_group
+    {
+        Some(context.base.clone())
+    } else {
+        None
+    };
     Ok(Settled {
         mode,
         ci_fallback,
@@ -2407,7 +2417,6 @@ fn resolve(
         _ => "unreported",
     }
     .to_owned();
-    let queue_deferred = queue_deferred.then(|| base_sha.clone());
     let mut proof = Proof {
         tree: class.tree.clone(),
         head,
