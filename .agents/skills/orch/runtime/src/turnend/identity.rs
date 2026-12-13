@@ -4,6 +4,7 @@
 //! a mailbox a repository commits never poses as a lane; the marker's
 //! spelling and its reader are `marker`'s.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::ReadDir;
 use std::io;
@@ -332,13 +333,6 @@ impl Lane {
     }
 }
 
-/// The worker's launch records the harness it execs. Group membership alone
-/// also includes a session started by the lead's shell, so use the first
-/// harness on this hook's parent chain and verify the recorded start.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "read the recorded hosted lead's liveness; this hook signals nothing"
-)]
 fn hosted_seat(
     lane: &Lane,
     turn: &mut Turn,
@@ -352,14 +346,58 @@ fn hosted_seat(
         return Ok(Some(Seat::Elsewhere));
     };
     let settings = marks::marks_settings(turn, &lane.root, vars.private_env)?;
-    if !served_by_harness(&settings, harness, leader.pid).map_err(|error| error.cause.to_owned())? {
-        return Ok(Some(Seat::Elsewhere));
+    let lead = served_by_hosted_lead(&settings, harness, &leader)
+        .map_err(|error| error.cause.to_owned())?;
+    Ok(Some(if lead { Seat::Lead } else { Seat::Elsewhere }))
+}
+
+/// The provider's recorded Bash may exec the harness or keep it as a child.
+/// The last harness found walking from the hook back to that launch is the
+/// lead. The strict reader checks whether two adjacent harness names are
+/// an installed Node launcher and its own native process.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "read the hosted hook or session command's ancestry and verify the launch identity; this path signals nothing"
+)]
+pub(super) fn served_by_hosted_lead(
+    settings: &Settings,
+    harness: NativeHarness,
+    launch: &Identity,
+) -> Result<bool, Unreadable> {
+    let is_harness = harness_process(settings, harness);
+    let table = process::table()?;
+    let by_pid: HashMap<_, _> = table.iter().map(|row| (row.pid, row)).collect();
+    let mut pid = std::os::unix::process::parent_id();
+    let mut lead: Option<&process::Row> = None;
+    let mut possible_node_launch = false;
+    for _ in 0..64 {
+        let Some(row) = by_pid.get(&pid).filter(|_| pid > 1) else {
+            break;
+        };
+        if is_harness(&row.name)
+            && let Some(inner) = lead.replace(row)
+        {
+            if possible_node_launch || inner.ppid != row.pid {
+                break;
+            }
+            possible_node_launch = true;
+        }
+        if pid == launch.pid {
+            let Some(lead) = lead else {
+                break;
+            };
+            if possible_node_launch && !rows::served_by_here(lead.pid, &is_harness)? {
+                break;
+            }
+            return match process::still_runs(launch) {
+                Reading::Live(_) => Ok(true),
+                Reading::Gone => Ok(false),
+                Reading::Unreadable { cause } => Err(Unreadable { cause }),
+            };
+        }
+        pid = row.ppid;
     }
-    match process::still_runs(&leader) {
-        Reading::Live(_) => Ok(Some(Seat::Lead)),
-        Reading::Gone => Ok(Some(Seat::Elsewhere)),
-        Reading::Unreadable { cause } => Err(cause.to_owned()),
-    }
+    Ok(false)
 }
 
 pub(super) fn served_by_harness(
@@ -367,14 +405,17 @@ pub(super) fn served_by_harness(
     harness: NativeHarness,
     pid: u32,
 ) -> Result<bool, Unreadable> {
+    rows::served_by_here(pid, &harness_process(settings, harness))
+}
+
+fn harness_process(settings: &Settings, harness: NativeHarness) -> impl Fn(&str) -> bool {
     let target = Target::new(&settings.engine.harness_binaries, harness).ok();
-    let is_harness = |name: &str| {
+    move |name| {
         NativeHarness::ALL
             .iter()
             .any(|harness| harness.owns_process(name))
             || target.as_ref().is_some_and(|target| target.owns(name))
-    };
-    rows::served_by_here(pid, &is_harness)
+    }
 }
 
 fn marked_item(turn: &mut Turn, common: Option<&Path>, root: &Path) -> Flow<Option<String>> {

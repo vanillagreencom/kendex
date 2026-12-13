@@ -1341,19 +1341,22 @@ fn a_claude_lane_failure_ends_its_prompt_without_a_stop() {
 
 #[test]
 fn nested_hosted_codex_cannot_record_the_leads_turn_or_handoff() {
-    nested_hosted_turn(
-        "codex",
-        json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
-            "last_token_usage": {"total_tokens": 650_000}, "model_context_window": 1_000_000}}}),
-    );
+    let usage = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "last_token_usage": {"total_tokens": 650_000}, "model_context_window": 1_000_000}}});
+    for retained_shell in [false, true] {
+        nested_hosted_turn("codex", &usage, retained_shell);
+    }
 }
 
 #[test]
 fn nested_hosted_claude_cannot_record_the_leads_turn_or_handoff() {
-    nested_hosted_turn("claude", claude_usage("claude-haiku-5-5", 650_000));
+    let usage = claude_usage("claude-haiku-5-5", 650_000);
+    for retained_shell in [false, true] {
+        nested_hosted_turn("claude", &usage, retained_shell);
+    }
 }
 
-fn nested_hosted_turn(harness: &str, usage: Value) {
+fn nested_hosted_turn(harness: &str, usage: &Value, retained_shell: bool) {
     let world = World::launched();
     let identity = world.root.join("identity");
     let launches = world.common().join("lane-launch");
@@ -1370,9 +1373,12 @@ fn nested_hosted_turn(harness: &str, usage: Value) {
         let mut lead = program(agent_runtime());
         lead.args(["process", "lead", "--file"])
             .arg(&identity)
-            .arg("--")
-            .arg(&harness_program)
-            .args(["-c", shell, "lead"]);
+            .arg("--");
+        if retained_shell {
+            // The provider's Bash waits for the harness when it cannot exec it.
+            lead.args(["/bin/bash", "-c", shell, "launch"]);
+        }
+        lead.arg(&harness_program).args(["-c", shell, "lead"]);
         if nested {
             lead.args(["/bin/sh", "-c", shell, "shell-tool"])
                 .arg(&harness_program)
@@ -1392,7 +1398,7 @@ fn nested_hosted_turn(harness: &str, usage: Value) {
             ],
         )
     };
-    let transcript = world.transcript("near-limit.jsonl", &[usage]);
+    let transcript = world.transcript("near-limit.jsonl", std::slice::from_ref(usage));
     let stop = |session: &str| of_session(session, json!({"transcript_path": transcript}));
     let prompt = |session: &str| of_session(session, json!({"prompt": "work"}));
     let tool = |session: &str| {
@@ -1441,7 +1447,11 @@ fn nested_hosted_turn(harness: &str, usage: Value) {
     assert_eq!(run(false, &["halt"], &tool("lead")).code, 0);
     assert_eq!(run(false, &["prompt"], &prompt("lead")).code, 0);
     let lead_mark = run(false, &[], &stop("lead"));
-    assert_eq!(lead_mark.code, 2, "{}", lead_mark.stderr);
+    assert_eq!(
+        lead_mark.code, 2,
+        "{harness} retained_shell={retained_shell}: {}",
+        lead_mark.stderr,
+    );
     let prefix = format!(
         "  {} --state-dir {} ",
         runtime.display(),
@@ -4613,14 +4623,17 @@ fn a_hosted_lane_session_is_named_only_for_its_launch_lead() {
         json!({"identity_file": identity}).to_string(),
     )
     .unwrap();
-    // The hosted provider records the program it execs. The fixture keeps
-    // that lead alive as the direct parent while it serves each valid call.
+    // The hosted provider can record a shell that stays above the harness.
+    let harness = world.root.join("claude");
+    copy_executable(Path::new("/bin/sh"), &harness);
     let shell = r#""$@"; result=$?; exit "$result""#;
     let run = |nested: Option<&Path>| {
         let mut lead = program(agent_runtime());
         lead.args(["process", "lead", "--file"])
             .arg(&identity)
-            .args(["--", "/bin/sh", "-c", shell, "hosted"]);
+            .args(["--", "/bin/bash", "-c", shell, "hosted"])
+            .arg(&harness)
+            .args(["-c", shell, "lead"]);
         if let Some(nested) = nested {
             lead.arg(nested).args(["-c", shell, "nested"]);
         }

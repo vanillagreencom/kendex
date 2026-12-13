@@ -14,7 +14,7 @@ use agent_runtime::{record, session as native_session};
 use serde_json::{Value, json};
 
 use super::answer::{Harness, Said};
-use super::identity::{Lane, served_by_harness};
+use super::identity::{Lane, served_by_harness, served_by_hosted_lead};
 use super::marks::{self, Judge, Reading};
 use super::payload::Payload;
 use super::role;
@@ -198,7 +198,17 @@ fn lane_effort(
     pane_bound: bool,
 ) -> Result<Option<String>, String> {
     if let Some(hosted) = super::model::hosted_caller(lane)? {
-        require_ancestor(settings, harness, hosted.leader.pid)?;
+        let bound = match harness {
+            NativeHarness::Claude | NativeHarness::Codex => {
+                served_by_hosted_lead(settings, harness, &hosted.leader)
+            }
+            NativeHarness::Pi | NativeHarness::Copilot => {
+                served_by_harness(settings, harness, hosted.leader.pid)
+            }
+        };
+        if !bound.map_err(|error| error.cause.to_owned())? {
+            return Err("no caller binding".to_owned());
+        }
         return Ok(declared_launch_effort());
     }
     let launch = crate::send::lane_record(settings, item).map_err(|cause| {
