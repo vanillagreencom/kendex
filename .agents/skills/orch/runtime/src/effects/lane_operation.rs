@@ -40,7 +40,7 @@ use crate::ops::{
 };
 use crate::protocol::{self, Reply};
 use crate::settings::Settings;
-use crate::state::{CloseGround, Lane, LaneMembers, LaunchCheckout};
+use crate::state::{CloseGround, Lane, LaneMembers};
 use crate::watch::hosted;
 pub(super) use crate::watch::hosted::Unread;
 use agent_runtime::effects::{
@@ -1445,12 +1445,13 @@ impl<'a> LaneOperation<'a> {
             .map_err(|cause| super::grants::view_remove_failed(view, &cause))
     }
 
-    pub(super) fn view_mailbox_destination<'checkout>(
-        checkout: &'checkout LaunchCheckout,
+    pub(super) fn view_mailbox_destination<'common>(
+        root: &Path,
+        common: Option<&'common Path>,
         git: &ViewCheckout,
         view: &Path,
-    ) -> Result<Option<&'checkout Path>> {
-        worktree::mailbox_destination(&checkout.root, checkout.common.as_deref(), git)
+    ) -> Result<Option<&'common Path>> {
+        worktree::mailbox_destination(root, common, git)
             .map_err(|cause| super::grants::view_remove_failed(view, &cause))
     }
 

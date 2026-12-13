@@ -157,13 +157,25 @@ fn remove_local_grant_files(
         };
         grants::remove_views(&checkout.root, item, view)?;
         let git = LaneOperation::view_checkout(&checkout.root, view)?;
-        if checkout.common.is_none() && !matches!(git, ViewCheckout::Direct(_)) {
+        if checkout.common.is_none()
+            && matches!(git, ViewCheckout::Linked(_) | ViewCheckout::Absent)
+        {
             checkout =
                 close_view_checkout(settings, lane, launch, Some(&checkout), &bindings, view)?;
         }
+        // An ancestor answers for its repository, without identifying the
+        // recorded checkout. Only the launch's saved common can link them.
+        let common = if matches!(git, ViewCheckout::Ancestor(_)) {
+            bindings[index]
+                .as_ref()
+                .and_then(|saved| saved.common.as_deref())
+        } else {
+            checkout.common.as_deref()
+        };
         // Worktree release moves the mailbox before unlinking its checkout.
         // Check its bounded destination even while the source checkout stands.
-        if let Some(main) = LaneOperation::view_mailbox_destination(&checkout, &git, view)?
+        if let Some(main) =
+            LaneOperation::view_mailbox_destination(&checkout.root, common, &git, view)?
             && recovered.insert(main.to_path_buf())
         {
             operation.recover_view_mailbox(main, item, view)?;

@@ -345,6 +345,7 @@ fn keyed_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
 pub(in crate::effects) enum ViewCheckout {
     Direct(PathBuf),
     Linked(PathBuf),
+    Ancestor(PathBuf),
     Absent,
 }
 
@@ -373,10 +374,14 @@ pub(super) fn view_checkout(root: &Path) -> std::result::Result<ViewCheckout, St
     let Some(git) = checkout_git(root)? else {
         return Ok(ViewCheckout::Absent);
     };
-    if git.git_dir == git.common && root.starts_with(&git.root) {
-        Ok(ViewCheckout::Direct(git.common))
-    } else if git.root == root {
-        Ok(ViewCheckout::Linked(git.common))
+    if git.root == root {
+        if git.git_dir == git.common {
+            Ok(ViewCheckout::Direct(git.common))
+        } else {
+            Ok(ViewCheckout::Linked(git.common))
+        }
+    } else if root.starts_with(&git.root) {
+        Ok(ViewCheckout::Ancestor(git.common))
     } else {
         Err("checkout-root-changed".to_owned())
     }
@@ -393,10 +398,10 @@ pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, 
     {
         return Ok(None);
     }
-    // A common directory can sit inside its direct checkout under a name
-    // other than .git. Its parent still needs to be Git's checkout root.
+    // Worktree's PROJECT_ROOT is the canonical common directory's parent.
+    // Git can report a top level elsewhere, for example with core.worktree.
     Ok(checkout_git(main)?
-        .filter(|git| git.root == main && git.git_dir == common && git.common == common)
+        .filter(|git| git.git_dir == common && git.common == common)
         .map(|_| main))
 }
 
@@ -413,10 +418,12 @@ pub(super) fn mailbox_destination<'a>(
             return Ok(None);
         }
         ViewCheckout::Direct(_) => return Err("checkout-common-changed".to_owned()),
-        ViewCheckout::Linked(actual) if common.is_some_and(|saved| saved != actual) => {
+        ViewCheckout::Linked(actual) | ViewCheckout::Ancestor(actual)
+            if common.is_some_and(|saved| saved != actual) =>
+        {
             return Err("checkout-common-changed".to_owned());
         }
-        ViewCheckout::Linked(_) | ViewCheckout::Absent => {}
+        ViewCheckout::Linked(_) | ViewCheckout::Ancestor(_) | ViewCheckout::Absent => {}
     }
     mailbox_main(common.ok_or_else(unproved)?)?
         .filter(|main| *main != root)

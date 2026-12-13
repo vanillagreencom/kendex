@@ -6654,6 +6654,138 @@ fn close_recovers_linked_worktree_mail_when_the_common_directory_has_another_nam
 }
 
 #[test]
+fn close_follows_released_mail_after_partial_nested_worktree_removal() {
+    close_follows_released_mail(ReleasedMailbox::Partial);
+}
+
+#[test]
+fn close_follows_released_mail_to_the_parent_of_nested_git_storage() {
+    close_follows_released_mail(ReleasedMailbox::NestedCommon);
+}
+
+#[test]
+fn close_follows_released_mail_to_the_parent_of_external_git_storage() {
+    close_follows_released_mail(ReleasedMailbox::ExternalCommon);
+}
+
+#[derive(Clone, Copy)]
+enum ReleasedMailbox {
+    Partial,
+    NestedCommon,
+    ExternalCommon,
+}
+
+fn close_follows_released_mail(layout: ReleasedMailbox) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    let repo = runner.state_dir().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    seed_release_repository(&repo);
+    runner.init_fleet();
+
+    let (common, wt, destination) = match layout {
+        ReleasedMailbox::Partial => (repo.join(".git"), repo.join("nested"), repo.clone()),
+        ReleasedMailbox::NestedCommon => {
+            let metadata = repo.join("metadata");
+            (metadata.join("git-data"), root.join("linked"), metadata)
+        }
+        ReleasedMailbox::ExternalCommon => {
+            let storage = root.join("storage");
+            (storage.join(".git"), root.join("linked"), storage)
+        }
+    };
+    if !matches!(layout, ReleasedMailbox::Partial) {
+        std::fs::create_dir(&destination).unwrap();
+        git(
+            &repo,
+            &["init", "-q", "--separate-git-dir", common.to_str().unwrap()],
+        );
+    }
+    if matches!(layout, ReleasedMailbox::ExternalCommon) {
+        git(
+            &repo,
+            &["config", "--local", "core.worktree", repo.to_str().unwrap()],
+        );
+    }
+    add_fixture_worktree(&repo, &wt);
+    let item = "KEN-6525";
+    let (view, launch) = recorded_seat_view(item, &wt, "failed", Some(&common));
+    let mailbox = Path::new("tmp/lane-mail").join(item);
+    std::fs::write(wt.join(&mailbox).join("note.txt"), "keep mail\n").unwrap();
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([worktree_lane(item, &runner, &repo)]);
+    fleet["intents"] = json!([launch]);
+    runner.write_fleet(&fleet);
+
+    let removed = program(worktree_cli())
+        .current_dir(&repo)
+        .args(["remove", "--keep-branch", wt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    assert!(!wt.exists());
+    let remaining = wt.join("keep.txt");
+    if matches!(layout, ReleasedMailbox::Partial) {
+        // Keep the same leftover as a partial removal without depending on
+        // which directories Git unlinks before it reaches a permission error.
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(&remaining, "keep directory\n").unwrap();
+        assert!(!wt.join(".git").exists());
+        assert!(
+            !git(&repo, &["worktree", "list", "--porcelain"])
+                .lines()
+                .any(|line| line.strip_prefix("worktree ") == wt.to_str())
+        );
+        assert_eq!(
+            git(&wt, &["rev-parse", "--show-toplevel"]),
+            repo.to_str().unwrap()
+        );
+    }
+    assert!(!view.exists());
+    let moved = destination.join(mailbox);
+    assert!(moved.join("seat-views/fixture-seat/session.txt").is_file());
+
+    let closed = close_with_worktree(&runner, &repo, item);
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert!(!moved.join("seat-views").exists(), "{closed}");
+    assert_eq!(
+        std::fs::read_to_string(moved.join("note.txt")).unwrap(),
+        "keep mail\n"
+    );
+    assert_eq!(runner.fleet()["intents"][0]["seat_view_cleaned"], true);
+
+    if matches!(layout, ReleasedMailbox::Partial) {
+        assert_eq!(
+            std::fs::read_to_string(&remaining).unwrap(),
+            "keep directory\n"
+        );
+        std::fs::create_dir(moved.join("seat-views")).unwrap();
+        for (saved_common, cause) in [
+            (Value::Null, "mailbox-destination-unproved"),
+            (json!(root.join("another/.git")), "checkout-common-changed"),
+        ] {
+            let mut unproved = fleet.clone();
+            unproved["intents"][0]["launch_checkout"]["common"] = saved_common;
+            runner.write_fleet(&unproved);
+            let blocked = reply(&runner.op_fleet_in(
+                &repo,
+                &terminal_close(item),
+                &[("WORKTREE_CLI", &worktree_cli())],
+            ));
+            assert_eq!(
+                blocked["refusal"]["key"], "grant-view-remove-failed",
+                "{blocked}"
+            );
+            assert_eq!(refusal_field(&blocked, "cause").as_deref(), Some(cause));
+            assert!(moved.join("seat-views").is_dir());
+            assert!(runner.fleet()["intents"][0]["seat_view_cleaned"].is_null());
+        }
+    }
+}
+
+#[test]
 fn close_removes_the_saved_current_view_before_a_failed_history_lookup() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let root = dir.path().canonicalize().unwrap();
