@@ -2021,14 +2021,17 @@ esac
             ),
         ];
         let wt = repo.wt.to_str().unwrap();
-        let run = |args: &[&str]| {
-            let out = isolated()
+        let command = |args: &[&str]| {
+            let mut command = isolated();
+            command
                 .args(["--state-dir", repo.state.to_str().unwrap()])
                 .args(args)
                 .current_dir(&repo.wt)
-                .envs(env)
-                .output()
-                .unwrap();
+                .envs(env);
+            command
+        };
+        let run = |args: &[&str]| {
+            let out = command(args).output().unwrap();
             assert!(
                 out.status.success(),
                 "{args:?}: {}{}",
@@ -2197,12 +2200,16 @@ esac
             repo.record(checked.clone());
             let bin = repo.root.join("bin-docs-diff");
             fs::create_dir(&bin).unwrap();
-            // Let the shipped classifier emit its fallback for the prior proof's diff.
+            // Let the shipped classifier report failed comparison reads.
             write_executable(
                 &bin.join("git"),
                 r#"#!/bin/sh
 if [ "$#" -eq 9 ] && [ "$1 $3 $4 $5 $6 $7" = '-C -c core.quotePath=false diff --name-only --no-renames' ] &&
     [ "$2" = "$DOCS_REPO" ] && [ "$8" = "$DOCS_BASE" ] && [ "$9" = "$DOCS_HEAD" ]; then
+    exit 128
+fi
+if [ "$#" -eq 5 ] && [ "$1 $3 $4" = '-C cat-file blob' ] &&
+    [ "$2" = "$DOCS_REPO" ] && [ "$5" = "$DOCS_BLOB" ]; then
     exit 128
 fi
 PATH="$ORIGINAL_PATH" exec git "$@"
@@ -2253,7 +2260,7 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                 &format!("{settings}HARNESS_CI_DOCS_PATHS = \"guide.md\"\n"),
                 "declare guide as text",
             );
-            let compared = run(&[
+            let comparison = [
                 "read-proof",
                 "--item",
                 "KEN-1",
@@ -2265,8 +2272,23 @@ PATH="$ORIGINAL_PATH" exec git "$@"
                 &previous,
                 "--base",
                 &declared,
-            ]);
-            assert_eq!(result(&compared)["proof"], "missing");
+            ];
+            assert_eq!(result(&run(&comparison))["proof"], "missing");
+
+            let blob = git(&repo.wt, &["rev-parse", &format!("{previous}:guide.md")]);
+            let unread = command(&comparison)
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .env("ORIGINAL_PATH", &path)
+                .env("DOCS_REPO", &repo.wt)
+                .env("DOCS_BLOB", blob)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable read=docs")
+                    && stderr(&unread).contains("fallback: cause=unreadable-docs-path"),
+                "{}",
+                stderr(&unread)
+            );
             return;
         }
 
