@@ -44,6 +44,17 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
 }
 
+/// The clone's rendered skill `name` installed in the checkout `dir`.
+fn link_skill(dir: &Path, name: &str) {
+    let install = dir.join(".agents/skills");
+    fs::create_dir_all(&install).unwrap();
+    std::os::unix::fs::symlink(
+        skills().join("../.agents/skills").join(name),
+        install.join(name),
+    )
+    .unwrap();
+}
+
 fn commit(dir: &Path, file: &str, text: &str, message: &str) -> String {
     fs::write(dir.join(file), text).unwrap();
     git(dir, &["add", file]);
@@ -127,6 +138,11 @@ impl Repo {
         );
         fs::create_dir_all(wt.join("tmp")).unwrap();
         commit(&wt, "feature", "feature\n", "feature");
+        // The github package every orch install requires: a branch
+        // publication reads the base it lands on through its resolver.
+        for dir in [&main, &wt] {
+            link_skill(dir, "github");
+        }
         let state = root.join("state");
         fs::create_dir_all(&state).unwrap();
         let env = settings
@@ -149,7 +165,13 @@ impl Repo {
     /// clone's rendered one, in both checkouts.
     fn link_agents(&self) {
         for dir in [&self.main, &self.wt] {
-            std::os::unix::fs::symlink(skills().join("../.agents"), dir.join(".agents")).unwrap();
+            for entry in fs::read_dir(skills().join("../.agents/skills")).unwrap() {
+                let name = entry.unwrap().file_name();
+                let name = name.to_str().unwrap();
+                if fs::symlink_metadata(dir.join(".agents/skills").join(name)).is_err() {
+                    link_skill(dir, name);
+                }
+            }
         }
     }
 
@@ -250,6 +272,30 @@ impl Repo {
 
     fn op(&self, request: Value) -> Output {
         self.op_env(&self.item, &request, &[])
+    }
+
+    /// `request` as an installed publisher in `cwd` sends it: the runtime
+    /// reads settings files (no `--no-private-env`, no declaration in its
+    /// environment beyond `env`).
+    fn op_installed(&self, cwd: &Path, request: &Value, env: &[(&str, &str)]) -> Output {
+        let file = self.root.join("request.json");
+        fs::write(&file, request.to_string()).unwrap();
+        program(support::binary())
+            .args(["--state-dir", self.state.to_str().unwrap()])
+            .args([
+                "op",
+                "--item",
+                &self.item,
+                "--request",
+                file.to_str().unwrap(),
+            ])
+            .env("WORKTREE_CLI", worktree_cli())
+            .env("PATH", tool_path(&[&self.root.join("bin")]))
+            .env("XDG_RUNTIME_DIR", support::isolated_runtime())
+            .envs(env.iter().copied())
+            .current_dir(cwd)
+            .output()
+            .unwrap()
     }
 
     fn push(&self, mode: &str) -> Output {
@@ -1669,82 +1715,435 @@ esac
         assert_eq!(repo.remote("ken-1"), head);
     }
 
-    /// Sent from the candidate's own worktree, the settings judging the
-    /// candidate are the worker's to write. Where the candidate's commit
-    /// declares the selector gate, nothing written there without a commit
-    /// lifts it. The runtime reads settings files (no `--no-private-env`,
-    /// no declaration in its environment), as an installed publisher does.
+    /// One request's publication judgement: whether the gate holds, which
+    /// declaration judges the candidate and how the change is delivered.
+    /// The runtime reads settings files (no `--no-private-env`, no
+    /// declaration in its environment), as an installed publisher does.
+    /// Each row plants what a worker can write, a file in the candidate
+    /// worktree or the candidate's own commit, or moves the base under it,
+    /// against one defence of the judgement.
     #[test]
-    fn a_send_from_the_candidate_checkout_never_lifts_its_committed_gate() {
+    fn the_publication_judgement_holds_against_what_the_worker_writes() {
+        struct Row {
+            name: &'static str,
+            /// The base's committed `[env]` pairs when the lane branched.
+            publisher: &'static [(&'static str, &'static str)],
+            /// The main checkout's private env file.
+            private_env: &'static str,
+            /// A file the worker writes in the candidate worktree, never
+            /// committed: its path and text.
+            planted: Option<(&'static str, &'static str)>,
+            /// Keys the candidate's own commit drops from the settings file.
+            commit_drops: &'static [&'static str],
+            /// `[env]` pairs the base commits after the lane branched.
+            base_adopts: &'static [(&'static str, &'static str)],
+            /// The base adopts them from another clone, so the main
+            /// checkout's branch stays before them; the checkout reads the
+            /// base after them either way.
+            adopted_upstream: bool,
+            /// Sent from the candidate worktree rather than the main checkout.
+            from_candidate: bool,
+            /// The admitted worker's selector pass at the head, by its `cmd`.
+            worker_pass: Option<&'static str>,
+            /// `None` sends the head; else the refusal's key and cause.
+            refused: Option<(&'static str, &'static str)>,
+        }
         const GATED: &[(&str, &str)] = &[
             ("ORCH_DELIVERY", "pr"),
             ("DEV_VALIDATE_CI_CONTEXT", "CI"),
             ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
         ];
-        // Each blanks the selector the commit declares: (file, contents).
-        let rows = [
-            (
-                ".kendex/settings.toml",
-                "[env]\nDEV_VALIDATE_SELECTION_CMD = \"\"\n",
-            ),
-            (".env.local", "DEV_VALIDATE_SELECTION_CMD=\n"),
+        const SELECTOR: &[(&str, &str)] = &[
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
         ];
-        for (planted, text) in rows {
-            let settings: String = GATED
+        const UNTRACKED_BLANK: (&str, &str) = (
+            ".kendex/settings.toml",
+            "[env]\nDEV_VALIDATE_SELECTION_CMD = \"\"\n",
+        );
+        const PRIVATE_BLANK: (&str, &str) = (".env.local", "DEV_VALIDATE_SELECTION_CMD=\n");
+        let blank = |name, planted, from_candidate, cause| Row {
+            name,
+            publisher: GATED,
+            private_env: "",
+            planted: Some(planted),
+            commit_drops: &[],
+            base_adopts: &[],
+            adopted_upstream: false,
+            from_candidate,
+            worker_pass: None,
+            refused: Some(("selector-worker-unproved", cause)),
+        };
+        let rows = [
+            blank(
+                "untracked-blank-from-main",
+                UNTRACKED_BLANK,
+                false,
+                "unproved",
+            ),
+            blank(
+                "private-env-blank-from-main",
+                PRIVATE_BLANK,
+                false,
+                "unproved",
+            ),
+            blank(
+                "untracked-blank-from-the-candidate",
+                UNTRACKED_BLANK,
+                true,
+                "publisher-is-candidate",
+            ),
+            blank(
+                "private-env-blank-from-the-candidate",
+                PRIVATE_BLANK,
+                true,
+                "publisher-is-candidate",
+            ),
+            Row {
+                name: "commit-retires-the-selector",
+                publisher: GATED,
+                private_env: "",
+                planted: None,
+                commit_drops: &["DEV_VALIDATE_SELECTION_CMD"],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: false,
+                worker_pass: Some("sh selector.sh"),
+                refused: Some(("selector-worker-unproved", "declaration-conflict")),
+            },
+            // Sent from the candidate checkout, the publisher's settings
+            // are the worker's: the base's settings files hold the gate.
+            Row {
+                name: "commit-retires-the-selector-from-the-candidate",
+                publisher: GATED,
+                private_env: "",
+                planted: None,
+                commit_drops: &["DEV_VALIDATE_SELECTION_CMD"],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: true,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "publisher-is-candidate")),
+            },
+            // The base the checkout last read declares the gate, though
+            // the publisher's checked-out files do not.
+            Row {
+                name: "upstream-adopts-the-selector-while-the-publisher-is-behind",
+                publisher: &[("ORCH_DELIVERY", "pr")],
+                private_env: "",
+                planted: None,
+                commit_drops: &[],
+                base_adopts: SELECTOR,
+                adopted_upstream: true,
+                from_candidate: false,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "base-behind")),
+            },
+            // A lane branched before its base declared the gate restacks.
+            Row {
+                name: "base-adopts-the-selector-after-branching",
+                publisher: &[("ORCH_DELIVERY", "pr")],
+                private_env: "",
+                planted: None,
+                commit_drops: &[],
+                base_adopts: SELECTOR,
+                adopted_upstream: false,
+                from_candidate: false,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "base-behind")),
+            },
+            Row {
+                name: "selector-in-the-publishers-private-env",
+                publisher: &[("ORCH_DELIVERY", "pr"), ("DEV_VALIDATE_CI_CONTEXT", "CI")],
+                private_env: "DEV_VALIDATE_SELECTION_CMD='sh selector.sh'\n",
+                planted: None,
+                commit_drops: &[],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: false,
+                worker_pass: Some("sh selector.sh"),
+                refused: None,
+            },
+            // The gate's push-base exemption is the publisher's to grant.
+            Row {
+                name: "candidate-claims-push-base",
+                publisher: GATED,
+                private_env: "",
+                planted: Some((
+                    ".kendex/settings.toml",
+                    "[env]\nORCH_DELIVERY = \"push-base\"\n",
+                )),
+                commit_drops: &[],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: false,
+                worker_pass: None,
+                refused: Some(("selector-worker-unproved", "unproved")),
+            },
+            // The delivery phase is the publisher's to say.
+            Row {
+                name: "candidate-claims-pr-delivery",
+                publisher: &[
+                    ("ORCH_DELIVERY", "push-base"),
+                    ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+                    ("DEV_VALIDATE_SELECTION_CMD", "sh selector.sh"),
+                ],
+                private_env: "",
+                planted: Some((".kendex/settings.toml", "[env]\nORCH_DELIVERY = \"pr\"\n")),
+                commit_drops: &[],
+                base_adopts: &[],
+                adopted_upstream: false,
+                from_candidate: false,
+                worker_pass: None,
+                refused: Some(("delivery-phase", "")),
+            },
+        ];
+        let pairs = |pairs: &[(&str, &str)]| -> String {
+            pairs
                 .iter()
                 .map(|(key, value)| format!("{key} = \"{value}\"\n"))
-                .collect();
-            let repo = Repo::new("KEN-1", &settings);
+                .collect()
+        };
+        for row in rows {
+            let repo = Repo::new("KEN-1", &pairs(row.publisher));
             repo.link_agents();
             let exclude = repo.main.join(".git/info/exclude");
             let mut excluded = fs::read_to_string(&exclude).unwrap();
             excluded.push_str(".kendex/\n.env.local\n");
             fs::write(&exclude, excluded).unwrap();
-            let file = repo.wt.join(planted);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, text).unwrap();
-            repo.record(json!({}));
-            let request = repo.root.join("request.json");
-            fs::write(
-                &request,
-                json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]})
-                    .to_string(),
-            )
-            .unwrap();
-            let mut command = program(support::binary());
-            command
-                .args(["--state-dir", repo.state.to_str().unwrap()])
-                .args([
-                    "op",
-                    "--item",
-                    "KEN-1",
-                    "--request",
-                    request.to_str().unwrap(),
-                ])
-                .env("WORKTREE_CLI", worktree_cli())
-                .env("PATH", tool_path(&[&repo.root.join("bin")]))
-                .env("XDG_RUNTIME_DIR", support::isolated_runtime())
-                .env_remove("KENDEX_ENV_FILE")
-                .current_dir(&repo.wt);
-            for (key, _) in GATED {
-                command.env_remove(key);
+            if !row.private_env.is_empty() {
+                fs::write(repo.main.join(".env.local"), row.private_env).unwrap();
             }
-            let out = command.output().unwrap();
-            assert!(
-                !out.status.success(),
-                "{planted}: answered: {}",
-                String::from_utf8_lossy(&out.stdout)
+            if let Some((planted, text)) = row.planted {
+                let file = repo.wt.join(planted);
+                // The worker's own file, never a link to the main checkout's.
+                assert!(fs::symlink_metadata(&file).is_err(), "{}", row.name);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, text).unwrap();
+            }
+            if !row.commit_drops.is_empty() {
+                let text = fs::read_to_string(repo.wt.join("kendex.settings.toml")).unwrap();
+                let kept: String = text
+                    .lines()
+                    .filter(|line| !row.commit_drops.iter().any(|key| line.starts_with(key)))
+                    .map(|line| format!("{line}\n"))
+                    .collect();
+                assert_ne!(kept, text, "{}: nothing dropped", row.name);
+                commit(
+                    &repo.wt,
+                    "kendex.settings.toml",
+                    &kept,
+                    "retire the selector",
+                );
+            }
+            if !row.base_adopts.is_empty() {
+                let adopter = if row.adopted_upstream {
+                    let upstream = repo.root.join("upstream");
+                    git(
+                        &repo.root,
+                        &[
+                            "clone",
+                            "-q",
+                            "-b",
+                            "main",
+                            repo.root.join("origin.git").to_str().unwrap(),
+                            upstream.to_str().unwrap(),
+                        ],
+                    );
+                    upstream
+                } else {
+                    repo.main.clone()
+                };
+                let text = fs::read_to_string(adopter.join("kendex.settings.toml")).unwrap();
+                commit(
+                    &adopter,
+                    "kendex.settings.toml",
+                    &format!("{text}{}", pairs(row.base_adopts)),
+                    "adopt the selector",
+                );
+                git(&adopter, &["push", "-q", "origin", "main"]);
+                git(&repo.wt, &["fetch", "-q", "origin"]);
+            }
+            let head = repo.head();
+            let stages: Vec<Value> = row
+                .worker_pass
+                .iter()
+                .map(|cmd| {
+                    let tree = git(&repo.wt, &["rev-parse", &format!("{head}^{{tree}}")]);
+                    let base = git(&repo.wt, &["merge-base", &head, "origin/main"]);
+                    json!({
+                        "kind": "validate", "round_id": "r1", "start": 10, "end": 11,
+                        "outcome": "pass",
+                        "run_dir": repo.wt.join("tmp/dev-validate-1").display().to_string(),
+                        "proof": {
+                            "tree": tree, "head": head, "base": base, "mode": "ci",
+                            "caller": "dev", "cmd": cmd, "class": "standard",
+                            "docs_only": false, "paths_hash": "", "scoped": true,
+                            "selection": "subset", "finding_prefix": "", "poll_secs": 1,
+                            "class_base": base, "ci_event": "pull_request",
+                        },
+                    })
+                })
+                .collect();
+            repo.record(json!({"stages": stages}));
+            let out = repo.op_installed(
+                if row.from_candidate {
+                    &repo.wt
+                } else {
+                    &repo.main
+                },
+                &json!({"op":"record-push","mode":"branch","worktree":repo.wt,"args":["--no-rebase"]}),
+                &[],
             );
-            let line = refusal(&out);
-            let fields: Vec<&str> = line.split_whitespace().collect();
-            assert!(
-                fields.contains(&"selector-worker-unproved")
-                    && fields.contains(&"cause=publisher-is-candidate"),
-                "{planted}: {}",
-                stderr(&out)
-            );
-            assert_eq!(repo.remote("ken-1"), "", "{planted}");
+            match row.refused {
+                None => {
+                    let sent = support::reply(&out);
+                    assert_eq!(
+                        sent["result"]["attempt"]["outcome"],
+                        "confirmed",
+                        "{}: {}",
+                        row.name,
+                        stderr(&out)
+                    );
+                    assert_eq!(repo.remote("ken-1"), head, "{}", row.name);
+                }
+                Some((key, cause)) => {
+                    let line = refusal(&out);
+                    let fields: Vec<&str> = line.split_whitespace().collect();
+                    assert!(
+                        fields.contains(&key)
+                            && (cause.is_empty() || fields.contains(&&*format!("cause={cause}"))),
+                        "{}: {}",
+                        row.name,
+                        stderr(&out)
+                    );
+                    assert_eq!(repo.remote("ken-1"), "", "{}", row.name);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn the_publishers_untracked_settings_can_supply_the_selector() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        let local = repo.main.join(".kendex");
+        fs::create_dir_all(&local).unwrap();
+        fs::write(
+            local.join("settings.toml"),
+            "[env]\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n",
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let request = json!({
+            "op": "record-push",
+            "mode": "branch",
+            "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line
+                    .split_whitespace()
+                    .any(|field| field == "cause=unproved"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
+    fn branch_publication_reads_the_gate_at_the_transport_base() {
+        let repo = Repo::new("KEN-1", "");
+        let settings = "kendex.settings.toml";
+        let shared = fs::read_to_string(repo.main.join(settings)).unwrap();
+        git(&repo.main, &["push", "-q", "origin", "main:old-default"]);
+        commit(
+            &repo.main,
+            settings,
+            &format!(
+                "{shared}DEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n"
+            ),
+            "declare the gate at the shared base",
+        );
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        fs::write(repo.main.join(settings), &shared).unwrap();
+        git(&repo.wt, &["rebase", "origin/main"]);
+        commit(
+            &repo.wt,
+            settings,
+            &shared.replace("\"main\"", "\"old-default\""),
+            "choose another default in the candidate",
+        );
+        repo.record(json!({}));
+
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &[],
+        );
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line.contains("cause=declaration-conflict"),
+            "{line}"
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
+    fn an_unreadable_github_default_branch_cannot_open_the_publication_gate() {
+        let repo = Repo::new("KEN-1", "");
+        repo.link_agents();
+        let original_base = git(&repo.wt, &["rev-parse", "origin/main"]);
+        let settings = "kendex.settings.toml";
+        let names = "[env]\nWORKTREE_BASE_DIR = \"../trees\"\n";
+        let gated = format!(
+            "{names}DEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n"
+        );
+        git(&repo.main, &["branch", "old-default", &original_base]);
+        git(&repo.main, &["push", "-q", "origin", "old-default"]);
+        commit(&repo.main, settings, &gated, "adopt the selector");
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        // The publisher's settings do not declare the gate. Its only
+        // declaration is on the new default branch's tracked settings.
+        fs::write(repo.main.join(settings), names).unwrap();
+        commit(&repo.wt, settings, names, "drop the branch override");
+        git(&repo.wt, &["fetch", "-q", "origin"]);
+        git(
+            &repo.wt,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/old-default",
+            ],
+        );
+        write_executable(
+            &repo.root.join("bin/gh"),
+            "#!/bin/sh\ncase \"$1 $2\" in\n'repo view') echo fixture/publication ;;\n'pr list') exit 0 ;;\n*) exit 1 ;;\nesac\n",
+        );
+        repo.record(json!({}));
+        let request = json!({
+            "op": "record-push",
+            "mode": "branch",
+            "worktree": repo.wt,
+            "args": ["--no-rebase"],
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line.contains("cause=unread")
+                && line.contains("publication-base:")
+                && line.contains("default-branch: unreadable repo=fixture/publication"),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(repo.remote("ken-1"), "");
     }
 
     #[test]
@@ -2588,6 +2987,8 @@ esac
         assert!(reuse.status.success(), "{}", stderr(&reuse));
         git(&repo.wt, &["merge-base", "--is-ancestor", &base, "HEAD"]);
 
+        // The whole install, the github package Repo links among it.
+        fs::remove_file(repo.wt.join(".agents/skills/github")).unwrap();
         support::install_orch_scripts(&repo.wt);
         let run = range_run(&repo, &base);
         let name = Path::new(&run).file_name().unwrap().to_str().unwrap();
@@ -3234,6 +3635,49 @@ esac
         }
     }
 
+    /// With no standing pass, a docs-only publication runs its docs command
+    /// from the prepared base, with or without a declared range command,
+    /// and the push confirms that run.
+    #[test]
+    fn a_fresh_docs_publication_validates_from_the_prepared_base() {
+        let docs = "DEV_VALIDATE_TEXT_CMD = \"printf %s $DEV_VALIDATE_BASE > tmp/docs-base\"\n";
+        for range in [RANGE, ""] {
+            let repo = Repo::new("KEN-1", &format!("{BASE}{range}{docs}"));
+            repo.link_agents();
+            repo.record(json!({}));
+            git(&repo.wt, &["rm", "-q", "feature"]);
+            fs::write(repo.wt.join("note.md"), "note\n").unwrap();
+            git(&repo.wt, &["add", "note.md"]);
+            git(
+                &repo.wt,
+                &["commit", "--amend", "-q", "-m", "docs(KEN-1): add the note"],
+            );
+            let receipt = prepared(&repo);
+            let (base, head) = (receipt["before"].as_str().unwrap(), &receipt["commit"]);
+            let out = repo.op(json!({
+                "op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "base": base, "head": head,
+            }));
+            assert_eq!(
+                result(&out)["delivery"]["commit"],
+                *head,
+                "range: {range:?}"
+            );
+            assert_eq!(repo.remote("main"), *head, "range: {range:?}");
+            let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+            let own: Vec<_> = runs
+                .iter()
+                .map(|run| (run.get("validate-mode"), run.get("validate-base")))
+                .collect();
+            assert_eq!(own, vec![("docs", base)], "range: {range:?}");
+            assert_eq!(
+                fs::read_to_string(repo.wt.join("tmp/docs-base")).unwrap(),
+                base,
+                "range: {range:?}"
+            );
+        }
+    }
+
     #[test]
     fn publication_validates_the_exact_prepared_head_then_transports_it() {
         let range = "DEV_VALIDATE_RANGE_CMD = \"test ! -e tmp/fail && git rev-parse HEAD > tmp/validated\"\nDEV_VALIDATE_CMD = \"true\"\n";
@@ -3279,6 +3723,161 @@ esac
         );
         assert_eq!(reply["delivery"]["commit"], receipt["commit"]);
         assert!(reply["delivery"]["at"].is_string(), "{reply}");
+    }
+
+    /// The publication validates the prepared head under the publisher's
+    /// delivery. A candidate checkout whose untracked settings name pull
+    /// request delivery and a context its base's required CI holds would
+    /// have that range deferred to CI, which runs nothing before the base
+    /// transport.
+    #[test]
+    fn publication_validates_locally_whatever_delivery_the_candidate_names() {
+        let range = "DEV_VALIDATE_RANGE_CMD = \"git rev-parse HEAD > tmp/validated\"\nDEV_VALIDATE_CMD = \"true\"\n";
+        let repo = Repo::new("KEN-1", &format!("{BASE}{range}"));
+        repo.link_agents();
+        let exclude = repo.main.join(".git/info/exclude");
+        let mut excluded = fs::read_to_string(&exclude).unwrap();
+        excluded.push_str(".kendex/\n");
+        fs::write(&exclude, excluded).unwrap();
+        fs::create_dir_all(repo.wt.join(".kendex")).unwrap();
+        fs::write(
+            repo.wt.join(".kendex/settings.toml"),
+            "[env]\nORCH_DELIVERY = \"pr\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\n",
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let base = repo.remote("main");
+        // GitHub as it answers for a base whose merge queue requires the
+        // context, the open pull request's base.
+        let replies = json!({
+            "repo view": {"text": "o/r\n"},
+            "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+            "repos/o/r/branches/main": {"body": {
+                "commit": {"sha": base, "commit": {"committer": null}},
+                "protected": false,
+                "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+            }},
+            "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                {"type": "merge_queue"},
+                {"type": "required_status_checks",
+                 "parameters": {"required_status_checks": [{"context": "CI"}]}},
+            ]},
+        });
+        let file = repo.root.join("gh.json");
+        fs::write(&file, replies.to_string()).unwrap();
+        let ci_bin = repo.root.join("bin-ci");
+        fs::create_dir_all(&ci_bin).unwrap();
+        write_executable(
+            &ci_bin.join("gh"),
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = 'pr list' ]; then exit 0; fi\nexec '{}' \"$@\"\n",
+                support::fixtures().join("validate-gh/gh").display()
+            ),
+        );
+        let path = tool_path(&[&ci_bin]);
+        let log = repo.root.join("gh.log");
+        let gh = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", file.to_str().unwrap()),
+            ("GH_FAKE_LOG", log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+        ];
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "prepare", "worktree": repo.wt}),
+            &gh,
+        );
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        let receipt = support::reply(&out)["result"]["prepared"].clone();
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "publish", "worktree": repo.wt,
+                "base": receipt["before"], "head": receipt["commit"]}),
+            &gh,
+        );
+        assert_eq!(exit(&out), Some(0), "{}", stderr(&out));
+        assert_eq!(
+            fs::read_to_string(repo.wt.join("tmp/validated"))
+                .map(|head| head.trim().to_owned())
+                .ok(),
+            receipt["commit"].as_str().map(str::to_owned),
+            "the range ran locally over the prepared head: {}",
+            support::reply(&out)["result"]["validation"]
+        );
+        assert_eq!(repo.remote("main"), receipt["commit"]);
+    }
+
+    #[test]
+    fn fresh_base_publication_validation_uses_the_publishers_judgement() {
+        let repo = Repo::new(
+            "KEN-1",
+            &format!("{BASE}DEV_VALIDATE_RANGE_CMD = \"true\"\n"),
+        );
+        repo.link_agents();
+        let exclude = repo.main.join(".git/info/exclude");
+        let mut excluded = fs::read_to_string(&exclude).unwrap();
+        excluded.push_str(".kendex/\n");
+        fs::write(&exclude, excluded).unwrap();
+        let command = "git rev-parse HEAD > tmp/validated; test -e tmp/allow-validation";
+        let override_text = format!("[env]\nDEV_VALIDATE_RANGE_CMD = {command:?}\n");
+        for checkout in [&repo.main, &repo.wt] {
+            fs::create_dir_all(checkout.join(".kendex")).unwrap();
+        }
+        fs::write(repo.main.join(".kendex/settings.toml"), override_text).unwrap();
+        let candidate_settings = repo.wt.join(".kendex/settings.toml");
+        let candidate_program = repo.wt.join("tmp/harness-only");
+        write_executable(
+            &candidate_program.with_file_name("change-scope"),
+            "#!/bin/sh\ntouch tmp/candidate-classifier-ran\nexit 1\n",
+        );
+        fs::write(
+            &candidate_settings,
+            format!(
+                "[env]\nDEV_VALIDATE_RANGE_CMD = \"true\"\nCHANGE_SCOPE_PATHS_CLI = {:?}\n",
+                candidate_program.display().to_string()
+            ),
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let receipt = prepared(&repo);
+        let base = receipt["before"].as_str().unwrap();
+        let commit = receipt["commit"].as_str().unwrap();
+        let request = json!({
+            "op": "record-push", "mode": "publish", "worktree": repo.wt,
+            "base": base, "head": commit,
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        assert!(refusal(&out).starts_with("orch-runtime: delivery-validate"));
+        let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+        let red = runs.last().unwrap();
+        assert_eq!(red.verdict().unwrap(), "FAILING");
+        assert_eq!(red.proof().unwrap().cmd, command);
+        assert!(!repo.wt.join("tmp/candidate-classifier-ran").exists());
+        assert!(repo.read().get("push_attempt").is_none());
+        assert_eq!(repo.remote("main"), base);
+
+        fs::write(candidate_settings, "[env\n").unwrap();
+        fs::write(repo.wt.join("tmp/allow-validation"), "").unwrap();
+        let command = "git rev-parse HEAD > tmp/environment-only-validation";
+        let out = repo.op_env(&repo.item, &request, &[("DEV_VALIDATE_RANGE_CMD", command)]);
+        assert_eq!(result(&out)["delivery"]["commit"], commit);
+        let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+        let green = runs.iter().find(|run| run.dir != red.dir).unwrap();
+        assert_eq!(green.verdict().unwrap(), "pass");
+        let proof = green.proof().unwrap();
+        assert_eq!(proof.head, commit);
+        assert_eq!(proof.tree, git(&repo.wt, &["rev-parse", "HEAD^{tree}"]));
+        assert_eq!(proof.base, base);
+        assert_eq!(proof.class_base.as_deref(), Some(base));
+        assert_eq!(proof.cmd, command);
+        assert_eq!(
+            fs::read_to_string(repo.wt.join("tmp/environment-only-validation"))
+                .unwrap()
+                .trim(),
+            commit,
+        );
+        assert_eq!(repo.remote("main"), commit);
     }
 
     #[test]

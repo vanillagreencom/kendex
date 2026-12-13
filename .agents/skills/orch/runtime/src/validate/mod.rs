@@ -761,21 +761,184 @@ pub(crate) fn docs_only(
     docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
 }
 
-/// The publisher's settings judging the candidate checked out at
-/// `worktree`. The candidate supplies only its validation declaration, the
-/// command texts its worker's runs read. Every program the judgement runs,
-/// such as the docs classifier, stays the publisher's: a candidate tree or
-/// settings file that names another never runs under the publisher.
+/// The settings files `commit` tracks, as its tree holds them. Under
+/// `--no-private-env` the settings ladder takes no validation key from
+/// files, so none is read and only the environment declares.
+fn committed_files(
+    settings: &Settings,
+    worktree: &Path,
+    commit: &str,
+    unreadable: &'static str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    if !settings.private_env {
+        return Ok(Default::default());
+    }
+    Ok(crate::ops::artifact::committed_rung(worktree, commit, unreadable)?.values)
+}
+
+/// The rungs a candidate `commit` is judged from: its tracked settings,
+/// the publisher's untracked .kendex/settings.toml and private env file,
+/// and the caller's environment.
+struct Rungs {
+    files: std::collections::BTreeMap<String, String>,
+    local: Vec<(String, String)>,
+    private: Vec<(String, String)>,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Rungs {
+    fn read(settings: &Settings, worktree: &Path, commit: &str) -> Result<Rungs> {
+        Ok(Rungs {
+            files: committed_files(settings, worktree, commit, "candidate-settings-unreadable")?,
+            local: publisher_settings_override(settings)?,
+            private: settings.private_env_values()?,
+            environment: std::env::vars_os().collect(),
+        })
+    }
+
+    /// The publisher's settings under the judged declaration. The
+    /// candidate supplies only its validation commands; every program the
+    /// judgement runs, such as the docs classifier, and the delivery, order
+    /// and memory cap stay the publisher's: a candidate tree or settings
+    /// file that names another never runs under the publisher.
+    fn declaration(&self, settings: &Settings) -> Settings {
+        let mut files = self.files.clone();
+        files.extend(self.local.iter().cloned());
+        let declared =
+            crate::settings::ValidateSettings::judged(&files, &self.private, &self.environment);
+        let publisher = &settings.validate;
+        let mut judged = settings.clone();
+        judged.validate = crate::settings::ValidateSettings {
+            delivery: publisher.delivery.clone(),
+            memory_max: publisher.memory_max.clone(),
+            pr_order: publisher.pr_order.clone(),
+            order_unread: publisher.order_unread.clone(),
+            ..declared
+        };
+        judged
+    }
+}
+
+/// The publisher's untracked project override. A tracked file supplies
+/// validation settings through the candidate commit.
+fn publisher_settings_override(settings: &Settings) -> Result<Vec<(String, String)>> {
+    use agent_runtime::settings::{read_text, settings_text};
+
+    const NAME: &str = ".kendex/settings.toml";
+    let publisher = &settings.roots.project;
+    let path = publisher.join(NAME);
+    if !settings.private_env {
+        return Ok(Vec::new());
+    }
+    let Some(text) = read_text(&path)? else {
+        return Ok(Vec::new());
+    };
+    let read = "publisher-settings-unreadable";
+    let mut diagnostic = String::new();
+    let listed = git(publisher, read, &["ls-files", "--", NAME], &mut diagnostic)?.ok_or(
+        Error::ValidateUnreadable {
+            read,
+            cause: diagnostic,
+        },
+    )?;
+    if listed.is_empty() {
+        Ok(settings_text(&path, &text)?)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The publisher's settings judging the candidate `commit` checked out at
+/// `worktree` ([`Rungs`]). Local overrides come from the checkout
+/// `settings` were read in. A gated branch publication from the
+/// candidate's own checkout refuses `publisher-is-candidate`.
 pub(crate) fn candidate_settings(
     settings: &Settings,
     worktree: &Path,
-    flags: &crate::settings::Flags,
+    commit: &str,
 ) -> Result<Settings> {
-    let mut judged = settings.clone();
-    if worktree != settings.roots.project {
-        judged.validate = entry::resolve_at(worktree, flags)?.validate;
+    Ok(Rungs::read(settings, worktree, commit)?.declaration(settings))
+}
+
+/// Whether a candidate's publication waits on its worker's proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// Nothing declares the gate.
+    Open,
+    /// The judged declaration gates: its worker's proof decides.
+    Held,
+    /// The candidate's commit, the publisher's settings or the base's
+    /// settings files gate, and the judged declaration does not, so no
+    /// proof under it answers the gate.
+    Conflict,
+}
+
+/// One publication request's answer to whether the gate holds, which
+/// declaration judges the candidate and how the change is delivered, so
+/// that the gate, its proof read and the delivery check cannot disagree.
+pub(crate) struct Judgement {
+    /// The candidate commit judged, the one a gated publication sends.
+    pub commit: String,
+    /// The publisher's settings under the judged declaration.
+    pub declaration: Settings,
+    /// The publisher's alone: the candidate's checkout never chooses
+    /// whether its change bypasses the gate onto the base.
+    pub delivery: crate::settings::Delivery,
+    /// Whether the judged declaration gates.
+    judged: bool,
+    /// Whether the candidate commit's own settings files or the
+    /// publisher's settings declare the gate.
+    declared: bool,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl Judgement {
+    /// Whether publishing the candidate over `base`, the tip of the base
+    /// it lands on as its checkout last read it, waits on its worker's
+    /// proof. The gate is held wherever the candidate commit's settings
+    /// files, the publisher's settings or the settings files `base` tracks
+    /// declare it, so no private env line and no untracked settings file
+    /// in the candidate's checkout opens a gate any of them declares. Sent
+    /// from the candidate's checkout, the publisher's settings are the
+    /// worker's: there the commit's and the base's settings files hold the
+    /// gate against it, and a gate its own files add refuses
+    /// `publisher-is-candidate` as any held gate does.
+    pub(crate) fn gate(&self, settings: &Settings, worktree: &Path, base: &str) -> Result<Gate> {
+        use crate::ops::proof::Declaration;
+        let declared = self.declared || {
+            let files = committed_files(settings, worktree, base, "base-settings-unreadable")?;
+            let tracked = crate::settings::ValidateSettings::judged(&files, &[], &self.environment);
+            Declaration::of(&tracked).gates_publication()
+        };
+        Ok(match (self.judged, declared) {
+            (true, _) => Gate::Held,
+            (false, true) => Gate::Conflict,
+            (false, false) => Gate::Open,
+        })
     }
-    Ok(judged)
+}
+
+/// The [`Judgement`] of publishing `commit` from `worktree` under the
+/// publisher's `settings`.
+pub(crate) fn publication_judgement(
+    settings: &Settings,
+    worktree: &Path,
+    commit: &str,
+) -> Result<Judgement> {
+    use crate::ops::proof::Declaration;
+    let rungs = Rungs::read(settings, worktree, commit)?;
+    let declaration = rungs.declaration(settings);
+    let committed =
+        crate::settings::ValidateSettings::judged(&rungs.files, &[], &rungs.environment);
+    Ok(Judgement {
+        commit: commit.to_owned(),
+        delivery: settings.validate.delivery()?,
+        judged: Declaration::of(&declaration.validate).gates_publication(),
+        declared: Declaration::of(&committed).gates_publication()
+            || Declaration::of(&settings.validate).gates_publication(),
+        declaration,
+        environment: rungs.environment,
+    })
 }
 
 /// Whether `worktree` is the checkout `settings` were read in.
@@ -785,25 +948,6 @@ pub(crate) fn publisher_is(settings: &Settings, worktree: &Path) -> Result<bool>
             .map_err(|e| Error::Runtime(agent_runtime::Error::io("resolve", path.to_path_buf(), e)))
     };
     Ok(resolve(&settings.roots.project)? == resolve(worktree)?)
-}
-
-/// Whether the settings files `commit` tracks, under the caller's
-/// environment, declare the selector gate. A worker can write its
-/// checkout's private env file and untracked settings files, never this
-/// answer short of a commit. Under `--no-private-env` the settings ladder
-/// takes no validation key from files, so only the environment declares.
-pub(crate) fn committed_gates(settings: &Settings, worktree: &Path, commit: &str) -> Result<bool> {
-    let files = if settings.private_env {
-        crate::ops::artifact::committed_rung(worktree, commit, "candidate-settings-unreadable")?
-            .values
-    } else {
-        Default::default()
-    };
-    let declared = crate::settings::ValidateSettings::committed(
-        files,
-        &std::env::vars_os().collect::<Vec<_>>(),
-    );
-    Ok(crate::ops::proof::Declaration::of(&declared).gates_publication())
 }
 
 /// A conflict restack's selection narrowed to what its resolution changed.
@@ -1828,14 +1972,12 @@ fn settle(
     } else {
         base_sha.clone()
     };
-    let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range || req.restack_conflict {
-            round_class_base.clone()
-        } else {
-            String::new()
-        }
+    let pinned_comparison = req.restack_conflict || matches!(source, RunSource::Publication { .. });
+    let mut class_base = if mode == ValidateMode::Range || pinned_comparison {
+        round_class_base.clone()
+    } else {
+        String::new()
     };
-    let mut class_base = class_base_of(mode);
     let read = |base: &str, log: &mut String| -> Result<Classified> {
         classify(
             settings,
@@ -1846,15 +1988,15 @@ fn settle(
             log,
         )
     };
-    // The old remote HEAD may disagree with the base the guarded restack
-    // fetched. Use the pinned comparison for every conflict classification.
-    let branch_base = if req.restack_conflict {
+    // A later remote ref read may disagree with a restack or publication's
+    // prepared base. Use the pinned comparison throughout classification.
+    let branch_base = if pinned_comparison {
         round_class_base.as_str()
     } else {
         ""
     };
     let branch_docs = read(branch_base, &mut log)?;
-    let mut class = if req.restack_conflict {
+    let mut class = if pinned_comparison {
         branch_docs.clone()
     } else {
         read(&class_base, &mut log)?
@@ -1863,7 +2005,11 @@ fn settle(
         && branch_docs.docs_only
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
-    if docs_mode && !req.restack_conflict {
+    // A publication's docs run keeps the prepared base: its selector and
+    // command compare from the commit the push confirms, not from whatever
+    // an empty base makes them resolve.
+    let publication_docs = docs_mode && matches!(source, RunSource::Publication { .. });
+    if docs_mode && !pinned_comparison {
         class = read("", &mut log)?;
         class_base.clear();
         base_sha.clear();
@@ -1882,7 +2028,7 @@ fn settle(
     // CI admission decides where the published head's required checks run.
     // The selector decides which worker checks this tree needs.
     if !docs_mode && !req.reproduce {
-        let branch = if req.restack_conflict {
+        let branch = if pinned_comparison {
             branch_docs
         } else {
             read("", &mut log)?
@@ -1979,7 +2125,7 @@ fn settle(
             }
             CiAdmission::Fallback(cause) => ci_fallback = Some(cause),
         }
-        if mode != ValidateMode::Ci && !req.restack_conflict {
+        if mode != ValidateMode::Ci && !pinned_comparison {
             class = read(&class_base, &mut log)?;
         }
     }
@@ -1990,7 +2136,7 @@ fn settle(
         } else {
             ValidateMode::Full
         };
-        if mode == ValidateMode::Full {
+        if mode == ValidateMode::Full && !publication_docs {
             base_sha.clear();
         }
     }
@@ -2191,13 +2337,17 @@ fn scoped_pass(
 /// A host returns the executor's sentinel and timing. Its execution
 /// marker stays in the host's copy of the run.
 fn scoped_executed(run: &files::RunFile) -> bool {
-    !run.get("host").is_empty()
-        || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
+    !run.get("host").is_empty() || executed_locally(&run.dir).is_ok_and(|attempted| attempted)
+}
+
+pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
+    fs::read_to_string(run_dir.join("execution")).map(|mark| mark == "attempted\n")
 }
 
 #[derive(Clone, Copy)]
-enum RunSource {
+enum RunSource<'a> {
     Standalone,
+    Publication { head: &'a str },
     Admitted { checkpoint: bool },
 }
 
@@ -2239,6 +2389,18 @@ fn resolve(
     )?
     .map(|s| s.trim().to_owned())
     .unwrap_or_default();
+    if let RunSource::Publication { head: prepared } = source {
+        let spec = format!("{prepared}^{{tree}}");
+        let tree = git(
+            worktree,
+            "rev-parse-prepared-tree",
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            &mut log,
+        )?;
+        if head != prepared || tree.as_deref().map(str::trim) != Some(class.tree.as_str()) {
+            return Err(files::unread_value("publication-snapshot", "head", &head));
+        }
+    }
     let selection = match preview.selection.as_deref() {
         Some("selection=all") => "all",
         Some("selection=subset") => "subset",

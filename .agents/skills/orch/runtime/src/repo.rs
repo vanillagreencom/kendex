@@ -57,7 +57,8 @@ pub fn of(resolver: &Path, dir: &Path) -> Result<String, Unread> {
 
 /// The remote-tracking ref of the branch a publication from the checkout
 /// at `dir` lands on: `WORKTREE_DEFAULT_BRANCH`, else GitHub's default read
-/// under the credential `worktree push` selects, else `origin/HEAD`.
+/// under the credential `worktree push` selects. A checkout outside GitHub
+/// uses `origin/HEAD`.
 pub(crate) fn publication_base(project: &Path, dir: &Path) -> Result<String, Unread> {
     resolve(
         &resolver(project),
@@ -161,7 +162,13 @@ fn resolve(
                         kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
                         kendex_github_sanitize_gh_env
                     fi
-                    branch=$("$2" "$3") || exec git symbolic-ref refs/remotes/origin/HEAD
+                    rc=0
+                    branch=$("$2" "$3") || rc=$?
+                    case "$rc" in
+                        0) ;;
+                        3) exec git symbolic-ref refs/remotes/origin/HEAD ;;
+                        *) exit 3 ;;
+                    esac
                     printf 'refs/remotes/origin/%s\n' "$branch"
                 else
                     "$2" "$3"

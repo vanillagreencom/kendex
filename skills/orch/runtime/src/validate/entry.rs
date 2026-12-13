@@ -51,6 +51,8 @@ pub struct Args {
     pub stop: bool,
     #[arg(long)]
     pub child: bool,
+    #[arg(long, hide = true, requires = "child")]
+    group_leader: Option<PathBuf>,
     #[arg(long)]
     pub record: bool,
     #[arg(long)]
@@ -91,7 +93,7 @@ pub struct Args {
 /// ceiling of one Claude Code foreground call, so the call returns to its
 /// caller's turn rather than being cut off or moved to the harness
 /// background, where nothing wakes the caller when the run ends.
-const WAIT_BUDGET_SECS: u64 = 540;
+pub(crate) const WAIT_BUDGET_SECS: u64 = 540;
 
 pub struct TextReply {
     pub text: String,
@@ -322,12 +324,18 @@ fn entry(
     };
     if args.child {
         let dir = dir()?;
-        let start = files::fields(&dir.join("start"))?;
-        let worktree = start
-            .get("worktree")
-            .ok_or_else(|| files::unread_value("no-run", "cause", "worktree"))?;
-        let settings = resolve_at(Path::new(worktree), flags)?;
-        run::execute(dir, &SystemClock, &super::group_leader(&settings))?;
+        let group_leader = match &args.group_leader {
+            Some(path) => path.clone(),
+            None => {
+                let start = files::fields(&dir.join("start"))?;
+                let worktree = start
+                    .get("worktree")
+                    .ok_or_else(|| files::unread_value("no-run", "cause", "worktree"))?;
+                let settings = resolve_at(Path::new(worktree), flags)?;
+                super::group_leader(&settings)
+            }
+        };
+        run::execute(dir, &SystemClock, &group_leader)?;
         return Ok(TextReply::new(String::new(), 0));
     }
     if args.record {
@@ -370,7 +378,7 @@ fn entry(
         let memory = super::memory_bound(&settings.validate)?;
         run::host_copy(dir, &worktree, &memory)?;
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        launch_child(dir, name, &memory, Some(&settings.roots.project))?;
+        launch_child(dir, name, &memory, Some(&settings.roots.project), None)?;
         return Ok(TextReply::new(
             format!("state=started run-dir={}", dir.display()),
             0,
@@ -519,79 +527,124 @@ fn entry(
         let (text, exit) = files::wait(Path::new(&started.run_dir), budget, &SystemClock)?;
         return Ok(TextReply::new(text, exit));
     }
+    let started = standalone(
+        &settings,
+        &worktree,
+        &req,
+        super::RunSource::Standalone,
+        env,
+        locking,
+    )?;
+    write_started(&started.line, started.proof.mode, req.restack)?;
+    if req.foreground && started.executes {
+        run::execute(&started.dir, &SystemClock, &super::group_leader(&settings))?;
+    }
+    let (text, exit) = files::wait(&started.dir, budget, &SystemClock)?;
+    Ok(TextReply::new(text, exit))
+}
+
+pub(crate) struct StandaloneStart {
+    pub(crate) dir: PathBuf,
+    pub(crate) proof: crate::state::Proof,
+    pub(crate) line: String,
+    executes: bool,
+}
+
+/// Start fresh local validation over the publisher's prepared comparison.
+pub(crate) fn start_publication(
+    settings: &Settings,
+    worktree: &Path,
+    base: &str,
+    head: &str,
+    env: &Env,
+    locking: Locking,
+) -> Result<StandaloneStart> {
+    let mut req = request(Some(base.into()));
+    req.poll = 1;
+    req.fresh = true;
+    standalone(
+        settings,
+        worktree,
+        &req,
+        super::RunSource::Publication { head },
+        env,
+        locking,
+    )
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the standalone entry owns its start lock, run directory and detached executor"
+)]
+fn standalone(
+    settings: &Settings,
+    worktree: &Path,
+    req: &StartRequest,
+    source: super::RunSource,
+    env: &Env,
+    locking: Locking,
+) -> Result<StandaloneStart> {
+    let publisher_leader = matches!(source, super::RunSource::Publication { .. })
+        .then(|| super::group_leader(settings));
     fs::create_dir_all(worktree.join("tmp")).map_err(|e| files::unreadable("tmp", e))?;
     let memory = super::memory_bound(&settings.validate)?;
-    let run_dir =
-        agent_runtime::record::locked(&worktree.join("tmp/validation-start"), locking, || {
-            if let Some((dir, pid)) = files::live(&worktree)? {
-                return Err(Error::Runtime(agent_runtime::Error::refused(
-                    "run-live",
-                    &[
-                        ("run-dir", &dir.display().to_string()),
-                        ("pid", &pid.to_string()),
-                    ],
-                )));
-            }
-            let scratch = super::Scratch::new(env)?;
-            let stages = files::stages(&worktree)?;
-            let resolved = super::resolve(
-                &settings,
-                &scratch,
-                &worktree,
-                &stages,
-                &req,
-                super::RunSource::Standalone,
-                env,
-            )?;
-            let id = format!(
-                "{}-{}-{}",
-                env.iso().replace(['-', ':'], ""),
-                std::process::id(),
-                env.nonce
-            );
-            let run_dir = super::run_dir_of(&worktree, &id);
-            super::write_run_dir(
-                &worktree,
-                &run_dir,
-                &resolved,
-                env.now_secs,
-                locking,
-                &memory,
-                None,
-            )
-            .map_err(|e| files::unreadable("run-dir", e))?;
-            if resolved.ran_nothing.is_none() && !req.foreground {
-                launch_child(&run_dir, &id, &memory, None)?;
-            }
-            if resolved.ran_nothing.is_some() {
-                fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
-                    .map_err(|e| files::unreadable("runner", e))?;
-            } else if req.foreground {
-                fs::write(
-                    run_dir.join("runner"),
-                    format!(
-                        "runner=attached\npid={}\nstart={}\nline=runner=attached\n",
-                        env.owner
-                            .as_ref()
-                            .ok_or_else(|| files::unread_value("owner", "cause", "absent"))?
-                            .pid,
-                        env.owner.as_ref().unwrap().start,
-                    ),
-                )
+    agent_runtime::record::locked(&worktree.join("tmp/validation-start"), locking, || {
+        if let Some((dir, pid)) = files::live(worktree)? {
+            return Err(Error::Runtime(agent_runtime::Error::refused(
+                "run-live",
+                &[
+                    ("run-dir", &dir.display().to_string()),
+                    ("pid", &pid.to_string()),
+                ],
+            )));
+        }
+        let scratch = super::Scratch::new(env)?;
+        let stages = files::stages(worktree)?;
+        let resolved = super::resolve(settings, &scratch, worktree, &stages, req, source, env)?;
+        let id = format!(
+            "{}-{}-{}",
+            env.iso().replace(['-', ':'], ""),
+            std::process::id(),
+            env.nonce
+        );
+        let run_dir = super::run_dir_of(worktree, &id);
+        super::write_run_dir(
+            worktree,
+            &run_dir,
+            &resolved,
+            env.now_secs,
+            locking,
+            &memory,
+            None,
+        )
+        .map_err(|e| files::unreadable("run-dir", e))?;
+        if resolved.ran_nothing.is_none() && !req.foreground {
+            launch_child(&run_dir, &id, &memory, None, publisher_leader.as_deref())?;
+        }
+        if resolved.ran_nothing.is_some() {
+            fs::write(run_dir.join("runner"), "runner=none\nline=runner=none\n")
                 .map_err(|e| files::unreadable("runner", e))?;
-            }
-            write_started(
-                &super::started_line(&run_dir, &resolved.proof, &memory),
-                resolved.proof.mode,
-                req.restack,
-            )?;
-            Ok((run_dir, resolved.ran_nothing.is_none()))
-        })?;
-    if req.foreground && run_dir.1 {
-        run::execute(&run_dir.0, &SystemClock, &super::group_leader(&settings))?;
-    }
-    let (text, exit) = files::wait(&run_dir.0, budget, &SystemClock)?;
-    Ok(TextReply::new(text, exit))
+        } else if req.foreground {
+            fs::write(
+                run_dir.join("runner"),
+                format!(
+                    "runner=attached\npid={}\nstart={}\nline=runner=attached\n",
+                    env.owner
+                        .as_ref()
+                        .ok_or_else(|| files::unread_value("owner", "cause", "absent"))?
+                        .pid,
+                    env.owner.as_ref().unwrap().start,
+                ),
+            )
+            .map_err(|e| files::unreadable("runner", e))?;
+        }
+        Ok(StandaloneStart {
+            line: super::started_line(&run_dir, &resolved.proof, &memory),
+            dir: run_dir,
+            proof: resolved.proof,
+            executes: resolved.ran_nothing.is_none(),
+        })
+    })
 }
 
 /// Launch the detached executor of the run directory `run_dir` under the
@@ -605,12 +658,17 @@ fn launch_child(
     id: &str,
     memory: &super::MemoryBound,
     host_checkout: Option<&Path>,
+    publisher_leader: Option<&Path>,
 ) -> Result<()> {
     let command =
         super::launcher_command(host_checkout).map_err(|e| files::unreadable("exe", e))?;
     let mut argv: Vec<&str> = command.iter().map(String::as_str).collect();
     let rd = run_dir.display().to_string();
     argv.extend(["validate", "entry", "--child", "--run-dir", &rd]);
+    let leader = publisher_leader.map(|path| path.display().to_string());
+    if let Some(leader) = &leader {
+        argv.extend(["--group-leader", leader]);
+    }
     let launch = agent_runtime::effects::job::launch_recorded(
         "validate",
         id,
