@@ -533,20 +533,12 @@ fn hosted_teardown(
 
 pub(super) type HostListings = BTreeMap<String, std::result::Result<String, String>>;
 
-/// Observe a settled attempt without dispatching provider effects. A
-/// foreground repeat can take the same matching row into its own effect.
-fn reconcile_done(
+fn observe_sandbox_listing(
     run: &Run,
-    intent: &Intent,
+    operation: &mut LaneOperation,
     lane: &Lane,
-    target: &DoneSandbox,
     listings: Option<&mut HostListings>,
-    observed: &mut Option<hosted::ListedSandbox>,
-) -> Result<EffectOutcome> {
-    let mut operation = LaneOperation::open_close(run, intent, lane)?;
-    if !target.matches(lane) {
-        return Ok(operation.refuse("lane-moved", json!({"item": lane.item})));
-    }
+) -> std::result::Result<Option<hosted::ListedSandbox>, String> {
     let scripts = crate::watch::overseer::scripts_dir(&run.settings.roots.project);
     let host = hosted::host_of(lane);
     let read = || hosted::listing(&scripts, host);
@@ -562,7 +554,24 @@ fn reconcile_done(
         .map_err(Clone::clone)
         .and_then(|listing| hosted::lane_sandbox(listing, lane));
     operation.observe_list(&listed);
-    match listed {
+    listed
+}
+
+/// Observe a settled attempt without dispatching provider effects. A
+/// foreground repeat can take the same matching row into its own effect.
+fn reconcile_done(
+    run: &Run,
+    intent: &Intent,
+    lane: &Lane,
+    target: &DoneSandbox,
+    listings: Option<&mut HostListings>,
+    observed: &mut Option<hosted::ListedSandbox>,
+) -> Result<EffectOutcome> {
+    let mut operation = LaneOperation::open_close(run, intent, lane)?;
+    if !target.matches(lane) {
+        return Ok(operation.refuse("lane-moved", json!({"item": lane.item})));
+    }
+    match observe_sandbox_listing(run, &mut operation, lane, listings) {
         Ok(None) => settle_absent(operation, lane),
         Ok(Some(sandbox)) => {
             *observed = Some(sandbox);
@@ -1563,21 +1572,6 @@ impl Close<'_> {
     }
 }
 
-/// Whether a close on `ground` owes a close-out only its finish discharges:
-/// the item's files on the tracker's terminal verdict, the provider's close
-/// of a hosted sandbox on any ground but `no-landing`, the provider's stop
-/// [`provider_stops`] names. None leaves a handle the reconcile
-/// can read, and each is safe to ask again (the archive of no files writes
-/// nothing, a provider that no longer holds the item answers
-/// `closed=absent`, a stop of a group already ended signals nothing), so
-/// the reconcile of such a close never confirms it and its repeat runs the
-/// close again.
-fn owes_close_out(ground: Option<&CloseGround>, lane: &Lane) -> bool {
-    ground.is_some_and(CloseGround::ends_item)
-        || provider_closes(ground, lane)
-        || provider_stops(ground, lane)
-}
-
 /// Whether the close's effect asks the provider's stop: a lane that exits
 /// in its window ([`Lane::exits_in_window`]), on any ground but a
 /// host-absent close, which has no host to ask. A hosted merge close also
@@ -1796,6 +1790,8 @@ pub(super) fn reconcile_close(
     let overseer = overseer.as_ref();
     let mut operation = LaneOperation::open_close(run, intent, &lane)?;
     let progress = close_progress(&members, intent);
+    let ground = members.close.as_ref();
+    let closes_sandbox = provider_closes(ground, &lane);
     let hold = |operation: LaneOperation, mut observation: Value| {
         progress.carry(&mut observation);
         operation.hold(reconcile_observation(item, observation))
@@ -1860,8 +1856,8 @@ pub(super) fn reconcile_close(
     };
     // The close judged once what stands beside the process and the pane is
     // read: a validation stop owed holds; the wake is read through the one
-    // identity reader and discharged where gone; a close-out the ground owes
-    // holds last.
+    // identity reader and discharged where gone. Only a provider listing that
+    // proves the sandbox gone can discharge a hosted teardown by observation.
     let settled = |mut operation: LaneOperation, mut observation: Value| -> Result<EffectOutcome> {
         if operation.owes_validation() {
             observation["validate"] = json!("stop-failed");
@@ -1880,12 +1876,21 @@ pub(super) fn reconcile_close(
                 return Ok(hold(operation, observation));
             }
         }
-        if owes_close_out(
-            LaneMembers::of(run.engine.path, intent)?.close.as_ref(),
-            &lane,
-        ) {
+        if ground.is_some_and(CloseGround::ends_item)
+            || (!closes_sandbox && provider_stops(ground, &lane))
+        {
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
+        }
+        if closes_sandbox {
+            if !matches!(
+                observe_sandbox_listing(run, &mut operation, &lane, listings),
+                Ok(None)
+            ) {
+                observation["close_out"] = json!("owed");
+                return Ok(hold(operation, observation));
+            }
+            hosted_absent(&mut operation, &lane, &mut observation);
         }
         remove_local_grant_files(
             &mut operation,
@@ -1910,11 +1915,14 @@ pub(super) fn reconcile_close(
         None => {
             let mut observation = json!({"identity": "none"});
             // A pane present or unobservable settles nothing here. No pane
-            // and a set that never acquired a handle is the one documented
-            // `unconfirmed` cell, closed by hand; a set that recorded any
-            // handle is judged by what the reads above found.
+            // and a set that never acquired a handle stays unconfirmed unless
+            // the provider can prove its teardown.
             let judged = pane(&mut operation, &mut observation)?;
-            if judged && !(observation["pane"] == "unrecorded" && operation.recorded_nothing()) {
+            if judged
+                && (closes_sandbox
+                    || observation["pane"] != "unrecorded"
+                    || !operation.recorded_nothing())
+            {
                 settled(operation, observation)
             } else {
                 Ok(hold(operation, observation))
