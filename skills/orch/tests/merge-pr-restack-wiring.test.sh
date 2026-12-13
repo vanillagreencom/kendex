@@ -302,7 +302,9 @@ case "$2" in
     printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"},{"context":"other-only"}]}},{"type":"merge_queue"}]\n' ;;
   'repos/o/r/rules/branches/uncovered?per_page=100&page=1') printf '[]\n' ;;
   'repos/o/r/rules/branches/unreadable?per_page=100&page=1') printf 'gh: HTTP 503\n' >&2; exit 1 ;;
-  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered'|'repos/o/r/branches/other') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
+  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered'|'repos/o/r/branches/other')
+    target=${RESTACK_FIXTURE_TARGET:-0000000000000000000000000000000000000000}
+    printf '{"name":"main","commit":{"sha":"%s","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' "$target" ;;
   *) exit 9 ;;
 esac
 SH
@@ -418,8 +420,10 @@ for expected_proof in pending complete; do
   cp -R "$CI_WT" "$REUSE_WT"
   "$RUNTIME" --state-dir "$REUSE_WT/tmp" state init --item KEN-1 --worktree "$REUSE_WT" >/dev/null || fixture_failed reuse-state
   expected_mode=range
+  fixture_base=uncovered
   if [[ "$expected_proof" == pending ]]; then
     expected_mode=ci
+    fixture_base=main
     cat >> "$REUSE_WT/kendex.settings.toml" <<'TOML'
 DEV_VALIDATE_CI_CONTEXT = "CI"
 DEV_VALIDATE_SELECTION_CMD = 'if test "$DEV_VALIDATE_SCOPED" = true; then echo "validate: lanes=worker selection=subset"; else echo selection=subset; fi'
@@ -450,7 +454,9 @@ TOML
   PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
   REUSE_MARKER="$REUSE_WT/tmp/restack-conflict-KEN-1"
   printf 'conflict\n' > "$REUSE_MARKER"
-  prior="$(RESTACK_BASE_PIN="$PRIOR_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-original-validation
+  prior="$(SUBMIT_FIXTURE_BASE="$fixture_base" RESTACK_FIXTURE_TARGET="$PRIOR_BASE" \
+    RESTACK_BASE_PIN="$PRIOR_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" \
+    live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-original-validation
   PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$prior")"
   printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_MARKER"
   if [[ "$expected_proof" == complete ]]; then
