@@ -6748,19 +6748,16 @@ class ParallelSshCases(unittest.TestSuite):
         return result
 
 
-def run_ssh_suite():
-    """Required CI needs each namespace fixture to succeed under unittest."""
-    required = set()
-    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
-        required.update((
-            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
-            SshHostTests("test_worker_fleet_grant_activation_rotation_and_seats"),
-        ))
+def run_required_worker_fixture(required=None, *additional, test_loader=unittest.defaultTestLoader):
+    """Run the caller's unittest module and require success from the named fixtures."""
+    required_tests = set(additional)
+    if required is not None:
+        required_tests.add(required)
 
     class Result(unittest.TextTestResult):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
-            self.pending = required.copy()
+            self.pending = required_tests.copy()
 
         def addSuccess(self, test):
             super().addSuccess(test)
@@ -6769,15 +6766,26 @@ def run_ssh_suite():
     class Runner(unittest.TextTestRunner):
         resultclass = Result
 
+    result = unittest.main(testRunner=Runner, testLoader=test_loader, exit=False).result
+    for test in sorted(result.pending, key=unittest.TestCase.id):
+        print(f"required worker namespace fixture did not pass: {test.id()}", file=sys.stderr)
+    raise SystemExit(not (result.wasSuccessful() and not result.pending))
+
+
+def run_ssh_suite():
+    required = ()
+    if os.environ.get("WORKER_NAMESPACE_EVIDENCE_SUITE") == "skills/orch/tests/lane-host-ssh.sh":
+        required = (
+            SshHostTests("test_worker_workloads_enter_before_running_and_hide_sibling_authority"),
+            SshHostTests("test_worker_fleet_grant_activation_rotation_and_seats"),
+        )
+
     loader = unittest.TestLoader()
     # Named cases and unittest options other than verbosity keep the ordinary
     # serial runner, including failfast, buffering, and listing selected tests.
     if sys.platform == "linux" and all(arg in ("-v", "--verbose", "-q", "--quiet") for arg in sys.argv[1:]):
         loader.suiteClass = ParallelSshCases
-    result = unittest.main(testRunner=Runner, testLoader=loader, exit=False).result
-    for test in sorted(result.pending, key=unittest.TestCase.id):
-        print(f"required worker namespace fixture did not pass: {test.id()}", file=sys.stderr)
-    raise SystemExit(not (result.wasSuccessful() and not result.pending))
+    run_required_worker_fixture(*required, test_loader=loader)
 
 
 if __name__ == "__main__":
