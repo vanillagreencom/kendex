@@ -8058,7 +8058,7 @@ struct MergedLane {
     record: PathBuf,
     saw: PathBuf,
     cli: String,
-    _server: Server,
+    server: Server,
     _dir: tempfile::TempDir,
 }
 
@@ -8144,7 +8144,7 @@ impl MergedLane {
             record,
             saw,
             cli: cli.display().to_string(),
-            _server: server,
+            server,
             _dir: dir,
         }
     }
@@ -8190,22 +8190,29 @@ impl MergedLane {
 /// the close ends the lane on its merge.
 #[test]
 fn a_merged_lane_whose_close_out_is_done_is_stopped_before_its_worktree_is_released() {
-    let lane = MergedLane::new();
-    lane.assert_refused("the record standing", &lane.close());
-    let removed = lane.runner.run_in(
-        &lane.repo,
-        &["state", "remove", "--item", "KEN-2139", "--merged", "o/r#7"],
-        &[
-            ("AGENT_RUNTIME_CONFINED", "0"),
-            ("KENDEX_LANE_ATTEMPT", &lane.attempt),
-        ],
-    );
-    assert!(
-        removed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&removed.stderr)
-    );
-    lane.assert_closed(&lane.close());
+    for pane_gone in [false, true] {
+        let lane = MergedLane::new();
+        lane.assert_refused("the record standing", &lane.close());
+        let removed = lane.runner.run_in(
+            &lane.repo,
+            &["state", "remove", "--item", "KEN-2139", "--merged", "o/r#7"],
+            &[
+                ("AGENT_RUNTIME_CONFINED", "0"),
+                ("KENDEX_LANE_ATTEMPT", &lane.attempt),
+            ],
+        );
+        assert!(removed.status.success(), "{}", stderr(&removed));
+        if pane_gone {
+            let fleet = lane.runner.fleet();
+            let pane = fleet["lanes"][0]["launch"]["pane"].as_str().unwrap();
+            let killed = tmux(&lane.server.socket, &["kill-pane", "-t", pane]);
+            assert!(killed.status.success(), "{}", stderr(&killed));
+        }
+        let answer = lane.close();
+        lane.assert_closed(&answer);
+        let close = &answer["result"]["effect"]["report"]["intent"]["close"];
+        assert_eq!(close["source"], "merged", "{answer}");
+    }
 }
 
 /// A confined lane's close-out stamps its item's record, which its grants
@@ -11535,6 +11542,81 @@ fn a_hosted_reading_lane_closes_when_the_harness_exits_during_capture() {
         // close effect independently verifies exit before tearing it down.
         assert_eq!(observation, expected, "{name}: {calls:?}");
     }
+}
+
+#[test]
+fn a_hosted_viewer_close_keeps_the_provider_status_failure() {
+    let item = "verify-KEN-1-box-2";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let world = HostedLaunch::new(&server, dir.path(), json!({}));
+    let mut record = lane(item, "running", &world.runner, Value::Null);
+    record["host"] = json!(world.provider());
+    record["kind"] = json!("ssh");
+    record["viewer"] = json!(true);
+    record["read_only"] = json!(true);
+    record["mail_root"] = json!(world.host());
+    record["mail_root_confirmed"] = json!(true);
+    let mut fleet = world.runner.fleet();
+    fleet["lanes"] = json!([record]);
+    world.runner.write_fleet(&fleet);
+
+    let status = format!("status --item {item} --harness claude");
+    world.plant_detached(
+        "exec true",
+        json!({
+            format!("{status}#1"): {"stdout": "exited\n"},
+            &status: {"exit": 12, "stderr": "provider-status-refused fix=inspect-writer\n"},
+        }),
+    );
+
+    let answer = reply(
+        &world
+            .runner
+            .op_fleet(&json!({"op": "close-lane", "item": item})),
+    );
+    assert_eq!(answer["result"]["word"], "failed", "{answer}");
+    let fleet = world.runner.fleet();
+    let observation = &fleet["intents"][0]["observation"];
+    assert_eq!(observation["cause"], "harness-unreadable", "{observation}");
+    assert_eq!(
+        observation["harness_read"],
+        format!(
+            "harness-probe-failed item={item} status exit=12 provider-status-refused fix=inspect-writer"
+        ),
+        "{observation}"
+    );
+    assert_eq!(fleet["lanes"][0]["status"], "running");
+    assert!(
+        world
+            .verbs()
+            .iter()
+            .all(|verb| !verb.starts_with("close ") && !verb.starts_with("stop "))
+    );
+}
+
+#[test]
+fn a_local_close_uses_the_ended_ground_when_the_recorded_pane_is_gone() {
+    let item = "verify-KEN-1-box-2";
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    runner.init_fleet();
+    let pane = server.open_window(item, dir.path(), "exec sleep 600");
+    let launch = json!({"pane": pane, "server": server.pid, "server_start": server.start});
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([lane(item, "running", &runner, launch)]);
+    runner.write_fleet(&fleet);
+    let killed = tmux(&server.socket, &["kill-pane", "-t", &pane]);
+    assert!(killed.status.success(), "{}", stderr(&killed));
+
+    let observed = reply(&runner.run(&["lane", "status", "--item", item]));
+    assert_eq!(observed["result"]["state"], "gone", "{observed}");
+    let closed = reply(&runner.op_fleet(&json!({"op": "close-lane", "item": item})));
+    assert_eq!(closed["result"]["word"], "closed", "{closed}");
+    let fleet = runner.fleet();
+    assert_eq!(fleet["lanes"][0]["status"], "done");
+    assert_eq!(fleet["intents"][0]["close"]["ground"], "ended");
 }
 
 #[test]

@@ -1346,6 +1346,14 @@ impl Close<'_> {
         }
         let ground = match &judged {
             LaneState::Exited => self.by_verdict(Ground::Exited, &mut notes)?,
+            LaneState::Gone if !self.hosted() => {
+                if let Some(ground) = self.finished(&mut notes)? {
+                    ground
+                } else {
+                    notes.push("item-files-kept cause=open".to_owned());
+                    Ground::Ended("pane-gone")
+                }
+            }
             LaneState::Gone => self.windowless(&mut notes)?,
             LaneState::Unjudged { cause } if cause == "pane-unrecorded" => {
                 self.windowless(&mut notes)?
@@ -1831,9 +1839,9 @@ impl Close<'_> {
         }
     }
 
-    /// A record no pane carries, its recorded pane gone or none recorded:
-    /// its harness is ended by the provider or its launch identity alone,
-    /// on its item's end or its landed merge; otherwise `pane-missing`.
+    /// A hosted lane's missing pane proves nothing about its harness.
+    /// Without a recorded pane, a local lane has no pane exit proof either.
+    /// Close on the item's end or its landed merge; otherwise `pane-missing`.
     fn windowless(&self, notes: &mut Vec<String>) -> Result<Ground> {
         if let Some(ground) = self.finished(notes)? {
             return Ok(ground);
