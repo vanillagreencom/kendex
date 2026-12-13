@@ -403,38 +403,23 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
 }
 
 /// The admitted worker's result that authorizes publishing `tree` judged
-/// from `base` under a declared selector, newest first and not voided by
-/// a later run at the tree that did not pass:
-///
-/// - the selector's own pass at the tree under this declaration's selector
-///   and finding prefix, over exactly that comparison, whether required CI
-///   admitted the run or declined its class and the selector ran locally;
-///   or
-/// - a run whose start recorded that the queue policy left its selected
-///   suites over exactly that comparison to required merge-group CI.
+/// from `base`. A narrower comparison needs earlier proof of its tree.
 ///
 /// Only the controller's admission records a round on a validate stage: a
 /// run imported from its directory records none, and the worker can write
 /// that directory.
 fn worker_result(
-    stages: &[Stage],
-    tree: &str,
-    base: &str,
+    reader: &mut Reader<'_>,
+    request: &ReadProof,
     selector: &str,
-    declaration: &Declaration,
-) -> Option<ProofRow> {
-    if tree.is_empty() || base.is_empty() {
+    comparison_tree: &mut ComparisonTree<'_>,
+) -> Option<Vec<ProofRow>> {
+    let base = request.base.as_deref().filter(|base| !base.is_empty())?;
+    if request.tree.is_empty() {
         return None;
     }
-    let selected = |proof: &Proof| {
-        proof.scoped
-            && proof.cmd == selector
-            && proof.finding_prefix == declaration.finding_prefix
-            && proof.class_base.as_deref() == Some(base)
-            && (proof.base.is_empty() || proof.base == base)
-    };
-    let deferred = |proof: &Proof| proof.queue_deferred.as_deref() == Some(base);
-    stages
+    let stages = reader.stages;
+    let mut rows: Vec<_> = stages
         .iter()
         .enumerate()
         .filter(|(_, stage)| {
@@ -442,20 +427,72 @@ fn worker_result(
                 && stage.round_id.is_some()
                 && stage.end.is_some()
                 && stage.outcome == Some(StageOutcome::Pass)
-                && stage.proof.as_ref().is_some_and(|proof| {
-                    proof.tree == tree
-                        && proof.reused.is_none()
-                        && (selected(proof) || deferred(proof))
-                })
         })
         .filter_map(|(index, stage)| {
-            row_of((index, stage)).map(|mut row| {
-                row.worker_pass = true;
-                row
-            })
+            let proof = stage
+                .proof
+                .as_ref()
+                .filter(|proof| proof.reused.is_none())?;
+            let selected = proof.class_base.as_deref().filter(|from| {
+                proof.scoped
+                    && proof.cmd == selector
+                    && proof.finding_prefix == reader.declaration.finding_prefix
+                    && (proof.base.is_empty() || proof.base == *from)
+            });
+            let comparisons = [selected, proof.queue_deferred.as_deref()];
+            let mut row = row_of((index, stage))?;
+            row.worker_pass = true;
+            (comparisons != [None, None]).then_some((row, comparisons))
         })
-        .filter(|row| !voided(stages, tree, row, &[]))
-        .max_by_key(|row| (row.start, row.index))
+        .collect();
+    rows.sort_unstable_by_key(|(row, comparisons)| {
+        std::cmp::Reverse((comparisons.contains(&Some(base)), row.start, row.index))
+    });
+
+    fn chain(
+        reader: &mut Reader<'_>,
+        rows: &[(ProofRow, [Option<&str>; 2])],
+        (tree, head): (&str, Option<&str>),
+        base: &str,
+        before: Option<(u64, usize)>,
+        comparison_tree: &mut ComparisonTree<'_>,
+    ) -> Option<Vec<ProofRow>> {
+        for (row, comparisons) in rows {
+            if row.tree != tree || !earlier(row, before) || voided(reader.stages, tree, row, &[]) {
+                continue;
+            }
+            if comparisons.contains(&Some(base)) {
+                return Some(vec![row.clone()]);
+            }
+            let head = head?;
+            for from in comparisons.iter().copied().flatten() {
+                let Some(tree) = comparison_tree(from, head) else {
+                    continue;
+                };
+                let before = Some((row.start, row.index));
+                let coverage = Coverage::Direct(before);
+                let mut seen = vec![tree.clone()];
+                let complete = reader.covers(&tree, Some(from), Some(base), coverage, &mut seen);
+                if let Some(mut prior) = complete.or_else(|| {
+                    let snapshot = (tree.as_str(), Some(from));
+                    chain(reader, rows, snapshot, base, before, comparison_tree)
+                }) {
+                    prior.insert(0, row.clone());
+                    return Some(prior);
+                }
+            }
+        }
+        None
+    }
+
+    let snapshot = (request.tree.as_str(), request.head.as_deref());
+    chain(reader, &rows, snapshot, base, None, comparison_tree)
+}
+
+fn earlier(row: &ProofRow, before: Option<(u64, usize)>) -> bool {
+    before.is_none_or(|bound| {
+        (row.start, row.index) < bound && row.end.is_some_and(|end| end <= bound.0)
+    })
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -570,6 +607,17 @@ fn partial_base(row: &ProofRow) -> Option<&str> {
 /// as a fix round's head at delegation.
 pub type DocsOnly<'a> = dyn FnMut(&str) -> Option<bool> + 'a;
 
+/// The committed tree of a comparison strictly between the base and head.
+pub type ComparisonTree<'a> = dyn FnMut(&str, &str) -> Option<String> + 'a;
+
+pub(crate) struct ReadContext<'a>(pub Option<usize>, pub Option<&'a mut ComparisonTree<'a>>);
+
+impl From<Option<usize>> for ReadContext<'_> {
+    fn from(bound_run: Option<usize>) -> Self {
+        Self(bound_run, None)
+    }
+}
+
 /// The reader. `tree_of` reads a base commit's committed tree, the one
 /// read a chain across rounds needs; `None` is a base that cannot be read,
 /// which is never coverage. `docs_only` judges a docs pass under a read
@@ -587,15 +635,16 @@ pub fn read(
 
 /// Also report an uncovered range base for the bound stage when it passed
 /// admission and was not voided, but the round's tree remains unproved.
-pub(super) fn read_with_bound_run(
+pub(crate) fn read_with_bound_run<'a>(
     stages: &[Stage],
     restacks: &[RestackEvidence<'_>],
     r: &ReadProof,
     declaration: &Declaration,
     tree_of: &mut dyn FnMut(&str) -> Option<String>,
     docs_only: &mut DocsOnly,
-    bound_run: Option<usize>,
+    context: impl Into<ReadContext<'a>>,
 ) -> (ProofRead, Option<String>) {
+    let ReadContext(bound_run, comparison_tree) = context.into();
     let current = if r.need == Need::Round && r.round.is_some() && r.exception.is_some() {
         tree_of("HEAD")
     } else {
@@ -641,9 +690,7 @@ pub(super) fn read_with_bound_run(
         &r.tree,
         r.head.as_deref(),
         r.base.as_deref(),
-        Coverage::Direct {
-            recheck_docs: r.base.is_some(),
-        },
+        Coverage::Direct(None),
         &mut vec![r.tree.clone()],
     ) {
         return (answer(Verdict::Complete, rows, None), None);
@@ -654,15 +701,14 @@ pub(super) fn read_with_bound_run(
     if matches!(r.need, Need::Submit | Need::Restack)
         && declaration.gates_publication()
         && let Some(selector) = declaration.selector_cmd.as_deref()
-        && let Some(row) = worker_result(
-            stages,
-            &r.tree,
-            r.base.as_deref().unwrap_or_default(),
+        && let Some(rows) = worker_result(
+            &mut reader,
+            r,
             selector,
-            declaration,
+            comparison_tree.unwrap_or(&mut |_, _| None),
         )
     {
-        return (answer(Verdict::Pending, vec![row], None), None);
+        return (answer(Verdict::Pending, rows, None), None);
     }
     if let Some(RestackEvidence {
         skip,
@@ -768,7 +814,7 @@ struct Reader<'a> {
 
 #[derive(Clone, Copy)]
 enum Coverage {
-    Direct { recheck_docs: bool },
+    Direct(Option<(u64, usize)>),
     OrdinarySkip,
 }
 
@@ -821,18 +867,21 @@ impl Reader<'_> {
             return None;
         }
         let reach = match coverage {
-            Coverage::Direct { .. } => Reach::Own,
+            Coverage::Direct(_) => Reach::Own,
             Coverage::OrdinarySkip => Reach::Carried,
         };
         let rows: Vec<ProofRow> = self.rows(reach).filter(|row| row.tree == tree).collect();
         for row in rows {
-            if voided(self.stages, tree, &row, &self.excused) {
+            if matches!(coverage, Coverage::Direct(Some(bound))
+                if row.round_id.is_none() || !earlier(&row, Some(bound)))
+                || voided(self.stages, tree, &row, &self.excused)
+            {
                 continue;
             }
             if row.mode == ValidateMode::Docs {
                 let still_docs = match coverage {
                     Coverage::OrdinarySkip => true,
-                    Coverage::Direct { recheck_docs } => {
+                    Coverage::Direct(_) => {
                         let proof = self.stages[row.index].proof.as_ref()?;
                         // The conflict worker pins its docs classification
                         // base. An ordinary docs round instead records its
@@ -840,7 +889,7 @@ impl Reader<'_> {
                         let conflict = matches!(self.need, Need::Submit | Need::Restack)
                             && (self.conflict_run.is_some() || proof.class_base.is_some());
                         (!conflict || commit.is_some_and(|head| docs_scope_reaches(proof, head)))
-                            && (!recheck_docs
+                            && (base.is_none()
                                 || commit.is_some_and(|head| (self.docs_only)(head) == Some(true)))
                     }
                 };
@@ -851,6 +900,9 @@ impl Reader<'_> {
             }
             if whole(&row) {
                 return Some(vec![row]);
+            }
+            if matches!(coverage, Coverage::Direct(Some(_))) {
+                continue;
             }
             let Some(from) = partial_base(&row) else {
                 continue;

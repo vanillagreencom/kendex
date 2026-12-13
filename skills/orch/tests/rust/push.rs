@@ -1946,6 +1946,413 @@ esac
         assert_eq!(proof["queue_deferred"], base);
     }
 
+    #[test]
+    fn a_fix_round_selects_the_reverted_suite_and_publishes_its_checked_tree() {
+        fix_round_publication(false);
+    }
+
+    #[test]
+    fn a_source_fix_reuses_the_complete_proof_that_published_the_docs_head() {
+        fix_round_publication(true);
+    }
+
+    fn fix_round_publication(prior_docs: bool) {
+        let repo = Repo::new(
+            "KEN-1",
+            "ORCH_DELIVERY = \"pr\"\nHARNESS_CI_QUEUE_PATHS = \"queue-only.rs\"\nHARNESS_CI_PER_PUSH_REASON = \"fixture\"\n",
+        );
+        repo.link_agents();
+        repo.record(json!({}));
+        let landing = repo.remote("main");
+        let source = (0..100)
+            .map(|n| format!("fn fixture_{n}() {{}}\n"))
+            .collect::<String>();
+        let (source_head, previous) = if prior_docs {
+            git(&repo.wt, &["reset", "--hard", &landing]);
+            let first = commit(&repo.wt, "guide.md", "# Guide\n", "write a guide");
+            let head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
+            (first, head)
+        } else {
+            let first = commit(&repo.wt, "source.rs", &source, "add source");
+            let head = commit(&repo.wt, "base", "reviewed change\n", "edit a suite input");
+            (first, head)
+        };
+        let path = tool_path(&[
+            &support::fixtures().join("validate-gh"),
+            &repo.root.join("bin"),
+        ]);
+        let replies = repo.root.join("gh.json");
+        fs::write(
+            &replies,
+            json!({
+                "repo view": {"text": "o/r\n"},
+                "pr view --json": {"body": {"state": "OPEN", "baseRefName": "main"}},
+                "repos/o/r/rules/branches/main?per_page=100&page=1": {"body": [
+                    {"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": "CI"}]}},
+                ]},
+                "repos/o/r/branches/main": {"body": {
+                    "commit": {"sha": landing, "commit": {"committer": null}},
+                    "protected": false,
+                    "protection": {"required_status_checks": {"contexts": [], "checks": []}},
+                }},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let log = repo.root.join("gh.log");
+        let env = [
+            ("PATH", path.as_str()),
+            ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+            ("GH_FAKE_LOG", log.to_str().unwrap()),
+            ("GH_REPO", "o/r"),
+            ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+            ("DEV_VALIDATE_CMD", "exit 1"),
+            (
+                "DEV_VALIDATE_SELECTION_CMD",
+                r#"
+                if test "$DEV_VALIDATE_SCOPED" = true; then
+                    if grep -Fxq base "$DEV_VALIDATE_PATHS"; then echo base-suite; fi
+                    if grep -Fxq source.rs "$DEV_VALIDATE_PATHS"; then echo source-suite; fi
+                fi
+                echo selection=subset
+            "#,
+            ),
+        ];
+        let wt = repo.wt.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = isolated()
+                .args(["--state-dir", repo.state.to_str().unwrap()])
+                .args(args)
+                .current_dir(&repo.wt)
+                .envs(env)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                stderr(&out)
+            );
+            out
+        };
+        let begin = || {
+            result(&repo.op(json!({"op": "begin-round", "kind": "dev"})))["report"]["round_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let validate = |round: &str, base: &str| {
+            let admission = result(&repo.op(json!({
+                "op": "record-validation-admission", "round_id": round
+            })));
+            run(&[
+                "validate",
+                "entry",
+                "--worktree",
+                wt,
+                "--base",
+                base,
+                "--run-id",
+                admission["report"]["run_id"].as_str().unwrap(),
+                "--foreground",
+                "--poll",
+                "1",
+            ]);
+            repo.read()["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|stage| stage["kind"] == "validate" && stage["round_id"] == round)
+                .unwrap()
+                .clone()
+        };
+        let push_command = |path: &str| {
+            let mut command = repo.op_command_at(
+                &repo.main,
+                &repo.item,
+                &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            );
+            command.envs(env).env("PATH", path);
+            command
+        };
+        let push = |path: &str| push_command(path).output().unwrap();
+        let accept = |round: &str| {
+            result(&repo.op(json!({"op": "accept-result", "round_id": round, "outcome": "pass"})));
+        };
+
+        let implementation = begin();
+        let initial = validate(&implementation, &landing);
+        assert_eq!(initial["outcome"], "pass");
+        assert_eq!(
+            initial["proof"]["mode"],
+            if prior_docs { "docs" } else { "ci" }
+        );
+        accept(&implementation);
+        assert_eq!(result(&push(&path))["attempt"]["commit"], previous);
+
+        let fix = begin();
+        let identity = ["--worktree", wt, "--issue", "KEN-1", "--round-id", &fix];
+        let mut stamp = vec!["round", "stamp"];
+        stamp.extend(identity);
+        stamp.extend([
+            "--item",
+            "1",
+            "Restore the suite input",
+            "review fix fixture",
+        ]);
+        run(&stamp);
+        let (changed_path, contents, expected_suite, other_suite) = if prior_docs {
+            ("source.rs", source.as_str(), "source-suite", "base-suite")
+        } else {
+            ("base", "base\n", "base-suite", "source-suite")
+        };
+        fs::write(repo.wt.join(changed_path), contents).unwrap();
+        git(&repo.wt, &["add", changed_path]);
+        let stage = validate(&fix, &previous);
+        let dir = stage["run_dir"].as_str().unwrap();
+        assert_eq!(stage["outcome"], "pass");
+        assert_eq!(stage["proof"]["class_base"], previous);
+        let selected = fs::read_to_string(Path::new(dir).join("log")).unwrap();
+        assert!(
+            selected.lines().any(|line| line == expected_suite),
+            "{selected}"
+        );
+        assert!(
+            !selected.lines().any(|line| line == other_suite),
+            "{selected}"
+        );
+        git(&repo.wt, &["commit", "-qm", "fix the suite input"]);
+        let fixed = repo.head();
+        assert!(
+            git(&repo.wt, &["diff", "--name-only", &landing, &fixed])
+                .lines()
+                .all(|path| path != "base")
+        );
+        let mut write = vec!["dev-return", "write"];
+        write.extend(identity);
+        write.extend([
+            "--kind",
+            "fix",
+            "--branch",
+            "ken-1",
+            "--commit",
+            &fixed,
+            "--validate",
+            "pass",
+            "--validate-run-dir",
+            dir,
+            "--item",
+            "1",
+            "Applied",
+            "Restored the suite input",
+            "--no-labels",
+            "--no-summary",
+        ]);
+        run(&write);
+        let mut check = vec!["dev-return", "check"];
+        check.extend(identity);
+        check.push("--expect-items-from-round");
+        run(&check);
+        accept(&fix);
+
+        if prior_docs {
+            let checked = repo.read();
+            let after_fix = stage["start"].as_u64().unwrap() + 1;
+            for case in ["missing proof", "unadmitted", "later pass", "later failure"] {
+                let mut state = checked.clone();
+                let stages = state["stages"].as_array_mut().unwrap();
+                let prior = stages
+                    .iter_mut()
+                    .find(|stage| {
+                        stage["kind"] == "validate" && stage["round_id"] == implementation
+                    })
+                    .unwrap();
+                match case {
+                    "missing proof" => prior["proof"] = Value::Null,
+                    "unadmitted" => prior["round_id"] = Value::Null,
+                    "later pass" => {
+                        prior["start"] = json!(after_fix);
+                        prior["end"] = json!(after_fix);
+                    }
+                    "later failure" => {
+                        let mut failed = prior.clone();
+                        failed["start"] = json!(after_fix);
+                        failed["end"] = json!(after_fix);
+                        failed["outcome"] = json!("fail");
+                        stages.push(failed);
+                    }
+                    _ => unreachable!(),
+                }
+                repo.record(state);
+                let refused = refusal(&push(&path));
+                assert!(
+                    refused.starts_with("orch-runtime: selector-worker-unproved ")
+                        && refused.contains("cause=unproved"),
+                    "{case}: {refused}"
+                );
+                assert_eq!(repo.remote("ken-1"), previous, "{case}");
+            }
+            repo.record(checked);
+            let classifier = repo.root.join("failing-docs-classifier");
+            write_executable(
+                &classifier,
+                "#!/bin/sh\nprintf 'fixture classifier failed\\n' >&2\nexit 19\n",
+            );
+            let unread = push_command(&path)
+                .env("CHANGE_SCOPE_PATHS_CLI", &classifier)
+                .output()
+                .unwrap();
+            assert!(
+                refusal(&unread).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&unread).contains("docs-reader-exit")
+                    && stderr(&unread).contains("fixture classifier failed"),
+                "{}",
+                stderr(&unread)
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
+            let sent = result(&push(&path));
+            assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+            assert_eq!(sent["attempt"]["commit"], fixed);
+            assert_eq!(repo.remote("ken-1"), fixed);
+            return;
+        }
+
+        let checked = repo.read();
+        let previous_tree = git(&repo.wt, &["rev-parse", &format!("{previous}^{{tree}}")]);
+        let off_branch = git(
+            &repo.wt,
+            &[
+                "commit-tree",
+                &previous_tree,
+                "-p",
+                &landing,
+                "-m",
+                "off-branch comparison",
+            ],
+        );
+        // An admitted run can name another comparison. The same tree on a
+        // sibling commit, or an earlier pass that starts above main, cannot
+        // supply the missing boundary.
+        for (round, comparison) in [(&fix, &off_branch), (&implementation, &source_head)] {
+            let mut state = checked.clone();
+            let changed = state["stages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|stage| stage["kind"] == "validate" && stage["round_id"] == *round)
+                .unwrap();
+            changed["proof"]["base"] = json!(comparison);
+            changed["proof"]["class_base"] = json!(comparison);
+            repo.record(state);
+            let refused = refusal(&push(&path));
+            assert!(
+                refused.starts_with("orch-runtime: selector-worker-unproved ")
+                    && refused.contains("cause=unproved"),
+                "{refused}"
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
+        }
+
+        // An older range pass over a sibling can prove that comparison's
+        // tree for an ordinary read, but cannot anchor this fix's push.
+        let tree = git(
+            &repo.wt,
+            &["rev-parse", &format!("{source_head}~1^{{tree}}")],
+        );
+        assert_ne!(tree, previous_tree);
+        assert_ne!(stage["proof"]["tree"], tree);
+        let sibling = git(
+            &repo.wt,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &landing,
+                "-m",
+                "partial comparison",
+            ],
+        );
+        assert_eq!(git(&repo.wt, &["merge-base", &sibling, &fixed]), landing);
+        let mut state = checked.clone();
+        let stages = state["stages"].as_array_mut().unwrap();
+        let partial = stages
+            .iter_mut()
+            .find(|stage| stage["kind"] == "validate" && stage["round_id"] == implementation)
+            .unwrap();
+        let proof = &mut partial["proof"];
+        proof["mode"] = json!("range");
+        proof["cmd"] = json!("true");
+        proof["scoped"] = json!(false);
+        proof["base"] = json!(sibling);
+        proof["class_base"] = json!(sibling);
+        proof["ci_fallback"] = json!("class-uncovered");
+        proof["ci_event"] = Value::Null;
+        let mut earlier = partial.clone();
+        earlier["start"] = json!(partial["start"].as_u64().unwrap() - 1);
+        earlier["end"] = earlier["start"].clone();
+        earlier["run_dir"] = json!(repo.wt.join("tmp/dev-validate-sibling"));
+        earlier["proof"]["head"] = json!(sibling);
+        earlier["proof"]["tree"] = json!(tree);
+        earlier["proof"]["base"] = json!(landing);
+        earlier["proof"]["class_base"] = json!(landing);
+        stages.push(earlier);
+        repo.record(state);
+        let partial = push_command(&path)
+            .env("DEV_VALIDATE_RANGE_CMD", "true")
+            .output()
+            .unwrap();
+        let refused = refusal(&partial);
+        assert!(
+            refused.starts_with("orch-runtime: selector-worker-unproved ")
+                && refused.contains("cause=unproved"),
+            "{refused}"
+        );
+        assert_eq!(repo.remote("ken-1"), previous);
+        repo.record(checked);
+
+        let bin = repo.root.join("bin-proof-git");
+        fs::create_dir(&bin).unwrap();
+        let real_git = program("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap();
+        assert!(real_git.status.success());
+        let real_git = String::from_utf8(real_git.stdout).unwrap();
+        for (args, read) in [
+            (
+                "[ \"$1 $2\" = 'merge-base --all' ]",
+                "restack prior merge base",
+            ),
+            (
+                "[ \"$1 $2 $3 $4\" = 'rev-parse --verify -q --end-of-options' ]",
+                "restack object",
+            ),
+        ] {
+            write_executable(
+                &bin.join("git"),
+                format!(
+                    "#!/bin/sh\nif {args}; then printf 'fixture read failed\\n' >&2; exit 128; fi\nexec '{}' \"$@\"\n",
+                    real_git.trim()
+                ),
+            );
+            let refused = push(&format!("{}:{path}", bin.display()));
+            assert!(
+                refusal(&refused).starts_with("orch-runtime: validate-unreadable ")
+                    && stderr(&refused).contains(read)
+                    && stderr(&refused).contains(&previous),
+                "{}",
+                stderr(&refused)
+            );
+            assert_eq!(repo.remote("ken-1"), previous);
+        }
+
+        let sent = result(&push(&path));
+        assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
+        assert_eq!(sent["attempt"]["commit"], fixed);
+        assert_eq!(repo.remote("ken-1"), fixed);
+    }
+
     /// Under a declaration naming a selector and a CI context, a branch
     /// publication sends only the exact head the admitted worker's result
     /// authorizes over the base it lands on. The publisher's runtime, run

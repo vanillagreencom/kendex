@@ -423,7 +423,9 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A branch publication refused `selector-worker-unproved` with `cause=unproved` has no admitted worker's result for its exact tree over the base it lands on. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
+A fix round requests validation against its stamped round base. When a fix restores a source file to its landing-base contents and leaves a documentation-only landing diff, the documentation selector receives only the documentation paths. The fix result can publish the exact tree when its comparison is on the ancestry from the current landing base to the candidate and earlier admitted results prove the comparison tree back to the landing base. A queue deferral counts only for the comparison it records.
+
+Run this round after a branch publication refuses `selector-worker-unproved` with `cause=unproved`. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
 
 The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
 

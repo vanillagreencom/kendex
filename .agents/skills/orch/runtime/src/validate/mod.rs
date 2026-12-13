@@ -757,8 +757,15 @@ pub(crate) fn docs_only(
     head: &str,
     base: &str,
 ) -> Option<bool> {
+    docs_proof(settings, worktree, (head, base)).ok()
+}
+
+pub(crate) fn docs_proof(settings: &Settings, worktree: &Path, refs: (&str, &str)) -> Result<bool> {
+    let (head, base) = refs;
     let range = ["--event", "push", "--base", base, "--head", head];
-    docs_verdict(settings, worktree, &[], &range, &mut String::new()).ok()
+    let mut log = String::new();
+    docs_verdict(settings, worktree, &[], &range, &mut log)
+        .map_err(|cause| files::unreadable("docs", format!("{cause} {}", log.trim_end())))
 }
 
 /// The settings files `commit` tracks, as its tree holds them. Under

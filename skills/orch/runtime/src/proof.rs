@@ -89,9 +89,16 @@ fn read(
         .rev()
         .find(|skip| request.head.as_ref() == Some(&skip.head) && skip.serves(request.need));
     let declaration = Declaration::of(&settings.validate);
-    let mut tree_of = |commit: &str| named_object(worktree?, commit, "tree").ok().flatten();
-    let mut docs_only =
-        |commit: &str| validate::docs_only(settings, worktree?, commit, request.base.as_deref()?);
+    let comparison_error = RefCell::new(None);
+    let tree_of =
+        |commit: &str| observe(named_object(worktree?, commit, "tree"), &comparison_error)?;
+    let base = request.base.as_deref();
+    let mut docs_only = |head: &str| {
+        observe(
+            validate::docs_proof(settings, worktree?, (head, base?)),
+            &comparison_error,
+        )
+    };
     let context = skip.zip(worktree).zip(request.base.as_deref());
     let diagnostic = RefCell::new(None);
     let cached_base = OnceCell::new();
@@ -164,14 +171,37 @@ fn read(
         previous_base: &previous_base,
         matches_tree: &matches_tree,
     });
-    let read = proof::read(
+    let mut comparison_tree = |comparison: &str, head: &str| {
+        let worktree = worktree?;
+        let base = request.base.as_deref()?;
+        for (older, newer) in [(base, comparison), (comparison, head)] {
+            if older == newer
+                || !matches!(
+                    observe(self::previous_base(worktree, older, newer), &comparison_error)?,
+                    PriorBase::Unique(merge_base) if merge_base == older
+                )
+            {
+                return None;
+            }
+        }
+        tree_of(comparison)
+    };
+    let (read, _) = proof::read_with_bound_run(
         &stages,
         restack.as_slice(),
         request,
         &declaration,
-        &mut tree_of,
+        &mut { tree_of },
         &mut docs_only,
+        proof::ReadContext(None, Some(&mut comparison_tree)),
     );
+    if declaration.gates_publication()
+        && matches!(request.need, proof::Need::Submit | proof::Need::Restack)
+        && !read.authorizes_publication()
+        && let Some(error) = comparison_error.into_inner()
+    {
+        return Err(error);
+    }
     if read.proof == Verdict::Missing
         && let Some(error) = diagnostic.into_inner()
     {
