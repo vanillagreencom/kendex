@@ -43,10 +43,14 @@ usage: mutation-stability --worktree PATH --sha SHA --test CMD --build CMD
   --keep           print the temp dirs instead of deleting them
 
   Before extracting, the workspace volume must hold two copies of SHA's
-  tracked files, two copies of the worktree's Git-ignored files and 1 GiB of
-  headroom; otherwise it refuses disk-space-short. The ignored files count
-  BUILD's output only where the worktree already holds it: before the
-  worktree has built, allow for a fresh build in each copy yourself.
+  tracked files, each copy's build output and 1 GiB of headroom; otherwise
+  it refuses disk-space-short.
+
+  MUTATION_STABILITY_BUILD_OUTPUT_KIB
+                   required upper bound in whole KiB for the peak extra disk
+                   space BUILD and TEST together use in either isolated copy.
+                   Include a fresh build, any rebuild after mutation, and
+                   compilation by TEST. Use 0 only when neither writes output.
 
   MUTATION_STABILITY_SETTLE  seconds each write to a copy waits so a shared
                    mtime-keyed build cache cannot answer it with the previous
@@ -447,26 +451,6 @@ copy_size_kib() {
   echo "$sum"
 }
 
-# The copy's build writes what the worktree's build already wrote. That output
-# is among the files Git ignores, so counting every ignored file over-counts
-# it; a worktree that has not built yet holds none of it to count.
-build_output_kib() {
-  # The NUL-separated list goes to a file: a command substitution drops NULs.
-  ignored_status=0
-  git -C "$WORKTREE" ls-files -z --others --ignored --exclude-standard --directory \
-    >"$ROOT/ignored.list" 2>"$ROOT/size.log" || ignored_status=$?
-  [ "$ignored_status" -eq 0 ] ||
-    refuse_with_log build-output-unreadable path "$WORKTREE" "could not list the worktree's ignored files" "$ROOT/size.log"
-  entries=()
-  while IFS= read -r -d '' entry; do entries+=("$entry"); done <"$ROOT/ignored.list"
-  [ "${#entries[@]}" -gt 0 ] || { echo 0; return 0; }
-  sizes_status=0
-  sizes=$(cd -- "$WORKTREE" && du -sk -- "${entries[@]}" 2>"$ROOT/size.log") || sizes_status=$?
-  [ "$sizes_status" -eq 0 ] ||
-    refuse_with_log build-output-unreadable path "$WORKTREE" "could not size the worktree's ignored files" "$ROOT/size.log"
-  awk '{ kib += $1 } END { printf "%d\n", kib }' <<<"$sizes"
-}
-
 # Headroom for the lane's own writes while the probe runs, its build and its
 # mailbox watch among them, which are what a full disk stops.
 DISK_MARGIN_KIB=1048576
@@ -486,12 +470,20 @@ free_kib() {
 }
 
 copy_kib=$(copy_size_kib) || exit 2
-build_kib=$(build_output_kib) || exit 2
+# The workflow supplies peak extra disk use per isolated copy across BUILD
+# and TEST, including the rebuild after mutation. These arbitrary commands
+# cannot be measured here before they write to the volume this check protects.
+# Eighteen decimal digits keep the doubled budget within signed arithmetic.
+build_kib=${MUTATION_STABILITY_BUILD_OUTPUT_KIB:-}
+[[ "$build_kib" =~ ^[0-9]{1,18}$ ]] ||
+  refuse build-output-unreadable variable MUTATION_STABILITY_BUILD_OUTPUT_KIB \
+    "set MUTATION_STABILITY_BUILD_OUTPUT_KIB to the per-copy build output bound in whole KiB (up to 18 digits)"
 available_kib=$(free_kib) || exit 2
-need_kib=$((2 * (copy_kib + build_kib) + DISK_MARGIN_KIB))
-[ "$available_kib" -ge "$need_kib" ] ||
-  refuse disk-space-short kib "need:$need_kib/free:$available_kib" \
-    "two copies of $SHA and of the worktree's ignored files with ${DISK_MARGIN_KIB} KiB headroom need ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
+need_kib=$((2 * (copy_kib + 10#$build_kib) + DISK_MARGIN_KIB))
+disk_budget="need:$need_kib/free:$available_kib"
+disk_detail="two copies of $SHA with their build output and ${DISK_MARGIN_KIB} KiB headroom need ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
+[ "$available_kib" -ge "$need_kib" ] || refuse disk-space-short kib "$disk_budget" "$disk_detail"
+notice disk-space-fit kib "$disk_budget" "$disk_detail"
 
 extract_status=0
 extract "$ROOT/mutant" >"$ROOT/control-archive.log" 2>&1 || extract_status=$?

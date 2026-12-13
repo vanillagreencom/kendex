@@ -7,7 +7,7 @@ Read [Mutation-Stability Pairing](../SKILL.md#mutation-stability-pairing) before
 - For a probe that needs any revision's files, create a directory of your own outside the worktree and the common Git directory with `dir=$(mktemp -d "${TMPDIR:-/tmp}/review-copy.XXXXXX")`.
 - Use `/tmp` in place of a `TMPDIR` that resolves inside `git rev-parse --show-toplevel` or `--git-common-dir`.
 - Redirect `git show REV:PATH` to a file there for a single file, or extract tracked files there with `git archive REV | tar -x -C "$dir"`.
-- Before extracting, compare the free space `df -Pk "$dir"` reports with the tracked files' size (`git ls-tree -r -l REV`) plus the size of the worktree's build output if the probe builds in the copy. The build writes its own `target/` beside the copied source.
+- Before extracting, compare the free space `df -Pk "$dir"` reports with the tracked files' size (`git ls-tree -r -l REV`). For a compiled control, include the build-output bound below and leave 1 GiB of headroom.
 - Take a copy only if it fits.
 - Keep other revisions' bytes out of the shared tree throughout the probe.
 - For controls, apply [code-quality § Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards).
@@ -15,12 +15,15 @@ Read [Mutation-Stability Pairing](../SKILL.md#mutation-stability-pairing) before
 
 `mutation-stability` takes the worktree itself as `--worktree`. It extracts a clean and a mutant copy of `--sha` under its own `mktemp -d` on the base above, runs the test in each, and removes them on exit unless `--keep` or a cleanup that reports `workspace kept`.
 
-The script makes the size check itself before it extracts either copy. It refuses `disk-space-short`, naming the need and the free space, when two copies and headroom do not fit. Its build-output term counts only output already in the worktree: where the worktree has not yet built what `--build` writes, allow for a fresh build in each copy yourself. See `mutation-stability --help` for what it counts.
+Set `MUTATION_STABILITY_BUILD_OUTPUT_KIB` to an upper bound in KiB for the peak extra disk space used in either isolated copy. Use a comparable isolated run with the same build and test commands, build settings and dependencies. Include the fresh build, any retained output and temporary files during the mutant rebuild, and any compilation by the tests. For Cargo, set `CARGO_TARGET_DIR` under each copy in both commands and use the peak allocated size there (`du -sk`), allowing for temporary allocations and output anywhere else those commands write on the same volume. Use zero only for commands that write no build output. Leave the probe pending if you lack a bound.
+
+The script checks the sum for both copies before extracting either one. It reports the need and free space as `disk-space-fit` or refuses with `disk-space-short`.
 
 ## 2. Run the probe
 
 ```bash
-.agents/skills/reviewer/scripts/mutation-stability --worktree [WORKTREE_PATH] --sha [SHA] --test '[TEST_CMD]' --build '[BUILD_CMD]' --mutate '[MUTATE_CMD]' --stability [SAMPLE_COUNT]
+MUTATION_STABILITY_BUILD_OUTPUT_KIB=[BUILD_OUTPUT_KIB] \
+  .agents/skills/reviewer/scripts/mutation-stability --worktree [WORKTREE_PATH] --sha [SHA] --test '[TEST_CMD]' --build '[BUILD_CMD]' --mutate '[MUTATE_CMD]' --stability [SAMPLE_COUNT]
 ```
 
 - Use `--stability 1` for a missing control.
