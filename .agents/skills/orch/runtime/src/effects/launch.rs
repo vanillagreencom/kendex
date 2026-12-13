@@ -1515,8 +1515,11 @@ fn rollback_local_views(
         let removed = mail_root
             .ok_or_else(|| refused("grant-view-root-missing", &[("item", item)]))
             .and_then(|root| super::grants::remove_views(root, item, view));
-        if let Err(e) = removed {
-            outcome.annotate("seat_view_cleanup", refusal_observation(&e));
+        match removed {
+            Ok(true) => outcome.annotate(state::SEAT_VIEW_CLEANED, json!(true)),
+            // Absence at the launch path alone leaves relocation for close to read.
+            Ok(false) => {}
+            Err(e) => outcome.annotate("seat_view_cleanup", refusal_observation(&e)),
         }
     }
     outcome

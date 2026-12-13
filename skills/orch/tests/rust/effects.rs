@@ -6425,6 +6425,582 @@ fn close_with_worktree(runner: &Runner, checkout: &Path, item: &str) -> Value {
 }
 
 #[test]
+fn a_close_removes_the_recorded_view_after_a_later_launch_failed_without_one() {
+    for blocked_at_close in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = Server::start(&root, "fleet");
+        let runner = Runner::new(&server, "stub-confirm");
+        let repo = runner.state_dir().to_path_buf();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        seed_release_repository(&repo);
+        runner.init_fleet();
+        let wt = root.join("wt");
+        add_fixture_worktree(&repo, &wt);
+        let item = "KEN-5974";
+        let mail = Path::new("tmp/lane-mail").join(item);
+        let view = wt.join(&mail).join("seat-views");
+        let held = wt.join(&mail).join("held");
+        std::fs::create_dir_all(held.join("fixture-seat")).unwrap();
+        std::fs::write(held.join("fixture-seat/session.txt"), "fixture session\n").unwrap();
+        std::fs::write(wt.join(&mail).join("note.txt"), "keep this mail\n").unwrap();
+        std::os::unix::fs::symlink(&held, &view).unwrap();
+
+        // The view was recorded and written before the launch opened a pane.
+        // The linked replacement causes the failed launch's rollback to refuse.
+        let mut first = lane_intent("launch-session", item, "unconfirmed", None);
+        first["seat_view"] = json!(view);
+        let mut fleet = runner.fleet();
+        let mut lane = worktree_lane(item, &runner, &wt);
+        lane["status"] = json!("preparing");
+        fleet["lanes"] = json!([lane]);
+        fleet["intents"] = json!([first]);
+        runner.write_fleet(&fleet);
+        let failed = runner.reconcile_one();
+        assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+        assert_eq!(
+            failed["intent"]["observation"]["seat_view_cleanup"]["cause"],
+            "grant-view-remove-failed",
+            "{failed}"
+        );
+        std::fs::remove_file(&view).unwrap();
+        std::fs::rename(&held, &view).unwrap();
+
+        let missing = format!("claude={}", root.join("missing-claude").display());
+        let failed = effect_report(&runner.op_fleet_in(
+            &repo,
+            &launch_request(item, &wt),
+            &[("AGENT_RUNTIME_HARNESS_BINARIES", &missing)],
+        ));
+        assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+        assert!(failed["intent"]["seat_view"].is_null(), "{failed}");
+        assert!(view.join("fixture-seat/session.txt").is_file());
+
+        if blocked_at_close {
+            std::fs::rename(&view, &held).unwrap();
+            std::os::unix::fs::symlink(&held, &view).unwrap();
+            let blocked = reply(&runner.op_fleet_in(
+                &repo,
+                &terminal_close(item),
+                &[("WORKTREE_CLI", &worktree_cli())],
+            ));
+            assert_eq!(
+                blocked["refusal"]["key"], "grant-view-remove-failed",
+                "{blocked}"
+            );
+            assert_eq!(
+                refusal_field(&blocked, "path"),
+                Some(view.display().to_string())
+            );
+            assert!(wt.is_dir(), "release waits for view cleanup");
+            assert!(held.join("fixture-seat/session.txt").is_file());
+            std::fs::remove_file(&view).unwrap();
+            std::fs::rename(&held, &view).unwrap();
+        }
+
+        let closed = close_with_worktree(&runner, &repo, item);
+        assert_released(&closed, &wt);
+        assert_eq!(
+            std::fs::read_to_string(repo.join(&mail).join("note.txt")).unwrap(),
+            "keep this mail\n"
+        );
+        assert!(!view.exists());
+        assert!(!repo.join(mail).join("seat-views").exists(), "{closed}");
+    }
+}
+
+#[test]
+fn close_removes_seat_views_from_a_checkout_with_internal_separate_git_dir() {
+    close_removes_direct_checkout_views(|root, _repo| {
+        let checkout = root.join("separate");
+        std::fs::create_dir(&checkout).unwrap();
+        git(
+            &checkout,
+            &[
+                "init",
+                "-q",
+                "--separate-git-dir",
+                checkout.join("git-data").to_str().unwrap(),
+            ],
+        );
+        checkout
+    });
+}
+
+#[test]
+fn close_removes_seat_views_from_a_submodule_checkout() {
+    close_removes_direct_checkout_views(|root, repo| {
+        let source = repository_fixture(root);
+        git(
+            repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                source.to_str().unwrap(),
+                "module",
+            ],
+        );
+        repo.join("module")
+    });
+}
+
+fn close_removes_direct_checkout_views(make_checkout: impl FnOnce(&Path, &Path) -> PathBuf) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let runner = Runner::new(&server, "stub-confirm");
+    let repo = runner.state_dir();
+    git(repo, &["init", "-q", "-b", "main"]);
+    seed_release_repository(repo);
+    runner.init_fleet();
+    let current = make_checkout(&root, repo).canonicalize().unwrap();
+    let prior = root.join("prior");
+    git(&root, &["init", "-q", "prior"]);
+    let item = "KEN-6525";
+    let mut views = Vec::new();
+    let mut intents = Vec::new();
+    for (checkout, outcome) in [(&prior, "failed"), (&current, "confirmed")] {
+        let view = checkout.join("tmp/lane-mail").join(item).join("seat-views");
+        std::fs::create_dir_all(view.join("fixture-seat")).unwrap();
+        std::fs::write(view.join("fixture-seat/session.txt"), "fixture session\n").unwrap();
+        let mut intent = lane_intent("launch-session", item, outcome, None);
+        intent["id"] = json!(format!("launch-session:{item}:{outcome}"));
+        intent["seat_view"] = json!(view);
+        // Admission omits the trusted common directory when it is writable
+        // by the lane or lies under the superproject's .git directory.
+        intent["launch_checkout"] = json!({"root": checkout, "common": null});
+        views.push(view);
+        intents.push(intent);
+    }
+    let mut lane = worktree_lane(item, &runner, &current);
+    lane["launch_attempt"] = intents[1]["id"].clone();
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([lane]);
+    fleet["intents"] = json!(intents);
+    runner.write_fleet(&fleet);
+
+    let answer = reply(&runner.op_fleet_in(
+        repo,
+        &terminal_close(item),
+        &[("WORKTREE_CLI", &worktree_cli())],
+    ));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(
+        answer["result"]["effect"]["report"]["intent"]["outcome"], "confirmed",
+        "{answer}"
+    );
+    for view in views {
+        assert!(!view.exists(), "retained seat view: {}", view.display());
+    }
+    assert!(current.is_dir());
+}
+
+#[test]
+fn close_removes_a_view_from_the_previous_worktree() {
+    close_retained_view_from_previous_worktree(PriorView::Standing, false);
+    close_retained_view_from_previous_worktree(PriorView::Standing, true);
+}
+
+#[test]
+fn close_removes_a_view_moved_by_an_earlier_worktree_release() {
+    close_retained_view_from_previous_worktree(PriorView::Moved, false);
+    close_retained_view_from_previous_worktree(PriorView::Moved, true);
+    close_retained_view_from_previous_worktree(PriorView::ReleasedScratch, true);
+}
+
+#[test]
+fn close_retries_a_held_seat_view_mailbox_after_worktree_release() {
+    close_retained_view_from_previous_worktree(PriorView::Held, false);
+    close_retained_view_from_previous_worktree(PriorView::OutsideMailbox, false);
+}
+
+#[test]
+fn close_settles_a_legacy_view_already_removed_before_the_marker_changed() {
+    close_retained_view_from_previous_worktree(PriorView::Removed, true);
+}
+
+#[test]
+fn close_uses_checkout_evidence_for_a_legacy_view_after_marker_replacement() {
+    close_retained_view_from_previous_worktree(PriorView::Historical, true);
+    close_retained_view_from_previous_worktree(PriorView::Unknown, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn close_cleans_a_view_in_a_connected_main_checkout() {
+    for separate_git in [false, true] {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = Server::start(&root, "fleet");
+        let runner = Runner::new(&server, "stub-confirm");
+        runner.init_fleet();
+        let repo = runner.state_dir().to_path_buf();
+        git(
+            &repo,
+            &["remote", "add", "origin", "git@github.com:o/fleet.git"],
+        );
+        let checkout = root.join("connected");
+        std::fs::create_dir(&checkout).unwrap();
+        let common = root.join("connected-git");
+        if separate_git {
+            git(
+                &checkout,
+                &["init", "-q", "--separate-git-dir", common.to_str().unwrap()],
+            );
+        } else {
+            git(&checkout, &["init", "-q"]);
+        }
+        git(
+            &checkout,
+            &["remote", "add", "origin", "git@github.com:o/other.git"],
+        );
+        link_private_file(&repo, &checkout);
+        let item = "KEN-5974";
+        let runtime = root.join("runtime");
+        plant_fleet_token(&runtime, "o/other");
+        let mut request = launch_request(item, &checkout);
+        request["repo"] = json!("o/other");
+        let opened = effect_report(&runner.op_fleet_in(
+            &repo,
+            &request,
+            &[
+                ("ORCH_CONNECTED_REPOS", "o/other"),
+                ("XDG_RUNTIME_DIR", runtime.to_str().unwrap()),
+            ],
+        ));
+        assert_eq!(opened["intent"]["outcome"], "confirmed", "{opened}");
+        let view = Path::new(opened["intent"]["seat_view"].as_str().unwrap());
+        assert!(view.is_dir());
+        let bound_common = if separate_git {
+            json!(common)
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            opened["intent"]["launch_checkout"],
+            json!({"root": checkout, "common": bound_common})
+        );
+        let closed = close_with_worktree(&runner, &repo, item);
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+        assert!(checkout.is_dir());
+        assert!(!view.exists());
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorView {
+    Standing,
+    Moved,
+    Held,
+    Removed,
+    Historical,
+    Unknown,
+    ReleasedScratch,
+    OutsideMailbox,
+}
+
+fn close_retained_view_from_previous_worktree(prior_view: PriorView, legacy: bool) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    if legacy {
+        let tools = root.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        write_executable(
+            &tools.join("gh"),
+            format!("#!/bin/sh\n{GH_REPO_VIEW}exit 4\n"),
+        );
+        runner.tools = Some(tools);
+    }
+    let repo = runner.state_dir().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "gc.auto", "0"]);
+    git(&repo, &["config", "maintenance.auto", "false"]);
+    seed_release_repository(&repo);
+    runner.init_fleet();
+    let (first, second) = if prior_view == PriorView::Unknown {
+        (repo.join("tmp/prior"), repo.clone())
+    } else {
+        (root.join("prior"), root.join("next"))
+    };
+    add_fixture_worktree(&repo, &first);
+    if second != repo {
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                second.to_str().unwrap(),
+                "-b",
+                "lane-next",
+            ],
+        );
+        link_private_file(&repo, &second);
+    }
+    let item = "KEN-5974";
+    let mailbox = Path::new("tmp/lane-mail").join(item);
+    let view = if prior_view == PriorView::ReleasedScratch {
+        std::os::unix::fs::symlink("scratch", first.join("tmp")).unwrap();
+        first
+            .join("scratch/lane-mail")
+            .join(item)
+            .join("seat-views")
+    } else {
+        first.join(&mailbox).join("seat-views")
+    };
+    if !matches!(prior_view, PriorView::Removed | PriorView::Unknown) {
+        std::fs::create_dir_all(view.join("synthetic-seat")).unwrap();
+        std::fs::write(view.join("synthetic-seat/session.txt"), "fixture session\n").unwrap();
+    }
+    let mut attempt = lane_intent("launch-session", item, "failed", None);
+    attempt["seat_view"] = json!(view);
+    if legacy {
+        let marker = orch_runtime::marker::marker_path(&repo.join(".git"), item);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, format!("{}\n", first.display())).unwrap();
+    } else {
+        attempt["launch_checkout"] = json!({"root": first, "common": repo.join(".git")});
+    }
+    let mut prior = worktree_lane(item, &runner, &first);
+    prior["status"] = json!("stopped");
+    if prior_view == PriorView::ReleasedScratch {
+        prior["mail_root"] = json!(second);
+        prior["session_since"] = json!("2026-01-30T15:20:00Z");
+        prior["checkout_common"] = json!(repo.join(".git"));
+    }
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([prior]);
+    fleet["intents"] = json!([attempt]);
+    runner.write_fleet(&fleet);
+
+    let release = || {
+        program(worktree_cli())
+            .current_dir(&repo)
+            .args(["remove", "--keep-branch", first.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+    if prior_view == PriorView::ReleasedScratch {
+        let out = release();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(!first.exists());
+        assert!(repo.join(&mailbox).join("seat-views").is_dir());
+    }
+    let request = launch_request(item, &second);
+    let failed = if legacy {
+        let setup = second.join(orch_runtime::settings::ORCH_SETUP);
+        std::fs::create_dir_all(setup.parent().unwrap()).unwrap();
+        write_executable(&setup, "#!/bin/sh\nexit 1\n");
+        let failed = effect_report(&runner.op_fleet_in(&repo, &request, &[]));
+        std::fs::remove_file(&setup).unwrap();
+        let marker = orch_runtime::marker::marker_path(&repo.join(".git"), item);
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap().trim_end(),
+            second.to_str().unwrap(),
+            "{failed}"
+        );
+        failed
+    } else {
+        let missing = format!("claude={}", root.join("missing-claude").display());
+        let failed = effect_report(&runner.op_fleet_in(
+            &repo,
+            &request,
+            &[("AGENT_RUNTIME_HARNESS_BINARIES", &missing)],
+        ));
+        assert!(failed["intent"]["seat_view"].is_null(), "{failed}");
+        failed
+    };
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    assert_eq!(failed["lane"]["mail_root"], json!(second), "{failed}");
+    let launch_id = failed["intent"]["id"].as_str().unwrap();
+    if legacy {
+        let fleet = runner.fleet();
+        let persisted = fleet["intents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|attempt| attempt["id"] == launch_id)
+            .expect("the newly admitted launch is recorded in the fleet");
+        let common = if second == repo {
+            Value::Null
+        } else {
+            json!(repo.join(".git"))
+        };
+        assert_eq!(
+            persisted["launch_checkout"],
+            json!({"root": second, "common": common})
+        );
+        if cfg!(target_os = "linux") {
+            let view = persisted["seat_view"].as_str().unwrap();
+            assert!(!Path::new(view).exists(), "{persisted}");
+            assert_eq!(
+                persisted["observation"]["seat_view_cleaned"], true,
+                "{persisted}"
+            );
+        }
+    }
+
+    let main_box = repo.join(mailbox);
+    let main_view = main_box.join("seat-views");
+    if prior_view == PriorView::OutsideMailbox {
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("lane-mail")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("tmp")).unwrap();
+        let invoked = root.join("recovery-invoked");
+        let worktree = root.join("unused-worktree");
+        write_executable(
+            &worktree,
+            format!(
+                "#!/bin/sh\ntouch {}\nexit 1\n",
+                agent_runtime::launch::shell_quote(invoked.to_str().unwrap())
+            ),
+        );
+        let blocked = reply(&runner.op_fleet_in(
+            &repo,
+            &terminal_close(item),
+            &[("WORKTREE_CLI", worktree.to_str().unwrap())],
+        ));
+        assert_eq!(
+            blocked["refusal"]["key"], "grant-view-remove-failed",
+            "{blocked}"
+        );
+        assert_eq!(
+            refusal_field(&blocked, "path"),
+            Some(outside.join("lane-mail").display().to_string())
+        );
+        assert!(!invoked.exists());
+        assert_eq!(
+            std::fs::read_dir(outside.join("lane-mail"))
+                .unwrap()
+                .count(),
+            0
+        );
+        return;
+    }
+    let mut kept = None;
+    if !matches!(
+        prior_view,
+        PriorView::Standing | PriorView::Historical | PriorView::ReleasedScratch
+    ) {
+        if prior_view == PriorView::Held {
+            std::fs::create_dir(repo.join("scratch")).unwrap();
+            std::os::unix::fs::symlink("scratch", repo.join("tmp")).unwrap();
+            let (notice, _) = plant_lane_notice(&first, item);
+            let blocker = main_box.join("to-overseer.jsonl");
+            std::fs::create_dir_all(&blocker).unwrap();
+            kept = Some((notice, blocker));
+        }
+        let out = release();
+        assert!(!first.exists());
+        if let Some((notice, blocker)) = kept {
+            assert!(!out.status.success(), "{}", stderr(&out));
+            let diagnostic = stderr(&out);
+            let held = diagnostic
+                .lines()
+                .find_map(|line| line.strip_prefix("worktree-lane-mail-kept: "))
+                .expect("worktree release reports where it held the mailbox");
+            assert!(
+                Path::new(held)
+                    .join(item)
+                    .join("seat-views/synthetic-seat/session.txt")
+                    .is_file()
+            );
+            let current_view = second.join("tmp/lane-mail").join(item).join("seat-views");
+            std::fs::create_dir_all(&current_view).unwrap();
+            let mut fleet = runner.fleet();
+            let current = fleet["intents"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|attempt| attempt["id"] == launch_id)
+                .unwrap();
+            current["seat_view"] = json!(current_view);
+            runner.write_fleet(&fleet);
+            let blocked = reply(&runner.op_fleet_in(
+                &repo,
+                &terminal_close(item),
+                &[("WORKTREE_CLI", &worktree_cli())],
+            ));
+            assert_eq!(
+                blocked["refusal"]["key"], "grant-view-remove-failed",
+                "{blocked}"
+            );
+            assert_eq!(refusal_field(&blocked, "path").as_deref(), Some(held));
+            assert!(
+                !current_view.exists(),
+                "the current view leaves before recovery"
+            );
+            assert!(
+                second.is_dir(),
+                "the current checkout remains until close can confirm"
+            );
+            assert!(runner.fleet()["intents"][0]["seat_view_cleaned"].is_null());
+            std::fs::remove_dir(blocker).unwrap();
+            let closed = close_with_worktree(&runner, &repo, item);
+            assert_released(&closed, &second);
+            assert!(!Path::new(held).exists());
+            assert_eq!(
+                std::fs::read(main_box.join("to-overseer.jsonl")).unwrap(),
+                notice
+            );
+            assert_eq!(runner.fleet()["intents"][0]["seat_view_cleaned"], true);
+            return;
+        }
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            main_view.join("synthetic-seat/session.txt").is_file(),
+            prior_view == PriorView::Moved
+        );
+    }
+    let saved_checkout = runner.fleet()["intents"][0]["launch_checkout"].clone();
+    if matches!(prior_view, PriorView::Historical | PriorView::Unknown) {
+        let mut fleet = runner.fleet();
+        fleet["intents"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("launch_checkout");
+        runner.write_fleet(&fleet);
+    }
+    if prior_view == PriorView::Unknown {
+        let blocked = reply(&runner.op_fleet_in(
+            &repo,
+            &terminal_close(item),
+            &[("WORKTREE_CLI", &worktree_cli())],
+        ));
+        assert_eq!(
+            blocked["refusal"]["key"], "grant-view-remove-failed",
+            "{blocked}"
+        );
+        assert_eq!(
+            refusal_field(&blocked, "path"),
+            Some(view.display().to_string())
+        );
+        assert!(second.is_dir());
+        assert!(runner.fleet()["intents"][0]["seat_view_cleaned"].is_null());
+        return;
+    }
+    let closed = close_with_worktree(&runner, &repo, item);
+    assert_released(&closed, &second);
+    assert!(!view.exists());
+    assert!(!main_view.exists());
+    assert_eq!(runner.fleet()["intents"][0]["seat_view_cleaned"], true);
+    if legacy {
+        assert_eq!(saved_checkout["root"], json!(first));
+        if cfg!(target_os = "linux") {
+            let cleaned = closed["intent"]["observation"]["cleaned_seat_views"]
+                .as_array()
+                .unwrap();
+            assert!(!cleaned.iter().any(|id| id == launch_id), "{closed}");
+        }
+    }
+}
+
+#[test]
 fn state_remove_keeps_the_lane_status_file_in_worktree_scratch() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();

@@ -40,7 +40,7 @@ use crate::ops::{
 };
 use crate::protocol::{self, Reply};
 use crate::settings::Settings;
-use crate::state::{CloseGround, Lane, LaneMembers};
+use crate::state::{CloseGround, Lane, LaneMembers, LaunchCheckout};
 use crate::watch::hosted;
 pub(super) use crate::watch::hosted::Unread;
 use agent_runtime::effects::{
@@ -1430,6 +1430,30 @@ impl<'a> LaneOperation<'a> {
                 || self.run.settings.roots.common.join(".git"),
                 PathBuf::from,
             )
+    }
+
+    pub(super) fn mailbox_main(common: &Path) -> Option<&Path> {
+        worktree::mailbox_main(common)
+    }
+
+    pub(super) fn view_mailbox_destination<'checkout>(
+        checkout: &'checkout LaunchCheckout,
+        view: &Path,
+    ) -> Result<Option<&'checkout Path>> {
+        worktree::mailbox_destination(&checkout.root, checkout.common.as_deref())
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn recover_view_mailbox(
+        &mut self,
+        main: &Path,
+        item: &str,
+        view: &Path,
+    ) -> Result<()> {
+        let _signalled = self.engine.signal()?;
+        worktree::recover_mailbox(&self.run.settings.worktree_cli, main, item).map_err(|e| {
+            super::grants::view_remove_failed(e.held.as_deref().unwrap_or(view), &e.cause)
+        })
     }
 
     /// Release the lane's worktree the set records, or keep it with its

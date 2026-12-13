@@ -69,7 +69,9 @@ mod stop;
 pub use close::{Closed, Word as CloseWord, close_lane, owned_landing};
 pub(crate) use close::{LandingGithub, account_room, owned_landing_with_github, room_measured};
 pub use grants::hosted_worker_token;
-pub(crate) use grants::{claude_credential_forked, linked_seats, writable_beside_checkout};
+pub(crate) use grants::{
+    claude_credential_forked, linked_seats, seat_view_path, writable_beside_checkout,
+};
 pub use lane_operation::follow_base;
 pub(crate) use lane_operation::{
     FRESH_PRESERVE_REFUSAL, preservation_held, provider_close_pending, retire_preserve_refusal,
@@ -1673,20 +1675,12 @@ fn lane_snapshot_for_intent(path: &Path, intent_id: &str) -> Result<LaneIntentSn
     })
 }
 
-/// The lane's open launch intent, else its latest: the one whose selection
-/// names what runs in the lane's pane, since a relaunch writes the pane and
-/// the harness word on the lane only when it confirms.
-fn launch_intent_of(path: &Path, item: &str) -> Result<Option<Intent>> {
-    let launches = load(path)?
+fn launch_intents_of(path: &Path, item: &str) -> Result<Vec<Intent>> {
+    Ok(load(path)?
         .into_fleet_matching(path, |intent| {
             intent.op == EffectOp::LaunchSession && intent.target == item
         })?
-        .intents;
-    let open = launches.iter().position(Intent::open);
-    Ok(match open {
-        Some(index) => launches.into_iter().nth(index),
-        None => launches.into_iter().next_back(),
-    })
+        .intents)
 }
 
 /// Which harness runs the lane's pane: the one its launch intent selected,

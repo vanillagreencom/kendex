@@ -510,7 +510,8 @@ EOF
 print_remove_help() {
   worktree_message help remove
   cat <<'EOF'
-Usage: worktree remove [ID|/path] [--keep-branch] [--recover-mail ITEM]
+Usage: worktree remove ID|/path [--keep-branch] [--recover-mail ITEM]
+       worktree remove --recover-mail ITEM
 
 Remove a worktree and delete its local branch when it is safely merged.
 Accepts an issue ID (resolved under the configured worktree base dir, falling
@@ -576,6 +577,8 @@ Lane mailboxes:
   mailbox named in the refusal. It retries the join even after the checkout is
   gone and leaves already joined lines in place. An unsettled mailbox still
   exits non-zero with its location.
+  With no checkout target, the command only retries the held mailbox joins
+  for ITEM. A completed recovery prints worktree-lane-mail-recovered: ITEM.
 EOF
   print_squash_follow_up_help
 }

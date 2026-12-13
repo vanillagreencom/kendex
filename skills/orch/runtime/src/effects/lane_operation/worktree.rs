@@ -342,6 +342,111 @@ fn keyed_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|line| line.strip_prefix("worktree-")?.split_once(": "))
 }
 
+pub(super) fn mailbox_main(common: &Path) -> Option<&Path> {
+    let main = common.parent()?;
+    (common.ends_with(".git")
+        && canonical(common).ok().flatten().as_deref() == Some(common)
+        && std::fs::symlink_metadata(common).is_ok_and(|meta| meta.is_dir()))
+    .then_some(main)
+}
+
+/// Git determines whether a standing checkout shares its admin data.
+/// Only a recorded common directory can authorize recovery elsewhere.
+pub(super) fn mailbox_destination<'a>(
+    root: &Path,
+    common: Option<&'a Path>,
+) -> std::result::Result<Option<&'a Path>, String> {
+    let destination = common.and_then(mailbox_main).filter(|main| *main != root);
+    if let Some(physical) = canonical(root)? {
+        if physical != root {
+            return Err("checkout-path-changed".to_owned());
+        }
+        let git = marker::located(root).map_err(|e| e.to_string())?;
+        if let Ok(git) = git
+            && (git.root == root || (common.is_none() && root.starts_with(&git.root)))
+            && git.git_dir == git.common
+            && common.is_none_or(|saved| git.common == saved)
+        {
+            return Ok(None);
+        }
+    }
+    destination
+        .map(Some)
+        .ok_or_else(|| "mailbox-destination-unproved".to_owned())
+}
+
+pub(super) struct MailboxRecoveryError {
+    pub(super) held: Option<PathBuf>,
+    pub(super) cause: String,
+}
+
+pub(super) fn recover_mailbox(
+    cli: &Path,
+    main: &Path,
+    item: &str,
+) -> std::result::Result<(), MailboxRecoveryError> {
+    let tmp = main.join("tmp");
+    let invalid = |path: PathBuf, cause| MailboxRecoveryError {
+        held: Some(path),
+        cause,
+    };
+    let scratch = match std::fs::canonicalize(&tmp) {
+        Ok(scratch) if scratch.starts_with(main) => scratch,
+        Ok(scratch) => {
+            return Err(invalid(
+                scratch.join("lane-mail"),
+                "mailbox-outside-checkout".to_owned(),
+            ));
+        }
+        Err(e) => match std::fs::symlink_metadata(&tmp) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(_) | Err(_) => return Err(invalid(tmp, format!("mailbox-unreadable:{e}"))),
+        },
+    };
+    let root = scratch.join("lane-mail");
+    marker::mailbox_contained(main, item).map_err(|e| invalid(root.clone(), e.to_string()))?;
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(invalid(root, "mailbox-not-a-directory".to_owned())),
+        Err(e) => return Err(invalid(root, format!("mailbox-unreadable:{e}"))),
+    }
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "recover-mail",
+        &["remove", "--recover-mail", item],
+        host::Place {
+            cwd: Some(main),
+            env: crate::settings::worktree_env(),
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| MailboxRecoveryError {
+        held: None,
+        cause: format!("mailbox-recovery-unanswered:{e}"),
+    })?;
+    let stdout = host::stdout_text(&output);
+    if output.status.success()
+        && keyed_lines(&stdout).any(|(key, value)| key == "lane-mail-recovered" && value == item)
+    {
+        return Ok(());
+    }
+    let stderr = host::stderr_text(&output);
+    let held = keyed_lines(&stderr)
+        .find(|(key, _)| *key == "lane-mail-kept")
+        .map(|(_, path)| PathBuf::from(path));
+    let detail = stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    Err(MailboxRecoveryError {
+        held,
+        cause: format!("mailbox-recovery-unconfirmed:{} {detail}", output.status),
+    })
+}
+
 /// What the worktree package's `remove` answered: its exit, whether it
 /// reported the worktree removed (`worktree-removed` on stdout, the
 /// `remove` arm's last line), and

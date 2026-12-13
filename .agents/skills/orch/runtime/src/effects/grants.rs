@@ -2961,47 +2961,47 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     }
 }
 
+pub(crate) fn seat_view_path(mail_root: &Path, item: &str) -> PathBuf {
+    folder(mail_root, item).join(SEAT_VIEWS)
+}
+
+pub(super) fn view_remove_failed(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "grant-view-remove-failed",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
+}
+
 #[allow(
     clippy::disallowed_methods,
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
-pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
-    let failed = |path: &Path, cause: &str| {
-        refused(
-            "grant-view-remove-failed",
-            &[("path", &path.display().to_string()), ("cause", cause)],
-        )
-    };
-    let root = match std::fs::canonicalize(mail_root) {
-        Ok(root) => root,
-        Err(e)
-            if e.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            return Ok(());
-        }
-        Err(e) => return Err(failed(path, &e.to_string())),
-    };
+pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<bool> {
+    let root = crate::archive::resolve(mail_root);
     let item = crate::marker::item_name(item)?;
     // The receipt records the physical mailbox at launch. Worktree repair
     // may have pointed tmp at another directory since then.
     let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    if !path.starts_with(&root)
+    if !root.is_absolute()
+        || !path.starts_with(&root)
         || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
     {
-        return Err(failed(path, "outside-mailbox"));
+        return Err(view_remove_failed(path, "outside-mailbox"));
     }
     let checked = |path: &Path| {
         match std::fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(failed(path, &e.to_string())),
-            Ok(meta) if !meta.is_dir() => return Err(failed(path, "not-a-folder")),
+            Err(e) => return Err(view_remove_failed(path, &e.to_string())),
+            Ok(meta) if !meta.is_dir() => return Err(view_remove_failed(path, "not-a-folder")),
             Ok(_) => {}
         }
-        let physical = std::fs::canonicalize(path).map_err(|e| failed(path, &e.to_string()))?;
+        let physical =
+            std::fs::canonicalize(path).map_err(|e| view_remove_failed(path, &e.to_string()))?;
         if physical != path {
-            return Err(failed(path, "linked-parent"));
+            return Err(view_remove_failed(path, "linked-parent"));
         }
         Ok(true)
     };
@@ -3012,13 +3012,14 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
         let backing =
             agent_runtime::confine::pi_sign_in_backing(&root, &path.with_file_name(GRANTS_FILE));
         if checked(&backing)? {
-            std::fs::remove_dir_all(&backing).map_err(|e| failed(&backing, &e.to_string()))?;
+            std::fs::remove_dir_all(&backing)
+                .map_err(|e| view_remove_failed(&backing, &e.to_string()))?;
         }
     }
     if view_exists {
-        std::fs::remove_dir_all(path).map_err(|e| failed(path, &e.to_string()))?;
+        std::fs::remove_dir_all(path).map_err(|e| view_remove_failed(path, &e.to_string()))?;
     }
-    Ok(())
+    Ok(view_exists)
 }
 
 #[cfg(test)]
