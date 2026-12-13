@@ -6660,9 +6660,8 @@ case "${1:-}" in
         worktree_message push-candidate-branch publication "Guarded publication requires an item branch." >&2
         exit 1
       fi
-      remote_ref_lease_oid "$WT_PATH" "$REMOTE" "$CURRENT_BRANCH" || exit 1
-      PUSH_LEASE=("--force-with-lease=refs/heads/$CURRENT_BRANCH:$LEASE_EXPECTED_OID")
-    elif [[ "$AUTO_REBASE" == true && -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" &&
+    fi
+    if [[ "$AUTO_REBASE" == true && -n "$CURRENT_BRANCH" && "$CURRENT_BRANCH" != "$DEFAULT_BRANCH" &&
           ( "$BASE_DELIVERY" != true || "$PUSH_PREPARE_BASE" == true ) ]]; then
       if [[ "$PUSH_PREPARE_BASE" == true ]]; then
         # Preparation may proceed without an admitted branch head, but only
