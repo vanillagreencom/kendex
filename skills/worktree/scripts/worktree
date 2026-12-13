@@ -1292,10 +1292,10 @@ push_trace_hook_rejected() { # TRACE_FILE
 # managed callers consume the new classification.
 send_push_transport() (
   local output="" trace="" status=0
-  local -a machine=() checkpoint=()
-  if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+  local -a machine=() ref_only=()
+  if [[ -n "$PUSH_CHECKPOINT_REF" || "$PUSH_NUMBERED_PR" == true ]]; then
     # A repository's tag and submodule settings must not widen the send.
-    checkpoint=(--no-follow-tags --recurse-submodules=no)
+    ref_only=(--no-follow-tags --recurse-submodules=no)
   fi
   if [[ -n "$PUSH_ATTEMPT_FILE" ]]; then
     machine=(--porcelain)
@@ -1308,7 +1308,7 @@ send_push_transport() (
   output="$(
     LC_ALL=C without_committed_settings git_with_github_https_auth -C "$WT_PATH" push \
       ${machine[@]+"${machine[@]}"} ${PUSH_UPSTREAM_ARGS[@]+"${PUSH_UPSTREAM_ARGS[@]}"} \
-      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${checkpoint[@]+"${checkpoint[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
+      ${PUSH_LEASE[@]+"${PUSH_LEASE[@]}"} ${ref_only[@]+"${ref_only[@]}"} "$REMOTE" "$PUSH_REF" 2>&1
   )" || status=$?
   [[ "$status" != 0 ]] || return 0
   if [[ -n "$PUSH_TO_BASE" ]] && push_output_lease_rejected "$output" base; then
@@ -1775,6 +1775,7 @@ parse_push_args() {
   PUSH_SET_UPSTREAM=""
   PUSH_AUTO_REBASE=true
   PUSH_PRESERVE_HEAD=false
+  PUSH_NUMBERED_PR=false
   PUSH_PREPARE_BASE=false
   PUSH_MESSAGE_FILE=""
   PUSH_TO_BASE=""
@@ -1789,6 +1790,7 @@ parse_push_args() {
       -u|--set-upstream) PUSH_SET_UPSTREAM="-u"; shift ;;
       --no-rebase) PUSH_AUTO_REBASE=false; shift ;;
       --preserve-head) PUSH_PRESERVE_HEAD=true; shift ;;
+      --numbered-pr) PUSH_NUMBERED_PR=true; shift ;;
       --prepare-base) PUSH_PREPARE_BASE=true; shift ;;
       --record-attempt)
         if [[ $# -lt 2 || "$2" != /* || -n "$PUSH_ATTEMPT_FILE" ]]; then
@@ -1919,9 +1921,19 @@ check_shared_publication() ( # CALLBACK WT HEAD REF REPOSITORIES [PREPARED_BASE]
   fi
   request="$(jq -cn --arg worktree "$2" --arg head "$3" --arg ref "$4" \
     --arg repositories "$5" --arg base "${6:-}" --arg destination "$destination" \
+    --argjson numbered_pr "$PUSH_NUMBERED_PR" \
     '{op:"record-push",mode:"check-shared",worktree:$worktree,send:{head:$head,ref:$ref,
       repositories:($repositories | split("\n")),destination:$destination,
-      transport:(if $base == "" then {kind:"branch"} else {kind:"prepared-base",base:$base} end)}}')" || return 1
+      transport:(if $base == "" then {kind:"branch"} else {kind:"prepared-base",base:$base} end)}}
+      | if $numbered_pr then .send.numbered_pr = true else . end')" || return 1
+  if [[ "$PUSH_NUMBERED_PR" == true ]]; then
+    local publisher=""
+    if ! publisher="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>/dev/null)" ||
+       ! github_scope_host "${publisher%%/*}"; then
+      worktree_message push-shared-evidence-unread "$4" "Could not bind the publisher's GitHub host for the numbered pull request." >&2
+      return 1
+    fi
+  fi
   if [[ -n "${ORCH_RUNTIME_BINARY:-}" ]] &&
     answer="$("$ORCH_RUNTIME_BINARY" --state-dir "$state" ${flags[@]+"${flags[@]}"} \
       op --file "$item_file" --request-json "$request")" &&
@@ -2038,30 +2050,36 @@ shared_destination_matches() { # WT PUSH_URLS FETCH_ORIGIN REF
   done <<<"$effective"
 }
 
-push_transport_config() { # CHECKOUT
+push_transport_config() { # CHECKOUT REMOTE
   local status=0
   # These settings select the network route or its peer independently of
   # the effective URL. Hash Git's NUL-delimited values without printing them.
   git -C "$1" config --includes --null --get-regexp \
-    '^(core\.(gitproxy|sshcommand)|ssh\.variant|remote\.origin\.proxy|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
+    '^(core\.(gitproxy|sshcommand)|ssh\.variant|http\.(.*\.)?(proxy|curloptresolve|followredirects|sslverify|sslcainfo|sslcapath|pinnedpubkey|extraheader))$' ||
     status=$?
+  [[ "$status" == 0 || "$status" == 1 ]] || return 1
+  status=0
+  git -C "$1" config --includes --null --get-all "remote.$2.proxy" || status=$?
   [[ "$status" == 0 || "$status" == 1 ]]
 }
 
-trusted_push_transport_matches() { # WT REF MODE
-  local status=0 trusted="" effective=""
-  # Unlike an origin URL, the remote's helper and receive-pack overrides
+trusted_push_transport_matches() { # WT REF MODE REMOTE
+  local status=0 trusted="" effective="" option=""
+  # Unlike a remote URL, its helper and receive-pack overrides
   # have no counterpart in push-read-trusted's direct endpoint transport.
   # https://github.com/git/git/blob/v2.56.1/transport.c
-  git -C "$1" config --includes --get-regexp '^remote\.origin\.(vcs|receivepack)$' >/dev/null ||
-    status=$?
-  if [[ "$status" == 0 ]]; then
-    worktree_message "push-$3-transport-untrusted" "$2" "Origin configures a custom transport helper or receive-pack command." >&2
-    return 1
-  fi
+  for option in vcs receivepack; do
+    status=0
+    git -C "$1" config --includes --get-all "remote.$4.$option" >/dev/null || status=$?
+    if [[ "$status" == 0 ]]; then
+      worktree_message "push-$3-transport-untrusted" "$2" "The selected remote configures a custom transport helper or receive-pack command." >&2
+      return 1
+    fi
+    [[ "$status" == 1 ]] || break
+  done
   if [[ "$status" != 1 ]] ||
-     ! trusted="$(push_transport_config "$PROJECT_ROOT" | git hash-object --stdin)" ||
-     ! effective="$(push_transport_config "$1" | git hash-object --stdin)"; then
+     ! trusted="$(push_transport_config "$PROJECT_ROOT" "$4" | git hash-object --stdin)" ||
+     ! effective="$(push_transport_config "$1" "$4" | git hash-object --stdin)"; then
     worktree_message "push-$3-transport-unread" "$2" "Could not read both checkouts' Git transport settings." >&2
     return 1
   fi
@@ -2071,24 +2089,24 @@ trusted_push_transport_matches() { # WT REF MODE
   fi
 }
 
-trusted_push_urls() { # WT REF MODE
-  local wt="" trusted="" effective="" trusted_identities="" effective_identities=""
+trusted_push_urls() { # WT REF MODE [REMOTE]
+  local wt="" trusted="" effective="" trusted_identities="" effective_identities="" remote="${4:-origin}"
   if ! wt="$(canonical_existing_dir "$1")" ||
-     ! trusted="$(push_urls "$PROJECT_ROOT" origin)" ||
-     ! effective="$(push_urls "$wt" origin)"; then
-    worktree_message "push-$3-destination-unread" "$2" "Could not resolve origin's push destinations in both checkouts." >&2
+     ! trusted="$(push_urls "$PROJECT_ROOT" "$remote")" ||
+     ! effective="$(push_urls "$wt" "$remote")"; then
+    worktree_message "push-$3-destination-unread" "$2" "Could not resolve the selected remote's push destinations in both checkouts." >&2
     return 1
   fi
-  trusted_push_transport_matches "$wt" "$2" "$3" || return 1
+  trusted_push_transport_matches "$wt" "$2" "$3" "$remote" || return 1
   # Verify local destinations even when both URLs have the same spelling.
   # Retain the owning checkout's spelling for push-read-trusted.
   if ! trusted_identities="$(push_destination_identities "$PROJECT_ROOT" "$trusted" "$2")" ||
      ! effective_identities="$(push_destination_identities "$wt" "$effective" "$2")"; then
-    worktree_message "push-$3-destination-unread" "$2" "Could not read the local origin push repository." >&2
+    worktree_message "push-$3-destination-unread" "$2" "Could not read the selected local push repository." >&2
     return 1
   fi
   if [[ "$trusted_identities" != "$effective_identities" ]]; then
-    worktree_message push-target-mismatch "$2" "The item checkout's origin push destinations differ from the common checkout's trusted origin." >&2
+    worktree_message push-target-mismatch "$2" "The item checkout's push destinations differ from the common checkout's trusted destinations for the selected remote." >&2
     return 1
   fi
   printf '%s\n' "$trusted"
@@ -6138,6 +6156,10 @@ case "${1:-}" in
     AUTO_REBASE="$PUSH_AUTO_REBASE"
     BASE_DELIVERY=false
     [[ "$PUSH_PREPARE_BASE" != true && -z "$PUSH_TO_BASE" ]] || BASE_DELIVERY=true
+    if [[ "$PUSH_NUMBERED_PR" == true && ( -z "$PUSH_SHARED_CHECK" || "$BASE_DELIVERY" == true || -n "$PUSH_CHECKPOINT_REF" ) ]]; then
+      worktree_message push-numbered-pr-options "$ARG" "A numbered pull request send requires a managed branch publication check." >&2
+      exit 1
+    fi
     if [[ -z "$ARG" ]]; then
       WT_PATH="$PWD"
     elif [[ "$ARG" == */* ]]; then
@@ -6503,7 +6525,9 @@ case "${1:-}" in
     fi
     SEND_REF="refs/heads/$PUSH_TARGET"
     SEND_REPOSITORIES=""
-    if [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
+    if [[ "$PUSH_NUMBERED_PR" == true ]]; then
+      SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" numbered-pr "$REMOTE")" || exit 1
+    elif [[ -n "$PUSH_CHECKPOINT_REF" ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" checkpoint)" || exit 1
     elif [[ "$PUSH_PRESERVE_HEAD" == true ]]; then
       SEND_REPOSITORIES="$(trusted_push_urls "$WT_PATH" "$SEND_REF" preserve)" || exit 1

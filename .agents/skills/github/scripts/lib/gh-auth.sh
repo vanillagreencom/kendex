@@ -178,12 +178,14 @@ _kendex_github_record_auth_failure() { # SOURCE STATUS CATEGORY
 # because it does not judge the credential. GitHub's rate-limit documentation
 # marks the primary limit by `x-ratelimit-remaining: 0`, and a secondary limit
 # by a `retry-after` header when present, else by an error message naming it.
-_kendex_github_api_probe() { # SECONDS STDOUT_FILE STDERR_FILE ENDPOINT QUERY [CLIENT]
+_kendex_github_api_probe() { # SECONDS STDOUT_FILE STDERR_FILE ENDPOINT QUERY [CLIENT [HOST]]
   local raw status=0 line head_bytes=0 code="" limited=0
+  local -a host_args=()
+  [[ -z "${7:-}" ]] || host_args=(--hostname "$7")
   _KENDEX_GITHUB_API_FAILURE=unknown
   _KENDEX_GITHUB_API_HTTP_STATUS=""
   raw="$(mktemp)" || return 1
-  kendex_github_run_bounded_capture "$1" "$raw" "$3" "${6:-gh}" api "$4" --include --jq "$5" || status=$?
+  kendex_github_run_bounded_capture "$1" "$raw" "$3" "${6:-gh}" api "$4" --include --jq "$5" ${host_args[@]+"${host_args[@]}"} || status=$?
   # ${#line} counts bytes for the body's offset only in the C locale; set
   # after gh runs, so gh keeps the caller's locale.
   local LC_ALL=C
@@ -346,12 +348,22 @@ kendex_github_auth_status_capture() {
   }
 }
 
-kendex_github_keyring_auth_status() {
+kendex_github_keyring_auth_status() { # [HOST]
   if kendex_github_lane_auth; then
     kendex_github_auth_status
     return
   fi
-  local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" output="" status=0
+  local auth_timeout="${KENDEX_GITHUB_AUTH_TIMEOUT:-10}" output="" status=0 hostname="${1:-}"
+  if [[ -n "$hostname" ]]; then
+    # gh api uses the host's active login. gh auth status can also fail
+    # for an inactive account, even when limited to one hostname.
+    GH_TOKEN= GITHUB_TOKEN= _kendex_github_api_probe "$auth_timeout" /dev/null /dev/null user '.login' gh "$hostname" || status=$?
+    [[ "$status" -ne 0 ]] || return 0
+    _kendex_github_record_auth_failure keyring "$status" "$_KENDEX_GITHUB_API_FAILURE"
+    KENDEX_GITHUB_KEYRING_STATE="$KENDEX_GITHUB_AUTH_FAILURE"
+    [[ "$status" -ne 4 ]] || KENDEX_GITHUB_KEYRING_STATE=no_login
+    return "$status"
+  fi
   output="$(kendex_github_run_bounded "$auth_timeout" env -u GH_TOKEN -u GITHUB_TOKEN gh auth status 2>&1)" || status=$?
   [[ "$status" -ne 0 ]] || return 0
   _kendex_github_record_auth_failure keyring "$status" unknown
@@ -426,7 +438,7 @@ kendex_github_resolve_op_reference_to_var() {
   return 1
 }
 
-kendex_github_sanitize_gh_env() {
+kendex_github_sanitize_gh_env() { # [HOST]
   if kendex_github_lane_auth; then
     kendex_github_lane_clear_auth
     kendex_github_lane_gh_program >/dev/null
@@ -457,7 +469,7 @@ kendex_github_sanitize_gh_env() {
   if [[ "${KENDEX_GITHUB_SELECTED_TOKEN_SOURCE:-}" == "GH_BOT_TOKEN" ]]; then
     return 0
   fi
-  if kendex_github_keyring_auth_status; then
+  if kendex_github_keyring_auth_status "${1:-}"; then
     echo "Warning: GH_TOKEN/GITHUB_TOKEN failed gh auth; unsetting them and using gh keyring auth." >&2
     unset GH_TOKEN GITHUB_TOKEN
     export KENDEX_GITHUB_AUTH_FALLBACK="keyring"

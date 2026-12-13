@@ -404,6 +404,33 @@ pub(crate) fn pull_request(
     read().map_err(Unreadable::from)
 }
 
+/// Read the head repository and ref from GitHub's numbered pull request
+/// endpoint, which also answers for a closed pull request.
+pub(crate) fn publication_pull_head(
+    gh: &Gh<'_>,
+    hostname: &str,
+    repo: &str,
+    pr: u64,
+) -> std::result::Result<wire::PullHead, &'static str> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let stdout = match gh.run("api", &["api", "--hostname", hostname, &path], None) {
+        Ok(Answer::Printed { stdout, .. }) => stdout,
+        Ok(Answer::Failed(failed)) if failed.sign_in_refused() => return Err("pull-auth-failed"),
+        Ok(Answer::Failed(failed)) if failed.http() == Some(404) => {
+            return Err("pull-not-found-or-inaccessible");
+        }
+        Err(Unrun::Runner(error)) if host::reached_deadline(&error) => {
+            return Err("pull-read-timeout");
+        }
+        _ => return Err("pull-read-failed"),
+    };
+    let pull: wire::Pull = serde_json::from_slice(&stdout).map_err(|_| "pull-response-invalid")?;
+    if pull.number != pr || !base_form(&pull.head.branch) {
+        return Err("pull-response-invalid");
+    }
+    Ok(pull.head)
+}
+
 /// What `gh pr view` answered for a checkout: the object it printed, or
 /// that the branch has no pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]

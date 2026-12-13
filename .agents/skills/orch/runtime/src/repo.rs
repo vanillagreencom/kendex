@@ -85,6 +85,12 @@ pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
     resolve(resolver, Some(dir), "kendex_github_origin_slug", None)
 }
 
+/// The forge identity named by the configured origin, before Git rewrites
+/// its URL for transport. Compare it with the effective destinations below.
+pub(crate) fn forge_origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
+    resolve(resolver, Some(dir), "kendex_github_origin_candidate", None)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum EndpointHost {
     Checkout,
@@ -98,15 +104,28 @@ pub(crate) fn public_endpoint(
     endpoint: &str,
     host: EndpointHost,
 ) -> Result<String, Unread> {
+    classify_endpoint(resolver, endpoint, host, "kendex_github_origin_slug")
+}
+
+pub(crate) fn forge_endpoint(resolver: &Path, endpoint: &str) -> Result<String, Unread> {
+    classify_endpoint(
+        resolver,
+        endpoint,
+        EndpointHost::Checkout,
+        "kendex_github_origin_candidate",
+    )
+}
+
+fn classify_endpoint(
+    resolver: &Path,
+    endpoint: &str,
+    host: EndpointHost,
+    function: &'static str,
+) -> Result<String, Unread> {
     if endpoint.contains(['\n', '\r', '\0']) {
         return Err(Unread::Unresolved);
     }
-    resolve(
-        resolver,
-        None,
-        "kendex_github_origin_slug",
-        Some((endpoint, host)),
-    )
+    resolve(resolver, None, function, Some((endpoint, host)))
 }
 
 #[allow(
@@ -170,6 +189,12 @@ fn resolve(
                         *) exit 3 ;;
                     esac
                     printf 'refs/remotes/origin/%s\n' "$branch"
+                elif [ "$2" = kendex_github_origin_candidate ]; then
+                    if [ "$#" -ge 4 ]; then
+                        "$2" "$3" effective
+                    else
+                        "$2" "$3" configured
+                    fi
                 else
                     "$2" "$3"
                 fi"#,
@@ -202,7 +227,7 @@ fn resolve(
     match out.status.code() {
         Some(0) if !printed.is_empty() => Ok(printed),
         Some(1) => Err(Unread::Unresolved),
-        Some(2) => Err(Unread::SlugForm(printed)),
+        Some(2) if function == "kendex_github_resolve_gh_repo" => Err(Unread::SlugForm(printed)),
         _ => Err(Unread::Failed(format!(
             "{} {}",
             out.status,

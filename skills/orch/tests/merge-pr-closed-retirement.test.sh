@@ -13,7 +13,9 @@
 # review.
 # The queue wait's own `armed_blocked` verdict is queue_watch.rs's to prove;
 # this suite starts at the reread that verdict routes to.
-# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md
+# Inputs: skills/github/scripts/, skills/worktree/scripts/, skills/orch/workflows/merge-pr.md,
+# skills/orch/workflows/submit-pr.md, skills/orch/workflows/ci-fix.md, skills/orch/workflows/review-pr.md,
+# skills/orch/references/merge-attempt.md
 # The documents' fences run github's pr-merge, and the closed route's push
 # runs the worktree package's push; the suite names neither file itself.
 set -euo pipefail
@@ -52,6 +54,14 @@ mkdir -p "$TMP_ROOT/bin"
 cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
+  "auth status") exit 0 ;;
+  "api user --include --jq .login"|"api user --include --jq .login --hostname github.com")
+    printf 'HTTP/2 200 OK\n\nfixture\n' ;;
+  "api --hostname github.com repos/o/r/pulls/42")
+    jq -cn --arg head "$GH_PR_HEAD" --arg ref "${GH_PR_BRANCH:-ken-1}" '{number:42,state:"closed",title:"Fix",body:null,
+      merged_at:null,merge_commit_sha:null,author_association:"OWNER",user:null,
+      head:{sha:$head,ref:$ref,repo:{full_name:"o/r",owner:{login:"o",type:"User"}}},
+      base:{ref:"main",sha:$head}}' ;;
   "pr view 42 --repo o/r --json headRefOid,baseRefName,state")
     jq -cn --arg head "$GH_HEAD" '{headRefOid:$head,baseRefName:"main",state:"CLOSED"}' ;;
   "pr view 42 --json state,mergedAt")
@@ -62,7 +72,22 @@ case "$*" in
 esac
 SH
 chmod +x "$TMP_ROOT/bin/gh"
+REAL_GIT="$(command -v git)"
+PUBLIC_ORIGIN=https://github.com/o/r.git
+cat > "$TMP_ROOT/bin/git" <<'SH'
+#!/usr/bin/env bash
+for arg in "$@"; do
+  case "$arg" in
+    push|ls-remote) exec "$REAL_GIT" -c "url.$FIXTURE_ORIGIN.insteadOf=$PUBLIC_ORIGIN" "$@" ;;
+    get-url) break ;;
+  esac
+done
+exec "$REAL_GIT" "$@"
+SH
+chmod +x "$TMP_ROOT/bin/git"
 FIXTURE_PATH="$TMP_ROOT/bin:$PATH"
+FIXTURE_ORIGIN="$TMP_ROOT/lane/origin.git"
+export REAL_GIT PUBLIC_ORIGIN FIXTURE_ORIGIN
 
 # lane — a main checkout, its origin, and the lane's worktree on `ken-1`:
 # the pull request's head pushed, then one commit origin lacks. The item's
@@ -117,9 +142,10 @@ closed_route() {
   block="$(fence "$MERGE_DOC" 'post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged')" || return 2
   block="${block//\[STATE_KEY\]/KEN-1}"
   block="${block//\[LANE_WORKTREE\]/$1}"
+  block="${block//\[PR_NUMBER\]/$PR}"
   block="${block//\[REMAINING\]/merge}"
   block="${block//\[ITEM_DIR\]/$1/tmp}"
-  run_in "$1" "$block"
+  GH_PR_HEAD="$PR_HEAD" run_in "$1" "$block"
 }
 
 # state_of WT POINTER — the item record's value at POINTER.
@@ -130,12 +156,13 @@ state_of() {
 }
 
 origin_tip() { # WT
-  git -C "$1" ls-remote origin refs/heads/ken-1 | cut -f1
+  git -C "$1" ls-remote "$FIXTURE_ORIGIN" refs/heads/ken-1 | cut -f1
 }
 
 WT="$(lane)" || fixture_failed lane
 HEAD_SHA="$(git -C "$WT" rev-parse HEAD)"
 PR_HEAD="$(origin_tip "$WT")"
+git -C "$WT" remote set-url origin "$PUBLIC_ORIGIN"
 
 echo '=== the queue wait: armed_blocked, then the CI reread finds the PR closed ==='
 REREAD="$(fence "$ATTEMPT_DOC" 'op: "verify-pr"')" || fixture_failed verify-pr-fence
@@ -163,7 +190,11 @@ assert_eq "$rc $(grep -c -x -F -e "$CLOSED_LINE" "$TMP_ROOT/merge.err" || true)"
   'the exact-head merge exits 1 with the line merge-attempt.md routes to the closed route'
 
 echo '=== the closed route pushes the branch before it records the stop ==='
-HOOK="$(git -C "$WT" remote get-url origin)/hooks/pre-receive"
+rc=0
+GH_PR_BRANCH=ken-2 closed_route "$WT" > "$TMP_ROOT/mismatch.out" 2>&1 || rc=$?
+assert_eq "$rc $(jq -r '.result.attempt.outcome' "$TMP_ROOT/mismatch.out") $(origin_tip "$WT") $(state_of "$WT" /post_pr_stop)" \
+  "1 not-landed $PR_HEAD null" 'when the closed PR names another branch the route publishes nothing and records no stop'
+HOOK="$FIXTURE_ORIGIN/hooks/pre-receive"
 printf '#!/bin/sh\nexit 1\n' > "$HOOK"
 chmod +x "$HOOK"
 rc=0

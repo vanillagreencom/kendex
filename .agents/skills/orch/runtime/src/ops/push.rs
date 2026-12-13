@@ -20,6 +20,7 @@ use agent_runtime::record::{self, Document, Locking};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -67,6 +68,9 @@ pub enum RecordPush {
         worktree: PathBuf,
         #[serde(default)]
         args: Vec<String>,
+        /// Existing pull request selected by a fix or retirement workflow.
+        #[serde(default)]
+        pr_number: Option<NonZeroU64>,
         /// Save the current item branch to origin without rewriting it.
         /// A lane retiring its attempt or closing its stopped disk uses this.
         #[serde(default)]
@@ -117,6 +121,12 @@ pub enum RecordPush {
     },
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchPull {
+    number: NonZeroU64,
+    worktree: PathBuf,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SharedSend {
@@ -126,6 +136,8 @@ pub struct SharedSend {
     repositories: Vec<String>,
     destination: SharedDestination,
     transport: PublicationTransport,
+    #[serde(default)]
+    numbered_pr: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,10 +789,12 @@ fn seed_shared_check(
     flags: &settings::Flags,
     worktree: &Path,
     item: &str,
+    required: bool,
 ) -> Result<bool> {
-    if !record::fleet_path(&settings.state_dir)
-        .try_exists()
-        .map_err(|e| shared_unread(item, &e.to_string()))?
+    if !required
+        && !record::fleet_path(&settings.state_dir)
+            .try_exists()
+            .map_err(|e| shared_unread(item, &e.to_string()))?
         && !hosted_publisher(worktree, item)?
     {
         return Ok(false);
@@ -1164,6 +1178,74 @@ fn check_shared(
         check_shared_trial(settings, worktree, item, &send.head, &evidence, holder)?;
     }
     Ok(())
+}
+
+fn check_branch_pull(
+    settings: &Settings,
+    worktree: &Path,
+    send: &SharedSend,
+    pull: &BranchPull,
+) -> Result<()> {
+    let number = pull.number.to_string();
+    let refused = |cause: &str| refuse("push-pr-binding", &[("pr", &number), ("cause", cause)]);
+    if pull.worktree != worktree {
+        return Err(refused("worktree-mismatch"));
+    }
+    if send.transport != PublicationTransport::Branch {
+        return Err(refused("branch-transport-required"));
+    }
+    let publisher = &settings.roots.common;
+    let resolver = crate::repo::resolver(publisher);
+    let forge = crate::repo::forge_origin(&resolver, publisher)
+        .map_err(|_| refused("publisher-repo-unread"))?;
+    let (hostname, repo) = forge
+        .split_once('/')
+        .ok_or_else(|| refused("publisher-repo-invalid"))?;
+    crate::verify::validate_repo(repo).map_err(|_| refused("publisher-repo-invalid"))?;
+    let scope = [
+        ("GH_HOST".into(), hostname.into()),
+        ("GH_REPO".into(), "".into()),
+        ("GITHUB_REPOSITORY".into(), "".into()),
+    ];
+    let mut credentials = crate::watch::github::select_sign_in_for_host(
+        publisher, &scope, hostname,
+    )
+    .map_err(|error| match error {
+        Error::Runtime(ref error) if host::reached_deadline(error) => {
+            refused("credentials-timeout")
+        }
+        _ => refused("credentials-unread"),
+    })?;
+    credentials.extend(scope);
+    let gh = crate::verify::Gh::with_env(Path::new("gh"), credentials)
+        .tagged(TAG)
+        .in_dir(publisher);
+    let head = crate::verify::publication_pull_head(&gh, hostname, repo, pull.number.get())
+        .map_err(refused)?;
+    let crate::verify::wire::Nullable::Present(head_repo) = head.repo else {
+        return Err(refused("pr-head-repo-missing"));
+    };
+    if !head_repo.full_name.eq_ignore_ascii_case(repo) {
+        return Err(refused("pr-head-repo-mismatch"));
+    }
+    let branch = git(worktree, "current-branch", &["branch", "--show-current"])
+        .map_err(|_| refused("branch-unread"))?;
+    if head.branch != branch || publication_branch(&send.reference) != Some(branch.as_str()) {
+        return Err(refused("pr-branch-mismatch"));
+    }
+    for endpoint in &send.repositories {
+        let actual = crate::repo::forge_endpoint(&resolver, endpoint)
+            .map_err(|_| refused("push-destination-unread"))?;
+        if !actual.eq_ignore_ascii_case(&forge) {
+            return Err(refused("push-destination-mismatch"));
+        }
+    }
+    Ok(())
+}
+
+fn active_attempt(doc: &Document) -> Option<&Value> {
+    doc.get("push_attempt")
+        .filter(|attempt| attempt["state"] == "attempted")
 }
 
 /// A record resolved for other arguments would have another item's commits
@@ -2664,7 +2746,7 @@ fn finish_restack_stage(
     clippy::disallowed_methods,
     reason = "read-only help from the exact configured transport in its publication environment"
 )]
-fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
+fn require_shared_check(cli: &Path, cwd: &Path, item: &str, numbered: bool) -> Result<()> {
     let help = host::run_tagged_in(
         TAG,
         "worktree",
@@ -2692,9 +2774,14 @@ fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
             format!("worktree-shared-check-unread: {} {repair}", help.status).trim_end(),
         ));
     }
+    let capability = if numbered {
+        "Managed attempt capability: numbered-pr-v1."
+    } else {
+        "Managed attempt capability: shared-check-v1."
+    };
     if host::stdout_text(&help)
         .lines()
-        .any(|line| line == "Managed attempt capability: shared-check-v1.")
+        .any(|line| line == capability)
     {
         return Ok(());
     }
@@ -3676,7 +3763,20 @@ fn run_resolved(
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let pr_number = match r {
+        RecordPush::Branch { pr_number, .. } => *pr_number,
+        _ => None,
+    };
     let worktree_roots = agent_runtime::settings::roots(&worktree)?;
+    if pr_number.is_some() && worktree_roots.common != settings.roots.common {
+        return Err(refuse(
+            "push-pr-binding",
+            &[
+                ("cause", "worktree-unowned"),
+                ("worktree", &worktree.display().to_string()),
+            ],
+        ));
+    }
     if preserve {
         let common = &worktree_roots.common;
         if *common != settings.roots.common || worktree == *common {
@@ -3704,8 +3804,33 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    // A caller without an item record keeps its attempt in the Git directory.
+    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     if let RecordPush::CheckShared { send, .. } = r {
-        check_shared(settings, &worktree, &item, send, env)?;
+        let standalone;
+        let attempt = if let Some(attempt) = record.as_ref().and_then(active_attempt) {
+            Some(attempt)
+        } else {
+            standalone = state::load(&standalone_path)?;
+            standalone
+                .as_ref()
+                .and_then(|snapshot| active_attempt(&snapshot.doc))
+        };
+        let pull = attempt
+            .and_then(|attempt| attempt.get("branch_pull"))
+            .map(|value| serde_json::from_value::<BranchPull>(value.clone()))
+            .transpose()?;
+        if send.numbered_pr != pull.is_some() {
+            return Err(refuse("push-pr-binding", &[("cause", "attempt-mismatch")]));
+        }
+        // A retiring lane may have stopped reading its mailbox. The PR
+        // check still binds the preservation send without asking peers.
+        if !attempt.is_some_and(|attempt| attempt["preserve"] == true && pull.is_some()) {
+            check_shared(settings, &worktree, &item, send, env)?;
+        }
+        if let Some(pull) = pull {
+            check_branch_pull(settings, &worktree, send, &pull)?;
+        }
         reply.head = Some(send.head.clone());
         return Ok(reply);
     }
@@ -3729,7 +3854,6 @@ fn run_resolved(
     };
     // Keep the existing item-record writer. Callers without an item record
     // retain the same attempt fields beside their worktree's other push state.
-    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     let standalone = if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
         state::load(&standalone_path)?.map(|snapshot| snapshot.doc)
     } else {
@@ -3887,7 +4011,12 @@ fn run_resolved(
                 &[("issue", &item), ("branch", &branch)],
             ));
         }
-        let base = publication_base(&settings.roots.project, &worktree)
+        let publisher = if pr_number.is_some() {
+            &settings.roots.common
+        } else {
+            &settings.roots.project
+        };
+        let base = publication_base(publisher, &worktree)
             .map_err(|cause| refuse("preserve-base-unread", &[("cause", &cause)]))?;
         if base == format!("refs/remotes/origin/{branch}") {
             return Err(refuse("preserve-branch-base", &[("branch", &branch)]));
@@ -4264,6 +4393,13 @@ fn run_resolved(
     if let Some(round) = checkpoint {
         attempt["round"] = serde_json::to_value(round)?;
     }
+    if let Some(number) = pr_number {
+        attempt["branch_pull"] = serde_json::to_value(BranchPull {
+            number,
+            worktree: worktree.clone(),
+        })?;
+        args.push("--numbered-pr".into());
+    }
     args.extend([
         "--record-attempt".into(),
         attempt_path.display().to_string(),
@@ -4275,17 +4411,29 @@ fn run_resolved(
         None,
         locking,
     )?;
-    let cwd = if preserve { common } else { &worktree };
+    let cwd = if preserve || pr_number.is_some() {
+        common
+    } else {
+        &worktree
+    };
     // A retiring lane can save its branch after its watch has stopped
     // reading that mailbox. Preservation does not deliver the change.
-    let shared_check = if preserve {
+    let shared_check = if preserve && pr_number.is_none() {
         Ok(false)
     } else {
-        seed_shared_check(&attempt_path, path, settings, flags, &worktree, &item)
+        seed_shared_check(
+            &attempt_path,
+            path,
+            settings,
+            flags,
+            &worktree,
+            &item,
+            pr_number.is_some(),
+        )
     };
     let mut push = match shared_check.and_then(|seeded| {
         let pushed = if seeded {
-            require_shared_check(cli, cwd, &item)
+            require_shared_check(cli, cwd, &item, pr_number.is_some())
                 .and_then(|()| push_once(cli, cwd, &worktree, &args, preserve))
         } else {
             push_once(cli, cwd, &worktree, &args, preserve)
