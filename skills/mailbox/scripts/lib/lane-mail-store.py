@@ -857,17 +857,18 @@ def read_box(fd, path, files=None):
     return rows, numbers, record, raw[end:]
 
 
-def snapshot(fd, path, dest):
+def snapshot(fd, path, dest, complete=False):
     """Publish one paired snapshot for lane-mail readers."""
     rows, numbers, record, fragment = read_box(fd, path)
-    Path(dest).write_bytes(b"".join(rows) + fragment)
+    Path(dest).write_bytes(b"".join(rows) + (b"" if complete else fragment))
     # lane-mail's terminated-prefix reader decides whether this provisional
     # number becomes readable. Compaction never stores it as a retained row.
-    if fragment:
-        numbers.append(len(rows) + record["dropped"] + 1)
+    count = len(rows) + record["dropped"]
+    if fragment and not complete:
+        count += 1
+        numbers.append(count)
     Path(dest + ".index").write_text("".join(f"{n}\n" for n in numbers))
-    Path(dest + ".header").write_text(
-        f"count={len(rows) + record['dropped'] + bool(fragment)} first={record['first']}\n")
+    Path(dest + ".header").write_text(f"count={count} first={record['first']}\n")
 
 
 def row_metadata(rows, jq_defs):
@@ -1055,7 +1056,7 @@ def main():
         except StoreRefusal as error:
             print(f"{error.key}\x1f{error.path}")
     elif op == "snapshot":
-        snapshot(int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])
+        snapshot(int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], complete=sys.argv[5:] == ["complete"])
     elif op == "cursor-put":
         put_line(Path(sys.argv[2]), int(sys.argv[3]))
     elif op == "origin":

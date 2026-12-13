@@ -372,7 +372,7 @@ gg_dotenv_layer() { # SRC FILE NAME — FILE is the configured source label
 
 gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
                # a present-but-unparseable assignment (callers must propagate)
-  local name="$1" default="$2" line val file src table status matches
+  local name="$1" default="$2" val file src table status matches quote
   # The name is interpolated into ERE patterns below; constrain it to the
   # identifier shape every real key has, so a metacharacter can neither
   # misgrep nor inject pattern syntax.
@@ -448,40 +448,35 @@ gg_setting() { # NAME DEFAULT — resolved value on stdout; nonzero + ::error on
   # order). Keep the source selected above, but check its current contents
   # again in case the file changed since validation.
   while [ "$#" -gt 0 ]; do
-  file="$1"
-  src="$2"
-  shift 2
-  gg_settings_usable "$src" || return 1
-  if [ -f "$src" ]; then
-    table="$(gg_env_table "$src" "$file")" || return 1
-    # Key PRESENCE decides, not value non-emptiness: `NAME = ""` is a real
-    # assignment and must override the built-in default, exactly like a
-    # set-but-empty env var does above. Leading whitespace before a key is
-    # valid TOML, so matching is whitespace-tolerant everywhere — presence,
-    # ambiguity guard and extraction alike.
-    status=0
-    matches="$(printf '%s\n' "$table" | grep -E -- "^[[:space:]]*${name}[[:space:]]*=")" || status=$?
-    [ "$status" -le 1 ] || return 1
-    if [ "$status" -eq 0 ]; then
-      # A re-assigned name is ambiguous — which value wins would be an
-      # accident of read order, so ambiguity is a configuration error.
-      if [ "$(printf '%s\n' "$matches" | grep -c .)" -gt 1 ]; then
+    file="$1"
+    src="$2"
+    shift 2
+    gg_settings_usable "$src" || return 1
+    if [ -f "$src" ]; then
+      table="$(gg_env_table "$src" "$file")" || return 1
+      # A matched assignment can set an empty value. Command substitution
+      # trims the last newline, and each matched line contains the name.
+      status=0
+      matches="$(grep -E -- "^[[:space:]]*${name}[[:space:]]*=" <<<"$table")" || status=$?
+      [ "$status" -le 1 ] || return 1
+      [ "$status" -eq 0 ] || continue
+      if [[ "$matches" == *$'\n'* ]]; then
         gg_message settings-duplicate "$file:$name" "$name is assigned more than once in [env] (each key must be unique in the table)" >&2
         return 1
       fi
-      line="$(printf '%s\n' "$matches" | head -n 1)"
-      # A PRESENT assignment this parser cannot read fails LOUDLY, never
-      # collapses to empty. Each supported string ends at its first
-      # closing delimiter; a quote in a trailing comment stays outside.
-      if ! grep -Eq -- "^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$" <<<"$line"; then
+      # Keep grep's refusal for a matching line with unreadable bytes even
+      # if awk skipped it when parsing the key.
+      if ! grep -Eq -- "^[[:space:]]*${name}[[:space:]]*=[[:space:]]*(\"[^\"\\\\]*\"|'[^']*')[[:space:]]*(#.*)?\$" <<<"$matches"; then
         gg_message settings-string "$file:$name" "unsupported syntax for $name (expected a single-line basic string with no '\"' or '\\', or a literal string with no apostrophe inside)" >&2
         return 1
       fi
-      val="$(printf '%s\n' "$line" | sed -n -e "s/^[[:space:]]*${name}[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*\$/\1/p;t" -e "s/^[[:space:]]*${name}[[:space:]]*=[[:space:]]*'\([^']*\)'.*\$/\1/p")"
-      printf '%s' "$val"
+      val="${matches#*=}"
+      val="${val#"${val%%[![:space:]]*}"}"
+      quote="${val:0:1}"
+      val="${val:1}"
+      printf '%s' "${val%%"$quote"*}"
       return 0
     fi
-  fi
   done
   printf '%s' "$default"
 }

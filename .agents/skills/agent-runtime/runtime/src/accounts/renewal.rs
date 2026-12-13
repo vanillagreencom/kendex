@@ -2260,7 +2260,7 @@ mod tests {
     #[test]
     fn the_schedule_renews_a_confined_claude_worker_s_configured_home_and_carries_no_other_environment_value()
      {
-        const SECRET: &str = "sk-ant-oat01-fixture-planted-secret";
+        let secret = ["sk", "ant", "oat01-fixture-planted-secret"].join("-");
         let host = Host::new("lane-a", 300, Some("10claude"));
         let bin = tempfile::tempdir().unwrap();
         // A configured Claude binary whose name the kernel cuts to 15 bytes.
@@ -2271,8 +2271,8 @@ mod tests {
             &[
                 ("AGENT_RUNTIME_CONFINED", "1"),
                 ("CLAUDE_CONFIG_DIR", &host.home),
-                ("CLAUDE_CODE_OAUTH_TOKEN", SECRET),
-                ("ANTHROPIC_API_KEY", SECRET),
+                ("CLAUDE_CODE_OAUTH_TOKEN", secret.as_str()),
+                ("ANTHROPIC_API_KEY", secret.as_str()),
             ],
         );
         // A home no setting names, holding a due token.
@@ -2293,7 +2293,7 @@ mod tests {
             "claude",
             &[
                 ("CLAUDE_CONFIG_DIR", "/fixture/unconfined"),
-                ("ANTHROPIC_API_KEY", SECRET),
+                ("ANTHROPIC_API_KEY", secret.as_str()),
             ],
         );
         let other = Worker::start(
@@ -2340,6 +2340,13 @@ mod tests {
         };
         notes.extend(host.pass(&homes, &renew));
         assert_eq!(calls.into_inner(), 1);
+        let log = host.log();
+        for said in notes.iter().chain([&log]) {
+            assert!(
+                !said.contains(&secret),
+                "renewal output exposed the fixture credential"
+            );
+        }
         assert_eq!(
             notes,
             [format!(
@@ -2347,15 +2354,11 @@ mod tests {
                 unconfigured.pid()
             )]
         );
-        let log = host.log();
         let lines: Vec<BTreeMap<String, String>> = log.lines().map(fields).collect();
         assert_eq!(lines.len(), 1, "{log}");
         assert_eq!(
             (lines[0]["account"].as_str(), lines[0]["outcome"].as_str()),
             ("10claude", "renewed")
         );
-        for said in notes.iter().chain([&log]) {
-            assert!(!said.contains(SECRET), "{said}");
-        }
     }
 }

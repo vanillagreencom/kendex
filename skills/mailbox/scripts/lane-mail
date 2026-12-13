@@ -2414,7 +2414,7 @@ lm_host_busy() { # STATUS ERR_FILE
 # Fetch REMOTE_PATH into DEST, empty when the mailbox does not exist yet. A
 # failed single read probes the host before accepting absence.
 LM_FETCH_ABSENT=0
-lm_fetch() { # REMOTE_PATH DEST — LM_FETCH_ABSENT 1 where the file was not there
+lm_fetch() { # REMOTE_PATH DEST [complete] — LM_FETCH_ABSENT 1 where the file was not there
   local rc=0
   LM_FETCH_ABSENT=0
   : >"$2" || refuse write-failed "$2"
@@ -2423,9 +2423,9 @@ lm_fetch() { # REMOTE_PATH DEST — LM_FETCH_ABSENT 1 where the file was not the
     case "$1" in
       "$TO_LANE" | "$TO_OVERSEER")
         if [ "${LM_HELD_PATH:-}" = "$1" ]; then
-          lm_store snapshot 9 "$1" "$2"
+          lm_store snapshot 9 "$1" "$2" "${3:-raw}"
         else
-          lm_locked 8 "$1" lm_store snapshot 8 "$1" "$2"
+          lm_locked 8 "$1" lm_store snapshot 8 "$1" "$2" "${3:-raw}"
         fi
         return "$?" ;;
     esac
@@ -2492,6 +2492,16 @@ lm_terminated() { # SRC DEST
     if [ -f "$1.header" ]; then
       awk '{ sub(/^count=/, "", $1); printf "count=%d %s\n", $1 - 1, $2 }' <"$1.header" >"$2.header" || refuse file-unreadable "$1"
     fi
+  fi
+}
+
+lm_event_snapshot() { # PATH RAW DEST
+  if [ "$HOST" -eq 0 ]; then
+    lm_fetch "$1" "$3" complete
+    [ "$LM_FETCH_ABSENT" -eq 0 ] || : >"$3.index" || refuse file-unreadable "$3"
+  else
+    lm_fetch "$1" "$2"
+    lm_terminated "$2" "$3"
   fi
 }
 
@@ -4049,12 +4059,10 @@ case "$VERB" in
       AFTER="${AFTER:-0}"
       lm_after "$AFTER"
       case "$EVENT_BOX" in to-lane) EVENT_FILE="$TO_LANE" ;; to-overseer) EVENT_FILE="$TO_OVERSEER" ;; esac
-      lm_fetch "$EVENT_FILE" "$WORK_DIR/events.raw"
-      lm_terminated "$WORK_DIR/events.raw" "$WORK_DIR/events.jsonl"
+      lm_event_snapshot "$EVENT_FILE" "$WORK_DIR/events.raw" "$WORK_DIR/events.jsonl"
       OUTBOUND=""
       if [ "$ITEM:$EVENT_BOX" = overseer:to-lane ]; then
-        lm_fetch "$TO_OVERSEER" "$WORK_DIR/outbound.raw"
-        lm_terminated "$WORK_DIR/outbound.raw" "$WORK_DIR/outbound.jsonl"
+        lm_event_snapshot "$TO_OVERSEER" "$WORK_DIR/outbound.raw" "$WORK_DIR/outbound.jsonl"
         OUTBOUND="$WORK_DIR/outbound.jsonl"
       fi
       EVENT_FLOOR="$AFTER"
@@ -4080,10 +4088,8 @@ case "$VERB" in
       fi
       exit 0
     fi
-    lm_fetch "$TO_OVERSEER" "$WORK_DIR/over.raw"
-    lm_terminated "$WORK_DIR/over.raw" "$WORK_DIR/over.jsonl"
-    lm_fetch "$TO_LANE" "$WORK_DIR/lane.raw"
-    lm_terminated "$WORK_DIR/lane.raw" "$WORK_DIR/lane.jsonl"
+    lm_event_snapshot "$TO_OVERSEER" "$WORK_DIR/over.raw" "$WORK_DIR/over.jsonl"
+    lm_event_snapshot "$TO_LANE" "$WORK_DIR/lane.raw" "$WORK_DIR/lane.jsonl"
     lm_objects "$WORK_DIR/over.jsonl" to-overseer || refuse file-unreadable "$TO_OVERSEER"
     lm_objects "$WORK_DIR/lane.jsonl" to-lane || refuse file-unreadable "$TO_LANE"
     ;;

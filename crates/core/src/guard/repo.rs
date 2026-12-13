@@ -70,14 +70,6 @@ pub(crate) fn english(hardened: Hardened) -> Hardened {
 
 /// One path out of git, as the bytes git wrote.
 ///
-/// Asked one path at a time, because two paths in one `rev-parse` come back
-/// as two lines. A checkout whose
-/// name contains a newline — legal on Unix, and a name a person can create —
-/// could shift the second answer onto part of the first. Read as bytes because
-/// `from_utf8_lossy`
-/// turns any byte that is not UTF-8 into U+FFFD, which is not a filename: the
-/// canonicalize below would then fail with a diagnostic naming a path nobody has.
-///
 /// git terminates the answer with exactly one newline, which is the only
 /// byte removed.
 fn one_path(dir: &Path, flag: &str) -> Result<Option<PathBuf>> {
@@ -93,6 +85,41 @@ fn one_path(dir: &Path, flag: &str) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     path_from(bytes, flag).map(Some)
+}
+
+fn checkout_paths(dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let output = english(Hardened::git(
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--absolute-git-dir",
+        ],
+        Some(dir),
+    ))
+    .run()
+    .ok()?;
+    if !output.status.success() || !output.stderr.is_empty() || output.stdout.contains(&0) {
+        return None;
+    }
+    // Git emits these paths in flag order with one LF after each. An LF in
+    // any path adds a row, so the individual reads must handle that case.
+    let mut paths = output
+        .stdout
+        .strip_suffix(b"\n")?
+        .split(|byte| *byte == b'\n');
+    let (Some(worktree), Some(common), Some(git_dir), None) =
+        (paths.next(), paths.next(), paths.next(), paths.next())
+    else {
+        return None;
+    };
+    if worktree.is_empty() || common.is_empty() || git_dir.is_empty() {
+        return None;
+    }
+    let worktree = path_from(worktree.to_vec(), "--show-toplevel").ok()?;
+    let common = path_from(common.to_vec(), "--git-common-dir").ok()?;
+    let git_dir = path_from(git_dir.to_vec(), "--absolute-git-dir").ok()?;
+    (worktree.is_absolute() && git_dir.is_absolute()).then_some((worktree, common, git_dir))
 }
 
 /// The bytes git wrote, as a path.
@@ -171,11 +198,14 @@ impl Repo {
                 ),
             )
         };
-        let Some(worktree) = one_path(dir, "--show-toplevel")? else {
-            return Err(guard_err("hooks", "not inside a git repository"));
-        };
-        let Some(common) = one_path(dir, "--git-common-dir")? else {
-            return Err(no_work_tree());
+        let (worktree, common, git_dir) = match checkout_paths(dir) {
+            Some((worktree, common, git_dir)) => (worktree, common, Some(git_dir)),
+            None => {
+                let worktree = one_path(dir, "--show-toplevel")?
+                    .ok_or_else(|| guard_err("hooks", "not inside a git repository"))?;
+                let common = one_path(dir, "--git-common-dir")?.ok_or_else(no_work_tree)?;
+                (worktree, common, None)
+            }
         };
         let worktree = worktree
             .canonicalize()
@@ -196,8 +226,9 @@ impl Repo {
         // Absolute from git, so there is no second reading of what a
         // relative answer is relative to: `--git-common-dir` above already
         // needs that rule, and one of them is enough.
-        let Some(git_dir) = one_path(dir, "--absolute-git-dir")? else {
-            return Err(no_work_tree());
+        let git_dir = match git_dir {
+            Some(git_dir) => git_dir,
+            None => one_path(dir, "--absolute-git-dir")?.ok_or_else(no_work_tree)?,
         };
         let git_dir = git_dir
             .canonicalize()

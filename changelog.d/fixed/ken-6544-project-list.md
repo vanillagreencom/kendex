@@ -1,0 +1,1 @@
+- `kendex project list --json` starts fewer Git processes when checking registered worktrees.
