@@ -653,6 +653,8 @@ pub(super) enum Launch<'r> {
     Relaunch(PathSet<'r>),
     /// Paths a running lane adds, bound when it was admitted.
     Added,
+    /// The heartbeat rechecks normalized paths as an addition.
+    RefusedPaths,
     /// Paths recorded for a stopped or parked lane while it yields.
     BeforeRelaunch,
 }
@@ -662,7 +664,9 @@ impl<'r> Admission<'r> {
     fn checkout(&self) -> Option<&'r Path> {
         match self.launch {
             Launch::First(checkout) => Some(checkout),
-            Launch::Relaunch(_) | Launch::Added | Launch::BeforeRelaunch => None,
+            Launch::Relaunch(_) | Launch::Added | Launch::RefusedPaths | Launch::BeforeRelaunch => {
+                None
+            }
         }
     }
 
@@ -2160,6 +2164,18 @@ fn judge_relaunch_holds(
         alert_verdicts: &[],
         triage_decisions: None,
     };
+    if heartbeat.is_some()
+        && let Some(ask) = record.refused_path_ask()
+    {
+        let scope = union(in_scope, &ask.in_scope);
+        let refused = Admission {
+            in_scope: &scope,
+            paths: &ask.paths,
+            launch: Launch::RefusedPaths,
+            ..a
+        };
+        judge(path, lanes, intents, &refused, env, host)?;
+    }
     judge(path, lanes, intents, &a, env, host).map(drop)
 }
 
@@ -2173,9 +2189,13 @@ pub(super) fn judge(
     env: &Env,
     host: &Host,
 ) -> Result<Judged> {
-    judge_with_scope(path, lanes, intents, a, None, env, host)
+    judge_with_scope(path, lanes, intents, a, None, env, host, drop)
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "path admission remembers the adjudicated candidate when the shared holder judgement refuses it"
+)]
 fn judge_with_scope(
     path: &Path,
     lanes: &[Lane],
@@ -2184,6 +2204,7 @@ fn judge_with_scope(
     in_scope: Option<Vec<String>>,
     env: &Env,
     host: &Host,
+    on_overlap: impl FnOnce(Vec<String>),
 ) -> Result<Judged> {
     let unreadable = |read: &'static str, cause: String| Error::TouchedUnreadable {
         item: a.item.to_owned(),
@@ -2203,8 +2224,9 @@ fn judge_with_scope(
     let mut blocked = None;
     let mut approved = None;
     // `relaunch_held` owns the tracker reads for relaunch.
+    let recorded = matches!(a.launch, Launch::Relaunch(_) | Launch::RefusedPaths);
     if let Some(tracker) = a.tracker
-        && !matches!(a.launch, Launch::Relaunch(_))
+        && !recorded
     {
         require_tracker_read(a.heartbeat, tracker, "item")?;
         let reads = reads("item")?;
@@ -2323,7 +2345,7 @@ fn judge_with_scope(
         range_paths = (reads.range_paths)(&reads.clis, dir, range)
             .map_err(|c| unreadable("classification", c))?;
     }
-    let checkout_paths = if matches!(a.launch, Launch::Relaunch(_)) {
+    let checkout_paths = if recorded {
         a.paths.to_vec()
     } else {
         checkout_touched(
@@ -2353,7 +2375,7 @@ fn judge_with_scope(
     };
     let candidate = match a.launch {
         Launch::Relaunch(paths) => paths,
-        Launch::First(_) | Launch::Added => PathSet::included(&touched),
+        Launch::First(_) | Launch::Added | Launch::RefusedPaths => PathSet::included(&touched),
         Launch::BeforeRelaunch => {
             return Ok(Judged {
                 touched,
@@ -2659,6 +2681,7 @@ fn judge_with_scope(
         }
     }
     if let Some((file, holder)) = overlaps.first() {
+        on_overlap(touched);
         return Err(Error::LaunchOverlap {
             item: a.item.to_owned(),
             file: file.clone(),
@@ -2825,6 +2848,7 @@ pub(super) fn record(path: &Path, doc: &mut Document, index: usize, judged: &Jud
     record::set(lane, "in_scope", serde_json::to_value(&judged.in_scope)?);
     record::delete(lane, state::UNBOUNDED);
     record::delete(lane, PATHS_ADMITTED_AT);
+    record::delete(lane, state::REFUSED_PATH_ASK);
     Lane::write_shared_paths(lane, &Default::default())?;
     Ok(())
 }
@@ -3047,7 +3071,7 @@ pub(super) fn judge_writing_relaunch<'a>(
     let standing = previous.in_scope.as_deref().unwrap_or_default();
     let scope =
         RelaunchScope::of(a, standing)?.map_or_else(|| standing.to_vec(), |scope| scope.effective);
-    let judged = judge_with_scope(path, lanes, intents, a, Some(scope), env, host)?;
+    let judged = judge_with_scope(path, lanes, intents, a, Some(scope), env, host, drop)?;
     if let Some(join) = &judged.join {
         // A carrier cannot take the commits already in this worktree.
         return Err(join.refusal(a.item));
@@ -4569,7 +4593,8 @@ pub(super) fn admit_paths(
         cause,
     })?;
     let in_scope = union(&standing_scope, &requested_scope);
-    let judged = judge(
+    let mut refused_paths = Vec::new();
+    let judged = judge_with_scope(
         path,
         &lanes,
         &intents,
@@ -4588,9 +4613,30 @@ pub(super) fn admit_paths(
             alert_verdicts: &[],
             triage_decisions: doc.get("triage_decisions"),
         },
+        None,
         env,
         host,
-    )?;
+        |paths| refused_paths = paths,
+    );
+    let judged = match judged {
+        Ok(judged) => judged,
+        Err(error) => {
+            if matches!(error, Error::LaunchOverlap { .. })
+                && let Some(index) = position
+            {
+                let ask = state::RefusedPathAsk {
+                    paths: refused_paths,
+                    in_scope: requested_scope,
+                };
+                record::set(
+                    lane_doc_mut(path, doc, index)?,
+                    state::REFUSED_PATH_ASK,
+                    serde_json::to_value(ask)?,
+                );
+            }
+            return Err(error);
+        }
+    };
     let Some(index) = position else {
         return Ok(PathsAdmitted {
             lane: None,
@@ -4663,6 +4709,7 @@ pub(super) fn admit_paths(
         checkout,
     )?;
     stamp_admitted_paths(lane, &added, env)?;
+    record::delete(lane, state::REFUSED_PATH_ASK);
     Lane::write_shared_paths(lane, &shared)?;
     write_carried(lane, carried, &touched, &judged.in_scope)?;
     recorded_paths(path, doc, index)

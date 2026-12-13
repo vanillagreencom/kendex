@@ -411,6 +411,7 @@ A first `launch-lane` appends the record `{item, tracker, repo, harness, window,
 | `touched` | The array of included path identities. |
 | `touched_excluded` | The optional array of releases after narrowing. |
 | `touched_checkout` | Physical edit permissions that differ from the canonical path set. |
+| `refused_path_ask` | The normalized `paths` and `in_scope` of an addition refused for overlap. The heartbeat checks them when judging a relaunch. A later admitted addition or a replacement launch path set clears this field. |
 | `carrier_shared` | Entries the carrier holds alongside a carried item, under `touched`, `in_scope` or `checkout`. |
 | `paths_admitted_at` | The last admission time in epoch seconds, keyed by path identity. |
 | `in_scope` | Shared paths left out of the overlap judgement. See [lane-launch.md § Shared files](../references/lane-launch.md#shared-files) for admission inputs and publication checks. |
