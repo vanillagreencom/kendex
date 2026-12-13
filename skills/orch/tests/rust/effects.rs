@@ -8887,7 +8887,7 @@ fn a_launch_builds_its_installs_runtimes_before_the_window_and_a_failed_build_op
 #[cfg(target_os = "linux")]
 fn a_confined_launch_s_setup_that_writes_the_home_or_the_shared_cache_is_refused_both_and_opens_no_window()
  {
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, _) = outside_tmp();
     let server = Server::start(dir.path(), "fleet");
     let mut runner = Runner::new(&server, "stub-confirm");
     runner.init_fleet();
@@ -18839,6 +18839,7 @@ if [[ ${1:-} == --print ]]; then
   printf '%s' '{"status":"projected","provider":"openai-codex","access":"fixture-codex","endpoint":"https://codex.example","models":[{"id":"fixture-model","api":"openai-codex-responses","baseUrl":"https://codex.example"}]}' > "$KENDEX_PI_SIGN_IN_REPLY"
   exit 0
 fi
+if [[ ${PROBE_PI_FAIL:-} == 1 ]]; then exit 1; fi
 while (( $# )); do
   case $1 in
     --session-dir) session_dir=$2; shift;;
@@ -18910,6 +18911,24 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
     );
     assert_eq!(world.server.panes().len(), 1);
 
+    let backing_root = home.join(".cache/kendex/pi-sign-in");
+    world.probe_env("PROBE_PI_FAIL", "1");
+    let failed = effect_report(
+        &world
+            .runner
+            .op_fleet(&request("KEN-6007", "openai-codex/fixture-model")),
+    );
+    world.probe_env("PROBE_PI_FAIL", "0");
+    assert_eq!(failed["intent"]["outcome"], "failed", "{failed}");
+    let failed_seat = Path::new(failed["intent"]["seat_view"].as_str().unwrap());
+    let failed_backing = agent_runtime::confine::pi_sign_in_backing(
+        &backing_root,
+        &failed_seat.with_file_name("grants.json"),
+    );
+    assert!(world.probe("KEN-6007", 1).contains("access=present"));
+    assert!(!failed_backing.exists(), "{failed}");
+    assert!(!failed_seat.exists(), "{failed}");
+
     let launch = world.launch(&request("KEN-6009", "openai-codex/fixture-model"));
     assert_eq!(
         launch["lane"]["pi_session_dir"],
@@ -18936,7 +18955,6 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
     );
     assert!(!launch.to_string().contains("fixture-codex"));
 
-    let backing_root = home.join(".cache/kendex/pi-sign-in");
     let seat_dir = Path::new(launch["intent"]["seat_view"].as_str().unwrap());
     let grants_file = seat_dir.with_file_name("grants.json");
     let backing = agent_runtime::confine::pi_sign_in_backing(&backing_root, &grants_file);
@@ -18947,15 +18965,78 @@ if ! (: >> "$projected/access") 2>/dev/null; then echo projection=read-only; fi
     ));
     let access =
         agent_runtime::launch::shell_quote(&backing.join("files/access").display().to_string());
-    world.probe_env("PROBE_RUN", &format!(
-        "if [ -r {access} ]; then echo other-pi-projection=visible; else echo other-pi-projection=hidden; fi"
-    ));
+    let pi_pid = harness_pid(&world.runner, "KEN-6009");
+    let host_pid = std::process::id();
+    world.probe_env(
+        "PROBE_RUN",
+        &format!(
+            r#"
+if [ -r {access} ]; then echo other-pi-projection=visible; else echo other-pi-projection=hidden; fi
+readlink /proc/self/root >/dev/null && echo own-process-view=readable
+for pid in {host_pid} {pi_pid}; do
+  if [ -r "/proc/$pid/comm" ] && ! readlink "/proc/$pid/root" >/dev/null 2>&1; then
+    echo "process-$pid-view=denied"
+  fi
+done
+"#
+        ),
+    );
     let mut observer = launch_request("KEN-6010", &worktree);
     observer["desktop"] = json!(true);
     let second = world.launch(&observer);
     assert_eq!(second["intent"]["observation"]["desktop"], true);
     let probe = world.probe("KEN-6010", 1);
     assert!(probe.contains("other-pi-projection=hidden"), "{probe}");
+    assert!(probe.contains("own-process-view=readable"), "{probe}");
+    for pid in [host_pid, pi_pid] {
+        assert!(
+            probe.contains(&format!("process-{pid}-view=denied")),
+            "{probe}"
+        );
+    }
+
+    let pane = launch["lane"]["launch"]["pane"].as_str().unwrap();
+    let stopped = tmux(&world.server.socket, &["kill-pane", "-t", pane]);
+    assert!(stopped.status.success(), "{}", stderr(&stopped));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live(pi_pid) {
+        assert!(Instant::now() < deadline, "Pi did not exit");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut fleet = world.runner.fleet();
+    fleet["controller"] = json!({"server_socket": world.server.socket});
+    world.runner.write_fleet(&fleet);
+    let resumed = relaunch(&world.runner, world.dir.path(), "KEN-6009", &[]);
+    let line = String::from_utf8_lossy(&resumed.stdout);
+    assert!(resumed.status.success(), "{line} {}", stderr(&resumed));
+    assert!(
+        line.starts_with("resumed item=KEN-6009 route=resume "),
+        "{line}"
+    );
+    world.probe("KEN-6009", 2);
+    assert_eq!(std::fs::read_dir(&session_dir).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&transcript)
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+    assert_eq!(
+        world.runner.fleet()["lanes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|lane| lane["item"] == "KEN-6009")
+            .unwrap()["session_id"],
+        "fixture-id"
+    );
+    effect_report(&world.runner.op_fleet(&terminal_close("KEN-6009")));
+    assert!(!backing.exists(), "normal close left the Pi backing");
+    assert!(
+        transcript.is_file(),
+        "normal close removed the native transcript"
+    );
 }
 
 #[test]

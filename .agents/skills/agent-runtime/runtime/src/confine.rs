@@ -58,8 +58,10 @@ pub const WRAPPER: &str = "bwrap";
 /// `/dev` and `/proc`, a private `/tmp`; the wrapper's whole tree ends when
 /// its parent does. No new session (the harness keeps its terminal, so the
 /// observer finds it in the pane's foreground group) and no pid namespace
-/// (the observer reads it below the pane's process); the network is shared.
-const BASE: [&str; 10] = [
+/// (the observer reads it below the pane's process). A separate user
+/// namespace protects process views across the boundary. The network is shared.
+const BASE: [&str; 11] = [
+    "--unshare-user",
     "--die-with-parent",
     "--ro-bind",
     "/",
@@ -2062,7 +2064,7 @@ fn credential_masks() -> impl Iterator<Item = (PathBuf, Result<Option<Credential
     )
 }
 
-fn pi_sign_in_path() -> Option<PathBuf> {
+pub fn pi_sign_in_path() -> Option<PathBuf> {
     // Use the user's normal Kendex cache root consistently across launches.
     // A lane's XDG cache override must not move the host credential mask.
     std::env::home_dir()

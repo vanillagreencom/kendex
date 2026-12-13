@@ -2825,31 +2825,55 @@ pub(crate) fn remove_token(path: &Path) -> Result<()> {
     reason = "the close removes the lane's own backing directories after its processes stop"
 )]
 pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<()> {
-    let failed = |cause: &str| {
+    let failed = |path: &Path, cause: &str| {
         refused(
             "grant-view-remove-failed",
             &[("path", &path.display().to_string()), ("cause", cause)],
         )
     };
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(failed(&e.to_string())),
-        Ok(meta) if !meta.is_dir() => return Err(failed("not-a-folder")),
-        Ok(_) => {}
-    }
-    let root = std::fs::canonicalize(mail_root).map_err(|e| failed(&e.to_string()))?;
+    let root = match std::fs::canonicalize(mail_root) {
+        Ok(root) => root,
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(failed(path, &e.to_string())),
+    };
     let item = crate::marker::item_name(item)?;
-    let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
-    if !path.starts_with(&root)
-        || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
-    {
-        return Err(failed("outside-mailbox"));
+    let expected = folder(&root, item).join(SEAT_VIEWS);
+    if path != expected || !path.starts_with(&root) {
+        return Err(failed(path, "outside-mailbox"));
     }
-    let physical = std::fs::canonicalize(path).map_err(|e| failed(&e.to_string()))?;
-    if physical != path {
-        return Err(failed("linked-parent"));
+    let checked = |path: &Path| {
+        match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(failed(path, &e.to_string())),
+            Ok(meta) if !meta.is_dir() => return Err(failed(path, "not-a-folder")),
+            Ok(_) => {}
+        }
+        let physical = std::fs::canonicalize(path).map_err(|e| failed(path, &e.to_string()))?;
+        if physical != path {
+            return Err(failed(path, "linked-parent"));
+        }
+        Ok(true)
+    };
+    let view_exists = checked(path)?;
+    // This receipt identifies the slot held by the launch or close intent.
+    // The Pi backing can still stand after the mailbox view was removed.
+    if let Some(root) = agent_runtime::confine::pi_sign_in_path() {
+        let backing =
+            agent_runtime::confine::pi_sign_in_backing(&root, &path.with_file_name(GRANTS_FILE));
+        if checked(&backing)? {
+            std::fs::remove_dir_all(&backing).map_err(|e| failed(&backing, &e.to_string()))?;
+        }
     }
-    std::fs::remove_dir_all(path).map_err(|e| failed(&e.to_string()))
+    if view_exists {
+        std::fs::remove_dir_all(path).map_err(|e| failed(path, &e.to_string()))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -83,6 +83,7 @@ This package owns launch, account selection under the caller's policy, session i
 A launch intent that names `grants` runs the harness inside a kernel boundary. On Linux the runtime runs it under `bwrap`:
 
 - The whole tree is read-only, with a private `/tmp`.
+- Each wrapper has its own Linux user namespace. The shared PID namespace lets the controller identify the pane's harness process.
 - Every process the harness starts runs inside too.
 - A controller's intent names no grants, so a controller runs unconfined.
 
