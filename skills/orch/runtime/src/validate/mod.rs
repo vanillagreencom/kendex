@@ -976,6 +976,7 @@ fn conflict_source(
     worktree: &Path,
     head: &str,
     declaration: &crate::ops::proof::Declaration,
+    stages: &[Stage],
 ) -> Result<Option<String>> {
     let runs = files::runs(worktree)?;
     let mut judged = std::collections::BTreeSet::new();
@@ -988,7 +989,7 @@ fn conflict_source(
         {
             continue;
         }
-        if crate::ops::push::conflict_source_passed(worktree, candidate, declaration)? {
+        if crate::ops::push::conflict_source_passed(worktree, candidate, declaration, stages)? {
             return Ok(Some(candidate.to_owned()));
         }
     }
@@ -1009,10 +1010,10 @@ fn narrow_conflict(
     worktree: &Path,
     base: &str,
     branch: &Classified,
-    ci_event: &str,
+    stages: &[Stage],
     log: &mut String,
 ) -> Option<Narrowed> {
-    match comparison(settings, scratch, worktree, base, branch, ci_event, log) {
+    match comparison(settings, scratch, worktree, base, branch, stages, log) {
         Ok(narrowed) => {
             log.push_str(&format!(
                 "restack-conflict-source: head={} narrowed=true comparison={}\n",
@@ -1054,7 +1055,7 @@ fn comparison(
     worktree: &Path,
     base: &str,
     branch: &Classified,
-    ci_event: &str,
+    stages: &[Stage],
     log: &mut String,
 ) -> std::result::Result<Narrowed, Whole> {
     let whole = |source: &str, cause: String| Whole {
@@ -1080,18 +1081,15 @@ fn comparison(
         Err(error) => return Err(unread(log, "", "head", error)),
     };
     let declaration = crate::ops::proof::Declaration::of(&settings.validate);
-    let (source, requires_pass) = match conflict_source(worktree, &head, &declaration) {
+    let (source, requires_pass) = match conflict_source(worktree, &head, &declaration, stages) {
         Ok(Some(source)) => (source, true),
         // The queue checks the whole tree even when the pre-restack head
         // has no worker pass.
-        Ok(None) if ci_event == "merge_group" => {
-            match crate::ops::push::pre_restack_head(worktree, &head) {
-                Ok(Some(source)) => (source, false),
-                Ok(None) => return Err(whole("", "no-source".to_owned())),
-                Err(error) => return Err(unread(log, "", "pre-restack-head", error)),
-            }
-        }
-        Ok(None) => return Err(whole("", "no-source".to_owned())),
+        Ok(None) => match crate::ops::push::pre_restack_head(worktree, &head) {
+            Ok(Some(source)) => (source, false),
+            Ok(None) => return Err(whole("", "no-source".to_owned())),
+            Err(error) => return Err(unread(log, "", "pre-restack-head", error)),
+        },
         Err(error) => return Err(unread(log, "", "source", error)),
     };
     // Exit 1 is a merge with conflicts, whose tree merge-tree still writes.
@@ -1394,7 +1392,7 @@ impl CiFallback {
             CiFallback::RulesUnread => "rules-unread",
             CiFallback::ContextUnrequired => "context-unrequired",
             CiFallback::SelectionUndeclared => RANGE_WORKER,
-            CiFallback::SelectionUnread => "selection-unread",
+            CiFallback::SelectionUnread => SELECTION_UNREAD,
         }
     }
 
@@ -1418,6 +1416,7 @@ impl CiFallback {
 
 /// On a scoped CI record this marks the range command in place of the selector.
 pub(crate) const RANGE_WORKER: &str = "selection-undeclared";
+pub(crate) const SELECTION_UNREAD: &str = "selection-unread";
 
 /// Whether a recorded `ci-fallback` cause says required CI declined the
 /// snapshot its run validated. A word this table does not hold is no
@@ -1840,6 +1839,19 @@ pub(crate) fn conflict_deferral_admitted(
     let has_selector = settings.validate.selection_cmd.is_some();
     let (admission, class) =
         conflict_ci_admission(settings, worktree, head, base, env, has_selector)?;
+    Ok(matches!(
+        admission,
+        CiAdmission::Admitted { event, target_sha, preview_only }
+            if event == expected_event && target_sha == base && (!has_selector || preview_only)
+    ) && conflict_snapshot_matches(worktree, head, base, &class)?)
+}
+
+fn conflict_snapshot_matches(
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    class: &Classified,
+) -> Result<bool> {
     let tree = git(
         worktree,
         "restack-tree",
@@ -1853,11 +1865,7 @@ pub(crate) fn conflict_deferral_admitted(
     )?;
     // The classifier snapshots the checkout. Only the committed candidate
     // will reach transport, so its tree must be the one admitted.
-    Ok(matches!(
-        admission,
-        CiAdmission::Admitted { event, target_sha, preview_only }
-            if event == expected_event && target_sha == base && (!has_selector || preview_only)
-    ) && class.base.as_deref() == Some(base)
+    Ok(class.base.as_deref() == Some(base)
         && tree.as_deref().map(str::trim) == Some(class.tree.as_str()))
 }
 
@@ -1893,8 +1901,23 @@ pub(crate) fn conflict_range_admitted(
     if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
         return Ok(false);
     }
-    let (admission, _) = conflict_ci_admission(settings, worktree, head, base, env, false)?;
-    Ok(conflict_queue(&admission).is_some_and(|(target, _)| target == base))
+    conflict_queue_worker_admitted(settings, worktree, head, base, env)
+}
+
+/// A standalone merge-group worker can carry a narrowed comparison. Its
+/// own record cannot move a pull-request branch onto that legacy route.
+pub(crate) fn conflict_queue_worker_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+) -> Result<bool> {
+    let (admission, class) = conflict_ci_admission(settings, worktree, head, base, env, false)?;
+    Ok(
+        conflict_queue(&admission).is_some_and(|(target, _)| target == base)
+            && conflict_snapshot_matches(worktree, head, base, &class)?,
+    )
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -2071,7 +2094,13 @@ fn settle(
     let mut ci_fallback: Option<CiFallback> = None;
     let mut ci_event = String::new();
     let mut previewed = false;
-    let mut preview_only = matches!(source, RunSource::Admitted { checkpoint: true });
+    let mut preview_only = matches!(
+        source,
+        RunSource::Admitted {
+            checkpoint: true,
+            ..
+        }
+    );
     let mut deferred = false;
     let mut merge_group_conflict = false;
     let mut preview = Preview::default();
@@ -2095,7 +2124,14 @@ fn settle(
         let has_selector = settings.validate.selection_cmd.is_some();
         let may_defer_selector = has_selector
             && (req.restack_conflict
-                || (!req.restack && matches!(source, RunSource::Admitted { checkpoint: false })));
+                || (!req.restack
+                    && matches!(
+                        source,
+                        RunSource::Admitted {
+                            checkpoint: false,
+                            ..
+                        }
+                    )));
         let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
         if req.restack_conflict
             && let CiAdmission::Admitted {
@@ -2140,7 +2176,10 @@ fn settle(
                             worktree,
                             &round_class_base,
                             &class,
-                            &ci_event,
+                            match source {
+                                RunSource::Admitted { stages, .. } => stages,
+                                RunSource::Standalone | RunSource::Publication { .. } => &[],
+                            },
                             &mut log,
                         )
                     {
@@ -2443,8 +2482,13 @@ pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
 #[derive(Clone, Copy)]
 enum RunSource<'a> {
     Standalone,
-    Publication { head: &'a str },
-    Admitted { checkpoint: bool },
+    Publication {
+        head: &'a str,
+    },
+    Admitted {
+        checkpoint: bool,
+        stages: &'a [Stage],
+    },
 }
 
 /// Resolve the run from the declaration and the worktree, reading
@@ -3349,7 +3393,10 @@ fn start_admitted(
             &worktree,
             &stages,
             req,
-            RunSource::Admitted { checkpoint },
+            RunSource::Admitted {
+                checkpoint,
+                stages: &stages,
+            },
             env,
         )?;
         resolved.excused = round_stage

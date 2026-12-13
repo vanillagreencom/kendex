@@ -6156,11 +6156,10 @@ fn conflict_restacks_use_local_validation_when_no_worker_selection_can_run() {
     }
 }
 
-#[test]
-fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
+fn required_pr_conflict() -> (World, (String, String, String), String, String, String) {
     let w = World::lane();
     let main = w.root.join("main");
-    let (path, replies, log) = ci_world(&w, "required");
+    let ci = ci_world(&w, "required");
     let settings = format!(
         "{PER_PUSH_SETTINGS}WORKTREE_DEFAULT_BRANCH = \"main\"\nWORKTREE_BASE_DIR = \"../trees\"\n"
     );
@@ -6173,7 +6172,7 @@ fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
     git(&main, &["commit", "-qam", "upstream"]);
     git(&main, &["push", "-q", "origin", "main"]);
     let base = git(&main, &["rev-parse", "HEAD"]);
-    move_ci_target(&replies, &base);
+    move_ci_target(&ci.1, &base);
     let mut state = w.state();
     state["dev_round_id"] = Value::Null;
     w.write_state(&state);
@@ -6189,10 +6188,16 @@ fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
     git(&w.worktree, &["add", "source.rs"]);
     let landed = restack(&["restack", "continue", ITEM_ID]);
     assert!(landed.status.success(), "{}", stderr(&landed));
-    let head = w.head();
-    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
     let marker = w.worktree.join(format!("tmp/restack-conflict-{ITEM_ID}"));
     fs::write(&marker, "conflict\n").unwrap();
+    (w, ci, base, fork, original)
+}
+
+#[test]
+fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
+    let (w, (path, replies, log), base, fork, original) = required_pr_conflict();
+    let head = w.head();
+    let tree = git(&w.worktree, &["rev-parse", "HEAD^{tree}"]);
     let check = "touch tmp/local-check-ran; exit 1";
     let extra = [
         ("PATH", path.as_str()),
@@ -6282,6 +6287,117 @@ fn required_pr_ci_without_a_selector_publishes_the_pinned_conflict_candidate() {
 }
 
 #[test]
+fn an_unread_pr_selector_preview_cannot_publish_a_passing_conflict_range() {
+    let (w, (path, replies, log), base, _, original) = required_pr_conflict();
+    let head = w.head();
+    let extra = [
+        ("PATH", path.as_str()),
+        ("GH_FAKE_REPLIES", replies.as_str()),
+        ("GH_FAKE_LOG", log.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+        (
+            "DEV_VALIDATE_RANGE_CMD",
+            "echo 'validate: lanes=range selection=all'",
+        ),
+        (
+            "DEV_VALIDATE_SELECTION_CMD",
+            "if test \"$DEV_VALIDATE_SCOPED\" = true; then echo 'validate: lanes=selector selection=all'; else exit 1; fi",
+        ),
+    ];
+    let ordinary = w.local(&["--validate-mode", "range", "--base", &base], &extra);
+    let conflict = w.admitted_conflict_run(&base, &extra);
+    let rejected_dir = directory(&conflict);
+    for run in [ordinary, conflict] {
+        assert!(run.status.success(), "{} {}", text(&run), stderr(&run));
+        let record = read_record(&w, &directory(&run));
+        assert_eq!(field(&record, "verdict"), "pass", "{record}");
+        assert_eq!(
+            field(&record, "ci-fallback"),
+            "selection-unread",
+            "{record}"
+        );
+        assert_eq!(field(&record, "lanes"), "range", "{record}");
+    }
+    let publish = w.op(
+        &json!({"op":"record-push", "mode":"branch", "worktree":w.worktree,
+                "args":["--publish-candidate",head,base]}),
+        &extra,
+    );
+    assert_eq!(refusal(&publish), "restack-conflict-validation");
+    assert_eq!(
+        git(&w.worktree, &["rev-parse", "origin/ken-4687"]),
+        original
+    );
+    // Keep the controller's rejected range result and remove its loose copy
+    // so the positive control tests the selector on its own start second.
+    fs::remove_dir_all(rejected_dir).unwrap();
+    let full = [
+        &extra[..],
+        &[
+            ("DEV_VALIDATE_RANGE_CMD", ""),
+            (
+                "DEV_VALIDATE_CMD",
+                "echo 'validate: lanes=full selection=battery'",
+            ),
+        ],
+    ]
+    .concat();
+    let local = w.local(
+        &[
+            "--validate-mode",
+            "ci",
+            "--base",
+            &base,
+            "--restack",
+            "--restack-conflict",
+        ],
+        &full,
+    );
+    assert!(
+        local.status.success(),
+        "{} {}",
+        text(&local),
+        stderr(&local)
+    );
+    assert_eq!(w.conflict_status(&head, &base, &full), "owed");
+    fs::remove_dir_all(directory(&local)).unwrap();
+    let worker = w.admitted_conflict_run(&base, &full);
+    assert!(
+        worker.status.success(),
+        "{} {}",
+        text(&worker),
+        stderr(&worker)
+    );
+    let full_dir = directory(&worker);
+    assert_eq!(field(&read_record(&w, &full_dir), "lanes"), "full");
+    assert_eq!(w.conflict_status(&head, &base, &full), "exact");
+    fs::remove_dir_all(full_dir).unwrap();
+    let usable = [
+        &extra[..],
+        &[("DEV_VALIDATE_SELECTION_CMD", r#"if test "$DEV_VALIDATE_SCOPED" = true; then echo 'validate: lanes=selector selection=all'; else echo selection=all; fi"#)],
+    ].concat();
+    let worker = w.admitted_conflict_run(&base, &usable);
+    let dir = directory(&worker);
+    assert!(
+        worker.status.success(),
+        "{} {}",
+        text(&worker),
+        stderr(&worker)
+    );
+    assert_eq!(field(&read_record(&w, &dir), "lanes"), "selector");
+    assert_eq!(w.conflict_status(&head, &base, &usable), "exact");
+    let sent = ok(&w.op(
+        &json!({"op":"record-push", "mode":"branch", "worktree":w.worktree,
+                "args":["--publish-candidate",head,base]}),
+        &usable,
+    ));
+    assert_eq!(sent["attempt"]["outcome"], "confirmed");
+    assert_eq!(git(&w.worktree, &["rev-parse", "origin/ken-4687"]), head);
+}
+
+#[test]
 fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
     const SELECTOR: &str = r#"
         if [ "$DEV_VALIDATE_SCOPED" = true ]; then
@@ -6320,10 +6436,26 @@ fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
             &["--validate-mode", "range", "--base", &base, "--fresh"],
             &extra,
         );
-        let conflict = w.local(
+        let conflict_extra = [&extra[..], &[("EXPECTED_PREVIEW_BASE", base.as_str())]].concat();
+        let standalone = w.local(
             &[&args[..], &["--restack", "--restack-conflict"]].concat(),
-            &[&extra[..], &[("EXPECTED_PREVIEW_BASE", base.as_str())]].concat(),
+            &conflict_extra,
         );
+        fs::write(
+            w.worktree.join(format!("tmp/restack-conflict-{ITEM_ID}")),
+            "conflict\n",
+        )
+        .unwrap();
+        let status = || w.conflict_status(&head, &base, &extra);
+        if preview == "all" {
+            assert_eq!(
+                status(),
+                "owed",
+                "a standalone selector pass supplies no publication proof"
+            );
+        }
+        fs::remove_dir_all(directory(&standalone)).unwrap();
+        let conflict = w.admitted_conflict_run(&base, &conflict_extra);
         for run in [&ordinary, &conflict] {
             assert!(run.status.success(), "{} {}", text(run), stderr(run));
             let record = read_record(&w, &directory(run));
@@ -6338,7 +6470,6 @@ fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
                 assert_eq!(field(&record, key), value, "{preview} {key}: {record}");
             }
         }
-        let status = || w.conflict_publication(&head, &head, &base, &extra);
         assert_eq!(status(), "exact", "{preview}");
         if preview == "all" {
             let dir = directory(&conflict);
@@ -6357,9 +6488,25 @@ fn a_conflict_uses_the_ordinary_selector_or_range_when_ci_declines_the_class() {
                 );
                 assert_ne!(wrong, saved, "{key}");
                 fs::write(&start, wrong).unwrap();
-                assert_ne!(status(), "exact", "{key}");
+                assert_eq!(status(), "unproved", "{key}");
                 fs::write(&start, &saved).unwrap();
             }
+            let mut state = w.state();
+            let controller = state["stages"].as_array_mut().unwrap();
+            let mut later = controller
+                .iter()
+                .find(|stage| stage["run_dir"] == dir)
+                .unwrap()
+                .clone();
+            later["outcome"] = json!("fail");
+            later["run_dir"] = json!(w.worktree.join("tmp/dev-validate-controller-only"));
+            controller.push(later);
+            w.write_state(&state);
+            assert_eq!(
+                status(),
+                "unproved",
+                "same-second controller failure voids the pass even without its run files"
+            );
         }
     }
 }
@@ -6393,6 +6540,32 @@ fn rules_unread(ci: &(String, String, String)) -> (String, String, String) {
 }
 
 impl World {
+    fn admitted_conflict_run(&self, base: &str, extra: &[(&str, &str)]) -> Output {
+        let round = self.begin_dev_round(None);
+        let admission = ok(&self.op(
+            &json!({"op":"record-validation-admission","round_id":round}),
+            &[],
+        ));
+        let run = admission["report"]["run_id"].as_str().unwrap();
+        self.local(
+            &[
+                "--validate-mode",
+                "ci",
+                "--base",
+                base,
+                "--restack",
+                "--restack-conflict",
+                "--run-id",
+                run,
+            ],
+            extra,
+        )
+    }
+
+    fn conflict_status(&self, head: &str, base: &str, extra: &[(&str, &str)]) -> Value {
+        ok(&self.op(&json!({"op":"record-push","mode":"check-conflict-restack","worktree":self.worktree,"head":head,"base":base}), extra))["validation"]["status"].clone()
+    }
+
     /// `paths` removed and committed: the new head.
     fn remove_files(&self, paths: &[&str]) -> String {
         let mut args = vec!["rm", "-q", "--"];
@@ -6471,6 +6644,9 @@ impl World {
             format!("conflict {validated}\n"),
         )
         .unwrap();
+        let path = support::tool_path(&[&support::fixtures().join("validate-gh")]);
+        let replies = self.root.join("gh.json");
+        let log = self.root.join("gh.log");
         let out = self.op(
             &json!({
                 "op": "record-push",
@@ -6481,6 +6657,11 @@ impl World {
             }),
             &[
                 &[
+                    ("PATH", path.as_str()),
+                    ("GH_FAKE_REPLIES", replies.to_str().unwrap()),
+                    ("GH_FAKE_LOG", log.to_str().unwrap()),
+                    ("GH_REPO", "o/r"),
+                    ("ORCH_DELIVERY", "pr"),
                     ("DEV_VALIDATE_CI_CONTEXT", "CI"),
                     ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
                 ],
@@ -6763,6 +6944,46 @@ fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
     let record = read_record(&w, &directory(&deferred));
     assert_eq!(field(&record, "verdict"), "pending");
     assert!(!field(&record, "queue-deferred").is_empty());
+
+    let retry_base = w.move_base(&[("unrelated.rs", "new upstream work\n")], &resolution);
+    assert_eq!(
+        w.conflict_publication(&worker_head, &w.head(), &retry_base, &[]),
+        "owed"
+    );
+}
+
+#[test]
+fn a_clean_retry_after_finished_pr_ci_pending_owes_validation() {
+    let w = World::new();
+    let ci = ci_world(&w, "required");
+    let fork = w.commit_files(&[("queue.rs", "original\n")]);
+    let worker_base = w.restack_onto(
+        &fork,
+        &[("upstream.rs", "upstream\n")],
+        &[("queue.rs", "first resolution\n")],
+    );
+    let worker_head = w.head();
+    let worker = w.conflict_run(&ci, &worker_base, "0", &w.root.join("worker-selected"));
+    assert!(worker.status.success(), "{}", stderr(&worker));
+    let resolution = [("source.rs", "second resolution\n")];
+    let pending_base = w.move_base(&[("later.rs", "later\n")], &resolution);
+    move_ci_target(&ci.1, &pending_base);
+    let extra = [
+        ("PATH", ci.0.as_str()),
+        ("GH_FAKE_REPLIES", ci.1.as_str()),
+        ("GH_FAKE_LOG", ci.2.as_str()),
+        ("GH_REPO", "o/r"),
+        ("ORCH_DELIVERY", "pr"),
+        ("DEV_VALIDATE_CI_CONTEXT", "CI"),
+    ];
+    let pending = w.admitted_conflict_run(&pending_base, &extra);
+    let pending_dir = directory(&pending);
+    assert!(pending.status.success(), "{}", stderr(&pending));
+    assert_eq!(
+        field(&run_file(&pending_dir, "start"), "ci-event"),
+        "pull_request"
+    );
+    assert_eq!(field(&read_record(&w, &pending_dir), "verdict"), "pending");
 
     let retry_base = w.move_base(&[("unrelated.rs", "new upstream work\n")], &resolution);
     assert_eq!(

@@ -105,8 +105,9 @@ impl Declaration {
                 .selector_cmd
                 .as_deref()
                 .filter(|_| self.ci_declared && !is_conflict_range(proof)),
-            // A range fallback with declared CI can serve the exact worker
-            // snapshot, which already has a bound head, tree and base.
+            (ConflictCoverage::Exact, _) if self.gates_publication() => {
+                self.admitted(Need::Submit, proof, Reach::Own)
+            }
             (ConflictCoverage::Exact, _) => self.admitted(Need::Round, proof, Reach::Own),
             (ConflictCoverage::Restacked, _) => self.admitted(Need::Restack, proof, Reach::Carried),
         };
@@ -129,13 +130,40 @@ impl Declaration {
         })
     }
 
-    /// A local conflict selector proves only the candidate it compared with its pinned base.
-    pub(super) fn exact_conflict_selection(&self, stage: &Stage, tree: &str, base: &str) -> bool {
+    /// A conflict selector proves only the candidate it compared with its pinned base.
+    pub(super) fn exact_conflict_selection(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
         self.gates_publication()
-            && conflict_attempt(stage).is_some_and(|proof| {
-                proof.tree == tree
+            && admitted_worker_pass(stage).is_some_and(|proof| {
+                proof.head == head
+                    && proof.tree == tree
                     && proof.base == base
                     && self.selected_comparison(proof) == Some(base)
+            })
+            && !stages
+                .iter()
+                .any(|s| starts_at_or_after(s.start, stage.start) && unpassed_at(tree, s, &[]))
+    }
+
+    /// An unread selector can leave a complete local proof under the ordinary rules.
+    pub(super) fn complete_conflict_fallback(
+        &self,
+        stage: &Stage,
+        stages: &[Stage],
+        (head, tree, base): (&str, &str, &str),
+    ) -> bool {
+        self.gates_publication()
+            && admitted_worker_pass(stage).is_some()
+            && self.proves(stage, Need::Submit, Reach::Own, &[])
+            && row_of((0, stage)).is_some_and(|row| {
+                row.head == head
+                    && row.tree == tree
+                    && (whole(&row) || partial_base(&row) == Some(base))
+                    && !voided(stages, tree, &row, &[])
             })
     }
 
@@ -421,6 +449,16 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
     start >= pass_start
 }
 
+fn admitted_worker_pass(stage: &Stage) -> Option<&Proof> {
+    let proof = stage.proof.as_ref()?;
+    (stage.kind == StageKind::Validate
+        && stage.round_id.is_some()
+        && stage.end.is_some()
+        && stage.outcome == Some(StageOutcome::Pass)
+        && proof.reused.is_none())
+    .then_some(proof)
+}
+
 /// The admitted worker's result that authorizes publishing `tree` judged
 /// from `base`. A narrower comparison needs earlier proof of its tree.
 ///
@@ -440,17 +478,8 @@ fn worker_result(
     let mut rows: Vec<_> = stages
         .iter()
         .enumerate()
-        .filter(|(_, stage)| {
-            stage.kind == StageKind::Validate
-                && stage.round_id.is_some()
-                && stage.end.is_some()
-                && stage.outcome == Some(StageOutcome::Pass)
-        })
         .filter_map(|(index, stage)| {
-            let proof = stage
-                .proof
-                .as_ref()
-                .filter(|proof| proof.reused.is_none())?;
+            let proof = admitted_worker_pass(stage)?;
             let selected = reader.declaration.selected_comparison(proof);
             let comparisons = [selected, proof.queue_deferred.as_deref()];
             let mut row = row_of((index, stage))?;
@@ -553,7 +582,7 @@ pub(super) fn is_conflict_local_selection(stage: &Stage) -> bool {
     })
 }
 
-fn conflict_attempt(stage: &Stage) -> Option<&Proof> {
+pub(super) fn conflict_attempt(stage: &Stage) -> Option<&Proof> {
     let proof = stage.proof.as_ref()?;
     (stage.kind == StageKind::Validate
         && stage.end.is_some()

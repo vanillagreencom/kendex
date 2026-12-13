@@ -94,6 +94,12 @@ live() {
   line="${line//\[WT_PATH\]/$3}"
   line="${line//\[BASE_BRANCH\]/$4}"
   line="${line//\[RESTACK_BASE\]/${RESTACK_BASE_PIN:--}}"
+  # The older-record compatibility rows have no admitted run.
+  if [[ -n ${RESTACK_RUN_ID:-} ]]; then
+    line="${line//\[RUN_ID\]/$RESTACK_RUN_ID}"
+  else
+    line="${line// --run-id \[RUN_ID\]/}"
+  fi
   line="${line//\[RUN_DIR\]/$5}"
   line="${line//\[PUSH_REPLY\]/$5}"
   line="${line//\[ISSUE\]/KEN-1}"
@@ -331,6 +337,20 @@ ENV
 # Bind the arguments from the conflict command and request in the workflow.
 # The needle omits the last flag so the row still executes if that flag drops.
 CONFLICT_COMMAND='orch-runtime validate entry --worktree [WT_PATH] --validate-mode ci --base [RESTACK_BASE] --restack'
+admitted_conflict() { # WT
+  local started round admitted run output rc=0 outcome=pass
+  started="$("$RUNTIME" --state-dir "$1/tmp" op --item KEN-1 --request-json '{"op":"begin-round","kind":"dev"}')" || return 1
+  round="$(jq -er .result.report.round_id <<<"$started")" || return 1
+  admitted="$("$RUNTIME" --state-dir "$1/tmp" op --item KEN-1 --request-json \
+    "$(jq -cn --arg round "$round" '{op:"record-validation-admission",round_id:$round}')")" || return 1
+  run="$(jq -er .result.report.run_id <<<"$admitted")" || return 1
+  output="$(RESTACK_RUN_ID="$run" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$1" main -)" || rc=$?
+  [[ "$rc" == 0 ]] || outcome=fail
+  "$RUNTIME" --state-dir "$1/tmp" op --item KEN-1 --request-json \
+    "$(jq -cn --arg round "$round" --arg outcome "$outcome" '{op:"accept-result",round_id:$round,outcome:$outcome}')" >/dev/null || return 1
+  printf '%s\n' "$output"
+  return "$rc"
+}
 for worker in before-red red green; do
   if [[ "$worker" == red ]]; then
     rm -- "$CONFLICT_WT/tmp/worker-clean"
@@ -338,7 +358,7 @@ for worker in before-red red green; do
     touch "$CONFLICT_WT/tmp/worker-clean"
   fi
   run_rc=0
-  CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$CONFLICT_WT" main -)" || run_rc=$?
+  CONFLICT_OUT="$(RESTACK_BASE_PIN="$CI_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" admitted_conflict "$CONFLICT_WT")" || run_rc=$?
   CONFLICT_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$CONFLICT_OUT")"
   # Force the completed runs into the same second and give the earlier pass
   # the greater directory name. The next fresh pass still has its real start.
@@ -388,8 +408,8 @@ for worker in before-red red green; do
     assert_eq "$run_rc $pinned_rc" '0 0' 'the worker pass permits candidate publication'
     assert_contains "$CONFLICT_RECORD" 'lanes=worker selection=subset verdict=pending' 'worker execution leaves required CI pending'
     assert_eq "$(git -C "$CONFLICT_WT/tmp/fixture-origin.git" rev-parse refs/heads/ken-1)" "$CI_HEAD" 'the remote receives the checked head'
-    assert_eq "$(state_read "$CONFLICT_WT" /stages '.result.value | map({run_dir, scoped: .proof.scoped})')" \
-      "[{\"run_dir\":\"$CONFLICT_DIR\",\"scoped\":true}]" 'the restack stage records the scoped run over the ordinary CI run'
+    assert_eq "$(state_read "$CONFLICT_WT" /stages '.result.value | map(select(.kind == "validate")) | last | {run_dir, scoped: .proof.scoped}')" \
+      "{\"run_dir\":\"$CONFLICT_DIR\",\"scoped\":true}" 'the restack stage records the scoped run over the ordinary CI run'
   fi
 done
 
@@ -454,9 +474,15 @@ TOML
   PRIOR_HEAD="$(git -C "$REUSE_WT" rev-parse HEAD)"
   REUSE_MARKER="$REUSE_WT/tmp/restack-conflict-KEN-1"
   printf 'conflict\n' > "$REUSE_MARKER"
-  prior="$(SUBMIT_FIXTURE_BASE="$fixture_base" RESTACK_FIXTURE_TARGET="$PRIOR_BASE" \
-    RESTACK_BASE_PIN="$PRIOR_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" \
-    live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-original-validation
+  if [[ "$expected_proof" == pending ]]; then
+    prior="$(SUBMIT_FIXTURE_BASE="$fixture_base" RESTACK_FIXTURE_TARGET="$PRIOR_BASE" \
+      RESTACK_BASE_PIN="$PRIOR_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" \
+      admitted_conflict "$REUSE_WT")" || fixture_failed reuse-original-validation
+  else
+    prior="$(SUBMIT_FIXTURE_BASE="$fixture_base" RESTACK_FIXTURE_TARGET="$PRIOR_BASE" \
+      RESTACK_BASE_PIN="$PRIOR_BASE" PATH="$TMP_ROOT/ci-bin:$PATH" \
+      live "$RESTACK_DOC" "$CONFLICT_COMMAND" "$REUSE_WT" main -)" || fixture_failed reuse-original-validation
+  fi
   PRIOR_DIR="$(sed -n 's/^state=started run-dir=\([^ ]*\) .*$/\1/p' <<<"$prior")"
   printf 'conflict %s\n' "$PRIOR_HEAD" > "$REUSE_MARKER"
   if [[ "$expected_proof" == complete ]]; then
