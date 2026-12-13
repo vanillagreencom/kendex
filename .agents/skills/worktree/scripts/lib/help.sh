@@ -741,6 +741,7 @@ under its exact saved remote lease. Without that authorization Git requires
 a fast-forward or an absent branch. This form takes no other push options.
 
 Managed attempt capability: shared-check-v1.
+Managed attempt capability: numbered-pr-v1.
 Managed publication can pass --record-attempt FILE with an absolute path.
 Worktree writes a versioned JSON record with the publisher PID before preparation.
 Before transport it adds the effective push URLs without credentials, destination

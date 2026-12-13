@@ -54,8 +54,10 @@ mkdir -p "$TMP_ROOT/bin"
 cat > "$TMP_ROOT/bin/gh" <<'SH'
 #!/usr/bin/env bash
 case "$*" in
-  "api repos/o/r/pulls/42")
-    jq -cn --arg head "$GH_HEAD" --arg ref "${GH_PR_BRANCH:-ken-1}" '{number:42,state:"closed",title:"Fix",body:null,
+  "auth status") exit 0 ;;
+  "api user --include --jq .login") printf 'HTTP/2 200 OK\n\nfixture\n' ;;
+  "api --hostname github.com repos/o/r/pulls/42")
+    jq -cn --arg head "$GH_PR_HEAD" --arg ref "${GH_PR_BRANCH:-ken-1}" '{number:42,state:"closed",title:"Fix",body:null,
       merged_at:null,merge_commit_sha:null,author_association:"OWNER",user:null,
       head:{sha:$head,ref:$ref,repo:{full_name:"o/r",owner:{login:"o",type:"User"}}},
       base:{ref:"main",sha:$head}}' ;;
@@ -142,7 +144,7 @@ closed_route() {
   block="${block//\[PR_NUMBER\]/$PR}"
   block="${block//\[REMAINING\]/merge}"
   block="${block//\[ITEM_DIR\]/$1/tmp}"
-  run_in "$1" "$block"
+  GH_PR_HEAD="$PR_HEAD" run_in "$1" "$block"
 }
 
 # state_of WT POINTER — the item record's value at POINTER.

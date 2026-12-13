@@ -417,11 +417,10 @@ mod numbered_branch {
             .unwrap();
         assert!(native_git.status.success());
         let native_git = agent_runtime::host::stdout_text(&native_git);
-        let url = "https://github.com/o/r.git";
-        let other = "https://github.com/o/other.git";
         for (row, head_repo, head_branch, cause) in [
             ("linked", Some("O/R"), "ken-1", None),
             ("main", Some("o/r"), "ken-1", None),
+            ("enterprise", Some("o/r"), "ken-1", None),
             (
                 "fork",
                 Some("fork/r"),
@@ -429,6 +428,12 @@ mod numbered_branch {
                 Some("pr-head-repo-mismatch"),
             ),
             ("deleted", None, "ken-1", Some("pr-head-repo-missing")),
+            (
+                "unavailable",
+                Some("o/r"),
+                "ken-1",
+                Some("pull-read-failed"),
+            ),
             (
                 "wrong-branch",
                 Some("o/r"),
@@ -441,8 +446,21 @@ mod numbered_branch {
                 "ken-1",
                 Some("push-destination-mismatch"),
             ),
+            (
+                "remote-helper",
+                Some("o/r"),
+                "ken-1",
+                Some("push-numbered-pr-transport-untrusted:"),
+            ),
         ] {
             let repo = Repo::new("KEN-1", "");
+            let host = if row == "enterprise" {
+                "github.example"
+            } else {
+                "github.com"
+            };
+            let url = format!("https://{host}/o/r.git");
+            let other = format!("https://{host}/o/other.git");
             let worktree = if row == "main" {
                 git(&repo.wt, &["switch", "--detach"]);
                 git(&repo.main, &["switch", "ken-1"]);
@@ -452,19 +470,53 @@ mod numbered_branch {
                 &repo.wt
             };
             let landed = git(worktree, &["rev-parse", "HEAD"]);
+            let previous = git(worktree, &["rev-parse", "HEAD^"]);
             let origin = repo.root.join("origin.git");
+            git(&origin, &["update-ref", "refs/heads/ken-1", &previous]);
             let bin = repo.root.join("bin");
-            git(&repo.main, &["remote", "set-url", "origin", url]);
+            git(&repo.main, &["remote", "set-url", "origin", &url]);
+            if row == "linked" {
+                fs::write(
+                    repo.main.join(".env.local"),
+                    "GH_TOKEN=fixture-publisher-token\n",
+                )
+                .unwrap();
+                let candidate_github = repo.wt.join(".agents/skills/github");
+                fs::remove_file(&candidate_github).unwrap();
+                fs::create_dir_all(candidate_github.join("scripts/lib")).unwrap();
+                fs::write(candidate_github.join("scripts/lib/gh-repo.sh"), "exit 23\n").unwrap();
+                git(worktree, &["tag", "-a", "local-tag", "-m", "local tag"]);
+                git(worktree, &["config", "push.followTags", "true"]);
+            }
+            if row == "main" {
+                git(worktree, &["config", "push.recurseSubmodules", "only"]);
+            }
             if row == "push-url" {
                 git(
                     &repo.main,
-                    &["remote", "set-url", "--add", "--push", "origin", url],
+                    &["remote", "set-url", "--add", "--push", "origin", &url],
                 );
                 git(
                     &repo.main,
-                    &["remote", "set-url", "--add", "--push", "origin", other],
+                    &["remote", "set-url", "--add", "--push", "origin", &other],
                 );
             }
+            let remote = if row == "remote-helper" {
+                git(&repo.main, &["remote", "add", "bot", &url]);
+                git(&repo.main, &["config", "extensions.worktreeConfig", "true"]);
+                git(
+                    worktree,
+                    &[
+                        "config",
+                        "--worktree",
+                        "remote.bot.receivepack",
+                        "git-receive-pack",
+                    ],
+                );
+                "bot"
+            } else {
+                "origin"
+            };
             // Leave endpoint discovery on real Git configuration. Substitute
             // the bare fixture only when Git opens the transport.
             write_executable(
@@ -486,7 +538,7 @@ exec '{native_git}' "$@"
                 "number": 42, "state": "open", "title": "Fix", "body": null,
                 "merged_at": null, "merge_commit_sha": null, "author_association": "OWNER",
                 "head": {
-                    "sha": landed, "ref": head_branch,
+                    "sha": previous, "ref": head_branch,
                     "repo": head_repo.map(|name| json!({
                         "full_name": name, "owner": {"login": name.split_once('/').unwrap().0, "type": "User"},
                     })),
@@ -494,20 +546,43 @@ exec '{native_git}' "$@"
                 "base": {"ref": "main", "sha": git(&repo.main, &["rev-parse", "main"])},
                 "user": null,
             });
-            fs::write(bin.join("pull.json"), response.to_string()).unwrap();
+            if row != "unavailable" {
+                fs::write(bin.join("pull.json"), response.to_string()).unwrap();
+            }
             write_executable(
                 &bin.join("gh"),
                 r#"#!/bin/sh
 root=${0%/*}
-[ "$*" = 'api repos/o/r/pulls/42' ] && [ "$GH_HOST" = github.com ] || exit 4
+case "$*" in
+  'auth status') [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ]; exit $? ;;
+  'api user --include --jq .login')
+    [ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
+    printf 'HTTP/2 200 OK\n\nfixture\n'; exit 0 ;;
+esac
+[ "$*" = "api --hostname $FIXTURE_HOST repos/o/r/pulls/42" ] && [ "$GH_HOST" = "$FIXTURE_HOST" ] || exit 4
+[ "$FIXTURE_PRIVATE_CREDENTIAL" = false ] || [ "${GH_TOKEN:-}" = fixture-publisher-token ] || exit 4
 printf '%s\n' "$*" >> "$root/gh.calls"
+if [ ! -f "$root/pull.json" ]; then
+  printf '%s\n' 'gh: HTTP 503: Service Unavailable' >&2
+  exit 1
+fi
 cat "$root/pull.json"
 "#,
             );
-            let out = repo.op(json!({
+            let request = json!({
                 "op": "record-push", "mode": "branch", "worktree": worktree,
                 "pr_number": 42, "args": ["--no-rebase"],
-            }));
+            });
+            let private = if row == "linked" { "true" } else { "false" };
+            let out = repo.op_env(
+                "KEN-1",
+                &request,
+                &[
+                    ("FIXTURE_HOST", host),
+                    ("FIXTURE_PRIVATE_CREDENTIAL", private),
+                    ("BOT_REMOTE_NAME", remote),
+                ],
+            );
             let actual = git(
                 &repo.root,
                 &["ls-remote", origin.to_str().unwrap(), "refs/heads/ken-1"],
@@ -517,23 +592,34 @@ cat "$root/pull.json"
                 assert_eq!(exit(&out), Some(1), "{row}: {result}");
                 assert_eq!(result["attempt"]["outcome"], "not-landed", "{row}");
                 let diagnostic = result["push"]["stderr"].as_str().unwrap();
-                assert!(
-                    diagnostic.contains("push-pr-binding:"),
-                    "{row}: {diagnostic}"
-                );
+                if row != "remote-helper" {
+                    assert!(
+                        diagnostic.contains("push-pr-binding:"),
+                        "{row}: {diagnostic}"
+                    );
+                }
                 assert!(diagnostic.contains(cause), "{row}: {diagnostic}");
-                assert!(actual.is_empty(), "{row}: {actual}");
+                assert_eq!(actual, format!("{previous}\trefs/heads/ken-1"), "{row}");
             } else {
                 assert_eq!(exit(&out), Some(0), "{row}: {result}");
                 assert_eq!(result["attempt"]["commit"], landed, "{row}");
                 assert_eq!(result["attempt"]["ref"], "refs/heads/ken-1", "{row}");
                 assert_eq!(actual, format!("{landed}\trefs/heads/ken-1"), "{row}");
+                assert!(
+                    git(&origin, &["tag", "--list", "local-tag"]).is_empty(),
+                    "{row}"
+                );
             }
-            assert_eq!(
-                fs::read_to_string(bin.join("gh.calls")).unwrap(),
-                "api repos/o/r/pulls/42\n",
-                "{row}"
-            );
+            let calls = bin.join("gh.calls");
+            if row == "remote-helper" {
+                assert!(!calls.exists(), "{row}");
+            } else {
+                assert_eq!(
+                    fs::read_to_string(calls).unwrap(),
+                    format!("api --hostname {host} repos/o/r/pulls/42\n"),
+                    "{row}"
+                );
+            }
         }
     }
 }

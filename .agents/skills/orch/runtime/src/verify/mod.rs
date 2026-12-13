@@ -406,11 +406,27 @@ pub(crate) fn pull_request(
 
 /// Read the head repository and ref from GitHub's numbered pull request
 /// endpoint, which also answers for a closed pull request.
-pub(crate) fn publication_pull_head(gh: &Gh<'_>, repo: &str, pr: u64) -> Read<wire::PullHead> {
-    let endpoint = Endpoint::Pull;
-    let pull: wire::Pull = Reader { gh }.object(endpoint, &format!("repos/{repo}/pulls/{pr}"))?;
+pub(crate) fn publication_pull_head(
+    gh: &Gh<'_>,
+    hostname: &str,
+    repo: &str,
+    pr: u64,
+) -> std::result::Result<wire::PullHead, &'static str> {
+    let path = format!("repos/{repo}/pulls/{pr}");
+    let stdout = match gh.run("api", &["api", "--hostname", hostname, &path], None) {
+        Ok(Answer::Printed { stdout, .. }) => stdout,
+        Ok(Answer::Failed(failed)) if failed.sign_in_refused() => return Err("pull-auth-failed"),
+        Ok(Answer::Failed(failed)) if failed.http() == Some(404) => {
+            return Err("pull-not-found-or-inaccessible");
+        }
+        Err(Unrun::Runner(error)) if host::reached_deadline(&error) => {
+            return Err("pull-read-timeout");
+        }
+        _ => return Err("pull-read-failed"),
+    };
+    let pull: wire::Pull = serde_json::from_slice(&stdout).map_err(|_| "pull-response-invalid")?;
     if pull.number != pr || !base_form(&pull.head.branch) {
-        return Err(Cause::ResponseInvalid(endpoint));
+        return Err("pull-response-invalid");
     }
     Ok(pull.head)
 }
