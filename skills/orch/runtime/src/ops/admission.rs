@@ -2173,6 +2173,18 @@ pub(super) fn judge(
     env: &Env,
     host: &Host,
 ) -> Result<Judged> {
+    judge_with_scope(path, lanes, intents, a, None, env, host)
+}
+
+fn judge_with_scope(
+    path: &Path,
+    lanes: &[Lane],
+    intents: &[Intent],
+    a: &Admission,
+    in_scope: Option<Vec<String>>,
+    env: &Env,
+    host: &Host,
+) -> Result<Judged> {
     let unreadable = |read: &'static str, cause: String| Error::TouchedUnreadable {
         item: a.item.to_owned(),
         read,
@@ -2334,10 +2346,10 @@ pub(super) fn judge(
     } else {
         checkout_paths
     };
-    let in_scope = if matches!(a.launch, Launch::First(_)) {
-        a.requested_scope()?
-    } else {
-        a.in_scope.to_vec()
+    let in_scope = match in_scope {
+        Some(scope) => scope,
+        None if matches!(a.launch, Launch::First(_)) => a.requested_scope()?,
+        None => a.in_scope.to_vec(),
     };
     let candidate = match a.launch {
         Launch::Relaunch(paths) => paths,
@@ -2931,6 +2943,18 @@ pub(super) struct RelaunchScope {
 }
 
 impl RelaunchScope {
+    fn of(a: &Admission, standing: &[String]) -> Result<Option<Self>> {
+        if a.in_scope.is_empty() {
+            return Ok(None);
+        }
+        let requested = a.requested_scope()?;
+        let effective = union(standing, &requested);
+        Ok(Some(Self {
+            requested,
+            effective,
+        }))
+    }
+
     pub(super) fn record(self, doc: &mut Document, lane: &Lane) -> Result<()> {
         record::set(doc, "in_scope", serde_json::to_value(self.effective)?);
         let mut shared = lane.shared_paths().clone();
@@ -2986,16 +3010,7 @@ pub(super) fn judge_launch<'a>(
             }
         }
         let standing = record.in_scope.as_deref().unwrap_or_default();
-        let scope = if a.in_scope.is_empty() {
-            None
-        } else {
-            let requested = a.requested_scope()?;
-            let effective = union(standing, &requested);
-            Some(RelaunchScope {
-                requested,
-                effective,
-            })
-        };
+        let scope = RelaunchScope::of(&a, standing)?;
         judge_relaunch_holds(
             path,
             lanes,
@@ -3018,6 +3033,26 @@ pub(super) fn judge_launch<'a>(
         Some(index) => check_join(a, judged, index, &lanes[index], host).map(LaunchJudgement::Join),
         None => Ok(LaunchJudgement::First(judged)),
     }
+}
+
+pub(super) fn judge_writing_relaunch<'a>(
+    path: &Path,
+    lanes: &'a [Lane],
+    intents: &[Intent],
+    a: &Admission,
+    previous: &Lane,
+    env: &Env,
+    host: &Host,
+) -> Result<LaunchJudgement<'a>> {
+    let standing = previous.in_scope.as_deref().unwrap_or_default();
+    let scope =
+        RelaunchScope::of(a, standing)?.map_or_else(|| standing.to_vec(), |scope| scope.effective);
+    let judged = judge_with_scope(path, lanes, intents, a, Some(scope), env, host)?;
+    if let Some(join) = &judged.join {
+        // A carrier cannot take the commits already in this worktree.
+        return Err(join.refusal(a.item));
+    }
+    Ok(LaunchJudgement::First(judged))
 }
 
 /// Judge the widened set at the holder's recorded tier before either

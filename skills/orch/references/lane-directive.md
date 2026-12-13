@@ -98,7 +98,7 @@ A transition refusal exits 1 with `ok: false` and records nothing. Fix what the 
   - A head that changes a shared path refuses with `item`, `file`, `holder` and `route`.
   - Any other refusal adds `branch`, `unknown` where the head itself was unread, and `cause`. `worktree-unproved` is a head that changes none of the launch's paths. A cloud session's head is never read by the launch gate.
   - For a shared path, judge a published holder's hunks under [oversee.md § 2 step 3](../workflows/oversee.md#2-select-work). Where the work can share the path, retry a standalone launch with that path in `in_scope` under [lane-launch.md § Shared files](lane-launch.md#shared-files). For a hold that still stands, retry once the holder releases the path.
-- `read-only-unconfined`: nothing can hold the lane to changing no file, as `cause` names: a cloud session (`cloud`), or a harness this machine cannot confine. Launch it here on a harness the confinement holds, or on an ssh host. A first launch, or one over a `done` record, may instead leave out `read_only`; a relaunch keeps the record's (§ Recovery relaunch).
+- `read-only-unconfined`: nothing can hold the lane to changing no file, as `cause` names: a cloud session (`cloud`), or a harness this machine cannot confine. Launch it here on a harness the confinement holds, or on an ssh host. A first launch or one over a `done` record may instead omit `read_only`. See [§ Recovery relaunch](#recovery-relaunch) for an existing lane.
 - `join-confined`: the carrier's confinement bars the join. Retry a standalone launch once Linear clears the launch blockers, or retry the join if the carrier becomes eligible under [§ A joined launch](#a-joined-launch). For `confinement-unproved`, wait for the carrier's launch to report its confinement before retrying the join.
 - `join-unsent`: repair the eligible carrier's mailbox and retry. For a standalone launch, wait for Linear to clear the launch blockers.
 - `join-tier-narrower`: the combined paths need a wider tier than the carrier's recorded tier. Retry a standalone launch once Linear clears the launch blockers.
@@ -147,7 +147,7 @@ A request naming `read_only: true` launches a lane that ships no repository chan
 - Its first launch judges an empty touched set: it meets no holder, and its record holds no path.
 - The tier is still judged over the paths the item, brief and request supply, including any change-scope paths in the requested range. Inferred Rust test companions apply only to writing launches ([lane-launch.md § Shared files](lane-launch.md#shared-files)).
 - A read-only lane takes no join on either side. A launch sharing a path with it passes it, and one whose launch blockers it alone carries refuses `launch-blocked`. A read-only launch opens its own lane beside a lane carrying its blockers.
-- `read_only` is decided where the launch is judged. A relaunch keeps the record's `read_only` and touched set whatever it names (§ Recovery relaunch): one naming `read_only: true` over a writing record launches a writing lane. A launch over a `done` record is judged, and takes its request's.
+- To give the same lane writing access, explicitly send `read_only: false` in its relaunch request (§ Recovery relaunch). Once the writing relaunch starts, the lane can publish commits already on its branch. A launch over a `done` record takes its request's setting.
 
 ### After the lane is recorded `preparing`
 
@@ -235,7 +235,7 @@ A cloud launch held as `cloud-create-unknown`, `worktree-create-unknown` or `wor
 - Keep the file until the launch settles.
 - A launch with no `brief_file` starts the lane on the start workflow for its item, which continues from the item's handoff record.
 
-The brief opens the lane's workflow, `/orch start [ITEM]` or the tier's verb, in the form its harness takes ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). A first launch reads the tier the brief states, by its verb or its one `item-tier` line; a relaunch keeps the record's.
+The brief opens the lane's workflow, `/orch start [ITEM]` or the tier's verb, in the form its harness takes ([lane-launch.md § Lane directive](lane-launch.md#lane-directive)). A first launch or a read-only lane taking writing admission reads the tier from the brief's verb or its one `item-tier` line. An ordinary relaunch keeps the recorded tier.
 
 The launch closes a local or hosted lane's brief with these, in order:
 
@@ -351,17 +351,21 @@ Compose the steps below by hand to change the harness, account or brief, to supp
 | `account` | The account `lane walk --fleet --replaces [ITEM_KEY]` or `lane pick --fleet --replaces [ITEM_KEY]` chose. |
 | `class`, `class_reason` | Both, or neither to keep the record's. |
 | `refresh` | `true` for a refresh lane. |
+| `read_only` | `false` to give a read-only lane writing access. |
 | `brief_file` | The continuation (§ Brief file). |
 | `in_scope` | Additional append-only paths under [lane-launch.md § Shared files](lane-launch.md#shared-files). |
+
+Before a writing relaunch of a read-only lane, run `git diff --name-only <base>...<branch>` on the lane's host or use the provider's equivalent. Name every path the saved commits changed in the relaunch brief as a backticked file path. Use file paths only so admission checks each one against current holders.
 
 - A request naming neither `host` nor `kind` opens a window on this machine and records a local lane.
 - A relaunch without `refresh` drops the record's `refresh`.
 - The confirmed launch writes `harness`, `account`, `model` and `effort` from the request, each null where the request names none: carry each one the replacement keeps.
 - Left out, `tracker`, `repo`, `over_cap` and `obligation` keep the record's value. If `permission` is left out, a confirmed launch keeps the record's word when the destination harness can carry it and clears it otherwise. A failed launch keeps the word.
-- A recorded `desktop` stands whatever the request names, and so does the record's `read_only`, set or not.
+- A recorded `desktop` stands whatever the request names. A writing record stays writing. A read-only record stays read-only when the request omits `read_only` or names `true`.
+- A read-only record relaunched with `read_only: false` keeps its worktree and branch. Keep the record's host, checkout and repository. A changed endpoint refuses `writing-relaunch-checkout-changed`. The runtime reads its paths and checks launch blockers, current holders and the brief's tier as for a first writing launch. If a blocker would require joining another lane, the relaunch waits for the blocker to clear so it can keep its own worktree.
 - A relaunch naming no `permission` runs the `AGENT_RUNTIME_LAUNCH_PERMISSION` posture. A confirmed launch clears the record's word if the destination harness cannot carry it. A failed launch keeps the word.
-- A relaunch keeps the record's touched set, [Ancestor gate](skill-rules.md#ancestor-gate) and tier. The recovery close uses the recorded scope. The relaunch keeps that scope and adds any `in_scope` paths from its request.
-- The relaunch and its recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's own append-only scope applies only to that holder's comparison. A grant owned solely by joined items leaves the holder's overlap in the check. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
+- An ordinary relaunch keeps the record's touched set, [Ancestor gate](skill-rules.md#ancestor-gate) and tier. The recovery close uses the recorded scope. A relaunch keeps that scope and adds any `in_scope` paths from its request.
+- An ordinary relaunch and the recovery close compare the record's touched set, or the item's Location paths where the record holds none, with each current holder. Each holder's own append-only scope applies only to that holder's comparison. A grant owned solely by joined items leaves the holder's overlap in the check. The check can refuse `launch-overlap`, `holder-unreadable` or `touched-unreadable` before any close on a `restart-recovery`, `usage-limit`, `auth-wall`, `model-switch` or `provider-stop` reason. Under `ORCH_DELIVERY=push-base` a relaunch passes a local holder in its review.
 - A record that reads `done` takes the request as the item's next phase, judged as a first launch, its tier read from the new brief.
 
 ### Recovery after a shared-path refusal
@@ -396,9 +400,9 @@ Under `ORCH_WALL_RELAUNCH=auto`, the fleet watch recovers a stopped worker by it
 Outside § Parked record, a host whose capability line declares `park=none` ([lane-host.md § Host kinds](../schemas/lane-host.md#host-kinds)) is asked neither `list` nor `start`: the launch goes straight to `create --relaunch`. A `park=verb` host is asked its `list`, which tells its sandbox's two states apart:
 
 - Standing, as the `no_landing` close of § Recovery relaunch step 2 keeps it: the launch asks the provider's `start`, then `create --relaunch`.
-- Gone: the launch asks no `start` and goes straight to `create --relaunch`.
+- Gone: an ordinary relaunch goes straight to `create --relaunch`.
 
-A list that fails refuses the launch `host-list-failed`. A hosted relaunch whose provider's `start` answers it holds no sandbox for the item gets a fresh sandbox, with no kept worktree, session or mailbox: its observation reads `host_start: item-unknown` and `route_cause` `sandbox-absent`.
+A list that fails refuses the launch `host-list-failed`. An ordinary hosted relaunch whose provider's `start` answers it holds no sandbox for the item gets a fresh sandbox, with no kept worktree, session or mailbox: its observation reads `host_start: item-unknown` and `route_cause` `sandbox-absent`. A writing relaunch of a read-only lane refuses `writing-relaunch-sandbox-absent` when the provider reports the retained sandbox is gone.
 
 A fresh start continues through the handoff record:
 

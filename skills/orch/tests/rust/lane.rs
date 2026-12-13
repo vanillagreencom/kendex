@@ -4749,6 +4749,243 @@ fn a_stopped_disk_is_preserved_before_release(status: &str) {
     );
 }
 
+/// An overseer can give a hosted read-only lane writing admission when
+/// restarting it. Its worktree can then publish the commit already on it.
+#[test]
+fn a_hosted_relaunch_can_lift_its_read_only_hold_and_publish_existing_work() {
+    let item = "KEN-1";
+    for (was_read_only, requested, stays_read_only) in [
+        (true, Some(false), false),
+        (true, None, true),
+        (true, Some(true), true),
+        (false, Some(true), false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(dir.path(), "fleet");
+        let mut runner = Runner::new(&server, "stub-confirm");
+        runner.verify = Some(5);
+        runner.init_fleet();
+        let host = SshHost::new(
+            dir.path(),
+            &runner.state_dir().join(".agents/skills/orch/scripts"),
+            item,
+        );
+        std::fs::rename(host.tools.join("gh"), host.tools.join("gh-host")).unwrap();
+        write_executable(
+            &host.tools.join("gh"),
+            r#"#!/bin/sh
+case "$1 $2" in
+  'api repos/o/r/pulls?state=open&per_page=100&page=1') printf '[]\n' ;;
+  *) exec "$(dirname "$0")/gh-host" "$@" ;;
+esac
+"#,
+        );
+        runner.tools = Some(host.tools.clone());
+        let tracker = runner.state_dir().join("linear.sh");
+        std::os::unix::fs::symlink(fixtures().join("linear-fixture/linear.sh"), &tracker).unwrap();
+        runner.env.extend([
+            (
+                "OVERSEE_WATCH_TRACKER".to_owned(),
+                tracker.display().to_string(),
+            ),
+            (
+                "CHANGE_SCOPE_PATHS_CLI".to_owned(),
+                orch_package()
+                    .parent()
+                    .unwrap()
+                    .join("change-scope/scripts/harness-only")
+                    .display()
+                    .to_string(),
+            ),
+        ]);
+        let checkout = runner.state_dir();
+        std::fs::write(checkout.join("setup-token"), "claude-token-row\n").unwrap();
+        let mut request = launch_request(item, checkout);
+        request["account"] = json!(checkout);
+        request["host"] = json!(host.provider());
+        request["repo"] = json!(FIXTURE_REPO);
+        request["read_only"] = json!(was_read_only);
+        let brief = checkout.join("tmp/brief.md");
+        let path = "docs/existing.md";
+        std::fs::write(&brief, format!("Update `{path}`.\n")).unwrap();
+        request["brief_file"] = json!(brief);
+        let first = effect_report(&runner.op_fleet(&request));
+        assert_eq!(first["intent"]["outcome"], "confirmed", "{first}");
+
+        let worktree = host.worktree();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = program("git").current_dir(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", stderr(&out));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        std::fs::create_dir_all(worktree.join("docs")).unwrap();
+        std::fs::write(worktree.join(path), "Existing work\n").unwrap();
+        git(&worktree, &["add", path]);
+        git(&worktree, &["commit", "-qm", "Existing work"]);
+        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        let branch = git(&worktree, &["branch", "--show-current"]);
+        let branch_ref = format!("refs/heads/{branch}");
+        let push =
+            json!({"op": "record-push", "mode": "branch", "worktree": worktree, "preserve": true});
+        let record_push = || {
+            isolated()
+                .current_dir(&worktree)
+                .env("PATH", tool_path(&[&host.tools]))
+                .args(["--state-dir", worktree.join("tmp").to_str().unwrap()])
+                .args(["op", "--item", item, "--request-json", &push.to_string()])
+                .output()
+                .unwrap()
+        };
+        if was_read_only {
+            let before = record_push();
+            assert_eq!(reply(&before)["refusal"]["key"], "push-read-only");
+        }
+        let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+        if requested.is_none() {
+            let mut writing = request.clone();
+            writing["read_only"] = json!(false);
+            for (field, value) in [
+                ("mail_root", json!(worktree)),
+                ("kind", json!("claude-cloud")),
+            ] {
+                let mut moved = writing.clone();
+                moved[field] = value;
+                assert_eq!(
+                    reply(&runner.op_fleet(&moved))["refusal"]["key"],
+                    "writing-relaunch-checkout-changed",
+                    "{field}"
+                );
+            }
+
+            let holder = Owned::sleep();
+            let mut other = record("KEN-2", "running", Some(&holder), checkout);
+            other["repo"] = json!(FIXTURE_REPO);
+            other["touched"] = json!([path]);
+            let stopped = runner.fleet();
+            let mut overlapping = stopped.clone();
+            overlapping["lanes"].as_array_mut().unwrap().push(other);
+            runner.write_fleet(&overlapping);
+            assert_eq!(
+                reply(&runner.op_fleet(&writing))["refusal"]["key"],
+                "launch-overlap"
+            );
+            assert_eq!(runner.fleet(), overlapping);
+            runner.write_fleet(&stopped);
+
+            // The same checkout and live, pre-review holder can take a
+            // first launch. A promotion must keep its own checkout.
+            let mut blocked = overlapping;
+            blocked["lanes"][1]["pending_pr"] = Value::Null;
+            runner.write_fleet(&blocked);
+            std::fs::write(
+                checkout.join("linear.json"),
+                json!({
+                    "issues get": {"body": {
+                        "uuid": "uuid-KEN-1", "state": "Todo", "state_type": "unstarted",
+                        "blocked_by_launch": ["KEN-2"],
+                    }}
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut tracked = writing.clone();
+            tracked["tracker"] = json!("linear");
+            let answer = reply(&runner.op_fleet(&tracked));
+            assert_eq!(answer["refusal"]["key"], "launch-blocked", "{answer}");
+            assert_eq!(refusal_fields(&answer)["blockers"], "KEN-2");
+            assert_eq!(runner.fleet(), blocked);
+            runner.write_fleet(&stopped);
+
+            let narrow = checkout.join("tmp/narrow.md");
+            std::fs::write(
+                &narrow,
+                "tier=micro brief=micro cause=estimate-within-micro production=1 estimate=1 delta=- paths=1\nUpdate `.github/workflows/ci.yml`.\n",
+            ).unwrap();
+            let mut too_narrow = writing.clone();
+            too_narrow["brief_file"] = json!(narrow);
+            let answer = reply(&runner.op_fleet(&too_narrow));
+            assert_eq!(answer["refusal"]["key"], "tier-narrower", "{answer}");
+            assert_eq!(refusal_fields(&answer)["judged"], "standard");
+            assert_eq!(runner.fleet(), stopped);
+
+            let provider = host.scripts.join(SSH_PROVIDER);
+            let original = provider.with_extension("real");
+            std::fs::rename(&provider, &original).unwrap();
+            write_executable(
+                &provider,
+                format!(
+                    r#"#!/bin/sh
+case "$1" in
+  capabilities) '{original}' "$@" | sed 's/park=none/park=verb/' ;;
+  list) printf 'o/r/KEN-1\tstopped\t1h\tlane-o-r-ken-1\n' ;;
+  start) printf '%s\n' 'lane-host-fixture: item-unknown item=KEN-1' >&2; exit 1 ;;
+  *) exec '{original}' "$@" ;;
+esac
+"#,
+                    original = original.display()
+                ),
+            );
+            let mut held = stopped.clone();
+            held["lanes"][0]["tier"] = json!("micro");
+            held["lanes"][0]["in_scope"] = json!(["docs/{old,alias}.md"]);
+            runner.write_fleet(&held);
+            writing["in_scope"] = json!(["docs/new.md"]);
+            let call_count = host.calls().len();
+            for _ in 0..2 {
+                let absent = effect_report(&runner.op_fleet(&writing));
+                assert_eq!(absent["intent"]["outcome"], "failed", "{absent}");
+                assert_eq!(
+                    absent["intent"]["observation"]["cause"], "writing-relaunch-sandbox-absent",
+                    "{absent}"
+                );
+                assert_eq!(
+                    absent["intent"]["observation"]["host_start"],
+                    "item-unknown"
+                );
+                for field in ["read_only", "tier", "in_scope", "touched"] {
+                    assert_eq!(absent["lane"][field], held["lanes"][0][field], "{field}");
+                }
+            }
+            assert!(
+                host.calls()[call_count..]
+                    .iter()
+                    .all(|call| !call.contains(" create "))
+            );
+            std::fs::rename(&original, &provider).unwrap();
+        }
+        request.as_object_mut().unwrap().remove("read_only");
+        if let Some(requested) = requested {
+            request["read_only"] = json!(requested);
+        }
+        if was_read_only && requested == Some(false) {
+            request.as_object_mut().unwrap().remove("repo");
+        }
+        let again = effect_report(&runner.op_fleet(&request));
+        assert_eq!(again["intent"]["outcome"], "confirmed", "{again}");
+        assert_eq!(again["lane"]["mail_root"], json!(worktree), "{again}");
+        assert_eq!(git(&worktree, &["branch", "--show-current"]), branch);
+        assert_eq!(git(&worktree, &["rev-parse", "HEAD"]), head);
+
+        let published = record_push();
+        let answer = reply(&published);
+        if stays_read_only {
+            assert_eq!(answer["refusal"]["key"], "push-read-only", "{answer}");
+            assert!(git(&host.source(), &["for-each-ref", &branch_ref]).is_empty());
+        } else {
+            assert!(
+                published.status.success(),
+                "{answer}\n{}",
+                stderr(&published)
+            );
+            assert_eq!(git(&host.source(), &["rev-parse", &branch_ref]), head);
+            assert_eq!(again["lane"]["touched"], json!([path]), "{again}");
+        }
+        let closed = effect_report(&runner.op_fleet(&retire(item, "restart-recovery", false)));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    }
+}
+
 #[test]
 fn ssh_close_releases_a_landed_tip_without_pushing() {
     let fleet = Fleet::ssh(1);

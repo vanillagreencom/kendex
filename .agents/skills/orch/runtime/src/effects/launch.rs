@@ -1049,7 +1049,12 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
     let mut outcome = match surface {
         Surface::Local(fleet) => local_launch(run, operation, r, lane, fleet, &route, intent)?,
         Surface::Hosted(provider) => {
-            let mut sandbox = HostSandbox::default();
+            let mut sandbox = HostSandbox {
+                writing_relaunch: intent
+                    .extra
+                    .contains_key(crate::ops::lane::WRITING_RELAUNCH),
+                ..HostSandbox::default()
+            };
             let mut outcome =
                 hosted_launch(run, operation, r, lane, provider, relaunch, &mut sandbox)?;
             if sandbox.stands {
@@ -1068,9 +1073,11 @@ pub(super) fn launch_effect(run: &Run, intent: &Intent, r: &LaunchLane) -> Resul
             // nothing: its disk, session and mailbox went with the sandbox.
             if sandbox.start == Some(hosted::Started::Unknown) {
                 outcome.annotate("host_start", json!(hosted::ITEM_UNKNOWN));
-                route = Route::Fresh {
-                    cause: Some("sandbox-absent"),
-                };
+                if !sandbox.writing_relaunch {
+                    route = Route::Fresh {
+                        cause: Some("sandbox-absent"),
+                    };
+                }
             }
             if outcome.failed()
                 && sandbox.park.is_some_and(|park| {
@@ -1444,6 +1451,8 @@ fn rollback_local_views(
 /// the launch's word.
 #[derive(Default)]
 struct HostSandbox {
+    /// A writing relaunch was admitted on the retained worktree.
+    writing_relaunch: bool,
     /// The stderr of the create that answered, which the record keeps
     /// whatever later step fails.
     notices: crate::provider::Notices,
@@ -1587,7 +1596,7 @@ fn hosted_launch(
         }
         Err(e) => return Ok(operation.settle(Word::Failed, refusal_observation(&Error::from(e)))),
     };
-    let (Some(account), Some(repo)) = (r.account.as_deref(), r.repo.as_deref()) else {
+    let (Some(account), Some(repo)) = (r.account.as_deref(), lane.repo.as_deref()) else {
         return failed(operation, "host-request-incomplete");
     };
     let launch_host = match run.settings.engine.launch_host.get() {
@@ -1649,6 +1658,12 @@ fn hosted_launch(
             && match caps.park {
                 ParkKind::None => false,
                 ParkKind::Verb => match hosted::lists_item(&scripts, provider, &r.item) {
+                    Ok(None) if sandbox.writing_relaunch => {
+                        return failed(
+                            operation,
+                            crate::ops::lane::WRITING_RELAUNCH_SANDBOX_ABSENT,
+                        );
+                    }
                     Ok(state) => state.is_some(),
                     Err(cause) => return failed(operation, &format!("host-list-failed {cause}")),
                 },
@@ -1663,6 +1678,9 @@ fn hosted_launch(
         sandbox.start = started.as_ref().ok().copied();
         match started {
             Ok(hosted::Started::Up) => sandbox.stands = true,
+            Ok(hosted::Started::Unknown) if sandbox.writing_relaunch => {
+                return failed(operation, crate::ops::lane::WRITING_RELAUNCH_SANDBOX_ABSENT);
+            }
             Ok(hosted::Started::Unknown) => relaunch = false,
             Err(hosted::Asked::Failed(cause)) => {
                 return failed(operation, &format!("host-start-failed {cause}"));
@@ -3588,7 +3606,7 @@ mod tests {
             judge_account: false,
             refresh: false,
             desktop: false,
-            read_only: false,
+            read_only: None,
             brief_file: None,
             repo_dir: None,
             scope_range: None,
