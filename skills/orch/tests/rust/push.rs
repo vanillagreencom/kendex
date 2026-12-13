@@ -6631,6 +6631,62 @@ mod qa {
     }
 
     #[test]
+    fn extended_qa_globs_route_review_as_unread() {
+        let change = Change::new(&[("app/View.tsx", "view")], Some(json!([])));
+        for (key, glob, signal) in [
+            ("QA_UI_PATHS", "app/!(*.test).tsx", "needs-ui-review"),
+            ("QA_PERF_PATHS", "app/!(*.test).tsx", "needs-perf-test"),
+            ("QA_UI_PATHS", "app/?(View).tsx", "needs-ui-review"),
+            ("QA_UI_PATHS", "app/*(View).tsx", "needs-ui-review"),
+            ("QA_UI_PATHS", "app/+(View).tsx", "needs-ui-review"),
+            ("QA_UI_PATHS", "app/@(View).tsx", "needs-ui-review"),
+        ] {
+            let reply = result(&change.scan(
+                "main",
+                json!([]),
+                &[
+                    (key, glob),
+                    ("QA_PERF_RUNNER", "bench"),
+                    ("QA_PERF_WORKLOAD", "w"),
+                    ("QA_PERF_BASELINE", "main"),
+                ],
+            ));
+            assert_eq!(change.decision(), reply);
+            assert_eq!(signals(&reply), [signal], "{key} {glob}: {reply}");
+            let rationale = reply["rationale"].as_str().unwrap();
+            let mut fields = rationale.split_whitespace();
+            assert_eq!(fields.next(), Some(key), "{reply}");
+            assert!(
+                fields.any(|field| field.strip_prefix("glob=") == Some(glob)),
+                "{reply}"
+            );
+            assert!(!rationale.contains("path="), "{reply}");
+        }
+    }
+
+    #[test]
+    fn a_plain_qa_glob_routes_review_only_for_a_matching_path() {
+        for (path, expected) in [("app/View.tsx", Some("app/View.tsx")), ("README.md", None)] {
+            let change = Change::new(&[(path, "text")], Some(json!([])));
+            let reply = result(&change.scan("main", json!([]), &[("QA_UI_PATHS", "app/*.tsx")]));
+            let expected_signals: &[_] = if expected.is_some() {
+                &["needs-ui-review"]
+            } else {
+                &[]
+            };
+            assert_eq!(signals(&reply), expected_signals, "{reply}");
+            let rationale = reply["rationale"].as_str().unwrap();
+            assert_eq!(
+                rationale
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("path=")),
+                expected,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
     fn path_globs_match_as_the_bash_pattern_did() {
         use orch_runtime::ops::qa::glob_matches;
         for (glob, path, hit) in [

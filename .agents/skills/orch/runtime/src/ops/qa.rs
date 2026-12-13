@@ -127,6 +127,14 @@ fn exit_word(code: Option<i32>) -> String {
     code.map_or_else(|| "none".to_owned(), |c| c.to_string())
 }
 
+// Do not try to match extended groups: Bash does not read them consistently
+// across hosts.
+fn has_extended_group(glob: &str) -> bool {
+    ["?(", "*(", "+(", "@(", "!("]
+        .into_iter()
+        .any(|opener| glob.contains(opener))
+}
+
 /// A setting's glob against a repository-relative path, as the shell
 /// pattern `[[ $path == $pattern || $path == $pattern/* ]]` matched it: `*`
 /// crosses `/`, `?` is one character, `[...]` a class, and `**/` also
@@ -333,6 +341,10 @@ fn scan(
             .map(|v| v.split_whitespace().collect())
             .unwrap_or_default();
         if globs.is_empty() {
+            continue;
+        }
+        if let Some(glob) = globs.iter().find(|glob| has_extended_group(glob)) {
+            out.add(signal, format!("{key} glob-unread glob={glob}"));
             continue;
         }
         if paths_exit != Some(0) {

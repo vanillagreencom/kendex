@@ -370,13 +370,14 @@ The keys' rules:
 
 | Key | What it changes |
 |---|---|
-| `QA_PERF_PATHS` | Space-separated globs whose change adds the `needs-perf-test` signal. |
+| `QA_PERF_PATHS` | Space-separated path globs with `*`, `?`, `[...]`, `**/` and backslash escapes. A match adds `needs-perf-test`. A Bash extended pattern makes the setting unread: the scan adds the same signal and records the key and glob as its cause. |
 | `QA_PERF_RUNNER`, `QA_PERF_WORKLOAD`, `QA_PERF_BASELINE` | The performance review's runner command, workload and baseline. |
-| `QA_UI_PATHS` | Space-separated globs whose change adds the `needs-ui-review` signal. |
+| `QA_UI_PATHS` | Space-separated path globs with `*`, `?`, `[...]`, `**/` and backslash escapes. A match adds `needs-ui-review`. A Bash extended pattern makes the setting unread: the scan adds the same signal and records the key and glob as its cause. |
 | `QA_UI_DESIGN_DOC` | The design-system doc a view-changing round builds to and the UI review judges against. |
 
 The keys' rules, in the table's order:
 
+- For both path settings, `*` crosses `/`, `?` matches one character, `[...]` matches a character class, and `**/` also matches zero directories. A glob also matches paths beneath a matching directory. The scan does not match patterns containing `?(`, `*(`, `+(`, `@(` or `!(`.
 - `QA_PERF_RUNNER`, `QA_PERF_WORKLOAD`, `QA_PERF_BASELINE`: `record-qa-decision` records `needs-perf-test` as gating only with all three set. Otherwise it records the signal as advisory.
 - `QA_UI_DESIGN_DOC`: unset is reported as a gap.
 
