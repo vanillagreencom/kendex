@@ -485,29 +485,38 @@ step prepare
 BOUND_HEAD="$(git rev-parse --verify HEAD)" || fail bound-head
 prepared="$(op_reply --item "$(jq -cn --arg wt "$WT" '{op: "record-push", mode: "prepare", worktree: $wt}')")" \
   || fail prepare
-PREPARED_BASE="$(jq -r '.result.prepared.before // empty' <<<"$prepared")"
-PREPARED_HEAD="$(jq -r '.result.prepared.commit // empty' <<<"$prepared")"
-[ -n "$PREPARED_BASE" ] && [ -n "$PREPARED_HEAD" ] || fail prepare-receipt
+prepared="$(jq -ce '.result.prepared |
+  select([.base, .before, .commit, .repository, .base_ref] | all(type == "string" and length > 0))' <<<"$prepared")" || fail prepare-receipt
 printf 'bound-head=%s\n' "$BOUND_HEAD"
 step publish
-published="$(op_reply --item "$(jq -cn --arg wt "$WT" --arg base "$PREPARED_BASE" --arg head "$PREPARED_HEAD" \
-  '{op: "record-push", mode: "publish", worktree: $wt, base: $base, head: $head}')")" || fail publish
-PUSHED="$(jq -r '.result.delivery.commit // empty' <<<"$published")"
-PUSHED_BASE="$(jq -r '.result.delivery.base // empty' <<<"$published")"
-[ -n "$PUSHED" ] && [ -n "$PUSHED_BASE" ] || fail delivery-receipt
+published="$(op_reply --item "$(jq -cn --arg wt "$WT" --argjson receipt "$prepared" \
+  '{op: "record-push", mode: "publish", worktree: $wt, branch: $receipt.base,
+    base: $receipt.before, head: $receipt.commit, repository: $receipt.repository, base_ref: $receipt.base_ref}')")" || fail publish
+delivery="$(jq -ce --argjson prepared "$prepared" '.result.delivery |
+  select([.base, .before, .commit, .repository, .base_ref] ==
+    [$prepared.base, $prepared.before, $prepared.commit, $prepared.repository, $prepared.base_ref] and
+    (.at | type == "string" and length > 0))' <<<"$published")" || fail delivery-receipt
+printf '%s\n' "$delivery" > tmp/delivery-receipt.json
+PUSHED="$(jq -r '.commit' <<<"$delivery")"
+PUSHED_BASE="$(jq -r '.base' <<<"$delivery")"
+DELIVERY_REPOSITORY="$(jq -r '.repository' <<<"$delivery")"
 
 # --- skills/orch/workflows/base-publication.md § 5: verify the published head where it stands ---
-# The runtime reads the pinned head's checks, statuses and runs and the
-# base's required set, and records the verdict itself in the same call; the
-# whole reply is kept for the suite.
 step verification
-verified="$(op_reply --item "$(jq -cn --arg repo "$GH_REPO_SLUG" --arg base "$PUSHED_BASE" --arg head "$PUSHED" \
-  '{op: "verify-head", repo: $repo, base: $base, head: $head, required_only: true}')")" || fail verify-head
-printf '%s\n' "$verified" > tmp/verify-report.json
-[ "$(jq -r '.result.status' <<<"$verified")" = complete ] || fail verify-status
+case "$DELIVERY_REPOSITORY" in
+  local:*) verification="verification: head=$PUSHED unconfirmed" ;;
+  github.com/*)
+    verified="$(op_reply --item "$(jq -cn --arg repo "${DELIVERY_REPOSITORY#github.com/}" --arg base "$PUSHED_BASE" --arg head "$PUSHED" \
+      '{op: "verify-head", repo: $repo, base: $base, head: $head, required_only: true}')")" || fail verify-head
+    verdict="$(jq -er '.result | select(.status == "complete") | .verdict' <<<"$verified")" || fail verify-status
+    verification="verification: head=$PUSHED verdict=$verdict"
+    ;;
+  *) fail delivery-repository ;;
+esac
 
 # --- skills/orch/workflows/base-publication.md § 6 and its section 7: completion and the notice ---
 step report
+tracker_result="Tracker: local item."
 if [ "$TRACKER" = github ]; then
   # The tracker's own answer to the close is the terminal evidence the
   # overseer's close of this lane carries; it is recorded as the command
@@ -517,8 +526,9 @@ if [ "$TRACKER" = github ]; then
   jq -cn --argjson status "$close_status" --argjson n "$NUMBER" \
     '{command: "gh issue close", number: $n, reason: "completed", status: $status}' > tmp/issue-close.json
   [ "$close_status" -eq 0 ] || fail issue-close
+  tracker_result="Tracker: issue #$NUMBER completed."
 fi
-printf 'Pushed %s to %s.\n' "$PUSHED" "$PUSHED_BASE" > "tmp/delivery-$ITEM.md"
+printf 'Pushed %s to %s.\n%s\n%s\n' "$PUSHED" "$PUSHED_BASE" "$verification" "$tracker_result" > "tmp/delivery-$ITEM.md"
 "$MAILBOX/lane-mail" notice --item "$ITEM" --file "$WT/tmp/delivery-$ITEM.md" || fail notice
 if [ "$TIER" != micro ]; then
   # skills/orch/workflows/start-worktree.md § 5.4

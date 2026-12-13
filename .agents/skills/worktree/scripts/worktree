@@ -1335,6 +1335,17 @@ push_trace_hook_rejected() { # TRACE_FILE
   ' "$1" >/dev/null 2>&1
 }
 
+preservation_hook_diagnostics() { # OUTPUT
+  local line="" LC_ALL=C
+  local record='^[a-z][a-z0-9-]*: [a-z][a-z0-9-]*='
+  # Guard records carry the repair detail. Keep URLs and unstructured
+  # transport or authentication output out of the hosted refusal.
+  while IFS= read -r line; do
+    [[ "$line" =~ $record && "$line" != *://* && "$line" != *[[:cntrl:]]* ]] || continue
+    printf '  git: %s\n' "$line"
+  done <<<"$1"
+}
+
 # Keep the optional trace outside the returned Git transcript. Only
 # managed callers consume the new classification.
 send_push_transport() (
@@ -1365,6 +1376,7 @@ send_push_transport() (
   elif push_output_refused_by_hook "$output" || push_trace_hook_rejected "$trace"; then
     if [[ -n "${PUBLICATION_PUSH_REMOTE:-}" ]]; then
       worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook." >&2
+      if [[ "$PUSH_PRESERVE_HEAD" == true ]]; then preservation_hook_diagnostics "$output" >&2; fi
     else
       worktree_message push-hook-rejected "$REMOTE/$PUSH_TARGET" "A pre-push hook refused the push. Check the hook and its output below." >&2
     fi
@@ -2390,14 +2402,21 @@ publication_anchor() {
   fi
 }
 
-publication_verify_endpoints() { # CHECKOUT URLS
+publication_verify_endpoints() { # CHECKOUT URLS [MODE]
   local url repo LC_ALL=C
   while IFS= read -r url; do
     if [[ -z "$url" || "$url" == *[[:cntrl:]]* ]] ||
        ! repo="$(publication_repository "$1" "$url")"; then
       publication_refusal unread; return 1
     fi
-    if [[ "$repo" != "$PUBLICATION_REPOSITORY" ]]; then publication_refusal mismatch; return 1; fi
+    if [[ "$repo" != "$PUBLICATION_REPOSITORY" ]]; then
+      if [[ "${3:-}" == preserve ]]; then
+        worktree_message push-target-mismatch "origin" "The preservation destination differs from the bound repository." >&2
+      else
+        publication_refusal mismatch
+      fi
+      return 1
+    fi
   done <<<"$2"
 }
 
@@ -2421,12 +2440,17 @@ publication_binding() { # ITEM_CHECKOUT MODE ITEM_BRANCH
   fi
   REMOTE="$(push_remote "$wt" "$REMOTE")"
   if ! publication_transport_safe "$wt" "$REMOTE" push; then
-    publication_refusal unread; return 1
+    if [[ "$mode" == preserve ]]; then
+      worktree_message push-preserve-transport-untrusted "$REMOTE" "Could not verify the preservation transport settings." >&2
+    else
+      publication_refusal unread
+    fi
+    return 1
   fi
   PUBLICATION_PUSH_URLS="$(remote_urls "$wt" "$REMOTE" --guarded --push --all)" || status=$?
   if [[ "$status" == 3 ]]; then publication_refusal credential; return 1; fi
   if [[ "$status" != 0 ]]; then publication_refusal unread; return 1; fi
-  publication_verify_endpoints "$wt" "$PUBLICATION_PUSH_URLS" || return 1
+  publication_verify_endpoints "$wt" "$PUBLICATION_PUSH_URLS" "$mode" || return 1
   tracking="$(git -C "$wt" config --includes --get-all "remote.$REMOTE.fetch" 2>/dev/null)" || status=$?
   if [[ "$status" != 0 && "$status" != 1 ]] ||
      ! publication_pin_remote "$wt" push "$PUBLICATION_PUSH_URLS" "$tracking"; then
@@ -3565,14 +3589,27 @@ merged_pr_for_branch() { # BRANCH [TIP [same-repository [BOUND_REPOSITORY]]]
 preservation_landed() { # WT
   local wt="$1" branch="" tip="" base="" ref="" current="" contained=false
   local CALLER_ROOT="$PROJECT_ROOT"
-  branch="$(git -C "$wt" branch --show-current)" && [[ -n "$branch" ]] || return 1
-  tip="$(git -C "$wt" rev-parse --verify HEAD)" || return 1
-  read_committed_unexport && publication_binding "$wt" preserve "$branch" || return 2
-  [[ "$branch" != "$DEFAULT_BRANCH" ]] || return 1
+  if ! branch="$(git -C "$wt" branch --show-current 2>/dev/null)" || [[ -z "$branch" ]]; then
+    worktree_message push-preserve-branch "$wt" "Preservation requires a checked-out item branch." >&2
+    return 3
+  fi
+  if ! tip="$(git -C "$wt" rev-parse --verify HEAD 2>/dev/null)"; then
+    worktree_message push-preserve-conflict "$branch" "Could not read the preservation commit." >&2
+    return 3
+  fi
+  if ! read_committed_unexport 2>/dev/null; then
+    worktree_message push-settings-unread "$PROJECT_ROOT" "Could not read the common checkout's committed settings." >&2
+    return 3
+  fi
+  publication_binding "$wt" preserve "$branch" || return 3
+  if [[ "$branch" == "$DEFAULT_BRANCH" ]]; then
+    worktree_message push-preserve-branch "$wt" "Preservation requires a checked-out item branch." >&2
+    return 3
+  fi
   ref="refs/heads/$DEFAULT_BRANCH"
   if base="$(publication_fetch_endpoint_oid "$ref")" && [[ -n "$base" ]]; then
     PRESERVE_TARGET="$(publication_target_json "$base" "$PUBLICATION_PUSH_URLS")" || return 2
-    if fetch_expected_push_base "$PUBLICATION_BASE_REF" "+$ref:$PUBLICATION_BASE_REF" "$base" push-base-conflict &&
+    if fetch_expected_push_base "$PUBLICATION_BASE_REF" "+$ref:$PUBLICATION_BASE_REF" "$base" push-base-conflict 2>/dev/null &&
        git_stored_history -C "$wt" merge-base --is-ancestor "$tip" "$base"; then
       contained=true
     fi
@@ -6411,9 +6448,10 @@ case "${1:-}" in
       PRESERVE_DISPOSITION=merged
       PRESERVE_MERGED_RC=0
       PRESERVE_TARGET=""
-      preservation_landed "$3" 2>/dev/null || PRESERVE_MERGED_RC=$?
+      preservation_landed "$3" || PRESERVE_MERGED_RC=$?
       case "$PRESERVE_MERGED_RC" in
         0) ;;
+        3) exit 1 ;;
         1|2)
           if [[ -z "$PRESERVE_TARGET" ]]; then
             worktree_message preserve-merge-check-failed "$5" "Could not establish the checkout's bound publication target." >&2

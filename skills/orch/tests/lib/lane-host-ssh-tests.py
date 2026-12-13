@@ -5050,8 +5050,8 @@ fi
 if [[ "$1" == merged && {str(unreadable_merge).lower()} == true ]]; then
   export MERGE_CHECKOUT="$3" PATH={shlex.quote(str(tools))}:"$PATH"
 fi
-if [[ "$1" == push-read-trusted ]]; then
-  printf 'preservation-trusted-read %s\\n' "$3" >> "$SSH_TEST_LOG"
+if [[ "$1" == publication-read && "$3" == preserve ]]; then
+  printf 'preservation-bound-read %s\\n' "$6" >> "$SSH_TEST_LOG"
   [[ "${{SSH_TEST_PRESERVE_READ_REFUSED:-}}" != 1 ]] || exit 1
 fi
 exec "${{BASH_SOURCE[0]%/*}}/worktree-real" "$@"
@@ -5112,7 +5112,7 @@ fi
                 if legacy:
                     calls = case.log_since(0)
                     self.assertEqual(calls.count("preservation-branch-record-push"), 1)
-                    self.assertIn("preservation-trusted-read refs/heads/test-1", calls)
+                    self.assertIn("preservation-bound-read refs/heads/test-1", calls)
 
     def assert_preservation_refused(self, path, head, cause, **env):
         closed = self.call("close", "--item", "TEST-1", "--preserve-branch", **env)
@@ -5176,7 +5176,7 @@ fi
                     self.assertEqual(self.git(origin, "for-each-ref", "--format=%(objectname)", "refs/heads/test-1"), b"")
 
         self.git(path, "checkout", "--detach", head)
-        self.assert_preservation_refused(path, head, b"orch-runtime: preserve-branch-mismatch")
+        self.assert_preservation_refused(path, head, b"worktree-push-preserve-branch:")
         self.git(path, "checkout", "test-1")
         diverged = self.commit_in_tree(self.source, "other", "a different branch tip\n")
         self.git(self.source, "update-ref", "refs/heads/test-1", diverged)
@@ -5214,8 +5214,13 @@ fi
         self.git(path, "add", "--", "kendex.settings.toml", *(str(name) for name, _ in files))
         self.git(path, "commit", "-qm", "add oversized artifacts")
         guard = shlex.quote(str(PACKAGE.parent / "commit-guards/scripts/pre-push"))
-        hook = (f'#!/bin/sh\nexec {guard} "$@"\n' if report is None else
-                f'#!/bin/bash\nset -o pipefail\n{guard} "$@" 2>&1 | tee {shlex.quote(str(report))} >&2\n')
+        hook = (f'#!/bin/sh\nexec {guard} "$@"\n' if report is None else f'''#!/bin/bash
+set -o pipefail
+{{
+  printf '%s\\n' 'fixture-transport: endpoint=https://fixture-user:fixture-password@example.invalid/repo' >&2
+  {guard} "$@"
+}} 2>&1 | tee {shlex.quote(str(report))} >&2
+''')
         self.executable(clone / ".git/hooks/pre-push", hook)
         return path
 
@@ -5296,6 +5301,7 @@ fi
         reply = self.call("close", "--item", "TEST-1", "--preserve-branch")
         self.assertEqual((reply.returncode, reply.stdout), (3, b""), reply.stderr)
         hook_output = report.read_bytes().splitlines()
+        self.assertTrue(any(b"fixture-user:fixture-password@" in line for line in hook_output))
         error = f"byte-ceiling: oversized={oversized}:2048:2:1".encode()
         warning_before = f"byte-ceiling: near-ceiling={earlier}:1000:1024:97".encode()
         warning_after = f"byte-ceiling: near-ceiling={later}:1000:1024:97".encode()
@@ -5310,6 +5316,14 @@ fi
         self.assertIn("byte-ceiling: oversized=m-00-", head)
         self.assertIn("/oversized.bin:2048:2:1", tail)
         self.assertTrue(path.is_dir())
+
+        clone = Path(self.row["clone"])
+        worktree = clone / ".agents/skills/worktree/scripts/worktree"
+        direct = subprocess.run([str(worktree), "preserve-branch", "--checkout", str(path), "--item", "TEST-1"],
+                                cwd=clone, env=self.env, capture_output=True, timeout=60)
+        self.assertEqual(direct.returncode, 1, direct.stderr)
+        self.assertIn(b"  git: " + error, direct.stderr)
+        self.assertNotIn(b"fixture-user:fixture-password@", direct.stderr)
 
     def test_an_interrupted_preservation_retry_cannot_give_way_to_a_keep_close(self):
         path, head = self.preservation_host()

@@ -32,6 +32,7 @@
 # remote: PATH is sealed behind tools/tests/lib/sealed-bin.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/git-env.sh"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 # shellcheck source=../lib/assertions.sh
@@ -92,6 +93,7 @@ export TMUX="$ONE_JOB_SOCKET,0,0"
 
 FILTER="${1:-}"
 
+# Keep the unrelated forge able to answer if the lane wrongly uses it.
 # The gh reads verify-head makes for a head nothing has checked on a base
 # with no rule, in the order the op makes them (the runtime's evidence
 # reader): one row per read as PATH|SELECTOR|REPLY. PATH carries SHA for the
@@ -194,7 +196,7 @@ close_lane() { # NAME ROOT GROUND
 run_job() { # NAME KEY_KIND TIER SCENARIO
   local name="$1" key_kind="$2" tier="$3" scenario="$4" root main orch key number tracker body tier_line delta after
   local wt brief request fleet state lane_status run_dir dev_rid review_rid pushed artifact
-  local calls first_run first_id retry_run ground
+  local calls first_run first_id retry_run ground repository tracker_result
   root="$TMP_ROOT/$name"
   mkdir -p -- "$root"
   gh_stub_reset
@@ -428,54 +430,49 @@ run_job() { # NAME KEY_KIND TIER SCENARIO
   assert_eq "$([[ -e "$(git -C "$wt" rev-parse --git-path kendex-rebase-map)" ]] && echo present || echo absent)" absent \
     "$name: the rebase map is consumed"
   assert_eq "$(cd "$wt" && bash tests/greet.test.sh && bash tests/*.test.sh && echo green)" green "$name: the consumer's tests pass on the published tree"
+  repository="local:$(printf '%s' "$ONE_JOB_ORIGIN" | git -C "$wt" hash-object --stdin)"
+  assert_eq "$(jq -c '[.base, .before, .commit, .repository, .base_ref]' "$wt/tmp/delivery-receipt.json")" \
+    "$(jq -cn --arg before "$ONE_JOB_BASE" --arg commit "$pushed" --arg repository "$repository" \
+      '["main", $before, $commit, $repository, "refs/remotes/origin/main"]')" \
+    "$name: the delivery receipt binds the actual base and published head to the local repository"
   # --- verification -------------------------------------------------------
-  assert_eq "$(jq -c --arg head "$pushed" '[.ok, .result.status, .result.verdict, .result.repo, (.result.head == $head), (.result.checks | length)]' "$wt/tmp/verify-report.json")" \
-    '[true,"complete","none","owner/repo",true,0]' "$name: verify-head reads the published head complete with the none verdict and no check"
-  assert_eq "$(jq -c --arg head "$pushed" '.result.recorded.report | [.op, (.head == $head), .verdict, .replaced]' "$wt/tmp/verify-report.json")" \
-    '["record-verification",true,"none",false]' "$name: the op recorded the verdict itself, in the same call, as the head's first record"
-  assert_eq "$(jq -c --slurpfile v "$wt/tmp/verify-report.json" '.verification | [.head, .verdict, .source, (.reason == $v[0].result.reason)]' "$state")" \
-    "$(jq -cn --arg head "$pushed" '[$head, "none", "verify-head", true]')" \
-    "$name: the verification record names the published head, the none verdict, its reader and the absence evidence the reply gave"
+  assert_eq "$(jq -c '.verification' "$state")" null "$name: a local delivery records no forge verdict"
   # --- report -------------------------------------------------------------
-  assert_eq "$(jq -r '.kind + " " + .text' "$wt/tmp/lane-mail/$key/to-overseer.jsonl")" "notice Pushed $pushed to main." \
-    "$name: the lane's notice names the pushed commit"
+  tracker_result="Tracker: local item."
+  [[ "$tracker" != github ]] || tracker_result="Tracker: issue #$number completed."
+  assert_eq "$(jq -r '.kind + " " + .text' "$wt/tmp/lane-mail/$key/to-overseer.jsonl")" \
+    "$(printf 'notice Pushed %s to main.\nverification: head=%s unconfirmed\n%s' "$pushed" "$pushed" "$tracker_result")" \
+    "$name: the notice names the published commit, unconfirmed verification and tracker result"
   # One line per call: a multi-line --jq program continues on indented lines,
   # which are dropped, and its first line is trimmed of the trailing space
   # that precedes the program.
-  calls="$(gh_stub_calls | grep -v '^ ' | sed 's/ *$//')"
+  calls="$(gh_stub_calls | sed '/^ /d; s/ *$//')"
   # --- the service boundary: the fake gh and the local remote are the job's
   # only services (PATH is sealed; origin's main is asserted above), and what
   # reaches gh is a tracker read or close of an issue of owner/repo, the
-  # open-PR probe of the item's branch, a verify-head read of owner/repo or
-  # the launch's read of its checkout's repository, which a GitHub item is
+  # open-PR probe of the item's branch or repository, or the launch's read
+  # of its checkout's repository, which a GitHub item is
   # bound to, and the launcher's own read of the operator's token, which it
   # hands a confined lane as a file. An api call with any flag beside its
   # path would be a write.
   assert_eq "$(awk -v k="$key" '
+      NF == 0 { next }
       $0 == "repo view --json nameWithOwner -q .nameWithOwner" { next }
       $0 == "auth token" { next }
       $1 == "issue" && $2 == "view" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" { next }
       $1 == "issue" && $2 == "close" && $3 ~ /^[0-9]+$/ && $4 == "--repo" && $5 == "owner/repo" && $6 == "--reason" && $7 == "completed" && NF == 7 { next }
       index($0, "pr list --state open --head " k " ") == 1 { next }
-      $1 == "api" && index($2, "repos/owner/repo/") == 1 && NF == 2 { next }
+      $0 == "api repos/owner/repo/pulls?state=open&per_page=100&page=1" { next }
       { print "outside: " $0 }' <<<"$calls")" "" \
-    "$name: every gh call is a tracker read or close on owner/repo, the open-PR probe of the item's branch, a verify-head read of owner/repo, the checkout's repository read or the launcher's token read"
+    "$name: gh serves tracker and launch reads without verifying the local publication in owner/repo"
   # --- local versus tracker: a GitHub item's tracker calls name its own issue
   # and close it once; a local item reaches no tracker.
   if [[ "$tracker" == github ]]; then
     assert_eq "$(awk -v n="$number" '$1 == "issue" && $3 != n { print "other-issue: " $0 } $1 == "issue" && $2 == "close" { closes++ } END { print "closes=" closes + 0 }' <<<"$calls")" \
       "closes=1" "$name: the tracker calls name the job's issue and close it once"
-    # --- verification before completion: a verify-head read after the close
-    # would verify a job the tracker already holds done.
-    assert_eq "$(awk '$1 == "issue" && $2 == "close" { closed = 1; next } closed && $1 == "api" { print "after-close: " $0 }' <<<"$calls")" "" \
-      "$name: every verify-head read precedes the tracker close"
   else
     assert_eq "$(awk '$1 == "issue" { print "tracker: " $0 }' <<<"$calls")" "" "$name: a local item makes no tracker call"
   fi
-  # --- the published head: verify-head's reads of a head name the pushed
-  # commit and no other.
-  assert_eq "$(awk -v sha="$pushed" '$1 == "api" && /\/commits\/|head_sha=/ { if (index($0, sha)) own++; else print "other-head: " $0 } END { print "published-head-read=" (own > 0) }' <<<"$calls")" \
-    "published-head-read=1" "$name: verify-head reads the published commit and no other head"
   # --- close (the overseer, after the report) ------------------------------
   # A GitHub lane idles at its composer after the job
   # and is ended on the tracker's own answer to the close the job made; a
