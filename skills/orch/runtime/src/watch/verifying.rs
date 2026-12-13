@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::{hosted, lanes};
 use crate::error::Result;
-use crate::ops::boxes;
+use crate::ops::{admission, boxes};
 use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
@@ -503,13 +503,15 @@ fn json_text(text: &str) -> String {
 /// item the parser cannot read as Verifying (branch work open, a malformed
 /// box). Where `merge_proves_branch`, a GitHub item's, an open branch box
 /// is no branch work open: no completion ticks it in the issue's body,
-/// and the merged pull request's evidence proves it. Its ticked post-merge
-/// box with no Evidence line is invalid, since the watch closes the issue
-/// on its boxes itself.
+/// and the merged pull request's evidence proves it. A comment checklist
+/// can still show unticked branch boxes after merge. A GitHub item's ticked
+/// post-merge box with no Evidence line is invalid, since the watch closes
+/// the issue on its boxes itself.
 fn judged_boxes(
     parsed: &Parsed,
     container: bool,
     merge_proves_branch: bool,
+    comment_checklist: bool,
 ) -> Option<Vec<Judged>> {
     let rows: Vec<&ParsedBox> = if container {
         parsed
@@ -524,7 +526,7 @@ fn judged_boxes(
             .iter()
             .any(|b| b.checked && parsed.post_merge_owed(b));
         if !parsed.errors.is_empty()
-            || (branch_open && !merge_proves_branch)
+            || (branch_open && !merge_proves_branch && !comment_checklist)
             || (unproved && merge_proves_branch)
         {
             return None;
@@ -1206,11 +1208,35 @@ fn judge_with_merge(
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
     let description = approved.as_deref().unwrap_or(&item.description);
-    let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
+    let (mut parsed, mut evidence) = match parse(&ctx.settings, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
-    let Some(mut boxes) = judged_boxes(&parsed, item.container, issue_repo.is_some()) else {
+    let mut comment_checklist = false;
+    if issue_repo.is_none() && approval.is_none() && !item.container && parsed.boxes.is_empty() {
+        match admission::read_triage_checklist(&ctx.settings, &item.id) {
+            Ok(Some(body)) => {
+                comment_checklist = true;
+                (parsed, evidence) = match parse(&ctx.settings, &body, &[])? {
+                    Ok(parsed) => parsed,
+                    Err(cause) => return Ok(Item::Unparsed { cause }),
+                };
+            }
+            Ok(None) => {}
+            Err(cause) => {
+                return Ok(Item::Unread {
+                    key: "verifying-checklist-unread",
+                    cause,
+                });
+            }
+        }
+    }
+    let Some(mut boxes) = judged_boxes(
+        &parsed,
+        item.container,
+        issue_repo.is_some(),
+        comment_checklist,
+    ) else {
         return Ok(Item::Invalid { evidence });
     };
     if let Err(evidence) = own_repository_only(&mut boxes, issue_repo) {
@@ -1260,7 +1286,9 @@ fn judge_with_merge(
             b.read = Some(read_box(&ctx.gh, b, merged.as_ref(), read));
         }
         let key = b.due_key();
-        if let Some(write) = b.owed(&at, merged.as_ref()) {
+        // Comment box numbers belong to the triage contract. A Linear completion
+        // without takeover approval would apply them to the synced description.
+        if !comment_checklist && let Some(write) = b.owed(&at, merged.as_ref()) {
             owed.insert(key.clone(), write);
         }
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
@@ -2022,6 +2050,10 @@ pub fn row_kinds() -> [&'static str; 2] {
 #[cfg(test)]
 #[path = "../../../tests/rust/watch_verifying_close_out.rs"]
 mod close_out_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/rust/watch_verifying_triage.rs"]
+mod triage_tests;
 
 #[cfg(test)]
 mod tests {
