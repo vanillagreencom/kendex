@@ -2056,6 +2056,45 @@ esac
     }
 
     #[test]
+    fn branch_publication_reads_the_gate_at_the_transport_base() {
+        let repo = Repo::new("KEN-1", "");
+        let settings = "kendex.settings.toml";
+        let shared = fs::read_to_string(repo.main.join(settings)).unwrap();
+        git(&repo.main, &["push", "-q", "origin", "main:old-default"]);
+        commit(
+            &repo.main,
+            settings,
+            &format!(
+                "{shared}DEV_VALIDATE_CI_CONTEXT = \"CI\"\nDEV_VALIDATE_SELECTION_CMD = \"sh selector.sh\"\n"
+            ),
+            "declare the gate at the shared base",
+        );
+        git(&repo.main, &["push", "-q", "origin", "main"]);
+        fs::write(repo.main.join(settings), &shared).unwrap();
+        git(&repo.wt, &["rebase", "origin/main"]);
+        commit(
+            &repo.wt,
+            settings,
+            &shared.replace("\"main\"", "\"old-default\""),
+            "choose another default in the candidate",
+        );
+        repo.record(json!({}));
+
+        let out = repo.op_installed(
+            &repo.main,
+            &json!({"op": "record-push", "mode": "branch", "worktree": repo.wt}),
+            &[],
+        );
+        let line = refusal(&out);
+        assert!(
+            line.contains("selector-worker-unproved")
+                && line.contains("cause=declaration-conflict"),
+            "{line}"
+        );
+        assert_eq!(repo.remote("ken-1"), "");
+    }
+
+    #[test]
     fn an_unreadable_github_default_branch_cannot_open_the_publication_gate() {
         let repo = Repo::new("KEN-1", "");
         repo.link_agents();
@@ -3723,6 +3762,79 @@ esac
             support::reply(&out)["result"]["validation"]
         );
         assert_eq!(repo.remote("main"), receipt["commit"]);
+    }
+
+    #[test]
+    fn fresh_base_publication_validation_uses_the_publishers_judgement() {
+        let repo = Repo::new(
+            "KEN-1",
+            &format!("{BASE}DEV_VALIDATE_RANGE_CMD = \"true\"\n"),
+        );
+        repo.link_agents();
+        let exclude = repo.main.join(".git/info/exclude");
+        let mut excluded = fs::read_to_string(&exclude).unwrap();
+        excluded.push_str(".kendex/\n");
+        fs::write(&exclude, excluded).unwrap();
+        let command = "git rev-parse HEAD > tmp/validated; test -e tmp/allow-validation";
+        let override_text = format!("[env]\nDEV_VALIDATE_RANGE_CMD = {command:?}\n");
+        for checkout in [&repo.main, &repo.wt] {
+            fs::create_dir_all(checkout.join(".kendex")).unwrap();
+        }
+        fs::write(repo.main.join(".kendex/settings.toml"), override_text).unwrap();
+        let candidate_settings = repo.wt.join(".kendex/settings.toml");
+        let candidate_program = repo.wt.join("tmp/harness-only");
+        write_executable(
+            &candidate_program.with_file_name("change-scope"),
+            "#!/bin/sh\ntouch tmp/candidate-classifier-ran\nexit 1\n",
+        );
+        fs::write(
+            &candidate_settings,
+            format!(
+                "[env]\nDEV_VALIDATE_RANGE_CMD = \"true\"\nCHANGE_SCOPE_PATHS_CLI = {:?}\n",
+                candidate_program.display().to_string()
+            ),
+        )
+        .unwrap();
+        repo.record(json!({}));
+        let receipt = prepared(&repo);
+        let base = receipt["before"].as_str().unwrap();
+        let commit = receipt["commit"].as_str().unwrap();
+        let request = json!({
+            "op": "record-push", "mode": "publish", "worktree": repo.wt,
+            "base": base, "head": commit,
+        });
+
+        let out = repo.op_installed(&repo.main, &request, &[]);
+        assert!(refusal(&out).starts_with("orch-runtime: delivery-validate"));
+        let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+        let red = runs.last().unwrap();
+        assert_eq!(red.verdict().unwrap(), "FAILING");
+        assert_eq!(red.proof().unwrap().cmd, command);
+        assert!(!repo.wt.join("tmp/candidate-classifier-ran").exists());
+        assert!(repo.read().get("push_attempt").is_none());
+        assert_eq!(repo.remote("main"), base);
+
+        fs::write(candidate_settings, "[env\n").unwrap();
+        fs::write(repo.wt.join("tmp/allow-validation"), "").unwrap();
+        let command = "git rev-parse HEAD > tmp/environment-only-validation";
+        let out = repo.op_env(&repo.item, &request, &[("DEV_VALIDATE_RANGE_CMD", command)]);
+        assert_eq!(result(&out)["delivery"]["commit"], commit);
+        let runs = orch_runtime::validate::files::runs(&repo.wt).unwrap();
+        let green = runs.iter().find(|run| run.dir != red.dir).unwrap();
+        assert_eq!(green.verdict().unwrap(), "pass");
+        let proof = green.proof().unwrap();
+        assert_eq!(proof.head, commit);
+        assert_eq!(proof.tree, git(&repo.wt, &["rev-parse", "HEAD^{tree}"]));
+        assert_eq!(proof.base, base);
+        assert_eq!(proof.class_base.as_deref(), Some(base));
+        assert_eq!(proof.cmd, command);
+        assert_eq!(
+            fs::read_to_string(repo.wt.join("tmp/environment-only-validation"))
+                .unwrap()
+                .trim(),
+            commit,
+        );
+        assert_eq!(repo.remote("main"), commit);
     }
 
     #[test]

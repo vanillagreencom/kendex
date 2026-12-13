@@ -1972,14 +1972,12 @@ fn settle(
     } else {
         base_sha.clone()
     };
-    let class_base_of = |m: ValidateMode| {
-        if m == ValidateMode::Range || req.restack_conflict {
-            round_class_base.clone()
-        } else {
-            String::new()
-        }
+    let pinned_comparison = req.restack_conflict || matches!(source, RunSource::Publication { .. });
+    let mut class_base = if mode == ValidateMode::Range || pinned_comparison {
+        round_class_base.clone()
+    } else {
+        String::new()
     };
-    let mut class_base = class_base_of(mode);
     let read = |base: &str, log: &mut String| -> Result<Classified> {
         classify(
             settings,
@@ -1990,15 +1988,15 @@ fn settle(
             log,
         )
     };
-    // The old remote HEAD may disagree with the base the guarded restack
-    // fetched. Use the pinned comparison for every conflict classification.
-    let branch_base = if req.restack_conflict {
+    // A later remote ref read may disagree with a restack or publication's
+    // prepared base. Use the pinned comparison throughout classification.
+    let branch_base = if pinned_comparison {
         round_class_base.as_str()
     } else {
         ""
     };
     let branch_docs = read(branch_base, &mut log)?;
-    let mut class = if req.restack_conflict {
+    let mut class = if pinned_comparison {
         branch_docs.clone()
     } else {
         read(&class_base, &mut log)?
@@ -2008,8 +2006,10 @@ fn settle(
         && branch_docs.fallback.is_none()
         && (settings.validate.selection_cmd.is_some() || text_cmd(&settings.validate).is_some());
     if docs_mode && !req.restack_conflict {
-        class = read("", &mut log)?;
-        class_base.clear();
+        if !pinned_comparison {
+            class = read("", &mut log)?;
+            class_base.clear();
+        }
         base_sha.clear();
     }
     let mut ci_fallback: Option<CiFallback> = None;
@@ -2026,7 +2026,7 @@ fn settle(
     // CI admission decides where the published head's required checks run.
     // The selector decides which worker checks this tree needs.
     if !docs_mode && !req.reproduce {
-        let branch = if req.restack_conflict {
+        let branch = if pinned_comparison {
             branch_docs
         } else {
             read("", &mut log)?
@@ -2123,7 +2123,7 @@ fn settle(
             }
             CiAdmission::Fallback(cause) => ci_fallback = Some(cause),
         }
-        if mode != ValidateMode::Ci && !req.restack_conflict {
+        if mode != ValidateMode::Ci && !pinned_comparison {
             class = read(&class_base, &mut log)?;
         }
     }
@@ -2335,13 +2335,17 @@ fn scoped_pass(
 /// A host returns the executor's sentinel and timing. Its execution
 /// marker stays in the host's copy of the run.
 fn scoped_executed(run: &files::RunFile) -> bool {
-    !run.get("host").is_empty()
-        || fs::read_to_string(run.dir.join("execution")).is_ok_and(|mark| mark == "attempted\n")
+    !run.get("host").is_empty() || executed_locally(&run.dir).is_ok_and(|attempted| attempted)
+}
+
+pub(crate) fn executed_locally(run_dir: &Path) -> std::io::Result<bool> {
+    fs::read_to_string(run_dir.join("execution")).map(|mark| mark == "attempted\n")
 }
 
 #[derive(Clone, Copy)]
-enum RunSource {
+enum RunSource<'a> {
     Standalone,
+    Publication { head: &'a str },
     Admitted { checkpoint: bool },
 }
 
@@ -2383,6 +2387,18 @@ fn resolve(
     )?
     .map(|s| s.trim().to_owned())
     .unwrap_or_default();
+    if let RunSource::Publication { head: prepared } = source {
+        let spec = format!("{prepared}^{{tree}}");
+        let tree = git(
+            worktree,
+            "rev-parse-prepared-tree",
+            &["rev-parse", "--verify", "--end-of-options", &spec],
+            &mut log,
+        )?;
+        if head != prepared || tree.as_deref().map(str::trim) != Some(class.tree.as_str()) {
+            return Err(files::unread_value("publication-snapshot", "head", &head));
+        }
+    }
     let selection = match preview.selection.as_deref() {
         Some("selection=all") => "all",
         Some("selection=subset") => "subset",

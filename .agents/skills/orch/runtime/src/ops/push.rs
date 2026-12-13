@@ -599,6 +599,21 @@ pub(super) fn matches_branch_tip(
     Ok(attached == format!("* {reference} {head}"))
 }
 
+/// Worktree transport reads the shared checkout's settings from the
+/// physical parent of the common Git directory.
+fn publication_base(publisher: &Path, worktree: &Path) -> std::result::Result<String, String> {
+    let common = git(
+        worktree,
+        "publication-common-dir",
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = fs::canonicalize(&common).map_err(|e| format!("{common}: {e}"))?;
+    let shared = common
+        .parent()
+        .ok_or_else(|| format!("common Git directory has no parent: {}", common.display()))?;
+    crate::repo::publication_base(publisher, shared).map_err(|cause| cause.to_string())
+}
+
 /// Bind the clean-worktree report to the ref and commit the push sent.
 fn clean_hold_base(
     project: &Path,
@@ -622,7 +637,7 @@ fn clean_hold_base(
     {
         return Ok(None);
     }
-    let base = crate::repo::publication_base(project, worktree)
+    let base = publication_base(project, worktree)
         .map_err(|cause| format!("publication-base: {cause}"))?;
     let base = read_git(
         "publication-base",
@@ -3035,7 +3050,7 @@ fn worker_candidate(
         )
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
-    let tip = crate::repo::publication_base(&settings.roots.project, worktree)
+    let tip = publication_base(&settings.roots.project, worktree)
         .map_err(|cause| unread(format!("publication-base: {cause}")))
         .and_then(|reference| {
             git(
@@ -3176,109 +3191,100 @@ fn standing_validation(
     .is_some())
 }
 
-/// The publication's validation of the exact prepared head: the runtime's
-/// own detached validation entry over the range from the prepared base.
-/// The publisher waits for one follow budget. A run that has yet to pass
-/// publishes nothing.
-///
-/// The entry loads the candidate checkout's settings, where an untracked
-/// settings file or a private env line can name pull request delivery and
-/// have the range deferred to required CI, which runs nothing before this
-/// transport. The delivery is the publisher's, base delivery on this
-/// route, so the entry runs under it, which keeps the verdict local.
-#[allow(
-    clippy::disallowed_methods,
-    reason = "the publication's validation through this executable's own validation entry, the one runner, before any transport"
-)]
-fn validate_range(worktree: &Path, base: &str, commit: &str) -> Result<Value> {
-    let exe = std::env::current_exe()
-        .map_err(|e| refuse("delivery-validate", &[("cause", &e.to_string())]))?;
-    let wt = worktree.display().to_string();
-    let argv = [
-        "validate",
-        "entry",
-        "--worktree",
-        &wt,
-        "--validate-mode",
-        "range",
-        "--base",
-        base,
-        "--budget",
-        "1",
-        "--poll",
-        "1",
-    ];
-    let out = host::run_tagged_in(
-        TAG,
-        "orch-runtime",
-        &exe,
-        "validate",
-        &argv,
-        Place {
-            cwd: Some(worktree),
-            env: &[(
-                crate::settings::DELIVERY_KEY,
-                std::ffi::OsStr::new("push-base"),
-            )],
-        },
-        READ,
-    )
-    .map_err(|e| {
-        refuse(
-            "delivery-validate",
-            &[("commit", commit), ("cause", &e.to_string())],
-        )
-    })?;
-    let mut stdout = host::stdout_text(&out);
-    let mut exit = out.status.code();
-    if exit == Some(3) {
-        let dir = stdout
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("state=started run-dir=")
-                    .and_then(|line| line.split_once(" log="))
-                    .map(|(dir, _)| PathBuf::from(dir))
-            })
-            .ok_or_else(|| {
-                refuse(
-                    "delivery-validate",
-                    &[("commit", commit), ("cause", "run-directory-unreadable")],
-                )
-            })?;
-        let (line, status) =
-            crate::validate::files::wait(&dir, 540, &agent_runtime::clock::SystemClock).map_err(
-                |e| {
-                    refuse(
-                        "delivery-validate",
-                        &[("commit", commit), ("cause", &e.to_string())],
-                    )
-                },
-            )?;
+/// Hold transport until the fresh run passes the publisher's judgement
+/// on the exact prepared snapshot and comparison.
+fn validate_range(
+    settings: &Settings,
+    worktree: &Path,
+    base: &str,
+    commit: &str,
+    env: &Env,
+    locking: Locking,
+) -> Result<Value> {
+    use crate::state::{StageOutcome, ValidateMode};
+    use crate::validate::entry::{WAIT_BUDGET_SECS, start_publication};
+    use agent_runtime::clock::SystemClock;
+
+    let unread = |cause: &str| refuse("delivery-validate", &[("commit", commit), ("cause", cause)]);
+    let started = start_publication(settings, worktree, base, commit, env, locking)
+        .map_err(|e| unread(&e.to_string()))?;
+    let mut stdout = started.line;
+    let follow = |budget| {
+        files::wait(&started.dir, budget, &SystemClock).map_err(|e| unread(&e.to_string()))
+    };
+    let (line, mut exit) = follow(1)?;
+    stdout.push('\n');
+    stdout.push_str(&line);
+    if exit == 3 {
+        let (line, status) = follow(WAIT_BUDGET_SECS)?;
         if status == 3 {
             return Err(refuse(
                 "delivery-validate",
                 &[
                     ("commit", commit),
                     ("cause", "wait-expired"),
-                    ("run-dir", &dir.display().to_string()),
+                    ("run-dir", &started.dir.display().to_string()),
                 ],
             ));
         }
-        stdout.push_str(&format!("\n{line}"));
-        exit = Some(status);
+        stdout.push('\n');
+        stdout.push_str(&line);
+        exit = status;
     }
-    let answer = json!({
-        "exit": exit,
-        "stdout": stdout,
-        "stderr": host::stderr_text(&out),
-    });
-    if exit != Some(0) {
+    if exit != 0 {
         return Err(refuse(
             "delivery-validate",
             &[("commit", commit), ("stdout", &stdout)],
         ));
     }
-    Ok(answer)
+
+    let stage = RunFile::read(&started.dir)
+        .and_then(|run| run.stage())
+        .map_err(|e| unread(&e.to_string()))?;
+    let expected = started.proof;
+    let Some(actual) = &stage.proof else {
+        return Err(unread("proof-missing"));
+    };
+    let executed = crate::validate::executed_locally(&started.dir)
+        .map_err(|e| unread(&format!("execution-unreadable: {e}")))?;
+    if !executed
+        || stage.start != env.now_secs
+        || stage.end.is_none()
+        || stage.outcome != Some(StageOutcome::Pass)
+        || actual.reused.is_some()
+        || actual.head != commit
+        || actual.tree != expected.tree
+        || actual.mode != expected.mode
+        || actual.class_base.as_deref() != Some(base)
+        || match actual.mode {
+            ValidateMode::Ci => true,
+            ValidateMode::Range => actual.base != base,
+            ValidateMode::Full | ValidateMode::Docs => !actual.base.is_empty(),
+        }
+        || actual.cmd != expected.cmd
+        || actual.scoped != expected.scoped
+        || actual.class != expected.class
+        || actual.docs_only != expected.docs_only
+        || actual.paths_hash != expected.paths_hash
+        || actual.finding_prefix != expected.finding_prefix
+    {
+        return Err(unread("proof-mismatch"));
+    }
+    let declaration = proof::Declaration::of(&settings.validate);
+    if validate::reusable_run(
+        &[stage],
+        &expected.tree,
+        Some(commit),
+        base,
+        &declaration,
+        &mut |_| None,
+        &mut |head| crate::validate::docs_only(settings, worktree, head, base),
+    )
+    .is_none()
+    {
+        return Err(unread("proof-unproved"));
+    }
+    Ok(json!({"exit": exit, "stdout": stdout, "stderr": ""}))
 }
 
 /// Serialize publishers in this checkout while a call observes or sends.
@@ -3552,8 +3558,8 @@ fn run_resolved(
                 &[("issue", &item), ("branch", &branch)],
             ));
         }
-        let base = crate::repo::publication_base(&settings.roots.project, &worktree)
-            .map_err(|cause| refuse("preserve-base-unread", &[("cause", &cause.to_string())]))?;
+        let base = publication_base(&settings.roots.project, &worktree)
+            .map_err(|cause| refuse("preserve-base-unread", &[("cause", &cause)]))?;
         if base == format!("refs/remotes/origin/{branch}") {
             return Err(refuse("preserve-branch-base", &[("branch", &branch)]));
         }
@@ -3868,7 +3874,14 @@ fn run_resolved(
                         &[("cause", "confined"), ("route", "overseer-run-validation")],
                     ));
                 }
-                reply.validation = Some(validate_range(&worktree, base, prepared)?);
+                reply.validation = Some(validate_range(
+                    &judgement.declaration,
+                    &worktree,
+                    base,
+                    prepared,
+                    env,
+                    locking,
+                )?);
             }
             let after = head(&worktree)?;
             if after != *prepared {
@@ -3993,7 +4006,7 @@ fn run_resolved(
         }
         if let Some(send) = send {
             reply.hold_evidence_unread =
-                record_hold_evidence(&mut attempt, &worktree_roots.project, &worktree, send);
+                record_hold_evidence(&mut attempt, &settings.roots.project, &worktree, send);
         }
         mark_attempt(
             store_path,
