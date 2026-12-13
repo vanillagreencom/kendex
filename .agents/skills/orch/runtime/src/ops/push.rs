@@ -3033,6 +3033,10 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 /// run directory the worker can write, by this publisher's executable, in
 /// a checkout apart from the candidate's: run in the candidate worktree,
 /// its private env file and programs would be the worker's.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Worktree reads the base and destination that its push will use"
+)]
 fn worker_candidate(
     path: &Path,
     settings: &Settings,
@@ -3043,6 +3047,15 @@ fn worker_candidate(
     args: &[String],
 ) -> Result<Option<Vec<String>>> {
     use crate::validate::Gate;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Target {
+        repository: String,
+        base_ref: String,
+        base_oid: String,
+        destination: std::result::Result<String, String>,
+    }
+
     let unproved = |fields: &[(&str, &str)]| {
         refuse(
             "selector-worker-unproved",
@@ -3050,27 +3063,119 @@ fn worker_candidate(
         )
     };
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
-    let tip = publication_base(&settings.roots.project, worktree)
-        .map_err(|cause| unread(format!("publication-base: {cause}")))
-        .and_then(|reference| {
-            git(
-                worktree,
-                "publication-base",
-                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+    let (target, tip) = if judgement.delivery == crate::settings::Delivery::PushBase {
+        let reference = publication_base(&settings.roots.project, worktree)
+            .map_err(|cause| unread(format!("publication-base: {cause}")))?;
+        let tip = git(
+            worktree,
+            "publication-base",
+            &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
+        )
+        .map_err(|cause| unread(format!("publication-base: {cause}")))?;
+        (None, tip)
+    } else {
+        let checkout = worktree
+            .to_str()
+            .ok_or_else(|| unread("publication-target: invalid-worktree-path".into()))?;
+        let read_target = |args: &[&str]| {
+            host::run_tagged_in_own_group(
+                TAG,
+                "worktree",
+                &settings.worktree_cli,
+                "publication-target",
+                args,
+                Place {
+                    cwd: Some(&settings.roots.project),
+                    env: settings::worktree_env(),
+                },
+                READ,
             )
-            .map_err(|cause| unread(format!("publication-base: {cause}")))
-        })?;
+            .map_err(|cause| unread(format!("publication-target: {}", cause.key())))
+        };
+        let check = |read: &std::process::Output| {
+            if read.status.success() {
+                return Ok(());
+            }
+            let diagnostic = host::stderr_text(read);
+            let cause = diagnostic
+                .lines()
+                .filter_map(|line| line.split_once(": "))
+                .map(|(key, _)| key)
+                .find(|key| {
+                    matches!(
+                        *key,
+                        "worktree-default-branch-unreadable"
+                            | "worktree-default-branch-unknown"
+                            | "worktree-push-base-destination-unread"
+                            | "worktree-push-base-destination-credential"
+                            | "worktree-push-base-fetch-failed"
+                            | "worktree-push-base-fetch-cleanup"
+                            | "worktree-push-settings-unread"
+                            | "worktree-message-library"
+                    )
+                })
+                .unwrap_or("worktree-publication-target-unread");
+            if cause == "worktree-message-library"
+                && let Some(repair) = diagnostic.lines().find(|line| {
+                    line.starts_with("worktree-message-library: path=")
+                        && line.ends_with(" recovery=fix-links-from-main")
+                })
+            {
+                return Err(unread(format!(
+                    "publication-target: {repair} ({})",
+                    read.status
+                )));
+            }
+            Err(unread(format!(
+                "publication-target: {cause} ({})",
+                read.status
+            )))
+        };
+        // Older wrappers can treat an unknown verb as a send. Ask for the
+        // read capability before giving the selected executable a checkout.
+        let help = read_target(&["publication-target", "--help"])?;
+        check(&help)?;
+        if !host::stdout_text(&help)
+            .lines()
+            .any(|line| line == "Managed publication capability: branch-target-v1.")
+        {
+            return Err(unread(
+                "publication-target: worktree-publication-target-unsupported".into(),
+            ));
+        }
+        let read = read_target(&["publication-target", checkout, "branch"])?;
+        check(&read)?;
+        let target: Target = serde_json::from_slice(&read.stdout)
+            .map_err(|_| unread("publication-target: invalid-response".into()))?;
+        if target.repository.is_empty()
+            || !target.base_ref.starts_with("refs/heads/")
+            || !full_base_oid(&target.base_oid)
+        {
+            return Err(unread("publication-target: invalid-base".into()));
+        }
+        let tip = target.base_oid.clone();
+        (Some(target), tip)
+    };
+    let mut publication = args.to_vec();
+    if let Some(target) = &target {
+        publication.extend([
+            "--expect-branch-base".into(),
+            target.repository.clone(),
+            target.base_ref.clone(),
+            tip.clone(),
+        ]);
+    }
     let conflict = match judgement.gate(settings, worktree, &tip)? {
-        Gate::Open => return Ok(None),
+        Gate::Open => return Ok(target.map(|_| publication)),
         Gate::Held => false,
         Gate::Conflict => true,
     };
     if crate::validate::publisher_is(settings, worktree)? {
         return Err(unproved(&[("cause", "publisher-is-candidate")]));
     }
-    if judgement.delivery == crate::settings::Delivery::PushBase {
+    let Some(target) = target else {
         return Ok(None);
-    }
+    };
     let candidate = judgement.commit.clone();
     let Some(doc) = record else {
         return Err(unproved(&[("cause", "unrecorded")]));
@@ -3093,6 +3198,12 @@ fn worker_candidate(
             ("cause", "declaration-conflict"),
             ("head", &candidate),
         ]));
+    }
+    let destination = target
+        .destination
+        .map_err(|key| unread(format!("publication-target: {key}")))?;
+    if !full_base_oid(&destination) {
+        return Err(unread("publication-target: invalid-destination".into()));
     }
     let tree = git(
         worktree,
@@ -3139,8 +3250,13 @@ fn worker_candidate(
             ("base", &base),
         ]));
     }
-    let mut publication = vec!["--publish-candidate".to_owned(), candidate, base];
-    publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+    publication.extend([
+        "--publish-candidate".into(),
+        candidate,
+        base,
+        "--expect-publication".into(),
+        destination,
+    ]);
     Ok(Some(publication))
 }
 

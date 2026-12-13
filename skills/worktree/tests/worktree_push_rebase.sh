@@ -1567,5 +1567,61 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
   fi
 done
 
+for guarded_case in first-push setup-refuses; do
+  build "guarded-$guarded_case" pair fix
+  git -C "$MAIN" merge -q --ff-only "$ISSUE"
+  dd if=/dev/zero of="$MAIN/base.bin" bs=2048 count=1 2>/dev/null
+  git -C "$MAIN" add base.bin
+  git -C "$MAIN" commit -qm 'existing oversized base file'
+  git -C "$MAIN" push -q origin main
+  git -C "$WT" merge -q --ff-only origin/main
+  commit_wt item.txt small
+  guarded_head="$(git -C "$WT" rev-parse HEAD)"
+  mkdir -p "$ROOT/hooks" "$ROOT/bin"
+  git -C "$WT" config core.hooksPath "$ROOT/hooks"
+  cat >"$ROOT/hooks/pre-push" <<HOOK
+#!/usr/bin/env bash
+printf '%s\n' "\$1" >"$ROOT/hook-remote"
+exec "$PACKAGE_DIR/../commit-guards/scripts/pre-push" "\$@"
+HOOK
+  chmod +x "$ROOT/hooks/pre-push"
+  cat >"$ROOT/bin/git" <<SH
+#!/usr/bin/env bash
+case " \$* " in
+  *' push '*) : > "$ROOT/push-started" ;;
+  *' update-ref --no-deref refs/remotes/kendex-publication-'*)
+    : > "$ROOT/reservation-started"
+    [[ "$guarded_case" != setup-refuses ]] || exit 73
+    ;;
+esac
+exec "$REAL_GIT" "\$@"
+SH
+  chmod +x "$ROOT/bin/git"
+  target="$(cd "$MAIN" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    "$WORKTREE_SCRIPT" publication-target "$WT" branch)"
+  guarded_repo="$(jq -er '.repository' <<<"$target")"
+  guarded_ref="$(jq -er '.base_ref' <<<"$target")"
+  guarded_base="$(jq -er '.base_oid' <<<"$target")"
+  guarded_destination="$(jq -er '.destination.Ok' <<<"$target")"
+  guarded_rc=0
+  (cd "$MAIN" && GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+    PATH="$ROOT/bin:$PATH" COMMIT_GUARDS_CHECKS=byte-ceiling \
+    COMMIT_GUARDS_BYTE_CEILING_KB=1 "$WORKTREE_SCRIPT" push "$WT" \
+    --expect-branch-base "$guarded_repo" "$guarded_ref" "$guarded_base" \
+    --publish-candidate "$guarded_head" "$guarded_base" --expect-publication "$guarded_destination" \
+    --record-attempt "$ROOT/attempt.json") >"$ROOT/push.out" 2>"$ROOT/push.err" || guarded_rc=$?
+  assert_eq "$(test -f "$ROOT/reservation-started" && printf yes)" yes "$guarded_case: reached tracking ref reservation"
+  if [[ "$guarded_case" == first-push ]]; then
+    assert_eq "$guarded_rc:$(remote_oid origin)" "0:$guarded_head" "guarded first push accepts the unchanged oversized base"
+    assert_eq "$(test -s "$ROOT/hook-remote" && printf yes)" yes "guarded first push ran the native hook"
+    assert_eq "$(git -C "$WT" for-each-ref --format='%(refname)' 'refs/remotes/kendex-publication-*')" "" "guarded first push releases the hook tracking ref"
+  else
+    assert_eq "$guarded_rc:$(remote_oid origin)" "1:" "setup refusal preserves the remote"
+    assert_eq "$(grep '^worktree-push-hook-base-unrecorded:' "$ROOT/push.err" | cut -d: -f1)" worktree-push-hook-base-unrecorded "setup refusal reports the reservation failure"
+    assert_eq "$(jq -er .phase "$ROOT/attempt.json")" preparing "setup refusal never records sending"
+    assert_eq "$(test ! -e "$ROOT/push-started" && printf yes)" yes "setup refusal never starts git push"
+  fi
+done
+
 printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
