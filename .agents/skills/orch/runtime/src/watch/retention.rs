@@ -494,18 +494,61 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     Ok(Some(files))
 }
 
-fn legacy_view_gone(view: &Path) -> bool {
+fn legacy_view_gone(view: &state::LegacySeatView) -> Result<bool> {
     use agent_runtime::confine::{pi_sign_in_backing, pi_sign_in_path};
 
     // A legacy close could confirm with both the checkout and its view
     // missing, before it checked the Pi backing for this grants receipt.
     let Some(root) = pi_sign_in_path() else {
-        return false;
+        return Ok(false);
     };
-    let backing = pi_sign_in_backing(&root, &view.with_file_name("grants.json"));
-    [view, &backing].into_iter().all(|path| {
-        std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-    })
+    let backing = pi_sign_in_backing(&root, &view.path.with_file_name("grants.json"));
+    let gone = |path: &Path| -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(agent_runtime::Error::io("inspect legacy seat view", path, e).into()),
+        }
+    };
+    if !gone(&view.path)? || !gone(&backing)? {
+        return Ok(false);
+    }
+    let Some(main) = crate::effects::legacy_mailbox_root(&view.checkout, &view.path)? else {
+        return Ok(false);
+    };
+    if main == view.checkout.root {
+        return Ok(true);
+    }
+    let moved = crate::effects::seat_view_path(main, &view.item);
+    if !gone(&moved)? {
+        return Ok(false);
+    }
+    // Removal moves a colliding mailbox into a held stage beside its final
+    // destination. A removal scoped to another item can hold this box too.
+    let prefix = format!(".{}.", view.item);
+    let mailboxes = moved
+        .parent()
+        .and_then(Path::parent)
+        .expect("view is in its mailbox");
+    for stage in read_dir(mailboxes)? {
+        let name = name_of(&stage);
+        if !name.starts_with(".remove-") && !name.starts_with(&prefix) {
+            continue;
+        }
+        let is_directory = |path: &Path| -> Result<bool> {
+            std::fs::symlink_metadata(path)
+                .map(|meta| meta.is_dir())
+                .map_err(|e| agent_runtime::Error::io("inspect held mailbox", path, e).into())
+        };
+        if !is_directory(&stage)? || !gone(&stage.join(&view.item))? {
+            return Ok(false);
+        }
+        let boxes = read_dir(&stage)?;
+        if boxes.len() > 1 || (boxes.len() == 1 && !is_directory(&boxes[0])?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A scoped marker holds its item until settlement. A shared file can
@@ -761,11 +804,14 @@ fn plan(
     let cutoff = cutoff(now, days);
     let mut doc = load(fleet)?;
     if let Some(doc) = doc.as_mut().filter(|_| places.baseline.is_some()) {
-        let cleaned =
+        let mut cleaned = Vec::new();
+        for (index, view) in
             state::legacy_cleaned_seat_views(fleet, array(doc, "lanes"), array(doc, "intents"))
-                .into_iter()
-                .filter_map(|(index, view)| legacy_view_gone(&view).then_some(index))
-                .collect::<Vec<_>>();
+        {
+            if legacy_view_gone(&view)? {
+                cleaned.push(index);
+            }
+        }
         if !cleaned.is_empty() {
             prune::record_cleaned_seat_views(fleet, locking, doc, &cleaned)?;
         }

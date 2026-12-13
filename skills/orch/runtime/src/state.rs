@@ -21,7 +21,7 @@ use agent_runtime::controller::Overseer;
 use agent_runtime::controller::transition::target_generation;
 use agent_runtime::controller::views::number;
 use agent_runtime::intent::{
-    EffectOp, Intent, LaunchIdentity, Notice, Obligation, Phase, PrincipalKeys,
+    EffectOp, Intent, LaunchIdentity, Notice, Obligation, Phase, PrincipalKeys, Role,
 };
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Document, FLEET_FILE_NAME, field};
@@ -2379,7 +2379,7 @@ pub(crate) fn legacy_cleaned_seat_views(
     path: &Path,
     lanes: &[Value],
     intents: &[Value],
-) -> BTreeMap<usize, PathBuf> {
+) -> BTreeMap<usize, LegacySeatView> {
     let mut launches = BTreeMap::new();
     let mut cleaned = BTreeMap::new();
     for (index, row) in intents.iter().enumerate() {
@@ -2401,12 +2401,18 @@ pub(crate) fn legacy_cleaned_seat_views(
     cleaned
 }
 
+pub(crate) struct LegacySeatView {
+    pub item: String,
+    pub path: PathBuf,
+    pub checkout: LaunchCheckout,
+}
+
 fn legacy_cleaned_seat_view(
     path: &Path,
     launch: &Value,
     close: &Value,
     lanes: &[Value],
-) -> Option<PathBuf> {
+) -> Option<LegacySeatView> {
     let observation = &close["observation"];
     // A moved-lane or Done sandbox close can confirm without cleaning a
     // view. The ordinary close has a window result or a reconcile reading.
@@ -2428,31 +2434,88 @@ fn legacy_cleaned_seat_view(
     {
         return None;
     }
-    let (attempt, keys, root) = if let Some(attempt) = members.close_attempt {
-        if attempt.host.is_some() || attempt.keys.since.as_deref() != Some(since) {
-            return None;
-        }
-        (attempt.launch_attempt, attempt.keys.keys, attempt.mail_root)
-    } else {
-        let lane = lanes.iter().find(|lane| lane["item"] == close.target)?;
-        let lane = Lane::deserialize(lane).ok()?;
-        if lane.host.is_some() || lane.session_since.as_deref() != Some(since) {
-            return None;
-        }
-        (
-            lane.launch_attempt().map(str::to_owned),
-            agent_runtime::intent::launch_obligations(lane.launch.as_ref()),
-            lane.mail_root,
-        )
-    };
-    let bound = match attempt {
+    let lane = lanes
+        .iter()
+        .find(|lane| lane["item"] == close.target)
+        .and_then(|row| Lane::deserialize(row).ok())
+        .filter(|lane| lane.host.is_none());
+    let lane_root = lane
+        .as_ref()
+        .and_then(|lane| lane.mail_root.as_deref())
+        .map(Path::new);
+    let saved = LaneMembers::of(path, &launch).ok()?.launch_checkout;
+    let identity = launch
+        .phase
+        .as_ref()
+        .and_then(Phase::opened)
+        .and_then(|opened| opened.identity.clone())
+        .map(Obligation::Process);
+    let matches = |attempt: Option<&str>, keys: &[Obligation]| match attempt {
         Some(id) => id == launch.id,
-        None => keys.contains(&Obligation::Process(
-            launch.phase.as_ref()?.opened()?.identity.clone()?,
-        )),
+        None => identity.as_ref().is_some_and(|id| keys.contains(id)),
     };
-    let root = root?;
-    (bound && Path::new(&root).is_absolute() && view.starts_with(&root)).then(|| view.to_path_buf())
+    let root = if let Some(attempt) = members.close_attempt.as_ref() {
+        if attempt.host.is_some()
+            || attempt.keys.since.as_deref() != Some(since)
+            || !matches(attempt.launch_attempt.as_deref(), &attempt.keys.keys)
+        {
+            return None;
+        }
+        PathBuf::from(attempt.mail_root.as_deref()?)
+    } else if lane.as_ref().is_some_and(|lane| {
+        lane.session_since.as_deref() == Some(since)
+            && matches(
+                lane.launch_attempt(),
+                &agent_runtime::intent::launch_obligations(lane.launch.as_ref()),
+            )
+    }) {
+        lane_root?.to_path_buf()
+    } else {
+        // A relaunch replaces the live lane, but the preceding close's set
+        // still records the exact process it stopped under the harness role.
+        if !matches(
+            None,
+            &close.obligations.as_ref()?.principal_keys(Role::Harness),
+        ) {
+            return None;
+        }
+        let released = crate::ops::LaneObligationRecord::of(path, &close)
+            .ok()?
+            .and_then(|set| {
+                set.discharged
+                    .into_iter()
+                    .find_map(|row| match row.obligation {
+                        crate::ops::LaneObligation::Worktree { path } => Some(PathBuf::from(path)),
+                        crate::ops::LaneObligation::Validation => None,
+                    })
+            });
+        released
+            .or_else(|| saved.as_ref().map(|saved| saved.root.clone()))
+            .or_else(|| {
+                lane_root
+                    .filter(|root| crate::effects::seat_view_path(root, &launch.target) == view)
+                    .map(Path::to_path_buf)
+            })?
+    };
+    if !root.is_absolute() || !view.starts_with(&root) {
+        return None;
+    }
+    let common = saved
+        .filter(|saved| saved.root == root)
+        .and_then(|saved| saved.common)
+        .or_else(|| {
+            lane.as_ref()
+                .filter(|_| lane_root == Some(root.as_path()))?
+                .extra
+                .get(crate::ops::lane::CHECKOUT_COMMON)?
+                .as_str()
+                .map(PathBuf::from)
+        });
+    Some(LegacySeatView {
+        path: view.to_path_buf(),
+        item: launch.target,
+        checkout: LaunchCheckout { root, common },
+    })
 }
 
 impl LaneMembers {
