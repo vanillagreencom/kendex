@@ -121,12 +121,16 @@ pub struct LaunchLane {
     /// and reads no launch blocker of its item. On this machine its
     /// confinement binds the checkout read-only bar its `tmp` scratch; on
     /// an ssh host only `record-push` refuses its push, and a direct `git
-    /// push` passes. Read only where the launch is judged, a first launch or
-    /// one over a `done` record, and recorded as `read_only`; a relaunch
-    /// takes the record's and ignores this one. A cloud session, or a local
-    /// harness this machine cannot confine, refuses `read-only-unconfined`.
-    #[serde(default)]
-    pub read_only: bool,
+    /// push` passes. A retained read-only record needs an explicit false
+    /// and fresh writing admission to lift the hold. A cloud session, or
+    /// a local harness this machine cannot confine, refuses
+    /// `read-only-unconfined`.
+    #[serde(
+        default,
+        deserialize_with = "LaunchLane::deserialize_read_only",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub read_only: Option<bool>,
     /// The opening instruction, read by the harness at its start. Not a
     /// record field: the effect carries it to the launch, and the
     /// admission reads the paths it names.
@@ -253,8 +257,15 @@ impl LaunchLane {
         }
     }
 
-    /// A relaunch keeps the lane's admitted read-only status. Only a first
-    /// launch or a new phase may take that status from the request.
+    /// Keep omission distinct from false while requiring a boolean when
+    /// the request names the field.
+    fn deserialize_read_only<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<bool>, D::Error> {
+        bool::deserialize(deserializer).map(Some)
+    }
+
+    /// A retained record can lift its hold only on an explicit request.
     pub(super) fn judged_read_only(
         &self,
         recorded: Option<&Lane>,
@@ -262,7 +273,9 @@ impl LaunchLane {
     ) -> Result<bool> {
         let read_only = recorded
             .filter(|lane| lane.status != LaneStatus::Done)
-            .map_or(self.read_only, |lane| lane.read_only);
+            .map_or(self.read_only == Some(true), |lane| {
+                lane.read_only && self.read_only != Some(false)
+            });
         if read_only && let Some(cause) = self.read_only_unheld_cause(copilot)? {
             return Err(Error::from(agent_runtime::Error::refused(
                 "read-only-unconfined",
@@ -1848,6 +1861,9 @@ pub(super) fn launch_lane(
         launch_idle(&lanes[index], ids)?;
     }
     let read_only = r.judged_read_only(record, copilot)?;
+    let writing_relaunch = relaunch
+        .map(|index| &lanes[index])
+        .filter(|lane| lane.read_only && !read_only);
     // The admission judgement, under the same launch lock and before the
     // account's room and the cap, so one transition admits, joins or
     // refuses with one cause: a first launch is judged on its item, its
@@ -1868,19 +1884,69 @@ pub(super) fn launch_lane(
         alert_verdicts: &[],
         triage_decisions: None,
     };
-    let (mut judged, checkout_common, relaunch_scope) = match admission::judge_launch(
-        path,
-        &lanes,
-        &intents,
-        &Admission {
-            alert_verdicts: state::alert_verdicts(doc),
-            triage_decisions: doc.get("triage_decisions"),
-            ..candidate
-        },
-        relaunch.map(|index| &lanes[index]),
-        env,
-        host,
-    )? {
+    let inputs = Admission {
+        alert_verdicts: state::alert_verdicts(doc),
+        triage_decisions: doc.get("triage_decisions"),
+        ..candidate
+    };
+    let judgement = if let Some(previous) = writing_relaunch {
+        let checkout = previous
+            .extra
+            .get("checkout")
+            .and_then(Value::as_str)
+            .or(previous.mail_root.as_deref());
+        let repo = previous.repo.as_deref();
+        let retained_host = previous.mail_host();
+        let retained_kind = previous
+            .kind
+            .as_deref()
+            .unwrap_or(if retained_host.is_some() {
+                "ssh"
+            } else {
+                "local"
+            });
+        if retained_host != r.host()
+            || retained_kind != kind
+            || checkout != Some(r.mail_root.as_str())
+            || matches!((repo, candidate.repo), (Some(old), Some(new)) if !old.eq_ignore_ascii_case(new))
+        {
+            return Err(Error::from(agent_runtime::Error::refused(
+                "writing-relaunch-checkout-changed",
+                &[("item", &r.item)],
+            )));
+        }
+        let mut in_scope = previous.in_scope.clone().unwrap_or_default();
+        in_scope.extend(r.in_scope.iter().cloned());
+        let judged = admission::judge(
+            path,
+            &lanes,
+            &intents,
+            &Admission {
+                tracker: candidate.tracker.or(previous.tracker.as_deref()),
+                repo: candidate.repo.or(repo),
+                in_scope: &in_scope,
+                ..inputs
+            },
+            env,
+            host,
+        )?;
+        if let Some(join) = &judged.join {
+            // A join cannot carry the commits already in this worktree.
+            return Err(join.refusal(&r.item));
+        }
+        admission::LaunchJudgement::First(judged)
+    } else {
+        admission::judge_launch(
+            path,
+            &lanes,
+            &intents,
+            &inputs,
+            relaunch.map(|index| &lanes[index]),
+            env,
+            host,
+        )?
+    };
+    let (mut judged, checkout_common, relaunch_scope) = match judgement {
         admission::LaunchJudgement::First(mut judged) => {
             let common = judged.checkout_common.take();
             (Some(judged), common, None)
@@ -2042,21 +2108,21 @@ pub(super) fn launch_lane(
             record::delete(lane, state::UNSTARTED);
             // What this launch states of the lane, over what the record
             // keeps: a grant judged now, and the lineage where the record
-            // binds none. A relaunch keeps the
-            // first launch's tier, since its brief opens the workflow with
-            // `start` whatever tier the item runs at; a launch over a `done`
-            // record opens the item's next phase, whose brief states its own.
+            // binds none. A new admission takes the brief's tier. Its
+            // ordinary recovery brief opens with `start` at any tier.
             if allow_all.is_some() {
                 record::set(lane, "allow_all", allow_all);
             }
             if let Some(obligation) = &obligation {
                 record::set(lane, "obligation", obligation.clone());
             }
+            if judged.is_some() {
+                record::set(lane, "tier", tier.tier);
+                record::set(lane, "tier_inputs", tier.inputs());
+            }
             if relaunch.is_none() {
                 record::delete(lane, TMUX_REACH);
                 record::delete(lane, LEGACY_TMUX_REACH);
-                record::set(lane, "tier", tier.tier);
-                record::set(lane, "tier_inputs", tier.inputs());
                 record::set(lane, state::PHASE_SINCE, at.as_str());
                 if let Some(Value::Object(previous_cycle)) = lane.get_mut("cycle") {
                     record::set(previous_cycle, "delivery_historical", true);

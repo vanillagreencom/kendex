@@ -777,7 +777,7 @@ fn join_unreachable(
 }
 
 impl Join {
-    fn refusal(&self, item: &str) -> Error {
+    pub(super) fn refusal(&self, item: &str) -> Error {
         Error::LaunchBlocked {
             item: item.to_owned(),
             blockers: self.blockers.clone(),
