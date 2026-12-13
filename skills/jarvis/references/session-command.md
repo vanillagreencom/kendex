@@ -100,7 +100,7 @@ Read by section, only for the step that needs it: [Session command](#session-com
   - A resume whose walk refused or read an entry unread prints one `jarvis-session: provider-walk=KEY` line, and its answer carries that key as `provider_walk`.
   - A `move-provider` hands the session over to the successor the decision chose, retired as a walled session is, and answers `moved`. A successor that fails is passed for the next one the decision chooses.
   - A `resumed`, `unconfirmed` or `moved` answer carries the `episode` the decision named. A refusal carries none, and the watch keeps the episode it held.
-  - A move whose next decision chooses no successor refuses `handover-failed`. Where the walk refused or read an entry unread, its detail names that key ahead of the accounts tried.
+  - A move whose next decision chooses no successor refuses `handover-failed`. Its detail names the policy file, assignment line when available, and cause for a policy refusal, and names the walk key ahead of the accounts tried for other refused or unread walks.
 - After a machine restart, or once a tmux server holding the delegate, an overseer or a lane is gone, run `.agents/skills/jarvis/scripts/jarvis-session resume --home HOME`.
   - It resumes the recorded delegate first, through Start's resume of its recorded conversation. It never opens a new conversation.
   - It then relaunches each lane whose record reads `running`, and each lane recorded `stopped` with `restart_closed`, through `orch-runtime lane relaunch --fleet ITEM` run from its checkout, in each checkout `kendex project list --json` registers. It leaves a lane hosted on another machine as it is.
