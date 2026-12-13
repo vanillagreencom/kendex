@@ -384,7 +384,7 @@ impl Judged {
 
     /// The `verifying` line a reader of the watch log and of
     /// `reconcile-items`' `result.lines` parses, its fields in this order.
-    fn line(&self, id: &str, blocked: &[String]) -> String {
+    fn line(&self, id: &str, blocked: &[String], source: &str) -> String {
         let blocked = if blocked.is_empty() {
             "-".to_owned()
         } else {
@@ -396,7 +396,7 @@ impl Judged {
             .map(|m| format!(" merged={m}"))
             .unwrap_or_default();
         format!(
-            "verifying {id} box={} trigger={} status={} deadline={}{merged} blocked_by={blocked} reading={} where={} why={}{}",
+            "verifying {id} box={} trigger={} status={} deadline={}{merged} blocked_by={blocked} reading={} where={} why={}{}{source}",
             self.number,
             json_text(&self.trigger),
             self.status,
@@ -408,9 +408,9 @@ impl Judged {
         )
     }
 
-    fn due_key(&self) -> String {
+    fn due_key(&self, source: &str) -> String {
         format!(
-            "box={} trigger={} status={} deadline={}{}",
+            "box={} trigger={}{source} status={} deadline={}{}",
             self.number,
             json_text(&self.trigger),
             self.status,
@@ -503,10 +503,9 @@ fn json_text(text: &str) -> String {
 /// item the parser cannot read as Verifying (branch work open, a malformed
 /// box). Where `merge_proves_branch`, a GitHub item's, an open branch box
 /// is no branch work open: no completion ticks it in the issue's body,
-/// and the merged pull request's evidence proves it. A comment checklist
-/// can still show unticked branch boxes after merge. A GitHub item's ticked
-/// post-merge box with no Evidence line is invalid, since the watch closes
-/// the issue on its boxes itself.
+/// and the merged pull request's evidence proves it. Its ticked post-merge
+/// box with no Evidence line is invalid, since the watch closes the issue
+/// on its boxes itself.
 fn judged_boxes(
     parsed: &Parsed,
     container: bool,
@@ -1208,34 +1207,35 @@ fn judge_with_merge(
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
     let description = approved.as_deref().unwrap_or(&item.description);
-    let (mut parsed, mut evidence) = match parse(&ctx.settings, description, &[])? {
+    let (parsed, evidence) = match parse(&ctx.settings, description, &[])? {
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
-    let mut comment_checklist = false;
-    if issue_repo.is_none() && approval.is_none() && !item.container && parsed.boxes.is_empty() {
-        match admission::read_triage_checklist(&ctx.settings, &item.id) {
-            Ok(Some(body)) => {
-                comment_checklist = true;
-                (parsed, evidence) = match parse(&ctx.settings, &body, &[])? {
-                    Ok(parsed) => parsed,
-                    Err(cause) => return Ok(Item::Unparsed { cause }),
-                };
-            }
-            Ok(None) => {}
-            Err(cause) => {
-                return Ok(Item::Unread {
-                    key: "verifying-checklist-unread",
-                    cause,
-                });
-            }
+    let comment =
+        if issue_repo.is_none() && approval.is_none() && !item.container && parsed.boxes.is_empty()
+        {
+            admission::read_triage_checklist(&ctx.settings, &item.id)
+        } else {
+            Ok(None)
+        };
+    let (parsed, evidence, source) = match comment {
+        Ok(Some(body)) => match parse(&ctx.settings, &body, &[])? {
+            Ok((parsed, evidence)) => (parsed, evidence, " checklist=comment"),
+            Err(cause) => return Ok(Item::Unparsed { cause }),
+        },
+        Ok(None) => (parsed, evidence, ""),
+        Err(cause) => {
+            return Ok(Item::Unread {
+                key: "verifying-checklist-unread",
+                cause,
+            });
         }
-    }
+    };
     let Some(mut boxes) = judged_boxes(
         &parsed,
         item.container,
         issue_repo.is_some(),
-        comment_checklist,
+        !source.is_empty(),
     ) else {
         return Ok(Item::Invalid { evidence });
     };
@@ -1285,19 +1285,23 @@ fn judge_with_merge(
         if b.read.is_none() {
             b.read = Some(read_box(&ctx.gh, b, merged.as_ref(), read));
         }
-        let key = b.due_key();
-        // Comment box numbers belong to the triage contract. A Linear completion
-        // without takeover approval would apply them to the synced description.
-        if !comment_checklist && let Some(write) = b.owed(&at, merged.as_ref()) {
+        let key = b.due_key(source);
+        if source.is_empty()
+            && let Some(write) = b.owed(&at, merged.as_ref())
+        {
             owed.insert(key.clone(), write);
         }
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
         due.push((key, read_failed));
     }
-    let mut lines: Vec<String> = boxes.iter().map(|b| b.line(&item.id, blocked)).collect();
+    let mut lines: Vec<String> = boxes
+        .iter()
+        .map(|b| b.line(&item.id, blocked, source))
+        .collect();
     let key = if lines.is_empty() {
-        lines.push(format!("verifying {} boxes=0", item.id));
-        "boxes=0".to_owned()
+        let key = format!("boxes=0{source}");
+        lines.push(format!("verifying {} {key}", item.id));
+        key
     } else {
         "-".to_owned()
     };
@@ -1877,7 +1881,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
             }
             Item::Unread { key, cause } => {
                 let words = format!("{key} issue={} {cause}", item.id);
-                say_invalid(&item.id, words.trim_end());
+                if key == "verifying-checklist-unread" {
+                    let _ = writeln!(std::io::stderr(), "{words}");
+                } else {
+                    say_invalid(&item.id, words.trim_end());
+                }
                 // An unread item cannot clear a previously reported deadline.
                 if prior.is_some() {
                     held.insert(item.id.clone());

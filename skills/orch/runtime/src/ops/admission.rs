@@ -4967,19 +4967,65 @@ fn triage_launch(
     Ok(decision.launch)
 }
 
+#[derive(Deserialize)]
+struct TriageComment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    user_id: String,
+    #[serde(default)]
+    bot_actor_id: Nullable<String>,
+    body: String,
+    created_at: String,
+}
+
+impl TriageComment {
+    fn actor(&self) -> std::result::Result<&str, ReadFailure> {
+        match &self.bot_actor_id {
+            Nullable::Present(id) if !id.is_empty() => Ok(id),
+            Nullable::Null if !self.user_id.is_empty() => Ok(&self.user_id),
+            _ => Err(format!("triage-comment-author-unread comment={}", self.id)),
+        }
+    }
+}
+
 /// The Location line in the newest legacy Triage contract that lane launch
 /// would copy into its brief for a Linear item without one.
 fn read_triage_location(
     clis: &Clis,
     item: &str,
 ) -> std::result::Result<Option<String>, ReadFailure> {
-    Ok(
-        read_triage_contract(&clis.tracker, item, TriageRead::Location)?.and_then(|body| {
-            body.lines()
-                .find(|line| is_location_line(line))
-                .map(str::to_owned)
-        }),
-    )
+    let stdout = read_stdout(
+        "linear",
+        &clis.tracker,
+        "triage-location",
+        &["comments", "list", item, "--format=safe"],
+    )?;
+    let comments: Vec<TriageComment> =
+        serde_json::from_slice(&stdout).map_err(|e| format!("triage-location: {e}"))?;
+    let newest = newest_triage_contract(comments.iter())?;
+    Ok(newest.and_then(|(_, comment)| {
+        let mut lines = comment.body.lines();
+        lines.find(|line| is_location_line(line)).map(str::to_owned)
+    }))
+}
+
+fn newest_triage_contract<'a>(
+    comments: impl Iterator<Item = &'a TriageComment>,
+) -> std::result::Result<Option<(jiff::Timestamp, &'a TriageComment)>, ReadFailure> {
+    let mut newest = None;
+    for comment in
+        comments.filter(|comment| comment.body.lines().next() == Some("Triage contract:"))
+    {
+        let stamp = comment
+            .created_at
+            .parse::<jiff::Timestamp>()
+            .map_err(|e| format!("triage-location: created_at: {e}"))?;
+        if newest.as_ref().is_none_or(|(at, _)| stamp > *at) {
+            newest = Some((stamp, comment));
+        }
+    }
+    Ok(newest)
 }
 
 pub(crate) fn read_triage_checklist(
@@ -4991,110 +5037,46 @@ pub(crate) fn read_triage_checklist(
     let uuid = decisions
         .as_ref()
         .and_then(|rows| rows[item]["uuid"].as_str());
-    let launch = triage_launch(decisions.as_ref(), item, uuid, None)?;
-    let binding = match &launch {
-        Some(TriageLaunch::Location {
-            comment, author, ..
-        }) => Some((comment.as_str(), author.as_str())),
-        _ => None,
-    };
-    read_triage_contract(
-        &settings.reads.tracker_cli,
-        item,
-        TriageRead::Checklist(binding),
-    )
-}
-
-enum TriageRead<'a> {
-    Location,
-    Checklist(Option<(&'a str, &'a str)>),
-}
-
-fn read_triage_contract(
-    tracker: &Path,
-    item: &str,
-    read: TriageRead<'_>,
-) -> std::result::Result<Option<String>, ReadFailure> {
-    #[derive(Deserialize)]
-    struct Comment {
-        id: Option<String>,
-        user_id: Option<String>,
-        #[serde(default)]
-        bot_actor_id: Nullable<String>,
-        body: String,
-        created_at: String,
-    }
-    impl Comment {
-        fn actor(&self) -> Option<&str> {
-            match &self.bot_actor_id {
-                Nullable::Present(id) => Some(id),
-                Nullable::Null => self.user_id.as_deref().filter(|id| !id.is_empty()),
-                Nullable::Absent => None,
-            }
-        }
-    }
-    let (action, diagnostic, binding) = match read {
-        TriageRead::Location => ("list", "triage-location", None),
-        TriageRead::Checklist(binding) => ("bulk-list", "triage-checklist", binding),
-    };
+    let binding = triage_launch(decisions.as_ref(), item, uuid, None)?;
     let stdout = read_stdout(
         "linear",
-        tracker,
-        diagnostic,
-        &["comments", action, item, "--format=safe"],
+        &settings.reads.tracker_cli,
+        "triage-checklist",
+        &["comments", "bulk-list", item, "--format=safe"],
     )?;
-    let decode_error = |e| format!("{diagnostic}: {e}");
-    let comments: Vec<Comment> = match read {
-        TriageRead::Location => serde_json::from_slice(&stdout).map_err(decode_error)?,
-        TriageRead::Checklist(_) => {
-            serde_json::from_slice::<BTreeMap<String, Vec<Comment>>>(&stdout)
-                .map_err(decode_error)?
-                .remove(item)
-                .ok_or_else(|| "triage-comments-item-unread".to_owned())?
-        }
+    let rows: BTreeMap<String, Vec<TriageComment>> =
+        serde_json::from_slice(&stdout).map_err(|e| format!("triage-checklist: {e}"))?;
+    let comments = rows.get(item).ok_or("triage-comments-item-unread")?;
+    let candidates = comments.iter().filter(|candidate| match &binding {
+        Some(TriageLaunch::Location {
+            comment, author, ..
+        }) => candidate.id == *comment && candidate.actor().ok() == Some(author),
+        _ => true,
+    });
+    let mut candidates_amendment = comments
+        .iter()
+        .filter(|comment| comment.body.starts_with("Triage contract amendment:"));
+    let Some((at, contract)) = newest_triage_contract(candidates)? else {
+        return match candidates_amendment.next() {
+            None if binding.is_none() => Ok(None),
+            _ => Err("triage-contract-comment-unread".into()),
+        };
     };
-    let mut newest = None;
+    let author = contract.actor()?;
     let mut amendments = Vec::new();
-    for comment in comments {
-        let first = comment.body.lines().next().unwrap_or_default();
-        let amendment = matches!(read, TriageRead::Checklist(_))
-            && first.starts_with("Triage contract amendment:");
-        let contract = first == "Triage contract:"
-            && binding.is_none_or(|(id, author)| {
-                comment.id.as_deref() == Some(id) && comment.actor() == Some(author)
-            });
-        if !contract && !amendment {
-            continue;
-        }
+    for comment in candidates_amendment {
         let stamp = comment
             .created_at
             .parse::<jiff::Timestamp>()
-            .map_err(|e| format!("{diagnostic}: created_at: {e}"))?;
-        if amendment {
-            amendments.push((stamp, comment));
-        } else if newest.as_ref().is_none_or(|(at, _)| stamp > *at) {
-            newest = Some((stamp, comment));
+            .map_err(|e| format!("triage-checklist: created_at: {e}"))?;
+        if stamp > at && comment.actor()? == author {
+            amendments.push((stamp, comment.body.as_str()));
         }
-    }
-    let Some((at, mut contract)) = newest else {
-        return if binding.is_some() {
-            Err("triage-location-comment-unread".to_owned())
-        } else {
-            Ok(None)
-        };
-    };
-    if matches!(read, TriageRead::Checklist(_)) && contract.actor().is_none() {
-        return Err("triage-comment-author-unread".to_owned());
     }
     amendments.sort_by_key(|(stamp, _)| *stamp);
-    for (stamp, amendment) in amendments {
-        if stamp > at && amendment.actor() == contract.actor() {
-            // Amendments can continue the list without a Done-when heading.
-            contract.body.push_str("\n\n## Done when\n\n");
-            contract.body.push_str(&amendment.body);
-        }
-    }
-    Ok(Some(contract.body))
+    let mut sections = vec![contract.body.as_str()];
+    sections.extend(amendments.into_iter().map(|(_, body)| body));
+    Ok(Some(sections.join("\n\n## Done when\n\n")))
 }
 
 /// The production item read: the linear CLI's bundle read for a `linear`
