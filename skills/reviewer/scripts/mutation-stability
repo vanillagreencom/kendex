@@ -42,11 +42,13 @@ usage: mutation-stability --worktree PATH --sha SHA --test CMD --build CMD
   --timeout S      deadline for each build or test command (default 300)
   --keep           print the temp dirs instead of deleting them
 
-  Before extracting, the workspace volume must hold two copies of SHA's
-  tracked files, two copies of the worktree's Git-ignored files and 1 GiB of
-  headroom; otherwise it refuses disk-space-short. The ignored files count
-  BUILD's output only where the worktree already holds it: before the
-  worktree has built, allow for a fresh build in each copy yourself.
+  Before the first extraction, the workspace needs room for two tracked
+  trees and 1 GiB of headroom. During builds and tests, the script samples
+  free space and stops the probe when a reading falls below that reserve.
+  A write between readings can cross the reserve before the script stops it.
+  Before the second extraction, one more copy plus headroom must fit. The
+  copy estimate uses the first workspace's allocated files, build output
+  and captured logs, with the tracked tree estimate as a minimum.
 
   MUTATION_STABILITY_SETTLE  seconds each write to a copy waits so a shared
                    mtime-keyed build cache cannot answer it with the previous
@@ -364,6 +366,7 @@ extract() { # extract SHA into $1, stamped past the build before it
 
 run_command() { # run $2 in $1, capture output in $3, label it $4
   dir="$1" command="$2" log="$3" label="$4"
+  require_disk_space "$DISK_MARGIN_KIB" "the workspace reserve"
 
   # The child takes its own group, and `<&0` hands it this script's stdin: both
   # are what job control used to supply here, and the parent-side setpgid it
@@ -379,6 +382,10 @@ run_command() { # run $2 in $1, capture output in $3, label it $4
 
   status=0 ticks=0 max_ticks=$((10#$TIMEOUT * 10)) timed_out=0
   while kill -0 "$ACTIVE_PID" 2>/dev/null; do
+    # Check twice per second at the existing 0.1-second polling interval.
+    if [ "$((ticks % 5))" -eq 0 ]; then
+      require_disk_space "$DISK_MARGIN_KIB" "the workspace reserve"
+    fi
     if [ "$ticks" -ge "$max_ticks" ]; then
       timed_out=1
       terminate_group TERM "$ACTIVE_GROUP" "$ACTIVE_PID"
@@ -393,6 +400,8 @@ run_command() { # run $2 in $1, capture output in $3, label it $4
   fi
   ACTIVE_PID="" ACTIVE_GROUP=""
 
+  # A command can finish between polls after writing past the reserve.
+  require_disk_space "$DISK_MARGIN_KIB" "the workspace reserve"
   if [ "$timed_out" -eq 1 ]; then
     message error command-timeout seconds "$TIMEOUT" "$label timed out after ${TIMEOUT}s"
     [ "$KEEP" = 1 ] && notice workspace-kept path "$ROOT" "kept mutation workspace: $ROOT"
@@ -422,54 +431,38 @@ cargo_selection_nonempty() {
   ' "$1"
 }
 
-# Two copies of SHA, each building its own output beside its source, must fit
-# the workspace's volume before either is taken: a probe that fills a lane disk
-# stops the lane's own build and its mailbox watch with no cause named.
+# Estimate the tracked trees before either is extracted. Build output can
+# only be measured after the first copy has run.
 # Each read that fails refuses by name; an unread size never counts as zero.
 copy_size_kib() {
   listing_status=0
-  listing=$(git -C "$WORKTREE" ls-tree -r -l "$SHA" 2>"$ROOT/size.log") || listing_status=$?
+  listing=$(git -C "$WORKTREE" ls-tree -r -t -l "$SHA" 2>"$ROOT/size.log") || listing_status=$?
   [ "$listing_status" -eq 0 ] ||
     refuse_with_log revision-unreadable sha "$SHA" "could not list the tracked files of the revision" "$ROOT/size.log"
-  # A file takes whole blocks; 4 KiB is the default block of ext4 and APFS, so
-  # a tree of small files is not read as smaller than the copy it becomes.
+  # Allow a 4 KiB block for the copy root and each entry to cover directory
+  # allocations and growth as entries accumulate. Round blob data separately.
   # ls-tree exits 0 and prints BAD as the size of a blob it cannot read, such
   # as one a partial clone has not fetched; that row ends the sum with its path.
   sum_status=0
   sum=$(awk -F '\t' '
-    { split($1, meta, " ") }
+    BEGIN { kib = 4 }
+    NF > 1 { kib += 4; split($1, meta, " ") }
     meta[2] == "blob" && meta[4] !~ /^[0-9]+$/ { print $2; unread = 1; exit 1 }
     meta[2] == "blob" { kib += int((meta[4] + 4095) / 4096) * 4 }
-    END { if (unread) exit 1; printf "%d\n", kib }
+    END { if (unread) exit 1; printf "%.0f\n", kib }
   ' <<<"$listing") || sum_status=$?
   [ "$sum_status" -eq 0 ] ||
     refuse revision-unreadable sha "$SHA" "ls-tree reported no readable size for the tracked file $sum"
+  [[ "$sum" =~ ^[0-9]{1,15}$ ]] ||
+    refuse revision-unreadable sha "$SHA" "the tracked tree size is outside the supported range"
   echo "$sum"
-}
-
-# The copy's build writes what the worktree's build already wrote. That output
-# is among the files Git ignores, so counting every ignored file over-counts
-# it; a worktree that has not built yet holds none of it to count.
-build_output_kib() {
-  # The NUL-separated list goes to a file: a command substitution drops NULs.
-  ignored_status=0
-  git -C "$WORKTREE" ls-files -z --others --ignored --exclude-standard --directory \
-    >"$ROOT/ignored.list" 2>"$ROOT/size.log" || ignored_status=$?
-  [ "$ignored_status" -eq 0 ] ||
-    refuse_with_log build-output-unreadable path "$WORKTREE" "could not list the worktree's ignored files" "$ROOT/size.log"
-  entries=()
-  while IFS= read -r -d '' entry; do entries+=("$entry"); done <"$ROOT/ignored.list"
-  [ "${#entries[@]}" -gt 0 ] || { echo 0; return 0; }
-  sizes_status=0
-  sizes=$(cd -- "$WORKTREE" && du -sk -- "${entries[@]}" 2>"$ROOT/size.log") || sizes_status=$?
-  [ "$sizes_status" -eq 0 ] ||
-    refuse_with_log build-output-unreadable path "$WORKTREE" "could not size the worktree's ignored files" "$ROOT/size.log"
-  awk '{ kib += $1 } END { printf "%d\n", kib }' <<<"$sizes"
 }
 
 # Headroom for the lane's own writes while the probe runs, its build and its
 # mailbox watch among them, which are what a full disk stops.
 DISK_MARGIN_KIB=1048576
+# Allow a block for workspace directory entries made before the measurement.
+WORKSPACE_OVERHEAD_KIB=4
 
 free_kib() {
   df_status=0
@@ -479,19 +472,41 @@ free_kib() {
   # POSIX df -P prints a header and one line per volume. The source name may
   # hold spaces, so Available is read as the field before Capacity, the first
   # whole-percent field past the four a line holds before it.
-  available=$(awk 'NR == 2 { for (i = 5; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }' <<<"$df_out")
-  [[ "$available" =~ ^[0-9]{1,18}$ ]] ||
+  if ! available=$(awk 'NR == 2 { for (i = 5; i <= NF; i++) if ($i ~ /^[0-9]+%$/) { print $(i - 1); exit } }' <<<"$df_out") ||
+    ! [[ "$available" =~ ^[0-9]{1,18}$ ]]; then
     refuse disk-space-unreadable path "$ROOT" "df reported no free-space figure for the workspace"
+  fi
   echo "$available"
 }
 
+require_disk_space() {
+  local need_kib="$1" purpose="$2"
+  available_kib=$(free_kib) || { KEEP=0; exit 2; }
+  if [ "$available_kib" -lt "$need_kib" ]; then
+    KEEP=0
+    # EXIT stops any active command group before cleaning up the workspace.
+    refuse disk-space-short kib "need:$need_kib/free:$available_kib" \
+      "$purpose needs ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
+  fi
+}
+
+# Before extracting the clean copy, size the entire first workspace. This
+# includes the archive, BUILD/TEST output kept in the copy and logs alongside
+# it. The tracked estimate remains a floor if the mutation removed files.
+first_workspace_kib() {
+  local output size
+  output=$(du -sk -- "$ROOT" 2>"$ROOT/size.log") ||
+    refuse_with_log build-output-unreadable path "$ROOT" "could not size the first mutation workspace" "$ROOT/size.log"
+  if ! size=$(awk 'NR == 1 { print $1 } END { if (NR != 1) exit 1 }' <<<"$output") ||
+    ! [[ "$size" =~ ^[0-9]{1,18}$ ]]; then
+    refuse build-output-unreadable path "$ROOT" "du reported no allocated size for the first mutation workspace"
+  fi
+  printf '%s\n' "$((10#$size))"
+}
+
 copy_kib=$(copy_size_kib) || exit 2
-build_kib=$(build_output_kib) || exit 2
-available_kib=$(free_kib) || exit 2
-need_kib=$((2 * (copy_kib + build_kib) + DISK_MARGIN_KIB))
-[ "$available_kib" -ge "$need_kib" ] ||
-  refuse disk-space-short kib "need:$need_kib/free:$available_kib" \
-    "two copies of $SHA and of the worktree's ignored files with ${DISK_MARGIN_KIB} KiB headroom need ${need_kib} KiB; the workspace volume has ${available_kib} KiB free"
+require_disk_space "$((2 * copy_kib + WORKSPACE_OVERHEAD_KIB + DISK_MARGIN_KIB))" \
+  "two tracked copies of $SHA and workspace headroom"
 
 extract_status=0
 extract "$ROOT/mutant" >"$ROOT/control-archive.log" 2>&1 || extract_status=$?
@@ -526,6 +541,7 @@ fi
 outrank_last_build
 mutate_status=0
 (cd "$ROOT/mutant" && bash -c "$MUTATE") >"$ROOT/mutate.log" 2>&1 || mutate_status=$?
+require_disk_space "$DISK_MARGIN_KIB" "the workspace reserve"
 if [ "$mutate_status" -ne 0 ]; then
   refuse_with_log mutate-command-failed exit "$mutate_status" "mutate command failed" "$ROOT/mutate.log"
 fi
@@ -542,6 +558,13 @@ mutant_status=0
 run_test "$ROOT/mutant" "$ROOT/mutant.log" || mutant_status=$?
 KILLED=1
 [ "$mutant_status" -ne 0 ] || KILLED=0
+
+measured_kib=$(first_workspace_kib) || { KEEP=0; exit 2; }
+second_copy_kib=$measured_kib
+[ "$second_copy_kib" -ge "$copy_kib" ] || second_copy_kib=$copy_kib
+need_kib=$((second_copy_kib + DISK_MARGIN_KIB))
+require_disk_space "$need_kib" "the second copy and workspace headroom (first workspace: ${measured_kib} KiB)"
+printf 'notice=disk-space-fit kib=need:%s/free:%s/measured:%s\n' "$need_kib" "$available_kib" "$measured_kib" >&2
 
 PASSES=0
 extract_status=0

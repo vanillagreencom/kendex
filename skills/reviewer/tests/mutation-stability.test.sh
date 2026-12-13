@@ -135,6 +135,8 @@ echo $$ > "$HANG_PID_FILE"
 trap '' TERM
 while :; do :; done
 CASE
+mkdir "$REPO/nested"
+: > "$REPO/nested/empty"
 git -C "$REPO" add -A
 git -C "$REPO" -c user.email=t@t -c user.name=t commit -qm base
 SHA_BASE=$(git -C "$REPO" rev-parse HEAD)
@@ -267,7 +269,8 @@ while IFS=$'\t' read -r name kind expected_line; do
     group-leader) out=$("$ORPHAN_MS" --worktree "$REPO" --sha "$SHA_BASE" --test true --build true --mutate true 2>&1) || rc=$? ;;
     *) fail "input refusal fixture" "unknown kind: $kind" ;;
   esac
-  assert_row "input refusal" "$name" "rc=$rc;first=$(output_first_line)" "rc=2;first=$expected_line"
+  expected_key=${expected_line#error=}
+  assert_row "input refusal" "$name" "rc=$rc;diagnostic=$(output_error_line "${expected_key%% *}")" "rc=2;diagnostic=$expected_line"
   input_rows=$((input_rows + 1))
 done <<ROWS
 missing option value	missing-value	error=argument-value-missing option=--worktree
@@ -292,23 +295,47 @@ mkdir -p "$DF_STUB_BIN"
 cat > "$DF_STUB_BIN/df" <<'CASE'
 #!/bin/sh
 [ "$DF_STUB_FREE" != fail ] || { echo "df: stub failure" >&2; exit 1; }
+free=$DF_STUB_FREE
+case "${DISK_FIXTURE:-}" in
+  second-short)
+    [ ! -f "$3/mutant/out.bin" ] || free=1048676
+    ;;
+  live-short | exit-short)
+    if [ -s "$DISK_PID" ]; then
+      pid=$(cat "$DISK_PID") || exit 1
+      if kill -0 "$pid" 2>/dev/null; then
+        [ "$DISK_FIXTURE" != live-short ] || { free=1048575; printf 'live\n' > "$DISK_READING"; }
+      elif [ "$DISK_FIXTURE" = exit-short ]; then
+        free=1048575
+        printf 'exited\n' > "$DISK_READING"
+      fi
+    fi
+    ;;
+esac
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
-printf '%s 999999999 99999999 %s 1%% /\n' "${DF_STUB_SOURCE:-stub}" "$DF_STUB_FREE"
+printf '%s 999999999 99999999 %s 1%% /\n' "${DF_STUB_SOURCE:-stub}" "$free"
 CASE
 chmod +x "$DF_STUB_BIN/df"
 
-# A du and a git ls-files that fail, so a build-output size left unread
-# cannot pass as zero.
-DU_FAIL_BIN="$TMP/du-fail"
-LS_FILES_FAIL_BIN="$TMP/ls-files-fail"
-mkdir -p "$DU_FAIL_BIN" "$LS_FILES_FAIL_BIN"
-printf '#!/bin/sh\necho "du: stub failure" >&2\nexit 1\n' > "$DU_FAIL_BIN/du"
-cat > "$LS_FILES_FAIL_BIN/git" <<CASE
+# Record the real du reading and each extraction independently of the verdict.
+DISK_OBSERVER_BIN="$TMP/disk-observer"
+mkdir -p "$DISK_OBSERVER_BIN"
+cat > "$DISK_OBSERVER_BIN/du" <<CASE
 #!/bin/sh
-case " \$* " in *" ls-files "*) echo "git: stub ls-files failure" >&2; exit 1 ;; esac
-exec "$(command -v git)" "\$@"
+case "\${DU_FIXTURE_SIZE:-}" in
+  fail) exit 1 ;;
+  '') result=\$("$(command -v du)" "\$@") || exit \$? ;;
+  *) result=\$DU_FIXTURE_SIZE ;;
+esac
+[ -z "\${DISK_SIZE_LOG:-}" ] || printf '%s\n' "\$result" > "\$DISK_SIZE_LOG"
+printf '%s\n' "\$result"
 CASE
-chmod +x "$DU_FAIL_BIN/du" "$LS_FILES_FAIL_BIN/git"
+cat > "$DISK_OBSERVER_BIN/tar" <<CASE
+#!/bin/sh
+[ -z "\${DISK_ARCHIVES:-}" ] || printf 'archive\n' >> "\$DISK_ARCHIVES"
+exec "$(command -v tar)" "\$@"
+CASE
+chmod +x "$DISK_OBSERVER_BIN/du" "$DISK_OBSERVER_BIN/tar"
 
 # A git ls-tree that exits 0 with BAD in place of every size, as git prints for
 # a blob it cannot read.
@@ -328,37 +355,34 @@ printf 'target/\n' >> "$REPO/.git/info/exclude"
 
 # A revision off HEAD whose tree adds a 2 MiB tracked blob, so SHA_BASE and
 # HEAD stay as the other tables expect. The headroom is the 1 GiB --help
-# states. Two copies of SHA_BASE's three small files stay below the 1000 KiB
-# the base rows add to it, and two copies of a 2 MiB ignored build output do
-# not. The large revision's rows add 3000 KiB: one copy of its 2 MiB blob fits
-# that, two do not.
+# states. Each SHA_BASE copy needs 36 KiB: three small file payloads and
+# six metadata blocks for the root, nested directory and four file entries.
+# The first check adds 4 KiB for workspace metadata. The large revision
+# adds 2052 KiB per copy for the tracked blob and its entry; 3000 KiB above
+# the margin fits one, but not two. After the 128 KiB build writes, the
+# short case offers 100 KiB above the reserve. The actual first workspace
+# cannot fit that even though another tracked tree can.
 dd if=/dev/zero of="$TMP/large.bin" bs=1024 count=2048 2>/dev/null
 large_blob=$(git -C "$REPO" hash-object -w "$TMP/large.bin") || exit 2
 large_listing=$(git -C "$REPO" ls-tree "$SHA_BASE") || exit 2
 large_tree=$(printf '%s\n100644 blob %s\tlarge.bin\n' "$large_listing" "$large_blob" | git -C "$REPO" mktree) || exit 2
 SHA_LARGE=$(git -C "$REPO" -c user.email=t@t -c user.name=t commit-tree "$large_tree" -p "$SHA_BASE" -m large) || exit 2
 
-# A refusal's need must exceed the free space it names; the figure itself is
-# the implementation's sum, so the row reads only that relation.
-disk_first_line() {
-  local first=absent line need free
+disk_diagnostic() {
+  local line
   while IFS= read -r line; do
-    case "$line" in error=*) first=$line; break ;; esac
+    case "$line" in
+      "error=revision-unreadable sha=$sha") printf 'error=revision-unreadable sha=selected'; return 0 ;;
+      "error=disk-space-unreadable path=$disk_tmp/mutation-stability."*)
+        printf 'error=disk-space-unreadable path=workspace'
+        return 0 ;;
+      "error=build-output-unreadable path=$disk_tmp/mutation-stability."*)
+        printf 'error=build-output-unreadable path=workspace'
+        return 0 ;;
+      notice=disk-space-fit\ * | error=*) printf '%s' "$line"; return 0 ;;
+    esac
   done <<< "$out"
-  case "$first" in
-    "error=disk-space-short kib=need:"*"/free:"*)
-      free=${first##*/free:}
-      need=${first#*need:}
-      need=${need%%/*}
-      if [[ "$need" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]] && [ "$need" -gt "$free" ]; then
-        printf 'error=disk-space-short free=%s need-exceeds=yes' "$free"
-      else
-        printf 'error=disk-space-short free=%s need-exceeds=no' "$free"
-      fi
-      ;;
-    error=*) printf '%s' "${first%% *}" ;;
-    *) printf 'none' ;;
-  esac
+  printf 'absent'
 }
 
 echo "=== disk space table ==="
@@ -366,39 +390,75 @@ disk_rows=0
 while IFS=$'\t' read -r name revision free fixture expected; do
   case "$revision" in large) sha="$SHA_LARGE" ;; *) resolve_sha "$revision" ;; esac
   rm -rf -- "${BUILD_OUTPUT:?}"
+  build_cmd=true
+  test_cmd='bash check.sh'
   case "$fixture" in
-    ignored-2mib | ignored-2mib-du-fails)
-      mkdir -p "$BUILD_OUTPUT"
-      dd if=/dev/zero of="$BUILD_OUTPUT/out.bin" bs=1024 count=2048 2>/dev/null
+    ignored-2mib | second-short)
+      if [ "$fixture" = ignored-2mib ]; then
+        mkdir -p "$BUILD_OUTPUT"
+        dd if=/dev/zero of="$BUILD_OUTPUT/out.bin" bs=1024 count=2048 2>/dev/null
+      fi
+      # TEST writes it too because the clean copy runs TEST without BUILD.
+      build_cmd='dd if=/dev/zero of=out.bin bs=1024 count=128 2>/dev/null'
+      test_cmd="$build_cmd && $test_cmd"
       ;;
+    live-short) build_cmd='printf "%s\n" "$$" > "$DISK_PID"; while :; do sleep 1; done' ;;
+    exit-short) build_cmd='printf "%s\n" "$$" > "$DISK_PID"; exit 1' ;;
   esac
-  stub_path="$DF_STUB_BIN:$PATH"
+  stub_path="$DF_STUB_BIN:$DISK_OBSERVER_BIN:$PATH"
   source_name=""
+  du_size=""
   case "$fixture" in
-    ignored-2mib-du-fails) stub_path="$DU_FAIL_BIN:$stub_path" ;;
-    ls-files-fails) stub_path="$LS_FILES_FAIL_BIN:$stub_path" ;;
     ls-tree-bad) stub_path="$LS_TREE_BAD_BIN:$stub_path" ;;
     spaced-source) source_name="stub volume" ;;
+    du-fail) du_size=fail ;;
   esac
   disk_tmp="$TMP/disk-$disk_rows"
   mkdir -p "$disk_tmp"
+  : > "$disk_tmp/archives"
   rc=0
-  out=$(DF_STUB_FREE="$free" DF_STUB_SOURCE="$source_name" PATH="$stub_path" TMPDIR="$disk_tmp" "$MS" --worktree "$REPO" --sha "$sha" \
-    --test 'bash check.sh' --build 'true' --mutate "$KILL_MUTATION" --stability 1 --threads 2 --keep 2>&1) || rc=$?
+  out=$(DF_STUB_FREE="$free" DF_STUB_SOURCE="$source_name" DU_FIXTURE_SIZE="$du_size" \
+    DISK_FIXTURE="$fixture" DISK_PID="$disk_tmp/pid" DISK_READING="$disk_tmp/reading" \
+    DISK_SIZE_LOG="$disk_tmp/size" DISK_ARCHIVES="$disk_tmp/archives" PATH="$stub_path" TMPDIR="$disk_tmp" \
+    "$MS" --worktree "$REPO" --sha "$sha" --test "$test_cmd" --build "$build_cmd" \
+    --mutate "$KILL_MUTATION" --stability 1 --threads 2 --timeout 4 --keep 2>&1) || rc=$?
+  archives=$(wc -l < "$disk_tmp/archives" | tr -d ' ')
   copies=$(find "$disk_tmp" -mindepth 2 -maxdepth 2 -type d \( -name mutant -o -name clean \) | wc -l | tr -d ' ')
+  activity=none
+  if [ -s "$disk_tmp/reading" ]; then
+    reading=$(cat "$disk_tmp/reading")
+    pid=$(cat "$disk_tmp/pid")
+    if stopped "$pid"; then activity="$reading-stopped"; else activity="$reading-running"; fi
+  fi
+  measured=unread need=unread
+  if [ -s "$disk_tmp/size" ]; then
+    measured=$(awk 'NR == 1 { print $1 }' "$disk_tmp/size")
+    if [[ "$measured" =~ ^[0-9]+$ ]]; then
+      need=$((1048576 + (measured > 36 ? measured : 36)))
+      case "$fixture" in
+        ignored-2mib | second-short)
+          [ "$measured" -ge 128 ] || fail "$name" "du did not see the fixture build output: $measured KiB"
+          ;;
+      esac
+    fi
+  fi
+  expected=${expected//@need@/$need}
+  expected=${expected//@measured@/$measured}
   rm -rf -- "${disk_tmp:?}"
-  assert_row "disk space" "$name" "rc=$rc;first=$(disk_first_line);copies=$copies" "$expected"
+  assert_row "disk space" "$name" "rc=$rc;diagnostic=$(disk_diagnostic);archives=$archives;copies=$copies;activity=$activity" "$expected"
   disk_rows=$((disk_rows + 1))
 done <<'ROWS'
-free space below two copies and headroom	base	1024	none	rc=2;first=error=disk-space-short free=1024 need-exceeds=yes;copies=0
-free space covers copies and headroom	base	1049576	none	rc=0;first=none;copies=2
-tracked files fit one copy but not two	large	1051576	none	rc=2;first=error=disk-space-short free=1051576 need-exceeds=yes;copies=0
-ignored build output pushes the need past free space	base	1049576	ignored-2mib	rc=2;first=error=disk-space-short free=1049576 need-exceeds=yes;copies=0
-unreadable build output size	base	1049576	ignored-2mib-du-fails	rc=2;first=error=build-output-unreadable;copies=0
-unreadable ignored-file list	base	1049576	ls-files-fails	rc=2;first=error=build-output-unreadable;copies=0
-unreadable tracked size	base	1049576	ls-tree-bad	rc=2;first=error=revision-unreadable;copies=0
-source name with a space	base	1024	spaced-source	rc=2;first=error=disk-space-short free=1024 need-exceeds=yes;copies=0
-unreadable free space	base	fail	none	rc=2;first=error=disk-space-unreadable;copies=0
+free space below two copies and headroom	base	1024	none	rc=2;diagnostic=error=disk-space-short kib=need:1048652/free:1024;archives=0;copies=0;activity=none
+free space covers copies and headroom	base	1049576	none	rc=0;diagnostic=notice=disk-space-fit kib=need:@need@/free:1049576/measured:@measured@;archives=2;copies=2;activity=none
+tracked files fit one copy but not two	large	1051576	none	rc=2;diagnostic=error=disk-space-short kib=need:1052756/free:1051576;archives=0;copies=0;activity=none
+isolated build output fits despite larger ignored tree	base	1049576	ignored-2mib	rc=0;diagnostic=notice=disk-space-fit kib=need:@need@/free:1049576/measured:@measured@;archives=2;copies=2;activity=none
+live build falls below the reserve	base	1049576	live-short	rc=2;diagnostic=error=disk-space-short kib=need:1048576/free:1048575;archives=1;copies=0;activity=live-stopped
+exited build leaves free space below the reserve	base	1049576	exit-short	rc=2;diagnostic=error=disk-space-short kib=need:1048576/free:1048575;archives=1;copies=0;activity=exited-stopped
+measured workspace exceeds room for the second copy	base	1049576	second-short	rc=2;diagnostic=error=disk-space-short kib=need:@need@/free:1048676;archives=1;copies=0;activity=none
+unreadable first workspace size	base	1049576	du-fail	rc=2;diagnostic=error=build-output-unreadable path=workspace;archives=1;copies=0;activity=none
+unreadable tracked size	base	1049576	ls-tree-bad	rc=2;diagnostic=error=revision-unreadable sha=selected;archives=0;copies=0;activity=none
+source name with a space	base	1024	spaced-source	rc=2;diagnostic=error=disk-space-short kib=need:1048652/free:1024;archives=0;copies=0;activity=none
+unreadable free space	base	fail	none	rc=2;diagnostic=error=disk-space-unreadable path=workspace;archives=0;copies=0;activity=none
 ROWS
 assert_table_executed "disk space" "$disk_rows"
 rm -rf -- "${BUILD_OUTPUT:?}"
@@ -495,14 +555,14 @@ assert_table_executed "process cleanup" "$process_rows"
 # The failing-child row shows the pin is not green because the transcript is
 # discarded.
 #
-# The two lines the script itself owes this run: SETTLE=0 is how the tables
-# above tell it their stub builds share no cache, and it says so once.
-QUIET_TRANSCRIPT='notice=settle-disabled value=0|copies are not mtime-separated; verdicts assume BUILD shares no cache|'
+# Pin the complete transcript with known free-space and allocation readings.
+QUIET_TRANSCRIPT="notice=settle-disabled value=0|copies are not mtime-separated; verdicts assume BUILD shares no cache|notice=disk-space-fit kib=need:1048612/free:2000000/measured:28|"
 
 transcript_of() { # ARGS... — the script's own stderr, stdout discarded
   ms_rc=0
   ms_err=""
-  ms_err=$("$MS" --worktree "$REPO" --sha "$SHA_BASE" "$@" 2>&1 >/dev/null) || ms_rc=$?
+  ms_err=$(DF_STUB_FREE=2000000 DU_FIXTURE_SIZE=28 PATH="$DF_STUB_BIN:$DISK_OBSERVER_BIN:$PATH" \
+    "$MS" --worktree "$REPO" --sha "$SHA_BASE" "$@" 2>&1 >/dev/null) || ms_rc=$?
   ms_transcript=$(printf '%s\n' "$ms_err" | tr '\n' '|')
 }
 
@@ -526,7 +586,7 @@ while IFS=$'\t' read -r name kind expected; do
   assert_row "runner transcript" "$name" "$actual" "$expected"
   transcript_rows=$((transcript_rows + 1))
 done <<ROWS
-a clean run writes only its own keyed notice	quiet	rc=0;transcript=$QUIET_TRANSCRIPT
+a clean run writes only its own keyed notices	quiet	rc=0;transcript=$QUIET_TRANSCRIPT
 a failing child still reddens that pin	loud	rc=2;matches-quiet-pin=no
 ROWS
 assert_table_executed "runner transcript" "$transcript_rows"

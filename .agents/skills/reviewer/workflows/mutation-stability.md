@@ -7,15 +7,16 @@ Read [Mutation-Stability Pairing](../SKILL.md#mutation-stability-pairing) before
 - For a probe that needs any revision's files, create a directory of your own outside the worktree and the common Git directory with `dir=$(mktemp -d "${TMPDIR:-/tmp}/review-copy.XXXXXX")`.
 - Use `/tmp` in place of a `TMPDIR` that resolves inside `git rev-parse --show-toplevel` or `--git-common-dir`.
 - Redirect `git show REV:PATH` to a file there for a single file, or extract tracked files there with `git archive REV | tar -x -C "$dir"`.
-- Before extracting, compare the free space `df -Pk "$dir"` reports with the tracked files' size (`git ls-tree -r -l REV`) plus the size of the worktree's build output if the probe builds in the copy. The build writes its own `target/` beside the copied source.
+- Before extracting a copy yourself, compare the free space `df -Pk "$dir"` reports with the tracked files and directories (`git ls-tree -r -t -l REV`). For a compiled control, also estimate its build output and leave 1 GiB of headroom as described in [code-quality § Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards).
 - Take a copy only if it fits.
 - Keep other revisions' bytes out of the shared tree throughout the probe.
-- For controls, apply [code-quality § Prove Your Guards](../../code-quality/SKILL.md#prove-your-guards).
 - Remove the probe directory and its build output before returning.
 
 `mutation-stability` takes the worktree itself as `--worktree`. It extracts a clean and a mutant copy of `--sha` under its own `mktemp -d` on the base above, runs the test in each, and removes them on exit unless `--keep` or a cleanup that reports `workspace kept`.
 
-The script makes the size check itself before it extracts either copy. It refuses `disk-space-short`, naming the need and the free space, when two copies and headroom do not fit. Its build-output term counts only output already in the worktree: where the worktree has not yet built what `--build` writes, allow for a fresh build in each copy yourself. See `mutation-stability --help` for what it counts.
+The script estimates the tracked files and directories for both copies before the first extraction and requires 1 GiB of headroom. It samples free space during each build and test and again when the command exits. A reading below 1 GiB stops the probe and cleans up its workspace. A write between readings can cross the reserve before the probe stops.
+
+Before extracting the second copy, the script measures the first workspace's allocated size with `du -sk`, including the first archive, generated output and captured logs. It requires that much free space plus 1 GiB, with the tracked tree estimate as the minimum copy size. It reports the measured size, need and free space as `disk-space-fit`, or refuses with `disk-space-short`. Set Cargo's `CARGO_TARGET_DIR` under each copy in both commands so that its output contributes to the measurement. The script measures build output without a caller-supplied estimate.
 
 ## 2. Run the probe
 
