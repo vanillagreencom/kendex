@@ -6654,6 +6654,91 @@ fn close_recovers_linked_worktree_mail_when_the_common_directory_has_another_nam
 }
 
 #[test]
+fn close_keeps_linked_worktree_when_external_git_storage_has_no_checkout() {
+    close_keeps_worktree_with_external_git_storage(false);
+}
+
+#[test]
+fn close_keeps_linked_worktree_when_external_git_storage_finds_an_unrelated_checkout() {
+    close_keeps_worktree_with_external_git_storage(true);
+}
+
+fn close_keeps_worktree_with_external_git_storage(storage_finds_unrelated_checkout: bool) {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let server = Server::start(&root, "fleet");
+    let mut runner = Runner::new(&server, "stub-confirm");
+    let repo = runner.state_dir().canonicalize().unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    seed_release_repository(&repo);
+    runner.init_fleet();
+    runner.env.push((
+        "GIT_CEILING_DIRECTORIES".into(),
+        root.to_str().unwrap().into(),
+    ));
+    let surrounding = root.join("surrounding");
+    let storage = surrounding.join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    if storage_finds_unrelated_checkout {
+        git(&surrounding, &["init", "-q"]);
+    }
+    let common = storage.join("main.git");
+    git(
+        &repo,
+        &["init", "-q", "--separate-git-dir", common.to_str().unwrap()],
+    );
+    let wt = root.join("linked");
+    add_fixture_worktree(&repo, &wt);
+    let lookup = program("git")
+        .current_dir(&storage)
+        .env("GIT_CEILING_DIRECTORIES", &root)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .output()
+        .unwrap();
+    if storage_finds_unrelated_checkout {
+        assert!(lookup.status.success(), "{}", stderr(&lookup));
+        assert_eq!(
+            String::from_utf8_lossy(&lookup.stdout).trim_end(),
+            surrounding.join(".git").to_str().unwrap()
+        );
+    } else {
+        assert!(!lookup.status.success(), "{}", stderr(&lookup));
+    }
+
+    let item = "KEN-6525";
+    let (view, launch) = recorded_seat_view(item, &wt, "confirmed", Some(&common));
+    let note = view.with_file_name("note.txt");
+    std::fs::write(&note, "keep mail\n").unwrap();
+    let removed = program(worktree_cli())
+        .current_dir(&repo)
+        .env("GIT_CEILING_DIRECTORIES", &root)
+        .args(["remove", "--keep-branch", wt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!removed.status.success());
+    assert!(view.is_dir());
+
+    let mut lane = worktree_lane(item, &runner, &wt);
+    lane["checkout_common"] = json!(common);
+    let mut fleet = runner.fleet();
+    fleet["lanes"] = json!([lane]);
+    fleet["intents"] = json!([launch]);
+    runner.write_fleet(&fleet);
+
+    let closed = close_with_worktree(&runner, &repo, item);
+    assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    assert_eq!(
+        closed["intent"]["observation"]["worktree"], "kept",
+        "{closed}"
+    );
+    assert_eq!(closed["lane"]["kept"], "git-dir-foreign", "{closed}");
+    assert!(!view.exists());
+    assert!(wt.join(".git").is_file());
+    assert_eq!(std::fs::read_to_string(note).unwrap(), "keep mail\n");
+    assert!(!storage.join("tmp/lane-mail").exists());
+}
+
+#[test]
 fn close_follows_released_mail_after_partial_nested_worktree_removal() {
     close_follows_released_mail(ReleasedMailbox::Partial);
 }

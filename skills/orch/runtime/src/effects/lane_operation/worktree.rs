@@ -387,22 +387,42 @@ pub(super) fn view_checkout(root: &Path) -> std::result::Result<ViewCheckout, St
     }
 }
 
-pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, String> {
+enum MailboxParent<'a> {
+    Verified(&'a Path),
+    Unmatched {
+        root: &'a Path,
+        common: Option<PathBuf>,
+    },
+    Unproved,
+}
+
+fn mailbox_parent(common: &Path) -> std::result::Result<MailboxParent<'_>, String> {
     let Some(main) = common.parent() else {
-        return Ok(None);
+        return Ok(MailboxParent::Unproved);
     };
     if canonical(common)?.as_deref() != Some(common)
         || !std::fs::symlink_metadata(common)
             .map_err(|e| format!("common-git-dir:{}:{}", common.display(), e.kind()))?
             .is_dir()
     {
-        return Ok(None);
+        return Ok(MailboxParent::Unproved);
     }
     // Worktree's PROJECT_ROOT is the canonical common directory's parent.
     // Git can report a top level elsewhere, for example with core.worktree.
-    Ok(checkout_git(main)?
-        .filter(|git| git.git_dir == common && git.common == common)
-        .map(|_| main))
+    Ok(match checkout_git(main)? {
+        Some(git) if git.git_dir == common && git.common == common => MailboxParent::Verified(main),
+        git => MailboxParent::Unmatched {
+            root: main,
+            common: git.map(|git| git.common),
+        },
+    })
+}
+
+pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, String> {
+    Ok(match mailbox_parent(common)? {
+        MailboxParent::Verified(main) => Some(main),
+        MailboxParent::Unmatched { .. } | MailboxParent::Unproved => None,
+    })
 }
 
 /// Git determines whether a standing checkout shares its admin data.
@@ -425,10 +445,28 @@ pub(super) fn mailbox_destination<'a>(
         }
         ViewCheckout::Linked(_) | ViewCheckout::Ancestor(_) | ViewCheckout::Absent => {}
     }
-    mailbox_main(common.ok_or_else(unproved)?)?
-        .filter(|main| *main != root)
-        .map(Some)
-        .ok_or_else(unproved)
+    let common = common.ok_or_else(unproved)?;
+    match mailbox_parent(common)? {
+        MailboxParent::Verified(main) if main != root => Ok(Some(main)),
+        MailboxParent::Unmatched {
+            root: main,
+            common: discovered,
+        } if main != root
+            && matches!(checkout, ViewCheckout::Linked(_))
+            && !common.ends_with(".git") =>
+        {
+            // Release keeps this linked checkout as GitDirForeign. The
+            // worktree command checks registration here before moving mail.
+            let unrelated = match discovered {
+                Some(discovered) => canonical(&discovered)?.is_some_and(|actual| actual != common),
+                None => true,
+            };
+            if unrelated { Ok(None) } else { Err(unproved()) }
+        }
+        MailboxParent::Verified(_) | MailboxParent::Unmatched { .. } | MailboxParent::Unproved => {
+            Err(unproved())
+        }
+    }
 }
 
 pub(super) struct MailboxRecoveryError {
