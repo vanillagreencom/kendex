@@ -18663,11 +18663,41 @@ fn a_confined_claude_resume_refuses_a_named_legacy_session_without_moving_it() {
     );
 }
 
-/// The Copilot review seat keeps standing code read-only, isolates new
-/// names and keeps host sessions read-only. The Pi root protects its code
-/// folders and shares its native session directory with the host.
+/// Run the cc-session-io resolver from the shipped bridge bundle with its
+/// own imports. Loading only its module avoids starting Pi or the bridge.
+#[cfg(target_os = "linux")]
+fn bridge_project_dir(checkout: &Path, seat: &Path) -> PathBuf {
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../pi-extensions/pi-claude-bridge/bundle/index.js");
+    let script = r#"
+import { readFileSync } from 'node:fs';
+const [bundle, cwd, seat] = process.argv.slice(1);
+const module = readFileSync(bundle, 'utf8')
+  .split(/^\/\/ (?=(?:node_modules|src)\/)/m)
+  .find(section => section.startsWith('node_modules/cc-session-io/') &&
+    /^function getProjectDir\(/m.test(section));
+if (!module) throw new Error('The shipped bundle has no cc-session-io getProjectDir');
+const source = module.slice(module.indexOf('\n') + 1) + '\nexport { getProjectDir };';
+const { getProjectDir } = await import('data:text/javascript,' + encodeURIComponent(source));
+console.log(getProjectDir(cwd, seat));
+"#;
+    let output = Command::new("node")
+        .args(["--input-type=module", "--eval", script])
+        .args([bundle.as_path(), checkout, seat])
+        .output()
+        .expect("Node runs the shipped bridge resolver");
+    assert!(output.status.success(), "{}", stderr(&output));
+    PathBuf::from(String::from_utf8(output.stdout).unwrap().trim_end())
+}
+
+/// Review seats keep their host sessions read-only. Pi writes its native
+/// session, and Pi-on-Claude can also write the billed seat's bridge project.
 #[test]
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::print_stderr,
+    reason = "the focused launch proof records the bridge path and write result for each input"
+)]
 fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let mut world = Confined::new();
     let (_outside, outside) = outside_tmp();
@@ -18713,10 +18743,11 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let root = outside.join("pi-root");
     pi_root_ready(&root);
     std::fs::create_dir_all(root.join("extensions")).unwrap();
-    let seat = outside.join("claude-seat");
+    let claude_seats = outside.join("claude-seats");
+    let seat = claude_seats.join("claude-seat");
     std::fs::create_dir_all(&seat).unwrap();
     plant_credential(&seat);
-    let review = outside.join("claude-review");
+    let review = claude_seats.join("claude-review");
     plant_credential(&review);
     let bin = outside.join("pi-bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -18727,6 +18758,7 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     let probe_pi = world.runner.state_dir().join("probe-pi").join("pi");
     std::fs::create_dir_all(probe_pi.parent().unwrap()).unwrap();
     write_executable(&probe_pi, probe_script(&bin.join("pi")));
+    let pi_sessions = root.join("sessions/fixture");
     world.runner.env.retain(|(name, _)| {
         name != "AGENT_RUNTIME_ACCOUNT_DIRS" && name != "SECOND_OPINION_MODELS"
     });
@@ -18737,6 +18769,10 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         ),
         ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
         (
+            "PI_CODING_AGENT_SESSION_DIR".to_owned(),
+            pi_sessions.display().to_string(),
+        ),
+        (
             "AGENT_RUNTIME_ACCOUNT_DIRS".to_owned(),
             format!("{}:{}", copilot.display(), review.display()),
         ),
@@ -18744,57 +18780,265 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
             "SECOND_OPINION_MODELS".to_owned(),
             "claude pi-copilot".to_owned(),
         ),
+        // Checkout-independent writable grants must leave projects sealed.
+        (
+            "ORCH_LANE_WRITABLE".to_owned(),
+            claude_seats.display().to_string(),
+        ),
     ]);
+    let project_name_var = agent_runtime::session::CLAUDE_PROJECT_NAME_VAR;
+    world.probe_env(project_name_var, "inherited-project");
+    world.probe_env("CLAUDE_CONFIG_DIR", review.to_str().unwrap());
+    std::fs::create_dir_all(seat.join("projects/inherited-project")).unwrap();
+    let original = world.linked_worktree("ken-2193");
+    let physical = world.dir.path().join("worker checkout");
+    git(
+        world.runner.state_dir(),
+        &[
+            "worktree",
+            "move",
+            original.to_str().unwrap(),
+            physical.to_str().unwrap(),
+        ],
+    );
+    let alias_base = outside.join("linked worktree base");
+    std::os::unix::fs::symlink(world.dir.path(), &alias_base).unwrap();
+    let linked = alias_base.join(physical.file_name().unwrap());
+    let unicode = world.linked_worktree("cafe\u{301}");
+    let physical_project = bridge_project_dir(&physical, &seat);
+    assert_eq!(bridge_project_dir(&linked, &seat), physical_project);
+    let unicode_project = bridge_project_dir(&unicode, &seat);
+    std::fs::create_dir_all(&unicode_project).unwrap();
     let copilot_review = copilot.join("session-state/pi-review");
-    let pi_sessions =
-        agent_runtime::session::pi_default_session_dir(&root, world.runner.state_dir());
-    world.probe_env(
-        "PROBE_RUN",
-        &format!(
-            "{read_history}\n{}\n{}\n{}\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused\n(touch '{}') 2>/dev/null && echo pi-session=written || echo pi-session=refused",
-            folder_writes(&root, &["extensions", "packages"]),
-            folder_writes(&seat, &["projects"]),
-            folder_writes(&review, &["projects"]),
-            copilot_review.display(),
-            pi_sessions.join("probe").display(),
-        ),
-    );
-    let mut request = launch_request("KEN-2193", world.runner.state_dir());
-    request["harness"] = json!("pi");
-    request["model"] = json!("pi-claude/fable");
-    request["account"] = json!(seat.display().to_string());
-    let report = effect_report(&world.runner.op_fleet(&request));
-    assert_eq!(
-        report["intent"]["observation"]["confinement"]["state"], "confined",
-        "{report}"
-    );
-    assert!(
-        matches!(
-            report["intent"]["outcome"].as_str(),
-            Some("confirmed" | "unconfirmed")
-        ),
-        "{report}"
-    );
-    let probe = world.probe("KEN-2193", 1);
-    for name in ["extensions", "packages"] {
-        assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
-    }
-    assert!(probe.contains("pi-session=written"), "{probe}");
-    assert!(!root.join("extensions/probe").exists());
-    assert!(pi_sessions.join("probe").is_file());
-    assert!(report["intent"]["seat_view"].is_string(), "{report}");
-    assert!(seat.join("projects/probe").is_file());
-    assert!(review.join("projects/probe").is_file());
     assert!(
         claude_probe.lines().any(|line| line == event),
         "{claude_probe}"
     );
-    assert!(probe.lines().any(|line| line == event), "{probe}");
     assert!(
-        claude_probe.contains("folder=session-state refused")
-            && probe.contains("copilot-session=refused"),
-        "Claude probe:\n{claude_probe}\nPi probe:\n{probe}"
+        claude_probe.contains("folder=session-state refused"),
+        "{claude_probe}"
     );
+    let request = |item: &str, checkout: &Path| {
+        let mut request = launch_request(item, checkout);
+        request["harness"] = json!("pi");
+        request["model"] = json!("pi-claude/fable");
+        request["account"] = json!(seat);
+        request
+    };
+    let standing = physical_project.join("neighbour.jsonl");
+    let own_history = neighbour_row("user", &physical);
+    let permission_only = r#"{"type":"permission-mode","permissionMode":"bypassPermissions","sessionId":"neighbour"}"#;
+
+    for (item, checkout, transcript, history, expected_skip) in [
+        ("KEN-2193", &physical, &physical_project, None, None),
+        (
+            "KEN-2194",
+            &linked,
+            &physical_project,
+            Some(own_history.as_str()),
+            None,
+        ),
+        (
+            "KEN-2195",
+            &unicode,
+            &unicode_project,
+            None,
+            Some((&unicode, "non-ascii-checkout")),
+        ),
+        (
+            "KEN-2197",
+            &physical,
+            &physical_project,
+            Some(permission_only),
+            Some((&standing, "checkout-unreadable")),
+        ),
+    ] {
+        if let Some(body) = history {
+            std::fs::write(&standing, body).unwrap();
+        }
+        let writable = expected_skip.is_none();
+        let project = transcript.strip_prefix(&seat).unwrap().to_str().unwrap();
+        std::fs::create_dir_all(review.join(project)).unwrap();
+        world.probe_env(
+            "PROBE_RUN",
+            &format!(
+                "{read_history}\n{}\n{}\n{}\n(test \"$CLAUDE_CONFIG_DIR\" = '{}' && test -z \"${{{project_name_var}+set}}\") && echo claude-env=selected\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused\n(touch '{}') 2>/dev/null && echo pi-session=written || echo pi-session=refused",
+                folder_writes(&root, &["extensions", "packages"]),
+                folder_writes(&seat, &["projects", "projects/inherited-project", project]),
+                folder_writes(&review, &["projects", project]),
+                seat.display(),
+                copilot_review.display(),
+                pi_sessions.join("probe").display(),
+            ),
+        );
+        let report = effect_report(&world.runner.op_fleet(&request(item, checkout)));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(observation["confinement"]["state"], "confined", "{report}");
+        assert!(
+            matches!(
+                report["intent"]["outcome"].as_str(),
+                Some("confirmed" | "unconfirmed")
+            ),
+            "{report}"
+        );
+        let view = Path::new(report["intent"]["seat_view"].as_str().unwrap());
+        let grants: agent_runtime::confine::Grants =
+            serde_json::from_slice(&std::fs::read(view.with_file_name("grants.json")).unwrap())
+                .unwrap();
+        let projects = [seat.join("projects"), review.join("projects")];
+        let in_projects = |path: &Path| projects.iter().any(|dir| path.starts_with(dir));
+        assert!(
+            !grants.writable.iter().any(|path| in_projects(path)),
+            "{grants:?}"
+        );
+        let mounts: Vec<_> = grants
+            .seat_mounts
+            .into_iter()
+            .filter(|mount| {
+                mount.writable && (in_projects(&mount.source) || in_projects(&mount.destination))
+            })
+            .collect();
+        let expected_mount = agent_runtime::confine::SeatMount {
+            source: transcript.clone(),
+            destination: transcript.clone(),
+            writable: true,
+        };
+        assert_eq!(
+            mounts.as_slice(),
+            if writable {
+                std::slice::from_ref(&expected_mount)
+            } else {
+                &[]
+            },
+            "{report}"
+        );
+        let skipped = &observation["pi_claude_transcript_skipped"];
+        if let Some((path, cause)) = expected_skip {
+            assert_eq!(
+                skipped,
+                &json!({
+                    "path": path.canonicalize().unwrap(), "cause": cause,
+                }),
+                "{report}"
+            );
+        } else {
+            assert!(skipped.is_null(), "{report}");
+        }
+        let probe = world.probe_in(&checkout.canonicalize().unwrap(), item, 1);
+        for expected in [
+            "folder=extensions refused",
+            "folder=packages refused",
+            "folder=projects refused",
+            "folder=projects/inherited-project refused",
+            "claude-env=selected",
+            "copilot-session=refused",
+            "pi-session=written",
+            event,
+        ] {
+            assert!(
+                probe.lines().any(|line| line == expected),
+                "{item}: {probe}"
+            );
+        }
+        assert!(!seat.join("projects/probe").exists(), "{item}: {probe}");
+        assert!(!review.join("projects/probe").exists(), "{item}: {probe}");
+        assert!(
+            !review.join(project).join("probe").exists(),
+            "{item}: {probe}"
+        );
+        assert_eq!(
+            transcript.join("probe").is_file(),
+            writable,
+            "{item}: {probe}"
+        );
+        eprintln!(
+            "{item} checkout={} resolver={} writable={writable} skip={skipped}",
+            checkout.display(),
+            transcript.display()
+        );
+        if writable {
+            std::fs::remove_file(transcript.join("probe")).unwrap();
+        }
+        if let Some(body) = history {
+            assert_eq!(std::fs::read_to_string(&standing).unwrap(), body);
+        }
+        let closed = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+        assert_eq!(closed["intent"]["outcome"], "confirmed", "{closed}");
+    }
+    let foreign_history = neighbour_row("user", &unicode);
+    std::fs::write(&standing, &foreign_history).unwrap();
+    let panes = world.server.panes();
+    let refuses_foreign = |item, transcript: &Path| {
+        let report = effect_report(&world.runner.op_fleet(&request(item, &physical)));
+        let observation = &report["intent"]["observation"];
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(observation["cause"], "claude-project-owner", "{report}");
+        assert_eq!(observation["path"], json!(transcript), "{report}");
+        assert_eq!(observation["reason"], json!(unicode), "{report}");
+        assert_eq!(world.server.panes(), panes, "{report}");
+        assert_eq!(
+            std::fs::read_to_string(transcript).unwrap(),
+            foreign_history
+        );
+    };
+    refuses_foreign("KEN-2196", &standing);
+
+    world.probe_env("PROBE_RUN", "");
+    let second = physical_project.join("other.jsonl");
+    std::fs::write(&second, "").unwrap();
+    let transcript_order = || {
+        std::fs::read_dir(&physical_project)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path == &standing || path == &second)
+            .collect::<Vec<_>>()
+    };
+    // Rewrite the contents in place so both cases use the same directory entries.
+    let order = transcript_order();
+    for (item, unknown, foreign) in [
+        ("KEN-2199", &order[0], &order[1]),
+        ("KEN-2200", &order[1], &order[0]),
+    ] {
+        let permissions = json!({
+            "type": "permission-mode",
+            "permissionMode": "bypassPermissions",
+            "sessionId": unknown.file_stem().unwrap().to_str().unwrap(),
+        })
+        .to_string();
+        std::fs::write(unknown, permissions).unwrap();
+        std::fs::write(foreign, &foreign_history).unwrap();
+        assert_eq!(transcript_order(), order);
+        refuses_foreign(item, foreign);
+        eprintln!(
+            "{item} first={} foreign={} refused",
+            order[0].display(),
+            foreign.display()
+        );
+    }
+    std::fs::remove_file(second).unwrap();
+
+    std::fs::write(&standing, &own_history).unwrap();
+    let shared_status = physical_project.join("review-status");
+    std::fs::create_dir(&shared_status).unwrap();
+    let review_status = copilot.join(agent_runtime::context::COPILOT_STATUS_DIR);
+    std::os::unix::fs::symlink(&shared_status, &review_status).unwrap();
+    world
+        .runner
+        .env
+        .retain(|(name, _)| name != "ORCH_LANE_WRITABLE");
+    let report = effect_report(&world.runner.op_fleet(&request("KEN-2198", &physical)));
+    let observation = &report["intent"]["observation"];
+    assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+    assert_eq!(
+        observation["cause"], "grant-copilot-store-overlap",
+        "{report}"
+    );
+    assert_eq!(observation["path"], json!(review_status), "{report}");
+    assert_eq!(observation["target"], json!(shared_status), "{report}");
+    assert_eq!(observation["grant"], json!(physical_project), "{report}");
+    assert_eq!(world.server.panes(), panes, "{report}");
+    assert!(!root.join("extensions/probe").exists());
+    assert!(pi_sessions.join("probe").is_file());
     assert!(!copilot.join("session-state/probe").exists());
     assert!(!copilot_review.exists());
     assert_eq!(

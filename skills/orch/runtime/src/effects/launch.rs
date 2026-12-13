@@ -876,6 +876,10 @@ fn prepare_launch(
     if let Some(dir) = &pi_session_dir {
         configure_pi_worker(&mut intent, dir, fresh_session_id, granted.pi_extension())?;
     }
+    if granted.clears_claude_project_name() {
+        // The bridge's path resolver and the Claude child must use the same cwd slug.
+        intent.env_remove.push(CLAUDE_PROJECT_NAME_VAR.to_owned());
+    }
     for (name, value) in granted.env() {
         intent.env.insert(name, value);
     }
