@@ -170,10 +170,15 @@ check_bound() { # LABEL BOUND EXPECTED-RC [COMMAND...]
   local label="$1" bound="$2" expected="$3" rc=0
   shift 3
   [ "$#" -gt 0 ] || set -- sleep 30
-  BOUNDED="$BOUNDED" BOUND="$bound" bash -c '
-    source "$BOUNDED"
-    kendex_github_run_bounded "$BOUND" "$@"
-  ' bash "$@" >/dev/null 2>&1 || rc=$?
+  (
+    if [[ "${IGNORE_INHERITED_ALRM:-0}" == 1 ]]; then
+      trap '' ALRM
+    fi
+    BOUNDED="$BOUNDED" BOUND="$bound" exec bash -c '
+      source "$BOUNDED"
+      kendex_github_run_bounded "$BOUND" "$@"
+    ' bash "$@"
+  ) >/dev/null 2>&1 || rc=$?
   if [[ "$rc" -eq "$expected" ]]; then
     PASS=$((PASS + 1)); printf '  ok    %s\n' "$label"
   else
@@ -182,7 +187,8 @@ check_bound() { # LABEL BOUND EXPECTED-RC [COMMAND...]
 }
 
 echo "=== bounded runner bound parsing ==="
-check_bound "a tenth-of-a-second bound times out" 0.2 124
+IGNORE_INHERITED_ALRM=1 check_bound "a tenth-of-a-second bound times out with ALRM ignored" \
+  0.2 124 sleep 0.6
 check_bound "a whole-second bound times out" 1 124
 # Under octal arithmetic 08 is not a number at all, so a command that finishes
 # well inside the bound separates the two readings without waiting out either.
