@@ -2084,9 +2084,10 @@ class Watch:
                 controller=controller)
             return
         if answer.get("provider_walk"):
+            detail = answer.get("detail") or answer["provider_walk"]
             self.failed_pass("provider-recovery", Failure(
                 "provider-recovery", "walk", answer["provider_walk"],
-                "The session resumes and cannot move to another provider: " + answer["provider_walk"] + ".").record,
+                "The session resumes and cannot move to another provider: " + detail + ".").record,
                 controller=controller)
         elif answer.get("provider_recovery") in ("resumed", "unconfirmed", "moved"):
             self.state.pop("provider-recovery_failure", None)

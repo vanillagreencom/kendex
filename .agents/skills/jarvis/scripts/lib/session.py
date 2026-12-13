@@ -1291,16 +1291,20 @@ class Session:
         return choice
 
     @staticmethod
-    def refuse_successor(refusal, errors, message):
-        sys.stderr.write(errors)
-        message += str(refusal.get("key")) + "."
+    def policy_refusal_detail(refusal):
+        refusal = refusal or {}
         fields = dict(refusal.get("fields") or [])
         path = fields.get("path")
-        detail = message
-        if path and Path(path).name == "account-policy.env":
-            line = " line=" + fields["line"] if "line" in fields else ""
-            reason = fields.get("reason") or fields.get("cause") or refusal.get("text") or refusal["key"]
-            detail = short("Account policy" + line + " cause=" + reason + " path=" + path)
+        if not path or Path(path).name != "account-policy.env":
+            return ""
+        line = " line=" + fields["line"] if "line" in fields else ""
+        reason = fields.get("reason") or fields.get("cause") or refusal.get("text") or refusal["key"]
+        return short("Account policy" + line + " cause=" + reason + " path=" + path)
+
+    def refuse_successor(self, refusal, errors, message):
+        sys.stderr.write(errors)
+        message += str(refusal.get("key")) + "."
+        detail = self.policy_refusal_detail(refusal) or message
         raise Refusal("handover-failed", detail, "failed", cause=message)
 
     def room(self, harness, account, model=None, max_pct=None):
@@ -1404,6 +1408,9 @@ class Session:
         if unjudged:
             print(" ".join(filter(None, ("jarvis-session: provider-walk=" + str(unjudged[0]), unjudged[1]))),
                   file=sys.stderr)
+            detail = self.policy_refusal_detail(decision.get("walk_refused"))
+            if detail:
+                answer["detail"] = detail
         result, code, refusal, errors = self.runtime("deliver", "--line", PROVIDER_RESUME, *facts)
         if code or result.get("delivery") not in ("confirmed", "unconfirmed"):
             sys.stderr.write(errors)
@@ -1497,14 +1504,18 @@ class Session:
                 recorded = status["recorded"]
                 choice = choice or (choose(recorded) if choose else self.wall_choice(recorded, mark, handoff))
                 if not choice.get("successor") or choice["successor"].get("account") in tried:
-                    unproved = (self.status().get("recorded") or {}).get("unproved") or []
-                    named = "; ".join(entry.get("account", "") + " (" + entry.get("note", "") + ")" for entry in unproved)
-                    # The walk's key leads the accounts, which the detail's
-                    # bound can cut.
-                    walk = walk_unjudged(choice)
-                    raise Refusal("handover-failed", short("No account is left to take over"
-                                                           + (" (walk " + str(walk[0]) + ")" if walk else "")
-                                                           + (": " + named if named else "") + "." + kept), "failed")
+                    detail = self.policy_refusal_detail(choice.get("walk_refused"))
+                    if not detail:
+                        unproved = (self.status().get("recorded") or {}).get("unproved") or []
+                        named = "; ".join(entry.get("account", "") + " (" + entry.get("note", "") + ")"
+                                          for entry in unproved)
+                        # The walk's key leads the accounts, which the detail's
+                        # bound can cut.
+                        walk = walk_unjudged(choice)
+                        detail = short("No account is left to take over"
+                                       + (" (walk " + str(walk[0]) + ")" if walk else "")
+                                       + (": " + named if named else "") + "." + kept)
+                    raise Refusal("handover-failed", detail, "failed")
                 successor = dict(choice["successor"], window=SESSION_NAME, seat=SEAT, **(posture or {}))
                 attempted = successor.get("account")
                 # An older account mark cannot prove this submission failed.
