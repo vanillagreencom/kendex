@@ -6895,16 +6895,16 @@ fn adopt_controller_binds_the_harness_read_in_the_pane_and_refuses_a_live_record
         let healed = fleet()["controller"].clone();
         assert_eq!(healed["harness_pid"], replacement_pid, "{case}: {healed}");
         if named_cwd {
-            assert_eq!(
-                healed["permission_unread"], "rows-unrecorded",
-                "{case}: {healed}"
-            );
+            let cause = if legacy {
+                "rows-owner-unread"
+            } else {
+                "rows-unrecorded"
+            };
+            assert_eq!(healed["permission_unread"], cause, "{case}: {healed}");
             assert!(healed.get("permission").is_none(), "{case}: {healed}");
             assert_eq!(
                 posture(),
-                Err(agent_runtime::controller::views::PermissionUnread {
-                    cause: "rows-unrecorded",
-                }),
+                Err(agent_runtime::controller::views::PermissionUnread { cause }),
                 "{case}: {healed}"
             );
         } else {

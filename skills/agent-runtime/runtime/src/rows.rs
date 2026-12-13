@@ -599,12 +599,7 @@ pub fn start_row(file: &Path) -> Reading<StartRow> {
         }) else {
             return Reading::Gone;
         };
-        let text_of = |key: &str| {
-            row.get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
+        let text_of = |key: &str| row_word(&row, key).map(str::to_owned);
         Reading::Live(StartRow {
             harness: text_of("harness"),
             process: writer_of(&row).map(|(pid, start)| process::Identity {
@@ -622,7 +617,10 @@ pub fn start_row(file: &Path) -> Reading<StartRow> {
 
 fn writer_of(row: &Map<String, Value>) -> Option<(u32, &str)> {
     let pid = u32::try_from(row.get("harness_pid")?.as_u64()?).ok()?;
-    let start = row.get("harness_start")?.as_str()?;
+    let start = row_word(row, "harness_start")?;
+    if pid <= 1 {
+        return None;
+    }
     Some((pid, start))
 }
 
@@ -649,24 +647,32 @@ pub enum WindowMode {
 /// a compaction opens no window.
 const WINDOW_KEPT: [&str; 1] = ["compact"];
 
+/// How the rows file binds to the controller that reads it.
+#[derive(Clone, Copy)]
+pub enum RowWriter<'a> {
+    Tmux(Option<&'a process::Identity>),
+    Herdr,
+}
+
+fn row_word<'a>(row: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    row.get(key)
+        .and_then(Value::as_str)
+        .filter(|word| !word.is_empty())
+}
+
 /// The permission mode the session in `file` runs under, as its harness
-/// `harness` stated it. A tmux file is shared by every process in its pane,
-/// so only rows stamped with `writer` count. Herdr passes `None` and uses
-/// its own file binding. The last opening `SessionStart` row begins the
-/// window (any source but [`WINDOW_KEPT`]'s). That row must name the
-/// conversation `session_id` names, or, where that is `None`, names the
-/// window's. The mode is the last one a row of that window and conversation
-/// states; rows only append, so a later row that states none, an end
-/// included, never clears it. A file with no opening row is one whose hook
-/// started writing after its session began, its directory made since
-/// (`turnend::rows` writes only where it stands): every row in it is of
-/// that session's one conversation, so the window is the rows naming the
-/// conversation `session_id` names, or, where that is `None`, the one the
-/// last row stating a mode names. The causes a reading fails with, each a
-/// word the record and a refusal carry:
+/// `harness` stated it. Tmux shares the file across a pane's processes.
+/// Only rows stamped with the controller's pid and start can establish a
+/// window or mode. Herdr uses its file binding. The last owned opening
+/// `SessionStart` (any source but [`WINDOW_KEPT`]'s) must match the named
+/// conversation and bounds the mode search. Without one, as when the hook's
+/// directory appeared after launch, the reader searches eligible rows for
+/// the named conversation or the latest mode if no conversation is named.
+/// An unknown writer's relevant opener or mode can prevent a reading.
+/// A later owned mode establishes the current reading.
 ///
-/// - `rows-unrecorded`: no file, or no opening row in it naming a
-///   conversation of `harness` and no row stating its mode;
+/// - `rows-unrecorded`: no file or no relevant opening row or mode;
+/// - `rows-owner-unread`: a relevant row has no provable writer;
 /// - `rows-file-unreadable`: the file could not be read;
 /// - `conversation-mismatch`: the window is another conversation's, or
 ///   another harness's;
@@ -679,7 +685,7 @@ pub fn mode_window(
     file: &Path,
     harness: &str,
     session_id: Option<&str>,
-    writer: Option<&process::Identity>,
+    writer: RowWriter<'_>,
 ) -> Result<ModeWindow, &'static str> {
     match fs::read_to_string(file) {
         Ok(text) => mode_window_in(&text, harness, session_id, writer),
@@ -693,9 +699,9 @@ pub fn mode_window_in(
     text: &str,
     harness: &str,
     session_id: Option<&str>,
-    writer: Option<&process::Identity>,
+    writer: RowWriter<'_>,
 ) -> Result<ModeWindow, &'static str> {
-    let rows: Vec<Map<String, Value>> = text
+    let rows: Vec<_> = text
         .lines()
         .filter(|line| {
             line.contains("\"event\":\"SessionStart\"") || line.contains("\"permission_mode\"")
@@ -704,66 +710,69 @@ pub fn mode_window_in(
             Ok(Value::Object(row)) => Some(row),
             Ok(_) | Err(_) => None,
         })
-        .filter(|row| {
-            writer.is_none_or(|writer| writer_of(row) == Some((writer.pid, writer.start.as_str())))
+        .filter_map(|row| match writer {
+            RowWriter::Herdr => Some((true, row)),
+            RowWriter::Tmux(None) => Some((false, row)),
+            RowWriter::Tmux(Some(writer)) => match writer_of(&row) {
+                Some(stamp) if stamp == (writer.pid, writer.start.as_str()) => Some((true, row)),
+                Some(_) => None,
+                None => Some((false, row)),
+            },
         })
         .collect();
-    let word = |row: &Map<String, Value>, key: &str| -> Option<String> {
-        row.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
     let start = |row: &Map<String, Value>| event_of(row) == "SessionStart";
-    let Some(opens) = rows.iter().rposition(|row| {
-        start(row)
-            && word(row, "source").is_none_or(|source| !WINDOW_KEPT.contains(&source.as_str()))
-    }) else {
-        return rows
-            .iter()
-            .rev()
-            .filter(|row| word(row, "harness").as_deref() == Some(harness))
-            .find_map(|row| {
-                let id = word(row, "session_id")?;
-                let mode = word(row, "permission_mode")?;
-                session_id
-                    .is_none_or(|named| named == id)
-                    .then_some(ModeWindow {
-                        session_id: id,
-                        mode: WindowMode::Reported(mode),
-                    })
-            })
-            .ok_or("rows-unrecorded");
+    let opens_window = |row: &Map<String, Value>| {
+        start(row) && row_word(row, "source").is_none_or(|source| !WINDOW_KEPT.contains(&source))
     };
-    let opening = &rows[opens];
-    let Some(window) = word(opening, "session_id") else {
-        return Err("rows-unrecorded");
-    };
-    if word(opening, "harness").as_deref() != Some(harness)
-        || session_id.is_some_and(|id| id != window)
+    let opens = rows
+        .iter()
+        .rposition(|(owned, row)| *owned && opens_window(row));
+    let opening = opens.map(|index| &rows[index].1);
+    let window = opening.and_then(|row| row_word(row, "session_id"));
+    if let Some(opening) = opening
+        && (row_word(opening, "harness") != Some(harness)
+            || matches!((session_id, window), (Some(expected), Some(found)) if expected != found))
     {
         return Err("conversation-mismatch");
     }
-    let ours = |row: &Map<String, Value>| {
-        word(row, "session_id").as_deref() == Some(window.as_str())
-            && word(row, "harness").as_deref() == Some(harness)
+    let relevant = |row: &Map<String, Value>, id: Option<&str>| {
+        row_word(row, "harness") == Some(harness)
+            && id.is_none_or(|id| row_word(row, "session_id") == Some(id))
     };
-    if let Some(mode) = rows[opens..]
-        .iter()
-        .rev()
-        .filter(|row| ours(row))
-        .find_map(|row| word(row, "permission_mode"))
-    {
-        return Ok(ModeWindow {
-            session_id: window,
-            mode: WindowMode::Reported(mode),
-        });
+    let window_id = window.or(session_id);
+    for (owned, row) in rows[opens.unwrap_or(0)..].iter().rev() {
+        let mode = row_word(row, "permission_mode").filter(|_| relevant(row, window_id));
+        if !owned && (mode.is_some() || (opens_window(row) && relevant(row, None))) {
+            return Err("rows-owner-unread");
+        }
+        if *owned
+            && (opening.is_none() || window.is_some())
+            && let (Some(id), Some(mode)) = (row_word(row, "session_id"), mode)
+        {
+            return Ok(ModeWindow {
+                session_id: id.to_owned(),
+                mode: WindowMode::Reported(mode.to_owned()),
+            });
+        }
     }
-    let first_start = word(opening, "source").as_deref() == Some("startup")
-        && !rows[..opens].iter().any(|row| start(row) && ours(row));
+    let Some((opens, window)) = opens.zip(window) else {
+        return Err("rows-unrecorded");
+    };
+    let earlier = &rows[..opens];
+    let first_start = row_word(&rows[opens].1, "source") == Some("startup")
+        && !earlier
+            .iter()
+            .any(|(owned, row)| *owned && start(row) && relevant(row, Some(window)));
     if first_start {
+        if earlier.iter().any(|(owned, row)| {
+            !owned
+                && relevant(row, Some(window))
+                && (opens_window(row) || row_word(row, "permission_mode").is_some())
+        }) {
+            return Err("rows-owner-unread");
+        }
         Ok(ModeWindow {
-            session_id: window,
+            session_id: window.to_owned(),
             mode: WindowMode::Launched,
         })
     } else {
@@ -1876,7 +1885,7 @@ mod tests {
             r#"{"at":100,"event":"Stop","harness":"claude","harness_pid":4243,"harness_start":"ticks:99","session_id":"s1","permission_mode":"plan"}"#
         );
         assert_eq!(
-            mode_window(&file, "claude", Some("s1"), Some(&process)),
+            mode_window(&file, "claude", Some("s1"), RowWriter::Tmux(Some(&process))),
             Ok(ModeWindow {
                 session_id: "s1".to_owned(),
                 mode: WindowMode::Reported("plan".to_owned()),
@@ -2442,21 +2451,107 @@ mod tests {
                 reported("s1", "plan"),
             ),
         ];
-        for (case, lines, id, expected) in cases {
+        let reader = process::Identity {
+            pid: 4242,
+            start: "ticks:200".to_owned(),
+        };
+        let tmux = RowWriter::Tmux(Some(&reader));
+        let stamp = |row: String, ticks: u64| {
+            let mut row: Value = serde_json::from_str(&row).unwrap();
+            row["harness_pid"] = Value::from(reader.pid);
+            row["harness_start"] = Value::from(format!("ticks:{ticks}"));
+            row.to_string()
+        };
+        let owned_cases = [
+            (
+                "the same pid under another start supplies neither window nor mode",
+                vec![
+                    stamp(start("s1", "startup"), 100),
+                    stamp(stop("s1", "bypassPermissions"), 100),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-unrecorded"),
+            ),
+            (
+                "legacy Plan leaves the named conversation unread",
+                vec![start("s1", "startup"), stop("s1", "plan")],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a legacy mode of another conversation leaves no relevant evidence",
+                vec![stop("s2", "plan")],
+                Some("s1"),
+                tmux,
+                Err("rows-unrecorded"),
+            ),
+            (
+                "the record lacks an identity to verify a stamped mode",
+                vec![stamp(stop("s1", "plan"), 200)],
+                Some("s1"),
+                RowWriter::Tmux(None),
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a legacy opener may invalidate the named conversation",
+                vec![
+                    stamp(stop("s1", "bypassPermissions"), 200),
+                    start("s2", "clear"),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a later legacy mode leaves a previously verified mode unread",
+                vec![
+                    stamp(start("s1", "startup"), 200),
+                    stamp(stop("s1", "bypassPermissions"), 200),
+                    stop("s1", "plan"),
+                ],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "an owned startup alone cannot resolve legacy Plan",
+                vec![stop("s1", "plan"), stamp(start("s1", "startup"), 200)],
+                Some("s1"),
+                tmux,
+                Err("rows-owner-unread"),
+            ),
+            (
+                "a verified mode resolves an earlier unknown row without a verified opener",
+                vec![
+                    start("s1", "startup"),
+                    stop("s1", "bypassPermissions"),
+                    stamp(stop("s1", "plan"), 200),
+                ],
+                Some("s1"),
+                tmux,
+                reported("s1", "plan"),
+            ),
+        ];
+        let cases = cases
+            .into_iter()
+            .map(|(case, lines, id, expected)| (case, lines, id, RowWriter::Herdr, expected));
+        for (case, lines, id, writer, expected) in cases.chain(owned_cases) {
             let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
             assert_eq!(
-                mode_window_in(&text, "claude", id, None),
+                mode_window_in(&text, "claude", id, writer),
                 expected,
                 "{case}"
             );
         }
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            mode_window(&dir.path().join("absent.jsonl"), "claude", None, None),
+            mode_window(&dir.path().join("absent.jsonl"), "claude", None, tmux),
             Err("rows-unrecorded")
         );
         assert_eq!(
-            mode_window(dir.path(), "claude", None, None),
+            mode_window(dir.path(), "claude", None, tmux),
             Err("rows-file-unreadable")
         );
     }

@@ -4712,18 +4712,27 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(runner.fleet()["controller"], Value::Null, "nothing written");
 
     let rows = rows_file(&runner, &server, &pane);
-    let fallbacks = ["no-start-row", "start-row-unowned"];
-    for cause in fallbacks {
-        if cause == "start-row-unowned" {
-            // A legacy start row left by a previous session in the pane.
+    let fallbacks = [
+        ("absent", "no-start-row", "rows-unrecorded"),
+        ("legacy", "start-row-unowned", "rows-owner-unread"),
+        ("reused pid", "start-row-unowned", "rows-unrecorded"),
+    ];
+    for (case, cause, unread) in fallbacks {
+        if case != "absent" {
             let mut stale = start_said("previous", "resume", Path::new("/previous"));
             stale["model"] = json!("claude-fable-5-1");
-            let stop = stop_said("previous", "bypassPermissions");
+            let mut stop = stop_said("previous", "bypassPermissions");
+            if case == "reused pid" {
+                for row in [&mut stale, &mut stop] {
+                    row["harness_pid"] = json!(server.pane_pid(&pane));
+                    row["harness_start"] = json!("ticks:1");
+                }
+            }
             std::fs::write(&rows, format!("{stale}\n{stop}\n")).unwrap();
         }
         let out = register(&runner, &pane, &[("CLAUDE_CONFIG_DIR", &caller_home)], &[]);
         let answer = reply(&out);
-        assert_eq!(answer["ok"], true, "{cause}: {answer} {}", stderr(&out));
+        assert_eq!(answer["ok"], true, "{case}: {answer} {}", stderr(&out));
         assert_eq!(
             answer["result"]["notices"],
             json!([format!("identity-fallback session={pane} cause={cause}")])
@@ -4731,10 +4740,17 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
         assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
         assert_eq!(
             answer["result"]["adopted"]["report"]["notices"],
-            json!([format!(
-                "permission-unread pane={pane} cause=rows-unrecorded"
-            )]),
-            "{cause}: {answer}"
+            json!([format!("permission-unread pane={pane} cause={unread}")]),
+            "{case}: {answer}"
+        );
+        let record = runner.fleet()["controller"].clone();
+        assert_eq!(record["permission_unread"], unread, "{case}: {record}");
+        assert_eq!(record["model"], Value::Null, "{case}: {record}");
+        assert_eq!(record["session_id"], Value::Null, "{case}: {record}");
+        assert_eq!(
+            record["cwd"],
+            std::fs::canonicalize(&work).unwrap().display().to_string(),
+            "{case}: {record}"
         );
     }
     let record = runner.fleet()["controller"].clone();
@@ -4744,14 +4760,7 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     assert_eq!(record["account"], pane_home.as_str());
     assert_eq!(record["home"], pane_home.as_str());
     assert_eq!(record["permission"], Value::Null, "{record}");
-    assert_eq!(record["permission_unread"], "rows-unrecorded", "{record}");
-    assert_eq!(
-        record["cwd"],
-        std::fs::canonicalize(&work).unwrap().display().to_string()
-    );
-    assert_eq!(record["model"], Value::Null);
     assert_eq!(record["effort"], Value::Null);
-    assert_eq!(record["session_id"], Value::Null);
     assert_eq!(record["session_rows"], rows.display().to_string());
     assert_eq!(record["server_socket"], server.socket.display().to_string());
     assert_eq!(record["harness_pid"], server.pane_pid(&pane));

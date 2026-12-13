@@ -4240,7 +4240,8 @@ fn stated(record: &Value, event: &str, session: &str, extra: Value) -> Value {
 /// directory. The rows end on SessionEnd, which states no mode and clears
 /// none. A successor the fleet held from before the switch, chosen under
 /// the bypass, yields to the record's own; one held under the stated mode
-/// is the one recovered.
+/// is the one recovered. If the old hook wrote Plan without a stamp,
+/// recovery holds even when the record and its pending choice say bypass.
 #[test]
 fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() {
     let held = |permission: &str, words: Value| {
@@ -4248,19 +4249,29 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
                "permission": permission, "extra_args": words})
     };
     // whether the record names its rows file, the successor it holds, and
-    // the account its recovery starts on
+    // the account its recovery starts on, or none when the old hook wrote it
     let cases = [
-        (true, None, "/home/me/.eclaude"),
-        (false, None, "/home/me/.eclaude"),
+        (true, None, Some("/home/me/.eclaude")),
+        (false, None, Some("/home/me/.eclaude")),
         (
             true,
             Some(held("bypass", json!(["--dangerously-skip-permissions"]))),
-            "/home/me/.eclaude",
+            Some("/home/me/.eclaude"),
         ),
         (
             true,
             Some(held("native", json!(["--permission-mode", "plan"]))),
-            "/home/me/.bclaude",
+            Some("/home/me/.bclaude"),
+        ),
+        (
+            true,
+            Some(held("bypass", json!(["--dangerously-skip-permissions"]))),
+            None,
+        ),
+        (
+            false,
+            Some(held("bypass", json!(["--dangerously-skip-permissions"]))),
+            None,
         ),
     ];
     for (named, pending, account) in cases {
@@ -4277,35 +4288,41 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
         let rows_dir = dir.path().join(rows::OVERSEER_DIR);
         std::fs::create_dir_all(&rows_dir).unwrap();
         let rows_file = rows::session_file(&rows_dir, server.pid, &pane);
-        session_rows(
-            &rows_file,
-            &[
-                stated(
-                    &record,
-                    "SessionStart",
-                    STATED_SESSION,
-                    json!({"source": "startup"}),
-                ),
-                stated(
-                    &record,
-                    "Stop",
-                    STATED_SESSION,
-                    json!({"permission_mode": "bypassPermissions"}),
-                ),
-                stated(
-                    &record,
-                    "Stop",
-                    STATED_SESSION,
-                    json!({"permission_mode": "plan"}),
-                ),
-                stated(
-                    &record,
-                    "SessionEnd",
-                    STATED_SESSION,
-                    json!({"reason": "other"}),
-                ),
-            ],
-        );
+        let mut history = [
+            stated(
+                &record,
+                "SessionStart",
+                STATED_SESSION,
+                json!({"source": "startup"}),
+            ),
+            stated(
+                &record,
+                "Stop",
+                STATED_SESSION,
+                json!({"permission_mode": "bypassPermissions"}),
+            ),
+            stated(
+                &record,
+                "Stop",
+                STATED_SESSION,
+                json!({"permission_mode": "plan"}),
+            ),
+            stated(
+                &record,
+                "SessionEnd",
+                STATED_SESSION,
+                json!({"reason": "other"}),
+            ),
+        ];
+        // Before the upgrade neither SessionStart nor Stop carried a stamp.
+        if account.is_none() {
+            for row in &mut history {
+                let row = row.as_object_mut().unwrap();
+                row.remove("harness_pid");
+                row.remove("harness_start");
+            }
+        }
+        session_rows(&rows_file, &history);
         if named {
             record["session_rows"] = json!(rows_file.display().to_string());
         }
@@ -4316,13 +4333,22 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
         let state = fleet.read();
         overseer_driver!(server, fleet, below, no_walk, readers, transfers, driver);
         driver.pass(&state);
-        driver.pass(&state);
+        let recovered = driver.pass(&state);
         let asked = transfers.borrow();
+        if account.is_none() {
+            assert!(asked.is_empty(), "legacy Plan, named={named}: {asked:?}");
+            assert_eq!(
+                recovered.failed.as_deref(),
+                Some("successor-unread cause=permission-unread cause=rows-owner-unread"),
+                "legacy Plan, named={named}"
+            );
+            continue;
+        }
         assert_eq!(asked.len(), 1, "named={named} {pending:?}");
         assert_eq!(asked[0].cause, TransferCause::Dead);
         assert_eq!(
             asked[0].successor.account.as_deref(),
-            Some(account),
+            account,
             "named={named} {pending:?}"
         );
         assert_eq!(

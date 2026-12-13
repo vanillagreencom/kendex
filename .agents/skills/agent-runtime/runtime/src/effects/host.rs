@@ -3227,7 +3227,10 @@ fn adoption_plan(
         same,
         overseer.as_ref(),
         &identity,
-        matches!(host, AdoptionHostRead::Tmux { .. }).then_some(&identity),
+        match &host {
+            AdoptionHostRead::Tmux { .. } => crate::rows::RowWriter::Tmux(Some(&identity)),
+            AdoptionHostRead::Herdr(_) => crate::rows::RowWriter::Herdr,
+        },
         r.session_id.as_deref(),
     );
     let (posture, permission_unread) = recorded_or_refused(
@@ -3987,7 +3990,7 @@ fn adopted_posture(
     same: bool,
     recorded: Option<&Overseer>,
     identity: &Identity,
-    writer: Option<&Identity>,
+    writer: crate::rows::RowWriter<'_>,
     session_id: Option<&str>,
 ) -> std::result::Result<Option<(Permission, Vec<String>)>, &'static str> {
     let recorded_process = || {
@@ -4902,7 +4905,7 @@ mod tests {
                     same,
                     Some(&recorded),
                     &read,
-                    Some(&read),
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,
@@ -4925,7 +4928,7 @@ mod tests {
                     true,
                     Some(&record(extra)),
                     &read,
-                    Some(&read),
+                    crate::rows::RowWriter::Tmux(Some(&read)),
                     Some("s1"),
                 ),
                 expected,
