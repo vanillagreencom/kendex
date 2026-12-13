@@ -2843,8 +2843,12 @@ pub(crate) fn remove_views(mail_root: &Path, item: &str, path: &Path) -> Result<
         Err(e) => return Err(failed(path, &e.to_string())),
     };
     let item = crate::marker::item_name(item)?;
-    let expected = folder(&root, item).join(SEAT_VIEWS);
-    if path != expected || !path.starts_with(&root) {
+    // The receipt records the physical mailbox at launch. Worktree repair
+    // may have pointed tmp at another directory since then.
+    let suffix = crate::marker::mailbox_path(Path::new(""), item).join(SEAT_VIEWS);
+    if !path.starts_with(&root)
+        || !path.ends_with(suffix.strip_prefix("tmp").expect("mailbox is under tmp"))
+    {
         return Err(failed(path, "outside-mailbox"));
     }
     let checked = |path: &Path| {
