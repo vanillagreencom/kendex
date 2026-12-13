@@ -118,8 +118,73 @@ required_merge_contract() {
   done <<<"$cases"
 }
 
-required_merge_contract
+if [[ "${1-}" != --consumer-notice ]]; then
+  required_merge_contract
+fi
 if [[ "${1-}" == --required-set ]]; then
+  printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
+  [[ "$FAIL" -eq 0 ]]
+  exit
+fi
+
+# Drive the production router with both sets of arguments. Keep this fixture
+# on the same gh stub and mutation trace as the other merge cases.
+consumer_notice_contract() {
+  local PR_MERGE="$TMPDIR/notice-router"
+  printf '%s\n' '#!/usr/bin/env bash' 'exec "$STUB_GITHUB_ROUTER" pr-merge "$@"' >"$PR_MERGE"
+  chmod +x "$PR_MERGE"
+
+  local hyprtrade=vanillagreencom/hyprtrade other=example/other
+  local notice="- Consumer notice for $hyprtrade: after the refresh that carries this change, a lane publishes a selector-declaring change only on the worker's admitted result for the exact tree. It no longer publishes on a CI-only pending row. A pull request whose round has no such result takes the validation-only publication round before its push, and a micro item escapes to the next tier. You do: nothing; the refresh installs the reader and the workflow text together. Notice not sent yet."
+  local receipt="- Consumer notice receipt for $hyprtrade: recipient=$hyprtrade id=1796976200-123-2345 at=2026-12-11T08:03:20Z"
+  local fallback="- Consumer notice receipt for $hyprtrade: recipient=jarvis id=1796976260-123-2346 at=2026-12-11T08:04:20Z"
+  local callers='## Callers'
+  printf '%s\n' "$callers" '- Unread: vanillagreencom/hyprtrade (GitHub returns 404 to this account).' >"$TMPDIR/no-notice"
+  printf '%s\n' "$callers" "$notice" >"$TMPDIR/unsent"
+  printf '%s\n' "$callers" "$notice" "$receipt" >"$TMPDIR/delivered"
+  printf '%s\n' "$callers" "$notice" "- Consumer notice for $other: Consumer change." "$receipt" >"$TMPDIR/one-of-two"
+  printf '%s\n' "$callers" "$notice" '## Test Plan' "$receipt" >"$TMPDIR/wrong-section"
+  printf '%s\n' "$callers" "$notice" "${receipt/recipient=$hyprtrade/recipient=$other}" >"$TMPDIR/wrong-recipient"
+  printf '%s\n' "$callers" "$notice" "${receipt/id=1796976200-123-2345/id=pending}" >"$TMPDIR/bad-id"
+  printf '%s\n' "$callers" "$notice" "${receipt/2026-12-11T08:03:20Z/2026-12-11}" >"$TMPDIR/bad-time"
+  printf '%s\n' "$callers" "$notice" "${receipt/08:03:20Z/08:03:21Z}" >"$TMPDIR/time-mismatch"
+  printf '%s\n' "$callers" "$notice" "$receipt reader=offline" >"$TMPDIR/offline"
+  printf '%s\n' "$callers" "$notice" "$receipt reader=offline" "$fallback" >"$TMPDIR/fallback"
+
+  local label fixture argv rc err call_trace result world
+  local missing='pr-merge: consumer-notice-receipt-missing pr=123'
+  local missing_hyprtrade="$missing consumer=$hyprtrade recipient=$hyprtrade"
+  local direct="--expected-head+$RANGE_HEAD"
+  local queue="--auto+--queue+$direct"
+  local done='MERGED PR #123'
+  local merged="$PRE,merge:squash,graphql:queue"
+  local queued='QUEUED IN MERGE QUEUE PR #123 — queueState=QUEUED;volatile-note'
+  while IFS='|' read -r label fixture argv rc err call_trace; do
+    world=post:MERGED
+    if [[ "$argv" == "$queue" ]]; then world=post-queue; fi
+    build checks:ci-required "head:$RANGE_HEAD" "$world" merge-commit:merged-oid
+    result=$(STUB_GITHUB_ROUTER="$GITHUB" STUB_PR_BODY_FILE="$TMPDIR/$fixture" run "with:$argv")
+    assert_eq "$result" "rc=$rc out=- err=$err calls=$call_trace auth=<unset>" "$label"
+  done <<EOF
+an unsent consumer notice from the incident blocks the direct attempt|unsent|$direct|1|$missing_hyprtrade|$PRE
+an unsent consumer notice from the incident blocks the explicit queue arm|unsent|$queue|1|$missing_hyprtrade|$PRE
+a body with no consumer notice reaches the merge call|no-notice|$direct|0|$done|$merged
+a confirmed receipt lets the exact-head merge proceed|delivered|$direct|0|$done|$merged
+a confirmed receipt lets the explicit queue arm proceed|delivered|$queue|75|$queued|$PRE,merge:squash:auto,graphql:queue
+one recipient's receipt leaves the other recipient outstanding|one-of-two|$direct|1|$missing consumer=$other recipient=$other|$PRE
+a receipt after the next section cannot satisfy the notice|wrong-section|$direct|1|$missing_hyprtrade|$PRE
+a receipt to another consumer cannot satisfy the notice|wrong-recipient|$direct|1|$missing_hyprtrade|$PRE
+a placeholder message ID cannot satisfy the notice|bad-id|$direct|1|$missing_hyprtrade|$PRE
+an incomplete receipt timestamp cannot satisfy the notice|bad-time|$direct|1|$missing_hyprtrade|$PRE
+a timestamp for a different message cannot satisfy the notice|time-mismatch|$direct|1|$missing_hyprtrade|$PRE
+an offline consumer receipt leaves Jarvis delivery outstanding|offline|$direct|1|$missing consumer=$hyprtrade recipient=jarvis|$PRE
+the recorded Jarvis delivery satisfies the consumer notice|fallback|$direct|0|$done|$merged
+an unreadable live body blocks the merge|missing-body|$direct|1|pr-merge: consumer-notice-body-unreadable pr=123|$PRE
+EOF
+}
+
+consumer_notice_contract
+if [[ "${1-}" == --consumer-notice ]]; then
   printf 'pass: %d   fail: %d\n' "$PASS" "$FAIL"
   [[ "$FAIL" -eq 0 ]]
   exit

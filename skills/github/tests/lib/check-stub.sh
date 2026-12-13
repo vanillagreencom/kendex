@@ -18,7 +18,8 @@
 # the base GitHub recorded on the pull request, its baseRefOid. STUB_REVIEW_DECISION and STUB_REVIEW_LATEST are the readiness check's
 # reviewDecision and latestReviews, beside the stderr STUB_REVIEW_STDERR_FILE
 # holds on that successful read, and STUB_REQUIRE_TOKEN refuses a
-# merge-path call without the bot token. The repository read answers
+# merge-path call without the bot token. STUB_PR_BODY_FILE supplies the body
+# for the guarded head read. The repository read answers
 # STUB_MERGE_METHODS, STUB_DELETE_BRANCH_ON_MERGE, STUB_DEFAULT_BRANCH and
 # STUB_REPO_PUSHLESS, or fails on STUB_REPO_EXIT; check-review-replies' reads
 # answer the pull request by STUB_HEAD (default test-head) and its author
@@ -404,8 +405,14 @@ case "${1:-}" in
                         echo "missing effective token for head guard" >&2
                         exit 42
                     fi
-                    echo "${STUB_HEAD:-test-head}"
-                    exit 0
+                    if [[ "$*" == *"--json headRefOid,body"* ]]; then
+                        jq -cn --arg head "${STUB_HEAD:-test-head}" \
+                            --rawfile body "${STUB_PR_BODY_FILE:-/dev/null}" \
+                            '{headRefOid:$head,body:$body}'
+                    else
+                        echo "${STUB_HEAD:-test-head}"
+                    fi
+                    exit
                 fi
                 if [[ "$*" == *"--json mergeable"* ]]; then
                     [[ -z "${STUB_MERGEABLE_STDERR_FILE:-}" ]] || cat -- "$STUB_MERGEABLE_STDERR_FILE" >&2
