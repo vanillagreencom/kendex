@@ -488,6 +488,9 @@ enum ControllerOp {
         /// `AGENT_RUNTIME_CONTROLLER_PREFERENCE`.
         #[arg(long, conflicts_with = "recover")]
         preference: Option<String>,
+        /// Omit this account directory from this choice. Repeat for more.
+        #[arg(long, conflicts_with_all = ["recover", "resume"])]
+        omit_account: Vec<String>,
         /// The recorded controller's own launch continuing its native
         /// session, for a start once the session running it ended.
         #[arg(long, conflicts_with_all = ["predecessor", "handoff", "preference"])]
@@ -1027,7 +1030,7 @@ impl AccountSettings {
         let controller = settings::ControllerSettings::read(&values);
         let loaded = AccountSettings {
             skipped,
-            accounts: settings::AccountSettings::read(&values),
+            accounts: settings::AccountSettings::read_without_policy(&values),
             state: settings::account_state_dir(&values),
             home: values.get(settings::HOME_KEY).map(str::to_owned),
             copilot_home: values.get(COPILOT_HOME_KEY).map(str::to_owned),
@@ -1041,17 +1044,27 @@ impl AccountSettings {
             tokens: controller.account_tokens,
             project: roots.project,
         };
-        // Every verb reads the account keys first: a value outside its form
-        // refuses before anything is read.
-        loaded.accounts.get()?;
         loaded.state.get()?;
         Ok(loaded)
     }
 
+    fn accounts_with_policy(&self) -> Result<settings::Judged<settings::AccountSettings>> {
+        let environment: Vec<_> = std::env::vars_os().collect();
+        let path = settings::account_policy_file(&environment);
+        let values = settings::account_policy(path.as_deref(), &self.project, &environment, true)?;
+        let accounts = self.accounts.get()?.with_policy(&values)?;
+        Self::tell_settings_skipped(&values.skipped());
+        Ok(settings::Judged { read: Ok(accounts) })
+    }
+
     /// Says the load's notices on stderr.
     fn tell_skipped(&self) {
+        Self::tell_settings_skipped(&self.skipped);
+    }
+
+    fn tell_settings_skipped(skipped: &[String]) {
         let mut stderr = std::io::stderr().lock();
-        for line in &self.skipped {
+        for line in skipped {
             let _ = writeln!(stderr, "{line}");
         }
     }
@@ -1141,8 +1154,9 @@ fn account_env_refusal(harness: Harness, answer: &str, exit: i32, cause: Option<
 }
 
 fn accounts_verb(op: AccountsOp) -> Result<serde_json::Value> {
-    let loaded = AccountSettings::load()?;
+    let mut loaded = AccountSettings::load()?;
     loaded.tell_skipped();
+    loaded.accounts = loaded.accounts_with_policy()?;
     let env = loaded.env();
     let now = clock::Clock::wall(&clock::SystemClock)
         .duration_since(std::time::UNIX_EPOCH)
@@ -4113,6 +4127,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             last,
             handoff,
             preference,
+            omit_account,
             resume,
         } => {
             let Some(cwd) = cwd.filter(|_| !resume) else {
@@ -4125,7 +4140,7 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
             let now = clock::Clock::wall(&clock::SystemClock)
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            let accounts_env = loaded.accounts.env();
+            let ordinary_accounts = loaded.accounts.env();
             // The choice judges no rate mark of its own: the marks are the
             // opener's, so the wall a rate projects is never reached here.
             let no_wall = settings::Judged::of("wall-minutes", Ok(0));
@@ -4135,38 +4150,54 @@ fn controller_verb(op: ControllerOp) -> Result<serde_json::Value> {
                 ..loaded.controller.clone()
             });
             let choosing = controller::successor::Choosing {
-                accounts: loaded.accounts.env(),
+                accounts: ordinary_accounts,
                 launch: &loaded.launch,
                 controller: called.as_ref().unwrap_or(&loaded.controller),
                 wall_minutes: &no_wall,
+                omit_accounts: &omit_account,
             };
-            let project = loaded.accounts.project.clone();
+            let project = &loaded.accounts.project;
+            let policy = std::cell::OnceCell::new();
+            let pick_env = || -> Result<accounts::Env<'_>> {
+                let accounts = match policy.get() {
+                    Some(accounts) => accounts,
+                    None => {
+                        let accounts = loaded.accounts.accounts_with_policy()?;
+                        policy.get_or_init(|| accounts)
+                    }
+                };
+                Ok(accounts::Env {
+                    accounts,
+                    ..ordinary_accounts
+                })
+            };
             let mut walk = |request: &accounts::walk::WalkRequest| {
                 accounts::here::walk(
-                    &accounts_env,
-                    &project,
+                    &pick_env()?,
+                    project,
                     Some(&record),
                     request,
                     Some(&loaded.launch),
                     now,
                 )
             };
-            let pick_env = loaded.accounts.env();
-            let mut pick =
-                |request: &accounts::PickRequest, _: Option<&str>| match accounts::here::pick(
-                    &pick_env,
-                    &project,
-                    Some(&record),
-                    request,
-                    accounts::Naming::Judge,
-                    None,
-                    now,
-                ) {
-                    Ok(answer) => answer,
-                    Err(e) => accounts::PickAnswer::Unjudged {
-                        cause: e.to_string(),
-                    },
-                };
+            let mut pick = |request: &accounts::PickRequest, _: Option<&str>| match pick_env()
+                .and_then(|env| {
+                    accounts::here::pick(
+                        &env,
+                        project,
+                        Some(&record),
+                        request,
+                        accounts::Naming::Judge,
+                        None,
+                        now,
+                    )
+                }) {
+                Ok(answer) => answer,
+                Err(e) => accounts::PickAnswer::Unjudged {
+                    cause: e.to_string(),
+                },
+            };
             let ground = controller::successor::Ground {
                 walk: &mut walk,
                 pick: &mut pick,

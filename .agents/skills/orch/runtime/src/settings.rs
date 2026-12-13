@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use agent_runtime::settings::{
     self as shared, AccountSettings, ControllerSettings, EngineSettings, FileRead, Judged, Keys,
-    LaunchSettings, Roots,
+    LaunchSettings, Layered, Roots,
 };
 
 use crate::archive::ArchiveRoot;
@@ -717,13 +717,11 @@ pub struct Settings {
     /// Report and cycle settings as raw text, including empty values.
     /// Each consumer validates the keys it uses.
     pub report: Vec<(String, String)>,
-    /// Every account key the load judged, the retirement statement left
-    /// out (`retire` empty): an account reading takes the statement from
-    /// [`Settings::accounts_now`] at each use.
+    /// Ordinary account settings. Each pick reads current account policy
+    /// through [`Settings::accounts_now`].
     pub accounts: Judged<AccountSettings>,
-    /// The caller's own values of the keys [`Settings::accounts_now`]
-    /// reads the stated plan ends again under: the statement itself and
-    /// the private env file's name and home, which outrank the files.
+    account_policy_file: Option<PathBuf>,
+    /// Caller overrides for the legacy policy ladder and the private env file's name.
     restated: Vec<(OsString, OsString)>,
     pub provider: Judged<ProviderSettings>,
     /// The account records' root, the usage cache's and the wall records'.
@@ -827,28 +825,23 @@ impl Settings {
         Ok(rung.private.map(|(_, env)| env.values).unwrap_or_default())
     }
 
-    /// The account settings an account reading judges by: the keys the
-    /// load judged, and this machine's stated plan ends
-    /// (`AGENT_RUNTIME_ACCOUNT_RETIRE`) read and judged from the settings
-    /// ladder now. A long-running process, the watch, judges each pick on
-    /// the statement as the files hold it at that pick, never as they held
-    /// it at its start: a value refused now names the files' text, and a
-    /// correction clears at the next reading. The caller's own environment
-    /// still outranks the files, and a private env file line in a form only
-    /// a shell reads is passed over and named, as at the load.
+    /// Combine the ordinary settings with policy from the user's file at
+    /// each pick, including picks inside a long-running watch.
     pub fn accounts_now(&self) -> agent_runtime::Result<Restated> {
-        let accounts = self.accounts.get()?;
-        let keys = Keys {
-            read: &[&[shared::ACCOUNT_RETIRE_KEY]],
-            load: &[],
-        };
-        let values = shared::layered(&self.roots.project, &self.restated, self.private_env, &keys)?;
-        let retire = shared::retirements(&values)
-            .map_err(|(key, value)| shared::value_refusal(key, &value))?;
+        let values = self.account_policy()?;
         Ok(Restated {
-            accounts: AccountSettings { retire, ..accounts },
+            accounts: self.accounts.get()?.with_policy(&values)?,
             skipped: values.skipped(),
         })
+    }
+
+    pub(crate) fn account_policy(&self) -> agent_runtime::Result<Layered> {
+        shared::account_policy(
+            self.account_policy_file.as_deref(),
+            &self.roots.project,
+            &self.restated,
+            self.private_env,
+        )
     }
 
     /// Says the load's notices on stderr, for a caller whose answer comes
@@ -1218,7 +1211,7 @@ pub fn load(
     // provider key outside its form refuses each of them as an account key
     // does.
     let accounts = Judged {
-        read: AccountSettings::read_except_retirements(&values)
+        read: AccountSettings::read_without_policy(&values)
             .read
             .and_then(|accounts| provider.read.clone().map(|_| accounts)),
     };
@@ -1347,16 +1340,13 @@ pub fn load(
         archive_root,
         report,
         accounts,
+        account_policy_file: shared::account_policy_file(environment),
         restated: environment
             .iter()
             .filter(|(key, _)| {
-                [
-                    shared::ACCOUNT_RETIRE_KEY,
-                    shared::ENV_FILE_KEY,
-                    shared::HOME_KEY,
-                ]
-                .iter()
-                .any(|k| key.as_os_str() == OsStr::new(k))
+                key == shared::ENV_FILE_KEY
+                    || key == shared::HOME_KEY
+                    || shared::ACCOUNT_POLICY_KEYS.iter().any(|name| key == *name)
             })
             .cloned()
             .collect(),

@@ -390,7 +390,9 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # Friendlier names for the accounts the listing lists, as name=alias pairs,
 # the name a directory's name. An alias is a label: a launch names the
 # directory.
-# AGENT_RUNTIME_ACCOUNT_ALIASES = "eclaude=work,mclaude=overflow"
+# Put the following assignments in ~/.config/kendex/account-policy.env
+# (under XDG_CONFIG_HOME when set to an absolute directory).
+# AGENT_RUNTIME_ACCOUNT_ALIASES="eclaude=work,mclaude=overflow"
 
 # Accounts excluded, and accounts retired from a date, each named by its own
 # name or its alias, never by a path. The runtime never places or resumes
@@ -398,8 +400,8 @@ ORCH_REPORT_REPEAT_MISSES = "3"
 # its room, whoever runs it. The judge picks a retired one until that UTC day
 # and measures it after, saying in the roster where its credential still
 # answers. What the judge reads and refuses for each: references/settings.md.
-# AGENT_RUNTIME_ACCOUNT_EXCLUDE = "sclaude"
-# AGENT_RUNTIME_ACCOUNT_RETIRE = "oldclaude=YYYY-MM-DD"
+# AGENT_RUNTIME_ACCOUNT_EXCLUDE="sclaude"
+# AGENT_RUNTIME_ACCOUNT_RETIRE="oldclaude=YYYY-MM-DD"
 
 # The Copilot pool a Pi root spends on a github-copilot/ model, as
 # pi-root=credits-used/credits-granted pairs, the root an absolute path,

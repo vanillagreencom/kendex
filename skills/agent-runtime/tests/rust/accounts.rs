@@ -305,6 +305,14 @@ impl World {
     /// from a file in the world, or from stdin where `stdin` is set: the
     /// reply's `result`.
     fn judge(&self, lines: &str, flags: &[&str], stdin: bool) -> Value {
+        let out = self.judge_output(lines, flags, stdin);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["ok"], json!(true), "{reply}");
+        reply["result"].clone()
+    }
+
+    fn judge_output(&self, lines: &str, flags: &[&str], stdin: bool) -> std::process::Output {
         let mut command = self.command();
         command.args(["accounts", "judge", "--record"]);
         command.arg(self.fleet_path()).args(flags);
@@ -312,7 +320,7 @@ impl World {
             let file = self.path().join("batch.txt");
             std::fs::write(&file, lines).unwrap();
             command.arg("--rows").arg(file);
-            return World::reply(command);
+            return command.output().unwrap();
         }
         command
             .args(["--rows", "-"])
@@ -322,12 +330,122 @@ impl World {
             .stderr(std::process::Stdio::piped());
         let mut child = command.spawn().unwrap();
         std::io::Write::write_all(&mut child.stdin.take().unwrap(), lines.as_bytes()).unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{}", stderr(&out));
-        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(reply["ok"], json!(true), "{reply}");
-        reply["result"].clone()
+        child.wait_with_output().unwrap()
     }
+}
+
+#[test]
+fn the_stdin_judge_uses_the_live_account_policy_over_inherited_exclusions() {
+    let world = World::new(&[("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "remote")]);
+    world.write_fleet(Vec::new(), None);
+    let path = world.path().join("home/.config/kendex/account-policy.env");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        world.path().join(".env.local"),
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE=${RESERVED_ACCOUNTS}\n",
+    )
+    .unwrap();
+    let rows = "account=/home/provider/.remote\tharness=codex\tweekly-pct=10\n";
+
+    let judge = |verdict, warning| {
+        let out = world.judge_output(rows, &[], true);
+        let text = stderr(&out);
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["rows"][0]["verdict"],
+            json!(verdict),
+            "{reply}"
+        );
+        assert_eq!(
+            text.matches("account-policy-legacy").count(),
+            usize::from(warning),
+            "{text}"
+        );
+        assert_eq!(text.contains("settings-skipped"), warning, "{text}");
+        if warning {
+            assert!(text.contains(path.to_str().unwrap()), "{text}");
+        }
+    };
+    judge("excluded", true);
+    std::fs::write(&path, "").unwrap();
+    judge("room", false);
+    std::fs::write(
+        &path,
+        "# The local name for the provider account.\nAGENT_RUNTIME_ACCOUNT_ALIASES=remote=owner\nAGENT_RUNTIME_ACCOUNT_EXCLUDE=owner\n",
+    )
+    .unwrap();
+    judge("excluded", false);
+
+    for malformed in [
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE = remote",
+        "AGENT_RUNTIME_ACCOUNT_EXLUDE=remote",
+        "[env]\nAGENT_RUNTIME_ACCOUNT_EXCLUDE = \"remote\"",
+        "AGENT_RUNTIME_ACCOUNT_EXCLUDE= remote",
+        "AGENT_RUNTIME_ACCOUNT_ALIASES=remote",
+    ] {
+        std::fs::write(&path, format!("# Policy\n{malformed}\n")).unwrap();
+        let out = world.judge_output(rows, &[], true);
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["refusal"]["key"], "settings-invalid", "{reply}");
+        assert!(stderr(&out).contains("line=2"), "{}", stderr(&out));
+        assert!(!stderr(&out).contains("account-policy-legacy"));
+    }
+
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(path.with_file_name("missing"), &path).unwrap();
+    let out = world.judge_output(rows, &[], true);
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reply["refusal"]["key"], "settings-invalid", "{reply}");
+    assert!(stderr(&out).contains("unresolved-link"), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("account-policy-legacy"));
+}
+
+#[test]
+fn an_unreadable_policy_does_not_block_controller_or_worker_record_commands() {
+    let world = World::new(&[]);
+    let record = world.fleet_path();
+    let record = record.to_str().unwrap();
+    let cwd = world.path().to_str().unwrap();
+    let verbs: &[&[&str]] = &[
+        &["controller", "status", "--record", record],
+        &["controller", "stop", "--record", record],
+        &["controller", "successor", "--record", record, "--resume"],
+        &[
+            "controller",
+            "successor",
+            "--record",
+            record,
+            "--cwd",
+            cwd,
+            "--recover",
+            "--predecessor",
+            "%1",
+        ],
+        &["process", "group", "--worker", "absent"],
+        &["process", "stop", "--worker", "absent"],
+    ];
+    let reply = |args: &[&str], config: &Path| {
+        let out = world
+            .command()
+            .env("XDG_CONFIG_HOME", config)
+            .args(args)
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&out.stdout)
+            .unwrap_or_else(|error| panic!("{args:?}: {error}: {}", stderr(&out)))
+    };
+    let bad_config = world.path().join("unreadable");
+    std::fs::write(&bad_config, "").unwrap();
+    let absent_config = world.path().join("absent");
+    for args in verbs {
+        let expected = reply(args, &absent_config);
+        assert_eq!(reply(args, &bad_config), expected, "{args:?}");
+    }
+    let pick = ["controller", "successor", "--record", record, "--cwd", cwd];
+    assert_eq!(
+        reply(&pick, &bad_config)["refusal"]["key"],
+        "settings-invalid"
+    );
 }
 
 /// The instant every row plants its stamps against, read once per process:
@@ -1196,6 +1314,12 @@ fn an_unreadable_listing_admits_nothing() {
     let mut world = World::new(&[]);
     world.write_fleet(Vec::new(), None);
     world.plant_listing(&[measured("aclaude", 20, 0)]);
+    // Let the account reader reach the listing after HOME becomes unreadable.
+    let config = world.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    world
+        .env
+        .push(("XDG_CONFIG_HOME".to_owned(), config.display().to_string()));
     let home = world.path().join("home");
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o000)).unwrap();
     let refused = world.pick(&claude(None));

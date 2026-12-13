@@ -274,6 +274,7 @@ fn choosing<'a>(settings: &'a Settings, accounts: &'a Judged<AccountSettings>) -
         launch: &settings.launch,
         controller: &settings.controller,
         wall_minutes: &settings.marks.wall_minutes,
+        omit_accounts: &[],
     }
 }
 

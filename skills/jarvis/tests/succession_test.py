@@ -195,6 +195,41 @@ class SuccessionContract(SessionContract):
         self.assertEqual(len(self.prompts()), len(prompts) + 2)
         self.assertEqual(list((self.home / "state/archive").glob("handoff-*.md")), [])
 
+    def test_a_provider_resume_reports_why_the_alternate_walk_refused_policy(self):
+        before = self.running()
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex/account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("# Accounts\nAGENT_RUNTIME_ACCOUNT_EXCLUDE = reserved\n")
+        settings = self.home / "kendex.settings.toml"
+        settings.write_text(settings.read_text().replace('AGENT_RUNTIME_CONTROLLER_PREFERENCE = ""',
+                                                         'AGENT_RUNTIME_CONTROLLER_PREFERENCE = "codex:standard:high"'))
+        lib = session_test.SKILLS / "jarvis/scripts/lib"
+        spec = importlib.util.spec_from_file_location("jarvis_watch_provider", lib / "watch.py")
+        watch_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(watch_module)
+        now = int(time.time())
+        args = ["--provider-stop", before["session_id"], self.watch_key(before),
+                "--since", str(now - 1800), "--last", str(now)]
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, "path", [str(lib), *sys.path]):
+            watch = watch_module.Watch(self.home, self.env["JARVIS_TEST_BASH"],
+                                       {"JARVIS_LOG_DIR": str(self.root / "watch"), "JARVIS_MAIN_HOST": ""})
+            deadline = time.monotonic() + 30
+            while True:
+                answer = watch.recover_provider(args)
+                self.assertIsInstance(answer, dict, answer)
+                if answer.get("provider_recovery") != "busy":
+                    break
+                self.assertLess(time.monotonic(), deadline, self.diagnostics())
+                time.sleep(0.2)
+            watch.accept_provider(answer, args)
+        self.assertEqual((answer["state"], answer["provider_recovery"], answer["provider_walk"]),
+                         ("running", "resumed", "settings-invalid"), answer)
+        self.assertEqual(watch.state["provider"]["since"], now - 1800)
+        self.assertEqual(self.controller()["session_id"], before["session_id"])
+        report = watch.log.read_text().replace(r"\u0020", " ")
+        for field in (str(policy), "line=2", "cause=account-policy-assignment"):
+            self.assertIn(field, report)
+
     def test_usage_wall_hands_over_to_a_free_account_before_reset(self):
         alternative = self.plant_account("claude-b", 20)
         before = self.running()
@@ -256,6 +291,9 @@ class SuccessionContract(SessionContract):
                 before = after
 
     def test_successor_setup_readiness(self):
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex" / "account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("")
         # A walled succession, the one the watch loop starts for a wall of
         # either kind, briefs its successor with the home's stored Start brief.
         brief = self.root / "brief.md"
@@ -269,6 +307,9 @@ class SuccessionContract(SessionContract):
                 before = self.controller()
                 config = pending / ".claude.json"
                 config.write_text("{}")
+                if runner_up:
+                    self.plant_account("retired", 0)
+                    policy.write_text("AGENT_RUNTIME_ACCOUNT_RETIRE=retired=2000-01-01\n")
                 # The caller's own entry walks accounts in room order.
                 answer, code = self.succeed(account_walled=True)
                 if not runner_up:
@@ -276,6 +317,11 @@ class SuccessionContract(SessionContract):
                     self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
                 else:
                     self.assertEqual((answer["state"], answer["account"], code), ("running", str(ready), 0), self.stderr)
+                    self.assertEqual(self.stderr.count("agent-runtime: account-retired account=retired "), 1,
+                                     self.stderr)
+                    notice = next(line for line in self.stderr.splitlines()
+                                  if line.startswith("agent-runtime: account-retired account=retired "))
+                    self.assertEqual(answer["account_notices"], [notice])
                     successor = self.started()[-1]
                     prompts = [json.loads(line) for line in self.rows.read_text().splitlines() if "prompt" in json.loads(line)]
                     self.assertEqual([row["prompt"] for row in prompts if row["id"] == successor["id"]],
@@ -289,6 +335,30 @@ class SuccessionContract(SessionContract):
                 self.accounts.remove(str(pending))
                 if runner_up:
                     self.accounts.remove(str(ready))
+
+    def test_an_invalid_policy_names_the_file_and_line_on_handover_failure(self):
+        before = self.running()
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex/account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("# Accounts\nAGENT_RUNTIME_ACCOUNT_EXCLUDE = reserved\n")
+        answer, code = self.succeed(account_walled=True, usage_wall=before)
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), answer)
+        for field in (str(policy), "line=2", "cause=account-policy-assignment"):
+            self.assertIn(field, answer["detail"])
+        self.assertIn("line=2", self.stderr)
+        self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
+
+    def test_an_impossible_retirement_date_names_the_winning_line_on_handover_failure(self):
+        before = self.running()
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "kendex/account-policy.env"
+        policy.parent.mkdir(parents=True, exist_ok=True)
+        policy.write_text("AGENT_RUNTIME_ACCOUNT_RETIRE=claude-a=2027-02-28\n"
+                          "# Replacement date\nAGENT_RUNTIME_ACCOUNT_RETIRE=claude-a=2027-02-30\n")
+        answer, code = self.succeed(account_walled=True, usage_wall=before)
+        self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1), answer)
+        for field in (str(policy), "line=3", "Use an account name or alias and a real date in name=YYYY-MM-DD form"):
+            self.assertIn(field, answer["detail"])
+        self.assertEqual(self.seat_of(self.controller()), self.seat_of(before))
 
     def test_a_successor_that_cannot_sign_in_is_passed_for_the_next_account(self):
         # Wanted outcome 2: the first successor account cannot be proved, so
@@ -978,6 +1048,10 @@ class ProviderStopDecision(unittest.TestCase):
         idle = ({}, 0, {}, "")
         walk_refused = {"walk_refused": {"key": "account-unjudged", "fields": [["account", "/accounts/.ccodex"]],
                                          "text": "unjudged"}}
+        policy = "/config/kendex/account-policy.env"
+        policy_refusal = {"action": {"action": "resume"}, "walk_refused": {
+            "key": "settings-invalid", "fields": [["path", policy], ["line", "2"],
+                                                  ["reason", "account-policy-assignment"]]}}
         unread = {"walk": {"unread": ["codex-b", "copilot-a"]}}
         # A successor whose account path fills the detail's bound once named.
         long = {"harness": "codex", "account": "/accounts/" + "c" * 200}
@@ -999,6 +1073,8 @@ class ProviderStopDecision(unittest.TestCase):
                 # The next decision's walk refused: the refusal names its key.
                 ("move, then walk refused", idle, "move-provider", [{}, walk_refused], [codex, None],
                  ("failed", "handover-failed", "account-unjudged"), False),
+                ("move, then policy refused", idle, "move-provider", [{}, policy_refusal], [codex, None],
+                 ("failed", "handover-failed", (policy, "line=2", "cause=account-policy-assignment")), False),
                 # A walk that chose none past entries it read unread is named
                 # as the resume names it, ahead of the accounts tried.
                 ("move, then walk unread", idle, "move-provider", [{}, unread], [long, None],
@@ -1058,7 +1134,9 @@ class ProviderStopDecision(unittest.TestCase):
                         self.assertEqual(code, 0)
                         self.assertEqual(answer.get("episode"), decided if action else None)
                     except module.Refusal as refusal:
-                        got = (refusal.state, refusal.reason, outcome[2] if outcome[2] in refusal.detail else None)
+                        fields = (outcome[2],) if isinstance(outcome[2], str) else outcome[2]
+                        got = (refusal.state, refusal.reason,
+                               outcome[2] if all(field in refusal.detail for field in fields) else refusal.detail)
                 self.assertEqual(got, outcome)
                 self.assertEqual(len(calls["decisions"]), len(adds))
                 for words in calls["decisions"]:

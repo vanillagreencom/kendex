@@ -37,6 +37,8 @@ pub struct Choosing<'a> {
     pub launch: &'a LaunchSettings,
     pub controller: &'a ControllerSettings,
     pub wall_minutes: &'a Judged<u32>,
+    /// Account directories left out of this request's choice.
+    pub omit_accounts: &'a [String],
 }
 
 /// The posture a successor launches under: the one it carries, else the
@@ -87,6 +89,15 @@ fn walk_request(
     mark: MarkKind,
     now: u64,
 ) -> Result<WalkRequest> {
+    if !choosing.omit_accounts.is_empty()
+        && let Some(account) = &caller.account
+        && choosing
+            .omit_accounts
+            .iter()
+            .any(|omit| canon(omit) == canon(account))
+    {
+        return Ok(recovery_walk(caller, harness, Leaving::Account));
+    }
     let request = match mark {
         MarkKind::Headroom | MarkKind::Rate => recovery_walk(caller, harness, Leaving::Account),
         MarkKind::Context | MarkKind::Memory => {
@@ -335,7 +346,7 @@ pub fn successor(
             keep_unmeasured: false,
         },
     };
-    let mut request = held(path, request, now)?;
+    let mut request = held(path, request, choosing.omit_accounts, now)?;
     // The caller's named unmeasured fallback relies on a live session to
     // vouch for that account. A dead session leaves the ordinary ladder's
     // fallback available for other accounts.
@@ -350,9 +361,10 @@ pub fn successor(
     Ok(reply(Some(&walked), successor.as_ref(), recorded.as_ref()))
 }
 
-/// The walk `request` with the accounts the record at `path` holds
-/// unproved left out ([`hold_unproved`]).
-fn held(path: &Path, mut request: WalkRequest, now: u64) -> Result<WalkRequest> {
+/// Leave out the request's omissions and the accounts the record holds
+/// unproved ([`hold_unproved`]).
+fn held(path: &Path, mut request: WalkRequest, omit: &[String], now: u64) -> Result<WalkRequest> {
+    request.exclude.extend_from_slice(omit);
     let doc = record::read_document(path)?;
     hold_unproved(
         &mut request,
@@ -507,7 +519,7 @@ pub fn stopped(
     let Ground { walk, pick } = ground;
     let found = match request {
         Some(request) => Some(match recorded.walkable() {
-            Ok(()) => walk(&held(path, request, now)?),
+            Ok(()) => walk(&held(path, request, choosing.omit_accounts, now)?),
             Err(unread) => Err(unread),
         }),
         None => None,
@@ -882,6 +894,7 @@ mod tests {
             launch: &launch,
             controller: &controller,
             wall_minutes: &wall_minutes,
+            omit_accounts: &[],
         };
         let caller = Caller {
             harness: Some(Harness::Claude),
@@ -1097,6 +1110,7 @@ mod tests {
                 launch: &launch,
                 controller: &controller,
                 wall_minutes: &wall_minutes,
+                omit_accounts: &[],
             };
             let unproved =
                 held.then(|| json!([{"account": copilot, "at": crate::clock::iso_utc(now - 1)}]));

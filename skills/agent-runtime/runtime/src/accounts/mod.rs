@@ -2501,6 +2501,12 @@ impl FleetFacts {
     }
 }
 
+struct Judgment {
+    measured: Judged,
+    standing: Standing,
+    cloud_repo_unset: bool,
+}
+
 /// Judge one row for `req`: the one limit every pick, handoff mark and
 /// overseer mark is held to. The bound is the request's, or the setting,
 /// on every account. A lane or overseer launch charges the candidate plus
@@ -2515,7 +2521,7 @@ fn judge(
     settings: &AccountSettings,
     today: &str,
     now: u64,
-) -> Judged {
+) -> Judgment {
     let max_pct = req.bound().unwrap_or(settings.max_pct);
     let max = f64::from(max_pct);
     let launch = req.launch();
@@ -2704,15 +2710,20 @@ fn judge(
     );
     let standing = standing_for(row, req, today);
     let credits = reads == Reads::Credits && standing == Standing::Open;
-    let verdict = match standing {
+    let verdict = match &standing {
         Standing::Reserved => "reserved",
         Standing::Retired { .. } => "retired",
         Standing::EndUnread { .. } => "plan-end-invalid",
         Standing::Open => reads.verdict(),
     };
-    let verdict = match &facts.cloud_repo {
-        Some(admitted) if !admitted.contains(&row.config_dir) => "cloud-repo-unset",
-        Some(_) | None => verdict,
+    let cloud_repo_unset = facts
+        .cloud_repo
+        .as_ref()
+        .is_some_and(|admitted| !admitted.contains(&row.config_dir));
+    let verdict = if cloud_repo_unset {
+        "cloud-repo-unset"
+    } else {
+        verdict
     };
     let refused_relaunch = facts.relaunch && row.status == "rate_limited";
     // Only a window wall's room is judged by its age. On a refused lane
@@ -2782,7 +2793,7 @@ fn judge(
         }
         row.detail = Some(detail);
     }
-    Judged {
+    let measured = Judged {
         row,
         verdict: verdict.to_owned(),
         wall,
@@ -2795,6 +2806,11 @@ fn judge(
         score,
         qualifying: None,
         usage_stale: stale.is_some(),
+    };
+    Judgment {
+        measured,
+        standing,
+        cloud_repo_unset,
     }
 }
 
@@ -2916,7 +2932,7 @@ pub fn judge_one(
     settings: &AccountSettings,
     now: u64,
 ) -> Judged {
-    let mut judged = judge(row, req, facts, settings, &today(now), now);
+    let mut judged = judge(row, req, facts, settings, &today(now), now).measured;
     if left_out(row, req) {
         judged.verdict = EXCLUDED.to_owned();
     }
@@ -3002,7 +3018,13 @@ pub fn pick(
     }
     let candidates = rows.iter().filter(|r| candidate(r, billed, req)).count();
     let judged: Vec<Judged> = choosable(rows, billed, req)
-        .map(|r| judge(r, req, facts, settings, &today, now))
+        .map(|row| {
+            let judgment = judge(row, req, facts, settings, &today, now);
+            if !judgment.cloud_repo_unset {
+                retirement_notice(&judgment.measured.row, &judgment.standing);
+            }
+            judgment.measured
+        })
         .collect();
     let mut room: Vec<_> = judged
         .iter()
@@ -3168,12 +3190,17 @@ fn named(
         Naming::Person => exclude_lane(row, req),
     };
     let today = today(now);
-    let mut judged = judge(row, req, facts, settings, &today, now);
+    let Judgment {
+        mut measured,
+        standing,
+        ..
+    } = judge(row, req, facts, settings, &today, now);
     if refused {
-        judged.verdict = EXCLUDED.to_owned();
-        return PickAnswer::Excluded(judged);
+        measured.verdict = EXCLUDED.to_owned();
+        return PickAnswer::Excluded(measured);
     }
-    named_answer(judged, req, &today)
+    retirement_notice(&measured.row, &standing);
+    named_answer(measured, standing)
 }
 
 /// A named Pi root's answer from its unmeasured row and Pi's read of its key:
@@ -3218,8 +3245,8 @@ fn keyed(answer: PickAnswer, key: &ProviderKey) -> PickAnswer {
 /// where the word refused it (an end nobody can read is no verdict, so it
 /// is unjudged with the cause), else the windows' answer by
 /// `agent-runtime accounts pick --account`'s exits.
-fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
-    match standing_for(&judged.row, req, today) {
+fn named_answer(judged: Judged, standing: Standing) -> PickAnswer {
+    match standing {
         Standing::Reserved => PickAnswer::Reserved(judged),
         Standing::Retired { date, source } => PickAnswer::Retired {
             judged,
@@ -3236,6 +3263,19 @@ fn named_answer(judged: Judged, req: &PickRequest, today: &str) -> PickAnswer {
             _ => PickAnswer::Walled(judged),
         },
     }
+}
+
+fn retirement_notice(row: &AccountRow, standing: &Standing) {
+    use std::io::Write as _;
+    let Standing::Retired { date, source } = standing else {
+        return;
+    };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "agent-runtime: account-retired account={} ends={date} source={}",
+        row.alias,
+        source.stated_by()
+    );
 }
 
 #[cfg(test)]

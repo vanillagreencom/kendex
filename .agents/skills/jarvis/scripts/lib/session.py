@@ -62,6 +62,7 @@ BLOCKED_NOTES = {"successor-not-signed-in": "sign-in-required", "successor-wrong
 # contract. Extend this one list through a package change.
 POLICY_NAMES = ("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "AGENT_RUNTIME_ACCOUNT_RETIRE", "AGENT_RUNTIME_ACCOUNT_ALIASES",
                 "FLEET_USER", "AGENT_TMPDIR", "CLAUDE_CODE_TMPDIR")
+ACCOUNT_NOTICES = ("agent-runtime: account-retired ", "agent-runtime: settings-migration ")
 # An intent of agent-runtime's open on the controller record, by its op.
 OPEN_STATES = {"start-controller": ("starting", "launching"), "request-transfer": ("handing-over", "succession"),
                "stop-controller": ("stopping", "stop-requested")}
@@ -290,9 +291,12 @@ def clean(value):
     return isinstance(value, str) and all(c.isprintable() for c in value)
 
 
+def printable_detail(text):
+    return "".join(c for c in text if c.isprintable())
+
+
 def short(text):
-    # The answer holds a detail of at most 200 printable characters.
-    return "".join(c for c in text if c.isprintable())[:200]
+    return printable_detail(text)[:200]
 
 
 def read_detail(operation, diagnostic, fallback):
@@ -393,6 +397,7 @@ class Session:
         self.emitted = False
         self.fleet_path = None
         self.host = None
+        self.request_account_notices = None
 
     def run(self, argv, *, input=None, check=True, env=None, timeout=None, encoding=None, track_launch=False, cwd=None,
             timeout_answers=False):
@@ -724,6 +729,8 @@ class Session:
         return predecessor(status["recorded"]).attach(self, terminal)
 
     def _emit(self, answer):
+        if self.request_account_notices:
+            answer = {**answer, "account_notices": list(self.request_account_notices)}
         print(json.dumps(answer, separators=(",", ":")), flush=True)
         self.emitted = True
 
@@ -849,11 +856,33 @@ class Session:
             return None
         return (seat and seat.intent_socket(None)) or self.server(harness)
 
-    def ready_successor(self, *args, recorded=None):
+    def pick_diagnostics(self, code, errors, seen=None):
+        """Forward account notices from answered picks and keep other diagnostics for the caller."""
+        if seen is None:
+            seen = self.request_account_notices
+        if seen is None:
+            seen = {}
+        remaining = []
+        for line in errors.splitlines(keepends=True):
+            if line.startswith(ACCOUNT_NOTICES):
+                notice = line.rstrip("\r\n")
+                if seen.get(notice):
+                    continue
+                # The caller still writes failed calls' diagnostics in their original order.
+                seen[notice] = not code
+                if not code:
+                    sys.stderr.write(line)
+                    continue
+            remaining.append(line)
+        return "".join(remaining)
+
+    def ready_successor(self, *args):
         words = list(args)
-        mark_index = words.index("--mark") + 1 if "--mark" in words else None
+        omitted = set()
+        seen = self.request_account_notices if self.request_account_notices is not None else {}
         while True:
-            result, code, refusal, errors = self.runtime(*words)
+            result, code, refusal, errors = self.reply(*words)
+            errors = self.pick_diagnostics(code, errors, seen)
             successor = (result or {}).get("successor")
             if code or not successor:
                 return result, code, refusal, errors
@@ -861,18 +890,12 @@ class Session:
             problem = setup_problem(successor["harness"], account)
             if not problem:
                 return result, code, refusal, errors
-            name = Path(account).name
-            excluded = self.env.get("AGENT_RUNTIME_ACCOUNT_EXCLUDE", "").split(",")
-            if name in excluded:
+            if account in omitted:
                 raise Refusal("selection-conflict", "The setup exclusion did not reach " + account + ".")
-            self.env["AGENT_RUNTIME_ACCOUNT_EXCLUDE"] = ",".join([*filter(None, excluded), name])
+            omitted.add(account)
+            words.extend(("--omit-account", account))
             print("jarvis-session: successor-lane-excluded account=" + account
                   + " reason=harness-setup-pending fix=" + problem, file=sys.stderr)
-            # The dead mark judges the recorded account with this exclusion.
-            # Marks that keep the caller unpicked need a headroom walk instead.
-            if (account == (recorded or {}).get("account") and mark_index is not None
-                    and words[mark_index] != "dead"):
-                words[mark_index] = "headroom"
 
     def choose(self, args, recorded, resume_only=False):
         """The pending a start opens: the recorded launch resumed where the
@@ -902,13 +925,15 @@ class Session:
             # The walk is the one judge of an account and the one reader of a
             # model's class; a stated account takes the walk's model alone.
             entry = ":".join([args.harness] + ([args.model, args.effort] if args.model is not None else []))
-            chooser = self.ready_successor if args.account is None else self.runtime
+            chooser = self.ready_successor if args.account is None else self.reply
             result, code, refusal, errors = chooser("controller", "successor", "--record", self.fleet(),
                                                     "--cwd", self.home, "--preference", entry)
+            if args.account is not None:
+                errors = self.pick_diagnostics(code, errors)
             if code or not result.get("successor"):
                 sys.stderr.write(errors)
                 print("jarvis-session: selection-failed walk=" + json.dumps((result or {}).get("walk")), file=sys.stderr)
-                raise Refusal("selection-conflict", cause="selection-failed " + str(refusal or "no-successor"))
+                raise Refusal("selection-conflict", cause="selection-failed " + str(refusal.get("key") or "no-successor"))
             pending = result["successor"]
         if args.account is not None:
             pending["account"] = str(Path(args.account).resolve(strict=True))
@@ -1263,11 +1288,28 @@ class Session:
     def wall_choice(self, recorded, mark, handoff):
         choice, code, refusal, errors = self.ready_successor(
             "controller", "successor", "--record", self.fleet(), "--cwd", self.home,
-            "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff, recorded=recorded)
+            "--predecessor", predecessor(recorded).name, "--mark", mark, "--handoff", handoff)
         if code:
-            sys.stderr.write(errors)
-            raise Refusal("handover-failed", "The successor could not be chosen: " + str(refusal) + ".", "failed")
+            self.refuse_successor(refusal, errors, "The successor could not be chosen: ")
         return choice
+
+    @staticmethod
+    def policy_refusal_detail(refusal):
+        refusal = refusal or {}
+        fields = dict(refusal.get("fields") or [])
+        path = fields.get("path")
+        if not path or Path(path).name != "account-policy.env":
+            return ""
+        line = " line=" + fields["line"] if "line" in fields else ""
+        reason = fields.get("reason") or fields.get("cause") or refusal.get("text") or refusal["key"]
+        # Keep the complete path so the operator can locate the file.
+        return printable_detail("Account policy" + line + " cause=" + reason + " path=" + path)
+
+    def refuse_successor(self, refusal, errors, message):
+        sys.stderr.write(errors)
+        message += str(refusal.get("key")) + "."
+        detail = self.policy_refusal_detail(refusal) or message
+        raise Refusal("handover-failed", detail, "failed", cause=message)
 
     def room(self, harness, account, model=None, max_pct=None):
         """The controller's own judgement of ACCOUNT for HARNESS and MODEL,
@@ -1281,6 +1323,7 @@ class Session:
         if max_pct is not None:
             pick.extend(("--max-pct", str(max_pct)))
         room, code, _, errors = self.runtime(*pick)
+        errors = self.pick_diagnostics(code, errors)
         if code:
             sys.stderr.write(errors)
             return None
@@ -1346,10 +1389,9 @@ class Session:
         def decide(recorded):
             decision, code, refusal, errors = self.ready_successor(
                 "controller", "successor", "--record", self.fleet(), "--cwd", self.home, "--predecessor",
-                predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff, recorded=recorded)
+                predecessor(recorded).name, "--stop", "provider", *since, "--handoff", handoff)
             if code:
-                sys.stderr.write(errors)
-                raise Refusal("handover-failed", "The provider stop was not decided: " + str(refusal) + ".", "failed")
+                self.refuse_successor(refusal, errors, "The provider stop was not decided: ")
             return decision
 
         decision = decide(recorded)
@@ -1370,6 +1412,9 @@ class Session:
         if unjudged:
             print(" ".join(filter(None, ("jarvis-session: provider-walk=" + str(unjudged[0]), unjudged[1]))),
                   file=sys.stderr)
+            detail = self.policy_refusal_detail(decision.get("walk_refused"))
+            if detail:
+                answer["detail"] = detail
         result, code, refusal, errors = self.runtime("deliver", "--line", PROVIDER_RESUME, *facts)
         if code or result.get("delivery") not in ("confirmed", "unconfirmed"):
             sys.stderr.write(errors)
@@ -1463,14 +1508,18 @@ class Session:
                 recorded = status["recorded"]
                 choice = choice or (choose(recorded) if choose else self.wall_choice(recorded, mark, handoff))
                 if not choice.get("successor") or choice["successor"].get("account") in tried:
-                    unproved = (self.status().get("recorded") or {}).get("unproved") or []
-                    named = "; ".join(entry.get("account", "") + " (" + entry.get("note", "") + ")" for entry in unproved)
-                    # The walk's key leads the accounts, which the detail's
-                    # bound can cut.
-                    walk = walk_unjudged(choice)
-                    raise Refusal("handover-failed", short("No account is left to take over"
-                                                           + (" (walk " + str(walk[0]) + ")" if walk else "")
-                                                           + (": " + named if named else "") + "." + kept), "failed")
+                    detail = self.policy_refusal_detail(choice.get("walk_refused"))
+                    if not detail:
+                        unproved = (self.status().get("recorded") or {}).get("unproved") or []
+                        named = "; ".join(entry.get("account", "") + " (" + entry.get("note", "") + ")"
+                                          for entry in unproved)
+                        # The walk's key leads the accounts, which the detail's
+                        # bound can cut.
+                        walk = walk_unjudged(choice)
+                        detail = short("No account is left to take over"
+                                       + (" (walk " + str(walk[0]) + ")" if walk else "")
+                                       + (": " + named if named else "") + "." + kept)
+                    raise Refusal("handover-failed", detail, "failed")
                 successor = dict(choice["successor"], window=SESSION_NAME, seat=SEAT, **(posture or {}))
                 attempted = successor.get("account")
                 # An older account mark cannot prove this submission failed.
@@ -2064,6 +2113,7 @@ def main():
         return forward.main(args, home_module().home_state)
     try:
         session = Session(args.home)
+        session.request_account_notices = {}
     except OSError:
         parser.error("home")
     if args.verb == "attach":

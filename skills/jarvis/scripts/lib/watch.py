@@ -2019,6 +2019,10 @@ class Watch:
             answer = json.loads(lines[-1])
             if not isinstance(answer, dict):
                 raise ValueError("answer-unread")
+            notices = answer.pop("account_notices", [])
+            if isinstance(notices, list) and all(isinstance(line, str) for line in notices):
+                for line in notices:
+                    print(line, file=sys.stderr)
             return answer
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             return failure(operation, error)
@@ -2080,9 +2084,10 @@ class Watch:
                 controller=controller)
             return
         if answer.get("provider_walk"):
+            detail = answer.get("detail") or answer["provider_walk"]
             self.failed_pass("provider-recovery", Failure(
                 "provider-recovery", "walk", answer["provider_walk"],
-                "The session resumes and cannot move to another provider: " + answer["provider_walk"] + ".").record,
+                "The session resumes and cannot move to another provider: " + detail + ".").record,
                 controller=controller)
         elif answer.get("provider_recovery") in ("resumed", "unconfirmed", "moved"):
             self.state.pop("provider-recovery_failure", None)

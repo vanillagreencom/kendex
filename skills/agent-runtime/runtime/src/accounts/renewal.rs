@@ -1222,6 +1222,7 @@ pub fn renew_ahead<'a>(
     env: &Env<'a>,
     binaries: &Judged<BTreeMap<Harness, PathBuf>>,
     time: ReadTime<'a>,
+    aliases: impl FnOnce() -> crate::Result<Vec<crate::settings::Alias>>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
     let program = match binaries.get() {
@@ -1233,9 +1234,9 @@ pub fn renew_ahead<'a>(
     };
     let homes = confined_homes(&running_claude(program.as_deref(), &mut notes), &mut notes);
     #[cfg(not(test))]
-    renew_homes(env, &homes, time, &mut notes);
+    renew_homes(env, &homes, time, &mut notes, aliases);
     #[cfg(test)]
-    renew_homes(env, &homes, time, &mut notes, &renew);
+    renew_homes(env, &homes, time, &mut notes, aliases, &renew);
     notes
 }
 
@@ -1250,12 +1251,13 @@ fn renew_homes<'a>(
     homes: &[(u32, String)],
     time: ReadTime<'a>,
     notes: &mut Vec<String>,
+    aliases: impl FnOnce() -> crate::Result<Vec<crate::settings::Alias>>,
     #[cfg(test)] renew: &listing::TestRenewal,
 ) {
     if homes.is_empty() {
         return;
     }
-    let accounts = match env.accounts.get() {
+    let mut accounts = match env.accounts.get() {
         Ok(accounts) => accounts,
         Err(e) => {
             notes.push(format!("account-renewal-unread cause={e}"));
@@ -1287,6 +1289,10 @@ fn renew_homes<'a>(
     }
     if dirs.is_empty() {
         return;
+    }
+    match aliases() {
+        Ok(aliases) => accounts.aliases = aliases,
+        Err(e) => notes.push(format!("account-renewal-aliases-unread cause={e}")),
     }
     match listing::Ctx::with_time(env, &accounts, time) {
         Ok(mut ctx) => {
@@ -1860,7 +1866,8 @@ mod tests {
                 clock: &self.clock,
             };
             let mut notes = Vec::new();
-            renew_homes(&self.env(), homes, time, &mut notes, renew);
+            let aliases = || self.accounts.get().map(|accounts| accounts.aliases);
+            renew_homes(&self.env(), homes, time, &mut notes, aliases, renew);
             notes
         }
 

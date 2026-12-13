@@ -16113,8 +16113,8 @@ fn the_marks_verb_refuses_an_unread_context_an_unnamed_or_unknown_harness_and_no
     );
     // A mark, the succession switch or an account setting outside its form
     // refuses `marks --fleet` by key and value, and an account setting the
-    // accounts judge's `lane pick` too; the retirement statement, which
-    // each account reading judges as it reads it, refuses `lane pick` and
+    // accounts judge's `lane pick` too; the live account policy, which
+    // each account pick judges as it reads it, refuses `lane pick` and
     // leaves `marks --fleet` answering; a lane's `marks --item`, which
     // reads the context mark alone, answers under each but that mark, and
     // `state path --fleet` under that one.
@@ -16145,7 +16145,10 @@ fn the_marks_verb_refuses_an_unread_context_an_unnamed_or_unknown_harness_and_no
         let env = [(key, value)];
         let want = json!({"key": "setting-invalid", "fields": [["key", key], ["value", value]]});
         let fleet = world.run(&["marks", "--fleet", "--context", "100000:1000000"], &env);
-        if key == "AGENT_RUNTIME_ACCOUNT_RETIRE" {
+        if matches!(
+            key,
+            "AGENT_RUNTIME_ACCOUNT_RETIRE" | "AGENT_RUNTIME_ACCOUNT_EXCLUDE"
+        ) {
             assert_eq!(
                 reply(&fleet)["ok"],
                 json!(true),
@@ -18234,6 +18237,7 @@ fn succession_uses_the_authorized_target_posture_in_preference_order() {
                 launch: &settings.launch,
                 controller: &settings.controller,
                 wall_minutes: &settings.marks.wall_minutes,
+                omit_accounts: &[],
             };
             for kind in [None, Some(Kind::Usage), Some(Kind::Provider)] {
                 let mut run_walk = |request: &WalkRequest| {

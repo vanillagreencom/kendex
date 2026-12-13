@@ -43,6 +43,24 @@ def load(path=SCRIPTS / "lib/watch.py"):
     return module
 
 
+class SessionDiagnostics(unittest.TestCase):
+    def test_answered_session_forwards_account_notices_to_the_journal(self):
+        watch = load()
+        selected = ["agent-runtime: account-retired account=old ends=2026-12-01 source=AGENT_RUNTIME_ACCOUNT_RETIRE",
+                    "A diagnostic selected by the session."]
+        answer = {"state": "running", "account": "/home/fleet/ready"}
+        observer = Mock(bash=BASH, home=Path("/home/fleet"))
+        for notices, expected in [(selected, selected), ([selected[0], 42], [])]:
+            child = subprocess.CompletedProcess(
+                [], 0, json.dumps(answer | {"account_notices": notices}),
+                "agent-runtime: settings-migration reason=account-policy-legacy path=/home/other/policy\n",
+            )
+            journal = io.StringIO()
+            with patch.object(watch, "run", return_value=child), contextlib.redirect_stderr(journal):
+                self.assertEqual(watch.Watch.session(observer, "succeed", "succeed"), answer)
+            self.assertEqual(journal.getvalue().splitlines(), expected)
+
+
 class Producer(unittest.TestCase):
     def _callSetUp(self):
         self._setup_started = monotonic()

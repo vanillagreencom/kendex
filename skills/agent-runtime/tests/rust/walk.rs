@@ -217,6 +217,111 @@ fn now() -> u64 {
     })
 }
 
+#[test]
+fn a_controller_successor_omits_the_callers_account_before_retaining_it() {
+    let mut world = World::new(&[]);
+    world.plant_listing(&[measured("aclaude", 10, 5), measured("bclaude", 30, 5)]);
+    let primary = world.dir("aclaude");
+    let backup = world.dir("bclaude");
+    let record = world.path().join(RECORD);
+    let doc = json!({"controller": {
+        "server": 1, "pane": "%3", "session_id": "old", "harness": "claude",
+        "account": primary, "permission": "bypass", "model": "claude-opus-5-5",
+    }});
+    std::fs::write(&record, doc.to_string()).unwrap();
+    let choose = |mark, omit: &[&str]| {
+        let out = program(env!("CARGO_BIN_EXE_agent-runtime"))
+            .args(["controller", "successor", "--record"])
+            .arg(&record)
+            .arg("--cwd")
+            .arg(world.path())
+            .args(["--predecessor", "%3", "--mark", mark, "--preference", ""])
+            .args(omit)
+            .current_dir(world.path())
+            .env("PATH", tool_path(&[&world.bin()]))
+            .envs(world.env.iter().cloned())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["result"]["successor"].clone()
+    };
+    let primary_alias = format!("{primary}/");
+    for mark in ["context", "memory", "dead"] {
+        assert_eq!(choose(mark, &[])["account"], json!(primary), "{mark}");
+        assert_eq!(
+            choose(mark, &["--omit-account", &primary_alias])["account"],
+            json!(backup),
+            "{mark}"
+        );
+        assert!(
+            choose(
+                mark,
+                &["--omit-account", &primary_alias, "--omit-account", &backup]
+            )
+            .is_null(),
+            "{mark}"
+        );
+    }
+}
+
+#[test]
+fn a_provider_stop_resumes_when_account_policy_cannot_be_read() {
+    let world = World::new(&[(
+        "AGENT_RUNTIME_CONTROLLER_PREFERENCE",
+        "codex:gpt-6.1-sol:high",
+    )]);
+    let record = world.path().join(RECORD);
+    let doc = json!({"controller": {
+        "server": 1, "pane": "%3", "session_id": "old", "harness": "claude",
+        "account": world.dir("aclaude"), "permission": "bypass", "model": "claude-opus-5-5",
+    }});
+    std::fs::write(&record, doc.to_string()).unwrap();
+    let config = world.path().join("unreadable-config");
+    std::fs::write(&config, "").unwrap();
+    let last = now().to_string();
+    for (age, succession, walks) in [(0, "on", false), (3600, "off", false), (3600, "on", true)] {
+        let since = (now() - age).to_string();
+        let out = program(env!("CARGO_BIN_EXE_agent-runtime"))
+            .args(["controller", "successor", "--record"])
+            .arg(&record)
+            .arg("--cwd")
+            .arg(world.path())
+            .args([
+                "--predecessor",
+                "%3",
+                "--stop",
+                "provider",
+                "--since",
+                &since,
+                "--last",
+                &last,
+            ])
+            .current_dir(world.path())
+            .env("PATH", tool_path(&[&world.bin()]))
+            .envs(world.env.iter().cloned())
+            .env("XDG_CONFIG_HOME", &config)
+            .env("AGENT_RUNTIME_CONTROLLER_SUCCESSION", succession)
+            .output()
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            reply["result"]["action"]["action"],
+            json!("resume"),
+            "{reply}"
+        );
+        assert!(reply["result"]["walk"].is_null(), "{reply}");
+        if walks {
+            assert_eq!(
+                reply["result"]["walk_refused"]["key"],
+                json!("settings-invalid"),
+                "{reply}"
+            );
+        } else {
+            assert!(reply["result"]["walk_refused"].is_null(), "{reply}");
+        }
+    }
+}
+
 fn stamp(at: u64) -> String {
     clock::iso_utc(at)
 }
