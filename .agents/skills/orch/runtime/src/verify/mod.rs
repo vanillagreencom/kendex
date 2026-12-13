@@ -404,6 +404,17 @@ pub(crate) fn pull_request(
     read().map_err(Unreadable::from)
 }
 
+/// Read the head repository and ref from GitHub's numbered pull request
+/// endpoint, which also answers for a closed pull request.
+pub(crate) fn publication_pull_head(gh: &Gh<'_>, repo: &str, pr: u64) -> Read<wire::PullHead> {
+    let endpoint = Endpoint::Pull;
+    let pull: wire::Pull = Reader { gh }.object(endpoint, &format!("repos/{repo}/pulls/{pr}"))?;
+    if pull.number != pr || !base_form(&pull.head.branch) {
+        return Err(Cause::ResponseInvalid(endpoint));
+    }
+    Ok(pull.head)
+}
+
 /// What `gh pr view` answered for a checkout: the object it printed, or
 /// that the branch has no pull request.
 #[derive(Debug, Clone, PartialEq, Eq)]

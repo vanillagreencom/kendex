@@ -770,7 +770,7 @@ Read when a merge call or a queue wait finds this PR closed without a merge. [me
 4. Push the branch before retirement, and only then record the stop. The first command is [Preserve the branch before retirement](../references/skill-rules.md#preserve-the-branch-before-retirement):
 
    ```bash
-   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]"}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
+   .agents/skills/orch/scripts/orch-runtime op --item [STATE_KEY] --request-json '{"op":"record-push","mode":"branch","preserve":true,"worktree":"[LANE_WORKTREE]","pr_number":[PR_NUMBER]}' && .agents/skills/orch/scripts/orch-runtime state post-pr-stop record --item [STATE_KEY] --name pr-closed-unmerged --gate merge --remaining "[REMAINING]" --comment-file [ITEM_DIR]/post-pr-stop-[STATE_KEY].md
    ```
 
    - On success, post the comment by Stop routes, report `pr-closed-unmerged` and end with the lane's final return.

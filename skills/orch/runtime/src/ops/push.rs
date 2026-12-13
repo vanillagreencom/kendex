@@ -20,6 +20,7 @@ use agent_runtime::record::{self, Document, Locking};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -67,6 +68,9 @@ pub enum RecordPush {
         worktree: PathBuf,
         #[serde(default)]
         args: Vec<String>,
+        /// Existing pull request selected by a fix or retirement workflow.
+        #[serde(default)]
+        pr_number: Option<NonZeroU64>,
         /// Save the current item branch to origin without rewriting it.
         /// A lane retiring its attempt or closing its stopped disk uses this.
         #[serde(default)]
@@ -115,6 +119,12 @@ pub enum RecordPush {
         worktree: PathBuf,
         run_dir: PathBuf,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BranchPull {
+    number: NonZeroU64,
+    worktree: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,10 +787,12 @@ fn seed_shared_check(
     flags: &settings::Flags,
     worktree: &Path,
     item: &str,
+    required: bool,
 ) -> Result<bool> {
-    if !record::fleet_path(&settings.state_dir)
-        .try_exists()
-        .map_err(|e| shared_unread(item, &e.to_string()))?
+    if !required
+        && !record::fleet_path(&settings.state_dir)
+            .try_exists()
+            .map_err(|e| shared_unread(item, &e.to_string()))?
         && !hosted_publisher(worktree, item)?
     {
         return Ok(false);
@@ -1164,6 +1176,57 @@ fn check_shared(
         check_shared_trial(settings, worktree, item, &send.head, &evidence, holder)?;
     }
     Ok(())
+}
+
+fn check_branch_pull(
+    settings: &Settings,
+    worktree: &Path,
+    send: &SharedSend,
+    pull: &BranchPull,
+) -> Result<()> {
+    let number = pull.number.to_string();
+    let refused = |cause: &str| refuse("push-pr-binding", &[("pr", &number), ("cause", cause)]);
+    if pull.worktree != worktree {
+        return Err(refused("worktree-mismatch"));
+    }
+    if send.transport != PublicationTransport::Branch {
+        return Err(refused("branch-transport-required"));
+    }
+    let resolver = crate::repo::resolver(&settings.roots.project);
+    let repo = crate::repo::origin(&resolver, &settings.roots.common)
+        .map_err(|_| refused("publisher-repo-unread"))?;
+    crate::verify::validate_repo(&repo).map_err(|_| refused("publisher-repo-invalid"))?;
+    let gh = crate::watch::github::handle(Path::new("gh"))
+        .tagged(TAG)
+        .in_dir(worktree)
+        .adding_env(vec![("GH_HOST".into(), "github.com".into())]);
+    let head = crate::verify::publication_pull_head(&gh, &repo, pull.number.get())
+        .map_err(|error| refused(&crate::verify::Unreadable::from(error).reason))?;
+    let crate::verify::wire::Nullable::Present(head_repo) = head.repo else {
+        return Err(refused("pr-head-repo-missing"));
+    };
+    if !head_repo.full_name.eq_ignore_ascii_case(&repo) {
+        return Err(refused("pr-head-repo-mismatch"));
+    }
+    let branch = git(worktree, "current-branch", &["branch", "--show-current"])
+        .map_err(|_| refused("branch-unread"))?;
+    if head.branch != branch || publication_branch(&send.reference) != Some(branch.as_str()) {
+        return Err(refused("pr-branch-mismatch"));
+    }
+    for endpoint in &send.repositories {
+        let actual =
+            crate::repo::public_endpoint(&resolver, endpoint, crate::repo::EndpointHost::Checkout)
+                .map_err(|_| refused("push-destination-unread"))?;
+        if !actual.eq_ignore_ascii_case(&repo) {
+            return Err(refused("push-destination-mismatch"));
+        }
+    }
+    Ok(())
+}
+
+fn active_attempt(doc: &Document) -> Option<&Value> {
+    doc.get("push_attempt")
+        .filter(|attempt| attempt["state"] == "attempted")
 }
 
 /// A record resolved for other arguments would have another item's commits
@@ -3472,7 +3535,20 @@ fn run_resolved(
         return Err(refuse("invalid-issue", &[("issue", &item)]));
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
+    let pr_number = match r {
+        RecordPush::Branch { pr_number, .. } => *pr_number,
+        _ => None,
+    };
     let worktree_roots = agent_runtime::settings::roots(&worktree)?;
+    if pr_number.is_some() && worktree_roots.common != settings.roots.common {
+        return Err(refuse(
+            "push-pr-binding",
+            &[
+                ("cause", "worktree-unowned"),
+                ("worktree", &worktree.display().to_string()),
+            ],
+        ));
+    }
     if preserve {
         let common = &worktree_roots.common;
         if *common != settings.roots.common || worktree == *common {
@@ -3500,8 +3576,30 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    // A caller without an item record keeps its attempt in the Git directory.
+    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     if let RecordPush::CheckShared { send, .. } = r {
-        check_shared(settings, &worktree, &item, send, env)?;
+        let standalone;
+        let attempt = if let Some(attempt) = record.as_ref().and_then(active_attempt) {
+            Some(attempt)
+        } else {
+            standalone = state::load(&standalone_path)?;
+            standalone
+                .as_ref()
+                .and_then(|snapshot| active_attempt(&snapshot.doc))
+        };
+        let pull = attempt
+            .and_then(|attempt| attempt.get("branch_pull"))
+            .map(|value| serde_json::from_value::<BranchPull>(value.clone()))
+            .transpose()?;
+        // A retiring lane may have stopped reading its mailbox. The PR
+        // check still binds the preservation send without asking peers.
+        if !attempt.is_some_and(|attempt| attempt["preserve"] == true && pull.is_some()) {
+            check_shared(settings, &worktree, &item, send, env)?;
+        }
+        if let Some(pull) = pull {
+            check_branch_pull(settings, &worktree, send, &pull)?;
+        }
         reply.head = Some(send.head.clone());
         return Ok(reply);
     }
@@ -3525,7 +3623,6 @@ fn run_resolved(
     };
     // Keep the existing item-record writer. Callers without an item record
     // retain the same attempt fields beside their worktree's other push state.
-    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     let standalone = if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
         state::load(&standalone_path)?.map(|snapshot| snapshot.doc)
     } else {
@@ -4048,6 +4145,12 @@ fn run_resolved(
     if let Some(round) = checkpoint {
         attempt["round"] = serde_json::to_value(round)?;
     }
+    if let Some(number) = pr_number {
+        attempt["branch_pull"] = serde_json::to_value(BranchPull {
+            number,
+            worktree: worktree.clone(),
+        })?;
+    }
     args.extend([
         "--record-attempt".into(),
         attempt_path.display().to_string(),
@@ -4062,10 +4165,18 @@ fn run_resolved(
     let cwd = if preserve { common } else { &worktree };
     // A retiring lane can save its branch after its watch has stopped
     // reading that mailbox. Preservation does not deliver the change.
-    let shared_check = if preserve {
+    let shared_check = if preserve && pr_number.is_none() {
         Ok(false)
     } else {
-        seed_shared_check(&attempt_path, path, settings, flags, &worktree, &item)
+        seed_shared_check(
+            &attempt_path,
+            path,
+            settings,
+            flags,
+            &worktree,
+            &item,
+            pr_number.is_some(),
+        )
     };
     let mut push = match shared_check.and_then(|seeded| {
         let pushed = if seeded {
