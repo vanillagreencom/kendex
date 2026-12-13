@@ -6970,7 +6970,16 @@ fn a_refused_path_ask_waits_for_its_holders() {
     let first_process = Owned::sleep();
     let next_process = Owned::sleep();
     let shared_process = Owned::sleep();
-    let mut queued = queue_lane(&world, "KEN-Q", "running", None, &["docs/owned.md"]);
+    let mut queued = queue_lane(
+        &world,
+        "KEN-Q",
+        "running",
+        None,
+        &["docs/owned.md", "src/inherited.sh"],
+    );
+    queued["in_scope"] = json!(["src/inherited.sh"]);
+    queued["carried"] = json!([{"item": "KEN-C", "at": SINCE,
+        "paths": ["src/inherited.sh"], "in_scope": ["src/inherited.sh"]}]);
     let first = queue_lane(
         &world,
         "KEN-H",
@@ -6990,7 +6999,7 @@ fn a_refused_path_ask_waits_for_its_holders() {
         "KEN-S",
         "running",
         Some(&shared_process),
-        &["src/shared.sh"],
+        &["src/inherited.sh", "src/shared.sh"],
     );
     let mut fleet = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [
         queued, first, shared,
@@ -7016,8 +7025,11 @@ fn a_refused_path_ask_waits_for_its_holders() {
         "in_scope": ["src/shared.sh"]}));
     assert_eq!(refused["refusal"]["key"], "launch-overlap", "{refused}");
     queued = world.fleet()["lanes"][0].clone();
-    assert_eq!(queued["touched"], json!(["docs/owned.md"]));
-    assert_eq!(queued["in_scope"], Value::Null);
+    assert_eq!(
+        queued["touched"],
+        json!(["docs/owned.md", "src/inherited.sh"])
+    );
+    assert_eq!(queued["in_scope"], json!(["src/inherited.sh"]));
     queued["status"] = json!("stopped");
 
     let mut body = queue_heartbeat(&world, &[("ORCH_OVERSEER_LANES", "6")]);
@@ -7036,25 +7048,31 @@ fn a_refused_path_ask_waits_for_its_holders() {
     // Jarvis consumes this row. A different holder can take a file in the
     // requested directory while the lane is stopped.
     for (elapsed, holder, expected) in [
-        (
-            0,
-            Some(&first),
-            "launch-overlap file=src/first.sh holder=KEN-H",
-        ),
-        (
-            240,
-            Some(&next),
-            "launch-overlap file=src/next.sh holder=KEN-N",
-        ),
-        (480, None, "ready"),
+        (0, &first, "launch-overlap file=src/first.sh holder=KEN-H"),
+        (240, &next, "launch-overlap file=src/next.sh holder=KEN-N"),
     ] {
-        fleet["lanes"] = json!([queued, shared]);
-        if let Some(holder) = holder {
-            fleet["lanes"].as_array_mut().unwrap().push(holder.clone());
-        }
+        fleet["lanes"] = json!([queued, shared, holder]);
         world.write_fleet(&fleet);
         check(elapsed, expected);
     }
+
+    // The carrier stopped after unjoining KEN-C, which owned this scope.
+    queued["touched"] = json!(["docs/owned.md"]);
+    queued["in_scope"] = json!([]);
+    queued.as_object_mut().unwrap().remove("carried");
+    fleet["lanes"] = json!([queued, shared]);
+    world.write_fleet(&fleet);
+    check(480, "launch-overlap file=src/inherited.sh holder=KEN-S");
+
+    fleet["lanes"][1]["touched"] = json!(["src/shared.sh"]);
+    world.write_fleet(&fleet);
+    check(720, "ready");
+
+    // A relaunch can record additional scope while the refused ask stands.
+    fleet["lanes"][0]["in_scope"] = json!(["src/newly-scoped.sh"]);
+    fleet["lanes"][1]["touched"] = json!(["src/newly-scoped.sh", "src/shared.sh"]);
+    world.write_fleet(&fleet);
+    check(960, "ready");
 
     fleet["lanes"][0]["status"] = json!("running");
     fleet["lanes"].as_array_mut().unwrap().push(first);
@@ -7064,7 +7082,7 @@ fn a_refused_path_ask_waits_for_its_holders() {
     fleet = world.fleet();
     fleet["lanes"][0]["status"] = json!("stopped");
     world.write_fleet(&fleet);
-    check(720, "ready");
+    check(1200, "ready");
 }
 
 /// A queued item a live holder in its review refuses `launch-overlap`

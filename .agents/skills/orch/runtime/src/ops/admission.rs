@@ -2167,8 +2167,9 @@ fn judge_relaunch_holds(
     if heartbeat.is_some()
         && let Some(ask) = record.refused_path_ask()
     {
+        let scope = union(in_scope, &ask.in_scope);
         let refused = Admission {
-            in_scope: &ask.in_scope,
+            in_scope: &scope,
             paths: &ask.paths,
             launch: Launch::RefusedPaths,
             ..a
@@ -4617,20 +4618,25 @@ pub(super) fn admit_paths(
         host,
         |paths| refused_paths = paths,
     );
-    if let Err(Error::LaunchOverlap { .. }) = &judged
-        && let Some(index) = position
-    {
-        let ask = state::RefusedPathAsk {
-            paths: refused_paths,
-            in_scope,
-        };
-        record::set(
-            lane_doc_mut(path, doc, index)?,
-            state::REFUSED_PATH_ASK,
-            serde_json::to_value(ask)?,
-        );
-    }
-    let judged = judged?;
+    let judged = match judged {
+        Ok(judged) => judged,
+        Err(error) => {
+            if matches!(error, Error::LaunchOverlap { .. })
+                && let Some(index) = position
+            {
+                let ask = state::RefusedPathAsk {
+                    paths: refused_paths,
+                    in_scope: requested_scope,
+                };
+                record::set(
+                    lane_doc_mut(path, doc, index)?,
+                    state::REFUSED_PATH_ASK,
+                    serde_json::to_value(ask)?,
+                );
+            }
+            return Err(error);
+        }
+    };
     let Some(index) = position else {
         return Ok(PathsAdmitted {
             lane: None,

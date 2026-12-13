@@ -2390,8 +2390,7 @@ fn a_running_lanes_added_path_widens_its_record_or_is_refused_by_a_live_holder()
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
     assert_eq!(fields, overlap_fields("KEN-L", "src/c.sh", "KEN-H"));
-    expected["lanes"][0]["refused_path_ask"] =
-        json!({"paths": ["src/c.sh"], "in_scope": ["docs/"]});
+    expected["lanes"][0]["refused_path_ask"] = json!({"paths": ["src/c.sh"], "in_scope": []});
     assert_eq!(fleet.fleet(), expected);
 
     // A launcher's judgement before its record stands: answered, nothing
