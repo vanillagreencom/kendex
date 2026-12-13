@@ -164,8 +164,7 @@ check_signal HUP 129
 check_signal INT 130 "$INT_RESENDS"
 check_signal TERM 143
 
-# The bound is enforced on a 0.1s tick, so a caller may ask for tenths. Junk
-# is refused with 125 rather than run unbounded: a bound that silently stops
+# A caller may ask for tenths. Junk is refused with 125: a bound that silently stops
 # bounding is how a hung `gh` becomes a hung lane.
 check_bound() { # LABEL BOUND EXPECTED-RC [COMMAND...]
   local label="$1" bound="$2" expected="$3" rc=0
@@ -198,6 +197,40 @@ check_bound "a bound too wide for the arithmetic is refused" 1844674407370955161
 # Sub-second bounds must not have become "no bound at all": a zero bound is
 # the documented way to ask for that, and nothing else may reach it.
 check_bound "a zero bound runs the command unbounded" 0.0 0 true
+
+# Subtract the zero-bound runtime to measure wrapper overhead. Use the fastest
+# of five samples in each mode to reduce the effect of scheduler noise.
+check_fast_child() {
+  local elapsed
+  if elapsed="$(perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+    my ($bash, $bounded) = @ARGV;
+    my %fastest;
+    for (1 .. 5) {
+      for my $bound (0, 30) {
+        my $start = clock_gettime(CLOCK_MONOTONIC);
+        my $result = system($bash, "-c",
+          q{source "$1" && kendex_github_run_bounded "$2" "$BASH" -c "exit 23"},
+          $bash, $bounded, $bound);
+        if ($result != (23 << 8)) {
+          print "unexpected wait status $result at bound $bound";
+          exit 1;
+        }
+        my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $start;
+        $fastest{$bound} = $elapsed
+          if !defined($fastest{$bound}) || $elapsed < $fastest{$bound};
+      }
+    }
+    my $overhead = $fastest{30} - $fastest{0};
+    printf "%.1f ms overhead", $overhead * 1000;
+    exit($overhead < 0.020 ? 0 : 1);
+  ' "$BASH" "$BOUNDED")"; then
+    PASS=$((PASS + 1)); printf '  ok    a fast child returns within 20 ms (%s)\n' "$elapsed"
+  else
+    FAIL=$((FAIL + 1)); printf '  FAIL  a fast child must return within 20 ms (%s)\n' "$elapsed"
+  fi
+}
+
+check_fast_child
 
 # WHAT A CALLER CAPTURES IS THE CHILD'S TRANSCRIPT, not the runner's. Under job
 # control bash called setpgid on the child from the parent, and when it lost

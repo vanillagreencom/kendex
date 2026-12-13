@@ -79,20 +79,45 @@ _kendex_github_stop_bounded_group() { # SIGNAL PID
 }
 
 _kendex_github_forward_bounded_signal() {
-  local signal="$1" pid="$2" old_hup="$3" old_int="$4" old_term="$5"
-  trap - HUP INT TERM
-  _kendex_github_stop_bounded_group "$signal" "$pid"
-  _kendex_github_restore_trap HUP "$old_hup"
-  _kendex_github_restore_trap INT "$old_int"
-  _kendex_github_restore_trap TERM "$old_term"
+  local signal="$1"
   kill -s "$signal" "$$" 2>/dev/null || true
   case "$signal" in HUP) return 129 ;; INT) return 130 ;; TERM) return 143 ;; esac
 }
 
-# The one reading of the bound grammar. The bound is polled on a 0.1s tick
-# below, so it is read to one decimal place and no finer: a figure the poll
-# could not honour is junk, not a tighter bound. A leading zero is decimal,
-# never octal.
+# A trapped signal can make wait return before it has a child status. Retry
+# after an interruption, including once when the child has just exited and
+# Bash has its status saved. An ordinary exit status above 128 is also saved.
+_kendex_github_wait_bounded_pid() {
+  local pid="$1" status=0
+  while wait "$pid"; status=$?; [ "$status" -gt 128 ]; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid"
+      return
+    fi
+  done
+  return "$status"
+}
+
+# The trap can run before either child pid has been assigned. Record the first
+# signal and stop the command as soon as its pid is available. An alarm racing
+# a finished child leaves its result intact.
+_kendex_github_bounded_interrupt() {
+  local signal="$1"
+  if [ "$signal" = ALRM ]; then
+    if [ -z "$bounded_signal" ] && [ "$bounded_done" -eq 0 ] && [ "$bounded_timed_out" -eq 0 ] \
+      && kill -0 "$bounded_pid" 2>/dev/null; then
+      bounded_timed_out=1
+      _kendex_github_stop_bounded_group TERM "$bounded_pid"
+    fi
+  elif [ -z "$bounded_signal" ]; then
+    bounded_signal="$signal"
+    if [ "$bounded_timed_out" -eq 0 ] && [ "$bounded_done" -eq 0 ]; then
+      _kendex_github_stop_bounded_group "$signal" "$bounded_pid"
+    fi
+  fi
+}
+
+# Keep the bound grammar at tenths of a second. A leading zero is decimal.
 #
 # Separate from the runner because a caller has to be able to tell a bound it
 # cannot read from a command that failed, and it may not ask by running the
@@ -118,7 +143,7 @@ kendex_github_run_bounded() {
   local seconds="$1"
   shift
 
-  local pid="" ticks=0 max_ticks status=0
+  local max_ticks status=0
   if ! max_ticks="$(kendex_github_bound_ticks "$seconds")"; then
     # 125 arrives having run nothing, so there is no output to explain it and
     # most callers can only pass it upward — an auth check that never ran, a
@@ -134,37 +159,69 @@ kendex_github_run_bounded() {
     return
   fi
 
-  local old_hup old_int old_term
+  local waiter_pid="${BASHPID:-}"
+  if [ -z "$waiter_pid" ]; then
+    # Bash 3.2 has no BASHPID, and $$ can name the enclosing shell.
+    waiter_pid="$(exec perl -e 'print getppid()')" || return $?
+  fi
+
+  local bounded_pid="" bounded_signal="" bounded_timed_out=0 bounded_done=0
+  local timer_pid old_hup old_int old_term old_alrm monitoring=0
   old_hup="$(trap -p HUP)"
   old_int="$(trap -p INT)"
   old_term="$(trap -p TERM)"
-  trap '_kendex_github_forward_bounded_signal HUP "$pid" "$old_hup" "$old_int" "$old_term"' HUP
-  trap '_kendex_github_forward_bounded_signal INT "$pid" "$old_hup" "$old_int" "$old_term"' INT
-  trap '_kendex_github_forward_bounded_signal TERM "$pid" "$old_hup" "$old_int" "$old_term"' TERM
+  old_alrm="$(trap -p ALRM)"
+  trap '_kendex_github_bounded_interrupt HUP' HUP
+  trap '_kendex_github_bounded_interrupt INT' INT
+  trap '_kendex_github_bounded_interrupt TERM' TERM
+  trap '_kendex_github_bounded_interrupt ALRM' ALRM
+
+  # With job control, wait can return when the command stops. Bash 3.2 has
+  # no wait -f, so fork both children without monitoring and restore it below.
+  case "$-" in *m*) monitoring=1; set +m ;; esac
 
   # The child takes its own group, and `<&0` hands it the caller's stdin: both
   # are what job control used to supply here, and the parent-side setpgid it
   # also brought printed onto this stderr whenever it lost the race with the
   # child. group-leader.sh holds the whole of that reasoning.
   "${KENDEX_GROUP_LEADER[@]}" "$@" <&0 &
-  pid=$!
+  bounded_pid=$!
 
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ "$ticks" -ge "$max_ticks" ]; then
-      _kendex_github_stop_bounded_group TERM "$pid"
-      _kendex_github_restore_trap HUP "$old_hup"
-      _kendex_github_restore_trap INT "$old_int"
-      _kendex_github_restore_trap TERM "$old_term"
-      return 124
-    fi
-    sleep 0.1
-    ticks=$((ticks + 1))
-  done
+  # One process can be cancelled and reaped without leaving a background sleep.
+  perl -e '
+    my ($parent, $ticks) = @ARGV;
+    my $seconds = $ticks / 10;
+    while ($seconds > 86400) {
+      select undef, undef, undef, 86400;
+      $seconds -= 86400;
+    }
+    select undef, undef, undef, $seconds;
+    # Give the owner time to cancel us after its two one-second stop passes.
+    if (getppid() == $parent && kill "ALRM", $parent) {
+      select undef, undef, undef, 3;
+    }
+  ' "$waiter_pid" "$max_ticks" </dev/null >/dev/null 2>&1 &
+  timer_pid=$!
 
-  wait "$pid" || status=$?
+  if [ -n "$bounded_signal" ]; then
+    _kendex_github_stop_bounded_group "$bounded_signal" "$bounded_pid"
+  else
+    _kendex_github_wait_bounded_pid "$bounded_pid" || status=$?
+  fi
+  bounded_done=1
+
+  kill -KILL "$timer_pid" 2>/dev/null || true
+  _kendex_github_wait_bounded_pid "$timer_pid" 2>/dev/null || true
+  [ "$monitoring" -eq 0 ] || set -m
   _kendex_github_restore_trap HUP "$old_hup"
   _kendex_github_restore_trap INT "$old_int"
   _kendex_github_restore_trap TERM "$old_term"
+  _kendex_github_restore_trap ALRM "$old_alrm"
+  if [ -n "$bounded_signal" ]; then
+    _kendex_github_forward_bounded_signal "$bounded_signal"
+    return
+  fi
+  [ "$bounded_timed_out" -eq 0 ] || return 124
   return "$status"
 }
 
