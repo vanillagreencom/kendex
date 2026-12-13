@@ -500,12 +500,19 @@ pub struct Alias {
     pub alias: String,
 }
 
+struct InvalidPolicyValue<'a> {
+    key: &'static str,
+    value: &'a str,
+    reason: &'static str,
+}
+
 impl AccountSettings {
     pub fn read(values: &Layered) -> Judged<AccountSettings> {
         Judged {
-            read: Self::read_without_policy(values)
-                .read
-                .and_then(|base| base.apply_policy(values)),
+            read: Self::read_without_policy(values).read.and_then(|base| {
+                base.apply_policy(values)
+                    .map_err(|invalid| (invalid.key, invalid.value.to_owned()))
+            }),
         }
     }
 
@@ -589,19 +596,39 @@ impl AccountSettings {
     }
 
     pub fn with_policy(self, values: &Layered) -> Result<Self> {
-        self.apply_policy(values)
-            .map_err(|(key, value)| value_refusal(key, &value))
+        self.apply_policy(values).map_err(|invalid| {
+            let InvalidPolicyValue { key, value, reason } = invalid;
+            if let Some((path, lines)) = &values.policy_source
+                && let Some(line) = lines.get(key)
+            {
+                return refused(
+                    "setting-invalid",
+                    &[
+                        ("key", key),
+                        ("value", value),
+                        ("path", &path.display().to_string()),
+                        ("line", &line.to_string()),
+                        ("reason", reason),
+                    ],
+                );
+            }
+            value_refusal(key, value)
+        })
     }
 
     fn apply_policy(
         mut self,
         values: &Layered,
-    ) -> std::result::Result<Self, (&'static str, String)> {
+    ) -> std::result::Result<Self, InvalidPolicyValue<'_>> {
         self.retire = retirements(values)?;
         self.exclude.clear();
         for item in list(values.get(ACCOUNT_EXCLUDE_KEY)) {
             if !account_name_valid(item) {
-                return Err((ACCOUNT_EXCLUDE_KEY, item.to_owned()));
+                return Err(InvalidPolicyValue {
+                    key: ACCOUNT_EXCLUDE_KEY,
+                    value: item,
+                    reason: "Use an account name or alias without / or ~",
+                });
             }
             self.exclude.push(item.to_owned());
         }
@@ -655,6 +682,7 @@ pub fn account_policy(
         && let Some(text) = read_text(path)?
     {
         let mut values = BTreeMap::new();
+        let mut lines = BTreeMap::new();
         // A copied TOML assignment or a typo in this complete policy could
         // otherwise clear the reservation that its author meant to keep.
         for (index, line) in text.lines().map(str::trim).enumerate() {
@@ -683,10 +711,12 @@ pub fn account_policy(
                     )
                 })?;
             values.insert(key.to_owned(), value);
+            lines.insert(key.to_owned(), index + 1);
         }
         return Ok(Layered {
             values,
             passed_over: None,
+            policy_source: Some((path.to_path_buf(), lines)),
         });
     }
     let keys = Keys {
@@ -715,14 +745,18 @@ pub fn account_policy(
 /// The retirement statement ([`ACCOUNT_RETIRE_KEY`]), each entry naming an
 /// account (no `/`, no `~`) and a real calendar day; the first entry
 /// outside that form refused with its text.
-fn retirements(values: &Layered) -> std::result::Result<Vec<Retirement>, (&'static str, String)> {
+fn retirements(values: &Layered) -> std::result::Result<Vec<Retirement>, InvalidPolicyValue<'_>> {
     let mut retire = Vec::new();
     for item in list(values.get(ACCOUNT_RETIRE_KEY)) {
         let valid = item.split_once('=').filter(|(name, date)| {
             account_name_valid(name.trim()) && calendar_date_valid(date.trim())
         });
         let Some((name, date)) = valid else {
-            return Err((ACCOUNT_RETIRE_KEY, item.to_owned()));
+            return Err(InvalidPolicyValue {
+                key: ACCOUNT_RETIRE_KEY,
+                value: item,
+                reason: "Use an account name or alias and a real date in name=YYYY-MM-DD form",
+            });
         };
         retire.push(Retirement {
             name: name.trim().to_owned(),
@@ -863,6 +897,7 @@ impl<T: Clone> Judged<T> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Layered {
     values: BTreeMap<String, String>,
+    policy_source: Option<(PathBuf, BTreeMap<String, usize>)>,
     /// The private env file read and the keys whose line it passed over.
     pub passed_over: Option<(PathBuf, Vec<String>)>,
 }
@@ -991,6 +1026,7 @@ pub fn layered(
         return Ok(Layered {
             values,
             passed_over: None,
+            policy_source: None,
         });
     };
     values.extend(rung.values);
@@ -999,6 +1035,7 @@ pub fn layered(
     Ok(Layered {
         values,
         passed_over: Some((path, private.passed_over)),
+        policy_source: None,
     })
 }
 
