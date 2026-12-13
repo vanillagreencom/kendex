@@ -483,10 +483,6 @@ fn a_controllers_switch_reserves_nothing_when_successor_admission_refuses() {
 /// The planted account a lane's credential lives in, as the listing names it.
 const ACCOUNT: &str = "/home/me/.aclaude";
 
-/// A launch record naming a native identity file, as a hosted provider
-/// records it.
-const HOSTED_RECORD: &str = r#"{"identity_file": "/sandbox/identity"}"#;
-
 /// [`ACCOUNT`]'s row of the listing: a measured Claude account whose weekly
 /// window, its binding, is `weekly` percent used, read this instant.
 fn account_row(weekly: u64) -> Value {
@@ -611,6 +607,32 @@ fn plant_launch_record(lane: &Path, record: &[u8]) {
     let launch = lane.join(".git/lane-launch");
     fs::create_dir_all(&launch).unwrap();
     fs::write(launch.join(format!("{ITEM}.json")), record).unwrap();
+}
+
+/// The account hook runs under the harness whose hosted launch it reads.
+fn hosted_account_turn(
+    world: &TurnWorld,
+    lane: &Path,
+    harness: &str,
+    payload: &str,
+    env: &[(String, String)],
+) -> TurnOut {
+    let identity = world.root.join("account-lead");
+    plant_launch_record(
+        lane,
+        json!({"identity_file": identity}).to_string().as_bytes(),
+    );
+    let program_path = world.root.join(harness);
+    copy_executable(Path::new("/bin/sh"), &program_path);
+    let mut lead = program(agent_runtime());
+    lead.args(["process", "lead", "--file"])
+        .arg(&identity)
+        .arg("--")
+        .arg(program_path)
+        .args(["-c", r#""$@"; exit $?"#, "lead"])
+        .arg(binary())
+        .arg("--no-private-env");
+    world.turn_with(lead, lane, harness, &[], payload, env)
 }
 
 /// A lane's account mark at a Stop that left its context mark nothing to
@@ -752,7 +774,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             ".aclaude",
             Beside::LaunchUnread,
             0,
-            Some("account=unmeasured"),
+            None,
         ),
         (
             "launch record not text",
@@ -762,7 +784,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
             ".aclaude",
             Beside::LaunchNotText,
             0,
-            Some("account=unmeasured"),
+            None,
         ),
         (
             "pi with no model",
@@ -802,7 +824,7 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
         let planted = plant_listing(&world.root, &world.account_state(), &[row], now);
         let account = world.home.join(dir);
         match beside {
-            Beside::Nothing => {}
+            Beside::Nothing | Beside::Hosted => {}
             Beside::Seat => {
                 fs::write(fleet_path(&lane), json!({ "lanes": [] }).to_string()).unwrap();
                 let Reading::Live(own) = process::identity(std::process::id()) else {
@@ -816,7 +838,6 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
                 )
                 .unwrap();
             }
-            Beside::Hosted => plant_launch_record(&lane, HOSTED_RECORD.as_bytes()),
             Beside::LaunchUnread => plant_launch_record(&lane, b"{"),
             Beside::LaunchNotText => plant_launch_record(&lane, &[0xff, 0xfe]),
         }
@@ -830,12 +851,17 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
         );
-        let out = if harness.is_empty() {
+        let out = if matches!(beside, Beside::Hosted) {
+            hosted_account_turn(&world, &lane, harness, &stop(), &env)
+        } else if harness.is_empty() {
             turn_under(&world, &lane, &world.root.join("install/hooks"), &env)
         } else {
             world.turn(&lane, harness, &[], &stop(), &env)
         };
         assert_eq!(out.code, code, "{case}: {}", out.stderr);
+        if matches!(beside, Beside::LaunchUnread | Beside::LaunchNotText) {
+            assert_eq!(out.keyed(), ["lane-lead=unread"], "{case}: {}", out.stderr);
+        }
         let told = account_line(&out);
         match want {
             None => assert_eq!(told, None, "{case}: {}", out.stderr),
@@ -1109,10 +1135,9 @@ fn a_lanes_account_mark_judges_the_account_and_model_its_session_names() {
         let account = world.home.join(".aclaude").display().to_string();
         let mut payload = stop();
         match named {
-            Named::Home => {}
+            Named::Home | Named::HomeHosted => {}
             Named::LanesHome => add("LANES_HOME", listed.join("home").display().to_string()),
             Named::LanesHomeEmpty => add("LANES_HOME", String::new()),
-            Named::HomeHosted => plant_launch_record(&lane, HOSTED_RECORD.as_bytes()),
             Named::PrivateEnv => {
                 add("CLAUDE_CONFIG_DIR", account);
                 fs::write(
@@ -1150,7 +1175,11 @@ fn a_lanes_account_mark_judges_the_account_and_model_its_session_names() {
                 .to_string();
             }
         }
-        let out = world.turn(&lane, harness, &[], &payload, &env);
+        let out = if matches!(named, Named::HomeHosted) {
+            hosted_account_turn(&world, &lane, harness, &payload, &env)
+        } else {
+            world.turn(&lane, harness, &[], &payload, &env)
+        };
         assert_eq!(out.code, code, "{case}: {}", out.stderr);
         let told = account_line(&out);
         match want {
