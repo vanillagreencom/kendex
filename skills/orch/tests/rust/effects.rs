@@ -5903,12 +5903,11 @@ fn assert_released(report: &Value, wt: &Path) {
     assert!(!wt.exists(), "the worktree was not removed");
 }
 
-/// A close after a push to the base GitHub names as the default, which a
-/// stale `origin/HEAD` does not, reads that base under the credential the
-/// push published under: an inherited token GitHub refuses that yields to
-/// the saved sign-in, or a token only the checkout's private settings
-/// configure, with no saved sign-in. Each consumes a rebase map whose
-/// commits that base holds, and keeps one whose commits it lacks.
+/// A close after a push to develop reads GitHub's default branch under the
+/// credential available to that checkout: an inherited token GitHub refuses
+/// that yields to the saved sign-in, or a token only the checkout's private
+/// settings configure. A close can consume a rebase map whose commits that
+/// base holds and keeps one whose commits it lacks.
 #[test]
 fn a_direct_landing_close_consumes_only_a_base_contained_rebase_map() {
     for (unlanded, archived, configured) in [
@@ -5986,10 +5985,13 @@ esac
             git(&repo, &["rev-parse", "develop"])
         };
         let worktree_push = |args: &[&str]| {
+            // Git rewrites origin to a local transport. Configure its base
+            // here so the close can resolve the logical GitHub default itself.
             let out = program(worktree_cli())
                 .arg("push")
                 .args(args)
                 .env("PATH", &path)
+                .env("WORKTREE_DEFAULT_BRANCH", "develop")
                 .current_dir(&wt)
                 .output()
                 .unwrap();

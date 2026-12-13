@@ -40,6 +40,8 @@ Commands:
                    refuses (worktree-unpushed-unreadable)
   push [ID|PATH]   Push the worktree branch, rebasing it where the base needs
                    it (push --help)
+  publication-target PATH MODE
+                   Report the bound base and publication expectation as JSON
   fix-links        Restore configured symlinks in a worktree (fix-links --help)
   repair-links     Git-hook-driven variant of fix-links that never destroys
                    untracked data (fix-links --help)
@@ -724,40 +726,55 @@ EOF
 print_push_help() {
   worktree_message help push
   cat <<'EOF'
-Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase]
+Usage: worktree push [ID|/path] [--set-upstream|-u] [--no-rebase] [--expect-base BASE_OID]
        worktree push [ID|/path] --preserve-head
        worktree push [ID|/path] --publish-candidate HEAD_OID BASE_OID [-u]
        worktree push [ID|/path] --checkpoint-ref REF HEAD_OID --record-attempt FILE
-       worktree push [ID|/path] --prepare-base [--message-file FILE]
-       worktree push [ID|/path] --to-base BASE_OID
+       worktree push [ID|/path] --prepare-base [--message-file FILE] [--expect-base BASE_OID]
+       worktree push [ID|/path] --to-base BASE_OID [--expect-head HEAD_OID]
+       worktree publication-target /path branch|prepare-base|to-base|checkpoint|preserve
 
 Branch preservation: --preserve-head publishes the exact checked-out item
 commit to the same branch on origin without rebasing or changing tracking.
 An existing rewrite authorization permits a non-fast-forward update only
 under its exact saved remote lease. Without that authorization Git requires
-a fast-forward or an absent branch. This form takes no other push options.
+a fast-forward or an absent branch. It accepts the managed attempt options.
 
-Managed attempt capability: shared-check-v1.
+Managed attempt capability: shared-check-v2.
+Run publication-target from the publisher's checkout to read the bound
+repository, tracking ref, base OID, endpoint list and publication expectation.
+Pass the selected OID with --expect-base and the expectation with
+--expect-publication when preparing or sending. Worktree
+refuses a changed plan before transport. The GitHub default branch comes
+from the bound fetch repository unless WORKTREE_DEFAULT_BRANCH is set.
+
 Managed publication can pass --record-attempt FILE with an absolute path.
 Worktree writes a versioned JSON record with the publisher PID before preparation.
-Before transport it adds the effective push URLs without credentials, destination
-ref, source commit, Git lease or prepared base, and any plain-push ref observations.
-A failed record write prevents the send. Git still runs its pre-push hook.
-Managed retry uses push-read /path REF URL... to read the recorded ref at each
-effective URL inside a bound lane. Outside that lane, push-read-trusted /path
-REF auto|origin URL... requires the common checkout's effective destinations.
-For a prepared base, push-read-base /path REF URL... also requires its default
-ref. The common checkout's Git configuration owns both trusted reads. The orch
-record-push operation binds the destination ref and owns attempt IDs and results.
+Before transport it adds the repository, base ref and OID, approved expectation,
+effective push URLs, destination ref, source commit, lease and any ref observations.
+Use --require-shared-check CONTEXT_JSON when the attempt requires a shared-path
+callback. Worktree compares the context with the attempt before preparation.
+A failed record write or missing required callback prevents the send. The orch
+runtime checks the capability before launching Worktree. Git still runs its
+pre-push hook. The callback reads its peer ref through
+publication-peer /path MODE EXPECTATION REPOSITORY REF [OID]. Passing the
+observed OID fetches that commit from the bound repository.
+Managed publication holds when an installed Worktree lacks the binding or
+capability fields. Worktree holds when the callback reply omits the binding
+required by the attempt.
+Managed retry uses publication-read /path MODE REPOSITORY BASE_REF REF URL...
+to read the recorded ref at each endpoint authorized by the common repository.
+The orch record-push operation owns attempt IDs and authorizes the exact send.
+The legacy push-read, push-read-base and push-read-trusted commands remain
+available to existing callers. Managed recovery requires publication-read.
 
 Review checkpoint. REF is refs/heads/recovery/<item>-review-<round> and
 HEAD_OID must equal the current head of a materialized non-default item branch.
 The checkpoint creates that ref on origin. Retrying with the same commit
 succeeds, and Git refuses an existing ref at a different commit. This form
 keeps the checkout's branch, upstream and restack authorization. It takes
---record-attempt with an absolute path and accepts no other push options.
-Publication requires the item and common checkouts to resolve origin to the
-same push destinations.
+--record-attempt with an absolute path and accepts the managed attempt options.
+The effective push endpoints must identify the repository bound by common origin.
 
 Candidate publication: --publish-candidate takes complete commit identities.
 HEAD_OID must be the current head of a materialized non-default item branch.
@@ -784,7 +801,7 @@ reads standard input); relative paths start at the caller's directory.
 Without it, Git reuses the first item commit's message and authorship.
 An unread message file restores the item head through the same rollback.
 It pushes nothing and prints:
-  prepared-base: base=BRANCH before=BASE_OID commit=SHA
+  prepared-base: base=BRANCH before=BASE_OID commit=SHA repository=REPOSITORY base_ref=REF
 
 Validate that final head locally before --to-base BASE_OID. This transport
 fetches origin/<default> again and refuses worktree-push-base-conflict when
@@ -793,10 +810,10 @@ It requires a clean item branch with one commit above that base. It pushes
 that exact commit to origin refs/heads/<default>, never with force or lease.
 A concurrent base push refuses worktree-push-base-rejected. Restack, prepare
 and validate again after either refusal. Success prints:
-  pushed-base: base=BRANCH before=BASE_OID commit=SHA at=UTC
+  pushed-base: base=BRANCH before=BASE_OID commit=SHA at=UTC repository=REPOSITORY base_ref=REF
 UTC is captured after the successful push. Neither base mode accepts
 --no-rebase, --set-upstream or the other base mode. Both need a full checkout.
-After publication, Git deletes the origin item branch if the remote proves
+After publication, Git deletes the item branch at the bound endpoint if it proves
 it is a direct ref and its current tip is reachable from the delivered
 commit without fetching missing objects. Git without --no-lazy-fetch support
 keeps the branch. A tip change also keeps the branch. A cleanup timeout or
@@ -808,8 +825,18 @@ Uses BOT_REMOTE_NAME from project config if set, otherwise falls back to
 origin. The auto-rebase fetches origin/<default> first; on a branch other
 than <default>, a fetch that fails refuses the push
 ('worktree-push-base-fetch-failed', git's output below it) rather than
-reading the branch against a stale base. A push of <default> itself reads no
-base and goes ahead.
+reading the branch against a stale base. Guarded branch publication requires
+an item branch.
+
+With --expect-base, Worktree fetches the bound base branch and checks the
+full BASE_OID before any rebase, fold or push. This check also runs with
+--no-rebase and in a remote-work claim. Candidate and prepared-base sends
+use their mandatory base OID. Any additional --expect-base must match it.
+Guarded sends require every effective push destination to match the base
+repository and use the checked endpoints. They send only the selected
+branch ref, with submodule recursion and tag following disabled. The binding
+supports local Git repositories and public GitHub endpoints. Supply
+credentials through Git authentication.
 
 Remote-work claim: a worktree created with --no-checkout keeps that mode
 until 'create --reuse' or 'create --restack' checks out its files for local
@@ -829,9 +856,10 @@ origin/<default> decides instead: clean pushes the branch where it stands
 ('worktree-push-base-conflict') and names the guarded restack, 'create
 --restack', the one route that rebases such a branch. A strict rule, a base
 with no queue, a rules read that fails, or a trial merge that cannot run keeps
-the auto-rebase. The rules are read once per checkout through gh and kept as
-'kendex-base-policy' in the worktree's git dir; orch's base-freshness reads
-the same answer.
+the auto-rebase. The worktree caches the rule in 'kendex-base-policy' by
+branch. Guarded publication reads rules for the bound GitHub repository and
+keys its cache by repository and branch. A bound local repository has no
+forge queue policy.
 
 Resolution: 'push ISSUE_ID' normally resolves through the configured worktree
 registry. When run from a checkout whose current branch already matches the
@@ -846,7 +874,9 @@ Every verb that rewrites the branch persists the same narrowly scoped
 authorization in the worktree before it rewrites: this auto-rebase, 'create
 --reuse' and the supported 'create --restack' conflict-recovery flow. It
 records the exact observed remote OID and the exact successfully rewritten
-local head. push accepts that rewritten head or later commits built on it,
+local head. A guarded restack also records the bound repository and exact item
+ref. Older records without that identity can still be aborted. push accepts
+the rewritten head or later commits built on it,
 still pins the force-with-lease to the recorded remote OID, and consumes the
 authorization after success. Only success consumes it: a pre-push hook that
 refuses leaves the rewrite and its authorization standing, so the run that

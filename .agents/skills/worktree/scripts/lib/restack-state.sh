@@ -141,10 +141,6 @@ validate_pending_restack_state() {
     restack_state_refusal "$wt" token-mismatch "missing its matching tool-created state token"
     return 1
   fi
-  if ! git -C "$wt" remote get-url "$stored_remote" >/dev/null 2>&1; then
-    restack_state_refusal "$wt" remote-missing "bound to a missing remote '$stored_remote'"
-    return 1
-  fi
   if [[ "$mode" == replay ]]; then
     # Replay analog of the rebase metadata cross-check: the sequencer's head
     # is the detach point (the recorded base) and the branch ref has not moved
@@ -204,12 +200,13 @@ validate_pending_restack_remote() {
   stored_branch="$(restack_state_get "$wt" branch)"
   stored_expected="$(restack_state_get "$wt" expectedRemoteOid)"
 
-  discover_ownership_remote_heads || return 1
-  if ! ownership_heads_for_remote "$stored_remote" >/dev/null 2>&1; then
-    worktree_message restack-remote-unavailable "$stored_remote" "Error: Could not verify the recorded restack remote '$stored_remote'; refusing to continue or skip." >&2
+  if [[ -z "$(restack_state_get "$wt" publicationRepository)" ]] ||
+     ! publication_binding "$wt" branch "$stored_branch" ||
+     ! restack_authorization_destination_matches "$wt" "$stored_remote" "$stored_branch" ||
+     ! live_expected="$(publication_lease_oid "$wt" "refs/heads/$stored_branch")"; then
+    worktree_message restack-remote-unavailable "$stored_remote/$stored_branch" "Could not verify the recorded restack repository and ref. Abort the guarded restack before reconciling its publication." >&2
     return 1
   fi
-  live_expected="$(remote_branch_oid_discovered "$stored_remote" "$stored_branch" 2>/dev/null || true)"
   if [[ "$live_expected" != "$stored_expected" ]]; then
     worktree_message restack-remote-moved "$stored_remote/$stored_branch" "Error: Remote '$stored_remote/$stored_branch' changed while the supported restack was paused; refusing to continue or skip." >&2
     echo "Abort the guarded restack before reconciling the moved remote." >&2

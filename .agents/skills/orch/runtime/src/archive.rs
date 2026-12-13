@@ -744,10 +744,13 @@ impl CloseOutDelivery {
             Ok((prepared, target, stamp, candidates))
         })?;
         let ((prepared, archive), target, mut stamp, candidates) = plan;
-        let merge = if candidates.is_empty() {
-            Ok(None)
-        } else {
+        let merge = if candidates
+            .iter()
+            .any(|send| send.delivery_binding(delivery).is_ok())
+        {
             checkpoint_merge(project, path, item, delivery)
+        } else {
+            Ok(None)
         };
         let superseded = || {
             let archive = archive.as_deref().map(Path::to_string_lossy);
@@ -770,13 +773,14 @@ impl CloseOutDelivery {
         for send in candidates {
             // Plain close or a newer replay can supersede the intent while the merge read runs.
             record::locked(path, locking, || current().map(|_| ()))?;
-            let outcome = match &merge {
-                Ok(Some(at)) if send.sent_at <= *at => {
+            let outcome = match (send.delivery_binding(delivery), &merge) {
+                (Err(cause), _) => CheckpointRelease::kept(cause),
+                (Ok(_), Ok(Some(at))) if send.sent_at <= *at => {
                     send.release(project, &self.worktree_cli, item, delivery)
                 }
-                Ok(Some(_)) => CheckpointRelease::kept("send-after-merge"),
-                Ok(None) => CheckpointRelease::kept("merge-unproven"),
-                Err(error) => {
+                (Ok(_), Ok(Some(_))) => CheckpointRelease::kept("send-after-merge"),
+                (Ok(_), Ok(None)) => CheckpointRelease::kept("merge-unproven"),
+                (Ok(_), Err(error)) => {
                     CheckpointRelease::unconfirmed(format!("merge-unread: {}", error.key()))
                 }
             };
@@ -1348,6 +1352,8 @@ mod checkpoint_tests {
         const ROW: &str = "archive::checkpoint_tests::checkpoint_close_and_recovery";
         const ITEM: &str = "KEN-1";
         const ORIGIN: &str = "https://github.com/example/project.git";
+        const REPOSITORY: &str = "github.com/example/project";
+        const BASE_REF: &str = "refs/remotes/origin/main";
         const FIRST: &str = "refs/heads/recovery/ken-1-review-1-2";
         const SECOND: &str = "refs/heads/recovery/ken-1-review-3-4";
         const MOVED: &str = "refs/heads/recovery/ken-1-review-5-6";
@@ -1563,11 +1569,19 @@ mod checkpoint_tests {
                 "base": {"sha": second, "ref": "main"}
             })
         };
-        let attempt = |round, reference, head: &str, repository, status| {
+        let expectation = "a".repeat(40);
+        let attempt = |round, reference, head: &str, endpoint, status| {
             json!({
                 "mode": "checkpoint", "state": status, "at": 1_790_000_000_u64, "round": {"id": round, "head": head},
+                "publication_plan": {
+                    "worktree": project, "mode": "checkpoint", "reference": reference, "authorized_head": head,
+                    "target": {"version": 1, "repository": REPOSITORY, "base_ref": BASE_REF,
+                               "base_oid": first, "expectation": expectation, "repositories": [endpoint]}
+                },
                 "send": {"version": 1, "publisher": 1, "head": head, "ref": reference,
-                         "repositories": [repository], "observations": [], "lease": "", "before": ""}
+                         "repositories": [endpoint], "observations": [], "lease": "", "before": "",
+                         "publication_repository": REPOSITORY, "base_ref": BASE_REF,
+                         "base_oid": first, "expectation": expectation}
             })
         };
         let record = json!({
@@ -1634,6 +1648,10 @@ mod checkpoint_tests {
             close(repo, nonce);
             assert_eq!(ref_tip(FIRST), first);
             assert_eq!(ref_tip(SECOND), second);
+            assert_eq!(root.join("pull-read").exists(), repo == "example/project");
+            if repo == "example/project" {
+                std::fs::remove_file(root.join("pull-read")).unwrap();
+            }
         }
         let old_command = std::process::Command::new(&worktree_cli)
             .current_dir(&project)

@@ -17,7 +17,7 @@
 #   no-queue    no merge_queue rule
 #   unverified  the read failed
 # A definite answer is kept in the checkout's own git dir as
-# `kendex-base-policy`, keyed by BRANCH, so a checkout reads GitHub once. An
+# `kendex-base-policy`, keyed by repository and BRANCH for guarded publication. An
 # unverified read is not kept, and a cache that cannot be written only costs
 # the next call another read. The repository is the one gh resolves from WT:
 # an inherited GH_REPO or GITHUB_REPOSITORY outranks the working directory for
@@ -27,14 +27,21 @@
 # every caller chooses alike and no caller's environment keeps the choice: a
 # GH_TOKEN or GITHUB_TOKEN GitHub refuses yields to a working keyring login.
 # With no github skill beside this one, gh reads the caller's environment.
-base_policy_read() { # WT BRANCH
-  local wt="$1" branch="$2" cache="" line="" uri="" rules="" auth_lib=""
+base_policy_read() { # WT BRANCH [BOUND_REPOSITORY]
+  local wt="$1" branch="$2" repository="${3:-}" cache="" line="" uri="" rules="" auth_lib=""
+  local cache_key="$2" repo_path='{owner}/{repo}'
   BASE_POLICY=unverified
+  case "$repository" in
+    '') ;;
+    local:*) BASE_POLICY=no-queue; return 0 ;;
+    github.com/*) cache_key="$repository $branch"; repo_path="${repository#github.com/}" ;;
+    *) return 0 ;;
+  esac
   cache="$(git -C "$wt" rev-parse --git-path kendex-base-policy 2>/dev/null)" || cache=""
   [[ -z "$cache" || "$cache" == /* ]] || cache="$wt/$cache"
   if [[ -n "$cache" && -f "$cache" ]] && IFS= read -r line <"$cache"; then
     case "$line" in
-      "$branch queue" | "$branch strict" | "$branch no-queue")
+      "$cache_key queue" | "$cache_key strict" | "$cache_key no-queue")
         BASE_POLICY="${line##* }"
         return 0
         ;;
@@ -45,6 +52,7 @@ base_policy_read() { # WT BRANCH
   auth_lib="$(dirname -- "${BASH_SOURCE[0]}")/../../../github/scripts/lib/gh-auth.sh"
   rules="$(
     cd -- "$wt" || exit 1
+    if [[ -n "$repository" ]]; then export GH_HOST=github.com; fi
     if ! declare -F kendex_github_apply_selected_auth_token >/dev/null 2>&1 && [[ -f "$auth_lib" ]]; then
       # shellcheck source=../../../github/scripts/lib/gh-auth.sh
       source "$auth_lib"
@@ -53,7 +61,7 @@ base_policy_read() { # WT BRANCH
       kendex_github_apply_selected_auth_token user >/dev/null 2>&1 || true
       kendex_github_sanitize_gh_env >/dev/null 2>&1
     fi
-    env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/{owner}/{repo}/rules/branches/$uri" --paginate \
+    env -u GH_REPO -u GITHUB_REPOSITORY gh api "repos/$repo_path/rules/branches/$uri" --paginate \
       --jq '.[] | select(.type == "merge_queue" or .type == "required_status_checks") | "\(.type) \(.parameters.strict_required_status_checks_policy // false)"' 2>/dev/null
   )" || return 0
   case $'\n'"$rules"$'\n' in
@@ -61,7 +69,7 @@ base_policy_read() { # WT BRANCH
     *$'\nmerge_queue '*) BASE_POLICY=queue ;;
     *) BASE_POLICY=no-queue ;;
   esac
-  [[ -z "$cache" ]] || printf '%s %s\n' "$branch" "$BASE_POLICY" 2>/dev/null >"$cache" || true
+  [[ -z "$cache" ]] || printf '%s %s\n' "$cache_key" "$BASE_POLICY" 2>/dev/null >"$cache" || true
 }
 
 # Sets MERGE_TRIAL to how the commit THEIRS merges onto the commit OURS, by a
@@ -106,14 +114,14 @@ merge_trial() { # OURS THEIRS [--paths] GIT...
 #   trial-failed    queue policy, and the trial merge could not run
 #   behind          any other policy
 # Only contained and merges-cleanly let the branch go without a rebase.
-base_reading() { # WT BRANCH BASE_REF
+base_reading() { # WT BRANCH BASE_REF [BOUND_REPOSITORY]
   local wt="$1" branch="$2" base_ref="$3"
   BASE_POLICY=""
   if git -C "$wt" merge-base --is-ancestor "$base_ref" HEAD 2>/dev/null; then
     BASE_READING=contained
     return 0
   fi
-  base_policy_read "$wt" "$branch"
+  base_policy_read "$wt" "$branch" "${4:-}"
   if [[ "$BASE_POLICY" != queue ]]; then
     BASE_READING=behind
     return 0

@@ -4,8 +4,8 @@
 //! transition per read of the map: the hops a restack left before the push,
 //! then the hop the push itself wrote. The modes are the branch push, the
 //! review checkpoint, the push-base delivery's preparation and publication,
-//! the live-round check, the conflict proof read, and the post-push record
-//! of a restack run.
+//! the admitted publication validation start, the live-round check, the
+//! conflict proof read, and the post-push record of a restack run.
 //! A mode that publishes refuses `push-read-only` from a worktree whose git
 //! directory holds the read-only record a hosted `read_only` launch puts
 //! there. On its host this refusal is the lane's only hold, and it binds
@@ -57,9 +57,8 @@ const RESTACK: &str = "restack-reconcile";
 pub(crate) const PUSHED: &str = "sha-reconcile";
 const SLOT_QUEUE: &str = "tmp/nested-slots/queue";
 
-/// One mode of the push, tagged by `mode`. `args` are the worktree skill's
-/// own push flags, forwarded verbatim and in order: its `push --help` is
-/// their one vocabulary.
+/// One mode of the push, tagged by `mode`. `args` take Worktree's push
+/// options. The publisher supplies its own transport expectations.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum RecordPush {
@@ -71,6 +70,10 @@ pub enum RecordPush {
         /// A lane retiring its attempt or closing its stopped disk uses this.
         #[serde(default)]
         preserve: bool,
+        #[serde(default)]
+        preserve_target: Option<PublicationTarget>,
+        #[serde(default)]
+        binding: Option<PathBuf>,
     },
     Checkpoint {
         worktree: PathBuf,
@@ -86,6 +89,20 @@ pub enum RecordPush {
         worktree: PathBuf,
         base: String,
         head: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        repository: Option<String>,
+        #[serde(default)]
+        base_ref: Option<String>,
+        #[serde(default)]
+        binding: Option<PathBuf>,
+    },
+    ValidatePublication {
+        worktree: PathBuf,
+        binding: PathBuf,
+        round: String,
+        run_id: String,
     },
     /// The worktree transport asks on the exact commit it will send, after
     /// any rebase. Read-only with respect to the worktree and item state.
@@ -124,16 +141,35 @@ pub struct SharedSend {
     #[serde(rename = "ref")]
     reference: String,
     repositories: Vec<String>,
-    destination: SharedDestination,
     transport: PublicationTransport,
+    repository: String,
+    base_ref: String,
+    base_oid: String,
+    expectation: String,
+    mode: PublicationMode,
+    attempt_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum SharedDestination {
-    Origin,
-    Other,
-    Unread,
+enum PublicationMode {
+    Branch,
+    PrepareBase,
+    ToBase,
+    Checkpoint,
+    Preserve,
+}
+
+impl PublicationMode {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Branch => "branch",
+            Self::PrepareBase => "prepare-base",
+            Self::ToBase => "to-base",
+            Self::Checkpoint => "checkpoint",
+            Self::Preserve => "preserve",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +203,10 @@ pub(crate) struct CheckpointSend {
     pub head: String,
     pub destination: String,
     pub sent_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -254,15 +294,22 @@ pub(crate) fn review_checkpoint_sends(
                 .and_then(|send| send.ok_or_else(|| unsettled("invalid-record"))),
             "attempted" => match attempt_receipt(record, attempt) {
                 Ok(AttemptReceipt::Preparing { .. }) => return None,
-                Ok(AttemptReceipt::Sending(send)) => Ok(send),
+                Ok(AttemptReceipt::Sending(send)) => Ok(*send),
                 Err(error) => Err(error),
             },
             "confirmed" => Err(unsettled("missing-receipt")),
             _ => return None,
         };
         let result = send.map_err(|_| "send-unread").and_then(|send| {
+            let plan =
+                PublicationPlan::recorded(attempt).map_err(|_| "publication-binding-unproved")?;
             if !round.matches(item, &send) {
                 return Err("send-identity-mismatch");
+            }
+            if plan.mode != PublicationMode::Checkpoint
+                || plan.check_receipt(&plan.worktree, &send).is_err()
+            {
+                return Err("publication-binding-mismatch");
             }
             let [destination] = send.repositories.as_slice() else {
                 return Err("origin-unbound");
@@ -275,6 +322,8 @@ pub(crate) fn review_checkpoint_sends(
                 head: send.head,
                 destination: destination.clone(),
                 sent_at: attempt["at"].as_u64().ok_or("send-time-unread")?,
+                repository: send.publication_repository,
+                base_ref: send.base_ref,
             })
         });
         Some((round, result))
@@ -282,6 +331,32 @@ pub(crate) fn review_checkpoint_sends(
 }
 
 impl CheckpointSend {
+    pub(crate) fn delivery_binding<'a>(
+        &'a self,
+        delivery: &state::BoxDelivery,
+    ) -> std::result::Result<(&'a str, &'a str), &'static str> {
+        let repository = self
+            .repository
+            .as_deref()
+            .ok_or("publication-binding-unproved")?;
+        let reference = self
+            .base_ref
+            .as_deref()
+            .ok_or("publication-binding-unproved")?;
+        if !valid_publication_repository(repository)
+            || !reference.starts_with("refs/remotes/origin/")
+        {
+            return Err("publication-binding-unproved");
+        }
+        if !repository
+            .strip_prefix("github.com/")
+            .is_some_and(|repo| repo.eq_ignore_ascii_case(&delivery.repo))
+        {
+            return Err("publication-repository-mismatch");
+        }
+        Ok((repository, reference))
+    }
+
     #[allow(
         clippy::disallowed_methods,
         reason = "the close invokes the worktree package's bound transport after its journal stands"
@@ -293,6 +368,10 @@ impl CheckpointSend {
         item: &str,
         delivery: &state::BoxDelivery,
     ) -> CheckpointRelease {
+        let (repository, base_ref) = match self.delivery_binding(delivery) {
+            Ok(binding) => binding,
+            Err(cause) => return CheckpointRelease::kept(cause),
+        };
         if !credential_free_checkpoint_url(&self.destination) {
             return CheckpointRelease::kept("destination-url-refused");
         }
@@ -300,11 +379,12 @@ impl CheckpointSend {
             "close",
             "worktree",
             worktree_cli,
-            "_orch-checkpoint-transport",
+            "publication-delete-checkpoint",
             &[
-                "_orch-checkpoint-transport",
+                "publication-delete-checkpoint",
                 item,
-                &delivery.repo,
+                repository,
+                base_ref,
                 &self.reference,
                 &self.head,
                 &self.destination,
@@ -344,12 +424,29 @@ impl CheckpointSend {
 }
 
 impl RecordPush {
+    fn publication_mode(&self) -> Option<PublicationMode> {
+        match self {
+            Self::Branch { preserve: true, .. } => Some(PublicationMode::Preserve),
+            Self::Checkpoint { round: Some(_), .. } => Some(PublicationMode::Checkpoint),
+            Self::Branch { .. } | Self::Checkpoint { .. } => Some(PublicationMode::Branch),
+            Self::Prepare { .. } => Some(PublicationMode::PrepareBase),
+            Self::Publish { .. } => Some(PublicationMode::ToBase),
+            Self::CheckShared { .. }
+            | Self::Retry { .. }
+            | Self::CheckLiveRound { .. }
+            | Self::CheckConflictRestack { .. }
+            | Self::RecordRestackValidation { .. }
+            | Self::ValidatePublication { .. } => None,
+        }
+    }
+
     fn worktree(&self) -> &Path {
         match self {
             RecordPush::Branch { worktree, .. }
             | RecordPush::Checkpoint { worktree, .. }
             | RecordPush::Prepare { worktree }
             | RecordPush::Publish { worktree, .. }
+            | RecordPush::ValidatePublication { worktree, .. }
             | RecordPush::CheckShared { worktree, .. }
             | RecordPush::Retry { worktree, .. }
             | RecordPush::CheckLiveRound { worktree, .. }
@@ -364,6 +461,7 @@ impl RecordPush {
             RecordPush::Checkpoint { .. } => "checkpoint",
             RecordPush::Prepare { .. } => "prepare",
             RecordPush::Publish { .. } => "publish",
+            RecordPush::ValidatePublication { .. } => "validate-publication",
             RecordPush::CheckShared { .. } => "check-shared",
             RecordPush::Retry { .. } => "retry",
             RecordPush::CheckLiveRound { .. } => "check-live-round",
@@ -381,6 +479,7 @@ impl RecordPush {
             | RecordPush::Prepare { .. }
             | RecordPush::Publish { .. } => true,
             RecordPush::Retry { .. }
+            | RecordPush::ValidatePublication { .. }
             | RecordPush::CheckShared { .. }
             | RecordPush::CheckLiveRound { .. }
             | RecordPush::CheckConflictRestack { .. }
@@ -418,11 +517,13 @@ pub struct PushRun {
 }
 
 /// The publication's receipts, as the worktree skill printed them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
     pub base: String,
     pub before: String,
     pub commit: String,
+    pub repository: String,
+    pub base_ref: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
@@ -478,6 +579,8 @@ pub struct Pushed {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    shared_check: Option<SharedAnswer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub live_round: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     attempt: Option<AttemptResult>,
@@ -497,6 +600,19 @@ pub struct Pushed {
     /// Why a successful branch publication could not report hold evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hold_evidence_unread: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct SharedAnswer {
+    head: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    repository: String,
+    base_ref: String,
+    base_oid: String,
+    expectation: String,
+    mode: PublicationMode,
+    attempt_id: String,
 }
 
 fn refuse(key: &'static str, fields: &[(&str, &str)]) -> Error {
@@ -599,27 +715,11 @@ pub(super) fn matches_branch_tip(
     Ok(attached == format!("* {reference} {head}"))
 }
 
-/// Worktree transport reads the shared checkout's settings from the
-/// physical parent of the common Git directory.
-fn publication_base(publisher: &Path, worktree: &Path) -> std::result::Result<String, String> {
-    let common = git(
-        worktree,
-        "publication-common-dir",
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let common = fs::canonicalize(&common).map_err(|e| format!("{common}: {e}"))?;
-    let shared = common
-        .parent()
-        .ok_or_else(|| format!("common Git directory has no parent: {}", common.display()))?;
-    crate::repo::publication_base(publisher, shared).map_err(|cause| cause.to_string())
-}
-
 /// Bind the clean-worktree report to the ref and commit the push sent.
-fn clean_hold_base(
-    project: &Path,
+fn clean_hold_base<'a>(
     worktree: &Path,
-    send: &SendIdentity,
-) -> std::result::Result<Option<String>, String> {
+    send: &'a SendIdentity,
+) -> std::result::Result<Option<&'a str>, String> {
     let read_git = |operation, args: &[&str]| {
         git(worktree, operation, args).map_err(|cause| format!("{operation}: {cause}"))
     };
@@ -637,12 +737,10 @@ fn clean_hold_base(
     {
         return Ok(None);
     }
-    let base = publication_base(project, worktree)
-        .map_err(|cause| format!("publication-base: {cause}"))?;
-    let base = read_git(
-        "publication-base",
-        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
-    )?;
+    let base = send
+        .base_oid
+        .as_deref()
+        .ok_or("publication-base: unrecorded")?;
     Ok(matches_branch_tip(worktree, &send.reference, &send.head)?.then_some(base))
 }
 
@@ -650,7 +748,6 @@ fn clean_hold_base(
 /// observes it. The proof is advisory to the transport result.
 fn record_hold_evidence(
     attempt: &mut Value,
-    project: &Path,
     worktree: &Path,
     send: &SendIdentity,
 ) -> Option<String> {
@@ -661,7 +758,7 @@ fn record_hold_evidence(
     {
         return None;
     }
-    match clean_hold_base(project, worktree, send) {
+    match clean_hold_base(worktree, send) {
         Ok(Some(base)) => {
             attempt["clean_worktree"] = json!(true);
             attempt["hold_base"] = json!(base);
@@ -775,58 +872,42 @@ fn seed_shared_check(
     path: &Path,
     settings: &Settings,
     flags: &settings::Flags,
-    worktree: &Path,
     item: &str,
-) -> Result<bool> {
-    if !record::fleet_path(&settings.state_dir)
-        .try_exists()
-        .map_err(|e| shared_unread(item, &e.to_string()))?
-        && !hosted_publisher(worktree, item)?
-    {
-        return Ok(false);
-    }
+) -> Result<String> {
     let state_dir = std::path::absolute(&settings.state_dir)
         .map_err(|e| shared_unread(item, &e.to_string()))?;
     let item_file = std::path::absolute(path).map_err(|e| shared_unread(item, &e.to_string()))?;
-    let context = json!({
+    let context =
+        json!({"state_dir": state_dir, "item_file": item_file, "private_env": flags.private_env});
+    let seed = json!({
         "phase": "preparing",
         "version": ATTEMPT_VERSION,
         "publisher": std::process::id(),
-        "shared_check": {"state_dir": state_dir, "item_file": item_file, "private_env": flags.private_env},
+        "shared_check": &context,
     });
-    let doc = serde_json::from_value(context)?;
+    let doc = serde_json::from_value(seed)?;
     record::create_document(attempt, &doc)?;
-    Ok(true)
+    Ok(context.to_string())
 }
 
 #[allow(
     clippy::disallowed_methods,
-    reason = "reads the publication's remote refs and fetches pinned objects only"
+    reason = "reads path evidence from local Git objects"
 )]
 fn shared_git(
-    settings: &Settings,
     worktree: &Path,
     operation: &'static str,
     args: &[&str],
 ) -> std::result::Result<Vec<u8>, String> {
-    let auth = settings
-        .roots
-        .project
-        .join(".agents/skills/github/scripts/git-https-auth");
-    let (label, program) = if auth.is_file() {
-        ("git-https-auth", auth.as_path())
-    } else {
-        ("git", Path::new("git"))
-    };
     let out = host::run_tagged_in(
         TAG,
-        label,
-        program,
+        "git",
+        Path::new("git"),
         operation,
         args,
         Place {
             cwd: Some(worktree),
-            env: &[("LC_ALL", std::ffi::OsStr::new("C"))],
+            env: &shared_local_git_env(),
         },
         READ,
     )
@@ -841,9 +922,17 @@ fn shared_git(
     Ok(out.stdout)
 }
 
+fn shared_local_git_env() -> [(&'static str, &'static std::ffi::OsStr); 2] {
+    [
+        ("LC_ALL", std::ffi::OsStr::new("C")),
+        ("GIT_NO_LAZY_FETCH", std::ffi::OsStr::new("1")),
+    ]
+}
+
 fn pushed_shared_tip(
     settings: &Settings,
     worktree: &Path,
+    send: &SharedSend,
     lane: &state::Lane,
     reference: &str,
     intents: &[agent_runtime::intent::Intent],
@@ -869,24 +958,62 @@ fn pushed_shared_tip(
     if publication_branch(&reference).is_none() {
         return Err("invalid-holder-branch".to_owned());
     }
-    let bytes = shared_git(
-        settings,
-        worktree,
-        "shared-ref",
-        &["ls-remote", "--refs", "origin", &reference],
-    )?;
-    if bytes.is_empty() {
-        return Ok(None);
+    let oid = publication_peer(settings, worktree, send, &reference, None)?;
+    Ok((!oid.is_empty()).then_some((reference, oid)))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Worktree revalidates and pins the bound fetch before reading a peer"
+)]
+fn publication_peer(
+    settings: &Settings,
+    worktree: &Path,
+    send: &SharedSend,
+    reference: &str,
+    expected: Option<&str>,
+) -> std::result::Result<String, String> {
+    #[derive(Deserialize)]
+    struct PeerTip {
+        version: u32,
+        oid: String,
     }
-    let row = std::str::from_utf8(&bytes).map_err(|_| "invalid-shared-ref".to_owned())?;
-    let (oid, actual) = row
-        .trim_end_matches('\n')
-        .split_once('\t')
-        .ok_or("invalid-shared-ref")?;
-    if actual != reference || !publication_oid(oid) {
-        return Err("invalid-shared-ref".to_owned());
+    let path = worktree.to_string_lossy();
+    let mut args = vec![
+        "publication-peer",
+        &path,
+        send.mode.word(),
+        &send.expectation,
+        &send.repository,
+        reference,
+    ];
+    args.extend(expected);
+    let out = host::run_tagged_in_own_group(
+        TAG,
+        "worktree",
+        &settings.worktree_cli,
+        "publication-peer",
+        &args,
+        Place {
+            cwd: Some(&settings.roots.project),
+            env: settings::worktree_env(),
+        },
+        READ,
+    )
+    .map_err(|error| format!("publication-peer: {}", error.key()))?;
+    if !out.status.success() {
+        return Err(format!("publication-peer: {}", out.status));
     }
-    Ok(Some((reference, oid.to_owned())))
+    serde_json::from_slice::<PeerTip>(&out.stdout)
+        .ok()
+        .filter(|tip| {
+            tip.version == ATTEMPT_VERSION
+                && expected.map_or(tip.oid.is_empty() || publication_oid(&tip.oid), |oid| {
+                    tip.oid == oid
+                })
+        })
+        .map(|tip| tip.oid)
+        .ok_or_else(|| "publication-peer: invalid-answer".to_owned())
 }
 
 /// A trial merge as `git merge-tree --write-tree --name-only -z` writes it.
@@ -945,7 +1072,7 @@ fn check_shared_trial(
     settings: &Settings,
     worktree: &Path,
     item: &str,
-    head: &str,
+    send: &SharedSend,
     evidence: &admission::SharedPublicationEvidence,
     holder: &admission::SharedPublicationHolder,
 ) -> Result<()> {
@@ -958,32 +1085,25 @@ fn check_shared_trial(
     if !publication_oid(&holder.head) || publication_branch(&holder.reference).is_none() {
         return Err(unread("invalid-holder-tip"));
     }
-    if git(
+    if shared_git(
         worktree,
         "shared-object",
         &["cat-file", "-e", &format!("{}^{{commit}}", holder.head)],
     )
     .is_err()
     {
-        shared_git(
+        publication_peer(
             settings,
             worktree,
-            "shared-fetch",
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-recurse-submodules",
-                "origin",
-                &holder.head,
-            ],
+            send,
+            &holder.reference,
+            Some(&holder.head),
         )
         .map_err(|cause| unread(&cause))?;
     }
+    let head = &send.head;
     let range = format!("{head}...{}", holder.head);
     let changed = shared_git(
-        settings,
         worktree,
         "shared-paths",
         &[
@@ -1032,7 +1152,7 @@ case "$MERGE_TRIAL" in clean) exit 0;; conflicts) exit 1;; *) exit 2;; esac"#;
         ],
         Place {
             cwd: Some(worktree),
-            env: &[("LC_ALL", std::ffi::OsStr::new("C"))],
+            env: &shared_local_git_env(),
         },
         READ,
     )
@@ -1085,15 +1205,15 @@ fn check_shared(
     {
         return Err(shared_unread(item, "invalid-send-identity"));
     }
-    let resolver = crate::repo::resolver(&settings.roots.project);
-    let origin = || crate::repo::origin(&resolver, worktree);
+    let repository = send.repository.strip_prefix("github.com/");
     let evidence = if hosted_publisher(worktree, item)? {
-        let repo = origin().map_err(|e| shared_unread(item, &e.to_string()))?;
+        let repo = repository
+            .ok_or_else(|| shared_unread(item, "hosted-publication-repository-unavailable"))?;
         crate::mailbox::Mailbox::new(settings.lane_mail_cli.clone()).request_shared_publication(
             worktree,
             &PublicationRequest::new(
                 item,
-                &repo,
+                repo,
                 &send.reference,
                 &send.head,
                 send.transport.clone(),
@@ -1108,6 +1228,13 @@ fn check_shared(
             item,
             env,
             |lane, _scoped, _intents| {
+                if repository.is_some_and(|repo| {
+                    lane.repo
+                        .as_deref()
+                        .is_none_or(|registered| !registered.eq_ignore_ascii_case(repo))
+                }) {
+                    return Err(shared_unread(item, "publisher-repository-mismatch"));
+                }
                 if let Some(root) = &lane.mail_root {
                     let root = fs::canonicalize(root)
                         .map_err(|_| shared_unread(item, "publisher-worktree-unread"))?;
@@ -1118,7 +1245,7 @@ fn check_shared(
                 Ok(())
             },
             |lane, reference, intents| {
-                pushed_shared_tip(settings, worktree, lane, reference, intents)
+                pushed_shared_tip(settings, worktree, send, lane, reference, intents)
             },
         )?;
         let Some(evidence) = evidence else {
@@ -1126,42 +1253,8 @@ fn check_shared(
         };
         evidence
     };
-    if !evidence.scope.is_empty() {
-        match send.destination {
-            SharedDestination::Origin => {}
-            SharedDestination::Unread => {
-                return Err(shared_unread(item, "read-publication-destination-identity"));
-            }
-            SharedDestination::Other => {
-                let repo = origin().map_err(|cause| match cause {
-                    crate::repo::Unread::Unresolved => {
-                        shared_unread(item, "push-destination-unbound")
-                    }
-                    _ => shared_unread(item, "read-publication-destination-identity"),
-                })?;
-                for endpoint in &send.repositories {
-                    match crate::repo::public_endpoint(
-                        &resolver,
-                        endpoint,
-                        crate::repo::EndpointHost::Checkout,
-                    ) {
-                        Ok(candidate) if candidate.eq_ignore_ascii_case(&repo) => {}
-                        Ok(_) | Err(crate::repo::Unread::Unresolved) => {
-                            return Err(shared_unread(item, "push-destination-unbound"));
-                        }
-                        Err(_) => {
-                            return Err(shared_unread(
-                                item,
-                                "read-publication-destination-identity",
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
     for holder in &evidence.holders {
-        check_shared_trial(settings, worktree, item, &send.head, &evidence, holder)?;
+        check_shared_trial(settings, worktree, item, send, &evidence, holder)?;
     }
     Ok(())
 }
@@ -1287,13 +1380,17 @@ pub(super) fn confirm_checkpoint(
     if round.head == base {
         return Ok(());
     }
-    let send = checkpoint_attempts(doc)
+    let (send, plan) = checkpoint_attempts(doc)
         .filter(|attempt| attempt["state"] == "confirmed")
         .filter_map(|attempt| {
             let recorded: RoundCheckpoint =
                 serde_json::from_value(attempt["round"].clone()).ok()?;
             let send: SendIdentity = serde_json::from_value(attempt["send"].clone()).ok()?;
-            (recorded == round && round.matches(item, &send)).then_some(send)
+            let plan = PublicationPlan::recorded(attempt).ok()?;
+            (recorded == round
+                && round.matches(item, &send)
+                && plan.mode == PublicationMode::Checkpoint)
+                .then_some((send, plan))
         })
         .next()
         .ok_or_else(|| {
@@ -1306,7 +1403,7 @@ pub(super) fn confirm_checkpoint(
                 ],
             )
         })?;
-    send.confirm_live(&worktree, settings, false, Some("origin"))
+    send.confirm_live(&worktree, settings, false, &plan)
 }
 
 /// Whether `path` stands, read three-valued: an unreadable path is no
@@ -1596,9 +1693,29 @@ struct ConflictNeed<'a> {
     base: Option<&'a str>,
     admission: ConflictAdmission<'a>,
     queued_range: bool,
+    ci: ConflictCi<'a>,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, Default)]
+enum ConflictCi<'a> {
+    #[default]
+    Unchecked,
+    Unavailable,
+    Event(&'a str),
+}
+
+impl ConflictCi<'_> {
+    fn covers(self, run: &RunFile, proof: &state::Proof) -> bool {
+        proof.mode != state::ValidateMode::Ci
+            || match self {
+                Self::Unchecked => true,
+                Self::Unavailable => false,
+                Self::Event(event) => run.get("ci-event") == event,
+            }
+    }
 }
 
 /// Which passes the current declaration must still admit exactly.
@@ -1711,6 +1828,7 @@ fn conflict_validation<'a>(
         let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
             return Ok(Some(ConflictValidation::Unproved));
         };
+        declared &= need.ci.covers(run, pass);
         if let Some(declaration) = need.admission.head() {
             let coverage = if need.queued_range
                 && run.get("ci-event") == "merge_group"
@@ -1739,6 +1857,7 @@ fn conflict_validation<'a>(
                     ConflictNeed {
                         base: None,
                         admission: need.admission.source(),
+                        ci: need.ci,
                         citing: &citing,
                         ..ConflictNeed::default()
                     },
@@ -1759,24 +1878,43 @@ fn conflict_candidate<'a>(
     runs: &'a [RunFile],
     marker: &ConflictMarker,
     candidate: &str,
-    base: &str,
+    target: &PublicationBase,
     settings: &Settings,
     env: &Env,
 ) -> Result<ConflictValidation<'a>> {
+    let base = target.tip.as_str();
     let declaration = proof::Declaration::of(&settings.validate);
-    let queued_range =
-        runs.iter().any(|run| {
-            run.get("head") == candidate
-                && run.get("restack-conflict-base") == base
-                && run.get("validate-mode") == "ci"
-                && run.get("ci-fallback") == crate::validate::RANGE_WORKER
-        }) && crate::validate::conflict_range_admitted(settings, worktree, candidate, base, env)?;
+    let repository = target.ci_repository();
+    let event = if repository.is_some()
+        && runs.iter().any(|run| {
+            !run.get("restack-conflict-base").is_empty() && run.get("validate-mode") == "ci"
+        }) {
+        crate::validate::conflict_ci_admitted(
+            settings,
+            worktree,
+            candidate,
+            crate::validate::PublicationCiTarget {
+                repository,
+                branch: target.branch(),
+                base,
+                queue_policy: None,
+            },
+            env,
+        )?
+    } else {
+        None
+    };
+    let ci = event
+        .as_deref()
+        .map_or(ConflictCi::Unavailable, ConflictCi::Event);
+    let queued_range = event.as_deref() == Some("merge_group");
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
         base: Some(base),
         admission: ConflictAdmission::Exact(&declaration),
         queued_range,
+        ci,
         ..ConflictNeed::default()
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
@@ -1790,6 +1928,7 @@ fn conflict_candidate<'a>(
     }
     let reuse = ConflictNeed {
         admission: ConflictAdmission::Sources(&declaration),
+        ci,
         ..ConflictNeed::default()
     };
     let Some(ConflictValidation::Passed(run)) =
@@ -2365,7 +2504,7 @@ fn require_shared_check(cli: &Path, cwd: &Path, item: &str) -> Result<()> {
     }
     if host::stdout_text(&help)
         .lines()
-        .any(|line| line == "Managed attempt capability: shared-check-v1.")
+        .any(|line| line == "Managed attempt capability: shared-check-v2.")
     {
         return Ok(());
     }
@@ -2424,17 +2563,14 @@ fn push_once(
 /// The message the preparation folds the item's commits under, where it
 /// folds more than one: the item's own header, then every folded commit's
 /// subject, oldest first; one commit keeps its own message and takes none.
-/// The folded commits are the ones no branch of origin holds but the item's
-/// own and its recovery refs: those can already hold its unfinished commits.
+/// The folded commits are the ones above Worktree's bound base.
 /// The item's own header is the first folded one whose scope names the item
 /// by the lane-own rule: the implementation round commits the item's change
 /// under it and each later round refines it, while a bundled child's header
 /// names one part. With no such header the item's change has no name here,
 /// and the preparation refuses before it folds.
-fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
+fn fold_message(worktree: &Path, item: &str, base: &str) -> Result<Option<String>> {
     let unread = |cause: String| refuse("delivery-message", &[("item", item), ("cause", &cause)]);
-    let branch = git(worktree, "branch", &["branch", "--show-current"]).map_err(unread)?;
-    let own = format!("--exclude=origin/{branch}");
     let log = git(
         worktree,
         "log",
@@ -2442,11 +2578,7 @@ fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
             "log",
             "--reverse",
             "--format=%H %s",
-            "HEAD",
-            "--not",
-            &own,
-            "--exclude=origin/recovery/*",
-            "--remotes=origin",
+            &format!("{base}..HEAD"),
             "--",
         ],
     )
@@ -2487,9 +2619,22 @@ fn fold_message(worktree: &Path, item: &str) -> Result<Option<String>> {
     clippy::disallowed_methods,
     reason = "the fold's private message file beside the map, written whole before the fold and removed after it"
 )]
-fn prepare_once(settings: &Settings, worktree: &Path, item: &str, file: &Path) -> Result<PushRun> {
-    let mut args = vec!["--prepare-base".to_owned()];
-    if let Some(message) = fold_message(worktree, item)? {
+fn prepare_once(
+    settings: &Settings,
+    cwd: &Path,
+    worktree: &Path,
+    item: &str,
+    file: &Path,
+    target: &PublicationTarget,
+) -> Result<PushRun> {
+    let mut args = vec![
+        "--prepare-base".to_owned(),
+        "--expect-base".to_owned(),
+        target.base_oid.clone(),
+        "--expect-publication".to_owned(),
+        target.expectation.clone(),
+    ];
+    if let Some(message) = fold_message(worktree, item, &target.base_oid)? {
         fs::write(file, message).map_err(|e| {
             refuse(
                 "delivery-message",
@@ -2502,7 +2647,7 @@ fn prepare_once(settings: &Settings, worktree: &Path, item: &str, file: &Path) -
         })?;
         args.extend(["--message-file".to_owned(), file.display().to_string()]);
     }
-    let push = push_once(&settings.worktree_cli, worktree, worktree, &args, false);
+    let push = push_once(&settings.worktree_cli, cwd, worktree, &args, false);
     // Every fold that reads the file has it written whole first, so one left
     // behind is never read.
     let _ = fs::remove_file(file);
@@ -2555,6 +2700,26 @@ fn mark_attempt(
     )
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "prepare records its bound base and exact head before handing them to the publisher"
+)]
+fn mark_prepared(path: &Path, prepared: &Receipt, locking: Locking) -> Result<()> {
+    record::reread(
+        || {
+            let snapshot = loaded(path)?;
+            let mut doc = snapshot.doc.clone();
+            record::set(
+                &mut doc,
+                "prepared_publication",
+                serde_json::to_value(prepared)?,
+            );
+            Ok(record::store(path, &snapshot.doc, &doc, locking)?)
+        },
+        Error::key,
+    )
+}
+
 fn attempt_id(value: &Value) -> Option<&str> {
     value["id"]
         .as_str()
@@ -2587,13 +2752,21 @@ struct SendIdentity {
     head: String,
     lease: Option<String>,
     before: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication_repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base_oid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expectation: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "phase", rename_all = "kebab-case")]
 enum AttemptReceipt {
     Preparing { version: u32, publisher: u32 },
-    Sending(SendIdentity),
+    Sending(Box<SendIdentity>),
 }
 
 impl AttemptReceipt {
@@ -2649,19 +2822,19 @@ fn observed_refs(
     cwd: &Path,
     worktree: &Path,
     send: &SendIdentity,
-    trusted_remote: Option<&str>,
+    plan: &PublicationPlan,
 ) -> Result<Vec<String>> {
     let worktree = worktree.display().to_string();
-    let command = if !send.before.is_empty() {
-        "push-read-base"
-    } else if trusted_remote.is_some() {
-        "push-read-trusted"
-    } else {
-        "push-read"
-    };
-    let mut args: Vec<&str> = vec![command, &worktree, &send.reference];
-    args.extend(trusted_remote);
-    args.extend(send.repositories.iter().map(String::as_str));
+    let command = "publication-read";
+    let mut args: Vec<&str> = vec![
+        command,
+        &worktree,
+        plan.mode.word(),
+        &plan.target.repository,
+        &plan.target.base_ref,
+        &plan.reference,
+    ];
+    args.extend(plan.target.repositories.iter().map(String::as_str));
     let out = host::run_tagged_in_own_group(
         TAG,
         "worktree",
@@ -2685,7 +2858,7 @@ fn observed_refs(
         }
         if stderr
             .lines()
-            .any(|line| line.starts_with("worktree-push-target-mismatch: "))
+            .any(|line| line.starts_with("worktree-push-base-destination-mismatch: "))
         {
             return Err(unsettled(if send.before.is_empty() {
                 "branch-destination-mismatch"
@@ -2709,11 +2882,9 @@ impl SendIdentity {
         worktree: &Path,
         settings: &Settings,
         lane_local: bool,
-        trusted_remote: Option<&str>,
+        plan: &PublicationPlan,
     ) -> Result<()> {
-        if self.repositories.is_empty() {
-            return Err(unsettled("missing-repository"));
-        }
+        plan.check_receipt(worktree, self)?;
         let common = &settings.roots.common;
         let common_settings;
         let (cli, cwd) = if lane_local {
@@ -2728,7 +2899,7 @@ impl SendIdentity {
             common_settings = crate::validate::entry::resolve_at(common, &flags)?;
             (&common_settings.worktree_cli, common.as_path())
         };
-        let oids = observed_refs(cli, cwd, worktree, self, trusted_remote)?;
+        let oids = observed_refs(cli, cwd, worktree, self, plan)?;
         let matching = oids.iter().filter(|oid| oid.as_str() == self.head).count();
         if matching == oids.len() {
             Ok(())
@@ -2806,7 +2977,7 @@ fn inline_send(attempt: &Value) -> Result<Option<SendIdentity>> {
 fn attempt_receipt(path: &Path, attempt: &Value) -> Result<AttemptReceipt> {
     if let Some(send) = inline_send(attempt)? {
         publisher_stopped(send.publisher)?;
-        return Ok(AttemptReceipt::Sending(send));
+        return Ok(AttemptReceipt::Sending(Box::new(send)));
     }
     let name = attempt["receipt"]
         .as_str()
@@ -2891,10 +3062,7 @@ fn retry_attempt(
             && settings.reads.lane_origin.as_ref().is_some_and(|origin| {
                 fs::canonicalize(origin).is_ok_and(|origin| origin == worktree)
             });
-        let mut trusted_remote = None;
-        if round.is_some() {
-            trusted_remote = Some("origin");
-        } else if !base_attempt && !lane_local {
+        if round.is_none() && !base_attempt && !lane_local {
             let item_ref = format!(
                 "refs/heads/{}",
                 state::item_of(path)
@@ -2904,16 +3072,24 @@ fn retry_attempt(
             if expected_ref.unwrap_or(&item_ref) != send.reference {
                 return Err(unsettled("branch-ref-mismatch"));
             }
-            trusted_remote = Some(if attempt["preserve"] == true {
-                "origin"
-            } else {
-                "auto"
-            });
         }
-        match send.confirm_live(worktree, settings, lane_local, trusted_remote) {
+        let plan = PublicationPlan::recorded(attempt)?;
+        let mode = if base_attempt {
+            PublicationMode::ToBase
+        } else if round.is_some() {
+            PublicationMode::Checkpoint
+        } else if attempt["preserve"] == true {
+            PublicationMode::Preserve
+        } else {
+            PublicationMode::Branch
+        };
+        if plan.mode != mode {
+            return Err(unsettled("publication-binding-mismatch"));
+        }
+        match send.confirm_live(worktree, settings, lane_local, &plan) {
             Ok(()) if base_attempt => Ok(AttemptOutcome::Held),
             Ok(()) => {
-                confirmed_send = Some(send);
+                confirmed_send = Some(*send);
                 Ok(AttemptOutcome::Confirmed)
             }
             Err(error)
@@ -2947,19 +3123,29 @@ fn retry_attempt(
     (result, confirmed_send)
 }
 
-/// The `prefix` receipt line of `stdout`, as `base= before= commit= [at=]`.
+/// Read back the identity Worktree actually used for preparation or delivery.
 fn receipt(stdout: &str, prefix: &str) -> Option<Receipt> {
     let line = stdout.lines().find_map(|l| l.strip_prefix(prefix))?;
     let fields = words(line);
     let get = |k: &str| fields.get(k).and_then(Value::as_str).map(str::to_owned);
-    let full = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let r = Receipt {
         base: get("base").filter(|b| !b.is_empty())?,
-        before: get("before").filter(|s| full(s))?,
-        commit: get("commit").filter(|s| full(s))?,
+        before: get("before").filter(|s| publication_oid(s))?,
+        commit: get("commit").filter(|s| publication_oid(s))?,
+        repository: get("repository")?,
+        base_ref: get("base_ref")?,
         at: get("at"),
     };
     Some(r)
+}
+
+impl Receipt {
+    fn matches_base(&self, base: &PublicationBase) -> bool {
+        self.repository == base.repository
+            && self.base_ref == base.reference
+            && self.base == base.branch()
+            && self.before == base.tip
+    }
 }
 
 /// The micro cycle's own check over the prepared range; anything but micro
@@ -3019,15 +3205,448 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
     }
 }
 
-/// Under a declaration that gates publication, a branch publication sends
-/// only the exact head whose tree the admitted worker's result, or a
-/// complete proof, authorizes over the base it lands on: the request's
-/// arguments become that head's candidate publication, which never
-/// rebases. A head behind the base's tip refuses before any read, so the
-/// worker validates the comparison the candidate push will send, and a
-/// lane branched before its base declared the gate restacks rather than
-/// conflicting. Returns `None` where the request's `judgement` leaves the
-/// gate open over the base's tip or delivers onto the base.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationBase {
+    repository: String,
+    reference: String,
+    tip: String,
+}
+
+impl PublicationBase {
+    fn branch(&self) -> &str {
+        self.reference
+            .strip_prefix("refs/remotes/origin/")
+            .expect("validated origin ref")
+    }
+
+    fn ci_repository(&self) -> Option<&str> {
+        self.repository.strip_prefix("github.com/")
+    }
+
+    fn valid(&self) -> bool {
+        valid_publication_repository(&self.repository)
+            && publication_oid(&self.tip)
+            && self
+                .reference
+                .strip_prefix("refs/remotes/origin/")
+                .is_some_and(|branch| publication_branch(&format!("refs/heads/{branch}")).is_some())
+    }
+}
+
+fn valid_publication_repository(repository: &str) -> bool {
+    if let Some(slug) = repository.strip_prefix("github.com/") {
+        !slug.bytes().any(|byte| byte.is_ascii_uppercase())
+            && crate::verify::validate_repo(slug).is_ok()
+    } else {
+        repository
+            .strip_prefix("local:")
+            .is_some_and(publication_oid)
+    }
+}
+
+fn check_shared_repository(
+    item: &str,
+    worktree: &Path,
+    attempt: Option<&Value>,
+    send: &SharedSend,
+) -> Result<PublicationPlan> {
+    let mismatch = || shared_unread(item, "publication-attempt-mismatch");
+    let attempt = attempt
+        .filter(|attempt| attempt["state"] == "attempted")
+        .filter(|attempt| attempt_id(attempt) == Some(send.attempt_id.as_str()))
+        .ok_or_else(mismatch)?;
+    let plan = PublicationPlan::recorded(attempt).map_err(|_| mismatch())?;
+    let transport = match plan.mode {
+        PublicationMode::Branch | PublicationMode::Checkpoint => PublicationTransport::Branch,
+        PublicationMode::ToBase => PublicationTransport::PreparedBase {
+            base: plan.target.base_oid.clone(),
+        },
+        PublicationMode::Preserve | PublicationMode::PrepareBase => return Err(mismatch()),
+    };
+    if plan.worktree != worktree
+        || plan.mode != send.mode
+        || plan.reference != send.reference
+        || transport != send.transport
+        || plan.target.repository != send.repository
+        || plan.target.base_ref != send.base_ref
+        || plan.target.base_oid != send.base_oid
+        || plan.target.expectation != send.expectation
+        || plan.target.repositories != send.repositories
+        || plan
+            .authorized_head
+            .as_ref()
+            .is_some_and(|head| head != &send.head)
+    {
+        return Err(mismatch());
+    }
+    let exact = if plan.mode == PublicationMode::Branch {
+        matches_branch_tip(worktree, &send.reference, &send.head)
+            .map_err(|_| shared_unread(item, "publisher-head-unread"))?
+    } else {
+        head(worktree)? == send.head
+    };
+    if !exact {
+        return Err(shared_unread(item, "publisher-head-mismatch"));
+    }
+    Ok(plan)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the push callback commits the approved head under the active attempt's write check"
+)]
+fn authorize_shared_head(
+    path: &Path,
+    item: &str,
+    worktree: &Path,
+    send: &SharedSend,
+    locking: Locking,
+) -> Result<()> {
+    record::reread(
+        || {
+            let snapshot = loaded(path)?;
+            let active = snapshot.doc.get("push_attempt");
+            let mut plan = check_shared_repository(item, worktree, active, send)?;
+            if plan.authorized_head.is_some() {
+                return Ok(());
+            }
+            plan.authorized_head = Some(send.head.clone());
+            let mut attempt = active.expect("checked active publication").clone();
+            attempt["publication_plan"] = serde_json::to_value(plan)?;
+            let mut doc = snapshot.doc.clone();
+            record::set(&mut doc, "push_attempt", attempt);
+            Ok(record::store(path, &snapshot.doc, &doc, locking)?)
+        },
+        Error::key,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicationTarget {
+    version: u32,
+    repository: String,
+    base_ref: String,
+    base_oid: String,
+    expectation: String,
+    repositories: Vec<String>,
+}
+
+impl PublicationTarget {
+    fn base(&self) -> PublicationBase {
+        PublicationBase {
+            repository: self.repository.clone(),
+            reference: self.base_ref.clone(),
+            tip: self.base_oid.clone(),
+        }
+    }
+
+    fn valid(&self, mode: PublicationMode) -> bool {
+        self.version == 1
+            && self.base().valid()
+            && publication_oid(&self.expectation)
+            && self.repositories.is_empty() == (mode == PublicationMode::PrepareBase)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationPlan {
+    worktree: PathBuf,
+    mode: PublicationMode,
+    reference: String,
+    target: PublicationTarget,
+    authorized_head: Option<String>,
+}
+
+impl PublicationPlan {
+    fn recorded(attempt: &Value) -> Result<Self> {
+        let plan = serde_json::from_value::<Self>(attempt["publication_plan"].clone())
+            .map_err(|_| unsettled("publication-binding-unproved"))?;
+        if plan.mode == PublicationMode::PrepareBase
+            || !plan.target.valid(plan.mode)
+            || publication_branch(&plan.reference).is_none()
+        {
+            return Err(unsettled("publication-binding-unproved"));
+        }
+        Ok(plan)
+    }
+
+    fn check_receipt(&self, worktree: &Path, send: &SendIdentity) -> Result<()> {
+        if self.worktree != worktree || self.reference != send.reference {
+            return Err(unsettled("branch-ref-mismatch"));
+        }
+        if self.target.repositories != send.repositories {
+            return Err(unsettled(if self.mode == PublicationMode::ToBase {
+                "base-destination-mismatch"
+            } else {
+                "branch-destination-mismatch"
+            }));
+        }
+        if self.authorized_head.as_deref() != Some(&send.head)
+            || !publication_oid(&send.head)
+            || send.publication_repository.as_deref() != Some(&self.target.repository)
+            || send.base_ref.as_deref() != Some(&self.target.base_ref)
+            || send.base_oid.as_deref() != Some(&self.target.base_oid)
+            || send.expectation.as_deref() != Some(&self.target.expectation)
+            || match self.mode {
+                PublicationMode::ToBase => send.before != self.target.base_oid,
+                _ => !send.before.is_empty(),
+            }
+        {
+            return Err(unsettled("publication-binding-mismatch"));
+        }
+        Ok(())
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "Worktree is the reader of the repository and base it will use for transport"
+)]
+fn publication_target(
+    cli: &Path,
+    cwd: &Path,
+    worktree: &Path,
+    item: &str,
+    mode: PublicationMode,
+) -> Result<PublicationTarget> {
+    let unread = |cause: &str| {
+        selector_refusal(
+            item,
+            &[
+                ("cause", "unread"),
+                ("read", &format!("publication-base: {cause}")),
+            ],
+        )
+    };
+    let output = host::run_tagged_in_own_group(
+        TAG,
+        "worktree",
+        cli,
+        "publication-target",
+        &[
+            "publication-target",
+            &worktree.to_string_lossy(),
+            mode.word(),
+        ],
+        Place {
+            cwd: Some(cwd),
+            env: settings::worktree_env(),
+        },
+        READ,
+    )
+    .map_err(|error| unread(error.key()))?;
+    if !output.status.success() {
+        let diagnostic = host::stderr_text(&output);
+        let cause = diagnostic
+            .lines()
+            .filter_map(|line| line.split_once(": ").map(|(key, _)| key))
+            .find(|key| {
+                matches!(
+                    *key,
+                    "worktree-default-branch-unreadable"
+                        | "worktree-default-branch-unknown"
+                        | "worktree-push-base-fetch-failed"
+                        | "worktree-push-base-destination-credential"
+                        | "worktree-push-base-destination-mismatch"
+                        | "worktree-push-base-destination-unread"
+                        | "worktree-command-unknown"
+                        | "worktree-message-library"
+                )
+            })
+            .unwrap_or("publication-target-unreadable");
+        if diagnostic
+            .lines()
+            .any(|line| line == "worktree-github-auth: fallback=keyring")
+        {
+            return Err(unread(&format!("{cause} fallback=keyring")));
+        }
+        return Err(unread(cause));
+    }
+    serde_json::from_slice::<PublicationTarget>(&output.stdout)
+        .ok()
+        .filter(|target| target.valid(mode))
+        .ok_or_else(|| unread("invalid-publication-target"))
+}
+
+fn selector_refusal(item: &str, fields: &[(&str, &str)]) -> Error {
+    refuse(
+        "selector-worker-unproved",
+        &[&[("issue", item)], fields].concat(),
+    )
+}
+
+fn judged_base(
+    settings: &Settings,
+    judgement: &crate::validate::Judgement,
+    item: &str,
+    worktree: &Path,
+    base: &PublicationBase,
+) -> Result<crate::validate::Gate> {
+    let gate = judgement.gate(settings, worktree, &base.tip)?;
+    if gate != crate::validate::Gate::Open && crate::validate::publisher_is(settings, worktree)? {
+        return Err(selector_refusal(
+            item,
+            &[("cause", "publisher-is-candidate")],
+        ));
+    }
+    Ok(gate)
+}
+
+/// Inputs copied from the publisher's judgement for the admitted worker.
+/// The worker retains its own environment, tools, credentials and limits.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationValidation {
+    cmd: Option<String>,
+    range_cmd: Option<String>,
+    ci_context: Option<String>,
+    selection_cmd: Option<String>,
+    text_cmd: Option<String>,
+    finding_prefix: Option<String>,
+}
+
+impl PublicationValidation {
+    fn of(settings: &settings::ValidateSettings) -> Self {
+        Self {
+            cmd: settings.cmd.clone(),
+            range_cmd: settings.range_cmd.clone(),
+            ci_context: settings.ci_context.clone(),
+            selection_cmd: settings.selection_cmd.clone(),
+            text_cmd: settings.text_cmd.clone(),
+            finding_prefix: settings.finding_prefix.clone(),
+        }
+    }
+
+    fn apply(self, settings: &mut settings::ValidateSettings, direct: bool) {
+        settings.cmd = self.cmd;
+        settings.range_cmd = self.range_cmd;
+        settings.ci_context = self.ci_context;
+        settings.selection_cmd = self.selection_cmd;
+        settings.text_cmd = self.text_cmd;
+        settings.finding_prefix = self.finding_prefix;
+        settings.delivery = Some(if direct { "push-base" } else { "pr" }.into());
+        settings.order_unread.clear();
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ValidationBinding {
+    item: String,
+    worktree: PathBuf,
+    publisher: PathBuf,
+    head: String,
+    base: PublicationBase,
+    direct: bool,
+    declaration: PublicationValidation,
+    scope: crate::validate::PublicationScope,
+}
+
+impl ValidationBinding {
+    fn identity(&self, file: &Path) -> Result<state::PublicationBindingId> {
+        let name = file.file_name().and_then(|name| name.to_str());
+        let bytes = serde_json::to_vec(&(name, self))?;
+        Ok(state::PublicationBindingId::of(&bytes))
+    }
+}
+
+struct WorkerBinding<'a> {
+    handoff: bool,
+    expected: Option<&'a (
+        state::PublicationBindingId,
+        crate::validate::PublicationScope,
+    )>,
+    direct: bool,
+    env: &'a Env,
+}
+
+fn publisher_scope(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &PublicationBase,
+    direct: bool,
+    env: &Env,
+) -> Result<crate::validate::PublicationScope> {
+    crate::validate::PublicationScope::read(
+        settings,
+        &crate::validate::Scratch::new(env)?,
+        worktree,
+        (head, &base.tip),
+        !direct && base.ci_repository().is_some(),
+        &mut String::new(),
+    )
+}
+
+const BINDING_PREFIX: &str = "publication-binding-";
+
+fn binding_refusal(item: &str, cause: &str) -> Error {
+    selector_refusal(item, &[("cause", cause)])
+}
+
+fn binding_folder(common: &Path, item: &str) -> Result<PathBuf> {
+    let common =
+        fs::canonicalize(common).map_err(|_| binding_refusal(item, "binding-unreadable"))?;
+    Ok(common.join("tmp"))
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the publisher creates one private validation handoff in its own scratch directory"
+)]
+fn write_binding(common: &Path, binding: &ValidationBinding) -> Result<PathBuf> {
+    let failed = || files::unread_value("publication-binding", "cause", "binding-unwritable");
+    let folder = binding_folder(common, &binding.item)?;
+    match fs::create_dir(&folder) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => (),
+        Err(_) => return Err(failed()),
+    }
+    if fs::canonicalize(&folder).ok().as_ref() != Some(&folder) {
+        return Err(failed());
+    }
+    let mut file = tempfile::Builder::new()
+        .prefix(BINDING_PREFIX)
+        .tempfile_in(&folder)
+        .map_err(|_| failed())?;
+    serde_json::to_writer(file.as_file_mut(), binding).map_err(|_| failed())?;
+    file.keep().map(|(_, path)| path).map_err(|_| failed())
+}
+
+fn read_binding(
+    common: &Path,
+    item: &str,
+    worktree: &Path,
+    path: &Path,
+) -> Result<ValidationBinding> {
+    let unread = || binding_refusal(item, "binding-unreadable");
+    if path.parent() != Some(binding_folder(common, item)?.as_path())
+        || !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(BINDING_PREFIX))
+        || fs::canonicalize(path).ok().as_deref() != Some(path)
+        || !fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+    {
+        return Err(unread());
+    }
+    let file = fs::File::open(path).map_err(|_| unread())?;
+    let binding: ValidationBinding = serde_json::from_reader(file).map_err(|_| unread())?;
+    if !binding.base.valid() || !publication_oid(&binding.head) {
+        return Err(unread());
+    }
+    if binding.item != item || binding.worktree != worktree {
+        return Err(binding_refusal(item, "binding-changed"));
+    }
+    Ok(binding)
+}
+
+/// Ordinary branch publication can rebase onto the chosen tip. A held
+/// gate can send only the exact head authorized by the worker's proof.
+/// If the head lacks the chosen tip, restack before asking for that proof.
 ///
 /// The proof is read from the item's controller-owned record, never from a
 /// run directory the worker can write, by this publisher's executable, in
@@ -3035,41 +3654,18 @@ fn slot_queue_read_only(common: &Path) -> Result<bool> {
 /// its private env file and programs would be the worker's.
 fn worker_candidate(
     path: &Path,
-    settings: &Settings,
     judgement: &crate::validate::Judgement,
-    item: &str,
     worktree: &Path,
     record: Option<&Document>,
-    args: &[String],
-) -> Result<Option<Vec<String>>> {
+    (target, gate): &(PublicationBase, crate::validate::Gate),
+    binding: WorkerBinding<'_>,
+) -> Result<()> {
     use crate::validate::Gate;
-    let unproved = |fields: &[(&str, &str)]| {
-        refuse(
-            "selector-worker-unproved",
-            &[&[("issue", item)], fields].concat(),
-        )
-    };
+    let item = state::item_of(path).expect("the publication item was validated");
+    let unproved = |fields: &[(&str, &str)]| selector_refusal(item, fields);
     let unread = |cause: String| unproved(&[("cause", "unread"), ("read", &cause)]);
-    let tip = publication_base(&settings.roots.project, worktree)
-        .map_err(|cause| unread(format!("publication-base: {cause}")))
-        .and_then(|reference| {
-            git(
-                worktree,
-                "publication-base",
-                &["rev-parse", "--verify", &format!("{reference}^{{commit}}")],
-            )
-            .map_err(|cause| unread(format!("publication-base: {cause}")))
-        })?;
-    let conflict = match judgement.gate(settings, worktree, &tip)? {
-        Gate::Open => return Ok(None),
-        Gate::Held => false,
-        Gate::Conflict => true,
-    };
-    if crate::validate::publisher_is(settings, worktree)? {
-        return Err(unproved(&[("cause", "publisher-is-candidate")]));
-    }
-    if judgement.delivery == crate::settings::Delivery::PushBase {
-        return Ok(None);
+    if *gate == Gate::Open {
+        return Ok(());
     }
     let candidate = judgement.commit.clone();
     let Some(doc) = record else {
@@ -3078,17 +3674,18 @@ fn worker_candidate(
     let base = git(
         worktree,
         "publication-merge-base",
-        &["merge-base", &candidate, &tip],
+        &["merge-base", &candidate, &target.tip],
     )
     .map_err(|cause| unread(format!("publication-merge-base: {cause}")))?;
-    if base != tip {
+    if base != target.tip {
         return Err(unproved(&[
             ("cause", "base-behind"),
             ("head", &candidate),
-            ("base", &tip),
+            ("base-ref", &target.reference),
+            ("base", &target.tip),
         ]));
     }
-    if conflict {
+    if *gate == Gate::Conflict {
         return Err(unproved(&[
             ("cause", "declaration-conflict"),
             ("head", &candidate),
@@ -3115,33 +3712,100 @@ fn worker_candidate(
                 && stage.outcome == Some(state::StageOutcome::PassExcused)
         })
         .and_then(|stage| stage.exception);
-    let read = crate::proof::run_at(
-        &judgement.declaration,
-        item,
-        &proof::ReadProof {
-            need,
-            tree: tree.clone(),
-            head: Some(candidate.clone()),
-            base: Some(base.clone()),
-            round: None,
-            exception,
-        },
-        worktree,
-    )?;
-    if !read.authorizes_publication() {
-        let verdict = serde_json::to_value(read.proof)?;
-        return Err(unproved(&[
+    let bound = binding
+        .expected
+        .map(|(identity, scope)| proof::BoundWorker {
+            identity,
+            head: &candidate,
+            direct: binding.direct,
+            scope,
+        });
+    let read = (!binding.direct || bound.is_some())
+        .then(|| {
+            crate::proof::run_at(
+                &judgement.declaration,
+                item,
+                &proof::ReadProof {
+                    need,
+                    tree: tree.clone(),
+                    head: Some(candidate.clone()),
+                    base: Some(base.clone()),
+                    round: None,
+                    exception,
+                },
+                worktree,
+                bound,
+            )
+        })
+        .transpose()?;
+    if !read
+        .as_ref()
+        .is_some_and(proof::ProofRead::authorizes_publication)
+    {
+        let verdict =
+            serde_json::to_value(read.map_or(proof::Verdict::Missing, |read| read.proof))?;
+        let mut fields = vec![
             ("cause", "unproved"),
             ("need", need.word()),
             ("proof", verdict.as_str().unwrap_or_default()),
             ("head", &candidate),
             ("tree", &tree),
+            ("base-ref", &target.reference),
             ("base", &base),
-        ]));
+        ];
+        let binding = binding
+            .handoff
+            .then(|| {
+                let scope = publisher_scope(
+                    &judgement.declaration,
+                    worktree,
+                    &candidate,
+                    target,
+                    binding.direct,
+                    binding.env,
+                )?;
+                write_binding(
+                    &judgement.declaration.roots.common,
+                    &ValidationBinding {
+                        item: item.to_owned(),
+                        worktree: worktree.to_path_buf(),
+                        publisher: judgement.declaration.roots.project.clone(),
+                        head: candidate.clone(),
+                        base: target.clone(),
+                        direct: binding.direct,
+                        declaration: PublicationValidation::of(&judgement.declaration.validate),
+                        scope,
+                    },
+                )
+            })
+            .transpose();
+        let field;
+        match &binding {
+            Ok(Some(path)) => {
+                field = path.to_string_lossy();
+                fields.push(("binding", &field));
+            }
+            Err(Error::ValidateValue {
+                read:
+                    read @ ("publication-tools" | "publication-classification" | "publication-binding"),
+                field: "cause",
+                value,
+            }) => {
+                fields.push(("binding-read", read));
+                fields.push(("binding-error", value));
+            }
+            Err(Error::ValidateUnreadable { read, .. }) => {
+                fields.push(("binding-read", read));
+                fields.push(("binding-error", "validate-unreadable"));
+            }
+            Err(error) => {
+                fields.push(("binding-error", error.key()));
+            }
+            Ok(None) => {}
+        }
+        return Err(unproved(&fields));
     }
-    let mut publication = vec!["--publish-candidate".to_owned(), candidate, base];
-    publication.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
-    Ok(Some(publication))
+    Ok(())
 }
 
 /// The publication can read managed rounds and the same standalone run
@@ -3167,6 +3831,13 @@ fn standing_validation(
         let id = stage.run_dir.as_deref().map(super::run_id_of);
         id.is_some_and(|id| !run_ids.contains(&id))
     }));
+    stages.retain(|stage| {
+        stage.outcome != Some(state::StageOutcome::Pass)
+            || stage
+                .proof
+                .as_ref()
+                .is_none_or(|proof| proof.publication_binding.is_none())
+    });
     let mut tree_of = |commit: &str| {
         let spec = format!("{commit}^{{tree}}");
         let args = ["rev-parse", "--verify", "--end-of-options", &spec];
@@ -3348,6 +4019,25 @@ fn run_resolved(
     }
     let preserve = matches!(r, RecordPush::Branch { preserve: true, .. });
     let worktree_roots = agent_runtime::settings::roots(&worktree)?;
+    if settings.roots.common != worktree_roots.common
+        && matches!(
+            r,
+            RecordPush::Branch {
+                preserve: false,
+                ..
+            } | RecordPush::Prepare { .. }
+                | RecordPush::Publish { .. }
+                | RecordPush::Checkpoint { .. }
+                | RecordPush::CheckShared { .. }
+                | RecordPush::CheckConflictRestack { .. }
+        )
+    {
+        return Err(selector_refusal(
+            &item,
+            &[("cause", "publisher-repository-mismatch")],
+        ));
+    }
+    let publication_cwd = settings.roots.project.as_path();
     if preserve {
         let common = &worktree_roots.common;
         if *common != settings.roots.common || worktree == *common {
@@ -3361,6 +4051,7 @@ fn run_resolved(
         mode: r.word(),
         exit: 0,
         head: None,
+        shared_check: None,
         live_round: None,
         attempt: None,
         reconciled: Vec::new(),
@@ -3375,9 +4066,80 @@ fn run_resolved(
     if let Some(doc) = &record {
         bind(doc, &item, &worktree)?;
     }
+    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     if let RecordPush::CheckShared { send, .. } = r {
+        let standalone = if record.is_none() {
+            state::load(&standalone_path)?.map(|snapshot| snapshot.doc)
+        } else {
+            None
+        };
+        let attempt = record
+            .as_ref()
+            .or(standalone.as_ref())
+            .and_then(|doc| doc.get("push_attempt"));
+        check_shared_repository(&item, &worktree, attempt, send)?;
         check_shared(settings, &worktree, &item, send, env)?;
+        let attempt_store = if record.is_some() {
+            path
+        } else {
+            &standalone_path
+        };
+        authorize_shared_head(attempt_store, &item, &worktree, send, locking)?;
         reply.head = Some(send.head.clone());
+        reply.shared_check = Some(SharedAnswer {
+            head: send.head.clone(),
+            reference: send.reference.clone(),
+            repository: send.repository.clone(),
+            base_ref: send.base_ref.clone(),
+            base_oid: send.base_oid.clone(),
+            expectation: send.expectation.clone(),
+            mode: send.mode,
+            attempt_id: send.attempt_id.clone(),
+        });
+        return Ok(reply);
+    }
+    if let RecordPush::ValidatePublication {
+        binding,
+        round,
+        run_id,
+        ..
+    } = r
+    {
+        if record.is_none()
+            || !crate::validate::publisher_is(settings, &worktree)?
+            || settings
+                .reads
+                .lane_origin
+                .as_ref()
+                .map_or(confined, |origin| {
+                    fs::canonicalize(origin).ok().as_ref() != Some(&worktree)
+                })
+        {
+            return Err(binding_refusal(&item, "validation-worker-required"));
+        }
+        let expected = read_binding(&worktree_roots.common, &item, &worktree, binding)?;
+        let id = expected.identity(binding)?;
+        let mut worker = settings.clone();
+        expected
+            .declaration
+            .apply(&mut worker.validate, expected.direct);
+        let comparison = crate::validate::PinnedComparison {
+            head: &expected.head,
+            base_ref: &expected.base.reference,
+            base: &expected.base.tip,
+            binding: &id,
+            direct: expected.direct,
+            scope: &expected.scope,
+            repository: expected.base.ci_repository(),
+        };
+        reply.validation = Some(crate::validate::entry::start_bound_publication(
+            &worker,
+            (&item, round, run_id),
+            &worktree,
+            comparison,
+            env,
+            locking,
+        )?);
         return Ok(reply);
     }
     let checkpoint = match r {
@@ -3396,11 +4158,29 @@ fn run_resolved(
         {
             return Err(refuse("checkpoint-options", &[("issue", &item)]));
         }
+        RecordPush::Branch { args, .. }
+        | RecordPush::Checkpoint {
+            args, round: None, ..
+        } if args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--expect-base"
+                    | "--expect-publication"
+                    | "--expect-head"
+                    | "--prepare-base"
+                    | "--to-base"
+                    | "--preserve-head"
+                    | "--require-shared-check"
+                    | "--record-attempt"
+            )
+        }) =>
+        {
+            return Err(refuse("publication-options", &[("issue", &item)]));
+        }
         _ => None,
     };
     // Keep the existing item-record writer. Callers without an item record
     // retain the same attempt fields beside their worktree's other push state.
-    let standalone_path = state::item_path(&git_dir.join("kendex-push-recovery"), &item);
     let standalone = if r.publishes() || matches!(r, RecordPush::Retry { .. }) {
         state::load(&standalone_path)?.map(|snapshot| snapshot.doc)
     } else {
@@ -3418,7 +4198,7 @@ fn run_resolved(
     {
         let prepared = match (base.as_deref(), head.as_deref()) {
             (None, None) => None,
-            (Some(base), Some(head)) if full_base_oid(base) && full_base_oid(head) => {
+            (Some(base), Some(head)) if publication_oid(base) && publication_oid(head) => {
                 Some((base, head))
             }
             _ => {
@@ -3484,8 +4264,7 @@ fn run_resolved(
             if let Some(send) = confirmed_send {
                 updated["head"] = json!(send.head);
                 updated["send"] = serde_json::to_value(&send)?;
-                reply.hold_evidence_unread =
-                    record_hold_evidence(&mut updated, &settings.roots.project, &worktree, &send);
+                reply.hold_evidence_unread = record_hold_evidence(&mut updated, &worktree, &send);
             }
             let landing = if state == "confirmed" && attempt.get("round").is_none() {
                 result.commit.as_deref()
@@ -3558,11 +4337,6 @@ fn run_resolved(
                 &[("issue", &item), ("branch", &branch)],
             ));
         }
-        let base = publication_base(&settings.roots.project, &worktree)
-            .map_err(|cause| refuse("preserve-base-unread", &[("cause", &cause)]))?;
-        if base == format!("refs/remotes/origin/{branch}") {
-            return Err(refuse("preserve-branch-base", &[("branch", &branch)]));
-        }
     }
     match r {
         RecordPush::CheckLiveRound { landing, .. } => {
@@ -3622,29 +4396,40 @@ fn run_resolved(
             let Some(marker) = conflict_marker(&worktree, &item)? else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
-            if *candidate != head(&worktree)? || !full_base_oid(base) {
+            if *candidate != head(&worktree)? || !publication_oid(base) {
+                return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
+            }
+            let target = publication_target(
+                &settings.worktree_cli,
+                publication_cwd,
+                &worktree,
+                &item,
+                PublicationMode::Branch,
+            )?
+            .base();
+            if *base != target.tip {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
             let runs = files::runs(&worktree)?;
             let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
-            let validation =
-                match conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
-                {
-                    ConflictValidation::Owed => json!({"status": "owed"}),
-                    ConflictValidation::Unproved => json!({"status": "unproved"}),
-                    ConflictValidation::Passed(run) => json!({
-                        "status": if run.get("head") == candidate { "exact" } else { "reused" },
-                        "head": run.get("head"),
-                        "run_dir": run.dir,
-                    }),
-                };
+            let validation = match conflict_candidate(
+                &worktree, &runs, &marker, candidate, &target, &judged, env,
+            )? {
+                ConflictValidation::Owed => json!({"status": "owed"}),
+                ConflictValidation::Unproved => json!({"status": "unproved"}),
+                ConflictValidation::Passed(run) => json!({
+                    "status": if run.get("head") == candidate { "exact" } else { "reused" },
+                    "head": run.get("head"),
+                    "run_dir": run.dir,
+                }),
+            };
             reply.validation = Some(validation);
             return Ok(reply);
         }
         _ => {}
     }
     if let RecordPush::Publish { base, head, .. } = r
-        && (!full_base_oid(base) || !full_base_oid(head))
+        && (!publication_oid(base) || !publication_oid(head))
     {
         return Err(refuse("delivery-phase", &[("mode", "publish")]));
     }
@@ -3656,19 +4441,173 @@ fn run_resolved(
             _ => head(&worktree)?,
         },
     )?;
+    let delivery = judgement.delivery == crate::settings::Delivery::PushBase;
+    match r {
+        RecordPush::Branch { .. } if delivery && !preserve => {
+            return Err(refuse("delivery-phase", &[("phase", "missing")]));
+        }
+        RecordPush::Prepare { .. } | RecordPush::Publish { .. } if !delivery => {
+            return Err(refuse("delivery-phase", &[("delivery", "pr")]));
+        }
+        _ => {}
+    }
+    let target_mode = r
+        .publication_mode()
+        .expect("publication mode answered above");
+    let publication_cwd = if preserve {
+        worktree_roots.common.as_path()
+    } else {
+        publication_cwd
+    };
+    let target = publication_target(
+        &settings.worktree_cli,
+        publication_cwd,
+        &worktree,
+        &item,
+        target_mode,
+    )?;
+    if let RecordPush::Branch {
+        preserve_target: Some(expected),
+        ..
+    } = r
+        && (!preserve || expected != &target)
+    {
+        return Err(refuse(
+            "preserve-branch-binding-changed",
+            &[("issue", &item)],
+        ));
+    }
+    let target_base = target.base();
+    let gate = if matches!(r, RecordPush::Checkpoint { .. }) || preserve {
+        crate::validate::Gate::Open
+    } else {
+        judged_base(settings, &judgement, &item, &worktree, &target_base)?
+    };
+    let selected = (target_base, gate);
+    if preserve {
+        let branch = git(&worktree, "current-branch", &["branch", "--show-current"])
+            .map_err(|cause| refuse("preserve-branch-unread", &[("cause", &cause)]))?;
+        if target.base_ref == format!("refs/remotes/origin/{branch}") {
+            return Err(refuse("preserve-branch-base", &[("branch", &branch)]));
+        }
+    }
+    match r {
+        RecordPush::Prepare { .. } | RecordPush::Publish { .. }
+            if selected.1 == crate::validate::Gate::Conflict =>
+        {
+            return Err(selector_refusal(
+                &item,
+                &[
+                    ("cause", "declaration-conflict"),
+                    ("head", &judgement.commit),
+                ],
+            ));
+        }
+        RecordPush::Publish {
+            base,
+            branch,
+            repository,
+            base_ref,
+            head: prepared,
+            ..
+        } => {
+            let (target, gate) = &selected;
+            if branch
+                .as_deref()
+                .map_or(*gate != crate::validate::Gate::Open, |branch| {
+                    branch != target.branch()
+                })
+                || target.tip != *base
+                || repository
+                    .as_ref()
+                    .is_some_and(|repo| repo != &target.repository)
+                || base_ref
+                    .as_ref()
+                    .is_some_and(|reference| reference != &target.reference)
+            {
+                return Err(refuse(
+                    "delivery-base-changed",
+                    &[("base-ref", &target.reference), ("base", &target.tip)],
+                ));
+            }
+            let current = head(&worktree)?;
+            if current != *prepared {
+                return Err(refuse(
+                    "delivery-validate",
+                    &[("commit", prepared), ("head", &current)],
+                ));
+            }
+            let stored = record
+                .as_ref()
+                .or(standalone.as_ref())
+                .and_then(|doc| doc.get("prepared_publication"))
+                .and_then(|prepared| serde_json::from_value::<Receipt>(prepared.clone()).ok());
+            if stored
+                .is_none_or(|receipt| !receipt.matches_base(target) || receipt.commit != *prepared)
+            {
+                return Err(refuse(
+                    "delivery-prepare",
+                    &[("cause", "prepared-binding-unproved")],
+                ));
+            }
+        }
+        _ => {}
+    }
+    let binding_file = match r {
+        RecordPush::Branch { binding, .. } | RecordPush::Publish { binding, .. } => {
+            binding.as_deref()
+        }
+        _ => None,
+    };
+    let expected = if let Some(file) = binding_file {
+        let expected = read_binding(&worktree_roots.common, &item, &worktree, file)?;
+        if preserve
+            || expected.direct != delivery
+            || selected.1 != crate::validate::Gate::Held
+            || selected.0 != expected.base
+            || judgement.commit != expected.head
+            || settings.roots.project != expected.publisher
+            || PublicationValidation::of(&judgement.declaration.validate) != expected.declaration
+        {
+            return Err(binding_refusal(&item, "binding-changed"));
+        }
+        let scope = publisher_scope(
+            &judgement.declaration,
+            &worktree,
+            &expected.head,
+            &expected.base,
+            expected.direct,
+            env,
+        )?;
+        if scope != expected.scope {
+            return Err(binding_refusal(&item, "binding-scope-changed"));
+        }
+        Some((expected.identity(file)?, scope))
+    } else {
+        None
+    };
     let map = map_file(&worktree)?;
     let pending = map.with_file_name(PENDING);
     let conflict = match r {
         RecordPush::Branch { args, .. }
             if let Some(marker) = conflict_marker(&worktree, &item)? =>
         {
+            let (target, _) = &selected;
             let [flag, candidate, base] = args.as_slice() else {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             };
             if flag != "--publish-candidate"
                 || *candidate != judgement.commit
-                || !full_base_oid(base)
+                || !publication_oid(base)
+                || *base != target.tip
                 || preserve
+                || matches!(
+                    r,
+                    RecordPush::Branch {
+                        binding: Some(_),
+                        ..
+                    }
+                )
             {
                 return Err(refuse("restack-conflict-validation", &[("issue", &item)]));
             }
@@ -3678,7 +4617,7 @@ fn run_resolved(
                 &runs,
                 &marker,
                 candidate,
-                base,
+                target,
                 &judgement.declaration,
                 env,
             )?
@@ -3706,22 +4645,31 @@ fn run_resolved(
     };
     // Judged before the landing and the map are touched: a refusal leaves
     // the restack owing its head.
-    let worker_args = match r {
-        RecordPush::Branch {
-            args,
-            preserve: false,
-            ..
-        } if conflict.is_none() => worker_candidate(
+    if conflict.is_none()
+        && matches!(
+            r,
+            RecordPush::Branch {
+                preserve: false,
+                ..
+            } | RecordPush::Publish { .. }
+        )
+    {
+        worker_candidate(
             path,
-            settings,
             &judgement,
-            &item,
             &worktree,
             record.as_ref(),
-            args,
-        )?,
-        _ => None,
-    };
+            &selected,
+            WorkerBinding {
+                handoff: binding_file.is_none()
+                    && !confined
+                    && settings.roots.common == worktree_roots.common,
+                expected: expected.as_ref(),
+                direct: delivery,
+                env,
+            },
+        )?;
+    }
     // The hops a restack left are reconciled before the push, where nothing
     // new is stale yet; the run that validated the restacked head is kept
     // for the stage the push records once it lands.
@@ -3767,24 +4715,17 @@ fn run_resolved(
     } else {
         None
     };
-    let base_delivery = judgement.delivery == crate::settings::Delivery::PushBase;
-    match r {
-        RecordPush::Branch { .. } if base_delivery && !preserve => {
-            return Err(refuse("delivery-phase", &[("phase", "missing")]));
-        }
-        RecordPush::Prepare { .. } | RecordPush::Publish { .. } if !base_delivery => {
-            return Err(refuse("delivery-phase", &[("delivery", "pr")]));
-        }
-        _ => {}
-    }
     let common = &settings.roots.common;
     let cli = &settings.worktree_cli;
+    let branch = selected.0.branch();
     if let RecordPush::Prepare { .. } = r {
         let push = prepare_once(
             settings,
+            publication_cwd,
             &worktree,
             &item,
             &map.with_file_name(FOLD_MESSAGE),
+            &target,
         )?;
         let integrated = push.status == PushStatus::Failed
             && push
@@ -3808,18 +4749,35 @@ fn run_resolved(
             PushStatus::Unknown => reply.exit = UNKNOWN_EXIT,
             PushStatus::Failed => reply.exit = exit.unwrap_or(1),
             PushStatus::Confirmed => {
-                reply.prepared = Some(receipt(&stdout, "prepared-base: ").ok_or_else(|| {
-                    refuse(
-                        "delivery-prepare",
-                        &[("worktree", &worktree.display().to_string())],
-                    )
-                })?);
+                let base = &selected.0;
+                let prepared = receipt(&stdout, "prepared-base: ")
+                    .filter(|prepared| prepared.matches_base(base))
+                    .ok_or_else(|| {
+                        refuse(
+                            "delivery-prepare",
+                            &[("worktree", &worktree.display().to_string())],
+                        )
+                    })?;
+                let store = if record.is_some() {
+                    path
+                } else {
+                    if standalone.is_none() {
+                        record::create_document(&standalone_path, &Document::new())?;
+                    }
+                    &standalone_path
+                };
+                mark_prepared(store, &prepared, locking)?;
+                reply.prepared = Some(prepared);
             }
         }
         return Ok(reply);
     }
     let mut args = match r {
-        RecordPush::Branch { .. } if preserve => vec!["--preserve-head".to_owned()],
+        RecordPush::Branch { .. } if preserve => vec![
+            "--preserve-head".to_owned(),
+            "--expect-head".to_owned(),
+            current.clone(),
+        ],
         RecordPush::Checkpoint {
             round: Some(round), ..
         } => {
@@ -3829,21 +4787,26 @@ fn run_resolved(
                 round.head.clone(),
             ]
         }
-        RecordPush::Branch { args, .. } | RecordPush::Checkpoint { args, .. } => {
-            worker_args.clone().unwrap_or_else(|| args.clone())
+        RecordPush::Branch { args, .. } => {
+            let (target, gate) = &selected;
+            if *gate == crate::validate::Gate::Held && !manual_conflict {
+                let mut pinned = vec![
+                    "--publish-candidate".to_owned(),
+                    judgement.commit.clone(),
+                    target.tip.clone(),
+                ];
+                pinned.extend(args.iter().filter(|arg| *arg != "--no-rebase").cloned());
+                pinned
+            } else {
+                args.clone()
+            }
         }
+        RecordPush::Checkpoint { args, .. } => args.clone(),
         RecordPush::Publish {
             base,
             head: prepared,
             ..
         } => {
-            let at = head(&worktree)?;
-            if at != *prepared {
-                return Err(refuse(
-                    "delivery-validate",
-                    &[("commit", prepared), ("head", &at)],
-                ));
-            }
             let tier = record
                 .as_ref()
                 .and_then(|d| d.get("tier"))
@@ -3858,7 +4821,8 @@ fn run_resolved(
             let common = &worktree_roots.common;
             let chain_proves =
                 tier == "micro" && Stages::read(common, flags.private_env)?.runs(Stage::GitHooks);
-            if !chain_proves
+            if selected.1 == crate::validate::Gate::Open
+                && !chain_proves
                 && !standing_validation(
                     path,
                     record.as_ref(),
@@ -3883,17 +4847,21 @@ fn run_resolved(
                     locking,
                 )?);
             }
-            let after = head(&worktree)?;
-            if after != *prepared {
-                return Err(refuse(
-                    "delivery-validate",
-                    &[("commit", prepared), ("head", &after)],
-                ));
-            }
-            vec!["--to-base".to_owned(), base.clone()]
+            vec![
+                "--to-base".to_owned(),
+                base.clone(),
+                "--expect-head".to_owned(),
+                prepared.clone(),
+            ]
         }
         _ => unreachable!("the read-only modes answered above"),
     };
+    args.extend([
+        "--expect-base".to_owned(),
+        target.base_oid.clone(),
+        "--expect-publication".to_owned(),
+        target.expectation.clone(),
+    ]);
     let name = format!("push-attempt-{}", env.round_id());
     let (store_path, previous) = if record.is_some() {
         (path, latest)
@@ -3908,6 +4876,30 @@ fn run_resolved(
         "id": name, "state": "attempted", "mode": r.word(), "receipt": name, "at": env.now_secs,
         "preserve": preserve,
     });
+    let reference = match r {
+        RecordPush::Publish { .. } => format!("refs/heads/{branch}"),
+        RecordPush::Checkpoint {
+            round: Some(round), ..
+        } => round.reference(&item),
+        _ => git(
+            &worktree,
+            "current-branch",
+            &["symbolic-ref", "--quiet", "HEAD"],
+        )
+        .map_err(|_| refuse("publication-ref-unread", &[("issue", &item)]))?,
+    };
+    if publication_branch(&reference).is_none() {
+        return Err(refuse("publication-ref-unread", &[("issue", &item)]));
+    }
+    let plan = PublicationPlan {
+        worktree: worktree.clone(),
+        mode: target_mode,
+        reference,
+        target,
+        authorized_head: (target_mode != PublicationMode::Branch).then_some(current.clone()),
+    };
+    attempt["publication_repository"] = json!(plan.target.repository);
+    attempt["publication_plan"] = serde_json::to_value(&plan)?;
     if let Some(round) = checkpoint {
         attempt["round"] = serde_json::to_value(round)?;
     }
@@ -3922,27 +4914,23 @@ fn run_resolved(
         None,
         locking,
     )?;
-    let cwd = if preserve { common } else { &worktree };
+    let cwd = publication_cwd;
     // A retiring lane can save its branch after its watch has stopped
     // reading that mailbox. Preservation does not deliver the change.
-    let shared_check = if preserve {
-        Ok(false)
-    } else {
-        seed_shared_check(&attempt_path, path, settings, flags, &worktree, &item)
-    };
-    let mut push = match shared_check.and_then(|seeded| {
-        let pushed = if seeded {
-            require_shared_check(cli, cwd, &item)
-                .and_then(|()| push_once(cli, cwd, &worktree, &args, preserve))
-        } else {
-            push_once(cli, cwd, &worktree, &args, preserve)
-        };
-        if seeded && pushed.is_err() {
+    let mut push = match (|| {
+        if preserve {
+            return push_once(cli, cwd, &worktree, &args, true);
+        }
+        let context = seed_shared_check(&attempt_path, path, settings, flags, &item)?;
+        args.extend(["--require-shared-check".to_owned(), context]);
+        let pushed = require_shared_check(cli, cwd, &item)
+            .and_then(|()| push_once(cli, cwd, &worktree, &args, false));
+        if pushed.is_err() {
             fs::remove_file(&attempt_path)
                 .map_err(|e| agent_runtime::Error::io("push-attempt-remove", &attempt_path, e))?;
         }
         pushed
-    }) {
+    })() {
         Ok(push) => push,
         Err(e) => {
             attempt["state"] = json!("failed");
@@ -3955,6 +4943,28 @@ fn run_resolved(
         let sidecar = AttemptReceipt::read(&attempt_path)?;
         let send = match &sidecar {
             Some(AttemptReceipt::Sending(send)) => {
+                let recorded = loaded(store_path)?.doc;
+                let active = recorded
+                    .get("push_attempt")
+                    .filter(|attempt| {
+                        attempt_id(attempt) == Some(name.as_str())
+                            && attempt["state"] == "attempted"
+                    })
+                    .ok_or_else(|| unsettled("publication-binding-unproved"))?;
+                let authorized = PublicationPlan::recorded(active)?;
+                if authorized.worktree != plan.worktree
+                    || authorized.mode != plan.mode
+                    || authorized.reference != plan.reference
+                    || authorized.target != plan.target
+                    || plan
+                        .authorized_head
+                        .as_ref()
+                        .is_some_and(|head| authorized.authorized_head.as_ref() != Some(head))
+                {
+                    return Err(unsettled("publication-binding-mismatch"));
+                }
+                authorized.check_receipt(&worktree, send)?;
+                attempt["publication_plan"] = serde_json::to_value(authorized)?;
                 attempt["head"] = json!(send.head);
                 attempt["send"] = serde_json::to_value(send)?;
                 if (push.status == PushStatus::Failed && !definitive_rejection(&push, send))
@@ -3974,9 +4984,12 @@ fn run_resolved(
         if push.status == PushStatus::Confirmed
             && let RecordPush::Publish { base, head, .. } = r
         {
-            if let Some(delivery) = receipt(&push.stdout, "pushed-base: ")
-                .filter(|d| d.at.is_some() && d.before == *base && d.commit == *head)
-            {
+            if let Some(delivery) = receipt(&push.stdout, "pushed-base: ").filter(|d| {
+                d.at.is_some()
+                    && d.before == *base
+                    && d.commit == *head
+                    && d.matches_base(&selected.0)
+            }) {
                 reply.delivery = Some(delivery);
             } else {
                 push.status = PushStatus::Unknown;
@@ -4005,8 +5018,7 @@ fn run_resolved(
             }
         }
         if let Some(send) = send {
-            reply.hold_evidence_unread =
-                record_hold_evidence(&mut attempt, &settings.roots.project, &worktree, send);
+            reply.hold_evidence_unread = record_hold_evidence(&mut attempt, &worktree, send);
         }
         mark_attempt(
             store_path,

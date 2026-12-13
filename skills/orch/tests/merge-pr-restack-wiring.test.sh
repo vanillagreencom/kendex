@@ -8,6 +8,7 @@
 # library and references the runtime never names.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib/git-env.sh"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$TEST_DIR/../../.." && pwd)"
 RESTACK_DOC="$REPO_ROOT/skills/orch/workflows/merge-pr-restack.md"
@@ -78,7 +79,7 @@ make_worktree() { # NAME
   printf '%s\n' "$wt"
 }
 
-# live DOC NEEDLE WT BASE_BRANCH RUN_DIR — run the document's command with its
+# live DOC NEEDLE WT BASE_BRANCH RUN_DIR [PUBLISHER] — run the document's command with its
 # placeholders filled, under an environment carrying none of the caller's
 # DEV_VALIDATE_* settings, the worktree skill's push stood in by
 # $NETWORK_PUSH. The fixture repository links this checkout's skills where an
@@ -86,7 +87,7 @@ make_worktree() { # NAME
 # here from this checkout. The range run polls every second rather than the
 # default, which changes when its wait notices the end and nothing it runs.
 live() {
-  local line
+  local line cwd="${6:-$3}"
   line="$(command_at "$1" "$2")"
   [[ -n "$line" ]] || { printf 'live: no live command holds %s\n' "$2" >&2; return 1; }
   line="${line#*$'\t'}"
@@ -98,7 +99,10 @@ live() {
   line="${line//\[PUSH_REPLY\]/$5}"
   line="${line//\[ISSUE\]/KEN-1}"
   [[ "$2" != "$RANGE" && "$2" != *'--validate-mode ci'* ]] || line="$line --poll 1"
-  (cd "$3" && env -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD -u DEV_VALIDATE_BASE \
+  if [[ -n "${6:-}" ]]; then
+    line="${line/#"$RUNTIME "/"$RUNTIME --state-dir $(printf '%q' "$3/tmp") "}"
+  fi
+  (cd "$cwd" && env -u DEV_VALIDATE_CMD -u DEV_VALIDATE_RANGE_CMD -u DEV_VALIDATE_BASE \
     -u DEV_VALIDATE_CLASS -u DEV_VALIDATE_DOCS_ONLY -u DEV_VALIDATE_PATHS -u WORKTREE_DEFAULT_BRANCH \
     -u ORCH_STATE_DIR -u ORCH_PR_ORDER "${INSTALL[@]}" WORKTREE_CLI="$NETWORK_PUSH" "$BASH" -c "set -u; $line")
 }
@@ -113,10 +117,24 @@ request_of() {
   ' "$1"
 }
 
+# Use the same fixture policy in a separate publisher checkout. The worker's
+# validation still runs in the candidate and writes its proof there.
+publisher_checkout() { # WT
+  local wt="$1" publisher="$1-publisher" settings
+  if [[ ! -d "$publisher" ]]; then
+    git -C "$wt" worktree add -q --detach "$publisher" origin/main || return
+    install_skills "$publisher" || return
+  fi
+  for settings in .env.local kendex.settings.toml; do
+    [[ ! -f "$wt/$settings" ]] || cp -- "$wt/$settings" "$publisher/$settings" || return
+  done
+  printf '%s\n' "$publisher"
+}
+
 # op_live DOC NAME WT RUN_DIR — write the request the document names for
 # [WT_PATH]/tmp/NAME-[ISSUE].json, then run the fence that sends it.
 op_live() {
-  local request
+  local request publisher='' path="$PATH"
   request="$(request_of "$1" "[WT_PATH]/tmp/$2-[ISSUE].json")"
   [[ -n "$request" ]] || { printf 'op_live: no request for %s\n' "$2" >&2; return 1; }
   request="${request//\[WT_PATH\]/$3}"
@@ -128,7 +146,15 @@ op_live() {
   request="${request//\[EXPECTED_REF\]/${RESTACK_EXPECTED_REF:--}}"
   mkdir -p "$3/tmp"
   printf '%s\n' "$request" > "$3/tmp/$2-KEN-1.json"
-  live "$1" "orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/$2-[ISSUE].json" "$3" - "$4"
+  case "$2" in
+    restack-push|restack-push-retry|restack-conflict-check|restack-conflict-push)
+      publisher="$(publisher_checkout "$3")" || return
+      ;;
+  esac
+  if git -C "$3" config --get fixture.repository >/dev/null; then
+    path="$TMP_ROOT/ci-bin:$path"
+  fi
+  PATH="$path" live "$1" "orch-runtime op --item [ISSUE] --request [WT_PATH]/tmp/$2-[ISSUE].json" "$3" - "$4" "$publisher"
 }
 
 # state_read WT POINTER JQ — the item record's value at POINTER under WT/tmp,
@@ -140,33 +166,71 @@ state_read() {
 fixture_failed() { echo "merge-pr-restack-wiring: fixture=failed step=$1" >&2; exit 1; }
 
 NETWORK_PUSH="$TMP_ROOT/network-push"
-printf '%s\n' "$REPO_ROOT/skills/worktree/scripts/worktree" > "$TMP_ROOT/worktree-reader"
+# The shim provides the fixture's target and sends to its bare repository.
+# Orch still authorizes the exact send and records the receipt.
 cat > "$NETWORK_PUSH" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ "$1" == push-read-trusted ]]; then
-  read -r reader < "${BASH_SOURCE[0]%/*}/worktree-reader"
-  exec "$reader" "$@"
+if [[ "$1:$2" == push:--help ]]; then
+  printf '%s\n' 'Managed attempt capability: shared-check-v2.'
+  exit
 fi
-[[ "$1" == push ]]
+verb="$1"
 wt="$2"
 shift 2
+origin="$wt/tmp/fixture-origin.git"
+base_ref=refs/remotes/origin/main
+base="$(git -C "$wt" rev-parse --verify "$base_ref")"
+repository="$(git -C "$wt" config --get fixture.repository)" ||
+  repository="local:$(printf '%s' "$origin" | git -C "$wt" hash-object --stdin)"
+expectation="$(printf '%s\n' "$repository" "$base_ref" "$origin" | git -C "$wt" hash-object --stdin)"
+case "$verb" in
+  publication-target)
+    [[ $# -eq 1 && "$1" == branch ]]
+    jq -cn --arg repository "$repository" --arg base_ref "$base_ref" --arg base_oid "$base" \
+      --arg expectation "$expectation" --arg origin "$origin" \
+      '{version:1,repository:$repository,base_ref:$base_ref,base_oid:$base_oid,expectation:$expectation,repositories:[$origin]}'
+    exit
+    ;;
+  publication-read)
+    [[ $# -eq 5 && "$1" == branch && "$2" == "$repository" && "$3" == "$base_ref" && "$5" == "$origin" ]]
+    oid="$(git -C "$origin" rev-parse --verify "$4")"
+    jq -cn --arg oid "$oid" '{version:1,oids:[$oid]}'
+    exit
+    ;;
+  push) ;;
+  *) exit 2 ;;
+esac
 receipt=
 candidate=
+expected_base=
+expected_publication=
+shared_check=
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --record-attempt) [[ $# -ge 2 && -z "$receipt" ]] || exit 2; receipt="$2"; shift 2 ;;
+    --require-shared-check)
+      [[ $# -ge 2 && -z "$shared_check" ]] || exit 2
+      shared_check="$2"
+      shift 2
+      ;;
     --set-upstream) shift ;;
+    --expect-base) [[ $# -ge 2 && -z "$expected_base" ]] || exit 2; expected_base="$2"; shift 2 ;;
+    --expect-publication)
+      [[ $# -ge 2 && -z "$expected_publication" ]] || exit 2
+      expected_publication="$2"
+      shift 2
+      ;;
     --publish-candidate)
       [[ $# -ge 3 && -z "$candidate" ]] || exit 2
-      [[ "$2" == "$(git -C "$wt" rev-parse HEAD)" && "$3" == "$(git -C "$wt" rev-parse origin/main)" ]] || exit 2
+      [[ "$2" == "$(git -C "$wt" rev-parse HEAD)" && "$3" == "$base" ]] || exit 2
       candidate="$2"
       shift 3
       ;;
     *) exit 2 ;;
   esac
 done
-[[ -n "$receipt" ]]
+[[ -n "$receipt" && -n "$shared_check" && "$expected_base" == "$base" && "$expected_publication" == "$expectation" ]]
 if [[ "${NETWORK_PUSH_REWRITE:-}" == 1 ]]; then
   printf 'push\n' >> "$wt/tmp/network-pushes"
   old="$(git -C "$wt" rev-parse HEAD)"
@@ -175,16 +239,32 @@ if [[ "${NETWORK_PUSH_REWRITE:-}" == 1 ]]; then
   map="$(git -C "$wt" rev-parse --path-format=absolute --git-path kendex-rebase-map)"
   printf 'rebase-hop:\nrebase-map: %s %s\n' "$old" "$new" > "$map"
 fi
-origin="$wt/tmp/fixture-origin.git"
+head="$(git -C "$wt" rev-parse HEAD)"
+ref="$(git -C "$wt" symbolic-ref HEAD)"
+jq -e --argjson context "$shared_check" '.shared_check == $context' "$receipt" >/dev/null
+state_dir="$(jq -er '.state_dir' <<<"$shared_check")"
+item_file="$(jq -er '.item_file' <<<"$shared_check")"
+identity="$(jq -cn --arg head "$head" --arg ref "$ref" --arg repository "$repository" \
+  --arg base_ref "$base_ref" --arg base_oid "$base" --arg expectation "$expectation" --arg attempt_id "${receipt##*/}" \
+  '{head:$head,ref:$ref,repository:$repository,base_ref:$base_ref,base_oid:$base_oid,
+    expectation:$expectation,attempt_id:$attempt_id,mode:"branch"}')"
+request="$(jq -cn --arg worktree "$wt" --arg origin "$origin" --argjson identity "$identity" \
+  '{op:"record-push",mode:"check-shared",worktree:$worktree,send:($identity + {
+    repositories:[$origin],transport:{kind:"branch"}})}')"
+answer="$("$ORCH_RUNTIME_BINARY" --state-dir "$state_dir" op --file "$item_file" --request-json "$request")"
+jq -e --argjson identity "$identity" '.ok and .result.shared_check == $identity' <<<"$answer" >/dev/null
 if [[ ! -d "$origin" ]]; then
   git init -q --bare "$origin"
   git -C "$origin" config gc.auto 0
   git -C "$origin" config maintenance.auto false
 fi
-head="$(git -C "$wt" rev-parse HEAD)"
-ref="$(git -C "$wt" symbolic-ref HEAD)"
+observed_tip="$(git -C "$origin" rev-parse --verify -q "$ref")" || [[ $? == 1 ]]
 jq -cn --arg head "$head" --arg ref "$ref" --arg origin "$origin" --argjson publisher "$$" \
-  '{version:1,phase:"sending",publisher:$publisher,repositories:[$origin],observations:[],ref:$ref,head:$head,lease:null,before:""}' > "$receipt"
+  --arg repo "$repository" --arg base_ref "$base_ref" --arg base_oid "$base" \
+  --arg expectation "$expectation" --arg observation "$observed_tip" \
+  '{version:1,phase:"sending",publisher:$publisher,repositories:[$origin],observations:[$observation],
+    ref:$ref,head:$head,lease:null,before:"",publication_repository:$repo,base_ref:$base_ref,base_oid:$base_oid,
+    expectation:$expectation}' > "$receipt"
 git -C "$wt" push -q "$origin" "${candidate:-$head}:$ref"
 SH
 chmod +x "$NETWORK_PUSH"
@@ -259,6 +339,9 @@ assert_eq "$(cat "$WT/tmp/network-pushes")" push 'recording the second run never
 # The restack's real mode read and CI command use the same required-context
 # owner. This branch changes shell source so the classifier covers it.
 CI_WT="$(make_worktree ci-restack)" || fixture_failed ci-worktree
+# Keep the fake forge identity when preparing the local bare transport or
+# switching this fixture between CI and local validation.
+git -C "$CI_WT" config fixture.repository github.com/o/r
 # A declared queue path lets the real classifier prove this shell change has
 # no queue work. Undeclared queue paths cannot prove PR coverage, and the
 # queue list is read only under the per-push opt-back's reason.
@@ -302,7 +385,12 @@ case "$2" in
     printf '[{"type":"required_status_checks","parameters":{"required_status_checks":[{"context":"CI"},{"context":"other-only"}]}},{"type":"merge_queue"}]\n' ;;
   'repos/o/r/rules/branches/uncovered?per_page=100&page=1') printf '[]\n' ;;
   'repos/o/r/rules/branches/unreadable?per_page=100&page=1') printf 'gh: HTTP 503\n' >&2; exit 1 ;;
-  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered'|'repos/o/r/branches/other') printf '{"name":"main","commit":{"sha":"0000000000000000000000000000000000000000","commit":{"committer":{"date":"2026-01-01T00:00:00Z"}}},"protected":true,"protection":{"enabled":true,"required_status_checks":{"enforcement_level":"off","contexts":[],"checks":[]}}}\n' ;;
+  'repos/o/r/branches/main'|'repos/o/r/branches/uncovered'|'repos/o/r/branches/other')
+    branch="${2##*/}"
+    tip="$(git rev-parse --verify -q "refs/remotes/origin/$branch")" || tip=0000000000000000000000000000000000000000
+    jq -cn --arg name "$branch" --arg tip "$tip" \
+      '{name:$name,commit:{sha:$tip,commit:{committer:{date:"2026-01-01T00:00:00Z"}}},
+        protected:true,protection:{enabled:true,required_status_checks:{enforcement_level:"off",contexts:[],checks:[]}}}' ;;
   *) exit 9 ;;
 esac
 SH
@@ -577,7 +665,6 @@ TOML
     [[ ! -e "$pending_path" ]] || fixture_failed reuse-pending-cleared
     reuse_attempt="$(jq -er '.result.attempt.id' <<<"$reuse_push")"
     reuse_ref="$(git -C "$REUSE_WT" symbolic-ref HEAD)"
-    git -C "$REUSE_WT" remote add origin "$REUSE_WT/tmp/fixture-origin.git"
     retry="$(RESTACK_ATTEMPT_ID="$reuse_attempt" RESTACK_EXPECTED_REF="$reuse_ref" candidate_op restack-push-retry)" || {
       printf '%s\n' "$retry" >&2
       fixture_failed reuse-retry

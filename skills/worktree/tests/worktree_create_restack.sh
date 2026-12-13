@@ -500,6 +500,16 @@ step() {
       git -C "$ROOT/upstream" push -q origin main
       ;;
     offline-origin) mv -- "$ROOT/origin.git" "$ROOT/origin.offline" ;;
+    legacy-binding-without-origin)
+      git -C "$WT" config --worktree --unset kendex-restack.publicationRepository
+      git -C "$WT" config --worktree --unset kendex-restack.publicationRef
+      git -C "$MAIN" config --remove-section remote.origin
+      ;;
+    replace-origin)
+      GIT_ALLOW_PROTOCOL=file git clone -q --bare -c gc.auto=0 -c maintenance.auto=false \
+        -- "$ROOT/origin.git" "$ROOT/replacement.git"
+      git -C "$MAIN" remote set-url origin "$ROOT/replacement.git"
+      ;;
     secondary-work)
       git init -q --bare "$ROOT/secondary.git"
       git -C "$ROOT/secondary.git" config gc.auto 0
@@ -761,6 +771,7 @@ restack_keys() {
       originalhead) key=orig; value="$(oid_name "$value")" ;;
       baseoid) key=base; value="$(oid_name "$value")" ;;
       authorizedhead) key=authorized; value="$(oid_name "$value")" ;;
+      publicationrepository|publicationref) continue ;;
       # The consumption rows exercise the attestation. A mismatched or orphan
       # field still appears in the state and fails the row.
       mappedhead) [[ -n "$authorized" && "$authorized" == "$value" ]] && continue ;;
@@ -911,6 +922,7 @@ err_text() {
     orphan-moved) printf 'worktree-restack-orphan-moved: <wt>' ;;
     unreattachable) printf 'worktree-restack-reattach-failed: <wt>' ;;
     remote-moved) printf 'worktree-restack-remote-moved: origin/topic' ;;
+    remote-unavailable) printf 'worktree-restack-remote-unavailable: origin/topic' ;;
     setup-warning) printf 'worktree-config-path-invalid: WORKTREE_MKDIRS=../outside;worktree-restack-setup-failed: <wt>' ;;
     ambiguous) printf 'worktree-rebase-map-ambiguous: twin subject' ;;
     map-unreadable) printf 'worktree-restack-map-unreadable: <wt>' ;;
@@ -945,11 +957,12 @@ guarded reuse keeps the published head when a secondary with its own work is una
 --keep-on-conflict with --restack is refused before any mutation, even beside --reuse|conflict|create topic --reuse --restack --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --keep-on-conflict without --reuse is refused before any mutation|conflict|create topic --keep-on-conflict|1|-|keep-mode|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 a merged branch is kept as it stands and rebased by nothing|conflict merged-pr|create topic --reuse|0|wt|reuse-merged|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
---restack on a merged branch refuses rather than pausing in a conflict with its own merge|conflict merged-pr|create topic --restack|1|-|reuse-merged|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
+--restack on the bound local repository reaches its own rebase conflict|conflict merged-pr|create topic --restack|1|-|paused|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:bound remote=- map=unmapped
 a merge lookup that cannot answer is recorded and the rebase still runs|conflict gh-fail|create topic --reuse|1|-|merge-unverified+aborted|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=- map=-
 --restack over a published branch pauses in the conflict with a bound token|conflict publish|create topic --restack|1|-|paused|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,orig:pre,base:base,pending:true,token:bound remote=pre map=unmapped
 --restack over an unpublished branch pauses with no remote lease|conflict|create topic --restack|1|-|paused|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:bound remote=- map=unmapped
 a paused restack from before token binding is refused|conflict publish restack unbind|restack continue topic|1|-|refusal:pending-marker-missing|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,orig:pre,base:base remote=pre map=unmapped
+a paused legacy restack remains abortable after origin is removed|conflict publish restack legacy-binding-without-origin|restack abort topic|0|aborted|-|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=pre map=-
 a tampered sequencer token is refused|conflict publish restack tamper-token|restack continue topic|1|-|refusal:token-mismatch|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,orig:pre,base:base,pending:true,token:unbound remote=pre map=unmapped
 a record naming another branch is refused|conflict publish restack wrong-branch|restack skip topic|1|-|refusal:rebase-mismatch|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:unrelated-branch,expected:pre,orig:pre,base:base,pending:true,token:bound remote=pre map=unmapped
 continue over an unresolved conflict reports the conflict, not unstaged changes|conflict restack|restack continue topic|1|-|conflicts|engine=rebase branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:bound remote=- map=unmapped
@@ -981,6 +994,7 @@ abort with HEAD checked out off the recorded base restores the branch|conflict r
 abort after a hand quit refuses to force the checkout over the unmerged index|conflict restack raw-quit|restack abort topic|1|-|unreattachable|engine=none branch=detached head=base ahead=0 dirty=UU file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:-,orig:pre,base:base,pending:true,token:unbound remote=- map=unmapped
 a foreign repository carrying the keys is refused and untouched|conflict foreign|restack abort @outsider|1|-|refusal:unregistered|engine=none branch=main head=pre ahead=- dirty=- tree=file.txt:outside restack=pending:true,branch:main,orig:pre remote=- map=-
 remote movement while paused refuses continue and leaves the remote alone|conflict publish restack resolve move-remote|restack continue topic|1|-|remote-moved|engine=rebase branch=detached head=base ahead=0 dirty=M  file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,orig:pre,base:base,pending:true,token:bound remote=external map=unmapped
+another repository with the same tip cannot authorize continuation|conflict publish restack resolve replace-origin|restack continue topic|1|-|remote-unavailable|engine=rebase branch=detached head=base ahead=0 dirty=M  file.txt tree=file.txt:main-side,other.txt:orig restack=remote:origin,branch:topic,expected:pre,orig:pre,base:base,pending:true,token:bound remote=pre map=unmapped
 abort succeeds under a setup config that no longer applies|conflict publish restack resolve move-remote bad-mkdirs|restack abort topic|0|aborted|setup-warning|engine=none branch=topic head=pre ahead=1 dirty=- tree=file.txt:feature,other.txt:orig restack=- remote=external map=-
 remote movement after authorization fails the exact lease|clean restack move-remote|push topic|1|-|skip-rebase+lease-rejected|engine=none branch=topic head=end ahead=1 dirty=- tree=feature.txt:feature,file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:head remote=external map=1
 a local rewrite is not covered by prior authorization|clean restack local-rewrite|push topic|1|-|not-contained|engine=none branch=topic head=end ahead=1 dirty=- tree=file.txt:orig,main-advanced.txt:advanced,other.txt:orig restack=remote:origin,branch:topic,expected:pre,authorized:restacked remote=pre map=1r
@@ -1042,6 +1056,12 @@ while IFS='|' read -r label fixture command rc out err want_state; do
   # from the same renderer the err column's map: spec draws its lines from.
   want_state="${want_state% map=*} map=$(map_file_text "${want_state##* map=}")"
   assert_eq "$(run "$command")" "rc=$rc out=$(out_text "$out") err=$(err_text "$err") $want_state" "$label"
+  if [[ "$fixture" == 'conflict publish' && "$command" == 'create topic --restack' ]]; then
+    origin_dir="$(cd -- "$ROOT/origin.git" && pwd -P)"
+    origin_id="$(printf '%s' "$origin_dir" | git -C "$MAIN" hash-object --stdin)"
+    assert_eq "$(git -C "$WT" config --worktree --get kendex-restack.publicationRepository)" "local:$origin_id" "paused restack records the bound repository"
+    assert_eq "$(git -C "$WT" config --worktree --get kendex-restack.publicationRef)" refs/heads/topic "paused restack records the exact item ref"
+  fi
   if [[ "${command%% *}" == recover-park ]]; then
     backup_ref="refs/heads/recovery/topic-park-${PRE:0:12}"
     backup_oid="$(git --git-dir="$PARK_ORIGIN" rev-parse -q --verify "$backup_ref" || true)"
@@ -1076,7 +1096,9 @@ while IFS='|' read -r label fixture command rc out err want_state; do
     case "$fixture" in *' park-foreign-lease'|*' park-own-lease') session_harness_stop "$ROOT/harness" ;; esac
     if [[ "$fixture" == park ]]; then
       park_rc=0
-      (cd "$MAIN" && "$WORKTREE_SCRIPT" create topic --restack && "$WORKTREE_SCRIPT" push topic) >"$ROOT/park-followup" 2>&1 || park_rc=$?
+      (cd "$MAIN" && export PATH="$SUITE_PATH"
+        "$WORKTREE_SCRIPT" create topic --restack && "$WORKTREE_SCRIPT" push topic
+      ) >"$ROOT/park-followup" 2>&1 || park_rc=$?
       [[ "$park_rc" == 0 ]] || cat "$ROOT/park-followup"
       assert_eq "$park_rc" 0 "the next guarded restack and push succeed"
       assert_eq "$(remote_oid)" "$(git -C "$WT" rev-parse HEAD)" "the branch publishes the rewritten local head"

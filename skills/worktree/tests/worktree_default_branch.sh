@@ -134,9 +134,9 @@ mutant uncalled '    resolve_default_branch || exit 1' '    :' \
 mutant eager-create '    [[ -z "$BRANCH" ]] || resolve_default_branch || exit 1' '    resolve_default_branch || exit 1' \
   '    if [[ -n "$BRANCH" && "$BRANCH" == "$DEFAULT_BRANCH" ]]; then'
 # shellcheck disable=SC2016 # each line is the script's own text, not expanded
-mutant authed '  if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
-  '  github_ownership_repo && github_read_auth; if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then' \
-  '    DEFAULT_BRANCH="$WORKTREE_DEFAULT_BRANCH"'
+mutant authed '  [[ -z "$DEFAULT_BRANCH" ]] || return 0' \
+  $'  [[ -z "$DEFAULT_BRANCH" ]] || return 0\n  github_ownership_repo && github_read_auth' \
+  '  if [[ -n "${WORKTREE_DEFAULT_BRANCH:-}" ]]; then'
 
 # --- the rows -------------------------------------------------------------------
 # Every row runs one verb in the main checkout with the row's environment and

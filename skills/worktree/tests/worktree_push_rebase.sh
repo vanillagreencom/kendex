@@ -432,6 +432,16 @@ step() {
         commit -q -m 'main: advanced elsewhere'
       git -C "$ROOT/other" push -q origin main
       ;;
+    unreachable-submodule)
+      make_repo "$ROOT/submodule"
+      git -C "$MAIN" -c protocol.file.allow=always submodule add -q "$ROOT/submodule" deps
+      git -C "$MAIN/deps" config gc.auto 0
+      git -C "$MAIN/deps" config maintenance.auto false
+      git -C "$MAIN" commit -qm 'base: add submodule'
+      git -C "$MAIN" push -q origin main
+      git -C "$MAIN/deps" remote set-url origin "$ROOT/unreachable.git"
+      git -C "$MAIN" config fetch.recurseSubmodules true
+      ;;
     repeated-base)
       cat >"$MAIN/repeated.txt" <<'EOF'
 first block
@@ -694,7 +704,7 @@ EOF
     unfixed-branch-key)
       step standalone
       mutant="$ROOT/pkg/worktree/scripts/lib/base-reading.sh"
-      mutant_from='"$branch queue" | "$branch strict" | "$branch no-queue")'
+      mutant_from='"$cache_key queue" | "$cache_key strict" | "$cache_key no-queue")'
       mutant_to='*" queue" | *" strict" | *" no-queue")'
       [[ "$(grep -cF -- "$mutant_from" "$mutant")" == 1 ]] || {
         echo "FIXTURE: the $1 arm was not unique in $mutant" >&2
@@ -883,7 +893,8 @@ state() {
 }
 
 # The command runs from the main checkout (or the row's directory) under the
-# row's PATH prefix and script; @wt names the worktree's path.
+# row's PATH prefix and script; @wt names the worktree's path and @base the
+# base observed at fixture setup.
 run() {
   if [[ "$REMOTE_FILE" == repeated.txt ]]; then
     git --git-dir="$ROOT/origin.git" show "refs/heads/$ISSUE:$REMOTE_FILE" >"$ROOT/remote-file-before"
@@ -893,6 +904,7 @@ run() {
   read -r -a argv <<<"$1"
   for i in "${!argv[@]}"; do
     [[ "${argv[i]}" == @wt ]] && argv[i]="$WT"
+    [[ "${argv[i]}" == @base ]] && argv[i]="$BASE"
     [[ "${argv[i]}" == @empty ]] && argv[i]=""
   done
   local -a env_pre=()
@@ -922,6 +934,7 @@ err_text() {
     skip-queue) printf 'worktree-rebase-skipped-queue: topic' ;;
     base-conflict) printf 'worktree-push-base-conflict: topic' ;;
     base-fetch-failed) printf 'worktree-push-base-fetch-failed: origin/main' ;;
+    expected-base-moved) printf 'worktree-push-candidate-base-conflict: origin/main' ;;
     map:*) printf 'worktree-rebase-count: %s' "${spec#map:}" ;;
     ambiguous) printf 'worktree-rebase-map-ambiguous: twin subject' ;;
     unmapped) printf 'worktree-push-rebase-unmapped: <end>' ;;
@@ -981,6 +994,204 @@ out_text() {
 
 # --- the rows ---------------------------------------------------------------------
 # label|fixture|command|rc|out|err|state
+# Guarded publication uses the real Git config reader and local commit graph.
+# The shim never delegates a send. It compares the plan at Git's boundary,
+# and services base reads exclusively from the local bare fixture.
+bound_transport_shims() {
+  mkdir -p "$ROOT/bin"
+  cat >"$ROOT/bin/git" <<'GIT'
+#!/usr/bin/env bash
+set -euo pipefail
+prefix=()
+args=("$@")
+for arg in "$@"; do
+  if [[ -n "$BOUND_MARKER" && "$arg" == *"$BOUND_MARKER"* ]]; then
+    touch "$BOUND_ROOT/credential-argument"
+    exit 128
+  fi
+done
+while [[ "${1:-}" == -* ]]; do
+  case "$1" in
+    -C|-c|--git-dir|--work-tree|--namespace) prefix+=("$1" "$2"); shift 2 ;;
+    *) prefix+=("$1"); shift ;;
+  esac
+done
+case "${1:-}" in
+  fetch)
+    refs=()
+    for arg in "$@"; do
+      case "$arg" in
+        +refs/heads/*:*|refs/heads/*:*) refs+=("$arg") ;;
+      esac
+    done
+    [[ ${#refs[@]} -gt 0 ]] || exit 128
+    printf '%s\n' "${refs[@]}" >>"$BOUND_ROOT/fetch.refs"
+    GIT_ALLOW_PROTOCOL=file exec "$BOUND_REAL_GIT" ${prefix[@]+"${prefix[@]}"} fetch \
+      --no-recurse-submodules --no-tags "$BOUND_ROOT/origin.git" "${refs[@]}"
+    ;;
+  ls-remote)
+    # --get-url is a config-only read. A lease probe sees an absent topic.
+    [[ "${2:-}" != --get-url ]] || exec "$BOUND_REAL_GIT" "${args[@]}"
+    exit 0
+    ;;
+  push)
+    touch "$BOUND_ROOT/send-planned"
+    if [[ -n "$BOUND_MARKER" ]]; then
+      # Model a child diagnostic containing userinfo without a real send.
+      printf 'fatal: fixture rejected https://%s@github.com/admitted/repo.git\n' "$BOUND_MARKER" >&2
+      exit 128
+    fi
+    printf '%s\n' "$@" >>"$BOUND_ROOT/send.argv"
+    shift
+    while [[ "${1:-}" == -* ]]; do shift; done
+    target="$1"
+    printf '%s\n' "$target" >>"$BOUND_ROOT/send.targets"
+    if urls="$("$BOUND_REAL_GIT" ${prefix[@]+"${prefix[@]}"} remote get-url --push --all "$target" 2>/dev/null)"; then
+      printf '%s\n' "$urls" >>"$BOUND_ROOT/send.urls"
+    else
+      "$BOUND_REAL_GIT" ${prefix[@]+"${prefix[@]}"} remote -v |
+        awk -F '\t' -v remote="$target" '$1 == remote && $2 ~ / \(push\)$/ {
+          sub(/ \(push\)$/, "", $2); print $2
+        }' >>"$BOUND_ROOT/send.urls"
+    fi
+    exit 0
+    ;;
+  send-pack|receive-pack|upload-pack|submodule|clone) exit 128 ;;
+esac
+GIT_ALLOW_PROTOCOL=file exec "$BOUND_REAL_GIT" "${args[@]}"
+GIT
+  cat >"$ROOT/bin/gh" <<'GH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}:${2:-}" in
+  repo:view) printf 'checkout/repo\n' ;;
+  api:repos/admitted/repo) printf 'admitted/repo\n' >>"$BOUND_ROOT/default.lookups"; printf 'release\n' ;;
+  api:repos/checkout/repo) printf 'checkout/repo\n' >>"$BOUND_ROOT/default.lookups"; printf 'main\n' ;;
+  api:repos/*/rules/branches/*) printf '[]\n' ;;
+  auth:status) exit 0 ;;
+  *) exit 1 ;;
+esac
+GH
+  cat >"$ROOT/bin/ssh" <<'SSH'
+#!/usr/bin/env bash
+# The equivalent SSH address is admitted through a config-only read.
+[[ "${1:-}" == -G && "${!#}" == github.com ]] || exit 128
+printf 'hostname github.com\nport 22\nuser git\n'
+SSH
+  chmod +x "$ROOT/bin/git" "$ROOT/bin/gh" "$ROOT/bin/ssh"
+}
+
+run_bound_candidate() (
+  cd "$MAIN"
+  unset GH_TOKEN GITHUB_TOKEN GH_BOT_TOKEN GH_HOST GH_REPO ORCH_GH_READ_TOKEN_FILE ORCH_LANE_GH_MODE
+  if [[ "$1" == lookup ]]; then unset WORKTREE_DEFAULT_BRANCH; else export WORKTREE_DEFAULT_BRANCH="$1"; fi
+  shift
+  export PATH="$ROOT/bin:$PATH" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+  export KENDEX_GITHUB_GIT_HTTPS_FALLBACK=never
+  export BOUND_ROOT="$ROOT" BOUND_REAL_GIT="$REAL_GIT" BOUND_MARKER="$bound_marker"
+  export GIT_TRACE="$ROOT/trace" GIT_TRACE2_EVENT="$ROOT/trace.events"
+  "$WORKTREE_SCRIPT" push "$WT" "$@" >"$ROOT/bound.out" 2>"$ROOT/bound.err"
+)
+
+bound_refusal() { # KEY STATUS CASE
+  assert_eq "$2" 1 "$3: guard refused"
+  assert_eq "$(sed -n "s/^$1: .*/$1/p" "$ROOT/bound.err")" "$1" "$3: named refusal"
+  assert_eq "$(test ! -e "$ROOT/send-planned" || printf planned)" "" "$3: no send planned"
+}
+
+echo '=== guarded publication transport binding ==='
+for bound_case in unproved equivalent mandatory-base lookup explicit-ref credentials; do
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file build "bound-$bound_case" pair fix
+  bound_transport_shims
+  bound_marker=""
+  bound_branch=main
+  bound_args=(--publish-candidate "$END" "$BASE")
+  case "$bound_case" in
+    unproved)
+      git -C "$MAIN" config remote.origin.receivepack fixture-unproved-receiver
+      ;;
+    equivalent)
+      git -C "$MAIN" remote set-url origin https://github.com/admitted/repo.git
+      git -C "$MAIN" remote set-url --push origin fixture-push:endpoint
+      git -C "$MAIN" config url.git@github.com:admitted/repo.insteadOf fixture-push:endpoint
+      # Git applies one rewrite to the configured URL. A new send must not
+      # pass the effective result back through this second rewrite.
+      git -C "$MAIN" config url.git@github.com:checkout/repo.insteadOf git@github.com:admitted/repo
+      ;;
+    mandatory-base)
+      git init -q --bare "$ROOT/bot.git"
+      git -C "$MAIN" config --add remote.origin.pushurl "$ROOT/origin.git"
+      git -C "$MAIN" config --add remote.origin.pushurl fixture-bot:push
+      git -C "$MAIN" config "url.$ROOT/bot.git.insteadOf" fixture-bot:push
+      ;;
+    lookup)
+      git -C "$MAIN" remote set-url origin https://github.com/checkout/repo.git
+      git -C "$MAIN" config url.https://github.com/admitted/repo.git.insteadOf https://github.com/checkout/repo.git
+      git --git-dir="$ROOT/origin.git" update-ref refs/heads/release "$BASE"
+      git --git-dir="$ROOT/origin.git" update-ref refs/heads/stable "$BASE"
+      bound_branch=lookup
+      ;;
+    explicit-ref)
+      git -C "$MAIN" config push.followTags true
+      git -C "$MAIN" config push.recurseSubmodules on-demand
+      ;;
+    credentials)
+      bound_marker="fixture-userinfo-$$"
+      git -C "$MAIN" remote set-url --push origin "https://$bound_marker@github.com/admitted/repo.git"
+      git -C "$MAIN" remote set-url origin https://github.com/admitted/repo.git
+      bound_args+=(--record-attempt "$ROOT/attempt.json")
+      ;;
+  esac
+  bound_rc=0
+  run_bound_candidate "$bound_branch" "${bound_args[@]}" || bound_rc=$?
+  case "$bound_case" in
+    unproved) bound_refusal worktree-push-base-destination-unread "$bound_rc" "$bound_case" ;;
+    equivalent)
+      assert_eq "$bound_rc" 0 "$bound_case: equivalent GitHub repository accepted"
+      assert_eq "$(cat "$ROOT/send.urls")" git@github.com:admitted/repo "$bound_case: Git uses the checked push endpoint"
+      assert_eq "$(grep -cFx origin "$ROOT/send.targets" || true)" 0 "$bound_case: send uses binding without resolving origin again"
+      ;;
+    mandatory-base)
+      bound_refusal worktree-push-base-destination-mismatch "$bound_rc" candidate
+      bound_rc=0
+      run_bound_candidate main --to-base "$BASE" || bound_rc=$?
+      bound_refusal worktree-push-base-destination-mismatch "$bound_rc" prepared-base
+      ;;
+    lookup)
+      assert_eq "$bound_rc" 0 "$bound_case: publication succeeds after lookup"
+      assert_eq "$(cat "$ROOT/default.lookups")" admitted/repo "$bound_case: branch read names the fetch repository"
+      assert_eq "$(sed -n 's/^+\{0,1\}refs\/heads\/\([^:]*\):.*/\1/p' "$ROOT/fetch.refs" | sort -u)" release "$bound_case: fetch uses the branch looked up"
+      : >"$ROOT/default.lookups"
+      : >"$ROOT/fetch.refs"
+      bound_rc=0
+      run_bound_candidate stable "${bound_args[@]}" || bound_rc=$?
+      assert_eq "$bound_rc" 0 "$bound_case: explicit branch can publish"
+      assert_eq "$(cat "$ROOT/default.lookups")" "" "$bound_case: explicit branch skips default lookup"
+      assert_eq "$(sed -n 's/^+\{0,1\}refs\/heads\/\([^:]*\):.*/\1/p' "$ROOT/fetch.refs" | sort -u)" stable "$bound_case: fetch uses explicit branch"
+      ;;
+    explicit-ref)
+      assert_eq "$bound_rc" 0 "$bound_case: guarded send accepted"
+      assert_eq "$(grep -E '^[0-9a-f]+:refs/' "$ROOT/send.argv" || true)" "$END:refs/heads/$ISSUE" "$bound_case: exact admitted ref"
+      assert_eq "$(grep -Ec '^--(no-recurse-submodules|recurse-submodules=no)$' "$ROOT/send.argv" || true)" 1 "$bound_case: Git cannot send submodules"
+      assert_eq "$(grep -cFx -- --no-follow-tags "$ROOT/send.argv" || true)" 1 "$bound_case: Git cannot follow tags"
+      ;;
+    credentials)
+      bound_refusal worktree-push-base-destination-credential "$bound_rc" "$bound_case"
+      bound_leak=none
+      for observed in bound.out bound.err attempt.json trace trace.events; do
+        if [[ -f "$ROOT/$observed" ]] && grep -qF -- "$bound_marker" "$ROOT/$observed"; then
+          bound_leak="$observed"
+          break
+        fi
+      done
+      [[ ! -e "$ROOT/credential-argument" ]] || bound_leak=git-argument
+      assert_eq "$bound_leak" none "$bound_case: synthetic userinfo stays out of observable output"
+      ;;
+  esac
+  assert_eq "$(remote_oid origin)" "" "$bound_case: fixture branch did not move"
+  assert_eq "$(git --git-dir="$ROOT/origin.git" rev-parse refs/heads/main)" "$BASE" "$bound_case: fixture base did not move"
+done
+
 ROWS='a branch that already contains origin/main is pushed unrebased, with no map|pair merged|push @wt --set-upstream|0|-|skip-rebase|head=end ahead=2 tree=file.txt:merged remote=origin:end upstream=origin push=- auth=- map=-
 a behind branch is rebased onto the advanced base and the map pairs each rewritten commit by position|pair advance fix fix2|push @wt --set-upstream|0|map2|map:2|head=rebased ahead=2 tree=file.txt:orig,fix.txt:fix,fix2.txt:fix2,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map2
 a configured copy leaves a linked worktree branch lock under Git ownership|pair-lock advance fix lock-fix|push @wt --set-upstream|0|map2|map:2|head=rebased ahead=2 tree=.kendex-lock.json:branch-lock,file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- lock=branch-lock:clean auth=- map=hop:map2
@@ -1047,6 +1258,8 @@ a rules read that fails keeps the rebase|pair rules-fail advance fix|push @wt --
 a trial merge that cannot run keeps the rebase|pair queue advance fix merge-tree-fails|push @wt --set-upstream|0|map1|map:1|head=rebased ahead=1 tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map1
 an inherited GH_REPO does not stand for the checkout, whose strict rule keeps the rebase|pair strict-here inherited-repo advance fix|push @wt --set-upstream|0|map1|map:1|head=rebased ahead=1 tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map1
 a failed base fetch refuses the push rather than reading the branch against the stale base|pair fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
+an ordinary push refuses a fetched base past the expected tip before rebase or send|pair fix advance-unseen|push @wt --expect-base @base|1|-|expected-base-moved|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
+a pinned base fetch succeeds when a populated submodule origin is unreachable|pair fix unreachable-submodule|push @wt --expect-base @base --no-rebase|0|-|-|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:end upstream=origin push=- auth=- map=-
 on a merge-queue base, a failed base fetch refuses rather than reading a stale clean merge|pair queue advance fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
 '
 
@@ -1095,6 +1308,12 @@ for cache_case in 'a failed read is not kept, so the second push asks GitHub aga
   run "push @wt" >/dev/null
   assert_eq "$(grep -c '/rules/branches/' "$ROOT/gh.calls" || true)" "$cache_want" "$cache_label"
 done
+
+build guarded-local-policy pair queue advance fix
+run "push @wt --expect-base @base" >/dev/null
+assert_eq "$(grep -c '/rules/branches/' "$ROOT/gh.calls" || true)" 0 "a bound local repository does not ask a forge for base policy"
+assert_eq "$(git -C "$WT" rev-parse HEAD^):$(remote_oid origin)" "$BASE:$(git -C "$WT" rev-parse HEAD)" \
+  "a guarded local push rebases onto its bound base and sends the resulting head"
 
 echo
 echo "=== the base policy read takes the user ladder for every caller ==="
@@ -1269,7 +1488,7 @@ SH
   assert_eq "$(grep -c -- '--force' "$ROOT/trace" || true)" 0 "$race: no force argument reaches Git"
 done
 
-for branch_case in absent landed ancestral divergent moved denied push-url rewrites alias legacy timeout grafted no-local-proof; do
+for branch_case in absent landed ancestral divergent moved denied push-url rewrites retargeted-origin alias legacy timeout grafted no-local-proof; do
   build "base-item-$branch_case" pair fix
   base_item_head="$(git -C "$WT" rev-parse HEAD)"
   base_remote="$ROOT/origin.git"
@@ -1307,19 +1526,38 @@ SH
       ;;
     push-url)
       item_before="$base_item_head"
-      git init -q --bare "$ROOT/read-origin.git"
-      git -C "$MAIN" push -q "$ROOT/read-origin.git" "$BASE:refs/heads/main"
       git -C "$MAIN" remote set-url --push origin "$base_remote"
-      git -C "$MAIN" remote set-url origin "$ROOT/read-origin.git"
+      git -C "$MAIN" remote set-url origin "file://$base_remote"
       ;;
     rewrites)
       git -C "$WT" push -q "$base_remote" "$base_item_head:refs/heads/topic"
       git init -q --bare "$ROOT/other-origin.git"
       git -C "$MAIN" remote set-url --push origin item-fixture:origin
       git -C "$MAIN" config "url.$base_remote.insteadOf" item-fixture:origin
+      git -C "$MAIN" config --add "url.$base_remote.insteadOf" item-fixture:fetch
       git -C "$MAIN" config "url.$ROOT/other-origin.git.insteadOf" "$base_remote"
-      git -C "$MAIN" remote set-url origin "$ROOT/read-origin.git"
-      git clone -q --bare "$MAIN" "$ROOT/read-origin.git"
+      git -C "$MAIN" remote set-url origin item-fixture:fetch
+      ;;
+    retargeted-origin)
+      item_before="$base_item_head"
+      other_remote="$ROOT/other-origin.git"
+      git init -q --bare "$other_remote"
+      git --git-dir="$other_remote" config gc.auto 0
+      git --git-dir="$other_remote" config maintenance.auto false
+      GIT_ALLOW_PROTOCOL=file git -C "$WT" push -q "$other_remote" "$item_before:refs/heads/topic"
+      # Only the bound repository advertises the ref. Both repositories have
+      # the same tip, so using origin again for deletion can satisfy the lease.
+      git --git-dir="$other_remote" config uploadpack.hideRefs refs/heads/topic
+      cat >"$MAIN/.git/hooks/pre-push" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+while read -r local_ref local_oid remote_ref remote_oid; do
+  if [[ "\$remote_ref" == refs/heads/main ]]; then
+    git -C "$WT" remote set-url --push origin "$other_remote"
+  fi
+done
+SH
+      chmod +x "$MAIN/.git/hooks/pre-push"
       ;;
     alias|legacy)
       git --git-dir="$base_remote" symbolic-ref refs/heads/topic refs/heads/main
@@ -1352,10 +1590,15 @@ SH
     item_after="$(remote_oid origin)"
     [[ "$branch_case" != alias && "$branch_case" != legacy ]] || item_after="$base_item_head"
   fi
-  (cd "$MAIN" && PATH="${ROW_PATH:+$ROW_PATH:}$PATH" "$WORKTREE_SCRIPT" push "$WT" --to-base "$BASE" >"$ROOT/out" 2>"$ROOT/err")
-  assert_eq "$(remote_oid origin)" "$item_after" "$branch_case: origin item cleanup preserves tips absent from the base"
+  (cd "$MAIN" && GIT_ALLOW_PROTOCOL=file PATH="${ROW_PATH:+$ROW_PATH:}$PATH" \
+    "$WORKTREE_SCRIPT" push "$WT" --to-base "$BASE" >"$ROOT/out" 2>"$ROOT/err")
+  assert_eq "$(remote_oid origin)" "$item_after" "$branch_case: item branch in the bound repository after cleanup"
   assert_eq "$(git --git-dir="$base_remote" rev-parse refs/heads/main)" "$base_item_head" "$branch_case: the base contains the delivered commit"
   assert_eq "$(sed -n 's/^pushed-base: .* commit=\([^ ]*\) .*/\1/p' "$ROOT/out")" "$base_item_head" "$branch_case: delivery keeps its success receipt"
+  if [[ "$branch_case" == retargeted-origin ]]; then
+    assert_eq "$(git -C "$WT" remote get-url --push origin)" "$other_remote" "$branch_case: named origin changed during the base send"
+    assert_eq "$(remote_oid other-origin)" "$base_item_head" "$branch_case: cleanup preserves the identical tip in the other repository"
+  fi
   if [[ "$branch_case" == timeout ]]; then
     assert_eq "$(grep '^worktree-push-base-item-read-failed:' "$ROOT/err")" \
       'worktree-push-base-item-read-failed: origin/topic status=124' 'cleanup timeout is reported apart from delivery'
@@ -1489,6 +1732,7 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
       candidate_rc_want=0 ;;
     explicit-upstream)
       step bot-remote
+      git -C "$MAIN" remote set-url bot "$ROOT/origin.git"
       candidate_options=(-u)
       candidate_tracking=bot
       candidate_rc_want=0 ;;
@@ -1502,8 +1746,8 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
       if [[ "$candidate_case" == base-control ]]; then
         step standalone
         candidate_script="$ROW_SCRIPT"
-        candidate_from='"$CANDIDATE_BASE_NOW" != "$PUSH_CANDIDATE_BASE"'
-        candidate_to='"$CANDIDATE_BASE_NOW" != "$CANDIDATE_BASE_NOW"'
+        candidate_from='"$oid" != "$expected_oid"'
+        candidate_to='"$oid" != "$oid"'
         assert_eq "$(grep -cF "$candidate_from" "$candidate_script")" 1 "control: one declared-base comparison"
         F="$candidate_from" T="$candidate_to" awk '
           BEGIN { f = ENVIRON["F"]; t = ENVIRON["T"] }
@@ -1543,7 +1787,7 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
   assert_eq "$(git -C "$WT" show -s --format=%P HEAD)" "$candidate_parents" "$candidate_case: candidate parents unchanged"
   assert_eq "$(grep -c '^rebase-map:' "$ROOT/candidate.out" || true)" 0 "$candidate_case: no rewrite map"
   if [[ "$candidate_rc_want" == 0 || "$candidate_case" == tracking-failed ]]; then
-    assert_eq "$(remote_oid "$candidate_tracking")" "$candidate_head" "$candidate_case: exact declared candidate published"
+    assert_eq "$(remote_oid origin)" "$candidate_head" "$candidate_case: exact declared candidate published"
     if [[ "$candidate_case" != tracking-failed ]]; then
       assert_eq "$(git -C "$WT" config "branch.$ISSUE.remote")" "$candidate_tracking" "$candidate_case: tracking remote"
       candidate_merge="refs/heads/$ISSUE"
@@ -1552,7 +1796,13 @@ for candidate_case in first tracked explicit-upstream head-mismatch stale-base u
       assert_eq "$(auth_state)" - "$candidate_case: successful publication consumes authorization"
     fi
     if [[ "$candidate_case" == first ]]; then
-      assert_eq "$(cat "$ROOT/push.args")" "-C $WT push --force-with-lease=refs/heads/$ISSUE: origin $candidate_head:refs/heads/$ISSUE" "first: transport pins the declared OID and absent destination"
+      candidate_send="$(cat "$ROOT/push.args")"
+      candidate_pinned=false
+      if [[ "$candidate_send" == *" --force-with-lease=refs/heads/$ISSUE: "* &&
+            "$candidate_send" == *" $candidate_head:refs/heads/$ISSUE" ]]; then
+        candidate_pinned=true
+      fi
+      assert_eq "$candidate_pinned" true "first: transport pins the declared OID and absent destination"
     fi
   else
     assert_eq "$(grep "^$candidate_key:" "$ROOT/candidate.err" | cut -d: -f1)" "$candidate_key" "$candidate_case: typed refusal"

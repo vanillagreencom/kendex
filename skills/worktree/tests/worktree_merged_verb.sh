@@ -449,13 +449,14 @@ assert_eq "$(RELEASE_SCRIPT="$DEADLINE_SCRIPT" release_run | sed "s|$DEADLINE_BA
   "control: the delete that ran is recorded, and each branch past the budget is kept unjudged"
 
 echo
-echo "=== checkout preservation after a squash merge ==="
+echo "=== checkout preservation when the bound local base contains the tip ==="
 
 # Return a successful push receipt so a republish is visible even when the
 # preserve command itself succeeds.
 CHECKOUT_PACKAGES="$TMP_ROOT/checkout-packages"
 mkdir -p "$CHECKOUT_PACKAGES/orch/scripts"
 cp -R "$PACKAGE_DIR" "$CHECKOUT_PACKAGES/worktree"
+cp -R "$PACKAGE_DIR/../github" "$CHECKOUT_PACKAGES/github"
 CHECKOUT_SCRIPT="$CHECKOUT_PACKAGES/worktree/scripts/worktree"
 cp -- "$WORKTREE_SCRIPT" "$CHECKOUT_SCRIPT"
 cat >"$CHECKOUT_PACKAGES/orch/scripts/orch-runtime" <<'STUB'
@@ -468,14 +469,21 @@ chmod +x "$CHECKOUT_PACKAGES/orch/scripts/orch-runtime"
 CHECKOUT="$TMP_ROOT/trees/topic"
 CHECKOUT_PUSH_LOG="$TMP_ROOT/checkout-push.log"
 : >"$CHECKOUT_PUSH_LOG"
+# The effective origin is local. Publish the exact tip to a separate base
+# so the squash fixture can still prove the generic forge read below.
+git -C "$MAIN" push -q origin "$TIP:refs/heads/preserve-base"
 preserve_rc=0
-(cd "$MAIN" && PATH="$GH_PATH" GH_ROW="$TIP 42 $SQUASH" \
+(cd "$MAIN" && PATH="$GH_PATH" GH_ROW=FAIL WORKTREE_DEFAULT_BRANCH=preserve-base \
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
   CHECKOUT_PUSH_LOG="$CHECKOUT_PUSH_LOG" CHECKOUT_MERGED_HEAD="$TIP" \
   "$CHECKOUT_SCRIPT" preserve-branch --checkout "$CHECKOUT" --item TEST-1 --report-disposition \
   >"$TMP_ROOT/out" 2>"$TMP_ROOT/err") || preserve_rc=$?
 assert_eq "$preserve_rc|$(cat "$TMP_ROOT/out")|$(message_records <"$TMP_ROOT/err")" \
-  "0|preserved=$TIP|worktree-preserve-disposition: merged" "preserving a squash-merged checkout reports its merged tip"
-assert_eq "$(cat "$CHECKOUT_PUSH_LOG")" "" "preserving a squash-merged checkout sends no record-push request"
+  "0|preserved=$TIP|worktree-preserve-disposition: merged" "preserving a checkout contained in the bound base reports its merged tip"
+assert_eq "$(cat "$CHECKOUT_PUSH_LOG")" "" "preserving a checkout contained in the bound base sends no record-push request"
+
+echo
+echo "=== checkout merge discovery after a squash merge ==="
 
 # The forge keeps reporting the same merged PR as the checkout moves ahead.
 while IFS='|' read -r label advance want_rc want_out; do

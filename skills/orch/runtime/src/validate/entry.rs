@@ -491,6 +491,7 @@ fn entry(
             &req,
             Some(&worktree),
             host.as_deref(),
+            None,
             env,
             locking,
         )?;
@@ -541,6 +542,77 @@ fn entry(
     }
     let (text, exit) = files::wait(&started.dir, budget, &SystemClock)?;
     Ok(TextReply::new(text, exit))
+}
+
+/// Start the admitted publication worker. The caller follows the ordinary
+/// run directory and its recorded verdict.
+pub(crate) fn start_bound_publication(
+    settings: &Settings,
+    (item, round, run_id): (&str, &str, &str),
+    worktree: &Path,
+    comparison: super::PinnedComparison<'_>,
+    env: &Env,
+    locking: Locking,
+) -> Result<serde_json::Value> {
+    let run_dir = super::run_dir_of(worktree, run_id);
+    if run_id.is_empty()
+        || !run_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return Err(Error::RunUnadmitted {
+            run_dir: String::new(),
+        });
+    }
+    let mut req = request(Some(comparison.base.to_owned()));
+    req.item = Some(item.to_owned());
+    req.round = Some(round.to_owned());
+    req.run_dir = Some(run_dir.display().to_string());
+    req.mode = Some(if comparison.direct {
+        ValidateMode::Range
+    } else {
+        ValidateMode::Ci
+    });
+    req.fresh = true;
+    let started = super::start_on(
+        settings,
+        &req,
+        Some(worktree),
+        None,
+        Some(comparison),
+        env,
+        locking,
+    )
+    .map_err(|error| match error {
+        error @ (Error::RunLive { .. } | Error::RunEnded { .. } | Error::RunUnadmitted { .. }) => {
+            error
+        }
+        error @ Error::ValidateValue {
+            read: "publication-snapshot" | "publication-classification" | "publication-tools",
+            field: "cause",
+            ..
+        } => error,
+        Error::ValidateUnreadable { read, .. } => agent_runtime::Error::refused(
+            "publication-validation-start",
+            &[
+                ("cause", "validate-unreadable"),
+                ("read", read),
+                ("run-dir", &run_dir.to_string_lossy()),
+            ],
+        )
+        .into(),
+        error => agent_runtime::Error::refused(
+            "publication-validation-start",
+            &[
+                ("cause", error.key()),
+                ("run-dir", &run_dir.to_string_lossy()),
+            ],
+        )
+        .into(),
+    })?;
+    Ok(
+        serde_json::json!({"run_dir": started.run_dir, "mode": started.mode, "outcome": started.outcome}),
+    )
 }
 
 pub(crate) struct StandaloneStart {

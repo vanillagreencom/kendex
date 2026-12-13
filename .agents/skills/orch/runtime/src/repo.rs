@@ -87,7 +87,6 @@ pub fn origin(resolver: &Path, dir: &Path) -> Result<String, Unread> {
 
 #[derive(Clone, Copy)]
 pub(crate) enum EndpointHost {
-    Checkout,
     Remote,
 }
 
@@ -181,7 +180,6 @@ fn resolve(
     if let Some((endpoint, host)) = endpoint {
         args.push(endpoint);
         match host {
-            EndpointHost::Checkout => {}
             EndpointHost::Remote => args.push("remote"),
         }
     }
@@ -241,13 +239,5 @@ mod tests {
                 "{endpoint}"
             );
         }
-        assert_eq!(
-            public_endpoint(
-                resolver.path(),
-                "git@publishing-host:o/r.git",
-                EndpointHost::Checkout
-            ),
-            Ok("o/r".into())
-        );
     }
 }

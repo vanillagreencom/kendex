@@ -631,6 +631,10 @@ pub struct Proof {
     /// which the worker can write, never carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_deferred: Option<String>,
+    /// Identity of the publisher's private binding, recorded only at the
+    /// admitted publication start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_binding: Option<PublicationBindingId>,
     /// The class read fell back to standard: the cause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class_fallback: Option<String>,
@@ -638,6 +642,22 @@ pub struct Proof {
     /// directory of the pass it carries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reused: Option<Reused>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PublicationBindingId(String);
+
+impl PublicationBindingId {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut hex = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            write!(hex, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        Self(hex)
+    }
 }
 
 /// The earlier run a start reused in place of running its command

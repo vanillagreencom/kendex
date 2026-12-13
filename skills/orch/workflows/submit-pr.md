@@ -296,10 +296,12 @@ Record whether `autoMergeRequest` is set.
    [PUBLISHER_ROOT]/.agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request [WORKTREE_PATH]/tmp/submit-push-[ISSUE_ID].json
    ```
 
-   - `args` are the worktree skill's own push flags, passed as written.
-   - The branch push rebases onto the updated base where that base needs it. Where the candidate's judged declaration, its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
+   - Use `args` for worktree branch options. The publication owner supplies the base and candidate checks.
+   - The publisher judges the candidate against one named base and tip. Transport confirms that tip with origin before rebasing or sending. Where the candidate's judged declaration, its commit's tracked settings, the base's tracked settings or the publisher's settings declare both `DEV_VALIDATE_SELECTION_CMD` and `DEV_VALIDATE_CI_CONTEXT`, the push instead sends its exact head as a candidate, which never rebases, or refuses `selector-worker-unproved` ([merge-pr-restack.md](merge-pr-restack.md) step 3). The request reconciles every SHA workflow state records.
    - A merge-queue base takes the rule of `worktree push --help` § Merge-queue base.
-   - Route the exit and match the confirmed publication as [merge-pr-restack.md](merge-pr-restack.md) step 3 does. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
+   - On `selector-worker-unproved cause=unproved`, a micro caller takes its [§ Escape](micro.md#escape). A tier that delegates takes the [validation-only publication round](#validation-only-publication-round) with the refused request and its `binding=` path. Use the bound retry's exit status and reply below.
+   - Keep the `cause=base-behind` route below. Hand back other selector refusals with their causes.
+   - Use [merge-pr-restack.md](merge-pr-restack.md) step 3's confirmation and hold handling. The reply's `push` carries the worktree skill's own exit and output. Advance PR order, refresh proof and use the published head only after `result.attempt` confirms the commit, branch ref and destination this submit needs.
 
    A `worktree-push-base-conflict` or `worktree-push-candidate-base-conflict` refusal in that output, or a `selector-worker-unproved` refusal with `cause=base-behind`, pushed and rebased nothing; the guarded restack is its one rebase. Run [merge-pr-restack.md](merge-pr-restack.md) steps 1-3, then continue here. Where the pull request read before the push answered `no_pr`, start at step 2: no pull request exists for step 1 to read or unarm. A red validation run there hands back instead.
 
@@ -423,7 +425,7 @@ Once the pull request exists, this run is a continuing action. Before you enter 
 
 ### Validation-only publication round
 
-A branch publication refused `selector-worker-unproved` with `cause=unproved` has no admitted worker's result for its exact tree over the base it lands on. Bind the refusal's `head=` as `[PUBLISH_HEAD]` and its `base=` as `[PUBLISH_BASE]`, and keep the refused request.
+A branch or prepared base publication refused `selector-worker-unproved` with `cause=unproved` needs worker validation of its exact tree over the base it lands on. Keep the refused request, its `head=` as `[CANDIDATE_HEAD]`, and its `binding=` path as `[BINDING_FILE]`. The trusted publisher writes that file when it judges the candidate. Where the refusal gives no binding, hand it back to the publisher with its `binding-read` and `binding-error` fields where present.
 
 The round delegates a dev round, so only a tier that delegates enters it; micro takes [micro.md § Escape](micro.md#escape) instead. Its worker's admission reads the worktree the item's record names.
 
@@ -433,17 +435,20 @@ The round delegates a dev round, so only a tier that delegates enters it; micro 
    .agents/skills/orch/scripts/orch-runtime op --item [ISSUE_ID] --request-json '{"op":"record-route","worktree":"[WORKTREE_PATH]","branch":"[BRANCH]"}'
    ```
 
-2. Run [dev-start.md § 2](dev-start.md#2-delegate) steps 3, 4, 6, 7 and 10 in order: reconcile the standing round, mint an ordinary dev round, record the delegation time, write its admission request, then delegate through [Delegation](../references/skill-rules.md#delegation) and arm the watchdog.
+2. Run [dev-start.md § 2](dev-start.md#2-delegate) steps 3, 4, 6, 7 and 10 in order: reconcile the standing round, mint an ordinary dev round, record the delegation time, write its admission request, then delegate through [Delegation](../references/skill-rules.md#delegation) and arm the watchdog. Pass `[BINDING_FILE]` to the worker in its brief.
    - The worker makes no edit and no commit.
-   - After the brief's admission command, it runs this start with the admission's `--run-id`:
+   - After the brief's admission command, the same-host worker writes this request and runs it through `orch-runtime op --item [ISSUE_ID] --request [FILE]` from its registered worktree. Use the delegated round ID and the admission's `run_id`.
 
-   ```bash
-   .agents/skills/orch/scripts/orch-runtime validate entry --worktree [WORKTREE_PATH] --validate-mode ci --base [PUBLISH_BASE] --run-id [RUN_ID]
+   ```json
+   {"op":"record-push","mode":"validate-publication","worktree":"[WORKTREE_PATH]","binding":"[BINDING_FILE]","round":"[ROUND_ID]","run_id":"[RUN_ID]"}
    ```
 
-3. The entry runs the selector on the exact tree, reuses an earlier admitted pass of the same selector inputs on it, or leaves the selected suites to required merge-group CI where the queue policy says so. It never asks for the same suite twice.
-4. Close the round through [Round Closure](../references/skill-rules.md#round-closure) and act on its step 6 check's `verdict` through [dev-start.md § 3](dev-start.md#3-accept-the-round). The round begins after a restack's landing, so the landing stands until its push confirms.
-5. Send the refused request again, from the same publisher checkout and with the same runtime as the refused send, while the worktree's HEAD is still `[PUBLISH_HEAD]`. A failed run, a moved HEAD or a second `cause=unproved` refusal holds publication and hands back the run's failure or the refusal.
+3. Follow `result.validation.run_dir` with `orch-runtime validate entry --wait --run-dir [RUN_DIR]`. A `run-live` refusal names the live run to follow before retrying the start under the same admission. The worker checks the exact clean snapshot and uses the publisher's recorded classification, changed paths and queue policy.
+   - For a prepared base publication, the worker runs the selector locally.
+   - For a branch publication, required merge-group CI can cover the selected suites when the publisher's repository, named base, exact tip, required context and queue policy agree. A local fallback can run the range or full check. The selector preview and scoped selector execution keep the pinned comparison through that fallback. An unscoped full check receives an empty `DEV_VALIDATE_BASE`.
+4. Wait for the worker through [Round Closure](../references/skill-rules.md#round-closure). Use [Check A](dev-start.md#check-a) to select the admitted run's receipt. Require `accept` with receipt `validate: pass` and `commit` equal to `[CANDIDATE_HEAD]`. Read the registered worktree again and require its HEAD to be `[CANDIDATE_HEAD]` and `git status --porcelain` to be empty. Apply the Linear tracker check in [Check B](dev-start.md#check-b) where applicable, then [close the round's stages](dev-start.md#close-the-rounds-stages) with `pass`. A refusal or failed check holds the send. The restack landing stays open until transport confirms it.
+5. On an accepted round, add `"binding":"[BINDING_FILE]"` to the refused request and send it once from the same publisher checkout. Preserve the original request fields, including `branch`, `base` and `head` for a prepared base publication. The publisher checks the head, base, declaration, effective scope and CI repository against the binding and requires the admitted proof before transport.
+6. Return the bound retry's exit status and reply to the caller for confirmation or hold handling. A changed binding or second `cause=unproved` refusal hands back with that refusal. The publisher keeps the private binding file while an attempt remains unresolved and removes it when the retry settles or is abandoned.
 
 ---
 

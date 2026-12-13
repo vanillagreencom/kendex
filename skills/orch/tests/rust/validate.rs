@@ -6225,11 +6225,28 @@ impl World {
     /// under the declaration `extra` overrides.
     fn conflict_publication(
         &self,
+        ci: &(String, String, String),
         validated: &str,
         head: &str,
         base: &str,
         extra: &[(&str, &str)],
     ) -> Value {
+        // The proof read binds to the forge's base tip. The lane may have
+        // used its local bare origin to produce the restack and its map.
+        git(
+            &self.worktree,
+            &["config", "remote.origin.url", "https://github.com/o/r.git"],
+        );
+        git(
+            &self.worktree,
+            &["update-ref", "refs/remotes/origin/main", base],
+        );
+        let (path, replies, log) = ci;
+        let mut answers: Value =
+            serde_json::from_str(&fs::read_to_string(replies).unwrap()).unwrap();
+        answers["repos/o/r/branches/main"]["body"]["commit"]["sha"] = json!(base);
+        let publication_replies = self.root.join("publication-gh.json");
+        fs::write(&publication_replies, answers.to_string()).unwrap();
         fs::write(
             self.worktree
                 .join(format!("tmp/restack-conflict-{ITEM_ID}")),
@@ -6246,6 +6263,12 @@ impl World {
             }),
             &[
                 &[
+                    ("PATH", path.as_str()),
+                    ("GH_FAKE_REPLIES", publication_replies.to_str().unwrap()),
+                    ("GH_FAKE_LOG", log.as_str()),
+                    ("GIT_ALLOW_PROTOCOL", "file"),
+                    ("WORKTREE_DEFAULT_BRANCH", "main"),
+                    ("ORCH_DELIVERY", "pr"),
                     ("DEV_VALIDATE_CI_CONTEXT", "CI"),
                     ("DEV_VALIDATE_SELECTION_CMD", RECORDING_SELECTOR),
                 ],
@@ -6392,7 +6415,10 @@ fn first_conflict_restack_narrows_only_with_merge_group_admission() {
                     .lines()
                     .any(|line| line == format!("base-rev: {comparison}"))
             );
-            assert_eq!(w.conflict_publication(&head, &head, &base, &[]), "exact");
+            assert_eq!(
+                w.conflict_publication(&ci, &head, &head, &base, &[]),
+                "exact"
+            );
         } else {
             assert_eq!(comparison, base);
             assert_eq!(field(&record, "ci-fallback"), "rules-unread");
@@ -6478,7 +6504,10 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
             "{retries}: {class_log}"
         );
         assert_eq!(fs::read_to_string(&selected).unwrap(), "queue.rs\n");
-        assert_eq!(w.conflict_publication(&base, &base, &base, &[]), "exact");
+        assert_eq!(
+            w.conflict_publication(&ci, &base, &base, &base, &[]),
+            "exact"
+        );
     }
 }
 
@@ -6681,7 +6710,7 @@ fn a_narrowed_conflict_skips_the_selector_only_when_the_tree_is_unchanged() {
             base
         );
         assert_eq!(
-            w.conflict_publication(&head, &head, &base, &[]),
+            w.conflict_publication(&ci, &head, &head, &base, &[]),
             publication
         );
     }
@@ -6910,7 +6939,7 @@ fn a_narrowed_conflict_pass_stands_only_on_an_unbroken_chain_to_a_whole_branch_p
             other => panic!("unknown change {other}"),
         }
         assert_eq!(
-            w.conflict_publication(&b, &c, &base_c, &[]),
+            w.conflict_publication(&ci, &b, &c, &base_c, &[]),
             status,
             "{change}"
         );
@@ -6961,7 +6990,7 @@ fn a_clean_reuse_of_a_narrowed_pass_owes_a_run_once_its_source_is_no_longer_decl
         let base_d = w.move_base(&[("later.rs", "later\n")], &resolved("b\n"));
         let d = w.head();
         assert_eq!(
-            w.conflict_publication(&b, &d, &base_d, &[("DEV_VALIDATE_CMD", command)]),
+            w.conflict_publication(&ci, &b, &d, &base_d, &[("DEV_VALIDATE_CMD", command)]),
             status,
             "{command}"
         );
