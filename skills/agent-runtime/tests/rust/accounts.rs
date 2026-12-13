@@ -1943,6 +1943,14 @@ fn the_controllers_an_overseers_choice_charges_are_the_other_seats_and_marks() {
     let separate = live(&process::still_runs);
     let other_canon = agent_runtime::accounts::wall::canon(&other);
     assert_eq!(separate.others_started[&other_canon], [first]);
+    let Reading::Live(replacement) = process::identity(std::process::id()) else {
+        panic!("the replacement harness's identity reads");
+    };
+    group::seat(&account_state, &elsewhere, &replacement, &other).unwrap();
+    let replaced = live(&process::still_runs);
+    assert!(replaced.others_started[&other_canon][0] > first);
+    assert_eq!(replaced.others[&other_canon], 1);
+    group::seat(&account_state, &elsewhere, &leader, &other).unwrap();
     let gone = live(&|_| Reading::Gone);
     let unread = live(&|_| Reading::Unreadable {
         cause: "process-unreadable",
@@ -4364,10 +4372,10 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
 /// with a 429 is answered from the kept window figures only while the
 /// account's drain could not have burned their room down to the mark since
 /// they were taken; past that the account is unmeasured, its detail leading
-/// with `usage-stale`. The drain is the measured rate once for the spenders
-/// live at the sample, a recorded worker with no start among them, plus
-/// one spender's burn for each lane started after it; a monthly pool counts
-/// its balance down to the mark. A kept credit balance or grant vouches for
+/// with `usage-stale`. Drain adds the measured rate once, plus one
+/// spender's burn for each later lane or seat and each undated worker or
+/// seat. A monthly pool counts its balance down to the mark.
+/// A kept credit balance or grant vouches for
 /// no room on a refused mark, while a launch still spends a Codex balance.
 /// A figure already at the mark is walled, an `ok` reading, which no
 /// refusal kept, is judged on its figures, and a controller's read of its
@@ -4453,6 +4461,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         Undated,
         Sample,
         AfterSample,
+        OwnAtSample,
     }
     type Row<'a> = (
         &'a str,
@@ -4464,7 +4473,17 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         &'a str,
         Option<&'a str>,
     );
-    let rows: Vec<Row> = vec![
+    let cases: Vec<Row> = vec![
+        (
+            "the replaceable own seat shares the rate for a lane already running",
+            reading(week(87), "rate_limited", Some(12.0), 1800),
+            None,
+            (1, 1, 0),
+            SeatAt::OwnAtSample,
+            "lane",
+            "room",
+            None,
+        ),
         (
             "a seat at the weekly sample shares the reading",
             reading(week(87), "rate_limited", Some(12.0), 1800),
@@ -4536,14 +4555,14 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
             Some("weekly"),
         ),
         (
-            "the same 429 figure 40 minutes old under one lane and a recorded worker",
+            "the same 429 figure 40 minutes old under one lane and an undated worker",
             reading(week(90), "rate_limited", Some(drain_burn), 2400),
             None,
             (1, 0, 1),
             SeatAt::None,
             "lane",
-            "room",
-            None,
+            "unmeasured",
+            Some("weekly"),
         ),
         (
             "the same 429 figure 55 minutes old, the controller asking of its own account",
@@ -4689,7 +4708,7 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
     let mut got = Vec::new();
     let mut want = Vec::new();
     for (case, row, model, (sampled, after, unstarted), seats, asker, expected, stale_window) in
-        rows
+        cases
     {
         let dir = row["config_dir"].as_str().unwrap().to_owned();
         let canon = agent_runtime::accounts::wall::canon(&dir);
@@ -4697,27 +4716,46 @@ fn a_turn_end_mark_reads_a_refused_figure_only_while_its_lanes_could_not_have_sp
         let starts = std::iter::repeat_n(now() - age - 3600, sampled as usize)
             .chain(std::iter::repeat_n(now() - age / 2, after as usize))
             .collect();
-        let (seat_count, seat_start) = match seats {
-            SeatAt::None => (0, None),
-            SeatAt::Undated => (1, None),
-            SeatAt::Sample => (1, Some(now() - age)),
-            SeatAt::AfterSample => (1, Some(now() - age + 1)),
+        let state = tempfile::tempdir().unwrap();
+        let local = if matches!(seats, SeatAt::None) {
+            group::Seats::default()
+        } else {
+            let record = state.path().join("controller.json");
+            std::fs::write(&record, "{}").unwrap();
+            let Reading::Live(identity) = process::identity(std::process::id()) else {
+                panic!("the test seat's identity reads");
+            };
+            group::seat(state.path(), &record, &identity, &dir).unwrap();
+            let seat_file = std::fs::read_dir(group::seats_dir(state.path()))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            let mut seat = agent_runtime::record::read_value(&seat_file)
+                .unwrap()
+                .unwrap();
+            let date = match seats {
+                SeatAt::Sample | SeatAt::OwnAtSample => Some(stamp(now() - age)),
+                SeatAt::AfterSample => Some(stamp(now() - age + 1)),
+                SeatAt::Undated | SeatAt::None => None,
+            };
+            seat["started_at"] = json!(date);
+            std::fs::write(seat_file, seat.to_string()).unwrap();
+            let own = matches!(seats, SeatAt::OwnAtSample).then_some(record.as_path());
+            group::seats(state.path(), own, &process::still_runs).unwrap()
         };
-        let facts = FleetFacts {
+        let mut facts = FleetFacts {
             charges: [(canon.clone(), sampled + after + unstarted)]
                 .into_iter()
                 .collect(),
             started: [(canon.clone(), starts)].into_iter().collect(),
-            seats: [(canon.clone(), seat_count)]
-                .into_iter()
-                .filter(|(_, n)| *n > 0)
-                .collect(),
-            others_started: seat_start
-                .map(|start| (canon, vec![start]))
+            workers: [(canon, vec![None; unstarted as usize])]
                 .into_iter()
                 .collect(),
             ..FleetFacts::default()
         };
+        facts.seat(&rows(std::slice::from_ref(&row), &world.settings), &local);
         let harness = Harness::named(row["harness"].as_str().unwrap()).unwrap();
         let mark = asker != "launch";
         let request = PickRequest {

@@ -1558,8 +1558,21 @@ fn a_lane_relaunched_onto_the_account_after_the_sample_spent_none_of_it() {
 #[test]
 fn a_preparing_launch_is_charged_to_its_open_selections_account() {
     let mut world = World::new(&[]);
-    world.plant_listing(&[measured("aclaude", 10, 5), measured("bclaude", 10, 5)]);
+    let mut destination = sampled_week();
+    let named_destination = measured("bclaude", 70, 0);
+    for field in ["alias", "config_dir"] {
+        destination[field] = named_destination[field].clone();
+    }
+    world.plant_listing(&[measured("aclaude", 10, 5), destination]);
     let (a, b) = (world.dir("aclaude"), world.dir("bclaude"));
+    let incumbent = Owned::sleep();
+    let sampled = lane_launched(
+        "KEN-2",
+        &b,
+        incumbent.pid(),
+        &incumbent.start(),
+        now() - 3600,
+    );
     let cases = [
         (Some(json!(b)), (0, 1)),
         (Some(Value::Null), (0, 0)),
@@ -1582,17 +1595,25 @@ fn a_preparing_launch_is_charged_to_its_open_selections_account() {
             "lanes": [{
                 "item": "KEN-1", "window": "orch-KEN-1", "harness": "claude",
                 "status": "preparing", "account": a, "launched_at": stamp(now()),
-                "session_since": stamp(now()),
-            }],
+                "session_since": stamp(now()), "account_spend_since": stamp(now() - 3600),
+            }, sampled],
             "intents": [intent],
         });
         std::fs::write(world.fleet_path(), fleet.to_string()).unwrap();
         let claims = |dir: &str| world.pick(&named(dir, claude(None)))["record"]["claims"].clone();
         assert_eq!(
             (claims(&a), claims(&b)),
-            (json!(on_a), json!(on_b)),
+            (json!(on_a), json!(on_b + 1)),
             "selection account {account:?}"
         );
+        if on_b == 1 {
+            let judged = world.pick(&named(&b, claude(None)));
+            let room = judged["record"]["projected_headroom_pct"].as_f64().unwrap();
+            assert!(
+                (room + 15.0).abs() < 0.01,
+                "the switch joined after the sample: {judged}"
+            );
+        }
     }
 }
 

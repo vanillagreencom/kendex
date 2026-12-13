@@ -874,13 +874,27 @@ fn a_lanes_account_mark_tells_each_answer_the_judge_gives() {
     }
 }
 
-/// A refused weekly reading at 87% has ten points to the 97% mark.
+#[derive(Clone, Copy, Debug)]
+enum CoSpender {
+    Relaunched,
+    EarlyWorker,
+    LateWorker,
+    UndatedWorker,
+    Stopped,
+    StoppedIntent,
+    Parked,
+    ModelWindow,
+}
+
+/// A refused reading at 87% has ten points to the 97% mark.
 /// At twelve points per hour, a sampled lane relaunched on the same
 /// account leaves six points of spend over thirty minutes. A recorded
 /// worker beside a sampled lane splits that rate, so a new lane brings
 /// the projected spend to nine points.
-fn refused_week_with_fleet_spend(relaunched: bool) {
+fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
     use agent_runtime::accounts::cache::{Refusal, record_path, write_refusal};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
 
     let world = TurnWorld::new();
     let lane = lane_in(&world);
@@ -888,6 +902,14 @@ fn refused_week_with_fleet_spend(relaunched: bool) {
     let mut row = account_row(87);
     row["usage_age_s"] = json!(1800);
     row["usage_rate_pct_per_min"] = json!(0.2);
+    let stamp = agent_runtime::clock::iso_utc;
+    if matches!(case, CoSpender::ModelWindow) {
+        row["weekly_pct"] = json!(10);
+        row["binding_bucket"] = json!("model");
+        row["binding_resets_at"] = json!(stamp(now + 60 * 3600));
+        row["model_buckets"] =
+            json!([{"label": "Opus", "pct": 87, "resets_at": row["binding_resets_at"]}]);
+    }
     let state = world.account_state();
     let mut env = plant_listing(&world.root, &state, &[row], now).env;
     let account = world.home.join(".aclaude");
@@ -910,38 +932,136 @@ fn refused_week_with_fleet_spend(relaunched: bool) {
     let Reading::Live(leader) = process::identity(std::process::id()) else {
         panic!("this test's own identity reads");
     };
-    let stamp = agent_runtime::clock::iso_utc;
     let live_lane = |item, since| {
         json!({"item": item, "status": "running", "account": account,
             "session_since": stamp(since), "launch": {"pid": leader.pid, "start": leader.start}})
     };
     let sampled = live_lane("ken-sampled", now - 2700);
     let mut later = live_lane("ken-later", now - 900);
-    if relaunched {
-        later["account_spend_since"] = json!(stamp(now - 2700));
+    let mut log = Vec::new();
+    let mut intents = Vec::new();
+    let mut worker = None;
+    if matches!(
+        case,
+        CoSpender::EarlyWorker | CoSpender::LateWorker | CoSpender::UndatedWorker
+    ) {
+        let path = agent_runtime::group::worker_file(&state, "recorded").unwrap();
+        let mut process = Owned(
+            program(agent_runtime())
+                .args([
+                    "process",
+                    "lead",
+                    "--worker",
+                    "recorded",
+                    "--account",
+                    account,
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    "printf 'ready\\n'; exec sleep 30",
+                ])
+                .env("AGENT_RUNTIME_ACCOUNT_STATE_DIR", &state)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = String::new();
+        BufReader::new(process.0.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .unwrap();
+        assert_eq!(ready, "ready\n");
+        let mut record = read(&path);
+        match case {
+            CoSpender::EarlyWorker => record["started_at"] = json!(stamp(now - 2700)),
+            CoSpender::UndatedWorker => {
+                record.as_object_mut().unwrap().remove("started_at");
+            }
+            _ => {}
+        }
+        if !matches!(case, CoSpender::LateWorker) {
+            fs::write(&path, record.to_string()).unwrap();
+        }
+        worker = Some((process, path));
     } else {
-        let worker = agent_runtime::group::worker_file(&state, "recorded").unwrap();
-        fs::create_dir_all(worker.parent().unwrap()).unwrap();
-        fs::write(
-            worker,
-            json!({"pid": leader.pid, "start": leader.start, "account": account}).to_string(),
-        )
-        .unwrap();
+        later["account_spend_since"] = json!(stamp(now - 2700));
+        match case {
+            CoSpender::Relaunched => log.push(json!({"kind":"close", "item":"ken-later",
+                "at": stamp(now - 1200), "disposition":"no-landing"})),
+            CoSpender::Stopped => log.push(json!({"kind":"close", "item":"ken-later",
+                "at": stamp(now - 2100), "disposition":"no-landing"})),
+            CoSpender::StoppedIntent => intents.push(json!({
+                "id":"close-resources:ken-later:1-1", "op":"close-resources",
+                "target":"ken-later", "outcome":"confirmed",
+                "created_at":stamp(now - 2110), "completed_at":stamp(now - 2100),
+            })),
+            CoSpender::Parked => {
+                later["pauses"] = json!([{"from":stamp(now - 2100),
+                "to":stamp(now - 900), "cause":"parked"}])
+            }
+            _ => {}
+        }
     }
-    plant_lanes(&lane, json!([sampled, later]));
+    fs::write(
+        fleet_path(&lane),
+        json!({"lanes":[sampled,later],"fleet_log":log,"intents":intents}).to_string(),
+    )
+    .unwrap();
     let out = world.turn(&lane, "claude", &[], &stop(), &env);
-    assert_eq!(out.code, 0, "{}", out.stderr);
-    assert_eq!(account_line(&out), None, "{}", out.stderr);
+    assert_eq!(out.code, expected, "{case:?}: {}", out.stderr);
+    let bucket = if matches!(case, CoSpender::ModelWindow) {
+        "model"
+    } else {
+        "weekly"
+    };
+    let want = format!("headroom=refused last=13 bucket={bucket} age= mark=3");
+    let answer = account_line(&out);
+    if expected == 0 {
+        assert_eq!(answer, None, "{case:?}: {}", out.stderr);
+    } else {
+        assert!(
+            answer.is_some_and(|line| tells(&line, &want)),
+            "{case:?}: {}",
+            out.stderr
+        );
+    }
+    if matches!(case, CoSpender::LateWorker) {
+        let (_, path) = worker.as_ref().unwrap();
+        assert!(
+            read(path)["started_at"]
+                .as_str()
+                .and_then(agent_runtime::clock::epoch_secs)
+                .is_some_and(|start| start >= now)
+        );
+    }
 }
 
 #[test]
 fn a_same_account_relaunch_does_not_add_spend_to_a_refused_reading() {
-    refused_week_with_fleet_spend(true);
+    refused_reading_with_fleet_spend(CoSpender::Relaunched, 0);
 }
 
 #[test]
 fn a_recorded_worker_shares_the_sample_rate_on_a_refused_reading() {
-    refused_week_with_fleet_spend(false);
+    refused_reading_with_fleet_spend(CoSpender::EarlyWorker, 0);
+}
+
+#[test]
+fn a_refused_reading_charges_a_recorded_worker_that_may_have_joined_after_it() {
+    for case in [CoSpender::LateWorker, CoSpender::UndatedWorker] {
+        refused_reading_with_fleet_spend(case, 2);
+    }
+}
+
+#[test]
+fn a_refused_reading_charges_a_relaunch_that_could_not_spend_at_the_sample() {
+    for case in [
+        CoSpender::Stopped,
+        CoSpender::StoppedIntent,
+        CoSpender::Parked,
+        CoSpender::ModelWindow,
+    ] {
+        refused_reading_with_fleet_spend(case, 2);
+    }
 }
 
 /// A lane at its account's headroom mark is told to hand off once. A later turn

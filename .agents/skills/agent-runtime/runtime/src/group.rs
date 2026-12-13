@@ -127,33 +127,40 @@ fn accounted(dir: &Path) -> Result<Vec<Accounted>> {
     Ok(records)
 }
 
-/// Whether a record's leader holds its account: while it reads live or
-/// unreadable (an unread identity protects its account, never frees it),
-/// and not once it is gone.
-fn leader_holds(leader: &Identity, still_runs: &dyn Fn(&Identity) -> Reading<Identity>) -> bool {
-    match still_runs(leader) {
-        Reading::Gone => false,
-        Reading::Live(_) | Reading::Unreadable { .. } => true,
-    }
-}
-
 /// The charges per account of the workers recorded under `dir`, keyed by the
-/// account's one spelling: a record charges its account while its leader
-/// [`leader_holds`] it.
+/// account's one spelling. A live or unreadable leader holds its charge.
 pub fn charges(
     dir: &Path,
     still_runs: &dyn Fn(&Identity) -> Reading<Identity>,
 ) -> Result<BTreeMap<String, u32>> {
-    let mut charges = BTreeMap::new();
+    Ok(worker_spend(dir, still_runs)?
+        .into_iter()
+        .map(|(account, starts)| (account, starts.len() as u32))
+        .collect())
+}
+
+/// Held workers' start times per account. An undated worker or one whose
+/// identity reads unreadable still charges without a known start.
+pub fn worker_spend(
+    dir: &Path,
+    still_runs: &dyn Fn(&Identity) -> Reading<Identity>,
+) -> Result<BTreeMap<String, Vec<Option<u64>>>> {
+    let mut spend: BTreeMap<String, Vec<Option<u64>>> = BTreeMap::new();
     for Accounted {
-        leader, account, ..
+        leader,
+        account,
+        started,
+        ..
     } in accounted(dir)?
     {
-        if leader_holds(&leader, still_runs) {
-            *charges.entry(account).or_insert(0) += 1;
-        }
+        let start = match still_runs(&leader) {
+            Reading::Gone => continue,
+            Reading::Live(_) => started,
+            Reading::Unreadable { .. } => None,
+        };
+        spend.entry(account).or_default().push(start);
     }
-    Ok(charges)
+    Ok(spend)
 }
 
 /// The one folder under the account records' root a controller's seat is
@@ -400,6 +407,7 @@ fn lead_checked(
     })?;
     if let Some(account) = account {
         record["account"] = json!(account);
+        record["started_at"] = json!(clock::now());
     }
     crate::record::replace_atomically(path, &record)?;
     let failed = host::exec(program, args, new_group);

@@ -953,7 +953,6 @@ fn new_lane_record(
         "harness": r.harness,
         "window": Value::Null,
         "account": string_or_null(&r.account),
-        "account_spend_since": r.account.as_ref().filter(|a| !a.is_empty()).map(|_| at),
         "host": r.host().map_or(Value::Null, Value::from),
         "kind": r.kind(),
         "mail_root": r.mail_root,
@@ -2094,7 +2093,8 @@ pub(super) fn launch_lane(
             }
             if lanes[index].account.as_ref().is_some_and(|a| !a.is_empty())
                 && lanes[index].account_spend_since.is_none()
-                && let Some(start) = lanes[index].account_spend_start()
+                && lanes[index].running_at.is_some()
+                && let Some(start) = lanes[index].session_start()
             {
                 record::set(lane, "account_spend_since", start);
             }
@@ -3677,7 +3677,7 @@ pub(super) fn record_launch_outcome(
             if let Some(selection) = &selection {
                 if let Some(account) = selection.account.as_deref().filter(|a| !a.is_empty()) {
                     let canon = agent_runtime::accounts::wall::canon(account);
-                    let start = prior.account_spend_start_for_attempt(&canon).unwrap_or(at);
+                    let start = prior.confirmed_account_spend_start(&canon).unwrap_or(at);
                     record::set(lane, "account_spend_since", start);
                 } else {
                     record::delete(lane, "account_spend_since");
@@ -5692,6 +5692,27 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn a_failed_first_launch_cannot_seed_the_confirmed_account_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fleet_file(dir.path());
+        let request = launch_full("KEN-4468");
+        let early = Env {
+            now_secs: env().now_secs - 3600,
+            now_nanos: env().now_nanos - 3600 * 1_000_000_000,
+            ..env()
+        };
+        let first = apply_on(&path, &request, &early, LOCK, &host()).unwrap();
+        run(&path, &outcome(&intent_id(&first), Outcome::Failed)).unwrap();
+        let failed = lane(&path, "KEN-4468");
+        let retry = intend(&path, &request);
+        run(&path, &outcome(&retry, Outcome::Confirmed)).unwrap();
+        let confirmed = lane(&path, "KEN-4468");
+        assert_ne!(confirmed.session_since, failed.session_since);
+        assert_eq!(confirmed.account_spend_since, confirmed.session_since);
+        assert_eq!(failed.account_spend_since, None);
     }
 
     /// A confirmed local launch writes the home its sessions ran under and
