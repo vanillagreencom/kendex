@@ -532,28 +532,54 @@ impl CloseOwnedResources {
     }
 }
 
-/// A close of kind `asked` over the open intent on `item` refuses
-/// `close-kind-differs` in the `close-lane` preflight, which can retry the
-/// open intent's teardown plan. `close-owned-resources` judges the preserve
-/// handoff in its own transition before persisting a keep intent.
-pub(crate) fn refuse_other_close(
+/// A close of another kind can hand an eligible preservation refusal to a
+/// keep. The transition repeats that check under the fleet lock.
+pub(crate) fn preservation_keep_handoff<'a>(
     path: &Path,
-    intents: &[Intent],
-    item: &str,
+    doc: &Document,
+    intents: &'a [Intent],
+    lane: &Lane,
     asked: CloseKind,
-) -> Result<()> {
+    env: &Env,
+) -> Result<Option<&'a str>> {
     let Some(intent) = intents
         .iter()
-        .find(|i| i.target == item && i.open())
+        .find(|i| i.target == lane.item && i.open())
         .filter(|i| i.op == EffectOp::CloseResources)
     else {
-        return Ok(());
+        return Ok(None);
     };
     let open = CloseKind::of(LaneMembers::of(path, intent)?.close.as_ref());
     if open == asked {
-        return Ok(());
+        return Ok(None);
+    }
+    if can_replace_held_close(path, doc, lane, intent, open, asked, env)? {
+        return Ok(Some(&intent.id));
     }
     Err(close_kind_differs(intent, open, asked))
+}
+
+fn can_replace_held_close(
+    path: &Path,
+    doc: &Document,
+    lane: &Lane,
+    intent: &Intent,
+    open: CloseKind,
+    asked: CloseKind,
+    env: &Env,
+) -> Result<bool> {
+    Ok(open == CloseKind::Full
+        && asked == CloseKind::Keep
+        && lane.provider_hosted()
+        && intent.outcome == Outcome::Unconfirmed
+        && crate::effects::preservation_held(&intent.target, intent.observation.as_ref())?
+        && LaneObligationRecord::of(path, intent)?.is_none_or(|owed| owed.mail_power.is_none())
+        && (intent.owner == env.owner
+            || matches!(agent_runtime::effects::owner(intent), Reading::Gone))
+        && matches!(
+            intent_lane(path, doc, intent, None)?,
+            IntentTarget::Current { .. }
+        ))
 }
 
 fn close_kind_differs(intent: &Intent, open: CloseKind, asked: CloseKind) -> Error {
@@ -640,6 +666,9 @@ pub struct CloseIdentity {
     pub(crate) box_gap_comment: Option<state::BoxGapComment>,
     #[serde(skip)]
     pub(crate) retry_close: Option<String>,
+    /// The preservation refusal observed before the keep took ownership.
+    #[serde(skip)]
+    pub(crate) replace_preservation: Option<String>,
 }
 
 /// The close verb (`effects::close`): one lane ended by what its record and
@@ -2784,7 +2813,16 @@ pub(super) fn close_owned_resources(
     }
     let mut open = journal::intents_matching(path, doc, Intent::open)?;
     let mut superseded = None;
-    match open_intent(&open, EffectOp::CloseResources, &r.item)? {
+    let standing = open_intent(&open, EffectOp::CloseResources, &r.item)?;
+    if let Some(expected) = r
+        .identity
+        .as_ref()
+        .and_then(|id| id.replace_preservation.as_deref())
+        && !matches!(&standing, Standing::Same(intent) if intent.id == expected)
+    {
+        return Err(agent_runtime::Error::refused("lane-moved", &[("item", &r.item)]).into());
+    }
+    match standing {
         Standing::Clear => {}
         Standing::Same(mut intent) => {
             let asked = r.kind();
@@ -2799,23 +2837,7 @@ pub(super) fn close_owned_resources(
                     effect: Effect::Reconciled { intent },
                 });
             }
-            if kind != CloseKind::Full
-                || asked != CloseKind::Keep
-                || !lane.provider_hosted()
-                || intent.outcome != Outcome::Unconfirmed
-                || !crate::effects::preservation_held(&intent.target, intent.observation.as_ref())?
-                || LaneObligationRecord::of(path, &intent)?
-                    .is_some_and(|owed| owed.mail_power.is_some())
-            {
-                return Err(close_kind_differs(&intent, kind, asked));
-            }
-            if (intent.owner != env.owner
-                && !matches!(agent_runtime::effects::owner(&intent), Reading::Gone))
-                || !matches!(
-                    intent_lane(path, doc, &intent, None)?,
-                    IntentTarget::Current { .. }
-                )
-            {
+            if !can_replace_held_close(path, doc, &lane, &intent, kind, asked, env)? {
                 return Err(close_kind_differs(&intent, kind, asked));
             }
             // Judge the recovery admission against the intents the handoff

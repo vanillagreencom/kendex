@@ -257,12 +257,12 @@ Each cause, its meaning and its action:
 
 - A running item: the lane finishes [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) itself.
   - The runtime close can record proofs the lane left in the pull request body's `## Done-when evidence` section ([lane-reach.md § Lane close](lane-reach.md#lane-close)).
-  - When a merged lane's work has left its host, the watch closes it at its `lane-exited` or `idle-after-return` line, with the merge as the close's `delivery`.
+  - At `lane-exited` or `idle-after-return`, the watch closes a merged lane whose work has left its host when [the finished-close rule](lane-reach.md#closes-the-watch-makes) applies. It carries the merge as the close's `delivery`.
   - At `idle-after-return` or `lane-exited`, a completed hosted read that leaves close-out owed with a path prints `close-out-owed item=[ITEM] path=[PATH]` once per notification. The watch checks again while the notification stands. An unreadable record or receipt reports `worktree-read-failed`. Correct the failed read so the watch can judge the proof.
   - When close-out is owed, send the lane a directive to finish [merge-pr.md § 5](../workflows/merge-pr.md#5-execute-the-merge) step 6 before [presenting results](../workflows/merge-pr.md#6-present-results). Include the merged event's repository and pull request in the directive. Use [Resume Close-out](../workflows/merge-pr.md#resume-close-out) when the handoff is available. If the session exited, send the directive first, then use [Recovery relaunch](lane-directive.md#recovery-relaunch) so the lane reads it from its inbox.
-    The watch requests a Recovery close for a same-phase merge from before the replacement started when it reads the replacement's matching close-out stamp or receipt. If the watch has yet to close the lane after the matching proof arrives, run [`close-lane`](lane-reach.md#lane-close) with `"recover_close_out":true` and the original merged pull request as `delivery`.
+    A finished item can take a Recovery close for a same-phase merge from before the replacement started once the replacement's matching close-out stamp or receipt stands. If the watch has yet to close the lane, run [`close-lane`](lane-reach.md#lane-close) with `"mode":"if-terminal"`, `"recover_close_out":true` and the original merged pull request as `delivery`.
   - A running or stopped lane whose harness ended before it finished, which a `lane-ended` line names, takes [lane-reach.md § Ended lanes](lane-reach.md#ended-lanes).
-  - Close any other local lane once it has finished `merge-pr.md` § 5. Set `"require_merge":true` and add `"delivery":{"pr":{"pr":[PR_NUMBER],"repo":"[OWNER/REPO]"}}` to the request § Direct-push cycle records shows.
+  - Close any other local lane once it has finished `merge-pr.md` § 5 and its tracker items are terminal. Set `"mode":"if-terminal"` and `"require_merge":true` and add `"delivery":{"pr":{"pr":[PR_NUMBER],"repo":"[OWNER/REPO]"}}` to the request § Direct-push cycle records shows.
   - Run it from the overseer's base checkout, or from a checkout of the lane's repository where its `mail_root` is another repository's worktree.
 - A parked or stopped item: once the tracker reads it ended, the watch reads the lane's merges and closes it on the terminal ground.
   - The close writes the lane's merge cycle.
@@ -393,7 +393,7 @@ Each answer:
 
 - A lane at a harness session limit ("You've hit your session limit · resets 9:50am") is walled, not dead: § `usage-limit` applies.
 - Relaunch a lane that reported `handoff` per § `handoff`. Never nudge it.
-- A lane whose merge landed and whose work has left its host: the watch closes it at this line, with its merge as the close's `delivery`.
+- When a lane's merge landed and its work has left its host, the watch closes it at this line under [the finished-close rule](lane-reach.md#closes-the-watch-makes).
 - For `close-out-owed`, follow § [`merged`](#merged).
 - Under `ORCH_WALL_RELAUNCH=auto`, the watch relaunches a local lane whose item has no merge from its record, as `orch-runtime lane relaunch` does ([lane-directive.md § Watch recovery](lane-directive.md#watch-recovery)), once per assignment. § `lane-relaunched` follows. Nothing is owed.
 - `relaunch-refused lane=[LANE] reason=[REASON]` under the line names the step that stopped that relaunch. Repair it, or relaunch by hand. The watch asks again on each later pass while the exit stands. It tells a refusal once while it stands, and a changed refusal again.
@@ -402,15 +402,15 @@ Each answer:
 
 ### `window-gone`
 
-`EVENT window-gone [LANE]`, or any lane whose session ended with no merged pull request:
+`EVENT window-gone [LANE]` means the lane's window is gone. Use the steps below for a lane whose session ended.
 
-A local harness's exit usually closes its window. Under `ORCH_WALL_RELAUNCH=auto`, the watch relaunches a local lane whose item has no merge as § `lane-exited` says, with the same `relaunch-refused` lines under this line. § `lane-relaunched` follows. Take the steps below for a line with a refusal under it, and close a relaunched lane whose item the tracker reads completed or canceled.
+A local harness's exit usually closes its window. Under `ORCH_WALL_RELAUNCH=auto`, the watch relaunches a local lane whose item has no merge as § `lane-exited` says, with the same `relaunch-refused` lines under this line. § `lane-relaunched` follows. Take the steps below when a refusal stands or the watch still needs a close verdict.
 
-1. Inspect its worktree and pull request.
-2. When the tracker reads the lane's item completed or canceled, the lane has ended its work, including a no-change round's item ([start-worktree.md § 2](../workflows/start-worktree.md#2-implement)). Close it through the runtime close ([lane-reach.md § Lane close](lane-reach.md#lane-close)) and relaunch nothing.
-3. Otherwise relaunch it once through [lane-directive.md § Recovery relaunch](lane-directive.md#recovery-relaunch).
-4. Tell the owner of a second death. Do not retry it.
-5. After the relaunched lane finishes, close it through the runtime close. Do not rebuild the pane, host and state steps by hand.
+1. Inspect its worktree, pull request and tracker state.
+2. When the tracker reads all the lane's items completed, canceled or duplicate, close it through [Lane close](lane-reach.md#lane-close). This includes a no-change round's item ([start-worktree.md § 2](../workflows/start-worktree.md#2-implement)).
+3. When a merge landed and close-out is still owed, follow § [`merged`](#merged). Once close-out is complete, let the lane record stand while the tracker item is open.
+4. When the item remains open and the lane has no merged pull request, relaunch it once through [Recovery relaunch](lane-directive.md#recovery-relaunch). Tell the owner of a second death.
+5. Once the relaunched lane's tracker items are terminal, close it through the runtime close.
 
 ### `lane-ended`
 

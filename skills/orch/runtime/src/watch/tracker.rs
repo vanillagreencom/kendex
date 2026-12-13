@@ -46,7 +46,7 @@ use crate::ops::{
     self, CloseIdentity, CloseLane, CloseMode, CloseOwnedResources, Request, Terminal, admission,
     boxes,
 };
-use crate::settings::Settings;
+use crate::settings::{ReadSettings, Settings};
 use crate::state::{self, CycleRow, FleetState, Lane, LaneStatus, TerminalVerdict};
 use crate::verify::wire::Nullable;
 use crate::watch::{Body, Change, Event, Produced, Tick};
@@ -827,7 +827,7 @@ pub(crate) struct CloseRead<'a> {
 
 impl<'a> CloseRead<'a> {
     pub(crate) fn new(
-        settings: &'a Settings,
+        reads: &'a ReadSettings,
         lane: &'a Lane,
         primary: bool,
         mode: &CloseMode,
@@ -843,7 +843,7 @@ impl<'a> CloseRead<'a> {
         };
         Self {
             linear: Linear {
-                cli: &settings.reads.tracker_cli,
+                cli: &reads.tracker_cli,
             },
             item: &lane.item,
             settlement,
@@ -856,13 +856,22 @@ impl<'a> CloseRead<'a> {
         let mut args = vec!["issues", "bulk-get"];
         args.extend_from_slice(items);
         args.push("--format=raw");
-        match self.linear.json(read, &args)? {
-            Answered::Value(reply) => Ok(reply),
-            Answered::Quota(_) => Err(refused(
-                "supersession-unsettled",
-                &[("item", self.item), ("cause", "quota")],
-            )),
+        let error = match self.linear.json(read, &args) {
+            Ok(Answered::Value(reply)) => return Ok(reply),
+            Ok(Answered::Quota(_)) => refused("supersession-unsettled", &[("cause", "quota")]),
+            Err(error) => error,
+        };
+        let mut fields = error.fields();
+        let (field, scope) = match items {
+            [item] => ("item", (*item).to_owned()),
+            _ => ("items", items.join(",")),
+        };
+        fields.push((field.to_owned(), scope));
+        Err(agent_runtime::Error::Refused {
+            key: error.key(),
+            fields,
         }
+        .into())
     }
 
     fn read(&self) -> Result<&BulkReply> {
@@ -963,6 +972,154 @@ pub enum TerminalState {
 pub(crate) enum VerdictUnread {
     Cause(&'static str),
     Linear(Error),
+    Carried {
+        target: (&'static str, String),
+        tracker: String,
+        cause: &'static str,
+        detail: Option<Box<Error>>,
+    },
+}
+
+impl VerdictUnread {
+    pub(crate) fn refusal(&self, lane_item: &str, tracker: &str, source: &str) -> Error {
+        let linear_target;
+        let (target, tracker, source, cause, detail) = match self {
+            Self::Cause(cause) => (("item", lane_item), tracker, source, *cause, None),
+            Self::Linear(error) => {
+                linear_target = linear_verdict_target(error);
+                (
+                    linear_target
+                        .as_ref()
+                        .map_or(("item", lane_item), |(field, scope)| {
+                            (*field, scope.as_str())
+                        }),
+                    tracker,
+                    source,
+                    linear_verdict_cause(error),
+                    Some(error),
+                )
+            }
+            Self::Carried {
+                target,
+                tracker,
+                cause,
+                detail,
+            } => (
+                (target.0, target.1.as_str()),
+                tracker.as_str(),
+                "carried",
+                *cause,
+                detail.as_deref(),
+            ),
+        };
+        let detail = detail.map(ToString::to_string);
+        let mut fields = vec![
+            target,
+            ("tracker", tracker),
+            ("source", source),
+            ("cause", cause),
+        ];
+        if matches!(self, Self::Carried { .. }) {
+            fields.push(("lane_item", lane_item));
+        }
+        fields.extend(detail.as_deref().map(|detail| ("detail", detail)));
+        refused("tracker-read-failed", &fields)
+    }
+}
+
+fn linear_verdict_target(error: &Error) -> Option<(&'static str, String)> {
+    error
+        .fields()
+        .into_iter()
+        .find_map(|(key, scope)| match key.as_str() {
+            "item" => Some(("item", scope)),
+            "items" => Some(("items", scope)),
+            _ => None,
+        })
+}
+
+fn linear_verdict_cause(error: &Error) -> &'static str {
+    if error.key() == "supersession-unsettled" {
+        "quota"
+    } else {
+        "read-failed"
+    }
+}
+
+pub(super) fn running_verdict(
+    reads: &ReadSettings,
+    gh: &Path,
+    lane: &Lane,
+) -> Result<TerminalState> {
+    let recorded = lane.tracker.as_deref().filter(|word| !word.is_empty());
+    let tracker = tracker_of(recorded, &lane.item);
+    let read = CloseRead::new(reads, lane, tracker == "linear", &CloseMode::Close);
+    assignment_verdict(&read, gh, lane, tracker, lane.repo.as_deref()).map_err(|error| {
+        error.refusal(
+            &lane.item,
+            tracker,
+            if recorded.is_some() {
+                "given"
+            } else {
+                "derived"
+            },
+        )
+    })
+}
+
+pub(crate) fn assignment_verdict(
+    read: &CloseRead<'_>,
+    gh: &Path,
+    lane: &Lane,
+    tracker: &str,
+    repo: Option<&str>,
+) -> std::result::Result<TerminalState, VerdictUnread> {
+    let primary = lane_verdict(read, gh, lane, tracker, repo, false)?;
+    if primary == TerminalState::Open {
+        return Ok(primary);
+    }
+    for carried in &lane.carried {
+        let tracker = tracker_of(carried.tracker.as_deref(), &carried.item);
+        let unread = |target, cause, detail: Option<Error>| VerdictUnread::Carried {
+            target,
+            tracker: tracker.to_owned(),
+            cause,
+            detail: detail.map(Box::new),
+        };
+        let carried_item = || ("item", carried.item.clone());
+        let ended = match tracker {
+            "linear" => {
+                let node = read
+                    .read()
+                    .map_err(|error| {
+                        let target = linear_verdict_target(&error).unwrap_or_else(carried_item);
+                        unread(target, linear_verdict_cause(&error), Some(error))
+                    })?
+                    .node(&carried.item)
+                    .ok_or_else(|| unread(carried_item(), "tracker-item-unread", None))?;
+                if node.state.kind.is_empty() {
+                    return Err(unread(carried_item(), "no-state-type", None));
+                }
+                finished(&node.state.kind)
+            }
+            "github" => github::terminal_of(
+                &github::handle(gh),
+                &Lane {
+                    item: carried.item.clone(),
+                    repo: carried.repo.clone(),
+                    ..lane.clone()
+                },
+            )
+            .map_err(|error| unread(carried_item(), "read-failed", Some(error)))?
+            .verdict()
+            .is_some(),
+            _ => return Err(unread(carried_item(), "tracker-unknown", None)),
+        };
+        if !ended {
+            return Ok(TerminalState::Open);
+        }
+    }
+    Ok(primary)
 }
 
 /// One lane's item judged for the close (`close-lane`): its retained pull
@@ -974,12 +1131,13 @@ pub(crate) enum VerdictUnread {
 /// refusal names it.
 pub(crate) fn lane_verdict(
     read: &CloseRead<'_>,
+    gh: &Path,
     lane: &Lane,
     tracker: &str,
     repo: Option<&str>,
     waits: bool,
 ) -> std::result::Result<TerminalState, VerdictUnread> {
-    let gh = github::handle(Path::new("gh"));
+    let gh = github::handle(gh);
     let mut boxes = false;
     if waits {
         let record = lane

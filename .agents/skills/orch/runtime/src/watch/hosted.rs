@@ -58,7 +58,7 @@ use super::lanes::{
     Counters, HandoffReading, Pass, STATE_UNREAD, clear, counters_of, doc_of, fail, handoff_places,
     lane_name, set, standing_record, step_of, validation_runs_of,
 };
-use super::tracker::{QUOTA_ROW, Quota};
+use super::tracker::{self, QUOTA_ROW, Quota, TerminalState};
 use crate::marker;
 use crate::ops::CLOUD_KIND;
 use crate::settings;
@@ -2138,7 +2138,7 @@ pub enum Closed {
 /// before the watch checked the receipt.
 fn close_request(lane: &Lane, reason: &str, delivery: Option<FinishedDelivery<'_>>) -> Value {
     let mut request = serde_json::json!({"op": "close-lane", "item": lane.item});
-    if reason == "held-terminal" {
+    if matches!(reason, "finished" | "held" | "held-terminal") {
         request["mode"] = Value::from("if-terminal");
     } else if reason == KEEP_REASON {
         request["mode"] = Value::from("keep-sandbox");
@@ -2258,7 +2258,9 @@ fn closed_of(reply: &Value) -> Closed {
                 ))
             })
             .collect();
-        if key == "tracker-read-failed" && fields.iter().any(|(k, v)| k == "cause" && v == "quota")
+        if key == "item-open"
+            || key == "tracker-read-failed"
+                && fields.iter().any(|(k, v)| k == "cause" && v == "quota")
         {
             return Closed::Deferred;
         }
@@ -4246,7 +4248,7 @@ pub(super) fn named_work_left(
     }
 }
 
-/// After a merge at a `lane-exited`, `lane-idle` or `lane-left` line,
+/// After a finished item's merge at a `lane-exited`, `lane-idle` or `lane-left` line,
 /// [`named_work_left`] checks the attempt's close-out for the delivery.
 /// An unstamped handoff record still permits a matching receipt. The legacy
 /// exit route uses [`work_left`] for an exited lane with no launch identity.
@@ -4267,7 +4269,7 @@ pub(super) fn named_work_left(
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after
 /// the close is asked stand in `out`, with their retry or marker.
-pub fn close_finished(
+pub(super) fn close_finished(
     lane: &Lane,
     pass: &Pass,
     hosts: &Hosts,
@@ -4366,9 +4368,29 @@ pub fn close_finished(
         }
         return None;
     };
-    if matches!(reason, "finished" | "held-terminal") && tracker_held(pass, lane) {
-        defer(out, told);
-        return None;
+    if reason != KEEP_REASON && lane.status != LaneStatus::Done {
+        if tracker_held(pass, lane) {
+            defer(out, told);
+            return None;
+        }
+        match tracker::running_verdict(pass.hosted.reads, pass.hosted.gh, lane) {
+            Ok(TerminalState::Completed | TerminalState::Canceled) => {}
+            Ok(TerminalState::Open) => {
+                defer(out, told);
+                return None;
+            }
+            Err(error) => {
+                if !error
+                    .fields()
+                    .iter()
+                    .any(|(k, v)| k == "cause" && v == "quota")
+                {
+                    fail(out, error.to_string());
+                }
+                defer(out, told);
+                return None;
+            }
+        }
     }
     let closed = close_once(pass, lane, reason, delivery, out)?;
     say_closed(&lane.item, &closed, out);
@@ -4387,7 +4409,7 @@ pub fn close_finished(
 /// duty read its item merged, it is asked once per screen `key` whether its
 /// work left nothing behind, and closed through [`close_finished`] where it
 /// did, since the screen of a lane whose work is over proves nothing.
-pub fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
+pub(super) fn close_left(lane: &Lane, pass: &Pass, hosts: &Hosts, key: &str, out: &mut Produced) {
     if held_full_close(pass, lane).is_none()
         && !matches!(
             finished_merge(pass.baseline, lane),

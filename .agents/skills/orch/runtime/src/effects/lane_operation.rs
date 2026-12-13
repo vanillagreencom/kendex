@@ -622,22 +622,28 @@ fn preservation_failure(item: &str, step: CloseStep, fields: &Map<String, Value>
     if step == CloseStep::Preserve {
         return true;
     }
-    if provider_close_unanswered(fields) {
+    if step != CloseStep::ProviderClose || provider_close_unanswered(fields) {
         return false;
     }
     let Some(cause) = fields.get("cause").and_then(Value::as_str) else {
         return false;
     };
-    let mut words = cause
-        .strip_prefix("lane-host-ssh: ")
-        .unwrap_or(cause)
-        .split_whitespace();
-    step == CloseStep::ProviderClose
-        && matches!(
-            words.next(),
-            Some("close-preserve-failed" | "close-preserve-branch-failed")
-        )
-        && words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+    let cause = cause
+        .strip_prefix("lane-host-")
+        .and_then(|line| line.split_once(": "))
+        .map_or(cause, |(_, diagnostic)| diagnostic);
+    let mut words = cause.split_whitespace();
+    match words.next() {
+        Some("close-preserve-failed" | "close-preserve-branch-failed") => {
+            words.next().and_then(|word| word.strip_prefix("item=")) == Some(item)
+        }
+        // The checkout protection refusal is the provider's answer for the
+        // requested item without repeating the item key in the cause.
+        Some("close-unpushed") => {
+            fields.get("host_close").and_then(Value::as_str) == Some("refused")
+        }
+        _ => false,
+    }
 }
 
 /// A keep can replace a full close held solely on preservation. Read the
@@ -1628,13 +1634,15 @@ impl<'a> LaneOperation<'a> {
         self.reads.invalidate_sandbox();
         let answer = hosted::close(&scripts, host, &lane.item, merged, preserve, proof);
         match &answer {
-            Ok(_) => self.close_step_answered(CloseStep::ProviderClose),
-            // A failed dispatch or a non-protocol failure cannot answer for
-            // an earlier command. The current command's failure is recorded.
-            Err(hosted::Asked::Failed(_)) if !pending => {
+            Ok(hosted::HostClosed::Closed { .. }) => {
+                self.close_step_answered(CloseStep::ProviderClose)
+            }
+            // An answered refusal clears this dispatch. An earlier close
+            // with no answer can still run after this provider answers.
+            Ok(hosted::HostClosed::Refused { .. }) | Err(hosted::Asked::Failed(_)) if !pending => {
                 self.close_step_answered(CloseStep::ProviderClose);
             }
-            Err(_) => {}
+            Ok(hosted::HostClosed::Refused { .. }) | Err(_) => {}
         }
         Ok(HostCloseDispatch::Provider(answer))
     }
