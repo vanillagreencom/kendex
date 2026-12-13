@@ -139,16 +139,16 @@ consumer_notice_contract() {
   local receipt="- Consumer notice receipt for $hyprtrade: recipient=$hyprtrade id=1796976200-123-2345 at=2026-12-11T08:03:20Z"
   local fallback="- Consumer notice receipt for $hyprtrade: recipient=jarvis id=1796976260-123-2346 at=2026-12-11T08:04:20Z"
   local callers='## Callers'
-  printf '%s\n' "$callers" '- Unread: vanillagreencom/hyprtrade (GitHub returns 404 to this account).' \
-    '- The search found no consumer notice declarations.' "$receipt" >"$TMPDIR/no-notice"
+  local none='Consumer notice: none needed.'
+  printf '%s\n' '## Summary' '- Update the merge command.' >"$TMPDIR/no-callers"
+  printf '%s\n' "$callers" '' '## Test Plan' "$none" >"$TMPDIR/empty-callers"
+  printf '%s\n' "$callers" '- The search found no consumer notice declarations.' "$none" >"$TMPDIR/no-notice"
+  printf '%s\n' "$callers" "- $none No caller breaks, and consumers need no action." >"$TMPDIR/legacy-no-notice"
   printf '%s\n' "$callers" "$notice" >"$TMPDIR/unsent"
-  # Shared notice forms from kendex#8086 and kendex#8070.
   printf '%s\n' "$callers" \
-    '- Consumer notice. Refresh `agent-runtime` and `second-opinion` together. A custom wrapper that calls `accounts pick --env` must pass through status 6 and stdout for paced room.' \
-    '- `hyprtrade` calls the picker directly through `SECOND_OPINION_CODEX_ASTRA_ROOM_CMD`. Peer-mail notice `1797116990-3710125-10132` reached its overseer at `2026-12-12T23:09:50Z`.' \
-    '- `vsys` calls the picker directly from its three room-command settings. Peer mail returned `overseer-absent` while its home host is offline. The overseer will resend on registration. The paired refresh handles exit 6 in the existing settings.' >"$TMPDIR/shared-prose"
-  printf '%s\n' "$callers" \
-    '- Consumer notice for `vanillagreencom/vgshell` and `vanillagreencom/vsys`: a branch publish now holds the gate declared by its base and refuses if GitHub'\''s default branch cannot be read. If the base read fails, restore GitHub access and retry the same publication. The existing refresh route delivers the change.' >"$TMPDIR/shared-recipients"
+    '- Consumer notice to Fleet:' \
+    "  - Sent: not yet. The kendex overseer relays it to Fleet's overseer before this is armed." >"$TMPDIR/legacy-unsent"
+  printf '%s\n' "$callers" "$none" "$notice" >"$TMPDIR/none-and-unsent"
   printf '%s\n' "$callers" "$notice" "$receipt" >"$TMPDIR/delivered"
   printf '%s\n' "$callers" "$notice" "- Consumer notice for $other: Consumer change." "$receipt" >"$TMPDIR/one-of-two"
   printf '%s\n' "$callers" "$notice" "- Consumer notice for $other: Consumer change." "$fallback" >"$TMPDIR/one-of-two-jarvis"
@@ -166,7 +166,7 @@ consumer_notice_contract() {
   local label fixture argv rc err call_trace result world
   local missing='pr-merge: consumer-notice-receipt-missing pr=123'
   local missing_hyprtrade="$missing consumer=$hyprtrade recipient=$hyprtrade"
-  local format='pr-merge: consumer-notice-format pr=123 expected=- Consumer notice for OWNER/REPO: NOTICE'
+  local format="pr-merge: consumer-notice-format pr=123 expected=$none or - Consumer notice for OWNER/REPO: NOTICE"
   local direct="--expected-head+$RANGE_HEAD"
   local queue="--auto+--queue+$direct"
   local done='MERGED PR #123'
@@ -182,9 +182,13 @@ consumer_notice_contract() {
   done <<EOF
 an unsent consumer notice from the incident blocks the direct attempt|unsent|$direct|1|$missing_hyprtrade|$PRE
 an unsent consumer notice from the incident blocks the explicit queue arm|unsent|$queue|1|$missing_hyprtrade|$PRE
-a shared prose notice from kendex#8086 blocks the direct attempt|shared-prose|$direct|1|$format|$PRE
-an old notice naming multiple repositories from kendex#8070 blocks the explicit queue arm|shared-recipients|$queue|1|$format|$PRE
-a body with no consumer notice reaches the merge call|no-notice|$direct|0|$done|$merged
+the unsent Fleet notice from kendex#8040 blocks the direct attempt|legacy-unsent|$direct|1|$format|$PRE
+the unsent Fleet notice from kendex#8040 blocks the explicit queue arm|legacy-unsent|$queue|1|$format|$PRE
+a body without Callers reaches the merge call|no-callers|$direct|0|$done|$merged
+an empty Callers section needs a declaration|empty-callers|$direct|1|$format|$PRE
+the canonical no-notice declaration reaches the merge call|no-notice|$direct|0|$done|$merged
+the historical no-notice declaration from kendex#7892 reaches the merge call|legacy-no-notice|$direct|0|$done|$merged
+the no-notice declaration leaves a named consumer awaiting its receipt|none-and-unsent|$direct|1|$missing_hyprtrade|$PRE
 a confirmed receipt lets the exact-head merge proceed|delivered|$direct|0|$done|$merged
 a confirmed receipt lets the explicit queue arm proceed|delivered|$queue|75|$queued|$PRE,merge:squash:auto,graphql:queue
 one recipient's receipt leaves the other recipient outstanding|one-of-two|$direct|1|$missing consumer=$other recipient=$other|$PRE

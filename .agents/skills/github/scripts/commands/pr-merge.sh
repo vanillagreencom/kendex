@@ -89,8 +89,8 @@ Merge-mode exit codes:
   1    pr-merge: merge-method-unreadable cause=<base|rules|settings|queue>
        Nothing mutated: the base allows none of the accepted methods, or its
        method could not be read; see Merge method below.
-  1    pr-merge: consumer-notice-format pr=N expected=- Consumer notice for OWNER/REPO: NOTICE
-       Write one notice per consumer in the live PR body's Callers section.
+  1    pr-merge: consumer-notice-format pr=N expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE
+       In Callers, use the no-notice line or record a notice and receipt for each consumer.
   1    pr-merge: consumer-notice-receipt-missing pr=N consumer=OWNER/REPO recipient=RECIPIENT
        Record the named recipient's receipt in the live PR body's Callers section.
   1    pr-merge: consumer-notice-body-unreadable pr=N
@@ -1088,12 +1088,11 @@ consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
       def callers:
         split("\n") | map(rtrimstr("\r") | sub("[ \t]+$"; ""))
         | index("## Callers") as $start
-        | if $start == null then [] else .[$start + 1:] end
+        | if $start == null then empty else .[$start + 1:] end
         | (map(test("^#{1,2}([ \t]|$)")) | index(true)) as $end
         | .[:$end];
-      def notice:
-        select(test("^- Consumer notice([.:]|$| for([ \t]|$))"))
-        | ((capture("^- Consumer notice for (?<consumer>" + repo + "):") | .consumer) // null);
+      def no_notice:
+        . == "Consumer notice: none needed." or test("^- Consumer notice: none needed\\.([ \t]|$)");
       def receipt:
         capture("^- Consumer notice receipt for (?<consumer>" + repo +
           "): recipient=(?<recipient>" + repo + "|jarvis) id=(?<epoch>[0-9]+)-[0-9]+-[0-9]+ at=(?<at>[^ ]+)(?<offline> reader=offline)?$")
@@ -1103,9 +1102,9 @@ consumer_notice_refusals() { # PR, reads the head/body snapshot on stdin
 
       if (.body | type) != "string" then error("unreadable body") else .body end
       | callers as $lines
-      | [$lines[] | notice] as $notices
-      | if any($notices[]; . == null) then
-          "pr-merge: consumer-notice-format pr=\($pr) expected=- Consumer notice for OWNER/REPO: NOTICE"
+      | [$lines[] | capture("^- Consumer notice for (?<consumer>" + repo + "):") | .consumer] as $notices
+      | if ($notices | length) == 0 and (any($lines[]; no_notice) | not) then
+          "pr-merge: consumer-notice-format pr=\($pr) expected=Consumer notice: none needed. or - Consumer notice for OWNER/REPO: NOTICE"
         else
           [$lines[] | receipt] as $receipts
           | ($notices | unique_by(ascii_downcase))[] as $consumer
