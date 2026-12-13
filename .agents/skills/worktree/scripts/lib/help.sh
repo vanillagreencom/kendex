@@ -203,6 +203,8 @@ Recover a rebuilt park commit when create --restack refuses with
 worktree-restack-remote-uncontained. Pass the full SHA from that refusal.
 The checked-out branch must carry the park commit's changes and predecessor.
 Origin must be one GitHub repository with no open PR for the branch.
+The github skill is required. Exit 75 means activity or a session lease
+holds the worktree.
 Creating the recovery ref requires a gh credential with contents-write access.
 
 The command saves recovery/<branch>-park-<short-sha> on GitHub, reads it
