@@ -685,25 +685,39 @@ restored.rs"
                 ("DEV_VALIDATE_RANGE_CMD", LOCAL_CHECK),
                 ("DEV_VALIDATE_SELECTION_CMD", selector),
             ];
-            let validate = || {
+            let validate = |base: &str, env: &[(&str, &str)], args: &[&str]| {
                 isolated()
                     .args(["validate", "entry", "--foreground", "--poll", "1"])
                     .arg("--worktree")
                     .arg(&repo.wt)
-                    .args(["--validate-mode", "ci", "--base", &base])
-                    .args(["--restack", "--restack-conflict"])
+                    .args(["--base", base])
+                    .args(args)
                     .current_dir(&repo.wt)
-                    .envs(env)
+                    .envs(env.iter().copied())
                     .output()
                     .unwrap()
             };
-            let run = validate();
+            let conflict = ["--validate-mode", "ci", "--restack", "--restack-conflict"];
+            let run = validate(&base, &env, &conflict);
             let output = String::from_utf8_lossy(&run.stdout);
-            let run_dir = output
-                .split_whitespace()
-                .find_map(|word| word.strip_prefix("run-dir="))
-                .map(Path::new)
-                .unwrap_or_else(|| panic!("{output}\n{}", stderr(&run)));
+            let run_directory = |run: &Output| {
+                let output = String::from_utf8_lossy(&run.stdout);
+                output
+                    .split_whitespace()
+                    .find_map(|word| word.strip_prefix("run-dir="))
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| panic!("{output}\n{}", stderr(run)))
+            };
+            let record = |dir: &Path| {
+                let result = isolated()
+                    .args(["validate", "entry", "--record", "--run-dir"])
+                    .arg(dir)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{}", stderr(&result));
+                String::from_utf8(result.stdout).unwrap()
+            };
+            let run_dir = run_directory(&run);
             let publish = |base: &str| {
                 repo.op_env(
                     &repo.item,
@@ -753,14 +767,8 @@ restored.rs"
             let sent = result(&publish(&base));
             assert!(run.status.success(), "{output}\n{}", stderr(&run));
             assert!(!repo.wt.join("tmp/local-check-ran").exists());
-            let record = isolated()
-                .args(["validate", "entry", "--record", "--run-dir"])
-                .arg(run_dir)
-                .output()
-                .unwrap();
-            assert!(record.status.success(), "{}", stderr(&record));
             assert!(
-                String::from_utf8_lossy(&record.stdout)
+                record(&run_dir)
                     .split_whitespace()
                     .any(|word| word == "verdict=pending")
             );
@@ -792,14 +800,70 @@ restored.rs"
             assert_eq!(proof["tree"], tree);
             assert_eq!(proof["ci_event"], "merge_group");
 
-            let mut stale = rules;
+            fs::write(repo.wt.join("conflict.rs"), "uncommitted\n").unwrap();
+            let dirty = publish(&base);
+            git(&repo.wt, &["restore", "--worktree", "--", "conflict.rs"]);
+            assert!(refusal(&dirty).contains("restack-conflict-validation"));
+
+            let mut stale = rules.clone();
             stale["repos/o/r/branches/main"]["body"]["commit"]["sha"] = json!(original);
             fs::write(&replies, stale.to_string()).unwrap();
-            let declined = validate();
+            let declined = validate(&base, &env, &conflict);
             assert!(!declined.status.success());
             assert!(stderr(&declined).contains("validate-unreadable read=restack-ci-base"));
             assert!(!repo.wt.join("tmp/local-check-ran").exists());
             assert!(refusal(&publish(&base)).contains("restack-conflict-validation"));
+
+            fs::write(&replies, rules.to_string()).unwrap();
+            let red = validate(&base, &env, &["--validate-mode", "range", "--reproduce"]);
+            assert_eq!(exit(&red), Some(1), "{}", stderr(&red));
+            let red = record(&run_directory(&red));
+            for word in [
+                "verdict=FAILING".to_owned(),
+                format!("head={head}"),
+                format!("tree={tree}"),
+                format!("class-base={base}"),
+            ] {
+                assert!(red.split_whitespace().any(|field| field == word), "{red}");
+            }
+            assert!(repo.wt.join("tmp/local-check-ran").is_file());
+            assert!(refusal(&publish(&base)).contains("restack-conflict-validation"));
+            assert_eq!(repo.remote("ken-1"), head);
+
+            if selector.is_empty() {
+                let settings = "kendex.settings.toml";
+                let without_selector = fs::read_to_string(repo.wt.join(settings)).unwrap();
+                let trusted = format!(
+                    "{without_selector}DEV_VALIDATE_SELECTION_CMD = \"exit 1\"\nDEV_VALIDATE_CI_CONTEXT = \"CI\"\n"
+                );
+                let trusted_base = commit(&repo.main, settings, &trusted, "require a selector");
+                git(&repo.main, &["push", "-q", "origin", "main"]);
+                git(&repo.wt, &["rebase", &trusted_base]);
+                let removed = commit(&repo.wt, settings, &without_selector, "remove the selector");
+                let mut rules = rules;
+                rules["repos/o/r/branches/main"]["body"]["commit"]["sha"] = json!(trusted_base);
+                fs::write(&replies, rules.to_string()).unwrap();
+                let env: Vec<_> = env
+                    .into_iter()
+                    .filter(|(key, _)| *key != "DEV_VALIDATE_SELECTION_CMD")
+                    .collect();
+                let pending = validate(&trusted_base, &env, &conflict);
+                assert!(pending.status.success(), "{}", stderr(&pending));
+                let pending = record(&run_directory(&pending));
+                assert!(
+                    pending
+                        .split_whitespace()
+                        .any(|word| word == format!("queue-deferred={trusted_base}"))
+                );
+                let refused = repo.op_installed(
+                    &repo.main,
+                    &json!({"op":"record-push", "mode":"branch", "worktree":repo.wt,
+                           "args":["--publish-candidate",removed,trusted_base]}),
+                    &env,
+                );
+                assert!(refusal(&refused).contains("restack-conflict-validation"));
+                assert_eq!(repo.remote("ken-1"), head);
+            }
         }
     }
 

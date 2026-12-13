@@ -1833,10 +1833,24 @@ pub(crate) fn conflict_deferral_admitted(
     let has_selector = settings.validate.selection_cmd.is_some();
     let (admission, class) =
         conflict_ci_admission(settings, worktree, head, base, env, has_selector)?;
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &mut String::new(),
+    )?;
+    // The classifier snapshots the checkout. Only the committed candidate
+    // will reach transport, so its tree must be the one admitted.
     Ok(
         conflict_queue(&admission).is_some_and(|(target, defer_selector)| {
             target == base && (!has_selector || defer_selector)
-        }) && class.base.as_deref() == Some(base),
+        }) && class.base.as_deref() == Some(base)
+            && tree.as_deref().map(str::trim) == Some(class.tree.as_str()),
     )
 }
 

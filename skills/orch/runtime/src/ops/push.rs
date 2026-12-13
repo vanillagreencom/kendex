@@ -1840,15 +1840,21 @@ fn conflict_validation<'a>(
     }))
 }
 
-/// `settings` judge the candidate: its declaration with the publisher's
-/// programs (`validate::candidate_settings`).
+struct ConflictSettings<'a> {
+    publisher: &'a Settings,
+    declaration: &'a Settings,
+}
+
 fn conflict_candidate<'a>(
     worktree: &Path,
     runs: &'a [RunFile],
     marker: &ConflictMarker,
     candidate: &str,
     base: &str,
-    settings: &Settings,
+    ConflictSettings {
+        publisher,
+        declaration: settings,
+    }: ConflictSettings<'_>,
     env: &Env,
 ) -> Result<ConflictValidation<'a>> {
     let declaration = proof::Declaration::of(&settings.validate);
@@ -1858,11 +1864,23 @@ fn conflict_candidate<'a>(
                 && run.get("validate-mode") == "ci"
                 && run.get("ci-fallback") == crate::validate::RANGE_WORKER
         }) && crate::validate::conflict_range_admitted(settings, worktree, candidate, base, env)?;
-    let queue_deferred = latest_conflict_attempts(runs, candidate).any(|run| {
+    let queue_deferred = if latest_conflict_attempts(runs, candidate).any(|run| {
         run.get("restack-conflict-base") == base && !run.get("queue-deferred").is_empty()
-    }) && crate::validate::conflict_deferral_admitted(
-        settings, worktree, candidate, base, env,
-    )?;
+    }) {
+        let judgement = crate::validate::publication_judgement(publisher, worktree, candidate)?;
+        if judgement.gate(publisher, worktree, base)? == crate::validate::Gate::Conflict {
+            return Ok(ConflictValidation::Unproved);
+        }
+        crate::validate::conflict_deferral_admitted(
+            &judgement.declaration,
+            worktree,
+            candidate,
+            base,
+            env,
+        )?
+    } else {
+        false
+    };
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
@@ -1925,14 +1943,26 @@ fn conflict_candidate<'a>(
         return Ok(ConflictValidation::Owed);
     }
     let start = source.start;
+    let mut needs_exact = false;
     for other in runs {
         if other.get("start").parse::<u64>().is_ok_and(|at| at < start) {
             continue;
         }
         if !other.get("restack-conflict-base").is_empty() && other.get("head") != previous {
-            // A later attempt can establish a new source only through its
-            // exact-head pass. An older marker cannot overtake that attempt.
-            return Ok(ConflictValidation::Unproved);
+            if other.get("queue-deferred").is_empty()
+                || !deferred_conflict_proved(
+                    worktree,
+                    other,
+                    &other.stage()?,
+                    other.get("restack-conflict-base"),
+                    other.get("tree"),
+                )?
+            {
+                return Ok(ConflictValidation::Unproved);
+            }
+            // A finished deferral supplies no worker pass for this clean
+            // retry. Keep looking for any other attempt that failed.
+            needs_exact = true;
         }
         let other_tree = other.get("tree");
         if [validated_tree, tree.as_str()].contains(&other_tree) {
@@ -1942,15 +1972,17 @@ fn conflict_candidate<'a>(
             }
         }
     }
-    if !proof::matches_clean_restack(
-        worktree,
-        &proof::RestackTrees {
-            base,
-            head: candidate,
-            validated_head: previous,
-            validated_tree,
-        },
-    )? {
+    if needs_exact
+        || !proof::matches_clean_restack(
+            worktree,
+            &proof::RestackTrees {
+                base,
+                head: candidate,
+                validated_head: previous,
+                validated_tree,
+            },
+        )?
+    {
         return Ok(ConflictValidation::Owed);
     }
     Ok(ConflictValidation::Passed(run))
@@ -3720,17 +3752,26 @@ fn run_resolved(
             }
             let runs = files::runs(&worktree)?;
             let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
-            let validation =
-                match conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
-                {
-                    ConflictValidation::Owed => json!({"status": "owed"}),
-                    ConflictValidation::Unproved => json!({"status": "unproved"}),
-                    ConflictValidation::Passed(run) => json!({
-                        "status": if run.get("head") == candidate { "exact" } else { "reused" },
-                        "head": run.get("head"),
-                        "run_dir": run.dir,
-                    }),
-                };
+            let validation = match conflict_candidate(
+                &worktree,
+                &runs,
+                &marker,
+                candidate,
+                base,
+                ConflictSettings {
+                    publisher: settings,
+                    declaration: &judged,
+                },
+                env,
+            )? {
+                ConflictValidation::Owed => json!({"status": "owed"}),
+                ConflictValidation::Unproved => json!({"status": "unproved"}),
+                ConflictValidation::Passed(run) => json!({
+                    "status": if run.get("head") == candidate { "exact" } else { "reused" },
+                    "head": run.get("head"),
+                    "run_dir": run.dir,
+                }),
+            };
             reply.validation = Some(validation);
             return Ok(reply);
         }
@@ -3772,7 +3813,10 @@ fn run_resolved(
                 &marker,
                 candidate,
                 base,
-                &judgement.declaration,
+                ConflictSettings {
+                    publisher: settings,
+                    declaration: &judgement.declaration,
+                },
                 env,
             )?
             else {

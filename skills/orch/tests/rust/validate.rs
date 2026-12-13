@@ -6505,6 +6505,44 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
     }
 }
 
+#[test]
+fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
+    let w = World::new();
+    let ci = ci_world(&w, "queue-required");
+    let fork = w.commit_files(&[("queue.rs", "original\n")]);
+    let worker_base = w.restack_onto(
+        &fork,
+        &[("upstream.rs", "upstream\n")],
+        &[("queue.rs", "first resolution\n")],
+    );
+    let worker_head = w.head();
+    let selected = w.root.join("worker-selected");
+    let worker = w.conflict_run(&ci, &worker_base, "0", &selected);
+    assert!(worker.status.success(), "{}", stderr(&worker));
+    assert!(selected.is_file());
+
+    let resolution = [("queue.rs", "second resolution\n")];
+    let deferred_base = w.move_base(
+        &[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)],
+        &resolution,
+    );
+    git(
+        &w.worktree,
+        &["update-ref", "refs/remotes/origin/main", &deferred_base],
+    );
+    let deferred = w.conflict_run(&ci, &deferred_base, "1", &w.root.join("deferred-selected"));
+    assert!(deferred.status.success(), "{}", stderr(&deferred));
+    let record = read_record(&w, &directory(&deferred));
+    assert_eq!(field(&record, "verdict"), "pending");
+    assert!(!field(&record, "queue-deferred").is_empty());
+
+    let retry_base = w.move_base(&[("unrelated.rs", "new upstream work\n")], &resolution);
+    assert_eq!(
+        w.conflict_publication(&worker_head, &w.head(), &retry_base, &[]),
+        "owed"
+    );
+}
+
 /// A later conflict after a standing pass selects only what its resolution changed
 /// from that pass's head merged onto the new base as `git merge-tree`
 /// writes it, and its start names that head. A conflicted path counts as
