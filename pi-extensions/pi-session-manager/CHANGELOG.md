@@ -4,7 +4,7 @@
 
 ### 2.0.5
 
-- The session picker finds saved conversations when `sessionDir` is a relative path. It looks in the checkout's session directory, where Pi saves them.
+- The session picker finds saved conversations when `sessionDir` is a relative path in Pi home or trusted project settings. It looks in the checkout's session directory, where Pi saves them.
 
 ### 2.0.4
 
