@@ -393,7 +393,7 @@ pub fn run(
                     // found has none and is a finding.
                     let failed = searched.and_then(|s| s.as_ref().err());
                     if !cause.is_empty() || failed.is_some() {
-                        let cause = failed.unwrap_or(&cause);
+                        let cause = failed.filter(|_| cause.is_empty()).unwrap_or(&cause);
                         return Err(refused(key, &[("issue", &item.id), ("cause", cause)]));
                     }
                     report.note(key, item, json!({"cause":cause}));

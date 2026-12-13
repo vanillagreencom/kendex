@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use super::{hosted, lanes};
 use crate::error::Result;
-use crate::ops::boxes;
+use crate::ops::{admission, boxes};
 use crate::schedule::Duty;
 use crate::settings::Settings;
 use crate::state::{self, Lane, LaneStatus};
@@ -384,7 +384,7 @@ impl Judged {
 
     /// The `verifying` line a reader of the watch log and of
     /// `reconcile-items`' `result.lines` parses, its fields in this order.
-    fn line(&self, id: &str, blocked: &[String]) -> String {
+    fn line(&self, id: &str, blocked: &[String], source: &str) -> String {
         let blocked = if blocked.is_empty() {
             "-".to_owned()
         } else {
@@ -396,7 +396,7 @@ impl Judged {
             .map(|m| format!(" merged={m}"))
             .unwrap_or_default();
         format!(
-            "verifying {id} box={} trigger={} status={} deadline={}{merged} blocked_by={blocked} reading={} where={} why={}{}",
+            "verifying {id} box={} trigger={} status={} deadline={}{merged} blocked_by={blocked} reading={} where={} why={}{}{source}",
             self.number,
             json_text(&self.trigger),
             self.status,
@@ -408,9 +408,9 @@ impl Judged {
         )
     }
 
-    fn due_key(&self) -> String {
+    fn due_key(&self, source: &str) -> String {
         format!(
-            "box={} trigger={} status={} deadline={}{}",
+            "box={} trigger={}{source} status={} deadline={}{}",
             self.number,
             json_text(&self.trigger),
             self.status,
@@ -510,6 +510,7 @@ fn judged_boxes(
     parsed: &Parsed,
     container: bool,
     merge_proves_branch: bool,
+    comment_checklist: bool,
 ) -> Option<Vec<Judged>> {
     let rows: Vec<&ParsedBox> = if container {
         parsed
@@ -524,7 +525,7 @@ fn judged_boxes(
             .iter()
             .any(|b| b.checked && parsed.post_merge_owed(b));
         if !parsed.errors.is_empty()
-            || (branch_open && !merge_proves_branch)
+            || (branch_open && !merge_proves_branch && !comment_checklist)
             || (unproved && merge_proves_branch)
         {
             return None;
@@ -1210,7 +1211,32 @@ fn judge_with_merge(
         Ok(parsed) => parsed,
         Err(cause) => return Ok(Item::Unparsed { cause }),
     };
-    let Some(mut boxes) = judged_boxes(&parsed, item.container, issue_repo.is_some()) else {
+    let comment =
+        if issue_repo.is_none() && approval.is_none() && !item.container && parsed.boxes.is_empty()
+        {
+            admission::read_triage_checklist(&ctx.settings, &item.id)
+        } else {
+            Ok(None)
+        };
+    let (parsed, evidence, source) = match comment {
+        Ok(Some(body)) => match parse(&ctx.settings, &body, &[])? {
+            Ok((parsed, evidence)) => (parsed, evidence, " checklist=comment"),
+            Err(cause) => return Ok(Item::Unparsed { cause }),
+        },
+        Ok(None) => (parsed, evidence, ""),
+        Err(cause) => {
+            return Ok(Item::Unread {
+                key: "verifying-checklist-unread",
+                cause,
+            });
+        }
+    };
+    let Some(mut boxes) = judged_boxes(
+        &parsed,
+        item.container,
+        issue_repo.is_some(),
+        !source.is_empty(),
+    ) else {
         return Ok(Item::Invalid { evidence });
     };
     if let Err(evidence) = own_repository_only(&mut boxes, issue_repo) {
@@ -1259,17 +1285,23 @@ fn judge_with_merge(
         if b.read.is_none() {
             b.read = Some(read_box(&ctx.gh, b, merged.as_ref(), read));
         }
-        let key = b.due_key();
-        if let Some(write) = b.owed(&at, merged.as_ref()) {
+        let key = b.due_key(source);
+        if source.is_empty()
+            && let Some(write) = b.owed(&at, merged.as_ref())
+        {
             owed.insert(key.clone(), write);
         }
         let read_failed = matches!(b.read, Some(Reading::Unread("read-failed" | "job-fields")));
         due.push((key, read_failed));
     }
-    let mut lines: Vec<String> = boxes.iter().map(|b| b.line(&item.id, blocked)).collect();
+    let mut lines: Vec<String> = boxes
+        .iter()
+        .map(|b| b.line(&item.id, blocked, source))
+        .collect();
     let key = if lines.is_empty() {
-        lines.push(format!("verifying {} boxes=0", item.id));
-        "boxes=0".to_owned()
+        let key = format!("boxes=0{source}");
+        lines.push(format!("verifying {} {key}", item.id));
+        key
     } else {
         "-".to_owned()
     };
@@ -1849,7 +1881,11 @@ fn run(ctx: &Context, tick: &Tick, fleet: &Path) -> Result<Produced> {
             }
             Item::Unread { key, cause } => {
                 let words = format!("{key} issue={} {cause}", item.id);
-                say_invalid(&item.id, words.trim_end());
+                if key == "verifying-checklist-unread" {
+                    let _ = writeln!(std::io::stderr(), "{words}");
+                } else {
+                    say_invalid(&item.id, words.trim_end());
+                }
                 // An unread item cannot clear a previously reported deadline.
                 if prior.is_some() {
                     held.insert(item.id.clone());
@@ -2022,6 +2058,10 @@ pub fn row_kinds() -> [&'static str; 2] {
 #[cfg(test)]
 #[path = "../../../tests/rust/watch_verifying_close_out.rs"]
 mod close_out_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/rust/watch_verifying_triage.rs"]
+mod triage_tests;
 
 #[cfg(test)]
 mod tests {
