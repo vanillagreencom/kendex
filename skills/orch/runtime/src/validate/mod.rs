@@ -413,7 +413,18 @@ fn group_leader(settings: &Settings) -> PathBuf {
 
 /// The classifier: harness-ci's wrapper where that sibling is installed,
 /// else change-scope's own.
-fn classifier(settings: &Settings) -> (PathBuf, Vec<&'static str>) {
+fn classifier(
+    settings: &Settings,
+    tools: Option<&PublicationTools>,
+) -> (PathBuf, Vec<&'static str>) {
+    if let Some(tools) = tools {
+        let arguments = if tools.wrapper {
+            vec!["--output", "/dev/null"]
+        } else {
+            Vec::new()
+        };
+        return (tools.classifier.clone(), arguments);
+    }
     let scripts = settings
         .scope_paths_cli
         .parent()
@@ -424,6 +435,71 @@ fn classifier(settings: &Settings) -> (PathBuf, Vec<&'static str>) {
         return (wrapper, vec!["--output", "/dev/null"]);
     }
     (scripts.join("change-scope"), Vec::new())
+}
+
+/// A bound worker reads the publication comparison with the publisher's
+/// programs while retaining the worker's execution context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublicationTools {
+    pub(crate) scope_paths_cli: PathBuf,
+    classifier: PathBuf,
+    wrapper: bool,
+    identity: crate::state::PublicationBindingId,
+}
+
+impl PublicationTools {
+    pub(crate) fn read(settings: &Settings, candidate: &Path) -> Result<Self> {
+        let absolute = |path: &Path| {
+            if path.is_absolute() {
+                return Ok(path.to_path_buf());
+            }
+            path.to_str()
+                .and_then(crate::ready::on_path)
+                .filter(|program| program.is_absolute())
+                .ok_or_else(Self::unreadable)
+        };
+        let (class, args) = classifier(settings, None);
+        let scope_paths_cli = absolute(&settings.scope_paths_cli)?;
+        let classifier = absolute(&class)?;
+        let identity = Self::identity(&scope_paths_cli, &classifier, candidate)?;
+        Ok(Self {
+            scope_paths_cli,
+            classifier,
+            wrapper: !args.is_empty(),
+            identity,
+        })
+    }
+
+    pub(crate) fn still_matches(&self, candidate: &Path) -> Result<bool> {
+        Ok(Self::identity(&self.scope_paths_cli, &self.classifier, candidate)? == self.identity)
+    }
+
+    fn unreadable() -> Error {
+        files::unread_value("publication-tools", "cause", "classifier-unreadable")
+    }
+
+    fn identity(
+        scope: &Path,
+        classifier: &Path,
+        candidate: &Path,
+    ) -> Result<crate::state::PublicationBindingId> {
+        let mut bytes = Vec::new();
+        for program in [scope, classifier] {
+            if !program.is_absolute() {
+                return Err(Self::unreadable());
+            }
+            let target = fs::canonicalize(program).map_err(|_| Self::unreadable())?;
+            if target.starts_with(candidate) || crate::ready::executable(&target).is_some() {
+                return Err(Self::unreadable());
+            }
+            let content = fs::read(&target).map_err(|_| Self::unreadable())?;
+            let identity =
+                serde_json::to_vec(&(target, crate::state::PublicationBindingId::of(&content)))?;
+            bytes.extend(identity);
+        }
+        Ok(crate::state::PublicationBindingId::of(&bytes))
+    }
 }
 
 /// The base branch `resolve-base-branch` names for the worktree.
@@ -459,6 +535,7 @@ fn classify(
     worktree: &Path,
     base: Option<&str>,
     parent: &str,
+    tools: Option<&PublicationTools>,
     log: &mut String,
 ) -> Result<Classified> {
     let mut out = Classified {
@@ -587,7 +664,7 @@ fn classify(
     out.tree = tree;
     // The classifier: one `change_class=<word>` line on stdout; its stderr
     // carries `class: class=X measured=Y` and the change's queue-only record.
-    let (program, extra) = classifier(settings);
+    let (program, extra) = classifier(settings, tools);
     let mut args: Vec<&str> = extra;
     args.extend([
         "--event",
@@ -1646,9 +1723,10 @@ fn queue_policy_at(
     settings: &Settings,
     worktree: &Path,
     sha: &str,
+    tools: Option<&PublicationTools>,
     log: &mut String,
 ) -> Result<Option<bool>> {
-    let (program, mut args) = classifier(settings);
+    let (program, mut args) = classifier(settings, tools);
     let wt = worktree.display().to_string();
     args.extend([
         "--event",
@@ -1693,6 +1771,7 @@ fn target_queue_only(
     worktree: &Path,
     target: &str,
     target_sha: &str,
+    tools: Option<&PublicationTools>,
     log: &mut String,
 ) -> Result<bool> {
     let commit = |rev: &str, log: &mut String| {
@@ -1710,7 +1789,7 @@ fn target_queue_only(
         ));
         return Ok(false);
     }
-    let Some(live) = queue_policy_at(settings, worktree, target_sha, log)? else {
+    let Some(live) = queue_policy_at(settings, worktree, target_sha, tools, log)? else {
         return Ok(false);
     };
     // Base freshness may have fetched a different branch. A policy change
@@ -1723,7 +1802,7 @@ fn target_queue_only(
     if cached == target_sha {
         return Ok(live);
     }
-    match queue_policy_at(settings, worktree, cached, log)? {
+    match queue_policy_at(settings, worktree, cached, tools, log)? {
         Some(policy) if policy == live => Ok(live),
         Some(_) => {
             log.push_str(&format!(
@@ -1802,7 +1881,15 @@ fn ci_admission(
     // but it does not change the CI event already selected above.
     let preview_only = merge_group
         && may_defer_selector
-        && target_queue_only(settings, worktree, &base, &target_sha, log).unwrap_or_else(|error| {
+        && target_queue_only(
+            settings,
+            worktree,
+            &base,
+            &target_sha,
+            pinned.map(|pin| pin.tools),
+            log,
+        )
+        .unwrap_or_else(|error| {
             log.push_str(&format!("{error}\n"));
             false
         });
@@ -1841,6 +1928,7 @@ pub(crate) fn conflict_range_admitted(
         worktree,
         Some(base),
         head,
+        None,
         &mut log,
     )?;
     Ok(admitted_conflict_range(
@@ -1995,6 +2083,7 @@ fn settle(
             worktree,
             (!base.is_empty()).then_some(base),
             pinned.map_or("HEAD", |pin| pin.head),
+            pinned.map(|pin| pin.tools),
             log,
         )?;
         if committed_tree
@@ -2170,7 +2259,7 @@ fn settle(
     }
     if mode != ValidateMode::Full && mode != ValidateMode::Ci {
         // The range command where declared, else the whole battery.
-        mode = if settings.validate.range_cmd.is_some() {
+        mode = if pinned.is_some_and(|pin| pin.direct) || settings.validate.range_cmd.is_some() {
             ValidateMode::Range
         } else {
             ValidateMode::Full
@@ -2200,9 +2289,10 @@ fn settle(
     let context_failed = matches!(merge_group, Some(Err(_)));
     // A queue-only round or intermediate review checkpoint previews the
     // selection, but neither can turn an unreadable context into a pass.
-    let mut scoped = mode == ValidateMode::Ci
-        && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
-        && settings.validate.selection_cmd.is_some();
+    let mut scoped = pinned.is_some_and(|pin| pin.direct)
+        || (mode == ValidateMode::Ci
+            && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
+            && settings.validate.selection_cmd.is_some());
     // The selector's own preview for a local run, and the scoped start
     // where CI cannot see the head yet.
     if !docs_mode
@@ -2218,7 +2308,7 @@ fn settle(
             &class,
             &paths_file,
             None,
-            &base_sha,
+            pinned.map_or(base_sha.as_str(), |pin| pin.base),
             requested,
             ci_env(
                 &ci_event,
@@ -2298,6 +2388,20 @@ fn settle(
             Preview::default()
         };
         ci_fallback = None;
+    }
+    if let Some(pin) = pinned
+        && scoped
+    {
+        if class.fallback.is_some() || !class.paths_read || class.base.as_deref() != Some(pin.base)
+        {
+            return Err(files::unread_value(
+                "publication-snapshot",
+                "cause",
+                "classification-unreadable",
+            ));
+        }
+        base_sha = pin.base.to_owned();
+        class_base = base_sha.clone();
     }
     let queue_deferred = deferred && mode == ValidateMode::Ci && !scoped;
     Ok(Settled {
@@ -2413,6 +2517,9 @@ pub(crate) struct PinnedComparison<'a> {
     pub head: &'a str,
     pub base_ref: &'a str,
     pub base: &'a str,
+    pub binding: &'a crate::state::PublicationBindingId,
+    pub direct: bool,
+    pub tools: &'a PublicationTools,
 }
 
 impl<'a> PinnedComparison<'a> {
@@ -2537,6 +2644,7 @@ fn resolve(
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         queue_deferred,
+        publication_binding: source.pinned().map(|pin| pin.binding.clone()),
         class_fallback: class.fallback.clone(),
         reused: None,
     };

@@ -50,6 +50,7 @@ pub fn run(settings: &Settings, item: &str, request: &ReadProof) -> Result<Proof
         &snapshot,
         request,
         worktree,
+        false,
     )
 }
 
@@ -61,9 +62,19 @@ pub(crate) fn run_at(
     item: &str,
     request: &ReadProof,
     worktree: &Path,
+    bound: Option<proof::BoundWorker<'_>>,
 ) -> Result<ProofRead> {
     let (path, snapshot) = item_record(judged, item)?;
-    read(judged, &path, &snapshot, request, Some(worktree))
+    if let Some(bound) = bound {
+        let stages = snapshot.view::<ItemState>(&path)?.stages;
+        return Ok(proof::read_bound_worker(
+            &stages,
+            request,
+            &Declaration::of(&judged.validate),
+            bound,
+        ));
+    }
+    read(judged, &path, &snapshot, request, Some(worktree), true)
 }
 
 fn item_record(settings: &Settings, item: &str) -> Result<(PathBuf, state::Snapshot)> {
@@ -80,8 +91,26 @@ fn read(
     snapshot: &state::Snapshot,
     request: &ReadProof,
     worktree: Option<&Path>,
+    unbound_publication: bool,
 ) -> Result<ProofRead> {
-    let stages = snapshot.view::<ItemState>(path)?.stages;
+    let mut stages = snapshot.view::<ItemState>(path)?.stages;
+    if unbound_publication {
+        // A failed run still voids older proof. Only positive evidence is
+        // reserved for the caller that presents its binding.
+        stages.retain_mut(|stage| {
+            if stage
+                .proof
+                .as_ref()
+                .is_none_or(|proof| proof.publication_binding.is_none())
+            {
+                return true;
+            }
+            // Keep failed bound attempts for the void check, without letting
+            // an excused round turn one into positive unbound evidence.
+            stage.round_id = None;
+            stage.outcome != Some(crate::state::StageOutcome::Pass)
+        });
+    }
     let skips: Vec<RestackSkip> =
         record::field(path, &snapshot.doc, "restack_skips")?.unwrap_or_default();
     let skip = skips

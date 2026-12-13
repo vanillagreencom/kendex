@@ -416,12 +416,20 @@ pub(super) fn starts_at_or_after(start: u64, pass_start: u64) -> bool {
 /// Only the controller's admission records a round on a validate stage: a
 /// run imported from its directory records none, and the worker can write
 /// that directory.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundWorker<'a> {
+    pub identity: &'a crate::state::PublicationBindingId,
+    pub head: &'a str,
+    pub direct: bool,
+}
+
 fn worker_result(
     stages: &[Stage],
     tree: &str,
     base: &str,
     selector: &str,
     declaration: &Declaration,
+    binding: Option<BoundWorker<'_>>,
 ) -> Option<ProofRow> {
     if tree.is_empty() || base.is_empty() {
         return None;
@@ -431,9 +439,14 @@ fn worker_result(
             && proof.cmd == selector
             && proof.finding_prefix == declaration.finding_prefix
             && proof.class_base.as_deref() == Some(base)
-            && (proof.base.is_empty() || proof.base == base)
+            && (proof.base == base || (binding.is_none() && proof.base.is_empty()))
     };
-    let deferred = |proof: &Proof| proof.queue_deferred.as_deref() == Some(base);
+    let deferred = |proof: &Proof| {
+        proof.queue_deferred.as_deref() == Some(base)
+            && binding.is_none_or(|bound| {
+                !bound.direct && proof.ci_event.as_deref() == Some("merge_group")
+            })
+    };
     stages
         .iter()
         .enumerate()
@@ -445,7 +458,14 @@ fn worker_result(
                 && stage.proof.as_ref().is_some_and(|proof| {
                     proof.tree == tree
                         && proof.reused.is_none()
-                        && (selected(proof) || deferred(proof))
+                        && proof.publication_binding.as_ref() == binding.map(|bound| bound.identity)
+                        && binding.is_none_or(|bound| proof.head == bound.head)
+                        && (selected(proof)
+                            || deferred(proof)
+                            || (binding.is_some_and(|bound| !bound.direct)
+                                && proof.class_base.as_deref() == Some(base)
+                                && (proof.mode == ValidateMode::Full || proof.base == base)
+                                && declaration.proves(stage, Need::Submit, Reach::Own, &[])))
                 })
         })
         .filter_map(|(index, stage)| {
@@ -456,6 +476,39 @@ fn worker_result(
         })
         .filter(|row| !voided(stages, tree, row, &[]))
         .max_by_key(|row| (row.start, row.index))
+}
+
+pub(crate) fn read_bound_worker(
+    stages: &[Stage],
+    request: &ReadProof,
+    declaration: &Declaration,
+    binding: BoundWorker<'_>,
+) -> ProofRead {
+    let row = declaration.selector_cmd.as_deref().and_then(|selector| {
+        worker_result(
+            stages,
+            &request.tree,
+            request.base.as_deref().unwrap_or_default(),
+            selector,
+            declaration,
+            Some(binding),
+        )
+    });
+    ProofRead {
+        need: request.need,
+        tree: request.tree.clone(),
+        proof: if row.is_some() {
+            Verdict::Pending
+        } else {
+            Verdict::Missing
+        },
+        lacks: row.is_none().then(|| Lacks {
+            tree: request.tree.clone(),
+            mode: declaration.narrowest(),
+        }),
+        rows: row.into_iter().collect(),
+        skip: None,
+    }
 }
 
 /// Whether the row is a pass that ran its own command: closed `pass` or an
@@ -660,6 +713,7 @@ pub(super) fn read_with_bound_run(
             r.base.as_deref().unwrap_or_default(),
             selector,
             declaration,
+            None,
         )
     {
         return (answer(Verdict::Pending, vec![row], None), None);
@@ -1569,6 +1623,7 @@ mod tests {
             ci_fallback: None,
             ci_event: None,
             queue_deferred: None,
+            publication_binding: None,
             class_fallback: None,
             reused: None,
         }

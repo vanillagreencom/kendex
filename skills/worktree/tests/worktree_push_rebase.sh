@@ -883,7 +883,8 @@ state() {
 }
 
 # The command runs from the main checkout (or the row's directory) under the
-# row's PATH prefix and script; @wt names the worktree's path.
+# row's PATH prefix and script; @wt names the worktree's path and @base the
+# base observed at fixture setup.
 run() {
   if [[ "$REMOTE_FILE" == repeated.txt ]]; then
     git --git-dir="$ROOT/origin.git" show "refs/heads/$ISSUE:$REMOTE_FILE" >"$ROOT/remote-file-before"
@@ -893,6 +894,7 @@ run() {
   read -r -a argv <<<"$1"
   for i in "${!argv[@]}"; do
     [[ "${argv[i]}" == @wt ]] && argv[i]="$WT"
+    [[ "${argv[i]}" == @base ]] && argv[i]="$BASE"
     [[ "${argv[i]}" == @empty ]] && argv[i]=""
   done
   local -a env_pre=()
@@ -922,6 +924,7 @@ err_text() {
     skip-queue) printf 'worktree-rebase-skipped-queue: topic' ;;
     base-conflict) printf 'worktree-push-base-conflict: topic' ;;
     base-fetch-failed) printf 'worktree-push-base-fetch-failed: origin/main' ;;
+    expected-base-moved) printf 'worktree-push-candidate-base-conflict: origin/main' ;;
     map:*) printf 'worktree-rebase-count: %s' "${spec#map:}" ;;
     ambiguous) printf 'worktree-rebase-map-ambiguous: twin subject' ;;
     unmapped) printf 'worktree-push-rebase-unmapped: <end>' ;;
@@ -1047,6 +1050,7 @@ a rules read that fails keeps the rebase|pair rules-fail advance fix|push @wt --
 a trial merge that cannot run keeps the rebase|pair queue advance fix merge-tree-fails|push @wt --set-upstream|0|map1|map:1|head=rebased ahead=1 tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map1
 an inherited GH_REPO does not stand for the checkout, whose strict rule keeps the rebase|pair strict-here inherited-repo advance fix|push @wt --set-upstream|0|map1|map:1|head=rebased ahead=1 tree=file.txt:orig,fix.txt:fix,main-advanced.txt:advanced remote=origin:head upstream=origin push=- auth=- map=hop:map1
 a failed base fetch refuses the push rather than reading the branch against the stale base|pair fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
+an ordinary push refuses a fetched base past the expected tip before rebase or send|pair fix advance-unseen|push @wt --expect-base @base|1|-|expected-base-moved|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
 on a merge-queue base, a failed base fetch refuses rather than reading a stale clean merge|pair queue advance fix advance-unseen base-fetch-fails|push @wt --set-upstream|1|-|base-fetch-failed|head=end ahead=1 tree=file.txt:orig,fix.txt:fix remote=origin:- upstream=- push=- auth=- map=-
 '
 

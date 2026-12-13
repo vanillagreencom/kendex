@@ -36,6 +36,8 @@ clap = { version = "4.6", features = ["derive"] }
 jiff = "0.2"
 # Watch process claims and turn-end transcript parsing.
 regex = "1"
+# Private publication binding and classifier identities.
+sha2 = "0.11"
 tempfile = "3"
 
 [[test]]
