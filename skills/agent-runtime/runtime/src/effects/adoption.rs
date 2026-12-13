@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::Recorded;
+use super::{Recorded, predecessor_identity};
 use crate::accounts::wall::canon;
 use crate::controller::views::PERMISSION_UNREAD;
 use crate::controller::{
@@ -111,6 +111,13 @@ fn adopt_controller(
     let rows = r.session_rows.as_ref().map(|p| p.display().to_string());
     if read.same {
         let record = record::object_mut(path, doc, MEMBER)?;
+        // A cwd-less adoption can heal a pane after its process was replaced.
+        // The prior process's rows binding cannot stand for the replacement.
+        if rows.is_none()
+            && current.as_ref().and_then(predecessor_identity).as_ref() != Some(&read.identity)
+        {
+            record::delete(record, "session_rows");
+        }
         let generation = prior_generation.max(1);
         record::set(record, "generation", generation);
         match &read.host {

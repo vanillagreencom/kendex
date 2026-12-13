@@ -674,9 +674,13 @@ impl Record {
             }
         };
         let id = self.session_id.as_deref().filter(|id| !id.is_empty());
-        let window = self
-            .rows_file()
-            .and_then(|file| crate::rows::mode_window(&file, harness.name(), id));
+        let window = self.rows_file().and_then(|file| {
+            let writer = match &self.host {
+                RecordHost::Tmux { .. } => Some(self.identity.as_ref().ok_or("rows-unrecorded")?),
+                RecordHost::Herdr(_) => None,
+            };
+            crate::rows::mode_window(&file, harness.name(), id, writer)
+        });
         let unrecorded = match window {
             Ok(crate::rows::ModeWindow {
                 mode: crate::rows::WindowMode::Reported(mode),

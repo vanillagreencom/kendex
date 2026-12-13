@@ -63,9 +63,9 @@ pub struct Row {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct TableEntry {
-    row: Row,
-    id: Identity,
+pub(crate) struct TableEntry {
+    pub(crate) row: Row,
+    pub(crate) id: Identity,
 }
 
 /// `USER_HZ`, 100 on every Linux architecture (`include/asm-generic/
@@ -718,7 +718,7 @@ fn plain_rows(entries: Vec<TableEntry>) -> Vec<Row> {
     entries.into_iter().map(|entry| entry.row).collect()
 }
 
-fn process_table() -> std::result::Result<Vec<TableEntry>, Unreadable> {
+pub(crate) fn process_table() -> std::result::Result<Vec<TableEntry>, Unreadable> {
     #[cfg(target_os = "linux")]
     {
         table_of(proc_readings()?)

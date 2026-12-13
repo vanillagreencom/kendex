@@ -4589,8 +4589,12 @@ fn stop_said(session: &str, mode: &str) -> Value {
            "permission_mode": mode})
 }
 
-/// Append `said` to the pane rows file `rows`.
-fn append_rows(rows: &Path, said: &[Value]) {
+/// Append `said` to the pane rows file with the live harness's stamp.
+fn append_rows(rows: &Path, pid: u32, said: &[Value]) {
+    let agent_runtime::reading::Reading::Live(identity) = agent_runtime::process::identity(pid)
+    else {
+        panic!("the row writer must be live: {pid}");
+    };
     use std::io::Write as _;
     std::fs::create_dir_all(rows.parent().unwrap()).unwrap();
     let mut file = std::fs::OpenOptions::new()
@@ -4598,16 +4602,19 @@ fn append_rows(rows: &Path, said: &[Value]) {
         .append(true)
         .open(rows)
         .unwrap();
-    for row in said {
+    for mut row in said.iter().cloned() {
+        row["harness_pid"] = json!(identity.pid);
+        row["harness_start"] = json!(identity.start);
         writeln!(file, "{row}").unwrap();
     }
 }
 
 /// Append to `rows` a conversation `session` opened in `cwd` from `source`
 /// and the permission `mode` its next turn end stated.
-fn plant_stated(rows: &Path, session: &str, source: &str, cwd: &Path, mode: &str) {
+fn plant_stated(rows: &Path, pid: u32, session: &str, source: &str, cwd: &Path, mode: &str) {
     append_rows(
         rows,
+        pid,
         &[start_said(session, source, cwd), stop_said(session, mode)],
     );
 }
@@ -4704,25 +4711,33 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     );
     assert_eq!(runner.fleet()["controller"], Value::Null, "nothing written");
 
-    let out = register(&runner, &pane, &[("CLAUDE_CONFIG_DIR", &caller_home)], &[]);
-    let answer = reply(&out);
-    assert_eq!(answer["ok"], true, "{answer} {}", stderr(&out));
-    assert_eq!(
-        answer["result"]["notices"],
-        json!([format!(
-            "identity-fallback session={pane} cause=no-start-row"
-        )])
-    );
-    assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
-    assert_eq!(
-        answer["result"]["adopted"]["report"]["notices"],
-        json!([format!(
-            "permission-unread pane={pane} cause=rows-unrecorded"
-        )]),
-        "{answer}"
-    );
-    let record = runner.fleet()["controller"].clone();
     let rows = rows_file(&runner, &server, &pane);
+    let fallbacks = ["no-start-row", "start-row-unowned"];
+    for cause in fallbacks {
+        if cause == "start-row-unowned" {
+            // A legacy start row left by a previous session in the pane.
+            let mut stale = start_said("previous", "resume", Path::new("/previous"));
+            stale["model"] = json!("claude-fable-5-1");
+            let stop = stop_said("previous", "bypassPermissions");
+            std::fs::write(&rows, format!("{stale}\n{stop}\n")).unwrap();
+        }
+        let out = register(&runner, &pane, &[("CLAUDE_CONFIG_DIR", &caller_home)], &[]);
+        let answer = reply(&out);
+        assert_eq!(answer["ok"], true, "{cause}: {answer} {}", stderr(&out));
+        assert_eq!(
+            answer["result"]["notices"],
+            json!([format!("identity-fallback session={pane} cause={cause}")])
+        );
+        assert_eq!(answer["result"]["adopted"]["report"]["generation"], 1);
+        assert_eq!(
+            answer["result"]["adopted"]["report"]["notices"],
+            json!([format!(
+                "permission-unread pane={pane} cause=rows-unrecorded"
+            )]),
+            "{cause}: {answer}"
+        );
+    }
+    let record = runner.fleet()["controller"].clone();
     let project = std::fs::canonicalize(runner.state_dir()).unwrap();
     assert_eq!(record["harness"], "claude");
     // The account the harness process runs under, not the caller's own.
@@ -4736,6 +4751,7 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     );
     assert_eq!(record["model"], Value::Null);
     assert_eq!(record["effort"], Value::Null);
+    assert_eq!(record["session_id"], Value::Null);
     assert_eq!(record["session_rows"], rows.display().to_string());
     assert_eq!(record["server_socket"], server.socket.display().to_string());
     assert_eq!(record["harness_pid"], server.pane_pid(&pane));
@@ -4760,15 +4776,11 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
         "model": "claude-fable-5-1",
         "cwd": "/elsewhere",
     });
-    std::fs::write(
+    append_rows(
         &rows,
-        format!(
-            "{start}\n{}\n",
-            json!({"event": "Stop", "harness": "claude", "session_id": "after-resume",
-                   "permission_mode": "plan"})
-        ),
-    )
-    .unwrap();
+        server.pane_pid(&pane),
+        &[start, stop_said("after-resume", "plan")],
+    );
     let mut fleet = runner.fleet();
     fleet["controller"]["session_id"] = json!("before-resume");
     fleet["controller"]["pending"] = json!({"harness": "claude"});
@@ -4806,7 +4818,7 @@ fn a_hand_opened_session_registers_from_its_start_row_or_its_pane_and_registerin
     let log = std::fs::read_to_string(tools.join("kendex.log")).unwrap();
     assert_eq!(
         log.matches(&format!("cwd={}", project.display())).count(),
-        2,
+        fallbacks.len() + 1,
         "the checkout's install is asked, never the row's directory: {log}"
     );
 
@@ -5002,7 +5014,11 @@ fn a_hand_started_claude_stating_bypass_is_handed_to_copilot_with_no_permission_
     server.await_composer(&pane);
     let rows = rows_file(&runner, &server, &pane);
     let session = "429345ac-12a0-4605-960f-fded4d831d76";
-    append_rows(&rows, &[start_said(session, "startup", &work)]);
+    append_rows(
+        &rows,
+        server.pane_pid(&pane),
+        &[start_said(session, "startup", &work)],
+    );
     let fleet = world.path().join(agent_runtime::record::FLEET_FILE_NAME);
     let registered = || {
         let out = register(&runner, &pane, &[], &[]);
@@ -5112,7 +5128,11 @@ fn a_hand_started_claude_stating_bypass_is_handed_to_copilot_with_no_permission_
         }
     }
 
-    append_rows(&rows, &[stop_said(session, "bypassPermissions")]);
+    append_rows(
+        &rows,
+        server.pane_pid(&pane),
+        &[stop_said(session, "bypassPermissions")],
+    );
     let stated = registered();
     assert_eq!(stated["session_id"], session, "{stated}");
     assert_eq!(stated["permission"], "bypass", "{stated}");
@@ -5161,7 +5181,7 @@ fn a_hand_started_session_records_its_command_line_and_its_next_hand_over_launch
     server.await_composer(&pane);
     let pid = server.pane_pid(&pane);
     let rows = rows_file(&runner, &server, &pane);
-    plant_stated(&rows, "hand-1", "startup", &work, "dontAsk");
+    plant_stated(&rows, pid, "hand-1", "startup", &work, "dontAsk");
     let out = register(&runner, &pane, &[], &[]);
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));
     let record = runner.fleet()["controller"].clone();
@@ -14687,6 +14707,7 @@ fn resume_started_controller(mode: ResumeHome) {
         // The mode its harness stated, which an adoption naming none reads.
         plant_stated(
             &rows_file(&runner, &server, &pane),
+            server.pane_pid(&pane),
             id,
             "resume",
             cwd,
@@ -14776,7 +14797,7 @@ fn resume_started_controller(mode: ResumeHome) {
             runner.fleet()["controller"].clone()
         };
         let rows = rows_file(&runner, &server, pane);
-        plant_stated(&rows, id, "startup", cwd, "default");
+        plant_stated(&rows, server.pane_pid(pane), id, "startup", cwd, "default");
         // The process the record names, adopted again naming no home.
         let healed = readopt(&["--session-id", id]);
         assert_eq!(healed["home_implicit"], true, "{healed}");
@@ -14797,7 +14818,7 @@ fn resume_started_controller(mode: ResumeHome) {
         );
         assert!(respawned.status.success(), "{}", stderr(&respawned));
         server.await_composer(pane);
-        plant_stated(&rows, id, "resume", cwd, "default");
+        plant_stated(&rows, server.pane_pid(pane), id, "resume", cwd, "default");
         let mut flags = vec!["--session-id", id];
         // A host with no `/proc` reads no process environment: the path the
         // adoption names is recorded with no mode.

@@ -67,7 +67,7 @@ pub(super) fn session_row(turn: &mut Turn, vars: &Vars, lane: &Lane, payload: &P
     };
     let top_level = match key {
         SessionKey::Tmux(key) => rows::top_level_here(key.server),
-        SessionKey::Herdr(_) | SessionKey::ManagedHerdr(_) => Ok(true),
+        SessionKey::Herdr(_) | SessionKey::ManagedHerdr(_) => Ok(None),
     };
     written.session(turn, lane, payload, top_level);
     Ok(())
@@ -100,7 +100,7 @@ impl Written<'_> {
         turn: &mut Turn,
         lane: &Lane,
         payload: &Payload,
-        top_level: Result<bool, Unwritten>,
+        top_level: Result<Option<agent_runtime::process::Identity>, Unwritten>,
     ) {
         if lane.item.is_some() {
             return;
@@ -112,11 +112,11 @@ impl Written<'_> {
             return;
         }
         let unwritten = Said::RowsUnwritten(lane.root.clone());
-        match top_level {
-            Ok(true) => {}
-            Ok(false) => return,
+        let process = match top_level {
+            Ok(None) if matches!(self.key, SessionKey::Tmux(_)) => return,
+            Ok(process) => process,
             Err(e) => return turn.note(&unwritten, &e.to_string()),
-        }
+        };
         if payload.caller == Caller::Subagent {
             return;
         }
@@ -155,6 +155,7 @@ impl Written<'_> {
             }
         };
         let stated = Stated {
+            process: process.as_ref(),
             at_ms: (turn.harness == Harness::Copilot && event == "Stop")
                 .then(|| payload.copilot_stop_time())
                 .flatten(),
@@ -359,20 +360,26 @@ mod tests {
             item: item.map(str::to_owned),
         };
         let file = dir.join("session-4242-5.jsonl");
+        let top_level = || {
+            Ok(Some(agent_runtime::process::Identity {
+                pid: 4200,
+                start: "ticks:100".to_owned(),
+            }))
+        };
         let mut row_turn = turn(
             Harness::Copilot,
             Arm::Row {
                 event: "SessionStart".to_owned(),
             },
         );
-        written.session(&mut row_turn, &lane(Some("ken-1")), &payload, Ok(true));
+        written.session(&mut row_turn, &lane(Some("ken-1")), &payload, top_level());
         assert!(!file.exists());
-        written.session(&mut row_turn, &lane(None), &payload, Ok(false));
+        written.session(&mut row_turn, &lane(None), &payload, Ok(None));
         assert!(!file.exists());
-        written.session(&mut row_turn, &lane(None), &payload, Ok(true));
+        written.session(&mut row_turn, &lane(None), &payload, top_level());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "{\"at\":3,\"event\":\"SessionStart\",\"harness\":\"copilot\",\"session_id\":\"c1\",\"transcript_path\":\"/t/c1\",\"account\":\"/h/.copilot\"}\n"
+            "{\"at\":3,\"event\":\"SessionStart\",\"harness\":\"copilot\",\"harness_pid\":4200,\"harness_start\":\"ticks:100\",\"session_id\":\"c1\",\"transcript_path\":\"/t/c1\",\"account\":\"/h/.copilot\"}\n"
         );
         assert_eq!(row_turn.stderr, "");
         written.session(
@@ -393,12 +400,12 @@ mod tests {
                 event: "SessionStart".to_owned(),
             },
         );
-        written.session(&mut quiet, &lane(None), &subagent, Ok(true));
+        written.session(&mut quiet, &lane(None), &subagent, top_level());
         let unnamed = Written {
             event: "",
             ..written
         };
-        unnamed.session(&mut quiet, &lane(None), &payload, Ok(true));
+        unnamed.session(&mut quiet, &lane(None), &payload, top_level());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), rows_before);
         assert_eq!(keyed(&quiet), std::slice::from_ref(&unwritten));
 
@@ -413,12 +420,14 @@ mod tests {
             br#"{"hook_event_name":"Stop","session_id":"c1","timestamp":"1970-01-01T00:00:04.167Z"}"#.as_slice(),
         ] {
             let payload = Payload::decode(input, false).unwrap_or_else(|_| panic!("the Stop decodes"));
-            stop.session(&mut stopped, &lane(None), &payload, Ok(true));
+            stop.session(&mut stopped, &lane(None), &payload, top_level());
             let text = std::fs::read_to_string(&file).unwrap();
             let row: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
             assert_eq!(row["event"], "Stop");
             assert_eq!(row["at"], 5);
             assert_eq!(row["at_ms"], 4167);
+            assert_eq!(row["harness_pid"], 4200);
+            assert_eq!(row["harness_start"], "ticks:100");
         }
 
         std::fs::remove_file(&file).unwrap();
@@ -429,7 +438,7 @@ mod tests {
                 event: "SessionStart".to_owned(),
             },
         );
-        written.session(&mut boxless, &lane(None), &payload, Ok(true));
+        written.session(&mut boxless, &lane(None), &payload, top_level());
         written.session(
             &mut boxless,
             &lane(None),

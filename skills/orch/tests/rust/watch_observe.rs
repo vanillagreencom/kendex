@@ -4206,14 +4206,26 @@ fn a_dead_overseer_is_said_and_transferred_once_with_cause_dead() {
 /// The native id of the conversation the recorded Claude rows below name.
 const STATED_SESSION: &str = "11111111-1111-4111-8111-111111111111";
 
+fn name_dead_row_writer(record: &mut Value, server: &Server, pane: &str) {
+    // The pane holds a shell. Its pid under the former start reads gone.
+    record["harness_pid"] = json!(server.pane_pid(pane));
+    record["harness_start"] = if cfg!(target_os = "linux") {
+        json!("ticks:1")
+    } else {
+        json!("lstart:Thu Jan 1 00:00:00 1970")
+    };
+}
+
 /// One row of a Claude overseer's rows file, as the rows writer writes the
 /// hook payloads Claude Code 2.1.345 sent when recorded against a local
 /// endpoint: SessionStart (`source` startup, resume or clear), Stop and
 /// SessionEnd. Only Stop carried `permission_mode`; a SessionStart, a
 /// SessionEnd and a StopFailure carry none.
-fn stated(event: &str, session: &str, extra: Value) -> Value {
+fn stated(record: &Value, event: &str, session: &str, extra: Value) -> Value {
     let mut row = json!({"at": 1_799_999_000, "event": event, "harness": "claude",
-                         "session_id": session});
+                         "session_id": session, "harness_pid": record["harness_pid"].as_u64()
+                             .or_else(|| record["harness_pid"].as_str()?.parse().ok()).unwrap(),
+                         "harness_start": record["harness_start"].as_str().unwrap()});
     for (key, value) in extra.as_object().unwrap() {
         row[key] = value.clone();
     }
@@ -4258,6 +4270,7 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
         let pane = server.open_window("overseer", dir.path(), "bash --norc --noprofile");
         let window = window_of(&server, &pane);
         let mut record = overseer_at(&server, &pane, &window, dir.path());
+        name_dead_row_writer(&mut record, &server, &pane);
         record["session_id"] = json!(STATED_SESSION);
         record["permission"] = json!("bypass");
         record["extra_args"] = json!(["--dangerously-skip-permissions"]);
@@ -4267,14 +4280,30 @@ fn a_dead_claude_overseer_is_recovered_under_the_mode_its_harness_last_stated() 
         session_rows(
             &rows_file,
             &[
-                stated("SessionStart", STATED_SESSION, json!({"source": "startup"})),
                 stated(
+                    &record,
+                    "SessionStart",
+                    STATED_SESSION,
+                    json!({"source": "startup"}),
+                ),
+                stated(
+                    &record,
                     "Stop",
                     STATED_SESSION,
                     json!({"permission_mode": "bypassPermissions"}),
                 ),
-                stated("Stop", STATED_SESSION, json!({"permission_mode": "plan"})),
-                stated("SessionEnd", STATED_SESSION, json!({"reason": "other"})),
+                stated(
+                    &record,
+                    "Stop",
+                    STATED_SESSION,
+                    json!({"permission_mode": "plan"}),
+                ),
+                stated(
+                    &record,
+                    "SessionEnd",
+                    STATED_SESSION,
+                    json!({"reason": "other"}),
+                ),
             ],
         );
         if named {
@@ -4373,6 +4402,7 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
                 let pane = server.open_window("overseer", &dir, "bash --norc --noprofile");
                 let window = window_of(&server, &pane);
                 let mut record = overseer_at(&server, &pane, &window, &dir);
+                name_dead_row_writer(&mut record, &server, &pane);
                 record["session_rows"] = json!(dir.join("session-rows.jsonl"));
                 fleet.set_overseer(record);
                 format!("{} {pane}", server.pid)
@@ -4394,6 +4424,7 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
             UnreadAt::ProviderStop => {
                 overseer["session_id"] = json!(STATED_SESSION);
                 vec![stated(
+                    overseer,
                     "SessionStart",
                     STATED_SESSION,
                     json!({"source": "resume"}),
@@ -4402,13 +4433,20 @@ fn an_overseer_whose_permission_is_unread_is_replaced_by_nothing() {
             UnreadAt::Dead => {
                 overseer["session_id"] = json!(STATED_SESSION);
                 vec![
-                    stated("SessionStart", STATED_SESSION, json!({"source": "startup"})),
                     stated(
+                        overseer,
+                        "SessionStart",
+                        STATED_SESSION,
+                        json!({"source": "startup"}),
+                    ),
+                    stated(
+                        overseer,
                         "Stop",
                         STATED_SESSION,
                         json!({"permission_mode": "bypassPermissions"}),
                     ),
                     stated(
+                        overseer,
                         "SessionStart",
                         "22222222-2222-4222-8222-222222222222",
                         json!({"source": "clear"}),

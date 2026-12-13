@@ -506,7 +506,7 @@ class SuccessionContract(SessionContract):
                             time.sleep(0.1)
                         self.assertIn("first turn", self.prompts(), self.diagnostics())
                     if not self.STAND_IN_WRITES_ROWS:
-                        self.plant_rows(hand, adopted["id"], prompted)
+                        self.plant_rows(hand, adopted["id"], adopted["pid"], prompted)
                     answer, code = self.adopt(hand, adopted["pid"], withhold_cwd=True)
                     if permission == "unread":
                         self.assertEqual((answer["state"], answer["reason"], code), ("failed", "handover-failed", 1),
@@ -550,7 +550,7 @@ class SuccessionContract(SessionContract):
     # harness's own, which only a host with `/proc` gives.
     ADOPTION_READS_ROWS = Path("/proc/self/cwd").exists()
 
-    def plant_rows(self, hand, session_id, prompted):
+    def plant_rows(self, hand, session_id, pid, prompted):
         """The rows the writer keeps for HAND's tmux pane, under their
         documented name: the start, and the first prompt's stated mode."""
         server = self.tmux_read(hand.server, "display-message", "-p", "-t", hand.terminal, "#{pid}").stdout.strip()
@@ -559,6 +559,11 @@ class SuccessionContract(SessionContract):
         if prompted:
             rows.append({"at": 2, "event": "UserPromptSubmit", "harness": "claude", "session_id": session_id,
                          "permission_mode": "default"})
+        runtime = session_test.SKILLS / "agent-runtime/scripts/agent-runtime"
+        identity = json.loads(subprocess.check_output(
+            [str(runtime), "process", "identity", str(pid)], env=self.env, text=True))["result"]
+        for row in rows:
+            row.update(harness_pid=pid, harness_start=identity["start"])
         file = self.home / "tmp/lane-mail/overseer" / ("session-" + server + "-" + hand.terminal.lstrip("%") + ".jsonl")
         file.write_text("".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows))
 
