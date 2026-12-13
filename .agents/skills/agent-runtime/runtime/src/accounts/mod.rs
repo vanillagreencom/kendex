@@ -1725,28 +1725,25 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// model window's rate is one lane's, since no lane on another model spends
 /// it). It is a lane's rate only where a lane was live at the sample; where
 /// none was, it is some other spender's, so a lane is charged no less than
-/// the setting. The sample's occupancy is this repository's charged lanes
-/// whose current session on the account began at or before the sample
-/// (`session_since`, which every launch and relaunch rewrites), never the
-/// lanes live now, so a lane launched or relaunched onto the account after
-/// the sample, which spent none of it, cannot dilute the per-lane burn the
-/// sample measured. The provider's lanes beyond the local count, the other
-/// repositories' lanes, carry no start and count as spenders at the sample.
+/// the setting. The sample's occupancy includes charged lanes that began
+/// spending on the account at or before the sample, recorded workers and
+/// lanes with no start, and the provider's lanes beyond the local count.
+/// Lanes that began spending on the account after the sample do not share
+/// its rate.
 /// For one usage sample after another repository's burst of launches, the
 /// repositories that did not launch read more room than the account has.
 ///
-/// Each seated controller also shares the measured rate, except a pool's
-/// seat counted only for a refused lane mark: it carries no start, so it
-/// enters only the drain with no rate measured. A running session's mark
-/// still uses the account's current reading.
+/// A seat shares the measured rate only if it is eligible for the window
+/// and was held at the sample. Pool seats counted for a refused lane mark
+/// do not share the rate. A reading with no timestamp keeps the existing
+/// share of one lane where any are charged and counts eligible seats.
 ///
 /// `drain` is the account's whole spend an hour on the window now, which a
 /// lane's running mark on a refused read charges against the kept figure:
 /// the measured rate once for the spenders live at the sample, plus `burn`,
-/// at least the setting, for each charged lane whose session began after
-/// it. A lane or recorded worker with no start counts at the sample, so
-/// its spend is in the rate. A model window's post-sample lane is charged
-/// that model's whole rate, whatever model it runs. With no rate measured
+/// at least the setting, for each charged lane or seat that began spending
+/// after it and each seat with no known start. A model window charges each
+/// additional spender at that model's whole rate. With no rate measured
 /// on the window, every live lane and seat is charged `burn`.
 ///
 /// The selection score (`with_lane_selection_score`, `agent-runtime
@@ -1801,7 +1798,7 @@ fn same_window(row: &AccountRow, binding: &Binding) -> bool {
 }
 
 /// Sessions charged by the projection, the occupancy at the sample and
-/// the charged lanes whose session began after it.
+/// the charged lanes and seats whose spend can add to the measured rate.
 #[derive(Clone, Copy)]
 struct Spenders {
     spending: u64,
@@ -1810,7 +1807,7 @@ struct Spenders {
     seats: u32,
     /// The seats that share the measured rate.
     sharing: u32,
-    after: u32,
+    after: u64,
 }
 
 /// [`Projection`] of `row` on `binding`.
@@ -1842,11 +1839,11 @@ fn projection(
         .map(|rate| rate * 60.0);
     let burn = match rate.map(|rate| rate / share) {
         Some(share) if (lanes > 0 || seat) && sampled > 0 => share,
-        Some(share) if lanes > 0 || seat => share.max(default),
+        Some(share) if lanes > 0 || seat || after > 0 => share.max(default),
         Some(_) | None => default,
     };
     let drain = match rate {
-        Some(rate) => rate + burn.max(default) * f64::from(after),
+        Some(rate) => rate + burn.max(default) * after as f64,
         None => burn * (u64::from(lanes) + u64::from(seats)).max(1) as f64,
     };
     Projection {
@@ -2457,14 +2454,16 @@ pub struct FleetFacts {
     pub seats: BTreeMap<String, u32>,
     /// The seats that remain for the caller's successor per canonical config dir.
     pub others: BTreeMap<String, u32>,
+    /// Dated controller seats that remain for the caller's successor.
+    pub others_started: BTreeMap<String, Vec<u64>>,
+    /// The canonical account and start of the caller's replaceable seat.
+    pub own_started: Option<(String, u64)>,
     pub charges: BTreeMap<String, u32>,
     /// The billed harness and canonical account of a replacement's
     /// predecessor proved present in the provider's lane total.
     pub replaced_provider_lane: Option<(Harness, String)>,
     /// The instant, as epoch seconds, each charged lane began spending on
-    /// its account, per canonical config dir, where its record names one:
-    /// this repository's lanes live at a usage sample are the charged lanes
-    /// whose instant is at or before it.
+    /// its account, per canonical config dir, where its record names one.
     pub started: BTreeMap<String, Vec<u64>>,
     /// On a `cloud-session` host, the config dirs the caller's repository rule
     /// gives this checkout's repository; `None` for every other launch.
@@ -2487,8 +2486,10 @@ impl FleetFacts {
     pub fn seat(&mut self, rows: &[AccountRow], local: &crate::group::Seats) {
         let mut others = local.others.clone();
         let mut seats = others.clone();
+        self.own_started = None;
         if let Some((account, true)) = &local.own {
             *seats.entry(account.clone()).or_insert(0) += 1;
+            self.own_started = local.own_started.map(|start| (account.clone(), start));
         }
         for row in rows.iter().filter(|r| r.seat) {
             if !seats.contains_key(&row.canon) {
@@ -2498,6 +2499,7 @@ impl FleetFacts {
         }
         self.seats = seats;
         self.others = others;
+        self.others_started.clone_from(&local.others_started);
     }
 }
 
@@ -2537,24 +2539,15 @@ fn judge(
         .unwrap_or(0)
         .saturating_sub(u32::from(replaced));
     let claims = local_claims.max(provider_claims);
-    // The lanes live at the reading's sample: the local charged lanes that
-    // began spending on the account at or before it, plus the provider's
-    // lanes beyond the local count. Those belong to other repositories and
-    // carry no start, so they count at the sample (`projection` states the
-    // limit this sets after another repository's burst). A reading with no
-    // sample age uses one lane where any is charged. The local lanes that
-    // began after the sample are the ones a refused mark charges beyond
-    // the measured rate.
-    let (sampled, after) = match row.usage_age_s {
+    let sample = row.usage_age_s.map(|age| now as f64 - age);
+    let (sampled, after_lanes) = match sample {
         None => (u32::from(claims > 0), 0),
-        Some(age) => {
-            let sample_at = now as f64 - age;
+        Some(sample_at) => {
             let starts = facts.started.get(&row.canon).map_or(&[][..], Vec::as_slice);
-            let local = starts.iter().filter(|s| **s as f64 <= sample_at).count() as u32;
-            (
-                local + provider_claims.saturating_sub(local_claims),
-                starts.len() as u32 - local,
-            )
+            let after = starts.iter().filter(|s| **s as f64 > sample_at).count() as u32;
+            // Undated lanes, including recorded workers and the provider's
+            // additional lanes, also share the sample's rate.
+            (claims.saturating_sub(after), after)
         }
     };
     let bind_session = own_question(req)
@@ -2575,7 +2568,8 @@ fn judge(
     let running_mark = !launch && !req.opens_here && req.min_headroom_pct.is_some();
     let refused_mark = running_mark && !req.for_overseer && row.status == "rate_limited";
     // A refused lane mark's drain charges every seat, a pool's included.
-    let seated = if launch && req.for_overseer {
+    let replaces_own_seat = launch && req.for_overseer;
+    let seated = if replaces_own_seat {
         facts.others.get(&row.canon)
     } else if launch || refused_mark || (!req.for_overseer && !pool) {
         facts.seats.get(&row.canon)
@@ -2583,6 +2577,21 @@ fn judge(
         None
     };
     let seats = seated.copied().unwrap_or(0);
+    let sampled_seats = if seats == 0 {
+        0
+    } else if let Some(sample_at) = sample {
+        let others = facts
+            .others_started
+            .get(&row.canon)
+            .map_or(&[][..], Vec::as_slice);
+        let own = !replaces_own_seat
+            && facts.own_started.as_ref().is_some_and(|(account, start)| {
+                account == &row.canon && *start as f64 <= sample_at
+            });
+        others.iter().filter(|s| **s as f64 <= sample_at).count() as u32 + u32::from(own)
+    } else {
+        seats
+    };
     let seat = seats > 0;
     let spending = u64::from(claims) + if launch { u64::from(seats) + 1 } else { 0 };
     let spenders = Spenders {
@@ -2590,8 +2599,8 @@ fn judge(
         lanes: claims,
         sampled,
         seats,
-        sharing: if pool && !launch { 0 } else { seats },
-        after,
+        sharing: if pool && !launch { 0 } else { sampled_seats },
+        after: u64::from(after_lanes) + u64::from(seats.saturating_sub(sampled_seats)),
     };
     let burn = f64::from(settings.burn_pct_per_hour);
     let project = |b: &Binding| projection(row, b, &spenders, burn);
