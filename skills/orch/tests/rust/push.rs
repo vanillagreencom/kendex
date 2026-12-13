@@ -421,6 +421,7 @@ mod numbered_branch {
             ("linked", Some("O/R"), "ken-1", None),
             ("main", Some("o/r"), "ken-1", None),
             ("enterprise", Some("o/r"), "ken-1", None),
+            ("foreign-token", Some("o/r"), "ken-1", None),
             (
                 "fork",
                 Some("fork/r"),
@@ -460,7 +461,7 @@ mod numbered_branch {
             ),
         ] {
             let repo = Repo::new("KEN-1", "");
-            let host = if row == "enterprise" {
+            let host = if matches!(row, "enterprise" | "foreign-token") {
                 "github.example"
             } else {
                 "github.com"
@@ -565,6 +566,10 @@ exec '{native_git}' "$@"
                 &bin.join("gh"),
                 r#"#!/bin/sh
 root=${0%/*}
+if [ -n "${GH_ENTERPRISE_TOKEN:-}${GITHUB_ENTERPRISE_TOKEN:-}" ]; then
+  printf '%s\n' "$*" >> "$root/foreign-token.calls"
+  exit 4
+fi
 case "$*" in
   'auth status')
     if [ "$FIXTURE_HOST" = github.example ]; then
@@ -595,14 +600,24 @@ cat "$root/pull.json"
                 "pr_number": 42, "args": ["--no-rebase"],
             });
             let private = if row == "linked" { "true" } else { "false" };
-            let out = repo.op_env(
-                "KEN-1",
-                &request,
-                &[
-                    ("FIXTURE_HOST", host),
-                    ("FIXTURE_PRIVATE_CREDENTIAL", private),
-                    ("BOT_REMOTE_NAME", remote),
-                ],
+            let mut environment = vec![
+                ("FIXTURE_HOST", host),
+                ("FIXTURE_PRIVATE_CREDENTIAL", private),
+                ("BOT_REMOTE_NAME", remote),
+            ];
+            if row == "foreign-token" {
+                environment.extend([
+                    ("GH_HOST", "other.example"),
+                    ("GH_ENTERPRISE_TOKEN", "fixture-foreign-token"),
+                    ("GITHUB_ENTERPRISE_TOKEN", "fixture-foreign-fallback-token"),
+                ]);
+            }
+            let out = repo.op_env("KEN-1", &request, &environment);
+            let foreign_calls = bin.join("foreign-token.calls");
+            assert!(
+                !foreign_calls.exists(),
+                "{row}: a foreign token reached gh: {}",
+                fs::read_to_string(&foreign_calls).unwrap_or_default()
             );
             let actual = git(
                 &repo.root,

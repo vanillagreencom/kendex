@@ -1926,6 +1926,14 @@ check_shared_publication() ( # CALLBACK WT HEAD REF REPOSITORIES [PREPARED_BASE]
       repositories:($repositories | split("\n")),destination:$destination,
       transport:(if $base == "" then {kind:"branch"} else {kind:"prepared-base",base:$base} end)}}
       | if $numbered_pr then .send.numbered_pr = true else . end')" || return 1
+  if [[ "$PUSH_NUMBERED_PR" == true ]]; then
+    local publisher=""
+    if ! publisher="$(kendex_github_origin_candidate "$PROJECT_ROOT" configured 2>/dev/null)" ||
+       ! github_scope_host "${publisher%%/*}"; then
+      worktree_message push-shared-evidence-unread "$4" "Could not bind the publisher's GitHub host for the numbered pull request." >&2
+      return 1
+    fi
+  fi
   if [[ -n "${ORCH_RUNTIME_BINARY:-}" ]] &&
     answer="$("$ORCH_RUNTIME_BINARY" --state-dir "$state" ${flags[@]+"${flags[@]}"} \
       op --file "$item_file" --request-json "$request")" &&
