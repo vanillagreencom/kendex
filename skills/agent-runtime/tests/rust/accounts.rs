@@ -1972,6 +1972,48 @@ fn the_controllers_an_overseers_choice_charges_are_the_other_seats_and_marks() {
     marked_own["seat"] = json!(1);
     let mut marked_free = measured("free", 20, 5);
     marked_free["seat"] = json!(1);
+    // Both seats are proved present at this sample. The successor
+    // replaces its own seat and shares the rate with the remaining
+    // controller and the sampled lane.
+    let sample = shared
+        .own_started
+        .unwrap()
+        .max(shared.others_started[&own_canon][0]);
+    let mut dated = rated("own", 50, 0.2, Some(150));
+    dated["config_dir"] = json!(own);
+    dated["usage_age_s"] = json!(60);
+    let dated_rows = rows(&[dated], &world.settings);
+    let mut measured_facts = FleetFacts {
+        charges: [(own_canon.clone(), 1)].into_iter().collect(),
+        started: [(own_canon.clone(), vec![sample - 1])]
+            .into_iter()
+            .collect(),
+        ..FleetFacts::default()
+    };
+    measured_facts.seat(&dated_rows, &shared);
+    let successor = PickRequest {
+        for_overseer: true,
+        ..claude(None)
+    };
+    let measured = accounts::judge_one(
+        &dated_rows[0],
+        &successor,
+        &measured_facts,
+        &world.settings.accounts.get().unwrap(),
+        sample + 60,
+    )
+    .record();
+    assert_eq!(
+        measured["burn_pct_per_lane_hour"].as_f64(),
+        Some(6.0),
+        "{measured}"
+    );
+    assert_eq!(
+        measured["projected_headroom_pct"].as_f64(),
+        Some(32.0),
+        "{measured}"
+    );
+
     let rows = rows(&[marked_own, marked_free], &world.settings);
     let settings = world.settings.accounts.get().unwrap();
     let other = agent_runtime::accounts::wall::canon(&other);
@@ -4373,8 +4415,8 @@ fn a_launch_admits_an_account_only_on_fresh_readings_of_every_window() {
 /// account's drain could not have burned their room down to the mark since
 /// they were taken; past that the account is unmeasured, its detail leading
 /// with `usage-stale`. Drain adds the measured rate once, plus one
-/// spender's burn for each later lane or seat and each undated worker or
-/// seat. A monthly pool counts its balance down to the mark.
+/// spender's burn for each later lane, worker or seat and each undated
+/// worker or seat. A monthly pool counts its balance down to the mark.
 /// A kept credit balance or grant vouches for
 /// no room on a refused mark, while a launch still spends a Codex balance.
 /// A figure already at the mark is walled, an `ok` reading, which no

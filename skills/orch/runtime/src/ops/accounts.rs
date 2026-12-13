@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::occupancy::{self, ChargeReason, ChargeSource, Host};
 use crate::settings::{ProviderSettings, Settings};
-use crate::state::{FleetState, Lane, LaneMembers, LaneStatus, Record};
+use crate::state::{CloseGround, FleetState, Lane, LaneMembers, LaneStatus, Record};
 use crate::watch::hosted::{self, Capabilities, HostStatus, Launch, PassReads, Status};
 
 /// A request's own bound; the runner's covers the start.
@@ -881,7 +881,7 @@ fn fleet_ground(
             .or_default()
             .push(session_since);
         let gaps = if account_since < session_since {
-            spend_gaps(&fleet, lane, account_since, session_since)
+            spend_gaps(path, &fleet, lane, account_since, session_since)
         } else {
             Vec::new()
         };
@@ -896,15 +896,82 @@ fn fleet_ground(
     Ok((facts, predecessor))
 }
 
-/// A confirmed park or recovery close ends spending until the next
-/// launch. A park records both ends. For a recovery close, the next
-/// confirmed launch's intent or the current attempt bounds the gap.
+/// Periods when a predecessor's spend is absent or unproved. A
+/// restart-recovery close establishes that the process was already gone,
+/// so its receipt cannot establish when spending stopped. A later
+/// launch's confirmation is new evidence that the lane can spend.
 fn spend_gaps(
+    path: &Path,
     fleet: &FleetState,
     lane: &Lane,
     account_since: u64,
     session_since: u64,
 ) -> Vec<std::ops::Range<u64>> {
+    let confirmed = |intent: &&agent_runtime::intent::Intent| {
+        intent.target == lane.item
+            && intent.outcome == Outcome::Confirmed
+            && intent.reconciled.is_none()
+    };
+    let launches: Vec<(u64, u64)> = fleet
+        .intents
+        .iter()
+        .filter(confirmed)
+        .filter(|intent| intent.op == EffectOp::LaunchSession)
+        .filter_map(|intent| {
+            let start = clock::epoch_secs(&intent.created_at)?;
+            let done = clock::epoch_secs(intent.completed_at.as_deref()?)?;
+            (account_since <= start && start <= done && done <= session_since)
+                .then_some((start, done))
+        })
+        .collect();
+    let current_confirmation = lane
+        .running_at
+        .as_deref()
+        .and_then(clock::epoch_secs)
+        .filter(|confirmed| *confirmed >= session_since)
+        .unwrap_or(session_since);
+    let unproved = |reason: Option<&str>| {
+        reason
+            .filter(|reason| !reason.is_empty())
+            .is_none_or(|reason| {
+                matches!(
+                    super::lane::RecoveryReason::read(reason),
+                    Some(
+                        super::lane::RecoveryReason::RestartRecovery
+                            | super::lane::RecoveryReason::ProviderStop
+                    )
+                )
+            })
+    };
+    let close_gap = |at: Option<u64>, uncertain: bool, predecessor: Option<u64>| {
+        let closed = at.unwrap_or(session_since);
+        if closed < account_since || closed > session_since {
+            return None;
+        }
+        let start = if uncertain || at.is_none() {
+            predecessor
+                .filter(|start| account_since <= *start && *start <= closed)
+                .or_else(|| {
+                    at.and_then(|closed| {
+                        launches
+                            .iter()
+                            .filter(|(_, done)| *done < closed)
+                            .max_by_key(|(_, done)| *done)
+                            .map(|(start, _)| *start)
+                    })
+                })
+                .unwrap_or(account_since)
+        } else {
+            closed
+        };
+        let restart = launches
+            .iter()
+            .filter(|(start, done)| closed <= *start && closed < *done)
+            .map(|(_, done)| *done)
+            .min()
+            .unwrap_or(current_confirmation);
+        Some(start..restart)
+    };
     let parked = lane
         .extra
         .get("pauses")
@@ -925,51 +992,44 @@ fn spend_gaps(
                 && row["disposition"] == "no-landing"
                 && row["item"].as_str() == Some(lane.item.as_str())
         })
-        .map(|row| {
-            row["at"]
-                .as_str()
-                .and_then(clock::epoch_secs)
-                .unwrap_or(account_since)
+        .filter_map(|row| {
+            close_gap(
+                row["at"].as_str().and_then(clock::epoch_secs),
+                unproved(row["reason"].as_str()),
+                None,
+            )
         });
     // The log's older close notes can be retired while the live lane's
     // intents remain. Read the confirmed close from either source.
     let close_intents = fleet
         .intents
         .iter()
-        .filter(|intent| {
-            intent.target == lane.item
-                && intent.op == EffectOp::CloseResources
-                && intent.outcome == Outcome::Confirmed
-        })
-        .map(|intent| {
-            intent
-                .completed_at
-                .as_deref()
-                .and_then(clock::epoch_secs)
-                .or_else(|| clock::epoch_secs(&intent.created_at))
-                .unwrap_or(account_since)
-        });
-    let closed = log
-        .chain(close_intents)
-        .filter(|closed| account_since <= *closed && *closed < session_since)
-        .map(|closed| {
-            let restart = fleet
-                .intents
-                .iter()
-                .filter(|intent| {
-                    intent.target == lane.item
-                        && intent.op == EffectOp::LaunchSession
-                        && intent.outcome == Outcome::Confirmed
-                })
-                .filter_map(|intent| clock::epoch_secs(&intent.created_at))
-                .filter(|start| closed <= *start && *start < session_since)
-                .min()
-                .unwrap_or(session_since);
-            closed..restart
+        .filter(confirmed)
+        .filter(|intent| intent.op == EffectOp::CloseResources)
+        .filter_map(|intent| {
+            let members = LaneMembers::of(path, intent).ok();
+            let uncertain = match members.as_ref().and_then(|members| members.close.as_ref()) {
+                Some(CloseGround::NoLanding { reason, .. }) => unproved(Some(reason)),
+                Some(
+                    CloseGround::Terminal { .. }
+                    | CloseGround::Ended { .. }
+                    | CloseGround::DoneCleanup { .. },
+                ) => false,
+                Some(CloseGround::Exited) | None => true,
+            };
+            close_gap(
+                intent.completed_at.as_deref().and_then(clock::epoch_secs),
+                uncertain,
+                members
+                    .as_ref()
+                    .and_then(|members| members.lane_since.as_deref())
+                    .and_then(clock::epoch_secs),
+            )
         });
     parked
-        .chain(closed)
-        .map(|gap| gap.start.max(account_since)..gap.end.min(session_since))
+        .chain(log)
+        .chain(close_intents)
+        .map(|gap| gap.start.max(account_since)..gap.end.min(current_confirmation))
         .filter(|gap| !gap.is_empty())
         .collect()
 }

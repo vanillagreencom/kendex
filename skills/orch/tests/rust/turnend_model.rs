@@ -884,6 +884,11 @@ enum CoSpender {
     StoppedIntent,
     Parked,
     ModelWindow,
+    RestartRecoveryLog,
+    RestartRecoveryIntent,
+    ProviderRecoveryIntent,
+    RestartBeforeConfirmation,
+    RestartWithoutConfirmationTime,
 }
 
 /// A refused reading at 87% has ten points to the 97% mark.
@@ -891,7 +896,7 @@ enum CoSpender {
 /// account leaves six points of spend over thirty minutes. A recorded
 /// worker beside a sampled lane splits that rate, so a new lane brings
 /// the projected spend to nine points.
-fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
+fn refused_reading_with_fleet_spend(case: CoSpender, weekly: u64, expected: i32) {
     use agent_runtime::accounts::cache::{Refusal, record_path, write_refusal};
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
@@ -899,7 +904,7 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
     let world = TurnWorld::new();
     let lane = lane_in(&world);
     let now = now_ms() / 1000;
-    let mut row = account_row(87);
+    let mut row = account_row(weekly);
     row["usage_age_s"] = json!(1800);
     row["usage_rate_pct_per_min"] = json!(0.2);
     let stamp = agent_runtime::clock::iso_utc;
@@ -908,7 +913,7 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
         row["binding_bucket"] = json!("model");
         row["binding_resets_at"] = json!(stamp(now + 60 * 3600));
         row["model_buckets"] =
-            json!([{"label": "Opus", "pct": 87, "resets_at": row["binding_resets_at"]}]);
+            json!([{"label": "Opus", "pct": weekly, "resets_at": row["binding_resets_at"]}]);
     }
     let state = world.account_state();
     let mut env = plant_listing(&world.root, &state, &[row], now).env;
@@ -984,9 +989,26 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
         worker = Some((process, path));
     } else {
         later["account_spend_since"] = json!(stamp(now - 2700));
+        let restart_close = |at| {
+            json!({
+                "kind": "close", "item": "ken-later", "at": stamp(at),
+                "disposition": "no-landing", "reason": "restart-recovery", "source": "overseer",
+            })
+        };
+        let restart_intent = |completed_at: Option<u64>| {
+            json!({
+                "id": "launch-session:ken-later:2-1", "op":"launch-session", "target":"ken-later",
+                "created_at":stamp(now - 2000), "outcome":"confirmed",
+                "completed_at":completed_at.map(stamp), "lane_since":stamp(now - 2000),
+            })
+        };
         match case {
-            CoSpender::Relaunched => log.push(json!({"kind":"close", "item":"ken-later",
-                "at": stamp(now - 1200), "disposition":"no-landing"})),
+            CoSpender::Relaunched => {
+                log.push(restart_close(now - 2100));
+                intents.push(restart_intent(Some(now - 1900)));
+                log.push(json!({"kind":"close", "item":"ken-later", "at":stamp(now - 1200),
+                    "disposition":"no-landing", "reason":"model-switch", "source":"model-recovery"}));
+            }
             CoSpender::Stopped => log.push(json!({"kind":"close", "item":"ken-later",
                 "at": stamp(now - 2100), "disposition":"no-landing"})),
             CoSpender::StoppedIntent => intents.push(json!({
@@ -997,6 +1019,22 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
             CoSpender::Parked => {
                 later["pauses"] = json!([{"from":stamp(now - 2100),
                 "to":stamp(now - 900), "cause":"parked"}])
+            }
+            CoSpender::RestartRecoveryLog => log.push(restart_close(now - 1200)),
+            CoSpender::RestartRecoveryIntent | CoSpender::ProviderRecoveryIntent => intents.push(json!({
+                "id":"close-resources:ken-later:1-1", "op":"close-resources",
+                "target":"ken-later", "outcome":"confirmed",
+                "created_at":stamp(now - 1210), "completed_at":stamp(now - 1200),
+                "lane_since":stamp(now - 2700),
+                "close":{"ground":"no-landing",
+                    "reason":if matches!(case, CoSpender::ProviderRecoveryIntent) {"provider-stop"} else {"restart-recovery"},
+                    "source":if matches!(case, CoSpender::ProviderRecoveryIntent) {"provider-route"} else {"overseer"}},
+            })),
+            CoSpender::RestartBeforeConfirmation | CoSpender::RestartWithoutConfirmationTime => {
+                log.push(restart_close(now - 2100));
+                let confirmation =
+                    matches!(case, CoSpender::RestartBeforeConfirmation).then_some(now - 1600);
+                intents.push(restart_intent(confirmation));
             }
             _ => {}
         }
@@ -1013,7 +1051,10 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
     } else {
         "weekly"
     };
-    let want = format!("headroom=refused last=13 bucket={bucket} age= mark=3");
+    let want = format!(
+        "headroom=refused last={} bucket={bucket} age= mark=3",
+        100 - weekly
+    );
     let answer = account_line(&out);
     if expected == 0 {
         assert_eq!(answer, None, "{case:?}: {}", out.stderr);
@@ -1037,18 +1078,21 @@ fn refused_reading_with_fleet_spend(case: CoSpender, expected: i32) {
 
 #[test]
 fn a_same_account_relaunch_does_not_add_spend_to_a_refused_reading() {
-    refused_reading_with_fleet_spend(CoSpender::Relaunched, 0);
+    refused_reading_with_fleet_spend(CoSpender::Relaunched, 87, 0);
 }
 
 #[test]
 fn a_recorded_worker_shares_the_sample_rate_on_a_refused_reading() {
-    refused_reading_with_fleet_spend(CoSpender::EarlyWorker, 0);
+    refused_reading_with_fleet_spend(CoSpender::EarlyWorker, 87, 0);
 }
 
 #[test]
 fn a_refused_reading_charges_a_recorded_worker_that_may_have_joined_after_it() {
     for case in [CoSpender::LateWorker, CoSpender::UndatedWorker] {
-        refused_reading_with_fleet_spend(case, 2);
+        // The two fleet lanes burn 12 points. The wider 13-point margin
+        // only closes when the additional worker's spend is charged.
+        refused_reading_with_fleet_spend(case, 87, 2);
+        refused_reading_with_fleet_spend(case, 84, 2);
     }
 }
 
@@ -1060,7 +1104,28 @@ fn a_refused_reading_charges_a_relaunch_that_could_not_spend_at_the_sample() {
         CoSpender::Parked,
         CoSpender::ModelWindow,
     ] {
-        refused_reading_with_fleet_spend(case, 2);
+        refused_reading_with_fleet_spend(case, 87, 2);
+    }
+}
+
+#[test]
+fn a_refused_reading_charges_restart_recovery_before_the_close_receipt() {
+    for case in [
+        CoSpender::RestartRecoveryLog,
+        CoSpender::RestartRecoveryIntent,
+        CoSpender::ProviderRecoveryIntent,
+    ] {
+        refused_reading_with_fleet_spend(case, 87, 2);
+    }
+}
+
+#[test]
+fn a_refused_reading_charges_restart_recovery_until_a_dated_confirmation() {
+    for case in [
+        CoSpender::RestartBeforeConfirmation,
+        CoSpender::RestartWithoutConfirmationTime,
+    ] {
+        refused_reading_with_fleet_spend(case, 87, 2);
     }
 }
 

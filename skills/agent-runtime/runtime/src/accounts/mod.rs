@@ -1727,7 +1727,10 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// none was, it is some other spender's, so a lane is charged no less than
 /// the setting. A dated reading counts local lanes and recorded workers
 /// known to have started by the sample, plus the provider's lanes beyond
-/// the local count. A recorded gap excludes a lane from that sample.
+/// the local count. A recorded stop or park excludes the lane during
+/// its gap. A recovery close that can find the predecessor already
+/// gone also excludes samples where its spend before the close is
+/// unproved.
 /// For a model window the lane uses its current session start.
 /// For one usage sample after another repository's burst of launches, the
 /// repositories that did not launch read more room than the account has.
@@ -1741,7 +1744,8 @@ fn session_window(row: &AccountRow) -> Option<Binding> {
 /// lane's running mark on a refused read charges against the kept figure:
 /// the measured rate once for the spenders live at the sample, plus `burn`,
 /// at least the setting, for each charged lane or seat that began spending
-/// after it, each lane whose confirmed pause spans the sample, and each
+/// after it, each recorded worker known to have joined later, each lane
+/// whose stop or unproved predecessor spend covers the sample, and each
 /// accounted worker or seat with no known start. A model window charges
 /// each additional spender at that model's whole rate, with the setting
 /// as a floor. With no rate measured on the window, every live lane and
