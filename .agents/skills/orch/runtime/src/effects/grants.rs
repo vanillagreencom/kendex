@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use agent_runtime::accounts::renewal::{PI_AUTH, PI_BEARERS, PI_MODELS, PiViewAuth};
 use agent_runtime::accounts::usage::CLAUDE_CREDENTIALS_FILE;
 use agent_runtime::confine::{
     self, Answer, Cause, CopilotToken, Grants, Host, SeatMount, SharedSqlite,
@@ -19,6 +20,7 @@ use agent_runtime::effects::{Operation, prepare::LaunchHome};
 use agent_runtime::harness::{Harness, HomeWrites};
 use agent_runtime::session::{
     CLAUDE_PROJECT_NAME_VAR, CLAUDE_PROJECTS, COPILOT_SESSION_STATE, claude_owned_key, claude_slug,
+    pi_slug,
 };
 use agent_runtime::trust::CLAUDE_STATE_FILE;
 use serde_json::{Value, json};
@@ -187,6 +189,7 @@ pub(super) struct Granted {
     view_dirs: Vec<PathBuf>,
     view_links: Vec<(PathBuf, PathBuf)>,
     view_copies: Vec<(PathBuf, PathBuf)>,
+    pi_view: Option<PiView>,
     claude_key: Option<String>,
     implicit_claude_home: Option<PathBuf>,
     /// The folders `ORCH_LANE_WRITABLE` granted.
@@ -899,6 +902,146 @@ fn seat_backing(view_root: &Path, seat: &Path) -> PathBuf {
     view_root.join(format!("{:016x}", key.finish()))
 }
 
+struct PiView {
+    backing: PathBuf,
+    auth: PiViewAuth,
+}
+
+impl PiView {
+    fn plan(
+        views: &mut SeatViews,
+        view_root: &Path,
+        seat: &Path,
+        cwd: &Path,
+        auth: PiViewAuth,
+        missing: &mut Vec<(PathBuf, &'static str)>,
+    ) -> Result<Self> {
+        let backing = seat_backing(view_root, seat);
+        let home = backing.join("home");
+        let files = backing.join("files");
+        views.bind(home.clone(), seat.to_path_buf(), true);
+        views.bind(files.join(PI_AUTH), seat.join(PI_AUTH), false);
+        if auth.models.is_some() {
+            views.bind(files.join(PI_MODELS), seat.join(PI_MODELS), false);
+            views.bind(files.join(PI_BEARERS), seat.join(PI_BEARERS), false);
+        }
+        for path in seat_entries(seat)? {
+            match path.file_name().and_then(|name| name.to_str()) {
+                Some(PI_AUTH | "auth.json.lock" | "trust.json.lock" | "sessions" | "kendex") => {}
+                Some(PI_BEARERS) => return Err(pi_view_refusal(&path, "reserved-path")),
+                Some(PI_MODELS) if auth.models.is_some() => {}
+                // Trust can take its native lock and update its private copy.
+                Some("trust.json") => {
+                    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                        return Err(pi_view_refusal(&path, "linked-or-nonregular"));
+                    }
+                    views.copies.push((path, home.join("trust.json")));
+                }
+                _ => views.bind(read_only_bind(path.clone())?, path, false),
+            }
+        }
+        let sessions = seat.join("sessions");
+        let project = sessions.join(pi_slug(cwd));
+        let kendex = seat.join("kendex");
+        for path in [&sessions, &project, &kendex] {
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(pi_view_refusal(path, "linked-or-nondirectory")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    views.shared_dirs.push(path.clone());
+                }
+                Err(e) => return Err(seat_read_failed(path, e)),
+            }
+        }
+        views.bind(project.clone(), project, true);
+        // Per-session hook state keeps its standing location. Protect the
+        // carrier's configuration and code after the writable parent bind.
+        views.bind(kendex.clone(), kendex.clone(), true);
+        for (name, empty) in [("hooks.json", Some(EMPTY_HOOKS)), ("hooks", None)] {
+            let path = kendex.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(pi_view_refusal(&path, "linked-hook-path"));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match empty {
+                    Some(body) => missing.push((path.clone(), body)),
+                    None => views.shared_dirs.push(path.clone()),
+                },
+                Err(e) => return Err(seat_read_failed(&path, e)),
+            }
+            views.bind(path.clone(), path, false);
+        }
+        let credential = seat.join(PI_AUTH);
+        for mount in &views.mounts {
+            let exposes_standing =
+                mount.source != mount.destination && credential.starts_with(&mount.source);
+            let exposes_backing = mount.writable
+                && (view_root.starts_with(&mount.source)
+                    || files.starts_with(&mount.source)
+                    || mount.source.starts_with(&files));
+            if exposes_standing || exposes_backing {
+                return Err(pi_view_refusal(&mount.source, "overlapping-mount-source"));
+            }
+        }
+        Ok(Self { backing, auth })
+    }
+
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "this recorded view publishes its host-written credential files before the pane opens"
+    )]
+    fn write(&self) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+        let files = self.backing.join("files");
+        let bearers = files.join(PI_BEARERS);
+        let view_root = self
+            .backing
+            .parent()
+            .expect("seat backing is under its view");
+        if !std::fs::canonicalize(view_root).is_ok_and(|physical| physical == view_root) {
+            return Err(pi_view_refusal(view_root, "linked-view-root"));
+        }
+        // An exclusive backing makes every secret's parent ours, even if
+        // an earlier attempt left a directory with the same name.
+        let mkdir = |path: &Path| {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .map_err(|error| seat_read_failed(path, error))
+        };
+        for path in [&self.backing, &self.backing.join("home"), &files] {
+            mkdir(path)?;
+        }
+        let write = |path: &Path, bytes: &[u8]| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .and_then(|mut file| file.write_all(bytes))
+                .map_err(|error| seat_read_failed(path, error))
+        };
+        write(&files.join(PI_AUTH), &self.auth.auth)?;
+        if let Some(models) = &self.auth.models {
+            mkdir(&bearers)?;
+            write(&files.join(PI_MODELS), models)?;
+            for (provider, token) in &self.auth.bearers {
+                write(&bearers.join(provider), token.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pi_view_refusal(path: &Path, cause: &str) -> crate::error::Error {
+    refused(
+        "pi-seat-view-refused",
+        &[("path", &path.display().to_string()), ("cause", cause)],
+    )
+}
+
 /// The `account` directory is reserved only when the launch gives this
 /// view a credential link. Do not follow the link or read either file.
 pub(crate) fn claude_credential_forked(
@@ -1223,13 +1366,15 @@ pub(super) struct LaneLaunch<'a> {
     /// only that session's folder of its own seat's store with the host.
     pub session_id: Option<&'a str>,
     pub confinement: Answer,
+    pub pi_auth: Option<PiViewAuth>,
 }
 
 /// Confined launches give the lane its checkout, item records, caches and
 /// seat views. Each view projects standing entries read-only. A Claude view
 /// shares the lane's project transcripts with the host, and a Copilot
 /// lane's view of its own seat its session's folder and status records.
-/// Pi workers take the ordinary seat grants.
+/// A Pi lane's own view shares its checkout's native transcripts and
+/// hook state with the host, and supplies access-only sign-ins.
 ///
 /// The checkout's tmp must stay inside it so its own caches and views
 /// cannot write another lane's files. Read-only lanes write only their tmp.
@@ -1241,14 +1386,15 @@ pub(super) fn of(
     operation: &Operation,
     settings: &Settings,
     mail_root: &Path,
-    &LaneLaunch {
+    LaneLaunch {
         harness,
         account,
         homes,
         lane,
         session_id,
         confinement,
-    }: &LaneLaunch,
+        pi_auth,
+    }: LaneLaunch,
 ) -> Result<Granted> {
     let item = crate::marker::item_name(&lane.item)?;
     // The display and the read-only checkout are the record's: a relaunch
@@ -1278,6 +1424,16 @@ pub(super) fn of(
             }
         }
         answer @ (Answer::Confined | Answer::Unconfined { .. }) => answer,
+    };
+    let own_pi = match pi_auth {
+        Some(auth) => Some((
+            homes
+                .sessions
+                .as_ref()
+                .ok_or_else(|| refused("pi-home-unresolved", &[("cause", "missing")]))?,
+            auth,
+        )),
+        None => None,
     };
     let tmp = checkout.root.join("tmp");
     let own_tmp = root.join("tmp");
@@ -1407,7 +1563,7 @@ pub(super) fn of(
     });
     for (seat, kind) in &seats {
         let kind = *kind;
-        if uses_view(kind) {
+        if uses_view(kind) || own_pi.as_ref().is_some_and(|(own, _)| *own == seat) {
             continue;
         }
         let (name, empty) = settings_file(kind);
@@ -1562,6 +1718,21 @@ pub(super) fn of(
             }
         }
     }
+    let pi_view = if let Some((seat, auth)) = own_pi {
+        if answer != Answer::Confined || root.starts_with(seat) || seat.starts_with(&view_root) {
+            return Err(pi_view_refusal(seat, "unsafe-home"));
+        }
+        Some(PiView::plan(
+            &mut views,
+            &view_root,
+            seat,
+            mail_root,
+            auth,
+            &mut missing,
+        )?)
+    } else {
+        None
+    };
     // A seat's link may point into a writable checkout. Protect the same
     // contents at their original path as well as at the view's entry name.
     read_only.extend(
@@ -1572,7 +1743,10 @@ pub(super) fn of(
                 views
                     .mounts
                     .iter()
-                    .filter(|mount| !mount.writable)
+                    .filter(|mount| {
+                        !mount.writable
+                            && (pi_view.is_none() || !mount.source.starts_with(&view_root))
+                    })
                     .map(|mount| &mount.source),
             )
             .filter(|path| writable.iter().any(|grant| path.starts_with(grant)))
@@ -1630,7 +1804,7 @@ pub(super) fn of(
     } else {
         Vec::new()
     };
-    if !views.directories.is_empty() {
+    if !views.directories.is_empty() || pi_view.is_some() {
         read_only.push(view_root);
     }
     let gh_token = match answer {
@@ -1705,6 +1879,7 @@ pub(super) fn of(
         view_dirs: views.directories,
         view_links: views.links,
         view_copies: views.copies,
+        pi_view,
         claude_key,
         implicit_claude_home,
         kept,
@@ -2303,7 +2478,8 @@ fn fleet_token_directory(
 
 impl Granted {
     pub fn view_path(&self) -> Option<PathBuf> {
-        (!self.view_dirs.is_empty()).then(|| self.grants.file.with_file_name(SEAT_VIEWS))
+        (!self.view_dirs.is_empty() || self.pi_view.is_some())
+            .then(|| self.grants.file.with_file_name(SEAT_VIEWS))
     }
 
     /// The launch environment for the granted paths, including Claude's
@@ -2394,11 +2570,14 @@ impl Granted {
         for dir in &self.kept {
             std::fs::create_dir_all(dir).map_err(|e| failed(dir, e))?;
         }
-        if !self.view_dirs.is_empty() {
-            own_folder(&self.grants.file.with_file_name(SEAT_VIEWS))?;
+        if let Some(view_root) = self.view_path() {
+            own_folder(&view_root)?;
             for dir in &self.view_dirs {
                 own_folder(dir)?;
             }
+        }
+        if let Some(view) = &self.pi_view {
+            view.write()?;
         }
         for (source, copy) in &self.view_copies {
             copy_into_view(source, copy)?;

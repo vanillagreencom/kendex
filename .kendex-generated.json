@@ -10,6 +10,7 @@
   ".agents/skills/agent-runtime/runtime/src/accounts/here.rs",
   ".agents/skills/agent-runtime/runtime/src/accounts/listing.rs",
   ".agents/skills/agent-runtime/runtime/src/accounts/mod.rs",
+  ".agents/skills/agent-runtime/runtime/src/accounts/pi-oauth-export.mjs",
   ".agents/skills/agent-runtime/runtime/src/accounts/renewal.rs",
   ".agents/skills/agent-runtime/runtime/src/accounts/usage.rs",
   ".agents/skills/agent-runtime/runtime/src/accounts/walk.rs",

@@ -16927,6 +16927,301 @@ fn a_local_pi_lane_refuses_an_unbound_codex_account_before_trust() {
     assert_eq!(server.panes().len(), panes, "no window opened");
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn confined_pi_uses_host_oauth_and_resumes_the_same_native_session() {
+    use agent_runtime::session::{fixed_id_file, pi_slug};
+    use agent_runtime::{harness::Harness, reading::Reading};
+
+    let mut world = Confined::new();
+    let work = world.runner.state_dir().canonicalize().unwrap();
+    let standing = world.dir.path().join("standing");
+    let root = standing.join("agent");
+    pi_root_ready(&root);
+    let fixture = world.dir.path().join("pi-sdk");
+    std::fs::create_dir(&fixture).unwrap();
+    let binary = fixture.join("pi");
+    write_executable(
+        &binary,
+        r#"#!/bin/bash
+fixture=$(dirname "$0")
+if [ "$1" = auth ]; then
+    [ "$*" = 'auth print-bearer-token --provider openai-codex --min-expiry 5m' ] || exit 64
+    exec node "$fixture/oauth.mjs"
+fi
+node "$fixture/worker.mjs" "$@" || exit
+printf '%s\n' '────────────────────────────────' '────────────────────────────────' '~/work (main)' '0.4%/1.0M'
+while IFS= read -r _line; do :; done
+"#,
+    );
+    std::fs::write(
+        fixture.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","exports":{".":{"import":"./sdk.mjs"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.join("sdk.mjs"),
+        r#"
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+export function resolveCliModel({ cliModel }) {
+    const [provider, id] = cliModel.split("/");
+    return { model: id ? { provider, id } : undefined };
+}
+export class ModelRuntime {
+    static async create(opts) {
+        if (opts.refreshOnCreate || opts.allowModelNetwork) throw Error();
+        if (process.env.PI_CODING_AGENT_DIR !== process.cwd()) throw Error();
+        appendFileSync("host-reads", "copilot\n");
+        return new ModelRuntime();
+    }
+    getError() {}
+    getAvailable(provider) {
+        if (provider !== "github-copilot") throw Error();
+        return [{ id: "permitted" }];
+    }
+    getAuth(provider, opts) {
+        if (provider !== "github-copilot" || opts.minOAuthValidityMs !== 300000) throw Error();
+        const saved = JSON.parse(readFileSync("auth.json"));
+        const entry = saved[provider];
+        const access = entry.access + "x";
+        this.pending = () => {
+            entry.access = access;
+            writeFileSync("auth.json", JSON.stringify(saved));
+        };
+        return { auth: { apiKey: access, baseUrl: "https://copilot.enterprise.example" } };
+    }
+    async settleCredentialWrites() { this.pending(); }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.join("oauth.mjs"),
+        r#"
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+if (process.cwd() !== process.env.PI_CODING_AGENT_DIR || existsSync("fail-export")) {
+    process.stderr.write("synthetic-provider-diagnostic");
+    process.exit(1);
+}
+appendFileSync("host-reads", "codex\n");
+const saved = JSON.parse(readFileSync("auth.json"));
+const entry = saved["openai-codex"];
+entry.access += "x";
+entry.refresh += "x";
+writeFileSync("auth.json", JSON.stringify(saved));
+process.stdout.write(entry.access + "\n");
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.join("worker.mjs"),
+        r#"
+import { execSync } from "node:child_process";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync,
+    rmdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const home = process.env.PI_CODING_AGENT_DIR;
+const authPath = join(home, "auth.json");
+const read = (file) => JSON.parse(readFileSync(file, "utf8"));
+const writable = (file) => {
+    try { closeSync(openSync(file, "r+")); return true; }
+    catch (error) { if (error.code === "EROFS") return false; throw error; }
+};
+const val = (flag) => {
+    const idx = process.argv.indexOf(flag);
+    return idx < 0 ? undefined : process.argv[idx + 1];
+};
+const cwd = process.cwd();
+const nativeDir = join(home, "sessions", "--" + cwd.slice(1).replaceAll("/", "-") + "--");
+const project = val("--session-dir") ?? nativeDir;
+const resume = val("--session");
+const id = val("--session-id") ?? "fixture-pi-" + process.pid;
+const session = resume ?? join(project, "native_" + id + ".jsonl");
+const auth = read(authPath);
+const lock = join(home, "auth.json.lock");
+mkdirSync(lock);
+rmdirSync(lock);
+const row = {
+    authWritable: writable(authPath), lock: true, session, resume: Boolean(resume),
+    apiKey: auth.openai?.type === "api_key" && auth.openai.key === "fixture-key",
+    oauthAbsent: !auth["openai-codex"] && !auth["github-copilot"],
+};
+const bearers = join(home, ".orch-bearers");
+if (existsSync(bearers)) {
+    const models = read(join(home, "models.json")).providers;
+    const access = (provider) => execSync(models[provider].apiKey.slice(1), { encoding: "utf8" });
+    const file = join(bearers, "openai-codex");
+    const backing = read(process.env.AGENT_RUNTIME_GRANTS).seat_mounts
+        .find((mount) => mount.destination === bearers).source;
+    row.bearerWritable = writable(file);
+    row.backingWritable = writable(join(backing, "openai-codex"));
+    row.bearerMode = statSync(file).mode & 0o777;
+    row.codex = access("openai-codex") === (resume ? "codex-accessxx" : "codex-accessx");
+    row.copilot = access("github-copilot") === (resume ? "copilot-accessxx" : "copilot-accessx");
+    row.endpoint = models["github-copilot"].baseUrl;
+    row.modelEndpoint = models["github-copilot"].models[0].baseUrl;
+    row.model = models["github-copilot"].models[0].id;
+    row.unrelated = models.openai.headers["x-note"];
+}
+if (!resume) {
+    mkdirSync(project, { recursive: true });
+    writeFileSync(session, JSON.stringify({ type: "session", id, cwd, version: 3 }) + "\n");
+}
+appendFileSync("pi-projection.jsonl", JSON.stringify(row) + "\n");
+"#,
+    )
+    .unwrap();
+    let auth = root.join("auth.json");
+    let keys = json!({"openai": {"type": "api_key", "key": "fixture-key"}});
+    let mixed = json!({
+        "openai": keys["openai"],
+        "openai-codex": {"type": "oauth", "access": "codex-access", "refresh": "codex-refresh"},
+        "github-copilot": {"type": "oauth", "access": "copilot-access", "refresh": "github-refresh"},
+    });
+    let models = r#"{
+        // Keep the configuration Pi already accepts.
+        "providers": {
+            "github-copilot": {"models": [{"id":"permitted","baseUrl":"https://prior.example"}]},
+            "openai": {"headers":{"x-note":"https://example.test//note"}},
+        },
+    }"#;
+    std::fs::write(root.join("models.json"), format!("\u{feff}{models}")).unwrap();
+    world.runner.env.extend([
+        (
+            "AGENT_RUNTIME_HARNESS_BINARIES".to_owned(),
+            format!("pi={}", binary.display()),
+        ),
+        ("PI_CODING_AGENT_DIR".to_owned(), root.display().to_string()),
+        (
+            "ORCH_LANE_WRITABLE".to_owned(),
+            standing.display().to_string(),
+        ),
+    ]);
+    let request = |item: &str, model: &str| {
+        let mut request = launch_request(item, &work);
+        request["harness"] = json!("pi");
+        request["model"] = json!(model);
+        request.as_object_mut().unwrap().remove("account");
+        request
+    };
+    let launch = request("KEN-6199", "github-copilot/permitted");
+    std::fs::write(&auth, mixed.to_string()).unwrap();
+    let first = world.launch(&launch);
+    let readback = || -> Vec<Value> {
+        std::fs::read_to_string(work.join("pi-projection.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    assert_eq!(readback()[0]["authWritable"], false);
+    let view = PathBuf::from(first["intent"]["seat_view"].as_str().unwrap());
+    let id = first["lane"]["session_id"].as_str().unwrap();
+    let session = root
+        .join("sessions")
+        .join(pi_slug(&work))
+        .join(format!("native_{id}.jsonl"));
+    assert_eq!(
+        fixed_id_file(Harness::Pi, &root, &work, id),
+        Reading::Live(session.clone())
+    );
+    let close = |item| {
+        let report = effect_report(&world.runner.op_fleet(&terminal_close(item)));
+        assert_eq!(report["intent"]["outcome"], "confirmed", "{report}");
+    };
+    close("KEN-6199");
+    assert!(!view.exists());
+    let second = world.launch(&launch);
+    assert_eq!(second["intent"]["observation"]["route"], "resume");
+    assert_eq!(second["lane"]["session_id"], id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let rows = loop {
+        let rows = readback();
+        if rows.len() >= 2 {
+            break rows;
+        }
+        assert!(Instant::now() < deadline, "resumed Pi probe did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    for (row, resumed) in rows.iter().zip([false, true]) {
+        assert_eq!(row["resume"], resumed);
+        assert_eq!(row["session"], json!(session));
+        assert_eq!(row["authWritable"], false);
+        assert_eq!(row["bearerWritable"], false);
+        assert_eq!(row["backingWritable"], false);
+        assert_eq!(row["bearerMode"], 0o600);
+        for key in ["apiKey", "oauthAbsent", "lock", "copilot", "codex"] {
+            assert_eq!(row[key], true, "{key}: {row}");
+        }
+        assert_eq!(row["model"], "permitted");
+        assert_eq!(row["endpoint"], "https://copilot.enterprise.example");
+        assert_eq!(row["modelEndpoint"], row["endpoint"]);
+        assert_eq!(row["unrelated"], "https://example.test//note");
+    }
+    let host_auth: Value = serde_json::from_slice(&std::fs::read(&auth).unwrap()).unwrap();
+    assert_eq!(host_auth["openai-codex"]["refresh"], "codex-refreshxx");
+    assert_eq!(host_auth["github-copilot"]["refresh"], "github-refresh");
+    close("KEN-6199");
+    assert!(!view.exists());
+    assert!(session.is_file());
+
+    std::fs::write(&auth, keys.to_string()).unwrap();
+    let host_reads = || std::fs::read_to_string(root.join("host-reads")).unwrap();
+    let reads = host_reads();
+    world.launch(&request("KEN-6200", "openai/test"));
+    let rows = readback();
+    let key_row = &rows[2];
+    assert_eq!(key_row["apiKey"], true);
+    assert_eq!(key_row["authWritable"], false);
+    assert_eq!(key_row["bearerWritable"], Value::Null);
+    assert_eq!(host_reads(), reads);
+    close("KEN-6200");
+
+    let assert_refused = |item: &str, model: &str, cause: &str| {
+        let panes = world.server.panes();
+        let out = world.runner.op_fleet(&request(item, model));
+        let report = effect_report(&out);
+        assert_eq!(report["intent"]["outcome"], "failed", "{report}");
+        assert_eq!(report["intent"]["observation"]["cause"], cause, "{report}");
+        assert!(!report.to_string().contains("synthetic-provider-diagnostic"));
+        assert_eq!(world.server.panes(), panes);
+        assert!(
+            !work
+                .join("tmp/lane-mail")
+                .join(item)
+                .join("seat-views")
+                .exists()
+        );
+    };
+    let target = standing.join("linked-auth.json");
+    std::fs::rename(&auth, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &auth).unwrap();
+    assert_refused("KEN-6201", "openai/test", "pi-auth-unreadable");
+    std::fs::remove_file(&auth).unwrap();
+    std::fs::write(&auth, mixed.to_string()).unwrap();
+    let models_path = root.join("models.json");
+    std::fs::remove_file(&models_path).unwrap();
+    std::os::unix::fs::symlink(&auth, &models_path).unwrap();
+    assert_refused(
+        "KEN-6204",
+        "github-copilot/permitted",
+        "pi-oauth-export-failed",
+    );
+    std::fs::remove_file(&models_path).unwrap();
+    std::fs::write(&models_path, format!("\u{feff}{models}")).unwrap();
+    assert_refused(
+        "KEN-6202",
+        "github-copilot/blocked",
+        "pi-oauth-export-failed",
+    );
+    std::fs::write(root.join("fail-export"), "").unwrap();
+    assert_refused(
+        "KEN-6203",
+        "github-copilot/permitted",
+        "pi-oauth-export-failed",
+    );
+}
+
 /// The cycle reader takes the lane record's tier, and a micro lane's
 /// relaunch brief opens the workflow with `start` whatever the item's tier.
 /// Through the real `launch-lane`: a brief opening the orch workflow with
@@ -18674,11 +18969,15 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
         ),
     ]);
     let copilot_review = copilot.join("session-state/pi-review");
+    let native_sessions = format!(
+        "sessions/{}",
+        agent_runtime::session::pi_slug(world.runner.state_dir())
+    );
     world.probe_env(
         "PROBE_RUN",
         &format!(
             "{read_history}\n{}\n{}\n{}\n(touch '{}') 2>/dev/null && echo copilot-session=written || echo copilot-session=refused",
-            folder_writes(&root, &["extensions", "packages", "sessions"]),
+            folder_writes(&root, &["extensions", "packages", &native_sessions]),
             folder_writes(&seat, &["projects"]),
             folder_writes(&review, &["projects"]),
             copilot_review.display()
@@ -18704,10 +19003,13 @@ fn confined_lanes_keep_copilot_review_sessions_read_only() {
     for name in ["extensions", "packages"] {
         assert!(probe.contains(&format!("folder={name} refused")), "{probe}");
     }
-    assert!(probe.contains("folder=sessions written"), "{probe}");
+    assert!(
+        probe.contains(&format!("folder={native_sessions} written")),
+        "{probe}"
+    );
     assert!(!root.join("extensions/probe").exists());
-    assert!(root.join("sessions/probe").is_file());
-    assert!(report["intent"]["seat_view"].is_null(), "{report}");
+    assert!(root.join(native_sessions).join("probe").is_file());
+    assert!(report["intent"]["seat_view"].is_string(), "{report}");
     assert!(seat.join("projects/probe").is_file());
     assert!(review.join("projects/probe").is_file());
     assert!(

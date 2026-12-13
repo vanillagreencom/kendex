@@ -297,8 +297,8 @@ type Owner<'a> = &'a dyn Fn(Harness, &Path, &Path, &str) -> Reading<ResumeFile>;
 /// The route a launch of `lane` takes under `r`: a lane bound to no
 /// session, or whose harness word differs, or whose item holds a standing
 /// handoff that says `fresh`, starts fresh; a bound session under the same
-/// harness and account resumes. Pi resumes by session file, which the
-/// record does not carry, so a Pi lane starts fresh and says so. A Claude
+/// harness and account resumes. A confined local Pi lane resumes through
+/// the native file that proves the recorded session's checkout. A Claude
 /// Code relaunch on another account resumes where the request's account's
 /// home holds the session for the lane's directory; any other relaunch on
 /// another account starts fresh with `account-switched`. A same-account
@@ -324,7 +324,13 @@ fn relaunch_route(
 ) -> Result<Route> {
     let handoff = standing_handoff(run, &lane.item)?;
     let switched = lane.account != r.account;
-    let destination = match (switched, &lane.home, &r.account, Harness::parse(&r.harness)) {
+    let harness = Harness::parse(&r.harness);
+    // A Pi billing account can be a different harness's seat.
+    let account_home = r.account.as_ref().filter(|_| {
+        harness != Some(Harness::Pi)
+            || Harness::Pi.account_var(r.model.as_deref()) == Harness::Pi.home_var()
+    });
+    let destination = match (switched, &lane.home, account_home, harness) {
         (true, _, Some(account), _) | (false, None, Some(account), _) => Some(Kept {
             home: PathBuf::from(account),
             named: true,
@@ -365,8 +371,8 @@ fn relaunch_route(
 /// another directory than the lane's is another lane's session, refused on
 /// the same account and passed over on a switch: the Codex and Copilot
 /// stores are keyed by id alone, so nothing else tells one directory's
-/// transcript from another's. The working directory reaches the Claude arm
-/// alone, whose store is keyed by it.
+/// transcript from another's. The Claude and Pi stores are keyed by the
+/// working directory too.
 fn route_of(
     lane: &Lane,
     r: &LaunchLane,
@@ -387,7 +393,12 @@ fn route_of(
             cause: Some("harness-switched"),
         };
     };
-    if harness == Harness::Pi {
+    if harness == Harness::Pi
+        && (r.host().is_some()
+            || confine::answer(confine::Host::this(), harness) != confine::Answer::Confined
+            || destination.is_none()
+            || lane.mail_root.is_none())
+    {
         return Route::Fresh {
             cause: Some("resume-file-unknown"),
         };
@@ -412,8 +423,8 @@ fn route_of(
     // that cannot be read refuses before any window, never a resume of an
     // unproven session nor a fresh start over one that may stand.
     let cwd = match harness {
-        Harness::Claude => lane.mail_root.as_deref().map(Path::new),
-        Harness::Codex | Harness::Copilot | Harness::Pi => Some(Path::new("")),
+        Harness::Claude | Harness::Pi => lane.mail_root.as_deref().map(Path::new),
+        Harness::Codex | Harness::Copilot => Some(Path::new("")),
     };
     let file = if let (Some(home), Some(cwd)) = (destination, cwd) {
         match owner(harness, home, cwd, &session_id) {
@@ -709,7 +720,7 @@ fn prepare_launch(
     // launch keeps it, so the root stands before the gate reads it.
     let kept = match &r.account {
         Some(_) if harness.account_var(r.model.as_deref()) == harness.home_var() => None,
-        Some(_) => accountless_kept(&settings.inherited(), harness, None, None),
+        Some(_) => accountless_kept(&settings.inherited(), harness, recorded, None),
         None => accountless_kept(
             &settings.inherited(),
             harness,
@@ -722,7 +733,7 @@ fn prepare_launch(
         || confine::answer(confine::Host::this(), harness),
         CopilotLaunch::confinement,
     );
-    let homes = launch_home(
+    let mut homes = launch_home(
         &settings.inherited(),
         harness,
         r.account.as_deref(),
@@ -739,6 +750,39 @@ fn prepare_launch(
             ),
         },
     )?;
+    let confined_pi = harness == Harness::Pi && confinement == confine::Answer::Confined;
+    if confined_pi {
+        let home = homes
+            .sessions
+            .as_ref()
+            .ok_or_else(|| refused("pi-home-unresolved", &[("cause", "missing")]))?;
+        let home = home
+            .canonicalize()
+            .map_err(|e| agent_runtime::Error::io("resolve Pi home", home, e))?;
+        let metadata = std::fs::metadata(&home)
+            .map_err(|e| agent_runtime::Error::io("read Pi home", &home, e))?;
+        if !metadata.is_dir() {
+            return Err(refused("pi-home-unresolved", &[("cause", "not-a-directory")]).into());
+        }
+        if let Route::Resume {
+            home: Some(kept), ..
+        } = route
+        {
+            let resumed_home = kept
+                .home
+                .canonicalize()
+                .map_err(|e| agent_runtime::Error::io("resolve recorded Pi home", &kept.home, e))?;
+            if resumed_home != home {
+                return Err(refused(
+                    "pi-resume-home-changed",
+                    &[("path", &home.display().to_string())],
+                )
+                .into());
+            }
+        }
+        homes.named = Some(home.clone());
+        homes.sessions = Some(home);
+    }
     let floor = match (route, &homes.sessions) {
         (Route::Resume { session_id, .. }, _) => SessionFloor::Fixed(session_id.clone()),
         (Route::Fresh { .. }, Some(home)) => {
@@ -785,23 +829,52 @@ fn prepare_launch(
     if homes.cleared {
         intent.env_remove.push(harness.home_var().to_owned());
     }
-    if let Route::Resume { session_id, .. } = route {
+    if let Route::Resume {
+        session_id, file, ..
+    } = route
+    {
         intent.resume = Some(Resume {
             session_id: session_id.clone(),
-            session_file: None,
+            session_file: file.clone(),
         });
     }
+    let pi_auth = if confined_pi {
+        let home = homes.sessions.as_deref().expect("confined Pi has a home");
+        let binary = match intent.program.take() {
+            Some(binary) => binary,
+            None => {
+                let binary = crate::ready::on_path(harness.binary()).ok_or_else(|| {
+                    refused("harness-binary-missing", &[("program", harness.binary())])
+                })?;
+                std::path::absolute(&binary)
+                    .map_err(|e| agent_runtime::Error::io("resolve Pi binary", &binary, e))?
+            }
+        };
+        if !binary.is_absolute() || crate::ready::executable(&binary).is_some() {
+            return Err(refused(
+                "pi-binary-unusable",
+                &[("path", &binary.display().to_string())],
+            )
+            .into());
+        }
+        let auth = operation.export_pi(home, &binary, r.model.as_deref())?;
+        intent.program = Some(binary);
+        Some(auth)
+    } else {
+        None
+    };
     let granted = super::grants::of(
         operation,
         settings,
         &cwd,
-        &super::grants::LaneLaunch {
+        super::grants::LaneLaunch {
             harness,
             account: r.account.as_deref().map(Path::new),
             homes: &homes,
             lane,
             session_id: floor.session_id(),
             confinement,
+            pi_auth,
         },
     )?;
     for (name, value) in granted.env() {

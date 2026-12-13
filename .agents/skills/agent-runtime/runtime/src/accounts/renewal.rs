@@ -39,6 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, UNIX_EPOCH};
@@ -47,7 +48,7 @@ use crate::harness::Harness;
 use crate::host::{self, Hold, Place};
 use crate::record;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::listing::{self, CLAUDE_OAUTH_BETA};
 use super::usage::{self, Credential};
@@ -67,6 +68,12 @@ const CODEX_BOUND: Duration = Duration::from_secs(60);
 /// How long the CLI's stdin stays open for its answer to request 1: a
 /// server that reads the end of its input first may end before it answers.
 const CODEX_ANSWER_WAIT: Duration = Duration::from_secs(25);
+// Pi 1.6 can wait 30s for the native lock, then takes up to 15s for the
+// refresh. Leave room for startup and persistence after the response.
+const PI_EXPORT_BOUND: Duration = Duration::from_secs(90);
+const PI_CODEX: &str = "openai-codex";
+const PI_COPILOT: &str = "github-copilot";
+const PI_OAUTH_EXPORT: &str = include_str!("pi-oauth-export.mjs");
 /// A peer's renewal under the lock is one renewal under its own bound.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// The step's whole run: the lock's wait and the longer of the two
@@ -136,6 +143,186 @@ struct Step {
     now: u64,
     client_id: Option<String>,
     token_url: String,
+}
+
+pub const PI_AUTH: &str = "auth.json";
+pub const PI_MODELS: &str = "models.json";
+pub const PI_BEARERS: &str = ".orch-bearers";
+
+/// Files for the worker's Pi view. The bytes may hold credentials and have
+/// no debug or serialization representation.
+pub struct PiViewAuth {
+    pub auth: Vec<u8>,
+    pub models: Option<Vec<u8>>,
+    pub bearers: Vec<(&'static str, String)>,
+}
+
+fn pi_auth(home: &Path) -> crate::Result<Map<String, Value>> {
+    let path = home.join(PI_AUTH);
+    let unread = |cause| {
+        crate::Error::refused(
+            "pi-auth-unreadable",
+            &[("path", &path.display().to_string()), ("cause", cause)],
+        )
+    };
+    // A bind at the standing name cannot hide a second name for the
+    // original credential in the host filesystem.
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 => {}
+        Ok(_) => return Err(unread("linked-or-nonregular")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
+        Err(_) => return Err(unread("metadata")),
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| unread("read"))?;
+    serde_json::from_str(text.strip_prefix('\u{feff}').unwrap_or(&text)).map_err(|_| unread("json"))
+}
+
+fn pi_oauth(auth: &Map<String, Value>, provider: &str) -> bool {
+    auth.get(provider)
+        .and_then(|entry| entry.get("type")?.as_str())
+        == Some("oauth")
+}
+
+fn pi_bearer(token: &str) -> Option<String> {
+    let token = token.trim();
+    (!token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic()))
+        .then(|| token.to_owned())
+}
+
+#[derive(Deserialize)]
+struct PiModelProjection {
+    models: Value,
+    copilot: Option<String>,
+}
+
+/// Use Pi's own storage and lock on the host. The SDK resolves the
+/// Copilot model route, which the bearer-only CLI does not return.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the Pi CLI and SDK run through the bounded runner with output kept private to the host launch"
+)]
+pub fn export_pi(home: &Path, binary: &Path, model: Option<&str>) -> crate::Result<PiViewAuth> {
+    let refusal = |provider| {
+        crate::Error::refused(
+            "pi-oauth-export-failed",
+            &[
+                ("path", &home.display().to_string()),
+                ("provider", provider),
+            ],
+        )
+    };
+    let mut auth = pi_auth(home)?;
+    let codex = pi_oauth(&auth, PI_CODEX);
+    let copilot = pi_oauth(&auth, PI_COPILOT);
+    let mut bearers = Vec::new();
+    let models = if codex || copilot {
+        let place = Place {
+            cwd: Some(home),
+            env: &[(Harness::Pi.home_var(), home.as_os_str())],
+        };
+        let bearer_command = |provider| {
+            let path = home.join(PI_BEARERS).join(provider);
+            let path = path.to_str().ok_or_else(|| refusal(provider))?;
+            Ok(format!("!cat -- {}", crate::launch::shell_quote(path)))
+        };
+        let codex_command = if codex {
+            bearer_command(PI_CODEX)?
+        } else {
+            String::new()
+        };
+        let copilot_command = if copilot {
+            bearer_command(PI_COPILOT)?
+        } else {
+            String::new()
+        };
+        let out = host::run_tagged_fed_own_group(
+            TAG,
+            "node",
+            Path::new("node"),
+            "pi-oauth-projection",
+            &[
+                "--input-type=module",
+                "--eval",
+                PI_OAUTH_EXPORT,
+                "--",
+                binary.to_str().ok_or_else(|| refusal("models"))?,
+                model.unwrap_or(""),
+                &codex_command,
+                &copilot_command,
+            ],
+            place,
+            b"",
+            None,
+            PI_EXPORT_BOUND,
+        )
+        .map_err(|_| refusal("models"))?;
+        if !out.status.success() {
+            return Err(refusal("models"));
+        }
+        let projection: PiModelProjection =
+            serde_json::from_slice(&out.stdout).map_err(|_| refusal("models"))?;
+        if copilot {
+            let token = projection
+                .copilot
+                .as_deref()
+                .and_then(pi_bearer)
+                .ok_or_else(|| refusal(PI_COPILOT))?;
+            bearers.push((PI_COPILOT, token));
+        }
+        if codex {
+            let out = host::run_tagged_fed_own_group(
+                TAG,
+                "pi",
+                binary,
+                "pi-oauth-bearer",
+                &[
+                    "auth",
+                    "print-bearer-token",
+                    "--provider",
+                    PI_CODEX,
+                    "--min-expiry",
+                    "5m",
+                ],
+                place,
+                b"",
+                None,
+                PI_EXPORT_BOUND,
+            )
+            .map_err(|_| refusal(PI_CODEX))?;
+            let token = out
+                .status
+                .success()
+                .then(|| std::str::from_utf8(&out.stdout).ok())
+                .flatten()
+                .and_then(pi_bearer)
+                .ok_or_else(|| refusal(PI_CODEX))?;
+            bearers.push((PI_CODEX, token));
+        }
+        auth = pi_auth(home)?;
+        if pi_oauth(&auth, PI_CODEX) != codex || pi_oauth(&auth, PI_COPILOT) != copilot {
+            return Err(refusal("auth-changed"));
+        }
+        for (provider, token) in &bearers {
+            if auth
+                .get(*provider)
+                .and_then(|entry| entry.get("access")?.as_str())
+                != Some(token)
+            {
+                return Err(refusal(provider));
+            }
+        }
+        Some(serde_json::to_vec(&projection.models).map_err(|_| refusal("models"))?)
+    } else {
+        None
+    };
+    for (provider, _) in &bearers {
+        auth.remove(*provider);
+    }
+    Ok(PiViewAuth {
+        auth: serde_json::to_vec(&auth).map_err(|_| refusal("auth"))?,
+        models,
+        bearers,
+    })
 }
 
 /// The live access token of the `harness` account at `dir` due for

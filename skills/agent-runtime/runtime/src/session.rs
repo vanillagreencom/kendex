@@ -135,7 +135,7 @@ pub fn fixed_file(harness: Harness, home: &Path, cwd: &Path, id: &str) -> Option
 /// none), `Gone` where the home holds no file for the id or a file that is
 /// no lead, `Unreadable` where the store or the file could not be read.
 /// Every resumable harness is read by the path its id gives
-/// ([`fixed_id_file`]); Pi resumes by file, not id, so it reads absent.
+/// ([`fixed_id_file`]). Pi supplies that file to its resume command.
 pub fn resume_owner(
     harness: Harness,
     home: &Path,
@@ -159,19 +159,17 @@ pub(crate) fn resume_file(
     cwd: &Path,
     id: &str,
 ) -> Reading<ResumeFile> {
-    if harness == Harness::Pi {
-        return Reading::Gone;
-    }
     let file = match fixed_id_file(harness, home, cwd, id) {
         Reading::Live(file) => file,
         Reading::Gone => return Reading::Gone,
         Reading::Unreadable { cause } => return Reading::Unreadable { cause },
     };
     match identify(harness, &file, None, Written::Turned) {
-        Ok(Some(lead)) => Reading::Live(ResumeFile {
+        Ok(Some(lead)) if harness != Harness::Pi || lead.id == id => Reading::Live(ResumeFile {
             path: file,
             cwd: Some(lead.cwd),
         }),
+        Ok(Some(_)) => Reading::Gone,
         Ok(None) => match harness {
             // A Claude file under the project's directory records its
             // directory in its rows; one too short to carry a row yet is
@@ -2057,6 +2055,27 @@ pub fn new_leads(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pi_resume_uses_the_native_file_and_checks_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let cwd = home.join("checkout");
+        let project = home.join("sessions").join(pi_slug(&cwd));
+        fs::create_dir_all(&project).unwrap();
+        let file = project.join("native_session.jsonl");
+        for (id, expected) in [
+            ("session", Reading::Live(Some(cwd.clone()))),
+            ("other", Reading::Gone),
+        ] {
+            fs::write(
+                &file,
+                serde_json::json!({"type": "session", "id": id, "cwd": cwd}).to_string(),
+            )
+            .unwrap();
+            assert_eq!(resume_owner(Harness::Pi, &home, &cwd, "session"), expected);
+        }
+    }
 
     /// Each row: a failed result's row and what it shows. The texts are
     /// recorded: Claude Code's from a transcript, its refusal from

@@ -4,7 +4,7 @@
 //! acting method takes a [`Standing`] token, writes `signalled` before it
 //! acts and discharges the token's key by its own answer.
 
-use crate::accounts::wall::canon;
+use crate::accounts::{renewal, wall::canon};
 use crate::controller::{Overseer, views};
 use crate::record::Locking;
 use crate::settings::EngineSettings;
@@ -2704,6 +2704,15 @@ impl Operation<'_> {
     /// confined route. Read before orch takes its admission lock.
     pub fn copilot_launch(configured: Option<&Path>) -> Result<crate::confine::CopilotLaunch> {
         crate::confine::CopilotLaunch::read(configured, true)
+    }
+
+    pub fn export_pi(
+        &self,
+        home: &Path,
+        binary: &Path,
+        model: Option<&str>,
+    ) -> Result<renewal::PiViewAuth> {
+        renewal::export_pi(home, binary, model)
     }
 
     /// Mint the session id where the harness and its executable take one, else read the
