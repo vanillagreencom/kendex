@@ -4657,6 +4657,12 @@ fn ci_world_at(w: &World, case: &str, target: Option<&str>) -> (String, String, 
     )
 }
 
+fn move_ci_target(replies: &str, target: &str) {
+    let mut answers: Value = serde_json::from_str(&fs::read_to_string(replies).unwrap()).unwrap();
+    answers["repos/o/r/branches/main"]["body"]["commit"]["sha"] = json!(target);
+    fs::write(replies, answers.to_string()).unwrap();
+}
+
 /// The render inventory a base holds: with it the classifier measures a
 /// size; without it every change is `standard`.
 const INVENTORY: &str = ".kendex-generated.json";
@@ -6187,8 +6193,8 @@ impl World {
         base
     }
 
-    /// A conflict-restack run onto `base` in the CI world `ci`, whose
-    /// worker records its selection to `selected` and exits `exit`.
+    /// A conflict-restack run onto the CI world's new target `base`. A
+    /// worker that runs records its selection to `selected` and exits `exit`.
     fn conflict_run(
         &self,
         ci: &(String, String, String),
@@ -6197,6 +6203,7 @@ impl World {
         selected: &Path,
     ) -> Output {
         let (path, replies, log) = ci;
+        move_ci_target(replies, base);
         self.local(
             &[
                 "--validate-mode",
@@ -6477,9 +6484,63 @@ fn first_conflict_after_a_dropped_tip_and_clean_retries_narrows_from_that_tip() 
             "queue.rs\n",
             "{retries}: {class_log}"
         );
-        assert_eq!(fs::read_to_string(&selected).unwrap(), "queue.rs\n");
-        assert_eq!(w.conflict_publication(&base, &base, &base, &[]), "exact");
+        assert_eq!(field(&record, "queue-deferred"), comparison);
+        assert!(!selected.exists());
+        let (path, replies, log) = &ci;
+        assert_eq!(
+            w.conflict_publication(
+                &base,
+                &base,
+                &base,
+                &[
+                    ("PATH", path),
+                    ("GH_FAKE_REPLIES", replies),
+                    ("GH_FAKE_LOG", log),
+                    ("GH_REPO", "o/r"),
+                    ("ORCH_DELIVERY", "pr"),
+                ],
+            ),
+            "exact"
+        );
     }
+}
+
+#[test]
+fn a_clean_retry_after_deferral_owes_validation_with_an_older_worker_marker() {
+    let w = World::new();
+    let ci = ci_world(&w, "queue-required");
+    let fork = w.commit_files(&[("queue.rs", "original\n")]);
+    let worker_base = w.restack_onto(
+        &fork,
+        &[("upstream.rs", "upstream\n")],
+        &[("queue.rs", "first resolution\n")],
+    );
+    let worker_head = w.head();
+    let selected = w.root.join("worker-selected");
+    let worker = w.conflict_run(&ci, &worker_base, "0", &selected);
+    assert!(worker.status.success(), "{}", stderr(&worker));
+    assert!(selected.is_file());
+
+    let resolution = [("queue.rs", "second resolution\n")];
+    let deferred_base = w.move_base(
+        &[("kendex.settings.toml", QUEUE_ONLY_SETTINGS)],
+        &resolution,
+    );
+    git(
+        &w.worktree,
+        &["update-ref", "refs/remotes/origin/main", &deferred_base],
+    );
+    let deferred = w.conflict_run(&ci, &deferred_base, "1", &w.root.join("deferred-selected"));
+    assert!(deferred.status.success(), "{}", stderr(&deferred));
+    let record = read_record(&w, &directory(&deferred));
+    assert_eq!(field(&record, "verdict"), "pending");
+    assert!(!field(&record, "queue-deferred").is_empty());
+
+    let retry_base = w.move_base(&[("unrelated.rs", "new upstream work\n")], &resolution);
+    assert_eq!(
+        w.conflict_publication(&worker_head, &w.head(), &retry_base, &[]),
+        "owed"
+    );
 }
 
 /// A later conflict after a standing pass selects only what its resolution changed
@@ -7309,6 +7370,7 @@ fn a_merge_group_conflict_restack_selector_reads_the_pinned_context() {
         ],
         &[("queue.rs", "pub fn resolved() {}\n")],
     );
+    move_ci_target(&replies, &base);
     let out = w.local(
         &[
             "--validate-mode",

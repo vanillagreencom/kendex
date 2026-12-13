@@ -1534,7 +1534,12 @@ impl RestackLanding {
                     worktree,
                     &files::runs(worktree)?,
                     head,
-                    ConflictNeed::default()
+                    ConflictNeed {
+                        // Recovery recognizes a finished pending run. The
+                        // candidate's publication rechecks live admission.
+                        queue_deferred: Some(true),
+                        ..ConflictNeed::default()
+                    }
                 )?,
                 Some(ConflictValidation::Unproved)
             ));
@@ -1596,6 +1601,9 @@ struct ConflictNeed<'a> {
     base: Option<&'a str>,
     admission: ConflictAdmission<'a>,
     queued_range: bool,
+    /// Exact candidates can use deferral while admission stands. A source
+    /// or a clean retry needs an actual worker pass.
+    queue_deferred: Option<bool>,
     /// The heads whose narrowed runs cite this one: a source among them
     /// closes a cycle, which proves nothing.
     citing: &'a [&'a str],
@@ -1661,8 +1669,10 @@ fn source_passed(
     else {
         return Ok(false);
     };
-    let tree = pass.get("tree");
-    let start = pass.stage()?.start;
+    no_contrary_conflict_run(runs, pass.get("tree"), pass.stage()?.start)
+}
+
+fn no_contrary_conflict_run(runs: &[RunFile], tree: &str, start: u64) -> Result<bool> {
     for run in runs.iter().filter(|run| run.get("tree") == tree) {
         let stage = run.stage()?;
         if proof::unpassed_at(tree, &stage, &[]) && proof::starts_at_or_after(stage.start, start) {
@@ -1672,29 +1682,93 @@ fn source_passed(
     Ok(true)
 }
 
-/// Ordinary CI pending records have no conflict base and cannot replace a
-/// failed worker run in the workflow or the interrupted-landing reader.
+fn deferred_conflict_proved(
+    worktree: &Path,
+    run: &RunFile,
+    stage: &state::Stage,
+    base: &str,
+    tree: &str,
+) -> Result<bool> {
+    let Some(proof) = stage.proof.as_ref() else {
+        return Ok(false);
+    };
+    let Some(comparison) = proof.queue_deferred.as_deref() else {
+        return Ok(false);
+    };
+    if stage.end.is_none()
+        || stage.outcome != Some(state::StageOutcome::Pass)
+        || proof.mode != state::ValidateMode::Ci
+        || proof.scoped
+        || !proof.cmd.is_empty()
+        || proof.reused.is_some()
+        || proof.ci_fallback.is_some()
+        || proof.ci_event.as_deref() != Some("merge_group")
+        || proof.tree != tree
+        || proof.base != comparison
+        || proof.class_base.as_deref() != Some(comparison)
+    {
+        return Ok(false);
+    }
+    let Ok(context) = crate::validate::MergeGroupContext::read(
+        &run.dir.join(crate::validate::MERGE_GROUP_CONTEXT_FILE),
+    ) else {
+        return Ok(false);
+    };
+    if context.base != comparison
+        || context.tree != tree
+        || context.change_class != proof.class
+        || super::validate::paths_hash(&context.paths) != proof.paths_hash
+    {
+        return Ok(false);
+    }
+    // A narrowed comparison is a trial-merge commit with the pinned
+    // whole-branch base as its sole parent.
+    if comparison == base {
+        return Ok(true);
+    }
+    let parents = git(
+        worktree,
+        "restack-comparison",
+        &["rev-list", "--parents", "-n1", comparison, "--"],
+    )
+    .map_err(|cause| refuse("restack-comparison", &[("cause", &cause)]))?;
+    Ok(parents == format!("{comparison} {base}"))
+}
+
+fn conflict_start(run: &RunFile) -> u64 {
+    run.get("start").parse().unwrap_or(u64::MAX)
+}
+
+/// Only the newest conflict attempts count. Directory order can choose a
+/// record once every attempt in that recorded second proves the candidate.
+fn latest_conflict_attempts<'a>(
+    runs: &'a [RunFile],
+    head: &str,
+) -> impl Iterator<Item = &'a RunFile> {
+    let mut latest_start = None;
+    runs.iter()
+        .rev()
+        .filter(move |run| run.get("head") == head && !run.get("restack-conflict-base").is_empty())
+        .take_while(move |run| {
+            let start = conflict_start(run);
+            start == *latest_start.get_or_insert(start)
+        })
+}
+
 fn conflict_validation<'a>(
     worktree: &Path,
     all_runs: &'a [RunFile],
     head: &str,
     need: ConflictNeed<'_>,
 ) -> Result<Option<ConflictValidation<'a>>> {
-    let mut runs = all_runs
-        .iter()
-        .rev()
-        .filter(|run| run.get("head") == head && !run.get("restack-conflict-base").is_empty());
+    let mut runs = latest_conflict_attempts(all_runs, head);
     let Some(latest) = runs.next() else {
         return Ok(None);
     };
     let required_base = need
         .base
         .unwrap_or_else(|| latest.get("restack-conflict-base"));
-    let start = |run: &RunFile| run.get("start").parse::<u64>().unwrap_or(u64::MAX);
-    let latest_start = start(latest);
-    // Directory order can choose a record only once every run in that
-    // recorded second proves the candidate.
-    let tied = runs.take_while(|run| proof::starts_at_or_after(start(run), latest_start));
+    let latest_start = conflict_start(latest);
     let tree = git(
         worktree,
         "restack-tree",
@@ -1702,12 +1776,26 @@ fn conflict_validation<'a>(
     )
     .map_err(|cause| refuse("restack-tree", &[("cause", &cause)]))?;
     let mut declared = true;
-    for run in std::iter::once(latest).chain(tied) {
+    for run in std::iter::once(latest).chain(runs) {
         if required_base != run.get("restack-conflict-base") {
             return Ok(Some(ConflictValidation::Unproved));
         }
         run.record()?;
         let stage = run.stage()?;
+        if !run.get("queue-deferred").is_empty() {
+            let Some(admitted) = need.queue_deferred else {
+                return Ok(Some(ConflictValidation::Owed));
+            };
+            if !deferred_conflict_proved(worktree, run, &stage, required_base, &tree)?
+                || !no_contrary_conflict_run(all_runs, &tree, latest_start)?
+            {
+                return Ok(Some(ConflictValidation::Unproved));
+            }
+            declared &= admitted;
+            // The queue covers the whole candidate. A prior worker pass
+            // can supply the comparison without supplying validation.
+            continue;
+        }
         let Some(pass) = proof::conflict_pass(&stage).filter(|pass| pass.tree == tree) else {
             return Ok(Some(ConflictValidation::Unproved));
         };
@@ -1752,31 +1840,54 @@ fn conflict_validation<'a>(
     }))
 }
 
-/// `settings` judge the candidate: its declaration with the publisher's
-/// programs (`validate::candidate_settings`).
+struct ConflictSettings<'a> {
+    publisher: &'a Settings,
+    declaration: &'a Settings,
+}
+
 fn conflict_candidate<'a>(
     worktree: &Path,
     runs: &'a [RunFile],
     marker: &ConflictMarker,
     candidate: &str,
     base: &str,
-    settings: &Settings,
+    ConflictSettings {
+        publisher,
+        declaration: settings,
+    }: ConflictSettings<'_>,
     env: &Env,
 ) -> Result<ConflictValidation<'a>> {
     let declaration = proof::Declaration::of(&settings.validate);
     let queued_range =
-        runs.iter().any(|run| {
-            run.get("head") == candidate
-                && run.get("restack-conflict-base") == base
+        latest_conflict_attempts(runs, candidate).any(|run| {
+            run.get("restack-conflict-base") == base
                 && run.get("validate-mode") == "ci"
                 && run.get("ci-fallback") == crate::validate::RANGE_WORKER
         }) && crate::validate::conflict_range_admitted(settings, worktree, candidate, base, env)?;
+    let queue_deferred = if latest_conflict_attempts(runs, candidate).any(|run| {
+        run.get("restack-conflict-base") == base && !run.get("queue-deferred").is_empty()
+    }) {
+        let judgement = crate::validate::publication_judgement(publisher, worktree, candidate)?;
+        if judgement.gate(publisher, worktree, base)? == crate::validate::Gate::Conflict {
+            return Ok(ConflictValidation::Unproved);
+        }
+        crate::validate::conflict_deferral_admitted(
+            &judgement.declaration,
+            worktree,
+            candidate,
+            base,
+            env,
+        )?
+    } else {
+        false
+    };
     // Any exact attempt has priority, including a pass whose declaration
     // now owes a new run.
     let exact = ConflictNeed {
         base: Some(base),
         admission: ConflictAdmission::Exact(&declaration),
         queued_range,
+        queue_deferred: Some(queue_deferred),
         ..ConflictNeed::default()
     };
     if let Some(exact) = conflict_validation(worktree, runs, candidate, exact)? {
@@ -1832,14 +1943,26 @@ fn conflict_candidate<'a>(
         return Ok(ConflictValidation::Owed);
     }
     let start = source.start;
+    let mut needs_exact = false;
     for other in runs {
         if other.get("start").parse::<u64>().is_ok_and(|at| at < start) {
             continue;
         }
         if !other.get("restack-conflict-base").is_empty() && other.get("head") != previous {
-            // A later attempt can establish a new source only through its
-            // exact-head pass. An older marker cannot overtake that attempt.
-            return Ok(ConflictValidation::Unproved);
+            if other.get("queue-deferred").is_empty()
+                || !deferred_conflict_proved(
+                    worktree,
+                    other,
+                    &other.stage()?,
+                    other.get("restack-conflict-base"),
+                    other.get("tree"),
+                )?
+            {
+                return Ok(ConflictValidation::Unproved);
+            }
+            // A finished deferral supplies no worker pass for this clean
+            // retry. Keep looking for any other attempt that failed.
+            needs_exact = true;
         }
         let other_tree = other.get("tree");
         if [validated_tree, tree.as_str()].contains(&other_tree) {
@@ -1849,15 +1972,17 @@ fn conflict_candidate<'a>(
             }
         }
     }
-    if !proof::matches_clean_restack(
-        worktree,
-        &proof::RestackTrees {
-            base,
-            head: candidate,
-            validated_head: previous,
-            validated_tree,
-        },
-    )? {
+    if needs_exact
+        || !proof::matches_clean_restack(
+            worktree,
+            &proof::RestackTrees {
+                base,
+                head: candidate,
+                validated_head: previous,
+                validated_tree,
+            },
+        )?
+    {
         return Ok(ConflictValidation::Owed);
     }
     Ok(ConflictValidation::Passed(run))
@@ -3627,17 +3752,26 @@ fn run_resolved(
             }
             let runs = files::runs(&worktree)?;
             let judged = crate::validate::candidate_settings(settings, &worktree, candidate)?;
-            let validation =
-                match conflict_candidate(&worktree, &runs, &marker, candidate, base, &judged, env)?
-                {
-                    ConflictValidation::Owed => json!({"status": "owed"}),
-                    ConflictValidation::Unproved => json!({"status": "unproved"}),
-                    ConflictValidation::Passed(run) => json!({
-                        "status": if run.get("head") == candidate { "exact" } else { "reused" },
-                        "head": run.get("head"),
-                        "run_dir": run.dir,
-                    }),
-                };
+            let validation = match conflict_candidate(
+                &worktree,
+                &runs,
+                &marker,
+                candidate,
+                base,
+                ConflictSettings {
+                    publisher: settings,
+                    declaration: &judged,
+                },
+                env,
+            )? {
+                ConflictValidation::Owed => json!({"status": "owed"}),
+                ConflictValidation::Unproved => json!({"status": "unproved"}),
+                ConflictValidation::Passed(run) => json!({
+                    "status": if run.get("head") == candidate { "exact" } else { "reused" },
+                    "head": run.get("head"),
+                    "run_dir": run.dir,
+                }),
+            };
             reply.validation = Some(validation);
             return Ok(reply);
         }
@@ -3679,7 +3813,10 @@ fn run_resolved(
                 &marker,
                 candidate,
                 base,
-                &judgement.declaration,
+                ConflictSettings {
+                    publisher: settings,
+                    declaration: &judgement.declaration,
+                },
                 env,
             )?
             else {

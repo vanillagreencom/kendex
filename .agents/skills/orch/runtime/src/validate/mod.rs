@@ -1810,12 +1810,72 @@ fn ci_admission(
     })
 }
 
-fn admitted_conflict_range(admission: &CiAdmission, base: &str) -> bool {
-    matches!(admission, CiAdmission::Admitted { event, target_sha, .. }
-        if event == "merge_group" && target_sha == base)
+fn conflict_queue(admission: &CiAdmission) -> Option<(&str, bool)> {
+    match admission {
+        CiAdmission::Admitted {
+            event,
+            preview_only,
+            target_sha,
+        } if event == "merge_group" => Some((target_sha, *preview_only)),
+        CiAdmission::Admitted { .. } | CiAdmission::Fallback(_) => None,
+    }
 }
 
-/// Recheck queue admission over the whole candidate against its pinned base.
+/// A pending conflict run authorizes its exact candidate only while the
+/// whole branch still qualifies for the target's required queue checks.
+pub(crate) fn conflict_deferral_admitted(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+) -> Result<bool> {
+    let has_selector = settings.validate.selection_cmd.is_some();
+    let (admission, class) =
+        conflict_ci_admission(settings, worktree, head, base, env, has_selector)?;
+    let tree = git(
+        worktree,
+        "restack-tree",
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{head}^{{tree}}"),
+        ],
+        &mut String::new(),
+    )?;
+    // The classifier snapshots the checkout. Only the committed candidate
+    // will reach transport, so its tree must be the one admitted.
+    Ok(
+        conflict_queue(&admission).is_some_and(|(target, defer_selector)| {
+            target == base && (!has_selector || defer_selector)
+        }) && class.base.as_deref() == Some(base)
+            && tree.as_deref().map(str::trim) == Some(class.tree.as_str()),
+    )
+}
+
+fn conflict_ci_admission(
+    settings: &Settings,
+    worktree: &Path,
+    head: &str,
+    base: &str,
+    env: &Env,
+    may_defer_selector: bool,
+) -> Result<(CiAdmission, Classified)> {
+    let mut log = String::new();
+    let class = classify(
+        settings,
+        &Scratch::new(env)?,
+        worktree,
+        Some(base),
+        head,
+        &mut log,
+    )?;
+    let admission = ci_admission(settings, worktree, &class, may_defer_selector, &mut log)?;
+    Ok((admission, class))
+}
+
+/// A recorded range worker pass still needs admission at its pinned base.
 pub(crate) fn conflict_range_admitted(
     settings: &Settings,
     worktree: &Path,
@@ -1826,19 +1886,8 @@ pub(crate) fn conflict_range_admitted(
     if settings.validate.selection_cmd.is_some() || settings.validate.range_cmd.is_none() {
         return Ok(false);
     }
-    let mut log = String::new();
-    let class = classify(
-        settings,
-        &Scratch::new(env)?,
-        worktree,
-        Some(base),
-        head,
-        &mut log,
-    )?;
-    Ok(admitted_conflict_range(
-        &ci_admission(settings, worktree, &class, false, &mut log)?,
-        base,
-    ))
+    let (admission, _) = conflict_ci_admission(settings, worktree, head, base, env, false)?;
+    Ok(conflict_queue(&admission).is_some_and(|(target, _)| target == base))
 }
 
 // --- The resolved run ------------------------------------------------------------
@@ -1893,9 +1942,7 @@ struct Settled {
     class: Classified,
     class_base: String,
     scoped: bool,
-    /// The queue policy left an admitted round's selected suites to
-    /// required merge-group CI: the start ran nothing and recorded CI
-    /// pending over its base.
+    /// The comparison whose validation the start left to required merge-group CI.
     queue_deferred: Option<String>,
     cmd: String,
     preview: Preview,
@@ -2036,37 +2083,50 @@ fn settle(
         if requested != ValidateMode::Full {
             mode = ValidateMode::Range;
         }
-        let may_defer_selector = matches!(source, RunSource::Admitted { checkpoint: false })
-            && !req.restack
-            && settings.validate.selection_cmd.is_some();
+        let has_selector = settings.validate.selection_cmd.is_some();
+        let may_defer_selector = has_selector
+            && (req.restack_conflict
+                || (!req.restack && matches!(source, RunSource::Admitted { checkpoint: false })));
         let admission = ci_admission(settings, worktree, &branch, may_defer_selector, &mut log)?;
+        let conflict_deferred = if req.restack_conflict
+            && let Some((target, defer_selector)) = conflict_queue(&admission)
+        {
+            let deferred = !has_selector || defer_selector;
+            if target != round_class_base || (deferred && branch.base.as_deref() != Some(target)) {
+                return Err(Error::ValidateUnreadable {
+                    read: "restack-ci-base",
+                    cause: format!(
+                        "pinned={round_class_base} target={target} comparison={}",
+                        branch.base.as_deref().unwrap_or("unreadable")
+                    ),
+                });
+            }
+            deferred
+        } else {
+            false
+        };
         match admission {
-            CiAdmission::Admitted { ref event, .. }
-                if req.restack_conflict && settings.validate.selection_cmd.is_none() =>
+            CiAdmission::Admitted { .. }
+                if req.restack_conflict && !has_selector && !conflict_deferred =>
             {
                 ci_fallback = Some(CiFallback::SelectionUndeclared);
-                if settings.validate.range_cmd.is_some()
-                    && admitted_conflict_range(&admission, &round_class_base)
-                {
-                    mode = ValidateMode::Ci;
-                    ci_event.clone_from(event);
-                }
             }
             CiAdmission::Admitted {
                 event,
                 preview_only: defer_selector,
                 ..
             } => {
-                preview_only |= defer_selector;
-                deferred = defer_selector;
+                deferred = conflict_deferred || (!req.restack_conflict && defer_selector);
+                preview_only |= deferred;
                 ci_event = event;
-                if req.restack || settings.validate.selection_cmd.is_none() {
+                if req.restack || conflict_deferred || !has_selector {
                     mode = ValidateMode::Ci;
                     // Only a conflict run CI admits with a declared selector
                     // narrows: required CI and the merge queue still prove
                     // the whole combined tree, and a local fallback's row is
                     // the merge proof, so it keeps the whole branch.
                     if req.restack_conflict
+                        && has_selector
                         && let Some(narrowed) = narrow_conflict(
                             settings,
                             scratch,
@@ -2159,9 +2219,11 @@ fn settle(
         merge_group = None;
     }
     let context_failed = matches!(merge_group, Some(Err(_)));
+    let conflict_deferred = req.restack_conflict && deferred;
     // A queue-only round or intermediate review checkpoint previews the
     // selection, but neither can turn an unreadable context into a pass.
     let mut scoped = mode == ValidateMode::Ci
+        && !conflict_deferred
         && (req.restack_conflict || (!req.restack && (!preview_only || context_failed)))
         && settings.validate.selection_cmd.is_some();
     // The selector's own preview for a local run, and the scoped start
@@ -2196,10 +2258,7 @@ fn settle(
             scoped = true;
         }
     }
-    if mode == ValidateMode::Ci && ci_fallback == Some(CiFallback::SelectionUndeclared) {
-        scoped = true;
-        cmd = settings.validate.range_cmd.clone().unwrap_or_default();
-    } else if scoped {
+    if scoped {
         cmd = settings.validate.selection_cmd.clone().unwrap_or_default();
         if mode == ValidateMode::Ci && !req.restack {
             // Keep the comparison that the captured paths actually used.
@@ -2231,7 +2290,7 @@ fn settle(
             };
             class_base = mb.trim().to_owned();
         }
-    } else if mode == ValidateMode::Ci {
+    } else if mode == ValidateMode::Ci && !conflict_deferred {
         class_base.clear();
     }
     if docs_mode {
@@ -2260,8 +2319,8 @@ fn settle(
         };
         ci_fallback = None;
     }
-    // A default dev request carries no base. The deferral proves the
-    // comparison captured for the selector preview.
+    // Deferral records the captured comparison. A default dev request may
+    // carry no base, and a conflict restack may narrow from its pinned base.
     let queue_deferred = if deferred
         && mode == ValidateMode::Ci
         && !scoped
@@ -2435,7 +2494,7 @@ fn resolve(
         expected_secs: preview.expected_secs,
         class_base: (!class_base.is_empty()).then_some(class_base),
         ci_fallback: ci_fallback
-            .filter(|cause| mode != ValidateMode::Ci || *cause == CiFallback::SelectionUndeclared)
+            .filter(|_| mode != ValidateMode::Ci)
             .map(|cause| cause.word().to_owned()),
         ci_event: (mode == ValidateMode::Ci).then_some(ci_event),
         queue_deferred,
@@ -2675,6 +2734,11 @@ fn write_run_dir(
     }
     if let Some(source) = &resolved.conflict_source {
         start_text.push_str(&format!("restack-conflict-source={source}\n"));
+    }
+    if let Some(comparison) = &resolved.proof.queue_deferred
+        && resolved.conflict_base.is_some()
+    {
+        start_text.push_str(&format!("queue-deferred={comparison}\n"));
     }
     write(".start", &start_text)?;
     fs::rename(run_dir.join(".start"), run_dir.join("start"))
