@@ -1969,6 +1969,7 @@ esac
             .collect::<String>();
         let (source_head, previous) = if prior_docs {
             git(&repo.wt, &["reset", "--hard", &landing]);
+            write_executable(&repo.wt.join("guide.md"), "# Guide\n");
             let first = commit(&repo.wt, "guide.md", "# Guide\n", "write a guide");
             let head = commit(&repo.wt, "notes.md", "# Notes\n", "write notes");
             (first, head)
@@ -2244,6 +2245,28 @@ PATH="$ORIGINAL_PATH" exec git "$@"
             assert_eq!(sent["attempt"]["outcome"], "confirmed", "{sent}");
             assert_eq!(sent["attempt"]["commit"], fixed);
             assert_eq!(repo.remote("ken-1"), fixed);
+
+            let settings = fs::read_to_string(repo.main.join("kendex.settings.toml")).unwrap();
+            let declared = commit(
+                &repo.main,
+                "kendex.settings.toml",
+                &format!("{settings}HARNESS_CI_DOCS_PATHS = \"guide.md\"\n"),
+                "declare guide as text",
+            );
+            let compared = run(&[
+                "read-proof",
+                "--item",
+                "KEN-1",
+                "--need",
+                "submit",
+                "--tree",
+                initial["proof"]["tree"].as_str().unwrap(),
+                "--head",
+                &previous,
+                "--base",
+                &declared,
+            ]);
+            assert_eq!(result(&compared)["proof"], "missing");
             return;
         }
 

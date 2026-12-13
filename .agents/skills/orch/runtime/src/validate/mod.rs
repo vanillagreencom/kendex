@@ -742,21 +742,16 @@ fn docs_verdict(
         Ok(None) => return Err("docs-reader-exit".to_owned()),
         Err(e) => return Err(format!("docs-reader-absent:{e}")),
     };
-    // harness-only exits zero even when a failed read prevents a verdict.
+    // harness-only reports an unreadable diff as a successful false verdict.
     let cause = log[log_at..]
         .lines()
         .find_map(|line| line.strip_prefix("fallback: cause="))
-        .map(|fields| {
-            fields
-                .split_whitespace()
-                .next()
-                .unwrap_or("docs-reader-unreadable")
-        });
+        .and_then(|fields| fields.split_whitespace().next());
     match (answer.trim(), cause) {
-        ("docs_only=true", None) => Ok(DocsVerdict::DocsOnly),
+        ("docs_only=true", _) => Ok(DocsVerdict::DocsOnly),
+        ("docs_only=false", Some(cause @ "unreadable-diff")) => Err(cause.to_owned()),
         ("docs_only=false", Some("empty-diff")) => Ok(DocsVerdict::EmptyDiff),
-        ("docs_only=false", None | Some("path-outside-docs-only")) => Ok(DocsVerdict::OutsideDocs),
-        (_, Some(cause)) => Err(cause.to_owned()),
+        ("docs_only=false", _) => Ok(DocsVerdict::OutsideDocs),
         _ => Err("docs-reader-unreadable".to_owned()),
     }
 }
