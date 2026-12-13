@@ -3572,12 +3572,10 @@ fn record_left_for_with<T>(
         match fetch(place) {
             Answer::Live(text) => match close_out_stamp(place, &text, lane, proof) {
                 Answer::Gone => stamped_live = true,
-                Answer::Live(LiveCloseOut::Unstamped)
-                    if matches!(proof, CloseOutProof::Named(_)) =>
-                {
+                Answer::Live(LiveCloseOut::CheckReceipt) => {
                     unstamped.get_or_insert_with(|| place.clone());
                 }
-                Answer::Live(_) => {
+                Answer::Live(LiveCloseOut::Unconfirmed) => {
                     return Answer::Live(live(unstamped.unwrap_or_else(|| place.clone())));
                 }
                 Answer::Unreadable { cause } => return Answer::Unreadable { cause },
@@ -3670,8 +3668,8 @@ pub(crate) fn left_locally_for(
     match local_text(&path) {
         Answer::Live(text) => match close_out_stamp(&path, &text, lane, proof) {
             Answer::Gone => return Answer::Gone,
-            Answer::Live(LiveCloseOut::Unstamped) if matches!(proof, CloseOutProof::Named(_)) => {}
-            Answer::Live(_) => return Answer::Live(()),
+            Answer::Live(LiveCloseOut::CheckReceipt) => {}
+            Answer::Live(LiveCloseOut::Unconfirmed) => return Answer::Live(()),
             Answer::Unreadable { cause } => return Answer::Unreadable { cause },
         },
         Answer::Gone => {}
@@ -3700,8 +3698,8 @@ fn local_text(path: &Path) -> Answer<String> {
 }
 
 enum LiveCloseOut {
-    Unstamped,
-    UnconfirmedStamp,
+    CheckReceipt,
+    Unconfirmed,
 }
 
 fn close_out_stamp(
@@ -3716,7 +3714,10 @@ fn close_out_stamp(
         };
     };
     if !doc.contains_key(state::CLOSED_OUT_AT) {
-        return Answer::Live(LiveCloseOut::Unstamped);
+        return Answer::Live(match proof {
+            CloseOutProof::Named(_) => LiveCloseOut::CheckReceipt,
+            CloseOutProof::Unnamed => LiveCloseOut::Unconfirmed,
+        });
     }
     let stamp: state::CloseOutStamp = match serde_json::from_value(serde_json::Value::Object(doc)) {
         Ok(stamp) => stamp,
@@ -3727,7 +3728,7 @@ fn close_out_stamp(
         }
     };
     let Some(stamped) = clock::epoch_secs(&stamp.closed_out_at) else {
-        return Answer::Live(LiveCloseOut::UnconfirmedStamp);
+        return Answer::Live(LiveCloseOut::Unconfirmed);
     };
     let bound = match (
         lane.launch_attempt(),
@@ -3748,7 +3749,7 @@ fn close_out_stamp(
     if bound && delivery_matches {
         Answer::Gone
     } else {
-        Answer::Live(LiveCloseOut::UnconfirmedStamp)
+        Answer::Live(LiveCloseOut::Unconfirmed)
     }
 }
 
@@ -4245,14 +4246,13 @@ pub(super) fn named_work_left(
     }
 }
 
-/// The finished close at a lane's
-/// `lane-exited`, `lane-idle` or `lane-left` line: a lane whose item the GitHub duty read
-/// merged and whose work left nothing behind ([`left_locally`] on this
-/// machine, [`record_left`] on its host) is
-/// closed through the one close; one whose item's record stands with no
-/// close-out stamp of its attempt is inside its merge close-out or resumed
-/// and is left. An idle or exited hosted lane with a live item record is
-/// reported once and checked again while its notification stands.
+/// After a merge at a `lane-exited`, `lane-idle` or `lane-left` line,
+/// [`named_work_left`] checks the attempt's close-out for the delivery.
+/// An unstamped handoff record still permits a matching receipt. The legacy
+/// exit route uses [`work_left`] for an exited lane with no launch identity.
+/// A completed hosted read that leaves close-out owed at idle or exit is
+/// reported once per notification and retried while the notification stands.
+/// An unreadable state or receipt reports `worktree-read-failed`.
 /// A lane its provider's status
 /// verb read exited on two passes (`lane-exited`) whose item has no merge
 /// is closed with its
@@ -4261,8 +4261,8 @@ pub(super) fn named_work_left(
 /// reads no exit and keeps the slot. Failed and deferred closes and
 /// unreadable prerequisites, including an undated merge for a dated
 /// attempt, keep `close-pending` while the notification remains reported.
-/// A merge from an earlier session of the same phase needs a receipt
-/// naming the original delivery and the replacement attempt.
+/// A merge from an earlier session of the same phase needs a close-out stamp
+/// or receipt naming the original delivery and the replacement attempt.
 /// An unanswered close keeps its marker because it
 /// may have acted. `row` and `key` identify the notification.
 /// The return carries a failed prerequisite read alone. Failures after

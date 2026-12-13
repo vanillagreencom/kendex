@@ -106,7 +106,8 @@ A manual confirmation retains the checklist gap in `result.report.intent.box_gap
 - On `unconfirmed`, end what `result.observation` names, then close again.
 - On `failed`, nothing moved; fix the cause in `result.observation`.
 - A refusal exits 1 with its key in `refusal.key`; nothing past the read it names has changed.
-- `close-out-owed item=[ITEM]` means the current attempt's close-out still needs proof. Follow the close-out directive in [oversee-events.md § merged](oversee-events.md#merged). If the session exited, use [Recovery relaunch](lane-directive.md#recovery-relaunch) as that event directs. Run the same close again after close-out.
+- `close-out-owed item=[ITEM]` means the current attempt's close-out still needs proof. Follow the close-out directive in [oversee-events.md § merged](oversee-events.md#merged). Run the same `close-lane` request again when that attempt finishes close-out. If the session exited, use [Recovery relaunch](lane-directive.md#recovery-relaunch) as the event directs. After the replacement finishes close-out for an earlier merge in the same phase, use `"recover_close_out":true` and the original merged pull request as `delivery`.
+- `close-out-owed item=[ITEM] route=close-lane` on a direct `close-owned-resources` request means the merge ground needs proof only `close-lane` can supply. Use `close-lane` with `"require_merge":true` and the already-merged delivery. If the merge predates the replacement in the same phase, use the Recovery close above.
 - `merge-proof-missing item=[ITEM]` means the close lacks proof of the delivery's merge in the required attempt or phase.
 
 A full close of an ended item writes `result.observation.branches` (§ What the close does), except where the release deleted and kept nothing, as where origin holds no branch named for the item:

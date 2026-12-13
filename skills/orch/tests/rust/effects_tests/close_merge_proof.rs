@@ -241,6 +241,10 @@ fn a_direct_close_on_the_merge_ground_requires_the_close_attempt_proof() {
     })));
     assert_eq!(answer["refusal"]["key"], "close-out-owed", "{answer}");
     assert_eq!(refusal_field(&answer, "item").as_deref(), Some(ITEM));
+    assert_eq!(
+        refusal_field(&answer, "route").as_deref(),
+        Some("close-lane")
+    );
     assert_eq!(runner.fleet()["lanes"][0]["status"], "stopped");
 }
 
