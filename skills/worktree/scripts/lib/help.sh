@@ -17,6 +17,9 @@ Commands:
                    worktree, branch, or PR already exists (create --help)
   restack ACTION   Guardedly continue, skip, or abort a tool-created paused
                    restack (restack --help)
+  recover-park ID|PATH SHA
+                   Save and retire a GitHub park commit rebuilt locally
+                   (recover-park --help)
   list             List all worktrees
   remove ID|PATH   Remove a worktree, clean symlinks, prune its branch
                    (remove --help)
@@ -188,6 +191,31 @@ Session guard:
   claiming is the calling workflow's job. The lease is a native git worktree
   lock managed by worktree-session-guard (see its --help for the probe,
   release, sweep, and exit-code contract).
+EOF
+}
+
+print_recover_park_help() {
+  worktree_message help recover-park
+  cat <<'EOF'
+Usage: worktree recover-park <ID|/path> <full-park-sha>
+
+Recover a rebuilt park commit when create --restack refuses with
+worktree-restack-remote-uncontained. Pass the full SHA from that refusal.
+The park commit's predecessor must be on the checked-out branch's
+first-parent line or a direct parent of a commit on it. The head must hold
+every path the park commit changed exactly as the park left it: content,
+mode and type. A parked file edited again after its rebuild is refused.
+Origin must be one GitHub repository with no open PR for the branch.
+The github skill is required. Exit 75 means activity or a session lease
+holds the worktree.
+Creating the recovery ref requires a gh credential with contents-write access.
+
+The command saves recovery/<branch>-park-<short-sha> on GitHub, reads it
+back, then retires the original remote branch under a lease on the supplied
+SHA. The local branch stays in place. After success, run create --restack
+and push for the item. A failed retirement can leave the saved branch on
+GitHub. A retry can use the same saved ref when it still points at the park
+commit.
 EOF
 }
 
@@ -1268,6 +1296,7 @@ done
 if [[ -n "$_want_help" ]]; then
   case "${1:-}" in
     restack)      print_restack_help; exit 0 ;;
+    recover-park) print_recover_park_help; exit 0 ;;
     create)       print_create_help; exit 0 ;;
     remove)       print_remove_help; exit 0 ;;
     cleanup)      print_cleanup_help; exit 0 ;;

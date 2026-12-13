@@ -954,7 +954,128 @@ restack_recovery_hint() {
     echo "Save your changes and restore the recorded restack head $authorized_head before running worktree create <ID> --restack." >&2
   else
     echo "Recover the remote-only commits from '$remote/$branch' before running worktree create <ID> --restack." >&2
+    if [[ "$remote" == origin ]]; then
+      printf 'If this is a rebuilt park commit, run: worktree recover-park %q %q\n' "$wt" "$expected_oid" >&2
+    fi
   fi
+}
+
+# Use the original parent so recovery cannot retire earlier remote-only work.
+# Each path the park changed must hold the park's whole tree entry at the
+# local head, so a later edit of a parked path goes to the manual route.
+park_content_carried() ( # WT PARK LOCAL_HEAD
+  local wt="$1" park="$2" head="$3" parents="" parent="" commits="" scratch="" path="" rc=0
+  local -a history=(git_stored_history --no-lazy-fetch -C "$wt") parked=()
+  # Plumbing compares mode, type and object id, and reads no diff.* config or
+  # .gitmodules ignore setting that could hide an entry.
+  local -a entries=(--literal-pathspecs diff-tree -r -z --name-only --no-renames --ignore-submodules=none)
+  # A UTF-8 locale makes read lose a name that ends mid-character, or the
+  # name after it.
+  export LC_ALL=C
+  parents="$("${history[@]}" rev-list --parents -n 1 "$park")" || return 1
+  parent="${parents#"$park "}"
+  [[ "$parent" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ && "$parent" != "$park" ]] || return 1
+  "${history[@]}" merge-base --is-ancestor "$parent" "$head" || return 1
+  "${history[@]}" merge-base --is-ancestor "$park" "$head" || rc=$?
+  [[ "$rc" == 1 ]] || return 1
+  # A predecessor reached only through a merged side branch is not this
+  # branch's rebuild of the park.
+  commits="$("${history[@]}" rev-list --first-parent --ancestry-path "$parent..$head")" || return 1
+  [[ "${commits%%$'\n'*}" == "$head" ]] || return 1
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/worktree-park.XXXXXX")" || return 1
+  trap 'rm -rf -- "${scratch:?}"' EXIT
+  "${history[@]}" "${entries[@]}" "$parent" "$park" >"$scratch/parked" || return 1
+  while IFS= read -r -d '' path; do parked+=("$path"); done <"$scratch/parked"
+  ((${#parked[@]})) || return 1
+  # Any entry at or under a parked path differs from the park, including a
+  # directory that replaced a file the park deleted.
+  "${history[@]}" "${entries[@]}" --quiet "$park" "$head" -- "${parked[@]}"
+)
+
+park_recovery_refused() { # CAUSE DETAIL [EXPLANATION]
+  local cause="$1"
+  shift
+  worktree_message "park-$cause" "$@" >&2
+}
+
+recover_park() { # WT PARK
+  local wt="$1" park="$2" branch="" head="" ref="" backup="" fetch="" target="" rows="" repo="" current=""
+  local issue="" owner="" lease_owner=""
+  [[ "$park" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]] ||
+    { park_recovery_refused sha-required "$park" "Pass the full park commit SHA."; return 1; }
+  require_non_main_project_worktree "$wt" "recover a parked branch" || return 1
+  ref="$(git -C "$wt" symbolic-ref --quiet HEAD)" && [[ "$ref" == refs/heads/?* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  branch="${ref#refs/heads/}"
+  declare -F kendex_github_run_bounded >/dev/null ||
+    { park_recovery_refused github-unavailable github "Install the github skill to recover a parked branch."; return 1; }
+  resolve_default_branch && [[ "$branch" != "$DEFAULT_BRANCH" && "$branch" != recovery/* ]] ||
+    { park_recovery_refused branch-refused "$wt" "Select a checked-out item branch."; return 1; }
+  acquire_issue_claim_lock "$branch" || return 1
+  issue="$(recorded_worktree_issue "$wt")" || issue=""
+  owner="$(issue_session_owner "$issue")" || return 1
+  # The tree records a lower-case issue, while its lease keeps the caller's
+  # spelling. Use the recorded lease owner only when it names that issue.
+  if [[ -n "$owner" && -x "$SESSION_GUARD" ]]; then
+    lease_owner="$("$SESSION_GUARD" status "$wt" --owner-only --repo "$PROJECT_ROOT" 2>/dev/null)" || true
+    if [[ "$(issue_branch_name "$lease_owner")" == "$(issue_branch_name "$owner")" ]]; then owner="$lease_owner"; fi
+  fi
+  reuse_respects_session_lease "$wt" "$owner" || return "$ACTIVE_WORK_EXIT"
+  backup="refs/heads/recovery/$branch-park-${park:0:12}"
+  head="$(git_stored_history -C "$wt" rev-parse --verify "HEAD^{commit}")" &&
+    [[ "$(git -C "$wt" symbolic-ref --quiet HEAD)" == "$ref" ]] ||
+    { park_recovery_refused head-unread "$wt"; return 1; }
+
+  # Match the forge that answers PRs and saves the ref to the effective Git
+  # destination. A split or rewritten origin must not retire a different repo.
+  if ! github_ownership_repo || ! read_committed_unexport ||
+     ! bind_origin_push "$wt" checkpoint 2>/dev/null ||
+     ! fetch="$(git_with_bounded_github_https_auth -C "$wt" remote get-url --all origin 2>/dev/null)" ||
+     [[ "$fetch" != "$ORIGIN_PUSH_URL" ]] ||
+     ! target="$(git() { printf '%s\n' "$fetch"; }; kendex_github_origin_candidate "$wt" effective)" ||
+     [[ "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$target")" != "$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<<"$GITHUB_ORIGIN_REPO")" ]]; then
+    park_recovery_refused origin-unbound "$branch" "Origin must fetch and push to the selected GitHub repository."
+    return 1
+  fi
+  repo="${GITHUB_ORIGIN_REPO#*/}"
+  rows="$(origin_push_refs "$wt" "$ref")" || { park_recovery_refused ref-unread "$ref"; return 1; }
+  [[ "$rows" == "$park"$'\t'"$ref" ]] ||
+    { park_recovery_refused remote-moved "origin/$branch" "The origin branch does not point directly at the requested park commit."; return 1; }
+  if ! git_stored_history --no-lazy-fetch -C "$wt" cat-file -e "$park^{commit}"; then
+    origin_push_git "$wt" fetch --no-tags --no-write-fetch-head -- "$ORIGIN_PUSH_ENDPOINT" "$park" ||
+      { park_recovery_refused commit-unread "$park"; return 1; }
+  fi
+  park_content_carried "$wt" "$park" "$head" ||
+    { park_recovery_refused content-unproved "$park" "Could not prove that the local branch carries the park commit and its predecessor."; return 1; }
+  open_pr_for_branch "$branch" || { park_recovery_refused pr-unread "$branch"; return 1; }
+  [[ -z "$GITHUB_ANSWER" ]] ||
+    { park_recovery_refused pr-open "$branch" "Close the open pull request before retiring its branch."; return 1; }
+  rows="$(origin_push_refs "$wt" "$backup" "$ref")" || { park_recovery_refused ref-unread "$backup"; return 1; }
+  case "$rows" in
+    "$park"$'\t'"$ref"|"$park"$'\t'"$backup"$'\n'"$park"$'\t'"$ref"|"$park"$'\t'"$ref"$'\n'"$park"$'\t'"$backup") ;;
+    *) park_recovery_refused ref-changed "$branch" "The park or recovery ref changed."; return 1 ;;
+  esac
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if [[ "$rows" == "$park"$'\t'"$ref" ]] &&
+     ! github_read gh api --hostname "$GITHUB_ORIGIN_HOST" --method POST "repos/$repo/git/refs" -f "ref=$backup" -f "sha=$park" >/dev/null; then
+    park_recovery_refused save-unconfirmed "$backup" "GitHub did not confirm creation of the recovery ref."
+    return 1
+  fi
+  # https://docs.github.com/en/rest/git/refs#create-a-reference
+  # A successful POST alone is not a proof that the remote advertises the saved commit.
+  rows="$(origin_push_refs "$wt" "$backup")" &&
+    [[ "$rows" == "$park"$'\t'"$backup" ]] ||
+    { park_recovery_refused save-unverified "$backup" "The parked branch was kept because its recovery ref could not be verified."; return 1; }
+  current="$(git -C "$wt" show-ref --verify --hash "$ref")" && [[ "$current" == "$head" ]] ||
+    { park_recovery_refused local-moved "$ref" "The local head moved after the content proof."; return 1; }
+  if ! LC_ALL=C delete_origin_ref "$wt" "$ref" "$park" bound ||
+     [[ "$DELETE_OUTPUT" != *$'-\t:'"$ref"$'\t[deleted]'* ]]; then
+    park_recovery_refused retire-unconfirmed "$backup" "The recovery ref is saved. Could not confirm retirement under the park commit lease."
+    printf '%s\n' "$DELETE_OUTPUT" >&2
+    return 1
+  fi
+  worktree_message park-recovered "${backup#refs/heads/}" "Recovered the parked commit. Retry worktree create <ID> --restack."
 }
 
 prepare_restack_authorization() {
@@ -4453,6 +4574,15 @@ guard_new_target_path() {
 }
 
 case "${1:-}" in
+  recover-park)
+    if [[ $# -ne 3 || -z "$2" ]]; then
+      print_recover_park_help >&2
+      exit 1
+    fi
+    WT_PATH="$(resolve_restack_worktree "$2")" || exit 1
+    recover_park "$WT_PATH" "$3"
+    ;;
+
   restack)
     ACTION="${2:-}"
     REPORT_DISPOSITION=false
