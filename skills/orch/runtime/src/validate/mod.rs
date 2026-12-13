@@ -1619,15 +1619,15 @@ fn required_contexts_under(
     }
 }
 
-/// Whether CI may stand the checks down for the class: standard, or a
-/// measured micro or small, never docs-only or a fallback.
+/// Whether CI may cover the class: standard or measured trivial, micro,
+/// or small. Docs-only changes and classification fallbacks are ineligible.
 fn class_covered(class: &Classified) -> bool {
     if class.fallback.is_some() || class.docs_only {
         return false;
     }
     match class.class.as_str() {
         "standard" => true,
-        "micro" | "small" => class.measured,
+        "trivial" | "micro" | "small" => class.measured,
         _ => false,
     }
 }
