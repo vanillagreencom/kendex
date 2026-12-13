@@ -913,6 +913,8 @@ pub struct LanePaths {
         rename = "touched_checkout"
     )]
     checkout: Option<CheckoutProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refused_path_ask: Option<RefusedPathAsk>,
     #[serde(default, skip_serializing_if = "SharedPaths::is_empty")]
     carrier_shared: SharedPaths,
     /// The possible paths of an unresolved legacy Location list. They
@@ -940,6 +942,13 @@ impl SharedPaths {
 }
 
 pub(crate) const PATHS_ADMITTED_AT: &str = "paths_admitted_at";
+pub(crate) const REFUSED_PATH_ASK: &str = "refused_path_ask";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RefusedPathAsk {
+    pub paths: Vec<String>,
+    pub in_scope: Vec<String>,
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum PathInput {
@@ -1227,6 +1236,7 @@ where
     Ok((paths.include.is_some()
         || paths.exclude.is_some()
         || paths.checkout.is_some()
+        || paths.refused_path_ask.is_some()
         || !paths.carrier_shared.is_empty())
     .then_some(paths))
 }
@@ -1361,6 +1371,10 @@ impl<'de> Deserialize<'de> for Lane {
 
 // The one reading of a lane's channel the runtime makes.
 impl Lane {
+    pub(crate) fn refused_path_ask(&self) -> Option<&RefusedPathAsk> {
+        self.touched.as_ref()?.refused_path_ask.as_ref()
+    }
+
     fn normalize_paths(&mut self) -> std::result::Result<(), String> {
         let normalize = |paths: &[String]| LanePaths::read(paths, None, PathInput::Stored);
         let normalize_checkout = |paths: &[String]| {
@@ -1496,6 +1510,7 @@ impl Lane {
                 include: None,
                 exclude: None,
                 checkout: None,
+                refused_path_ask: None,
                 carrier_shared: shared,
                 unresolved: Vec::new(),
             });

@@ -1106,9 +1106,11 @@ fn a_stopped_lane_can_record_its_new_location_before_relaunch_checks_holders() {
     fleet.write_lanes(vec![live.clone(), stopped]);
 
     let add = json!({"item": "KEN-R", "tracker": "linear"});
-    let before = fleet.fleet();
+    let mut expected = fleet.fleet();
     assert_eq!(refusal(&fleet.admit(&add)).0, "launch-overlap");
-    assert_eq!(fleet.fleet(), before, "the old harness is still live");
+    expected["lanes"][1]["refused_path_ask"] =
+        json!({"paths": ["src/keep.sh", "src/new.sh"], "in_scope": []});
+    assert_eq!(fleet.fleet(), expected, "the old harness is still live");
 
     end(&mut old_harness);
     let addition = reply(&fleet.admit(&add));
@@ -1180,12 +1182,13 @@ fn pre_relaunch_additions_keep_a_stopped_owners_open_pr_hold() {
     end(&mut competing_process);
     competitor["status"] = json!("done");
     fleet.write_lanes(vec![staged.clone(), competitor, asking.clone()]);
-    let before = fleet.fleet();
+    let mut expected = fleet.fleet();
     let out = fleet.admit(&ask);
     let answer = reply(&out);
     assert_eq!(answer["ok"], false, "{answer}");
     assert_eq!(refusal(&out), pr_refusal);
-    assert_eq!(fleet.fleet(), before);
+    expected["lanes"][2]["refused_path_ask"] = json!({"paths": [file], "in_scope": []});
+    assert_eq!(fleet.fleet(), expected);
 
     fleet.plant("KEN-R", json!({}));
     let mut relaunching = holder("KEN-R", "stopped", None, Some(&[file]));
@@ -1253,7 +1256,9 @@ fn an_open_pull_with_a_deleted_head_repo_blocks_widening_for_its_recorded_owner(
             overlap_fields("KEN-B", file, "#7")
         )
     );
-    assert_eq!(fleet.fleet(), before);
+    let mut expected = before;
+    expected["lanes"][1]["refused_path_ask"] = json!({"paths": [file], "in_scope": []});
+    assert_eq!(fleet.fleet(), expected);
 }
 
 #[test]
@@ -2380,12 +2385,14 @@ fn a_running_lanes_added_path_widens_its_record_or_is_refused_by_a_live_holder()
         "the record moves in nothing else"
     );
 
-    let before = fleet.fleet();
+    let mut expected = fleet.fleet();
     let out = fleet.admit(&json!({"item": "KEN-L", "paths": ["src/c.sh"]}));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap");
     assert_eq!(fields, overlap_fields("KEN-L", "src/c.sh", "KEN-H"));
-    assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
+    expected["lanes"][0]["refused_path_ask"] =
+        json!({"paths": ["src/c.sh"], "in_scope": ["docs/"]});
+    assert_eq!(fleet.fleet(), expected);
 
     // A launcher's judgement before its record stands: answered, nothing
     // written.
@@ -2395,11 +2402,11 @@ fn a_running_lanes_added_path_widens_its_record_or_is_refused_by_a_live_holder()
     assert_eq!(answer["ok"], true, "{}", stderr(&out));
     assert_eq!(answer["result"]["recorded"], false);
     assert_eq!(answer["result"]["touched"], json!(["src/s.sh"]));
-    assert_eq!(fleet.fleet(), before);
+    assert_eq!(fleet.fleet(), expected);
 
     let out = fleet.admit(&json!({"item": "KEN-D", "paths": ["src/z.sh"]}));
     assert_eq!(refusal(&out).0, "lane-done");
-    assert_eq!(fleet.fleet(), before);
+    assert_eq!(fleet.fleet(), expected);
 }
 
 /// A folder entry without its `/`: a launch's Location path and a running
@@ -2439,12 +2446,13 @@ fn an_admitted_folder_entry_without_its_slash_holds_the_files_under_it() {
         fleet.write_lanes(vec![lane, other.clone()]);
     };
     let refused_at = |holder: &str, file: &str| {
-        let before = fleet.fleet();
+        let mut expected = fleet.fleet();
         let out = fleet.admit(&json!({"item": "KEN-O", "paths": [file]}));
         let (key, fields) = refusal(&out);
         assert_eq!(key, "launch-overlap", "{holder}: {}", stderr(&out));
         assert_eq!(fields, overlap_fields("KEN-O", file, holder));
-        assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
+        expected["lanes"][1]["refused_path_ask"] = json!({"paths": [file], "in_scope": []});
+        assert_eq!(fleet.fleet(), expected);
     };
     let refused_under = |holder: &str| refused_at(holder, "src/sub/a.rs");
 
@@ -2544,13 +2552,14 @@ fn a_running_lanes_added_path_is_judged_in_its_lanes_repository() {
         named("KEN-A", &a_harness, "src/a.sh"),
         named("KEN-B", &b_harness, "src/b.sh"),
     ]);
-    let before = fleet.fleet();
+    let mut expected = fleet.fleet();
 
     let out = fleet.admit(&json!({"item": "KEN-B", "paths": ["src/a.sh"]}));
     let (key, fields) = refusal(&out);
     assert_eq!(key, "launch-overlap", "{}", stderr(&out));
     assert_eq!(fields, overlap_fields("KEN-B", "src/a.sh", "KEN-A"));
-    assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
+    expected["lanes"][1]["refused_path_ask"] = json!({"paths": ["src/a.sh"], "in_scope": []});
+    assert_eq!(fleet.fleet(), expected);
 
     let out = fleet.admit(&json!({"item": "KEN-B", "repo": "o/other", "paths": ["src/n.sh"]}));
     let (key, fields) = refusal(&out);
@@ -2559,7 +2568,7 @@ fn a_running_lanes_added_path_is_judged_in_its_lanes_repository() {
         fields,
         pairs(&[("item", "KEN-B"), ("repo", "o/other"), ("lane_repo", "o/r")])
     );
-    assert_eq!(fleet.fleet(), before, "a refusal writes nothing");
+    assert_eq!(fleet.fleet(), expected);
 
     let out = fleet.admit(&json!({"item": "KEN-B", "repo": "O/R", "paths": ["src/n.sh"]}));
     assert_eq!(reply(&out)["ok"], true, "{}", stderr(&out));

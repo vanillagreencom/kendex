@@ -5899,8 +5899,8 @@ fn retargeted_pull_admit(
     if fleet != world.fleet_path() {
         std::fs::copy(world.fleet_path(), &fleet).unwrap();
     }
-    let world_before = held_bytes(&world);
-    let before = std::fs::read(&fleet).unwrap();
+    let mut world_before = held_bytes(&world);
+    let mut expected: Value = serde_json::from_slice(&std::fs::read(&fleet).unwrap()).unwrap();
     let admit = |world: &World| {
         let out = isolated()
             .arg("--state-dir")
@@ -5939,15 +5939,16 @@ fn retargeted_pull_admit(
     let fields = answer["refusal"]["fields"].as_array().unwrap();
     assert!(fields.contains(&json!(["file", requested])), "{answer}");
     assert!(fields.contains(&json!(["holder", "#7"])), "{answer}");
-    assert_eq!(
-        std::fs::read(&fleet).unwrap(),
-        before,
-        "the refused admit keeps the fleet record"
-    );
+    let before = std::fs::read(&fleet).unwrap();
+    expected["lanes"][1]["refused_path_ask"] = json!({"paths": [requested], "in_scope": []});
+    assert_eq!(serde_json::from_slice::<Value>(&before).unwrap(), expected);
+    if fleet == world.fleet_path() {
+        world_before.insert(fleet.clone(), before.clone());
+    }
     assert_eq!(
         held_bytes(&world),
         world_before,
-        "the refused admit writes nothing"
+        "only the requested paths change in the fleet record"
     );
     if matches!(placement, RetargetAdmission::ImplicitWithForeignState) {
         assert!(
@@ -6958,6 +6959,112 @@ fn a_heartbeat_names_new_contention_and_a_twelve_hour_single_file_wait() {
             .collect();
         assert_eq!(contention, expected, "at {elapsed}s");
     }
+}
+
+#[test]
+fn a_refused_path_ask_waits_for_its_holders() {
+    if !isolated_row("a_refused_path_ask_waits_for_its_holders") {
+        return;
+    }
+    let world = queued_world();
+    let first_process = Owned::sleep();
+    let next_process = Owned::sleep();
+    let shared_process = Owned::sleep();
+    let mut queued = queue_lane(&world, "KEN-Q", "running", None, &["docs/owned.md"]);
+    let first = queue_lane(
+        &world,
+        "KEN-H",
+        "running",
+        Some(&first_process),
+        &["src/first.sh"],
+    );
+    let next = queue_lane(
+        &world,
+        "KEN-N",
+        "running",
+        Some(&next_process),
+        &["src/next.sh"],
+    );
+    let shared = queue_lane(
+        &world,
+        "KEN-S",
+        "running",
+        Some(&shared_process),
+        &["src/shared.sh"],
+    );
+    let mut fleet = json!({"issue_id": "oversee", "launch_queue": ["KEN-Q"], "lanes": [
+        queued, first, shared,
+    ]});
+    world.write_fleet(&fleet);
+    let root = world.dir.path();
+    let request = root.join("paths-request.json");
+    let admit = |body: Value| {
+        std::fs::write(&request, body.to_string()).unwrap();
+        reply(
+            &isolated()
+                .arg("--state-dir")
+                .arg(root)
+                .args(["admit", "--fleet", "--request"])
+                .arg(&request)
+                .env("PATH", tool_path(&[root]))
+                .current_dir(root)
+                .output()
+                .unwrap(),
+        )
+    };
+    let refused = admit(json!({"item": "KEN-Q", "paths": ["./src/"],
+        "in_scope": ["src/shared.sh"]}));
+    assert_eq!(refused["refusal"]["key"], "launch-overlap", "{refused}");
+    queued = world.fleet()["lanes"][0].clone();
+    assert_eq!(queued["touched"], json!(["docs/owned.md"]));
+    assert_eq!(queued["in_scope"], Value::Null);
+    queued["status"] = json!("stopped");
+
+    let mut body = queue_heartbeat(&world, &[("ORCH_OVERSEER_LANES", "6")]);
+    let mut baseline = Baseline::default();
+    let clock = FakeClock::new();
+    let mut check = |elapsed, expected| {
+        let rows = queue_lines(
+            &world,
+            &mut body,
+            &mut baseline,
+            &clock,
+            SINCE_EPOCH + elapsed,
+        );
+        assert_eq!(rows, [format!("launch-queue KEN-Q verdict={expected}")]);
+    };
+    // Jarvis consumes this row. A different holder can take a file in the
+    // requested directory while the lane is stopped.
+    for (elapsed, holder, expected) in [
+        (
+            0,
+            Some(&first),
+            "launch-overlap file=src/first.sh holder=KEN-H",
+        ),
+        (
+            240,
+            Some(&next),
+            "launch-overlap file=src/next.sh holder=KEN-N",
+        ),
+        (480, None, "ready"),
+    ] {
+        fleet["lanes"] = json!([queued, shared]);
+        if let Some(holder) = holder {
+            fleet["lanes"].as_array_mut().unwrap().push(holder.clone());
+        }
+        world.write_fleet(&fleet);
+        check(elapsed, expected);
+    }
+
+    fleet["lanes"][0]["status"] = json!("running");
+    fleet["lanes"].as_array_mut().unwrap().push(first);
+    world.write_fleet(&fleet);
+    let admitted = admit(json!({"item": "KEN-Q", "paths": ["docs/replacement.md"]}));
+    assert_eq!(admitted["ok"], true, "{admitted}");
+    fleet = world.fleet();
+    fleet["lanes"][0]["status"] = json!("stopped");
+    world.write_fleet(&fleet);
+    check(720, "ready");
 }
 
 /// A queued item a live holder in its review refuses `launch-overlap`

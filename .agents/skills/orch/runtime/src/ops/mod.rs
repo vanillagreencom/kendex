@@ -579,14 +579,24 @@ fn apply_request_with_launch(
     let transition = || -> Result<Result<Applied>> {
         let joined = std::cell::Cell::new(false);
         let applied = journal::commit_with_handoff(path, locking, between, |doc| match kind {
-            Kind::Item => transition_item(doc).map(|report| (report, None)),
+            Kind::Item => transition_item(doc).map(|report| (Ok(report), None)),
             Kind::Fleet => {
                 state::queue_read(path, doc)?;
                 let report = match (request, host, copilot) {
                     (Request::LaunchLane(r), Some(host), Some(copilot)) => {
-                        lane::launch_lane(path, doc, r, env, host, Some(copilot))?
+                        lane::launch_lane(path, doc, r, env, host, Some(copilot))
                     }
-                    _ => fleet_transition(path, doc, request, env, host)?,
+                    _ => fleet_transition(path, doc, request, env, host),
+                };
+                let report = match report {
+                    Err(refusal @ Error::LaunchOverlap { .. })
+                        if matches!(request, Request::AdmitPaths(_)) =>
+                    {
+                        // The ask must commit under the launch lock before
+                        // the caller sees the refusal.
+                        return Ok((Err(refusal), None));
+                    }
+                    report => report?,
                 };
                 joined.set(matches!(report, Report::Joined(_)));
                 let handoff = match (request, &report) {
@@ -603,16 +613,16 @@ fn apply_request_with_launch(
                     }
                     _ => None,
                 };
-                Ok((report, handoff))
+                Ok((Ok(report), handoff))
             }
         })
-        .map(|report| Applied { kind, report });
+        .map(|result| result.map(|report| Applied { kind, report }));
         // A join already sent its directive. Keep even a store refusal
         // terminal for that attempt, so a reread cannot send it again.
         if joined.get() {
-            Ok(applied)
+            Ok(applied.and_then(std::convert::identity))
         } else {
-            applied.map(Ok)
+            applied
         }
     };
     let rejudge = match request {
