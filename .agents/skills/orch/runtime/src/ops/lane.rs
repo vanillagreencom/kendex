@@ -2012,6 +2012,15 @@ pub(super) fn launch_lane(
     let mut previous_admission = None;
     let index = match position {
         Some(index) => {
+            if let Some(settings) = host.accounts {
+                preserve_view_checkouts(
+                    path,
+                    doc,
+                    &lanes[index],
+                    &intents,
+                    &settings.roots.common,
+                )?;
+            }
             // The relaunch patch: what this launch knows, over a record that
             // keeps every other field (its first `launched_at` included, the
             // fleet start the watch reads), `desktop` among them. `prepare`
@@ -2181,14 +2190,19 @@ pub(super) fn launch_lane(
         }
     };
     let mut intent = new_intent(EffectOp::LaunchSession, &r.item, env)?;
-    record::set(
-        lane_doc_mut(path, doc, index)?,
-        state::LAUNCH_ATTEMPT,
-        intent.id.as_str(),
-    );
+    let lane = lane_doc_mut(path, doc, index)?;
+    record::set(lane, state::LAUNCH_ATTEMPT, intent.id.as_str());
+    let launch_checkout = (kind == "local").then(|| state::LaunchCheckout {
+        root: crate::archive::resolve(Path::new(&r.mail_root)),
+        common: lane
+            .get(CHECKOUT_COMMON)
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
+    });
     LaneMembers {
         lane_since: Some(at),
         selection: Some(r.selection(position.is_some(), class)),
+        launch_checkout,
         exclude_account: r
             .exclude_account
             .as_deref()
@@ -2226,6 +2240,33 @@ pub(super) fn launch_lane(
         effect: Effect::Persisted { intent },
         admission,
     })))
+}
+
+fn preserve_view_checkouts(
+    path: &Path,
+    doc: &mut Document,
+    lane: &Lane,
+    intents: &[Intent],
+    overseer: &Path,
+) -> Result<()> {
+    for (row, intent) in record::array_mut(path, doc, "intents")?
+        .iter_mut()
+        .zip(intents)
+    {
+        if intent.op == EffectOp::LaunchSession
+            && intent.target == lane.item
+            && intent
+                .extra
+                .get(state::LAUNCH_CHECKOUT)
+                .is_none_or(Value::is_null)
+            && let Some(view) = state::pending_seat_view(intent)
+            && let Some(checkout) = state::LaunchCheckout::legacy(lane, overseer, intent, view)
+            && let Some(row) = row.as_object_mut()
+        {
+            record::set(row, state::LAUNCH_CHECKOUT, serde_json::to_value(checkout)?);
+        }
+    }
+    Ok(())
 }
 
 const TMUX_REACH: &str = "tmux_reach";
@@ -4059,6 +4100,21 @@ pub(super) fn record_close_outcome(
         members
             .delivery_key(lane.repo.as_deref())
             .map_err(|key| agent_runtime::Error::refused(key, &[("item", &intent.target)]))?;
+        if let Some(cleaned) = r
+            .observation
+            .as_ref()
+            .and_then(|o| o[state::CLEANED_SEAT_VIEWS].as_array())
+        {
+            for row in record::array_mut(path, doc, "intents")? {
+                if row["op"] == EffectOp::LaunchSession.word()
+                    && row["target"] == intent.target
+                    && cleaned.contains(&row["id"])
+                    && let Some(row) = row.as_object_mut()
+                {
+                    record::set(row, state::SEAT_VIEW_CLEANED, true);
+                }
+            }
+        }
     }
     if members
         .close

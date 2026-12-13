@@ -16,8 +16,8 @@
 //! on only through its own recorded set. Also the close cells of the
 //! reconcile matrix.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use agent_runtime::controller::Overseer;
 use agent_runtime::harness::Harness;
@@ -27,16 +27,18 @@ use serde_json::{Value, json};
 use super::close::{FailedLaunchClose, StopRead, read_stop};
 use super::grants;
 use super::lane_operation::{
-    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, WorktreeRelease,
+    BranchKept, CloseStep, HostCloseDispatch, KeptBranch, LaneOperation, Unread, ViewCheckout,
+    WorktreeRelease,
 };
 use super::{
-    LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intent_of, pane_harness,
+    LaneIntentSnapshot, Run, Target, lane_snapshot_for_intent, launch_intents_of, pane_harness,
 };
 use crate::error::Result;
 use crate::ops::{LaneObligation, LaneObligationRecord};
 use crate::settings::Settings;
 use crate::state::{
-    CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, LaneStatus, TerminalVerdict,
+    self, CloseGround, CloseKind, CloseMail, DoneSandbox, Lane, LaneMembers, LaneStatus,
+    LaunchCheckout, TerminalVerdict,
 };
 use crate::watch::hosted::{self, Asked, HostClosed, HostOwnership};
 use crate::watch::lanes::{self, LaneState};
@@ -46,14 +48,147 @@ use agent_runtime::effects::{
 };
 use agent_runtime::intent::Intent;
 
-fn remove_local_grant_files(lane: &Lane, seat_view: Option<&Path>) -> Result<()> {
-    if lane.host.is_none()
-        && let Some(root) = lane.mail_root.as_deref()
-    {
-        let root = Path::new(root);
-        if let Some(view) = seat_view {
-            grants::remove_views(root, &lane.item, view)?;
+fn close_view_checkout(
+    settings: &Settings,
+    lane: &Lane,
+    launch: &Intent,
+    recorded: Option<&LaunchCheckout>,
+    bindings: &[Option<LaunchCheckout>],
+    view: &Path,
+) -> Result<LaunchCheckout> {
+    let overseer = &settings.roots.common;
+    let legacy = LaunchCheckout::legacy(lane, overseer, launch, view)
+        .filter(|c| recorded.is_none_or(|original| original.root == c.root));
+    if let Some(checkout) = legacy.as_ref().filter(|c| c.common.is_some()) {
+        return Ok(checkout.clone());
+    }
+    let fallback = recorded.or(legacy.as_ref());
+    let matches = |root: &Path| match fallback {
+        Some(checkout) => checkout.root == root,
+        None => grants::seat_view_path(root, &lane.item) == view,
+    };
+    let mut candidates = bindings
+        .iter()
+        .flatten()
+        .filter(|c| c.common.is_some() && matches(&c.root));
+    if let Some(candidate) = candidates.next() {
+        if candidates.all(|other| other == candidate) {
+            return Ok(candidate.clone());
         }
+        return Err(grants::view_remove_failed(view, "checkout-unproved"));
+    }
+
+    // The item marker may already name a different checkout. A checkout
+    // still registered under a known common Git directory can be recovered
+    // from that directory without trusting the view's path as a Git root.
+    let commons = std::iter::once(overseer.join(".git"))
+        .chain(
+            lane.extra
+                .get(crate::ops::lane::CHECKOUT_COMMON)
+                .and_then(Value::as_str)
+                .map(PathBuf::from),
+        )
+        .chain(bindings.iter().flatten().filter_map(|c| c.common.clone()))
+        .collect::<BTreeSet<_>>();
+    let mut found = None;
+    for common in commons {
+        let Some(main) = LaneOperation::mailbox_main(&common, view)? else {
+            continue;
+        };
+        let trees = crate::archive::linked_worktrees(main)
+            .map_err(|e| grants::view_remove_failed(view, &e.to_string()))?;
+        for tree in trees {
+            let root = crate::archive::resolve(&tree.path);
+            if matches(&root) {
+                if found.is_some() {
+                    return Err(grants::view_remove_failed(view, "checkout-unproved"));
+                }
+                found = Some(LaunchCheckout {
+                    root,
+                    common: Some(common.clone()),
+                });
+            }
+        }
+    }
+    found
+        .or_else(|| fallback.cloned())
+        .ok_or_else(|| grants::view_remove_failed(view, "checkout-unproved"))
+}
+
+fn current_launch_index(launches: &[Intent]) -> Option<usize> {
+    launches
+        .iter()
+        .position(Intent::open)
+        .or_else(|| launches.len().checked_sub(1))
+}
+
+fn remove_local_grant_files(
+    operation: &mut LaneOperation,
+    settings: &Settings,
+    fleet: &Path,
+    lane: &Lane,
+    launches: &[Intent],
+    observation: &mut Value,
+) -> Result<()> {
+    let current = current_launch_index(launches);
+    let mut cleaned = Vec::new();
+    let mut recovered = BTreeSet::new();
+    let bindings = launches
+        .iter()
+        .map(|launch| LaneMembers::of(fleet, launch).map(|members| members.launch_checkout))
+        .collect::<Result<Vec<_>>>()?;
+    // A historical mailbox can hold the close after the current process stops.
+    // Remove the current view before judging any of those destinations.
+    let ordered = current
+        .into_iter()
+        .chain((0..launches.len()).filter(|&index| Some(index) != current));
+    for index in ordered {
+        let launch = &launches[index];
+        let Some(view) = state::pending_seat_view(launch) else {
+            continue;
+        };
+        let item = crate::marker::item_name(&lane.item)?;
+        let saved = bindings[index]
+            .clone()
+            .or_else(|| LaunchCheckout::legacy(lane, &settings.roots.common, launch, view));
+        let mut checkout = match saved {
+            Some(checkout) => checkout,
+            None => close_view_checkout(settings, lane, launch, None, &bindings, view)?,
+        };
+        grants::remove_views(&checkout.root, item, view)?;
+        let git = LaneOperation::view_checkout(&checkout.root, view)?;
+        if checkout.common.is_none()
+            && matches!(git, ViewCheckout::Linked(_) | ViewCheckout::Absent)
+        {
+            checkout =
+                close_view_checkout(settings, lane, launch, Some(&checkout), &bindings, view)?;
+        }
+        // An ancestor answers for its repository, without identifying the
+        // recorded checkout. Only the launch's saved common can link them.
+        let common = if matches!(git, ViewCheckout::Ancestor(_)) {
+            bindings[index]
+                .as_ref()
+                .and_then(|saved| saved.common.as_deref())
+        } else {
+            checkout.common.as_deref()
+        };
+        // Worktree release moves the mailbox before unlinking its checkout.
+        // Check its bounded destination even while the source checkout stands.
+        if let Some(main) =
+            LaneOperation::view_mailbox_destination(&checkout.root, common, &git, view)?
+            && recovered.insert(main.to_path_buf())
+        {
+            operation.recover_view_mailbox(main, item, view)?;
+            grants::remove_views(main, item, &grants::seat_view_path(main, item))?;
+        }
+        cleaned.push(&launch.id);
+    }
+    if !cleaned.is_empty() {
+        observation[state::CLEANED_SEAT_VIEWS] = json!(cleaned);
+    }
+    if lane.host.is_none()
+        && let Some(root) = lane.mail_root.as_deref().map(Path::new)
+    {
         let private = grants::folder(root, &lane.item);
         grants::remove_token(&private.join(grants::GH_TOKEN_FILE))?;
     }
@@ -84,8 +219,9 @@ pub(super) fn stop_effect(
         }
         return done_close(run, &intent, &lane, target, reads);
     }
-    let launch = launch_intent_of(run.engine.path, item)?;
-    let harness = pane_harness(run.engine.path, &lane, launch.as_ref())?;
+    let launches = launch_intents_of(run.engine.path, item)?;
+    let launch = current_launch_index(&launches).map(|index| &launches[index]);
+    let harness = pane_harness(run.engine.path, &lane, launch)?;
     // The lane's recorded handles as the durable set, read from the intent
     // where it stands, else bootstrapped from the lane's launch record and
     // written before the first signal. This is the one read of the launch
@@ -94,11 +230,10 @@ pub(super) fn stop_effect(
     operation.engine().already_read_stale(stale);
     let close = Close {
         settings: run.settings,
+        fleet: run.engine.path,
         item,
         lane: &lane,
-        seat_view: launch
-            .as_ref()
-            .and_then(|launch| launch.seat_view.as_deref()),
+        launches: &launches,
         target: harness
             .map(|h| Target::new(&run.settings.engine.harness_binaries, h))
             .transpose()?,
@@ -646,9 +781,10 @@ fn close_progress<'a>(members: &LaneMembers, intent: &'a Intent) -> CloseProgres
 /// close stands on.
 struct Close<'a> {
     settings: &'a Settings,
+    fleet: &'a Path,
     item: &'a str,
     lane: &'a Lane,
-    seat_view: Option<&'a Path>,
+    launches: &'a [Intent],
     target: Option<Target>,
     ground: Option<&'a CloseGround>,
     close_attempt: Option<&'a crate::state::CloseAttempt>,
@@ -1169,7 +1305,14 @@ impl Close<'_> {
         }
         // The close-out and worktree release can carry the mailbox into
         // the main checkout. The lane's credential must leave first.
-        remove_local_grant_files(self.lane, self.seat_view)?;
+        remove_local_grant_files(
+            operation,
+            self.settings,
+            self.fleet,
+            self.lane,
+            self.launches,
+            observation,
+        )?;
         // The item's files leave before the provider's close, so a close
         // that stops past this point repeats whole, the removal included.
         let ends_item = self.ground.is_some_and(CloseGround::ends_item);
@@ -1744,12 +1887,13 @@ pub(super) fn reconcile_close(
             observation["close_out"] = json!("owed");
             return Ok(hold(operation, observation));
         }
-        let launch = launch_intent_of(run.engine.path, item)?;
         remove_local_grant_files(
+            &mut operation,
+            run.settings,
+            run.engine.path,
             &lane,
-            launch
-                .as_ref()
-                .and_then(|launch| launch.seat_view.as_deref()),
+            &launch_intents_of(run.engine.path, item)?,
+            &mut observation,
         )?;
         let mut outcome =
             operation.settle(Word::Confirmed, reconcile_observation(item, observation));

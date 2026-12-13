@@ -5468,7 +5468,7 @@ case "${1:-}" in
           ;;
       esac
     done
-    if [[ -z "$ARG" ]]; then
+    if [[ -z "$ARG" && ( -z "$REMOVE_RECOVER_MAIL" || "$REMOVE_KEEP_BRANCH" == true ) ]]; then
       worktree_message remove-target-required "target" "Error: remove requires an issue ID or path" >&2
       exit 1
     fi
@@ -5477,6 +5477,11 @@ case "${1:-}" in
     # the folder. The overseer's close of the lane removes it.
     if [[ "${AGENT_RUNTIME_CONFINED:-}" == "1" ]]; then
       echo "worktree-remove: left cause=confined owner=overseer"
+      exit 0
+    fi
+    if [[ -z "$ARG" ]]; then
+      lane_mail_recover "$REMOVE_RECOVER_MAIL" || exit 1
+      worktree_message lane-mail-recovered "$REMOVE_RECOVER_MAIL"
       exit 0
     fi
     # A path-addressed close-out gets its issue from the private Git record,

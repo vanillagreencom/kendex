@@ -450,6 +450,9 @@ fn expired_intent(path: &Path, row: &Value, dir: &Path, cutoff: u64) -> Result<O
     let Some(mut intent) = prune::expired(path, row, cutoff) else {
         return Ok(None);
     };
+    if state::pending_seat_view(&intent).is_some() {
+        return Ok(None);
+    }
     if Path::new(&intent.id)
         .file_name()
         .and_then(|name| name.to_str())
@@ -1703,6 +1706,23 @@ mod tests {
             &old,
         );
         caller_bound["handed_from"] = owner;
+        let mut pending_view = intent(
+            "launch-with-pending-view",
+            EffectOp::LaunchSession,
+            "KEN-2",
+            "failed",
+            &old,
+        );
+        pending_view["seat_view"] = json!(root.join("tmp/lane-mail/KEN-2/seat-views"));
+        let mut cleaned_view = intent(
+            "launch-with-cleaned-view",
+            EffectOp::LaunchSession,
+            "KEN-2",
+            "failed",
+            &old,
+        );
+        cleaned_view["seat_view"] = pending_view["seat_view"].clone();
+        cleaned_view["seat_view_cleaned"] = json!(true);
         let latest = intent(
             "launch-parked",
             EffectOp::LaunchSession,
@@ -1774,6 +1794,7 @@ mod tests {
         );
         unreadable["completed_at"] = json!("?");
         let kept = [
+            pending_view,
             latest,
             current_start,
             caller_bound,
@@ -1786,7 +1807,7 @@ mod tests {
             lane_obligations,
             unreadable,
         ];
-        let intent_rows: Vec<_> = [&closed, &transfer, &old_start]
+        let intent_rows: Vec<_> = [&closed, &transfer, &old_start, &cleaned_view]
             .into_iter()
             .chain(&kept)
             .collect();
@@ -1874,7 +1895,10 @@ mod tests {
             .unwrap();
         assert!(records.status.success());
         let records: Value = serde_json::from_slice(&records.stdout).unwrap();
-        assert_eq!(records["intents"], json!([closed, transfer, old_start]));
+        assert_eq!(
+            records["intents"],
+            json!([closed, transfer, old_start, cleaned_view])
+        );
         assert_eq!(records["lanes"], json!([ended]));
     }
 

@@ -51,7 +51,7 @@ use agent_runtime::journal::{OutcomeWritten, Progress, RecordOutcome};
 use agent_runtime::protocol::Outcome;
 use agent_runtime::record::{self, Locking};
 
-pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, WorktreeRelease};
+pub(super) use worktree::{BranchKept, BranchRelease, KeptBranch, ViewCheckout, WorktreeRelease};
 
 use lane_obligations::{LaneDischarge, LaneObligations, ValidationEnd, WorktreeEnd};
 
@@ -1430,6 +1430,41 @@ impl<'a> LaneOperation<'a> {
                 || self.run.settings.roots.common.join(".git"),
                 PathBuf::from,
             )
+    }
+
+    pub(super) fn mailbox_main<'common>(
+        common: &'common Path,
+        view: &Path,
+    ) -> Result<Option<&'common Path>> {
+        worktree::mailbox_main(common)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn view_checkout(root: &Path, view: &Path) -> Result<ViewCheckout> {
+        worktree::view_checkout(root)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn view_mailbox_destination<'common>(
+        root: &Path,
+        common: Option<&'common Path>,
+        git: &ViewCheckout,
+        view: &Path,
+    ) -> Result<Option<&'common Path>> {
+        worktree::mailbox_destination(root, common, git)
+            .map_err(|cause| super::grants::view_remove_failed(view, &cause))
+    }
+
+    pub(super) fn recover_view_mailbox(
+        &mut self,
+        main: &Path,
+        item: &str,
+        view: &Path,
+    ) -> Result<()> {
+        let _signalled = self.engine.signal()?;
+        worktree::recover_mailbox(&self.run.settings.worktree_cli, main, item).map_err(|e| {
+            super::grants::view_remove_failed(e.held.as_deref().unwrap_or(view), &e.cause)
+        })
     }
 
     /// Release the lane's worktree the set records, or keep it with its

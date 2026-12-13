@@ -342,6 +342,205 @@ fn keyed_lines(text: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|line| line.strip_prefix("worktree-")?.split_once(": "))
 }
 
+pub(in crate::effects) enum ViewCheckout {
+    Direct(PathBuf),
+    Linked(PathBuf),
+    Ancestor(PathBuf),
+    Absent,
+}
+
+fn checkout_git(root: &Path) -> std::result::Result<Option<marker::Checkout>, String> {
+    match marker::located(root) {
+        Ok(Ok(git)) => Ok(Some(git)),
+        Ok(Err(words))
+            if words.starts_with("fatal: not a git repository (or any ")
+                && std::fs::symlink_metadata(root.join(".git"))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Ok(Err(words)) => Err(format!("checkout-git-unreadable: {words}")),
+        Err(error) => Err(format!("checkout-git-unreadable: {error}")),
+    }
+}
+
+pub(super) fn view_checkout(root: &Path) -> std::result::Result<ViewCheckout, String> {
+    let Some(physical) = canonical(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if physical != root {
+        return Err("checkout-path-changed".to_owned());
+    }
+    let Some(git) = checkout_git(root)? else {
+        return Ok(ViewCheckout::Absent);
+    };
+    if git.root == root {
+        if git.git_dir == git.common {
+            Ok(ViewCheckout::Direct(git.common))
+        } else {
+            Ok(ViewCheckout::Linked(git.common))
+        }
+    } else if root.starts_with(&git.root) {
+        Ok(ViewCheckout::Ancestor(git.common))
+    } else {
+        Err("checkout-root-changed".to_owned())
+    }
+}
+
+enum MailboxParent<'a> {
+    Verified(&'a Path),
+    Unmatched {
+        root: &'a Path,
+        common: Option<PathBuf>,
+    },
+    Unproved,
+}
+
+fn mailbox_parent(common: &Path) -> std::result::Result<MailboxParent<'_>, String> {
+    let Some(main) = common.parent() else {
+        return Ok(MailboxParent::Unproved);
+    };
+    if canonical(common)?.as_deref() != Some(common)
+        || !std::fs::symlink_metadata(common)
+            .map_err(|e| format!("common-git-dir:{}:{}", common.display(), e.kind()))?
+            .is_dir()
+    {
+        return Ok(MailboxParent::Unproved);
+    }
+    // Worktree's PROJECT_ROOT is the canonical common directory's parent.
+    // Git can report a top level elsewhere, for example with core.worktree.
+    Ok(match checkout_git(main)? {
+        Some(git) if git.git_dir == common && git.common == common => MailboxParent::Verified(main),
+        git => MailboxParent::Unmatched {
+            root: main,
+            common: git.map(|git| git.common),
+        },
+    })
+}
+
+pub(super) fn mailbox_main(common: &Path) -> std::result::Result<Option<&Path>, String> {
+    Ok(match mailbox_parent(common)? {
+        MailboxParent::Verified(main) => Some(main),
+        MailboxParent::Unmatched { .. } | MailboxParent::Unproved => None,
+    })
+}
+
+/// Git determines whether a standing checkout shares its admin data.
+/// Only a recorded common directory can authorize recovery elsewhere.
+pub(super) fn mailbox_destination<'a>(
+    root: &Path,
+    common: Option<&'a Path>,
+    checkout: &ViewCheckout,
+) -> std::result::Result<Option<&'a Path>, String> {
+    let unproved = || "mailbox-destination-unproved".to_owned();
+    match checkout {
+        ViewCheckout::Direct(actual) if common.is_none_or(|saved| saved == actual) => {
+            return Ok(None);
+        }
+        ViewCheckout::Direct(_) => return Err("checkout-common-changed".to_owned()),
+        ViewCheckout::Linked(actual) | ViewCheckout::Ancestor(actual)
+            if common.is_some_and(|saved| saved != actual) =>
+        {
+            return Err("checkout-common-changed".to_owned());
+        }
+        ViewCheckout::Linked(_) | ViewCheckout::Ancestor(_) | ViewCheckout::Absent => {}
+    }
+    let common = common.ok_or_else(unproved)?;
+    match mailbox_parent(common)? {
+        MailboxParent::Verified(main) if main != root => Ok(Some(main)),
+        MailboxParent::Unmatched {
+            root: main,
+            common: discovered,
+        } if main != root
+            && matches!(checkout, ViewCheckout::Linked(_))
+            && !common.ends_with(".git") =>
+        {
+            // Release keeps this linked checkout as GitDirForeign. The
+            // worktree command checks registration here before moving mail.
+            let unrelated = match discovered {
+                Some(discovered) => canonical(&discovered)?.is_some_and(|actual| actual != common),
+                None => true,
+            };
+            if unrelated { Ok(None) } else { Err(unproved()) }
+        }
+        MailboxParent::Verified(_) | MailboxParent::Unmatched { .. } | MailboxParent::Unproved => {
+            Err(unproved())
+        }
+    }
+}
+
+pub(super) struct MailboxRecoveryError {
+    pub(super) held: Option<PathBuf>,
+    pub(super) cause: String,
+}
+
+pub(super) fn recover_mailbox(
+    cli: &Path,
+    main: &Path,
+    item: &str,
+) -> std::result::Result<(), MailboxRecoveryError> {
+    let tmp = main.join("tmp");
+    let invalid = |path: PathBuf, cause| MailboxRecoveryError {
+        held: Some(path),
+        cause,
+    };
+    let scratch = match std::fs::canonicalize(&tmp) {
+        Ok(scratch) if scratch.starts_with(main) => scratch,
+        Ok(scratch) => {
+            return Err(invalid(
+                scratch.join("lane-mail"),
+                "mailbox-outside-checkout".to_owned(),
+            ));
+        }
+        Err(e) => match std::fs::symlink_metadata(&tmp) {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(_) | Err(_) => return Err(invalid(tmp, format!("mailbox-unreadable:{e}"))),
+        },
+    };
+    let root = scratch.join("lane-mail");
+    marker::mailbox_contained(main, item).map_err(|e| invalid(root.clone(), e.to_string()))?;
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(invalid(root, "mailbox-not-a-directory".to_owned())),
+        Err(e) => return Err(invalid(root, format!("mailbox-unreadable:{e}"))),
+    }
+    let output = host::run_tagged_in(
+        "worktree",
+        "worktree",
+        cli,
+        "recover-mail",
+        &["remove", "--recover-mail", item],
+        host::Place {
+            cwd: Some(main),
+            env: crate::settings::worktree_env(),
+        },
+        CLI_TIMEOUT,
+    )
+    .map_err(|e| MailboxRecoveryError {
+        held: None,
+        cause: format!("mailbox-recovery-unanswered:{e}"),
+    })?;
+    let stdout = host::stdout_text(&output);
+    if output.status.success()
+        && keyed_lines(&stdout).any(|(key, value)| key == "lane-mail-recovered" && value == item)
+    {
+        return Ok(());
+    }
+    let stderr = host::stderr_text(&output);
+    let held = keyed_lines(&stderr)
+        .find(|(key, _)| *key == "lane-mail-kept")
+        .map(|(_, path)| PathBuf::from(path));
+    let detail = stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    Err(MailboxRecoveryError {
+        held,
+        cause: format!("mailbox-recovery-unconfirmed:{} {detail}", output.status),
+    })
+}
+
 /// What the worktree package's `remove` answered: its exit, whether it
 /// reported the worktree removed (`worktree-removed` on stdout, the
 /// `remove` arm's last line), and
